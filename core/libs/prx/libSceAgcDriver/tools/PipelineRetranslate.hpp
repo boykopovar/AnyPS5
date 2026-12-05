@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PIPELINERETRANSLATE_HPP
 
 #include <cstddef>
+#include <filesystem>
 #include <functional>
 
 namespace AgcDriver {
@@ -19,7 +20,7 @@ struct RetranslateReport {
 };
 
 [[nodiscard]] RetranslateReport RetranslateComputeInputs(const Graphics::PipelineInputsContents& source,
-    VulkanDevice& device, unsigned workers, const std::function<bool()>& cancelled);
+    const std::filesystem::path& sourcePath, VulkanDevice& device, unsigned workers, const std::function<bool()>& cancelled);
 
 }
 

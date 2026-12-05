@@ -57,7 +57,10 @@ struct PipelineInputRequest {
     ShaderRecompiler::PipelineIdentity output;
     std::uint64_t buildSourceVersion = 0;
     std::uint64_t sourceVersion = 0;
+    std::uint64_t recordOffset = 0;
 };
+
+enum class PipelineInputReadMode { Full, Metadata };
 
 struct PipelineInputCompute {
     PipelineInputId id{};
@@ -91,7 +94,9 @@ struct PipelineInputsContents {
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute);
 [[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
-    const std::function<void(const PipelineInputRequest&)>& visitRequest = {});
+    const std::function<void(const PipelineInputRequest&)>& visitRequest = {},
+    PipelineInputReadMode mode = PipelineInputReadMode::Full);
+[[nodiscard]] std::string ReadPipelineInputRequestBody(const std::filesystem::path& path, const PipelineInputRequest& request);
 
 [[nodiscard]] bool PipelineInputsEnabled();
 [[nodiscard]] const PipelineInputSwitches& PipelineInputCurrentSwitches();
