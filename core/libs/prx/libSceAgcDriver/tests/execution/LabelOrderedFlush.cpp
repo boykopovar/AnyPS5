@@ -187,10 +187,12 @@ void LabelAfterStore(const Surface& surface, std::uint32_t* label, std::uint32_t
         Require(std::chrono::steady_clock::now() < deadline, "label ordered flush: the label never landed");
         std::this_thread::yield();
     }
-    std::vector<std::uint32_t> landed(surface.Bytes() / sizeof(std::uint32_t));
-    std::memcpy(landed.data(), surface.Texels(), surface.Bytes());
-    const auto stored = std::count(landed.begin(), landed.end(), expected);
-    Require(static_cast<std::size_t>(stored) >= minimumStored, "label ordered flush: the label was visible before the image store it follows (" + std::to_string(stored) + " of " + std::to_string(minimumStored) + " expected texels)");
+    if (minimumStored != 0) {
+        std::vector<std::uint32_t> landed(surface.Bytes() / sizeof(std::uint32_t));
+        std::memcpy(landed.data(), surface.Texels(), surface.Bytes());
+        const auto stored = std::count(landed.begin(), landed.end(), expected);
+        Require(static_cast<std::size_t>(stored) >= minimumStored, "label ordered flush: the label was visible before the image store it follows (" + std::to_string(stored) + " of " + std::to_string(minimumStored) + " expected texels)");
+    }
     AgcDriverWaitIdle_nid_postfix();
 }
 
@@ -271,9 +273,11 @@ int main(int argc, char** argv) {
             Require(StorageTexture::OccasionalLabelStores() == occasional + 1u && StorageTexture::CompletionLabelStores() == completion,
                     "label ordered flush: the initial store was not counted only as occasional");
             *label = 0;
+            const auto repeatedWriteFlip = StorageTexture::FlipSerial();
             LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsAgainCode, StoredAgain, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
+            Require(StorageTexture::FlipSerial() == repeatedWriteFlip, "label ordered flush: the repeated image store crossed a flip boundary");
             Require(StorageTexture::OccasionalLabelStores() == occasional + 1u && StorageTexture::CompletionLabelStores() == completion + 1u,
-                    "label ordered flush: the repeated store was not counted only as a completion readback");
+                    "label ordered flush: the repeated same-flip store was not counted only as a completion readback");
             auto* surfaceBytes = reinterpret_cast<std::uint8_t*>(surface.Texels());
             std::uint8_t firstValue = 0;
             std::memcpy(&firstValue, &Stored, 1);
@@ -287,6 +291,22 @@ int main(int argc, char** argv) {
             for (std::size_t index = 1; index + 1 < LargeSurfaceBytes; ++index) {
                 Require(surfaceBytes[index] == expectedPattern[index % expectedPattern.size()], "label ordered flush: a later CPU edge write damaged completed GPU image data");
             }
+            Surface oncePerFlip(LargeSurfaceBytes, LargeSurfaceOffset);
+            auto* oncePerFlipLabel = &words[1];
+            *oncePerFlipLabel = 0;
+            LabelAfterStore(oncePerFlip, oncePerFlipLabel, 256, 256, TileStandard4KB, StoreRowsCode, Stored, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
+            const auto oncePerFlipOccasional = StorageTexture::OccasionalLabelStores();
+            const auto oncePerFlipCompletion = StorageTexture::CompletionLabelStores();
+            for (int flip = 0; flip < 2; ++flip) {
+                StorageTexture::NoteFlip();
+                *oncePerFlipLabel = 0;
+                LabelAfterStore(oncePerFlip, oncePerFlipLabel, 256, 256, TileStandard4KB, StoreRowsAgainCode, StoredAgain, 256, 256, 0);
+                Require(StorageTexture::OccasionalLabelStores() == oncePerFlipOccasional && StorageTexture::CompletionLabelStores() == oncePerFlipCompletion,
+                        "label ordered flush: a single write in a new flip selected the completion readback");
+            }
+            AgcDriver::GuestMemory::FlushGpuWrites(AddressOf(oncePerFlip.Texels()), LargeSurfaceBytes);
+            Require(std::all_of(oncePerFlip.Texels(), oncePerFlip.Texels() + LargeSurfaceBytes / sizeof(std::uint32_t), [](std::uint32_t value) { return value == StoredAgain; }),
+                    "label ordered flush: explicit flush did not publish the image written once per flip");
             AgcDriverShutdown_nid_postfix();
             std::puts("label ordered partial-edge flush test passed");
             return 0;

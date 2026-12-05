@@ -849,7 +849,8 @@ private:
     bool otherPendingInside(std::uint64_t address, std::size_t bytes) const;
     // Marks `count` tracked layers from `first` pending and registers the image (MarkDirty's
     // registration; APS5_EAGER_WRITEBACK=1 stores at once instead).
-    void markLayersPending(std::uint32_t first, std::uint32_t count);
+    void markLayersPending(std::uint32_t first, std::uint32_t count, bool countForFlip = true);
+    bool hasTiledReadbackEdges() const;
     std::optional<std::vector<bool>> withoutUnmapped(const std::vector<bool>& layers);
     // Registers or unregisters the image as its pending layers say (after a write-back).
     void reconcilePending();
@@ -1053,6 +1054,7 @@ private:
     std::vector<std::uint64_t> flushNotes;
     std::uint64_t writtenFlip = 0;
     std::atomic<bool> writtenOccasionally{false};
+    std::atomic<bool> repeatedWriteThisFlip{false};
     std::uint64_t version = 0;
     std::uint64_t writes = 0;
     std::uint64_t zeroForgetMarks = 0;
