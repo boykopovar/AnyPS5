@@ -1154,6 +1154,16 @@ void CompileOnlyReplayTests() {
         const auto after = Snapshot();
         Require(after.journal.replaySkipped == before.journal.replaySkipped + 1 && after.journal.replayFailed == before.journal.replayFailed && after.journal.replayRejected == before.journal.replayRejected, "compile-only replay did not skip exactly the graphics record");
         Require(warm.ComputePipelinesCreated() == 1, "the compile-only device did not count its compute pipeline");
+        auto captured = CompileCompute(warm, ComputeCode(0), AddressWords(compute), 32);
+        Require(!warm.DescribeComputePipeline(captured, false).spirv.empty(), "the ordinary compute capture has no shader");
+        captured.bindlessHeap = true;
+        bool refused = false;
+        try {
+            static_cast<void>(warm.DescribeComputePipeline(captured, false));
+        } catch (const std::exception& error) {
+            refused = std::string_view(error.what()).find("bindless heap layout") != std::string_view::npos;
+        }
+        Require(refused, "the benchmark accepted a capture whose bindless heap layout cannot be replayed");
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
