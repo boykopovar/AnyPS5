@@ -2414,18 +2414,34 @@ int main() try {
     TestMalformedCommandSizes();
     TestResolveSymbolicLink();
     TestGatherScatter();
-    TestAmmRangesAboveHintedMaps();
+    std::uintptr_t windowBase = 0;
+    std::size_t reservedBytes = 0;
+    int reserveError = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &reservedBytes, &reserveError);
     TestAmmUsageStats();
-    TestAmmRemapKeepsPoolReferences();
-    TestAmmMapFailureKeepsPoolOwnership();
-    TestAmmMapsScatteredPoolPages();
-    TestAmm();
-    TestAmmOnQueueWorker();
-    TestAmmRemapAndProtect();
-    TestAmmPrt();
-    TestAmmPrtAllocationFailureKeepsZeros();
-    TestKernelWriteCommands();
-    TestAmmSubmitAfterGrowth();
+    if (windowBase != 0) {
+        TestAmmRangesAboveHintedMaps();
+        TestAmmRemapKeepsPoolReferences();
+        TestAmmMapFailureKeepsPoolOwnership();
+        TestAmmMapsScatteredPoolPages();
+        TestAmm();
+        TestAmmOnQueueWorker();
+        TestAmmRemapAndProtect();
+        TestAmmPrt();
+        TestAmmPrtAllocationFailureKeepsZeros();
+        TestKernelWriteCommands();
+        TestAmmSubmitAfterGrowth();
+    } else {
+        std::fprintf(stderr, "skipped AMM window checks: host reservation failed (OS error %d)\n", reserveError);
+        std::uint64_t ignored = 0;
+        bool refused = false;
+        try {
+            sceAmprAmmGetVirtualAddressRanges(&ignored, &ignored, &ignored, &ignored);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        Require(refused);
+    }
     TestExpandedBufferLifecycle();
     TestReadFileGrowsBehindHostCommands();
     TestConstructNopPayloadIntoBuffer();
