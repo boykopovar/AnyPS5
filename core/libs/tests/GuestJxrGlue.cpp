@@ -837,6 +837,21 @@ void TestXmpMetadata() {
     RequireThrows([] { PKImageEncode_SetXMPMetadata_WMP_nid_postfix(nullptr, nullptr, 0); });
 }
 
+void TestEnumConversions() {
+    const JxrGuestGuid* target = nullptr;
+    Require(PKFormatConverter_EnumConversions_nid_postfix(&GUID_PKPixelFormat24bppRGB_nid_no_patch, 0, &target) == 0);
+    Require(target != nullptr);
+    Require(std::memcmp(target, &GUID_PKPixelFormatDontCare_nid_no_patch, sizeof(JxrGuestGuid)) != 0);
+
+    const JxrGuestGuid* missing = nullptr;
+    Require(PKFormatConverter_EnumConversions_nid_postfix(&GUID_PKPixelFormat24bppRGB_nid_no_patch, 0xFFFF, &missing) == -108);
+    Require(missing != nullptr);
+    Require(std::memcmp(missing, &GUID_PKPixelFormatDontCare_nid_no_patch, sizeof(JxrGuestGuid)) == 0);
+
+    RequireThrows([&target] { PKFormatConverter_EnumConversions_nid_postfix(nullptr, 0, &target); });
+    RequireThrows([] { PKFormatConverter_EnumConversions_nid_postfix(&GUID_PKPixelFormat24bppRGB_nid_no_patch, 0, nullptr); });
+}
+
 }
 
 int main() {
@@ -850,6 +865,7 @@ int main() {
     TestTranscodeWmp();
     TestWriteSource();
     TestXmpMetadata();
+    TestEnumConversions();
     Require(IDPEmpty_nid_postfix(nullptr) == 0);
     int codec = 0;
     Require(IDPEmpty_nid_postfix(&codec) == 0 && codec == 0);

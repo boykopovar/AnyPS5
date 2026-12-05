@@ -65,6 +65,7 @@ TextureTileMode resolveGcnTileMode(std::uint32_t index) {
         case 10u: return TextureTileMode::kGcnDisplay2D;
         case 14u: return TextureTileMode::kGcnThin2D;
         case 19u: return TextureTileMode::kGcnThick1D;
+        case 20u: return TextureTileMode::kGcnThick2D;
         default: throw std::runtime_error("AGC graphics: PS4 texture tile mode index " + std::to_string(index) + " (3D or thick) is not implemented");
     }
 }
@@ -102,8 +103,8 @@ TextureDimension resolveDimension(std::uint32_t raw) {
     }
 }
 
-bool ZeroTail(std::span<const std::uint32_t> words) {
-    return words[4] == 0u && words[5] == 0u && words[6] == 0u && words[7] == 0u;
+bool ZeroTailOutsideArrayPitch(std::span<const std::uint32_t> words) {
+    return words[4] == 0u && (words[5] & ~0xfu) == 0u && words[6] == 0u && words[7] == 0u;
 }
 
 bool SameLevels(const TileMipLayout& a, const TileMipLayout& b) {
@@ -241,7 +242,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     }
     Require(!cornerSample, "guest texture descriptor uses corner sampling which is not implemented");
     Require(!prtDefColor, "guest texture descriptor uses a partially resident default color which is not implemented");
-    Require(arrayPitch == 0, "guest texture descriptor uses a nonzero array pitch which is not implemented");
+    Require(!gcn || arrayPitch == 0, "guest texture descriptor uses a nonzero array pitch which is not implemented");
     Require(!iterate256 || (typeRaw == 14u && tileModeRaw == 24u && (format == 7u || format == 22u)), "guest texture descriptor ITERATE_256 is implemented only for multisampled Z depth");
     static_cast<void>(maxUncompBlkSize);
     static_cast<void>(maxCompBlkSize);
@@ -318,6 +319,8 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
         case TextureDimension::k3D:
             // word4 DEPTH holds the depth minus one; BASE_ARRAY has no meaning for volumes.
             Require(baseArray == 0, "guest 3D texture descriptor has a nonzero base array");
+            Require(arrayPitch <= 1u, "guest 3D texture descriptor uses an ARRAY_PITCH other than 0 (SRV) or 1 (UAV), which is not implemented" + describe());
+            Require(arrayPitch == 0u || baseLevel == 0u, "guest 3D texture descriptor in UAV mode (ARRAY_PITCH 1) binds a level other than 0, whose DEPTH counts the slices of that level, which is not implemented" + describe());
             break;
         case TextureDimension::k2DArray:
             Require(baseArray <= depth, "guest 2D array texture descriptor has a base array past its last array slice");
@@ -369,7 +372,7 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     result.linearPitch = linearPitch;
     if (baseLevel > maxMip) {
         const bool fits = LevelsFitAllocation(result, lastLevel + 1u);
-        if (!fits && ZeroTail(words)) {
+        if (!fits && ZeroTailOutsideArrayPitch(words)) {
             if (const auto resident = R128ResidentLevelWords(words)) return DecodeTextureResource(*resident);
         }
         Require(fits, "guest texture descriptor starts past the surface's last mip level at levels that would move the surface's own" + describe());
