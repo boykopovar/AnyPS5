@@ -221,36 +221,31 @@ void BindlessTable::Publish(Recorder& recorder) {
 }
 
 void BindlessTable::drain(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& drained) {
-    {
-        std::lock_guard lock(rings->mutex);
-        if (rings->holds.contains(drained.get())) {
-            rings->deferred.push_back(drained);
-            return;
-        }
+    std::lock_guard lock(rings->mutex);
+    if (rings->holds.contains(drained.get())) {
+        rings->deferred.push_back(drained);
+        return;
     }
+    appendMisses(*rings, drained);
+}
+
+void BindlessTable::appendMisses(Rings& rings, const std::shared_ptr<Buffer>& drained) {
     drained->Invalidate();
     const auto bytes = drained->Bytes();
-    const auto decoded = DecodeDeviceImageRing(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(bytes.data()), RingWords(rings->capacity)), rings->capacity);
-    std::lock_guard lock(rings->mutex);
-    ++rings->drained;
-    if (decoded.dropped != 0u) rings->clearSeen = true;
-    rings->written += decoded.written;
-    rings->dropped += decoded.dropped;
-    rings->misses.insert(rings->misses.end(), decoded.misses.begin(), decoded.misses.end());
-    rings->free.push_back(drained);
+    const auto decoded = DecodeDeviceImageRing(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(bytes.data()), RingWords(rings.capacity)), rings.capacity);
+    if (rings.free.size() == rings.free.capacity()) rings.free.reserve(std::max<std::size_t>(1u, rings.free.capacity() * 2u));
+    rings.misses.insert(rings.misses.end(), decoded.misses.begin(), decoded.misses.end());
+    rings.free.push_back(drained);
+    ++rings.drained;
+    if (decoded.dropped != 0u) rings.clearSeen = true;
+    rings.written += decoded.written;
+    rings.dropped += decoded.dropped;
 }
 
 void BindlessTable::release(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& held) {
-    {
-        std::lock_guard lock(rings->mutex);
-        const auto found = rings->holds.find(held.get());
-        if (found == rings->holds.end() || --found->second != 0u) return;
-        rings->holds.erase(found);
-        const auto deferred = std::find(rings->deferred.begin(), rings->deferred.end(), held);
-        if (deferred == rings->deferred.end()) return;
-        rings->deferred.erase(deferred);
-    }
-    drain(rings, held);
+    std::lock_guard lock(rings->mutex);
+    const auto found = rings->holds.find(held.get());
+    if (found != rings->holds.end() && --found->second == 0u) rings->holds.erase(found);
 }
 
 std::shared_ptr<void> BindlessTable::HoldRing() {
@@ -271,8 +266,17 @@ void BindlessTable::ForgetReportedMisses() {
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {
     std::lock_guard lock(rings->mutex);
-    const auto misses = std::exchange(rings->misses, {});
-    return DistinctDeviceImageMisses(misses);
+    for (auto item = rings->deferred.begin(); item != rings->deferred.end();) {
+        if (rings->holds.contains(item->get())) {
+            ++item;
+            continue;
+        }
+        appendMisses(*rings, *item);
+        item = rings->deferred.erase(item);
+    }
+    auto result = DistinctDeviceImageMisses(rings->misses);
+    rings->misses.clear();
+    return result;
 }
 
 BindlessTable::Counts BindlessTable::Totals() const {

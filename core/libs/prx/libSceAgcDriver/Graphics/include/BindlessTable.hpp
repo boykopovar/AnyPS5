@@ -89,6 +89,7 @@ private:
         bool clearSeen = true;
     };
     static void drain(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& ring);
+    static void appendMisses(Rings& rings, const std::shared_ptr<Buffer>& drained);
     static void release(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& ring);
 
     Context context;
