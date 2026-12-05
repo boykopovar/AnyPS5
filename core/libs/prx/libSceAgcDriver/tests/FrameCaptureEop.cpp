@@ -1022,6 +1022,28 @@ void testSnapshotRefusesReleasedWait() {
     check(afterDrift.Header().find("\"previous\":true") != std::string::npos, "a queued write changed during the snapshot and was accepted");
     check(std::atomic_ref<std::uint32_t>(done[2]).load() == 1, "the queue did not retain the accepted write");
 
+    auto* const label = done + 3;
+    auto labelValue = std::atomic_ref<std::uint32_t>(*label);
+    const std::array<std::uint32_t, 7> wait{0xc0053c00u, 0x13u, low(label), high(label), 1u, 0xffffffffu, 0u};
+    submitWords(wait, block + 2048);
+    waitUntil([&] { return parkedOn(label); }, "the queue did not park on the snapshot test label");
+    bool copiedReleasedWait = false;
+    AgcDriver::FrameRecorder::SetSnapshotReadForTest([&](std::uint64_t address, std::span<std::byte> bytes) {
+        const auto labelAddress = addressOf(label);
+        if (labelAddress < address || labelAddress - address >= bytes.size() || sizeof(*label) > bytes.size() - (labelAddress - address)) return;
+        const std::uint32_t released = 1;
+        std::memcpy(bytes.data() + (labelAddress - address), &released, sizeof(released));
+        copiedReleasedWait = true;
+    });
+    boundaryLog(*recorder, "a frame boundary whose snapshot alone contains a released wait");
+    AgcDriver::FrameRecorder::SetSnapshotReadForTest({});
+    labelValue.store(1, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(copiedReleasedWait, "the fixture did not replace the copied wait value");
+    check(std::filesystem::exists(directory / FrameCaptureWriter::HeaderName) &&
+          FrameCaptureReader(directory).Header().find("\"previous\":true") != std::string::npos,
+          "a released wait value survived in the snapshot");
+
     const auto header = directory / FrameCaptureWriter::HeaderName;
     const auto savedHeader = directory / "previous.json";
     std::filesystem::rename(header, savedHeader);
@@ -1042,6 +1064,20 @@ void testSnapshotRefusesReleasedWait() {
     const FrameCaptureReader afterFailure(directory);
     check(!afterFailure.Truncated() && afterFailure.Calls().size() == 1 && afterFailure.Calls().front().kind == AgcDriver::FrameCallKind::End,
           "a failed publish lost the previous End call");
+
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([] { throw std::runtime_error("injected snapshot startup failure"); });
+    { std::ofstream(trigger) << 1; }
+    bool snapshotFailed = false;
+    try {
+        recorder->FrameBoundary();
+    } catch (const std::runtime_error& failure) {
+        snapshotFailed = std::string_view(failure.what()) == "injected snapshot startup failure";
+    }
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
+    std::filesystem::remove(trigger);
+    check(snapshotFailed, "startup did not propagate the original snapshot exception");
+    check(std::distance(std::filesystem::directory_iterator(directory), {}) == 3, "a snapshot exception left staging files behind");
+    check(FrameCaptureReader(directory).Header().find("\"previous\":true") != std::string::npos, "a snapshot exception discarded the previous capture");
 
     const auto startedLog = boundaryLog(*recorder, "the frame boundary after the abandoned start");
     check(std::filesystem::exists(memory) && startedLog.find("0 submissions in flight resumed at their waits") != std::string::npos, "the capture did not start at the frame boundary after the abandoned one:\n" + startedLog);

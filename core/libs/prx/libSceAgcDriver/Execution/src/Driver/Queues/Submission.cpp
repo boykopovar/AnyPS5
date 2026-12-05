@@ -815,6 +815,7 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
         if (resume.address == 0) return refuse(queue, awaited, resume.words, "the submission");
         if (changed(resume)) return refuse(queue, awaited, ParkWordsChanged, "the submission");
         ParkedSubmission item{queue, resume.address, resume.words, resume.serial, fields->generation, {}};
+        item.wait = {fields->address, fields->reference, fields->mask, static_cast<std::uint32_t>(fields->shape), static_cast<std::uint32_t>(fields->shape >> 32u)};
         if (resume.copied != 0) item.commands.push_back({resume.address, resume.copied * sizeof(std::uint32_t), resume.hash});
         ordered.push_back(std::move(item));
         for (const auto& pending : worker.pending) {

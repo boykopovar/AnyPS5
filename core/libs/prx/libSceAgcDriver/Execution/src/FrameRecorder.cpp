@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <functional>
 #include <limits>
@@ -551,6 +552,7 @@ void FrameRecorder::snapshot(const Range& range, const std::function<void(std::u
         if (abandonIfDiskLow()) return;
         bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(SnapshotPieceBytes, range.bytes - at)));
         readGuest(range.address + at, bytes);
+        if (snapshotReadForTest) snapshotReadForTest(range.address + at, bytes);
         inspect(range.address + at, bytes);
         if (range.kind == FrameRangeKind::Unwatched) GuestMemory::SeedComparedPages(range.address + at, bytes);
         snapshotBytes += writer->WriteSnapshot(range.address + at, bytes);
@@ -591,6 +593,10 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
 void FrameRecorder::SetBeforeSnapshotValidationForTest(std::function<void()> action, std::function<void()> before) {
     beforeSnapshotValidationForTest = std::move(action);
     beforeSnapshotForTest = std::move(before);
+}
+
+void FrameRecorder::SetSnapshotReadForTest(std::function<void(std::uint64_t, std::span<std::byte>)> action) {
+    snapshotReadForTest = std::move(action);
 }
 
 std::pair<std::uint64_t, std::uint64_t> FrameRecorder::progress() const {
@@ -662,6 +668,14 @@ void FrameRecorder::start() {
         inFlightAtStart = snapshotBytes = unreadableBytes = hostOnlySampleBytes = 0;
         ordinal = commandOrdinal;
     };
+    struct StartRollback {
+        const decltype(discardStart)& discard;
+        const int exceptions = std::uncaught_exceptions();
+        bool published = false;
+        ~StartRollback() {
+            if (!published && std::uncaught_exceptions() > exceptions) discard();
+        }
+    } rollback{discardStart};
     finishedBeforeStart = std::move(finished);
     inFlightAtStart = parked.size();
     rewindTailFlips = std::max(rewindTailFlips, driver.RewindTailFlips());
@@ -683,11 +697,28 @@ void FrameRecorder::start() {
         std::uint64_t read = 0;
         std::uint64_t hash = DriverDetail::CaptureCommandRange::HashStart;
     };
+    struct SnapshotWait {
+        AwaitedWait expected;
+        std::size_t Bytes() const { return expected.bytes == 8 ? 8 : 4; }
+        std::size_t read = 0;
+        std::uint64_t value = 0;
+    };
+    std::vector<SnapshotWait> waits;
     std::vector<SnapshotCommandRange> checked;
     for (const auto& item : parked) {
         for (const auto& range : item.commands) checked.push_back({range});
+        if (item.wait.address != 0) waits.push_back({item.wait});
     }
     const std::function<void(std::uint64_t, std::span<const std::byte>)> inspect = [&](std::uint64_t address, std::span<const std::byte> bytes) {
+        for (auto& wait : waits) {
+            const auto next = wait.expected.address + wait.read;
+            const auto end = std::min(address + bytes.size(), wait.expected.address + wait.Bytes());
+            if (next < address || next >= end) continue;
+            const auto piece = bytes.subspan(next - address, end - next);
+            const auto value = std::as_writable_bytes(std::span(&wait.value, 1));
+            std::ranges::copy(piece, value.begin() + wait.read);
+            wait.read += piece.size();
+        }
         for (auto& range : checked) {
             const auto next = range.expected.address + range.read;
             const auto end = std::min(address + bytes.size(), range.expected.address + range.expected.bytes);
@@ -724,9 +755,19 @@ void FrameRecorder::start() {
         const bool commandsMatch = std::ranges::all_of(checked, [](const auto& range) {
             return range.read == range.expected.bytes && range.hash == range.expected.hash;
         });
-        if (!resumable || still != parked || finished != finishedBeforeStart || !commandsMatch) {
+        const bool waitsBlocked = std::ranges::all_of(waits, [](const auto& snapshot) {
+            const auto& wait = snapshot.expected;
+            if (snapshot.read != snapshot.Bytes()) return false;
+            if (wait.bytes == 0) return (snapshot.value & Pm4::RewindValid) == 0;
+            return !Pm4::WaitCompares(wait.function, wait.reference, wait.mask, snapshot.value);
+        });
+        if (!resumable || still != parked || finished != finishedBeforeStart || !commandsMatch || !waitsBlocked) {
             discardStart();
-            if (resumable) refusal = commandsMatch ? "the parked queues hold other submissions than before it" : "the snapshot does not contain the accepted command words";
+            if (resumable) {
+                if (!commandsMatch) refusal = "the snapshot does not contain the accepted command words";
+                else if (!waitsBlocked) refusal = "the snapshot does not contain a blocked value for each parked wait";
+                else refusal = "the parked queues hold other submissions than before it";
+            }
             refuseStart(StartRefusal::ChangedDuringSnapshot, "a submission in flight changed while the snapshot was read: " + refusal);
             return;
         }
@@ -759,12 +800,8 @@ void FrameRecorder::start() {
     std::tie(begin.accepted, begin.completed) = progress();
     begin.values = {boundaries};
     writer->WriteCall(begin);
-    try {
-        writer->Publish();
-    } catch (...) {
-        discardStart();
-        throw;
-    }
+    writer->Publish();
+    rollback.published = true;
     prologueHostPages.clear();
     state = State::Recording;
     recordedFrames = 0;
