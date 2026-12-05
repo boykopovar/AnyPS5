@@ -98,6 +98,18 @@ int main() {
         require(read.Modules.front().Path.filename() == "plugin.prx", "the module kept the .esbak output name");
         require(read.Modules.front().Bytes == elf, "the module did not use the .esbak bytes");
 
+#ifdef _WIN32
+        const auto caseRoot = directory / "case";
+        const auto caseModules = caseRoot / "sce_module";
+        std::filesystem::create_directories(caseModules);
+        write(caseModules / "plugin.prx", self);
+        write(caseModules / "Plugin.prx.esbak", elf);
+        const auto caseRead = Cli::ReadModules(input, caseRoot, {}, {});
+        require(caseRead.Modules.size() == 1, "a case-insensitive .esbak was loaded twice");
+        require(caseRead.Modules.front().Path.filename() == "plugin.prx", "a case-insensitive .esbak changed the SELF name");
+        require(caseRead.Modules.front().Bytes == elf, "a case-insensitive .esbak did not supply the bytes");
+#endif
+
         std::filesystem::remove_all(directory);
         std::cout << "native_modules: ok\n";
         return 0;
