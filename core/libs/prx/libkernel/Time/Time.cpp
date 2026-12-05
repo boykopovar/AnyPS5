@@ -630,7 +630,7 @@ static void CancellableSleep(std::uint64_t nanos) {
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
-    SleepGuestNanos(nanos, false, [](std::uint64_t remaining) { SleepWake::Sleep(remaining); });
+    SleepGuestNanos(nanos, true, [](std::uint64_t remaining) { SleepWake::Sleep(remaining); });
     HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
 }
