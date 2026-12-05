@@ -239,6 +239,23 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(len(calls), 2)
 
 class DependencyProbeFailureTests(unittest.TestCase):
+    def test_missing_dependency_excludes_only_its_dependency_chain(self):
+        pulls = {1: {"depends": {99}, "sha": "first"}, 2: {"depends": {1}, "sha": "second"},
+                 3: {"depends": set(), "sha": "third"}}
+        missing = subprocess.CompletedProcess([], 1, '{"message":"Not Found"}', "gh: Not Found (HTTP 404)\n")
+        merge = subprocess.CompletedProcess([], 0, "tree\0", "")
+
+        def fake_git(root, *args, **kwargs):
+            return subprocess.CompletedProcess([], 1, "", "") if args[0] == "merge-base" else merge
+
+        for number, request in pulls.items():
+            request["ref"] = f"refs/fixture/{number}"
+        with patch.object(progress_prs.subprocess, "run", return_value=missing), \
+                patch.object(progress_prs, "git", side_effect=fake_git), \
+                patch.object(progress_prs, "make_commit", return_value="combined"):
+            result = progress_prs.integrate_pull_requests(Path("fixture"), pulls, "base", "owner/repo")
+        self.assertEqual(result, ("combined", {3}, {1: "unresolved_dependency", 2: "dependency_excluded"}))
+
     def test_fatal_closed_dependency_probe_is_not_an_unresolved_dependency(self):
         pulls = {1: {"depends": {99}, "sha": "head"}}
         with patch.object(progress_prs, "closed_dependency_status", return_value="merged"), \
