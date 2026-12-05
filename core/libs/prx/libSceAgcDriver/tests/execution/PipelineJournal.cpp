@@ -885,21 +885,23 @@ void CompileOnlyReplayTests() {
         std::filesystem::remove(lockPath);
         Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock open failure");
         const auto before = Snapshot();
-        const auto device = OpenVulkanTestDevice();
-        Require(device != nullptr, "a cache lock open failure prevented device creation");
-        const auto code = ComputeCode(0);
-        std::memset(compute.data, Fill, compute.bytes);
-        device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-        Draw(*device, DecodeTarget(target), Program(red));
-        device->WaitIdle();
-        device->SavePipelineCache();
-        ExpectConstantStore(compute, "compute without a writable cache lock");
+        const auto previousBlobs = PipelineBlobs(directory);
+        {
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "a cache lock open failure prevented device creation");
+            const auto code = ComputeCode(0);
+            std::memset(compute.data, Fill, compute.bytes);
+            device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            Draw(*device, DecodeTarget(target), Program(red));
+            device->WaitIdle();
+            device->SavePipelineCache();
+            ExpectConstantStore(compute, "compute without a writable cache lock");
+            ExpectTexel(*device, target, 0x801f, "graphics without a writable cache lock");
+        }
         AgcDriver::Graphics::FlushPipelineJournal();
         const auto after = Snapshot();
         Require(after.journal.recordedCompute == before.journal.recordedCompute && after.journal.recordedGraphics == before.journal.recordedGraphics, "a device without a writable cache claim wrote a journal");
-        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
-            Require(!entry.path().filename().string().starts_with("vk-pipelines-"), "a device without a writable cache claim wrote a pipeline cache");
-        }
+        Require(PipelineBlobs(directory) == previousBlobs, "a device without a writable cache claim changed the pipeline cache");
         std::filesystem::remove(lockPath);
     }
     {
