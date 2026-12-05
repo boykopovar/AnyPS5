@@ -2,7 +2,9 @@
 #include "prx/libSceNKWebKit/include/JscExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 #include <limits>
@@ -1040,8 +1042,14 @@ void APS5_VABI JSGlobalContextSetUnhandledRejectionCallback(JSGlobalContextRef c
     if (!ctx) return;
     if (!IsObjectCallable(ctx, function)) {
         if (exception) {
-            if (!GuestWritable_nid_no_patch(exception, sizeof(JSValueRef)))
-                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            {
+                const int savedErrno = errno;
+                const GuestArena::HostWrite guard(exception, sizeof(JSValueRef));
+                const bool writable = guard.Open() && GuestWritable_nid_no_patch(exception, sizeof(JSValueRef));
+                errno = savedErrno;
+                if (!writable)
+                    NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            }
             JSValue err = JS_NewTypeError(ctx->qctx, "Unhandled rejection callback must be a function");
             JSValueRef handle = ctx->group->ToHandle(ctx, err);
             if (!GuestCopyOut_nid_no_patch(exception, &handle, sizeof(handle)))
