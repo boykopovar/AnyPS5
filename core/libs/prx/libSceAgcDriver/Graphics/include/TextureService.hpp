@@ -49,6 +49,7 @@ struct BindlessPrepared {
     std::optional<DeviceImageValue> settled;
     std::string refusal;
     bool permanent = false;
+    std::uint64_t mappingSerial = 0;
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;

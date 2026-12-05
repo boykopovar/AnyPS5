@@ -242,6 +242,7 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
         null.settled = DeviceImageValue{};
         return null;
     }
+    const auto serial = memory->MappingSerial();
     try {
         auto prepared = resolver->Prepare(key);
         prepared.key = key;
@@ -256,6 +257,7 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
         BindlessPrepared refused;
         refused.key = key;
         refused.refusal = error.what();
+        refused.mappingSerial = serial;
         return refused;
     }
 }
@@ -668,6 +670,10 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             auto& item = prepared[index];
             if (entries.contains(item.key)) continue;
             lock.unlock();
+            const auto serial = memory->MappingSerial();
+            if (!item.refusal.empty() && !item.permanent && item.mappingSerial != serial) {
+                item = prepare(item.key);
+            }
             BindlessResolution resolution;
             std::string refusal = item.refusal;
             if (refusal.empty()) {
@@ -681,7 +687,10 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             lock.lock();
             if (!refusal.empty()) {
                 resolution = {};
-                resolution.value.fault = refuse(item.key, refusal, item.permanent && refusal == item.refusal);
+                const bool permanent = item.permanent && refusal == item.refusal;
+                const auto refusalSerial = item.refusal.empty() ? serial : item.mappingSerial;
+                Require(permanent || refusalSerial == memory->MappingSerial(), "the texture mapping changed during bindless key resolution");
+                resolution.value.fault = refuse(item.key, refusal, permanent);
             }
             install(item.key, std::move(resolution), recorder);
         }
