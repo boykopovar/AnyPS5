@@ -498,11 +498,11 @@ void KernelTraceWait_nid_postfix(const char* kind, const void* caller, std::uint
     for (auto& [name, s] : sites) s = Site{};
 }
 
-static void CancellableRealSleep(std::uint64_t nanos) {
+static void CancellableRealSleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
     ThreadCancel::Check();
     const int savedErrno = errno;
-    if (nanos <= SleepWake::MAX_WAKEABLE_NANOS) {
-        SleepWake::Sleep(nanos);
+    if (requestedNanos <= SleepWake::MAX_WAKEABLE_NANOS) {
+        SleepWake::Sleep(nanos, requestedNanos);
     } else {
         const auto now = TimedWait::NowNanos();
         const auto deadline = now + std::min(nanos, std::numeric_limits<std::uint64_t>::max() - now);
@@ -518,12 +518,12 @@ static void CancellableRealSleep(std::uint64_t nanos) {
 }
 
 static void CancellableSleep(std::uint64_t nanos) {
-    SleepGuestNanos(nanos, true, CancellableRealSleep);
+    SleepGuestNanos(nanos, true, [nanos](std::uint64_t remaining) { CancellableRealSleep(remaining, nanos); });
 }
 
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
-    SleepGuestNanos(nanos, true, [](std::uint64_t remaining) { SleepWake::Sleep(remaining); });
+    SleepGuestNanos(nanos, true, [nanos](std::uint64_t remaining) { SleepWake::Sleep(remaining, nanos); });
     ThreadCancel::Check();
 }
 
