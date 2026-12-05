@@ -816,6 +816,27 @@ void TestDecodeSplit(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, whole) == 0 && sceAjmInstanceDestroy(context, split) == 0);
 }
 
+void TestMp3DecodePacketsWithinOutput(std::uint32_t context) {
+    constexpr std::size_t frameSamples = 1152;
+    constexpr std::size_t packetBytes = 96;
+    constexpr std::size_t packets = sizeof(MP3_MONO) / packetBytes;
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 0, 0, &instance) == 0);
+    std::vector<std::int16_t> pcm(packets * frameSamples + 1, -12345);
+    DecodeSideband first{};
+    RunDecode(context, instance, MP3_MONO, sizeof(MP3_MONO), pcm.data(),
+              (2 * frameSamples + 1) * sizeof(pcm[0]), first);
+    Require(first.result == 0 && first.inputConsumed == 2 * packetBytes &&
+            first.outputWritten == 2 * frameSamples * sizeof(pcm[0]) && pcm[2 * frameSamples] == -12345);
+    DecodeSideband rest{};
+    RunDecode(context, instance, MP3_MONO + first.inputConsumed, sizeof(MP3_MONO) - first.inputConsumed,
+              pcm.data() + 2 * frameSamples, (pcm.size() - 2 * frameSamples) * sizeof(pcm[0]), rest);
+    Require(rest.result == 0 && rest.inputConsumed == sizeof(MP3_MONO) - 2 * packetBytes &&
+            rest.outputWritten == (packets - 2) * frameSamples * sizeof(pcm[0]) &&
+            rest.totalDecodedSamples == packets * frameSamples && pcm.back() == -12345);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestGaplessDecode(std::uint32_t context) {
     std::uint32_t instance = 0;
     Require(sceAjmInstanceCreate(context, 0, 0, &instance) == 0);
@@ -3260,6 +3281,7 @@ int main(int argc, char** argv) {
     TestOpusIntegerOutput(context);
     TestDecodeSingle(context);
     TestDecodeSplit(context);
+    TestMp3DecodePacketsWithinOutput(context);
     TestGaplessDecode(context);
     TestCodecInfo(context);
     TestGetInfo(context);

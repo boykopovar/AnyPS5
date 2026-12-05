@@ -225,6 +225,7 @@ enum class JobKind : std::uint32_t {
     Control = 6,
     SetResampleParameters = 7,
     GetResampleInfo = 8,
+    RunSingleFrame = 9,
 };
 
 struct JobHeader {
@@ -1138,10 +1139,15 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     std::uint32_t frames = 0;
     if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.mp3Channels, encoding, sampleBytes);
     while (consumed < input.size()) {
+        const bool progressed = frames != 0 || pcmOutputs.produced != 0;
+        if (progressed && pcmOutputs.Room() < sampleBytes) break;
         Mp3Frame frame{};
         std::array<std::uint8_t, 4> header{};
         const std::size_t headerBytes = std::min(header.size(), input.size() - consumed);
-        input.Copy(consumed, header.data(), headerBytes);
+        if (!input.TryCopy(consumed, header.data(), headerBytes)) {
+            if (!progressed) throw std::runtime_error("AJM job input is unreadable");
+            break;
+        }
         if (!ParseMp3Frame(header.data(), headerBytes, frame)) {
             result |= AJM_RESULT_INVALID_DATA;
             break;
@@ -1155,7 +1161,14 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             break;
         }
         frameBytes.resize(frame.bytes);
-        input.Copy(consumed, frameBytes.data(), frameBytes.size());
+        if (!input.TryCopy(consumed, frameBytes.data(), frameBytes.size())) {
+            if (!progressed) throw std::runtime_error("AJM job input is unreadable");
+            break;
+        }
+        if (pcmOutputs.produced != 0 && (instance.mp3Channels != frame.channels || instance.mp3SampleRate != frame.sampleRate)) break;
+        if (!instance.resampler.frames.empty() && instance.mp3Channels != frame.channels) {
+            NotImplemented_nid_no_patch("AJM MP3 channel change while the resampler still holds samples");
+        }
         packet->data = frameBytes.data();
         packet->size = static_cast<int>(frame.bytes);
         if (avcodec_send_packet(instance.mp3, packet.get()) < 0) {
@@ -1197,7 +1210,7 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
-        if ((job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
+        if ((job.console || job.kind == JobKind::RunSingleFrame) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
     if (consumed == input.size() && frames == 0 && pcmOutputs.produced == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
 
@@ -1990,6 +2003,7 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
         if (job.sideband && job.sidebandSize >= sizeof(SidebandResult) + sizeof(resample)) CopyBatchOut(static_cast<std::uint8_t*>(job.sideband) + sizeof(SidebandResult), &resample, sizeof(resample), "AJM job sideband is unwritable");
         break;
     }
+    case JobKind::RunSingleFrame:
     case JobKind::Run:
         if (!instance->initialized) {
             AJM_TRACE("[ajm] instance %u run before initialize\n", job.instance);
@@ -2406,9 +2420,9 @@ int APS5_VABI sceAjmBatchJobControl(AjmBatchInfo* info, uint32_t instance, uint6
     return CheckedAppend(info, header, inputs, {});
 }
 
-int AppendRun(AjmBatchInfo* info, std::uint32_t instance, std::uint64_t flags, const AjmBuffer* input_buffers, std::size_t input_buffers_num, const AjmBuffer* output_buffers, std::size_t output_buffers_num, void* sideband_output, std::size_t sideband_output_size, bool guestBufferLists) {
+int AppendRun(AjmBatchInfo* info, std::uint32_t instance, std::uint64_t flags, const AjmBuffer* input_buffers, std::size_t input_buffers_num, const AjmBuffer* output_buffers, std::size_t output_buffers_num, void* sideband_output, std::size_t sideband_output_size, bool guestBufferLists, JobKind kind = JobKind::Run) {
     if (input_buffers_num > 0xffu || output_buffers_num > 0xffu) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    auto header = MakeHeader(JobKind::Run, instance, sideband_output, sideband_output_size);
+    auto header = MakeHeader(kind, instance, sideband_output, sideband_output_size);
     header.flags = flags;
     header.inputCount = static_cast<std::uint32_t>(input_buffers_num);
     header.outputCount = static_cast<std::uint32_t>(output_buffers_num);
@@ -2491,7 +2505,9 @@ int APS5_VABI sceAjmBatchJobDecodeSplit(AjmBatchInfo* info, uint32_t instance, c
 }
 
 int APS5_VABI sceAjmBatchJobDecodeSingle(AjmBatchInfo* info, uint32_t instance, const void* bitstream_input, size_t bitstream_input_size, void* pcm_output, size_t pcm_output_size, void* result) {
-    return sceAjmBatchJobRun(info, instance, SIDEBAND_STREAM, bitstream_input, bitstream_input_size, pcm_output, pcm_output_size, result, sizeof(SidebandResult) + sizeof(SidebandStream));
+    const AjmBuffer input{const_cast<void*>(bitstream_input), bitstream_input_size};
+    const AjmBuffer output{pcm_output, pcm_output_size};
+    return AppendRun(info, instance, SIDEBAND_STREAM, &input, 1, &output, 1, result, sizeof(SidebandResult) + sizeof(SidebandStream), false, JobKind::RunSingleFrame);
 }
 
 int APS5_VABI sceAjmBatchJobGetGaplessDecode(AjmBatchInfo* info, uint32_t instance, void* result) {
