@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "unicode/ucnv.h"
 #include <cerrno>
 #include <cstddef>
@@ -28,7 +29,8 @@ bool CopyOutPreservingErrno(void* destination, const void* source, std::size_t b
 
 bool WritablePreservingErrno(void* destination, std::size_t bytes) {
     PreservedErrno guard;
-    return GuestWritable_nid_no_patch(destination, bytes);
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes);
 }
 
 }
