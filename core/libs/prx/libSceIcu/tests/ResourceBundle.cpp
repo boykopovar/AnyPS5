@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "uresimp.h"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -151,10 +152,75 @@ void CheckLocaleGetters() {
     }
 }
 
+void CheckCppBundleHasNext() {
+    using Query = std::int8_t (APS5_VABI*)(const void*);
+    static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle7hasNextEv_nid_postfix), Query>);
+    struct alignas(8) GuestIteration {
+        std::array<std::uint8_t, 188> prefix;
+        std::int32_t index;
+        std::int32_t size;
+        std::array<std::uint8_t, 4> tailPadding;
+    };
+    static_assert(sizeof(GuestIteration) == 200);
+    static_assert(offsetof(GuestIteration, index) == 188);
+    static_assert(offsetof(GuestIteration, size) == 192);
+    struct Object {
+        std::uintptr_t vtable;
+        const void* resource;
+        std::uintptr_t locale;
+    };
+    static_assert(offsetof(Object, resource) == 8);
+    const Query hasNext = _ZNK6icu_6814ResourceBundle7hasNextEv_nid_postfix;
+    GuestIteration guest{};
+    guest.prefix.fill(0xa5);
+    guest.tailPadding.fill(0x5a);
+    Object object{1, &guest, 1};
+    UResourceBundle native{};
+    NativeInit(&native);
+    for (const auto size : {-1, 0, 1, 2, 7, 64, 4096, INT32_MAX}) {
+        guest.size = size;
+        native.fSize = size;
+        for (const auto index : {INT32_MIN, -2, -1, 0, 1, 6, 63, 4094, 4095, INT32_MAX}) {
+            guest.index = index;
+            native.fIndex = index;
+            const auto before = guest;
+            const auto expected = NativeHasNext(&native);
+            errno = 73;
+            Require(hasNext(&object) == expected);
+            Require(errno == 73);
+            Require(guest.prefix == before.prefix && guest.index == before.index && guest.size == before.size &&
+                    guest.tailPadding == before.tailPadding);
+            Require(object.vtable == 1 && object.resource == &guest && object.locale == 1);
+        }
+    }
+    guest.index = -1;
+    guest.size = INT32_MIN;
+    RequireThrows([&] { hasNext(&object); });
+    object.resource = nullptr;
+    Require(hasNext(&object) == NativeHasNext(nullptr));
+    guest.index = 3;
+    guest.size = 5;
+    const auto* field = &guest;
+    const auto partialObject = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(&field) - 8);
+    Require(hasNext(partialObject) == 1);
+    const std::array<std::int32_t, 2> isolatedIteration{2, 4};
+    object.resource = reinterpret_cast<const void*>(
+        reinterpret_cast<std::uintptr_t>(isolatedIteration.data()) - offsetof(GuestIteration, index));
+    Require(hasNext(&object) == 1);
+    RequireThrows([&] { hasNext(nullptr); });
+    RequireThrows([&] { hasNext(reinterpret_cast<const void*>(std::uintptr_t{1})); });
+    RequireThrows([&] { hasNext(reinterpret_cast<const void*>(UINTPTR_MAX - 4)); });
+    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 100, UINTPTR_MAX - offsetof(GuestIteration, index)}) {
+        object.resource = reinterpret_cast<const void*>(address);
+        RequireThrows([&] { hasNext(&object); });
+    }
+}
+
 }
 
 void CheckIcuResourceBundle() {
     UresClose::Run();
     UresHasNext::Run();
     CheckLocaleGetters();
+    CheckCppBundleHasNext();
 }
