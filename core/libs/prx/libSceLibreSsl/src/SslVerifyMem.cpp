@@ -85,7 +85,7 @@ int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(LibreSslCtx* ctx, const void* 
         if (!copied) {
             free_nid_postfix(entry->data);
             free_nid_postfix(entry);
-            NotImplemented_nid_no_patch("SSL_CTX_load_verify_mem: unreadable buffer");
+            return 0;
         }
     }
     entry->next = data->head;

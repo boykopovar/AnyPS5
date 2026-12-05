@@ -62,6 +62,8 @@ void Run() {
     Require(SSL_CTX_load_verify_mem_nid_postfix(ctx, nullptr, 0) == 1, "an empty buffer is accepted");
     Require(SSL_CTX_load_verify_mem_nid_postfix(ctx, nullptr, 4) == 0, "a null buffer with a length fails");
     Require(SSL_CTX_load_verify_mem_nid_postfix(ctx, pem, -1) == 0, "a negative length fails");
+    Require(SSL_CTX_load_verify_mem_nid_postfix(ctx, reinterpret_cast<const void*>(0x10), 4) == 0, "an unreadable buffer fails");
+    Require(lookups->num == 1, "a failed load adds no lookup");
     RequireInvalidArgument([&] { SSL_CTX_load_verify_mem_nid_postfix(nullptr, pem, 4); }, "a null context throws");
     SSL_CTX_free_nid_postfix(ctx);
     Require(allocations == baseline, "the loaded buffers are released with the context");
