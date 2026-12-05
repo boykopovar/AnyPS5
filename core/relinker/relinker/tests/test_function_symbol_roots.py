@@ -373,6 +373,16 @@ def crossing_cases(relinker, work):
         assert run.returncode == 2 and "instruction crosses function boundary" in run.stderr, (target, run.returncode, run.stdout, run.stderr)
         assert not artifact.exists(), artifact
 
+    image = make_image("register", "unwind", extent=0x40, body=b"")
+    image[0x1200:0x1205] = b"\xe9" + struct.pack("<i", 0x123e - 0x1205)
+    image[0x1205:0x1238] = b"\x90" * (0x1238 - 0x1205)
+    image[0x1238:0x1241] = bytes.fromhex("f3 0f 6f 84 24 d0 64 d2 d3")
+    image[0x123e:0x123e + len(TLS_LOAD)] = TLS_LOAD
+    for target in COLLECTOR_TARGETS:
+        run, artifact = convert(relinker, work, "tls-branch-into-skipped", target, image, roots=False)
+        assert run.returncode == 2 and "instruction crosses function boundary" in run.stderr, (target, run.returncode, run.stdout, run.stderr)
+        assert not artifact.exists(), artifact
+
 
 def main():
     relinker = Path(sys.argv[1]).resolve()
