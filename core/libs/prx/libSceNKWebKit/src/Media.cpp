@@ -4,8 +4,10 @@
 #include "prx/libSceNKWebKit/src/MediaTypes.hpp"
 #include "prx/libSceNKWebKit/src/WtfStringAbi.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstddef>
@@ -19,6 +21,11 @@
 #include <vector>
 
 namespace {
+
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
 
 uint32_t greatestCommonDivisor(uint32_t a, uint32_t b) {
     while (b) {
@@ -285,9 +292,21 @@ bool loadTimeRanges(TimeRangeVector& vector, HostTimeRanges& host, const void* s
 bool storeTimeRanges(WebCore::PlatformTimeRanges* destination, const TimeRangeVector& previous, const HostTimeRanges& host) {
     TimeRangeVector vector{previous.m_buffer, host.capacity, static_cast<unsigned>(host.ranges.size())};
     if (!host.reallocated) {
-        return GuestWritable_nid_no_patch(destination, sizeof(vector))
-            && GuestWritable_nid_no_patch(previous.m_buffer, host.ranges.size() * sizeof(TimeRange))
-            && (host.ranges.empty() || GuestCopyOut_nid_no_patch(previous.m_buffer, host.ranges.data(), host.ranges.size() * sizeof(TimeRange)))
+        const std::size_t rangeBytes = host.ranges.size() * sizeof(TimeRange);
+        const SavedErrno savedErrno;
+        {
+            const GuestArena::HostWrite destinationWrite(destination, sizeof(vector));
+            if (!destinationWrite.Open() || !GuestWritable_nid_no_patch(destination, sizeof(vector))) {
+                return false;
+            }
+            if (rangeBytes > 0) {
+                const GuestArena::HostWrite bufferWrite(previous.m_buffer, rangeBytes);
+                if (!bufferWrite.Open() || !GuestWritable_nid_no_patch(previous.m_buffer, rangeBytes)) {
+                    return false;
+                }
+            }
+        }
+        return (rangeBytes == 0 || GuestCopyOut_nid_no_patch(previous.m_buffer, host.ranges.data(), rangeBytes))
             && storeTimeRangeVector(destination, vector);
     }
     vector.m_buffer = host.capacity ? static_cast<TimeRange*>(_ZN3WTF10fastMallocEm(host.capacity * sizeof(TimeRange))) : nullptr;
@@ -1057,9 +1076,19 @@ void APS5_VABI _ZN7WebCore18PlatformTimeRangesC1EON3WTF6VectorINS0_5RangeELm0ENS
         return;
     }
     TimeRangeVector moved;
-    if (!loadTimeRangeVector(moved, ranges) || !GuestWritable_nid_no_patch(ranges, sizeof(moved))
-        || !storeTimeRangeVector(self, moved) || !storeTimeRangeVector(ranges, TimeRangeVector{}))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    bool ok = false;
+    {
+        const SavedErrno savedErrno;
+        if (loadTimeRangeVector(moved, ranges)) {
+            bool rangesWritable = false;
+            {
+                const GuestArena::HostWrite rangesWrite(ranges, sizeof(moved));
+                rangesWritable = rangesWrite.Open() && GuestWritable_nid_no_patch(ranges, sizeof(moved));
+            }
+            ok = rangesWritable && storeTimeRangeVector(self, moved) && storeTimeRangeVector(ranges, TimeRangeVector{});
+        }
+    }
+    if (!ok) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
 void APS5_VABI _ZN7WebCore18PlatformTimeRangesC2EON3WTF6VectorINS0_5RangeELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(WebCore::PlatformTimeRanges* self, WebCore::PlatformTimeRanges::VectorRange* ranges) {

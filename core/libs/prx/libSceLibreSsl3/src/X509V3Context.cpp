@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <cstddef>
@@ -33,7 +34,8 @@ private:
 
 void EnsureWritablePreservingErrno(void* guest, std::size_t size, const char* caller) {
     PreservedErrno guard;
-    if (!GuestWritable_nid_no_patch(guest, size))
+    const GuestArena::HostWrite write(guest, size);
+    if (!write.Open() || !GuestWritable_nid_no_patch(guest, size))
         NotImplemented_nid_no_patch(caller);
 }
 

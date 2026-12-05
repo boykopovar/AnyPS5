@@ -286,10 +286,6 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
                 flags.sequenceParameterSetPresentFlag = 1;
                 auto [id, sps] = ParseSps(bits);
                 sps.bytes = bytes;
-                if (state.sps[id]) {
-                    if (!state.sps[id]->unsupported.empty()) sps.unsupported = state.sps[id]->unsupported;
-                    if (state.sps[id]->bytes != bytes) sps.unsupported = "H.264 SPS replacement metadata is unsupported until decoder recreation";
-                }
                 state.sps[id] = std::move(sps);
             } else if (type == 8) {
                 flags.pictureParameterSetPresentFlag = 1;
@@ -332,8 +328,10 @@ Metadata Parse_nid_no_patch(State& state, std::span<const std::uint8_t> annexB) 
         if (metadata.unsupported.empty()) metadata.unsupported = "H.264 access unit carries no picture";
         return metadata;
     }
-    if (first->idr || !state.activeSps) state.activeSps = first->sps;
-    else if (*state.activeSps != first->sps && metadata.unsupported.empty()) metadata.unsupported = "H.264 sequence parameter set changed without an IDR picture";
+    if (!state.activeSps || state.activeSps->first != first->sps || state.activeSps->second != selected->bytes) {
+        if (first->idr || !state.activeSps) state.activeSps.emplace(first->sps, std::move(selected->bytes));
+        else if (metadata.unsupported.empty()) metadata.unsupported = "H.264 sequence parameter set changed without an IDR picture";
+    }
     auto& info = metadata.info;
     info = selected->info;
     if (!selected->unsupported.empty() && metadata.unsupported.empty()) metadata.unsupported = selected->unsupported;
