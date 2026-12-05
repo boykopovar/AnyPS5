@@ -36,6 +36,18 @@ class EntryTests(unittest.TestCase):
         self.assertEqual([(e.file, e.line, e.section) for e in found], [(DEBT, 5, "Silent stubs"), (DEBT, 9, "Functional")])
         self.assertIn("a sub-item", found[1].text)
 
+    def test_report_applies_pending_fragments(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {
+                "docs/dev/TechnicalDebt.md": "# Project technical debt\n",
+                "docs/dev/debt/libc.md": "# libc technical debt\n\n### Silent stubs\n\n- [sceOld](../../../core/libs/prx/libc/Export.cpp) (libc) - old\n",
+                "docs/dev/debt/changes/my-branch.md": "# libc\n\n## add Silent stubs\n\n- [sceNew](../../../core/libs/prx/libc/Export.cpp) (libc) - new\n\n## remove [sceOld]\n",
+            })
+            names = [name for row in debt_report.report(root) for name in row["names"]]
+        self.assertIn("sceNew", names)
+        self.assertNotIn("sceOld", names)
+
     def test_names_come_from_link_subjects_and_lowercase_ticked_identifiers(self):
         text = f"- [sceA, sceB and `sceC`]({LINK}) - `fchmodat` returns `ENOSPC` on `std::string`"
         self.assertEqual(debt_report.subjects(text), ["sceA", "sceB", "sceC"])
@@ -221,6 +233,49 @@ class ReportTests(unittest.TestCase):
                     debt_report.main(["--json"])
             self.assertEqual(failure.exception.code, 2)
             self.assertIn(str(source), errors.getvalue())
+
+    def test_invalid_utf8_debt_document_targeted_by_a_fragment_gets_a_path_qualified_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {**self.FILES, "docs/dev/debt/changes/my-branch.md": "# libc\n\n## add Silent stubs\n\n- [sceNew](../../../core/libs/prx/libc/Export.cpp) (libc) - new\n"})
+            source = root / "docs/dev/debt/libc.md"
+            source.write_bytes(b"# libc technical debt \xff\n")
+            with mock.patch.object(debt_report, "ROOT", root), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    debt_report.main(["--json"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(str(source), errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_invalid_utf8_pending_fragment_gets_a_path_qualified_error(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, self.FILES)
+            fragment = root / "docs/dev/debt/changes/my-branch.md"
+            fragment.parent.mkdir(parents=True, exist_ok=True)
+            fragment.write_bytes(b"# libc\n\n## add Silent stubs \xff\n")
+            with mock.patch.object(debt_report, "ROOT", root), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    debt_report.main(["--json"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(str(fragment), errors.getvalue())
+            self.assertNotIn("Traceback", errors.getvalue())
+
+    def test_identical_invalid_debt_documents_name_the_one_a_fragment_targets(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            write(root, {**self.FILES, "docs/dev/debt/changes/my-branch.md": "# libc\n\n## add Silent stubs\n\n- [sceNew](../../../core/libs/prx/libc/Export.cpp) (libc) - new\n"})
+            invalid = b"# technical debt \xff\n"
+            other = root / "docs/dev/debt/libAudio.md"
+            other.write_bytes(invalid)
+            source = root / "docs/dev/debt/libc.md"
+            source.write_bytes(invalid)
+            with mock.patch.object(debt_report, "ROOT", root), contextlib.redirect_stderr(io.StringIO()) as errors:
+                with self.assertRaises(SystemExit) as failure:
+                    debt_report.main(["--json"])
+            self.assertEqual(failure.exception.code, 2)
+            self.assertIn(str(source), errors.getvalue())
+            self.assertNotIn(str(other), errors.getvalue())
 
     def test_unknown_debt_file_is_a_usage_error(self):
         with contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as raised:
