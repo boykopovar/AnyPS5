@@ -1,9 +1,14 @@
 #include "prx/libSceSaveData.native/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -14,6 +19,15 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static constexpr int SaveDataErrorParameter = -2137063424;
 
@@ -390,6 +404,124 @@ static void UnsetParamsReportDirectoryTime() {
     SetHostZone(inherited == nullptr ? nullptr : previous.c_str());
 }
 
+static std::uintptr_t g_hostWriteExpected = 0;
+static std::size_t g_hostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t) {
+    if (address == g_hostWriteExpected) {
+        ++g_hostWriteHits;
+    }
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+struct GuardedPage {
+    void* data = nullptr;
+    std::size_t size = 0;
+
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        data = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        data = mapped == MAP_FAILED ? nullptr : mapped;
+#endif
+    }
+
+    ~GuardedPage() {
+        if (!data) return;
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, size);
+#endif
+    }
+
+    bool SetReadOnly() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        return VirtualProtect(data, size, PAGE_READONLY, &oldProtect) != 0;
+#else
+        return mprotect(data, size, PROT_READ) == 0;
+#endif
+    }
+
+    bool SetReadWrite() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        return VirtualProtect(data, size, PAGE_READWRITE, &oldProtect) != 0;
+#else
+        return mprotect(data, size, PROT_READ | PROT_WRITE) == 0;
+#endif
+    }
+};
+
+static void CheckHostWriteGuards() {
+    GuardedPage resultPage;
+    GuardedPage outPage;
+    Require(resultPage.data != nullptr && outPage.data != nullptr, "page allocation failed");
+
+    auto* result = static_cast<SaveDataDirNameSearchResult*>(resultPage.data);
+    auto* dirNames = static_cast<SceSaveDataDirName*>(outPage.data);
+    auto* params = reinterpret_cast<SaveDataParam*>(static_cast<std::uint8_t*>(outPage.data) + 128);
+    auto* infos = reinterpret_cast<SaveDataSearchInfo*>(static_cast<std::uint8_t*>(outPage.data) + 1600);
+
+    SceSaveDataDirName pattern{};
+    std::snprintf(pattern.data, sizeof(pattern.data), "STAMP_A");
+    SaveDataDirNameSearchCond cond{};
+    cond.user_id = 1;
+    cond.dir_name = &pattern;
+
+    *result = {};
+    result->dir_names = dirNames;
+    result->dir_names_num = 1;
+    result->params = params;
+    result->infos = infos;
+
+    {
+        ScopedHostWriteHook hook;
+        g_hostWriteExpected = reinterpret_cast<std::uintptr_t>(result);
+        g_hostWriteHits = 0;
+        errno = EINVAL;
+        Require(sceSaveDataDirNameSearch(&cond, result) == 0 && result->set_num == 1, "search failed on writable page");
+        Require(g_hostWriteHits >= 1, "search did not open HostWrite on result");
+        Require(errno == EINVAL, "search clobbered errno");
+
+        Require(resultPage.SetReadOnly(), "SetReadOnly failed");
+        g_hostWriteHits = 0;
+        errno = EINVAL;
+        Require(sceSaveDataDirNameSearch(&cond, result) == SaveDataErrorParameter, "search accepted read-only result");
+        Require(g_hostWriteHits >= 1, "search read-only path did not open HostWrite");
+        Require(errno == EINVAL, "search read-only path clobbered errno");
+    }
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        Require(resultPage.SetReadWrite(), "SetReadWrite failed");
+        result->set_num = 0;
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(resultPage.data, resultPage.size);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(outPage.data, outPage.size);
+        errno = EINVAL;
+        Require(sceSaveDataDirNameSearch(&cond, result) == 0 && result->set_num == 1, "search failed on write-watched pages");
+        Require(errno == EINVAL, "search clobbered errno on write-watched pages");
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(outPage.data, outPage.size);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(resultPage.data, resultPage.size);
+    }
+#endif
+}
+
 int main() {
     const auto previous = std::filesystem::current_path();
     const auto root = std::filesystem::temp_directory_path() /
@@ -407,6 +539,7 @@ int main() {
         UnsetParamsReportDirectoryTime();
         CheckNullArguments();
         CheckUnmappedArguments();
+        CheckHostWriteGuards();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         status = 1;

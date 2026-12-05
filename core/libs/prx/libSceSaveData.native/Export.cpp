@@ -1096,7 +1096,24 @@ struct SearchTrace {
     std::uint32_t set_num = 0;
 };
 
+struct SavedErrnoGuard {
+    int value = errno;
+    ~SavedErrnoGuard() { errno = value; }
+};
+
+static bool GuestWritableGuarded(void* destination, std::size_t bytes) {
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(destination, bytes);
+        writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    errno = savedErrno;
+    return writable;
+}
+
 static int dirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameSearchResult* result, SearchTrace* trace) {
+    SavedErrnoGuard savedErrno;
     if (cond == nullptr || result == nullptr) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
@@ -1106,7 +1123,7 @@ static int dirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameS
     }
     SaveDataDirNameSearchResult localResult{};
     if (!GuestCopyIn_nid_no_patch(&localResult, result, sizeof(localResult)) ||
-        !GuestWritable_nid_no_patch(result, sizeof(localResult))) {
+        !GuestWritableGuarded(result, sizeof(localResult))) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
     if (trace != nullptr) {
@@ -1187,13 +1204,13 @@ static int dirNameSearch(const SaveDataDirNameSearchCond* cond, SaveDataDirNameS
     }
     const std::uint32_t set = localResult.dir_names == nullptr ? 0 : static_cast<std::uint32_t>(std::min<std::size_t>(localResult.dir_names_num, matches.size()));
     if (set != 0) {
-        if (!GuestWritable_nid_no_patch(localResult.dir_names, sizeof(SceSaveDataDirName) * set)) {
+        if (!GuestWritableGuarded(localResult.dir_names, sizeof(SceSaveDataDirName) * set)) {
             return SAVE_DATA_ERROR_PARAMETER;
         }
-        if (localResult.params != nullptr && !GuestWritable_nid_no_patch(localResult.params, sizeof(SaveDataParam) * set)) {
+        if (localResult.params != nullptr && !GuestWritableGuarded(localResult.params, sizeof(SaveDataParam) * set)) {
             return SAVE_DATA_ERROR_PARAMETER;
         }
-        if (localResult.infos != nullptr && !GuestWritable_nid_no_patch(localResult.infos, sizeof(SaveDataSearchInfo) * set)) {
+        if (localResult.infos != nullptr && !GuestWritableGuarded(localResult.infos, sizeof(SaveDataSearchInfo) * set)) {
             return SAVE_DATA_ERROR_PARAMETER;
         }
     }
@@ -1839,7 +1856,7 @@ static int setupSaveDataMemory2(const SaveDataMemorySetup2* setup_param, SaveDat
     if (localParam.memory_size == 0 || localParam.memory_size > MEM_MAX_SIZE) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
-    if (result != nullptr && !GuestWritable_nid_no_patch(result, sizeof(*result))) {
+    if (result != nullptr && !GuestWritableGuarded(result, sizeof(*result))) {
         return SAVE_DATA_ERROR_PARAMETER;
     }
     const bool needParam = (localParam.init_param != nullptr && (localParam.option & 1u) != 0);
