@@ -225,11 +225,12 @@ bool RunPrebuildFixture(const std::filesystem::path& self) {
 }
 
 int WarmedRootTests(const char* self) {
-    const OwnCacheRoot shared;
+    SetEnvironment("ANYPS5_NO_SHADER_CACHE", "1");
     {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
     }
+    const OwnCacheRoot shared;
     SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
     SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0");
     SetEnvironment("APS5_PIPELINE_JOURNAL_WAIT", "1");
