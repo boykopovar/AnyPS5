@@ -1,4 +1,8 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -440,6 +444,70 @@ void LenientChunks() {
     Require(std::memcmp(wide.data(), units.data(), capacity * 2) == 0 && wide[capacity] == 0x5555, "lenient chunked overflow prefix");
 }
 
+std::uintptr_t g_expectedErrorAddress = 0;
+std::size_t g_expectedErrorBytes = 0;
+std::size_t g_errorHostWriteHits = 0;
+std::uintptr_t g_expectedLengthAddress = 0;
+std::size_t g_expectedLengthBytes = 0;
+std::size_t g_lengthHostWriteHits = 0;
+
+void LenientHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedErrorAddress && bytes == g_expectedErrorBytes) ++g_errorHostWriteHits;
+    if (address == g_expectedLengthAddress && bytes == g_expectedLengthBytes) ++g_lengthHostWriteHits;
+}
+
+void LenientHostWriteGuard() {
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    void* mapping = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(mapping != nullptr, "allocate lenient host write page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED, "allocate lenient host write page");
+#endif
+    auto* base = static_cast<char*>(mapping);
+    auto* error = reinterpret_cast<std::int32_t*>(base);
+    auto* length = reinterpret_cast<std::int32_t*>(base + 64);
+    auto* destination = reinterpret_cast<char16_t*>(base + 128);
+    *error = 0;
+    *length = 0;
+    g_expectedErrorAddress = reinterpret_cast<std::uintptr_t>(error);
+    g_expectedErrorBytes = sizeof(*error);
+    g_errorHostWriteHits = 0;
+    g_expectedLengthAddress = reinterpret_cast<std::uintptr_t>(length);
+    g_expectedLengthBytes = sizeof(*length);
+    g_lengthHostWriteHits = 0;
+    auto* unmappedDestination = reinterpret_cast<char16_t*>(static_cast<std::uintptr_t>(0x10));
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&LenientHostWriteHook);
+    const bool threw = Throws([&] {
+        u_strFromUTF8Lenient_nid_postfix(unmappedDestination, 8, length, "a", 1, error);
+    });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(threw, "unmapped destination throws after HostWrite guards");
+    Require(g_errorHostWriteHits == 1, "u_strFromUTF8Lenient enters HostWrite for error before GuestWritable");
+    Require(g_lengthHostWriteHits == 1, "u_strFromUTF8Lenient enters HostWrite for length before GuestWritable");
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            *error = 0;
+            *length = 0;
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+            Require(u_strFromUTF8Lenient_nid_postfix(destination, 8, length, "a", 1, error) == destination, "tracked arena page passes HostWrite check");
+            Require(*error == 0 && *length == 1 && destination[0] == u'a' && destination[1] == 0, "tracked arena page writes output");
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapping, pageSize);
+    }
+    munmap(mapping, pageSize);
+#else
+    VirtualFree(mapping, 0, MEM_RELEASE);
+#endif
+}
+
 } // namespace
 
 int main() {
@@ -453,4 +521,5 @@ int main() {
     LenientGuestPointers();
     LenientPageBoundaries();
     LenientChunks();
+    LenientHostWriteGuard();
 }

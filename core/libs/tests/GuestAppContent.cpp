@@ -145,7 +145,9 @@ int main() {
     Require(sceAppContentDownloadDataGetBlockSize(nullptr, &blockSize) == ErrorParameter);
     Require(sceAppContentDownloadDataGetBlockSize(&download, nullptr) == ErrorParameter);
     Require(blockSize == 12345);
-    Require(reachesService([&] { sceAppContentDownloadDataGetBlockSize(&download, &blockSize); }));
+    blockSize = 0;
+    Require(sceAppContentDownloadDataGetBlockSize(&download, &blockSize) == 0);
+    Require(blockSize > 0);
     std::uint32_t region = 0;
     Require(sceAppContentGetRegion(nullptr) == ErrorParameter);
     Require(reachesService([&] { sceAppContentGetRegion(&region); }));
