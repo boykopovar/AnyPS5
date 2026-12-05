@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -272,26 +273,31 @@ void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::Pipe
                          const std::vector<GraphicsBuild>& graphics,
                          const std::map<RecordedRequestKey, TranslatedRequest>& translations) {
     if (recipes.empty() && graphics.empty()) return;
-    std::set<std::pair<PipelineInputId, ShaderStage>> storedRequests;
+    std::set<RecordedRequestKey> storedRequests;
     std::set<std::pair<PipelineInputId, ComputeKey>> storedRecipes;
-    std::set<PipelineInputId> storedGraphics;
+    std::set<std::pair<PipelineInputId, std::vector<std::byte>>> storedGraphics;
     const auto sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
     for (const auto& record : existing.requests) {
-        if (record.sourceVersion == sourceVersion) storedRequests.emplace(record.id, record.stage);
+        if (record.sourceVersion == sourceVersion) storedRequests.emplace(record.id, record.stage, record.output);
     }
     for (const auto& record : existing.compute) storedRecipes.emplace(record.id, ComputeKey{record.output, record.pushConstants});
-    for (const auto& record : existing.graphics) storedGraphics.insert(record.id);
+    for (const auto& record : existing.graphics) storedGraphics.emplace(record.id, record.recipe);
     if (existing.validBytes != existing.bytes) std::filesystem::resize_file(path, existing.validBytes);
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the target pipeline input store");
     try {
+        const auto limit = std::min(Graphics::PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
+                                    std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+        auto bytes = existing.validBytes;
         const auto write = [&](const std::vector<std::byte>& record) {
+            if (bytes > limit || record.size() > limit - bytes) throw std::runtime_error("the target pipeline input store reached its size limit");
             out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
             if (!out) throw std::runtime_error("could not append to the target pipeline input store");
+            bytes += record.size();
         };
         if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader());
         const auto writeRequest = [&](const PipelineInputRequest& source, PipelineIdentity identity) {
-            if (!storedRequests.emplace(source.id, source.stage).second) return;
+            if (!storedRequests.emplace(source.id, source.stage, identity).second) return;
             auto request = LoadRequest(sourcePath, source);
             request.output = identity;
             request.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion;
@@ -324,7 +330,7 @@ void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::Pipe
                 recipe.stages[index].identity = {};
             }
             input.id = Graphics::GraphicsPipelineInputId(input.stages, Graphics::EncodeGraphicsPipelineRecipe(recipe));
-            if (storedGraphics.insert(input.id).second) write(Graphics::EncodePipelineInputGraphics(input));
+            if (storedGraphics.emplace(input.id, input.recipe).second) write(Graphics::EncodePipelineInputGraphics(input));
         }
         out.close();
         if (!out) throw std::runtime_error("could not close the target pipeline input store after appending");

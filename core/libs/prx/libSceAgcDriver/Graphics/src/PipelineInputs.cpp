@@ -362,6 +362,8 @@ struct Scan {
     std::uint64_t validBytes = 0;
 };
 
+constexpr std::uint64_t MaxEncodedRecordBytes = std::uint64_t{128} << 20u;
+
 Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::function<void(const ScannedRecord&)>& visit, bool singleRecord = false) {
     Scan scan;
     std::error_code error;
@@ -403,6 +405,7 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         RecordHeader record{};
         in.read(reinterpret_cast<char*>(&record), sizeof(record));
         if (in.gcount() != sizeof(record)) throw std::runtime_error("cannot read a pipeline input record header");
+        if (record.payloadBytes > MaxEncodedRecordBytes) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (record.payloadBytes > scan.size - payloadOffset ||
             record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -582,6 +585,7 @@ std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::ui
     std::vector<std::byte> payload;
     for (const auto& [tag, bytes] : fields) {
         const auto encoded = field(static_cast<PipelineInputField>(tag), bytes);
+        if (encoded.size() > MaxEncodedRecordBytes - payload.size()) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
         payload.insert(payload.end(), encoded.begin(), encoded.end());
     }
     Bytes record;
@@ -662,9 +666,9 @@ std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& 
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest, PipelineInputReadMode mode) {
     PipelineInputsContents contents;
-    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t, ShaderRecompiler::PipelineIdentity>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
-    std::set<PipelineInputId> seenGraphics;
+    std::set<std::pair<PipelineInputId, std::vector<std::byte>>> seenGraphics;
     std::size_t retainedRequestBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
     const auto badRecord = [&](const std::string& reason) {
@@ -699,7 +703,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 request.sourceVersion = build.Raw<std::uint64_t>();
                 if (!build.Done()) return badRecord("unreadable: malformed build");
                 if (PipelineRequestInputId(request) != id) return badRecord("unreadable: input id mismatch");
-                if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
+                if (!seenRequests.emplace(id, request.stage, request.sourceVersion, request.output).second) return skipped("duplicate: record held twice");
                 if (visitRequest) return visitRequest(request);
                 if (mode == PipelineInputReadMode::Metadata) {
                     request.recordOffset = record.offset;
@@ -741,8 +745,8 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 for (auto& stage : decoded.stages) stage.identity = {};
                 if (GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(decoded)) != id)
                     return badRecord("unreadable: graphics input id mismatch");
-                if (!seenGraphics.insert(id).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
+                if (!seenGraphics.emplace(id, graphics.recipe).second) return skipped("duplicate: record held twice");
                 contents.graphics.push_back(std::move(graphics));
             }
         });
