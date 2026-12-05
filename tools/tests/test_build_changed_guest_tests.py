@@ -965,22 +965,38 @@ class NinjaBuildTimings(unittest.TestCase):
                             + b"99\t0\t123\tbackwards.obj\tc\n" + b"0\t99000\t123\tpartial.obj\td")
             output = io.StringIO()
             with contextlib.redirect_stdout(output):
-                build_changed_guest_tests.report_libs_ninja_steps(build, previous)
+                build_changed_guest_tests.report_ninja_steps(build, previous, "libs")
             self.assertEqual(output.getvalue().splitlines(),
                              [f"[ci-timing] libs Ninja step: {i} ms 'step {i}.obj'" for i in range(11, 1, -1)])
 
-    def test_failed_libs_build_still_reports_completed_commands(self):
+    def test_each_build_phase_reports_its_own_completed_commands_after_failure(self):
         with tempfile.TemporaryDirectory() as directory:
             build = Path(directory)
-            def fail_build(cmd, **kwargs):
-                (build / ".ninja_log").write_bytes(b"# ninja log v5\n3\t15\t23\tcompleted.obj\tab\n")
-                raise subprocess.CalledProcessError(7, cmd)
-            output = io.StringIO()
-            with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=fail_build), \
-                    contextlib.redirect_stdout(output), self.assertRaises(subprocess.CalledProcessError) as error:
-                build_changed_guest_tests.run(build, [], {})
-            self.assertEqual(error.exception.returncode, 7)
-            self.assertIn("[ci-timing] libs Ninja step: 12 ms 'completed.obj'", output.getvalue())
+            log = build / ".ninja_log"
+            phases = {"libs": "libs", "selected": "selected test targets", "additional": "additional test owners"}
+            for failing in phases:
+                with self.subTest(failing=failing):
+                    log.write_bytes(b"# ninja log v5\n1\t9000\t23\tprepass.obj\tff\n")
+                    expected = []
+
+                    def execute(command, **_):
+                        self.assertEqual(command[0], "cmake")
+                        target = command[-1]
+                        with log.open("ab") as stream:
+                            stream.write(f"3\t15\t23\t{target}.obj\t{len(expected):x}\n".encode())
+                        expected.append(f"[ci-timing] {phases[target]} Ninja step: 12 ms '{target}.obj'")
+                        if target == failing:
+                            raise subprocess.CalledProcessError(7, command)
+
+                    output = io.StringIO()
+                    with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), \
+                            mock.patch.object(build_changed_guest_tests, "ctest_resolutions", return_value={"test": ("selected", 1)}), \
+                            mock.patch.object(build_changed_guest_tests, "scheduled_test_owners", return_value={"additional"}), \
+                            contextlib.redirect_stdout(output), self.assertRaises(subprocess.CalledProcessError) as error:
+                        build_changed_guest_tests.run(build, ["selected"], {})
+                    self.assertEqual(error.exception.returncode, 7)
+                    self.assertEqual(error.exception.cmd[-1], failing)
+                    self.assertEqual([line for line in output.getvalue().splitlines() if "Ninja step:" in line], expected)
 
 
 if __name__ == "__main__":

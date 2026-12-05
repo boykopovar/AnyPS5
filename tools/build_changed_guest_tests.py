@@ -1,5 +1,6 @@
 import argparse
 from collections import Counter, defaultdict
+from heapq import nlargest
 import json
 import os
 from pathlib import Path
@@ -52,14 +53,16 @@ def ninja_log_entries(build_dir):
     return None
 
 
-def report_libs_ninja_steps(build_dir, previous):
+def report_ninja_steps(build_dir, previous, phase):
     if previous is None:
         return
     current = ninja_log_entries(build_dir)
     if current is None:
         return
     steps = {}
-    for line in current - previous:
+    for line, count in current.items():
+        if count <= previous.get(line, 0):
+            continue
         match = re.fullmatch(rb"(\d{1,10})\t(\d{1,10})\t-?\d+\t([^\t\r\n]+)\t([0-9a-fA-F]+)\r?\n", line)
         if not match:
             continue
@@ -67,17 +70,18 @@ def report_libs_ninja_steps(build_dir, previous):
         elapsed = int(end) - int(start)
         if elapsed >= 0:
             steps.setdefault((start, end, command_hash), (elapsed, output))
-    for elapsed, output in sorted(steps.values(), reverse=True)[:10]:
+    for elapsed, output in nlargest(10, steps.values()):
         name = output.decode("utf-8", errors="backslashreplace")
-        print(f"[ci-timing] libs Ninja step: {elapsed} ms {name!a}", flush=True)
+        print(f"[ci-timing] {phase} Ninja step: {elapsed} ms {name!a}", flush=True)
 
 
-def build_libs(build_dir):
+def build_targets(build_dir, batches, phase):
     previous = ninja_log_entries(build_dir)
     try:
-        subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", "libs"], check=True)
+        for batch in batches:
+            subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
     finally:
-        report_libs_ninja_steps(build_dir, previous)
+        report_ninja_steps(build_dir, previous, phase)
 
 
 def reaches_libs(changed):
@@ -283,7 +287,7 @@ def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), 
     total = time.perf_counter()
     started = time.perf_counter()
     try:
-        build_libs(build_dir)
+        build_targets(build_dir, [("libs",)], "libs")
     finally:
         phase_report("build libs", started)
     indices = set()
@@ -296,8 +300,7 @@ def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), 
         batches = list(chunks(selected))
         started = time.perf_counter()
         try:
-            for batch in batches:
-                subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
+            build_targets(build_dir, batches, "selected test targets")
         finally:
             phase_report("build selected test targets", started, f"{len(selected)} targets in {len(batches)} batches")
         started = time.perf_counter()
@@ -319,8 +322,7 @@ def run(build_dir, selected, targets_by_name, output_log=None, script_tests=(), 
             batches = list(chunks(sorted(additional, key=str.casefold)))
             started = time.perf_counter()
             try:
-                for batch in batches:
-                    subprocess.run(["cmake", "--build", str(build_dir), "--parallel", "3", "--target", *batch], check=True)
+                build_targets(build_dir, batches, "additional test owners")
             finally:
                 phase_report("build additional test owners", started, f"{len(additional)} targets in {len(batches)} batches")
         report_compiler_cache()
