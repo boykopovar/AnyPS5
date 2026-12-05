@@ -134,11 +134,49 @@ class AccessTests(unittest.TestCase):
             "int APS5_VABI sceExampleIn(const Info* info) { Info copy{};\n"
             "  if (!GuestCopyIn_nid_no_patch(&copy, info, sizeof(copy))) return 14; return copy.size; }\n"
             "int APS5_VABI sceExamplePath(const char* path) { std::string s; return CopyGuestPath_nid_no_patch(path, s); }\n"
+            "int APS5_VABI sceExampleMember(Info* info) { const int v = 1; return WriteGuest(&info->size, v); }\n"
+            "int APS5_VABI sceExampleMembers(Info* info) { int values[2]{}; return WriteGuestBytes(info->values, values, sizeof(values)); }\n"
+            "int APS5_VABI sceExampleRead(const Info* info) { Info copy{}; return ReadGuest(info, copy); }\n"
+            "int APS5_VABI sceExampleReadBytes(const Info* info) { Info copy{}; return ReadGuestBytes(&copy, info, sizeof(copy)); }\n"
+            "int APS5_VABI sceExampleElement(int** table) { const int v = 1; return WriteGuest(&table[0], v); }\n"
             "int APS5_VABI sceExampleCallback(void (*callback)(int), int value) { callback(value); return value * 2; }\n"
             "int APS5_VABI sceExampleReference(Info& info) { info.size = 1; return 0; }\n"
             "int APS5_VABI sceExampleNull(void* out) { return out == nullptr ? 22 : 0; }\n"
         )
         self.assertEqual(findings(source), [])
+
+    def test_addressed_members_in_conditional_branches_are_not_reported(self):
+        source = (
+            "int APS5_VABI sceExampleBranches(Info* out, bool flag) { const int v = 1;\n"
+            "  return GuestCopyOut_nid_no_patch(flag ? &out->a : &out->b, &v, sizeof(v)); }\n"
+        )
+        self.assertEqual(findings(source), [])
+
+    def test_a_dereference_used_to_compute_a_safe_wrapper_argument_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"
+            "int APS5_VABI sceExampleRead(int** table) { int v = 0; return ReadGuest(v, *table); }\n"
+            "int APS5_VABI sceExampleWriteElement(int** table) { const int v = 1; return WriteGuest(table[0], v); }\n"
+            "int APS5_VABI sceExampleReadElement(int** table) { int v = 0; return ReadGuest(v, table[0]); }\n"
+            "int APS5_VABI sceExampleNestedElement(int** table) { const int v = 1; return WriteGuest(&table[table[0][0]], v); }\n"
+            "int APS5_VABI sceExampleMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size + 1); }\n"
+            "int APS5_VABI sceExampleDirectMemberValue(Info* info) { int local = 0; return WriteGuest(&local, info->size); }\n"
+            "int APS5_VABI sceExampleStringLength(const char* path) { std::size_t local = 0; return WriteGuest(&local, std::strlen(path)); }\n"
+            "int APS5_VABI sceExampleConditionalMember(Info* info) { const int v = 1; return GuestCopyOut_nid_no_patch(info->flag ? &info->a : &info->b, &v, sizeof(v)); }\n"
+            "int APS5_VABI sceExampleConditionalIndex(int** table, bool flag) { const int v = 1; return GuestCopyOut_nid_no_patch(flag ? &table[table[0][0]] : &table[1], &v, sizeof(v)); }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleWrite", "table", ["dereference"]),
+            ("sceExampleRead", "table", ["dereference"]),
+            ("sceExampleWriteElement", "table", ["index"]),
+            ("sceExampleReadElement", "table", ["index"]),
+            ("sceExampleNestedElement", "table", ["index"]),
+            ("sceExampleMemberValue", "info", ["member"]),
+            ("sceExampleDirectMemberValue", "info", ["member"]),
+            ("sceExampleStringLength", "path", ["library call"]),
+            ("sceExampleConditionalMember", "info", ["member"]),
+            ("sceExampleConditionalIndex", "table", ["index"]),
+        ])
 
     def test_qualified_members_named_like_the_parameter_are_not_reported(self):
         source = (
