@@ -18,6 +18,7 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 
 namespace AgcDriver::Graphics {
 
@@ -103,14 +104,16 @@ void reportFailure(const char* detail) {
 }
 
 void writeComputeInput(const PipelineInputRequest& request, const PipelineInputCompute& compute) {
+    using RequestKey = std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>;
+    using ComputeKey = std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>;
     struct Index {
-        std::set<PipelineInputId> requests;
-        std::set<PipelineInputId> compute;
+        std::set<RequestKey> requests;
+        std::set<ComputeKey> compute;
         std::optional<std::filesystem::file_time_type> stamp;
         std::uint64_t size = 0;
         std::uint64_t validBytes = 0;
     };
-    static Index index;
+    static Index& index = *new Index;
     static const auto maxBytes = std::min(PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
         std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
     const auto path = PipelineInputsPath();
@@ -120,7 +123,7 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
     if (index.size != size || index.stamp != stamp) {
         Index current;
         const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
-            current.requests.insert(entry.id);
+            current.requests.emplace(entry.id, entry.stage, entry.sourceVersion);
         });
         if (previous.present && !previous.headerValid && !previous.repairableHeader) {
             throw std::runtime_error("could not read a compatible pipeline input store");
@@ -128,15 +131,17 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
         if (previous.recordErrors) {
             throw std::runtime_error("the pipeline input store contains incompatible or malformed records");
         }
-        for (const auto& entry : previous.compute) current.compute.insert(entry.id);
+        for (const auto& entry : previous.compute) current.compute.emplace(entry.id, entry.output, entry.pushConstants);
         current.size = size;
         current.validBytes = previous.validBytes;
         current.stamp = stamp;
         index = std::move(current);
     }
 
-    const bool addRequest = !index.requests.contains(request.id);
-    const bool addCompute = !index.compute.contains(compute.id);
+    const RequestKey requestKey{request.id, request.stage, request.sourceVersion};
+    const ComputeKey computeKey{compute.id, compute.output, compute.pushConstants};
+    const bool addRequest = !index.requests.contains(requestKey);
+    const bool addCompute = !index.compute.contains(computeKey);
     if (!addRequest && !addCompute) return;
     const auto header = index.validBytes == 0 ? EncodePipelineInputsHeader() : std::vector<std::byte>{};
     const auto requestBytes = addRequest ? EncodePipelineInputRequest(request) : std::vector<std::byte>{};
@@ -158,8 +163,8 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
     index.validBytes += bytesToWrite;
     index.size = index.validBytes;
     index.stamp = std::filesystem::last_write_time(path);
-    if (addRequest) index.requests.insert(request.id);
-    if (addCompute) index.compute.insert(compute.id);
+    if (addRequest) index.requests.insert(requestKey);
+    if (addCompute) index.compute.insert(computeKey);
 }
 
 }
