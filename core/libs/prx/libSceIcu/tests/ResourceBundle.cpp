@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "uresimp.h"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,10 @@ std::int8_t NativeHasNext(const UResourceBundle* bundle) {
 
 void NativeInit(UResourceBundle* bundle) {
     ures_initStackObject(bundle);
+}
+
+std::int32_t NativeSize(const UResourceBundle* bundle) {
+    return ures_getSize(bundle);
 }
 
 }
@@ -151,10 +156,66 @@ void CheckLocaleGetters() {
     }
 }
 
+void CheckCppBundleSize() {
+    using Getter = std::int32_t (APS5_VABI*)(const void*);
+    static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle7getSizeEv_nid_postfix), Getter>);
+    struct alignas(8) GuestBundle {
+        std::array<std::byte, 192> prefix;
+        std::int32_t size;
+        std::array<std::byte, 4> tailPadding;
+    };
+    static_assert(sizeof(GuestBundle) == 200);
+    static_assert(offsetof(GuestBundle, size) == 192);
+    struct Object {
+        std::uintptr_t vtable;
+        const UResourceBundle* resource;
+        std::uintptr_t locale;
+    };
+    static_assert(offsetof(Object, resource) == 8);
+    const Getter getSize = _ZNK6icu_6814ResourceBundle7getSizeEv_nid_postfix;
+    UResourceBundle resource{};
+    NativeInit(&resource);
+    GuestBundle guestResource{};
+    guestResource.prefix.fill(std::byte{0x5a});
+    guestResource.tailPadding.fill(std::byte{0x6b});
+    const auto* guest = reinterpret_cast<const UResourceBundle*>(&guestResource);
+    Object object{1, guest, 1};
+    for (const auto size : {INT32_MIN, -1, 0, 1, 2, 73, 4096, INT32_MAX}) {
+        guestResource.size = size;
+        resource.fSize = size;
+        resource.fIndex = INT32_MAX;
+        resource.fRes = 0x80000001;
+        const auto before = guestResource;
+        errno = 73;
+        Require(getSize(&object) == NativeSize(&resource));
+        Require(errno == 73);
+        Require(guestResource.prefix == before.prefix && guestResource.size == before.size &&
+                guestResource.tailPadding == before.tailPadding);
+        Require(object.vtable == 1 && object.resource == guest && object.locale == 1);
+    }
+    object.resource = nullptr;
+    Require(getSize(&object) == NativeSize(nullptr));
+    const auto* field = guest;
+    const auto partialObject = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(&field) - 8);
+    Require(getSize(partialObject) == NativeSize(&resource));
+    const std::int32_t isolatedSize = 57;
+    object.resource = reinterpret_cast<const UResourceBundle*>(
+        reinterpret_cast<std::uintptr_t>(&isolatedSize) - offsetof(GuestBundle, size));
+    Require(getSize(&object) == isolatedSize);
+    RequireThrows([&] { getSize(nullptr); });
+    RequireThrows([&] { getSize(reinterpret_cast<const void*>(std::uintptr_t{1})); });
+    RequireThrows([&] { getSize(reinterpret_cast<const void*>(UINTPTR_MAX - 4)); });
+    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 100}) {
+        object.resource = reinterpret_cast<const UResourceBundle*>(address);
+        RequireThrows([&] { getSize(&object); });
+    }
+}
+
 }
 
 void CheckIcuResourceBundle() {
     UresClose::Run();
     UresHasNext::Run();
     CheckLocaleGetters();
+    CheckCppBundleSize();
 }
