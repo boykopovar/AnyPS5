@@ -13,7 +13,7 @@ APS5_DUMMY_FUN
 
 extern "C" {
 
-int APS5_VABI sceMediaFwAbortMessage() {
+int APS5_VABI sceMediaFwAbortMessage(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -21,7 +21,7 @@ int APS5_VABI sceMediaFwAddEsvmDecoder() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwAddSrc() {
+int APS5_VABI sceMediaFwAddSrc(const void*, const void*, const void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -121,7 +121,7 @@ int APS5_VABI sceMediaFwGetAllSrcList() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetAllVolume() {
+int APS5_VABI sceMediaFwGetAllVolume(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -145,7 +145,7 @@ int APS5_VABI sceMediaFwGetCanvasInfo() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetCapability() {
+int APS5_VABI sceMediaFwGetCapability(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -153,7 +153,7 @@ int APS5_VABI sceMediaFwGetClosedCaption() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetCurrentTime() {
+int APS5_VABI sceMediaFwGetCurrentTime(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -161,11 +161,11 @@ int APS5_VABI sceMediaFwGetDisplaySize() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetDuration() {
+int APS5_VABI sceMediaFwGetDuration(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetLoop() {
+int APS5_VABI sceMediaFwGetLoop(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -173,15 +173,15 @@ int APS5_VABI sceMediaFwGetMediaKeys() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetMediaListEntryInfo() {
+int APS5_VABI sceMediaFwGetMediaListEntryInfo(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetMuted() {
+int APS5_VABI sceMediaFwGetMuted(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetNetworkState() {
+int APS5_VABI sceMediaFwGetNetworkState(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -209,7 +209,7 @@ int APS5_VABI sceMediaFwGetSeekableRanges() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetShuffle() {
+int APS5_VABI sceMediaFwGetShuffle(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -233,7 +233,7 @@ int APS5_VABI sceMediaFwGetVideoOutStatus() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetVolume() {
+int APS5_VABI sceMediaFwGetVolume(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -245,15 +245,15 @@ int APS5_VABI sceMediaFwIsLiveStreaming() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwIsPaused() {
+int APS5_VABI sceMediaFwIsPaused(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwIsPlaying() {
+int APS5_VABI sceMediaFwIsPlaying(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwLoad() {
+int APS5_VABI sceMediaFwLoad(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -341,15 +341,15 @@ int APS5_VABI sceMediaFwMediaSourceSetDuration() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwPause() {
+int APS5_VABI sceMediaFwPause(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwPlay() {
+int APS5_VABI sceMediaFwPlay(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwRegisterNotifyMessage() {
+int APS5_VABI sceMediaFwRegisterNotifyMessage(const void*, const void*, const void*, const void*, const void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -357,7 +357,7 @@ int APS5_VABI sceMediaFwRemoveEsvmDecoder() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwRemoveSrc() {
+int APS5_VABI sceMediaFwRemoveSrc(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -365,7 +365,7 @@ int APS5_VABI sceMediaFwRequestMediaKeySystemAccess() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSendMessageSynchronously() {
+int APS5_VABI sceMediaFwSendMessageSynchronously(std::int32_t, const void*, const void*, const void*, const void*, const void*, const void*, const void*) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -381,7 +381,7 @@ int APS5_VABI sceMediaFwSetAllShuffle() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetAllVolume() {
+int APS5_VABI sceMediaFwSetAllVolume(std::int32_t, double) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -397,7 +397,7 @@ int APS5_VABI sceMediaFwSetClosedCaption() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetCurrentTime() {
+int APS5_VABI sceMediaFwSetCurrentTime(std::int32_t, double) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -405,7 +405,7 @@ int APS5_VABI sceMediaFwSetDisplaySize() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetLoop() {
+int APS5_VABI sceMediaFwSetLoop(std::int32_t, std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -413,7 +413,7 @@ int APS5_VABI sceMediaFwSetMediaKeys() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetMuted() {
+int APS5_VABI sceMediaFwSetMuted(std::int32_t, std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -425,7 +425,7 @@ int APS5_VABI sceMediaFwSetPlaybackRate() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetShuffle() {
+int APS5_VABI sceMediaFwSetShuffle(std::int32_t, std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -437,7 +437,7 @@ int APS5_VABI sceMediaFwSetVideoMode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSetVolume() {
+int APS5_VABI sceMediaFwSetVolume(std::int32_t, double) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -493,7 +493,7 @@ int APS5_VABI sceMediaFwSourceBufferSetMode() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwStop() {
+int APS5_VABI sceMediaFwStop(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -501,7 +501,7 @@ int APS5_VABI sceMediaFwSuppressBgm() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwUnregisterNotifyMessage() {
+int APS5_VABI sceMediaFwUnregisterNotifyMessage(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -547,15 +547,13 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown__plus_STGw1QE_minus_8Q_nid_no
 }
 APS5_EXPORT("+STGw1QE-8Q", libSceMediaFrameworkInterfaceUnknown__plus_STGw1QE_minus_8Q_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown__plus_teOflV0v_minus_M_nid_no_patch() {
+int APS5_VABI sceMediaFwIsStopped(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("+teOflV0v-M", libSceMediaFrameworkInterfaceUnknown__plus_teOflV0v_minus_M_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown__minus_Lf8KOdIynA_nid_no_patch() {
+int APS5_VABI sceMediaFwIsSeeking(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("-Lf8KOdIynA", libSceMediaFrameworkInterfaceUnknown__minus_Lf8KOdIynA_nid_no_patch);
 
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_1mkt123TV1A_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -577,10 +575,9 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_38g7siaqu94_nid_no_patch() {
 }
 APS5_EXPORT("38g7siaqu94", libSceMediaFrameworkInterfaceUnknown_38g7siaqu94_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_3AIbeP_minus_Tj6Q_nid_no_patch() {
+int APS5_VABI sceMediaFwSkipPrevious(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("3AIbeP-Tj6Q", libSceMediaFrameworkInterfaceUnknown_3AIbeP_minus_Tj6Q_nid_no_patch);
 
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_4a1rh7CJPJ4_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -637,10 +634,9 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_Gv907DkshBU_nid_no_patch() {
 }
 APS5_EXPORT("Gv907DkshBU", libSceMediaFrameworkInterfaceUnknown_Gv907DkshBU_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_IBcQZfrqN4M_nid_no_patch() {
+int APS5_VABI sceMediaFwSkipNext(std::int32_t) {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("IBcQZfrqN4M", libSceMediaFrameworkInterfaceUnknown_IBcQZfrqN4M_nid_no_patch);
 
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_Lzn67DjK5Bw_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -727,10 +723,9 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_eqlL8X_plus_0rds_nid_no_patch
 }
 APS5_EXPORT("eqlL8X+0rds", libSceMediaFrameworkInterfaceUnknown_eqlL8X_plus_0rds_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_ihT8S4xb7mM_nid_no_patch() {
+int APS5_VABI sceMediaFwSendMessageAsynchronously(std::int32_t, const void*, const void*, const void*, const void*, const void*, const void*, const void*) {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("ihT8S4xb7mM", libSceMediaFrameworkInterfaceUnknown_ihT8S4xb7mM_nid_no_patch);
 
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_kxB_plus_oSh4qZo_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -762,10 +757,9 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_vzcDDgUCCrc_nid_no_patch() {
 }
 APS5_EXPORT("vzcDDgUCCrc", libSceMediaFrameworkInterfaceUnknown_vzcDDgUCCrc_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_zbDNeWDHhTc_nid_no_patch() {
+int APS5_VABI sceMediaFwIsEnded(std::int32_t, void*) {
     NotImplemented_nid_no_patch(__func__);
 }
-APS5_EXPORT("zbDNeWDHhTc", libSceMediaFrameworkInterfaceUnknown_zbDNeWDHhTc_nid_no_patch);
 
 }
 

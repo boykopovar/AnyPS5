@@ -4,11 +4,51 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <stdexcept>
+#include <string>
 
 namespace {
 
 void Require(bool value) {
     if (!value) std::abort();
+}
+
+using FinalizeFunc = decltype(&sceMusicFwFinalize);
+using HandleFunc = decltype(&sceMusicFwRemoveSrc);
+using OutputFunc = decltype(&sceMusicFwGetVolume2);
+
+void RequireForwarded(const char* mediaFunction, const std::string& message) {
+    Require(message.find(mediaFunction) != std::string::npos);
+}
+
+void RequireMediaThrow(const char* mediaFunction, FinalizeFunc func) {
+    try {
+        func();
+    } catch (const std::runtime_error& error) {
+        RequireForwarded(mediaFunction, error.what());
+        return;
+    }
+    std::abort();
+}
+
+void RequireMediaThrow(const char* mediaFunction, HandleFunc func, std::int32_t handle) {
+    try {
+        func(handle);
+    } catch (const std::runtime_error& error) {
+        RequireForwarded(mediaFunction, error.what());
+        return;
+    }
+    std::abort();
+}
+
+void RequireMediaThrow(const char* mediaFunction, OutputFunc func, void* output) {
+    try {
+        func(output);
+    } catch (const std::runtime_error& error) {
+        RequireForwarded(mediaFunction, error.what());
+        return;
+    }
+    std::abort();
 }
 
 constexpr int invalidArgument = static_cast<int>(0x81797001u);
@@ -76,8 +116,11 @@ int main() {
     Require(sceMusicFwSendMessageAsynchronously(badHandle, 0, out, 0x40001, 0, out, out) == invalidArgument);
     Require(sceMusicFwSendMessageAsynchronously(badHandle, 0, out, 0, 0, out, out) == unknownHandle);
 
-    Require(sceMusicFwFinalize() == 0);
+    RequireMediaThrow("sceMediaFwFinalize", sceMusicFwFinalize);
+    RequireMediaThrow("sceMediaFwRemoveSrc", sceMusicFwRemoveSrc, badHandle);
+    RequireMediaThrow("sceMediaFwAbortMessage", sceMusicFwAbortMessage, badHandle);
+    RequireMediaThrow("sceMediaFwUnregisterNotifyMessage", sceMusicFwUnregisterNotifyMessage, badHandle);
+    RequireMediaThrow("sceMediaFwGetAllVolume", sceMusicFwGetVolume2, out);
     Require(sceMusicFwInitialize() == 0);
-    Require(sceMusicFwFinalize() == 0);
     return 0;
 }

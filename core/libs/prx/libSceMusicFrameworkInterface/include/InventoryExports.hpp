@@ -22,7 +22,7 @@ int APS5_VABI sceMusicFwSetVolume2();
 int APS5_VABI sceMusicFwStop(std::int32_t handle);
 int APS5_VABI libSceMusicFrameworkInterfaceUnknown_X9GN6gWabWM_nid_no_patch(std::int32_t handle, void* output);
 int APS5_VABI sceMusicFwRegisterNotifyMessage(const void* a1, const void* a2, const void* a3);
-int APS5_VABI sceMusicFwUnregisterNotifyMessage();
-int APS5_VABI sceMusicFwAbortMessage();
+int APS5_VABI sceMusicFwUnregisterNotifyMessage(std::int32_t handle);
+int APS5_VABI sceMusicFwAbortMessage(std::int32_t handle);
 
 }
