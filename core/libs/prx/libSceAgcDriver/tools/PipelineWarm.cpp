@@ -45,12 +45,7 @@ void SetEnvironment(const char* name, const std::string& value, bool keepExistin
 }
 
 std::uint64_t AvailableBytes() {
-#ifdef _WIN32
-    MEMORYSTATUSEX status{};
-    status.dwLength = sizeof(status);
-    if (GlobalMemoryStatusEx(&status) == 0) throw std::runtime_error("GlobalMemoryStatusEx failed");
-    return status.ullAvailPhys;
-#elif defined(__APPLE__)
+#ifdef __APPLE__
     const auto host = mach_host_self();
     struct ReleaseHost {
         mach_port_t port;
@@ -310,6 +305,10 @@ int Run(const Options& options) {
     std::fflush(stdout);
     if (samplingFailed) return Failed;
     if (stopped || journal.replayMemoryRefused != 0) return Memory;
+    if (!journal.loadedHeaderValid) {
+        std::fputs("pipeline warm: the pipeline journal is unreadable or incompatible with this device\n", stderr);
+        return Failed;
+    }
     return journal.replayFailed != 0 ? Failed : Done;
 }
 
