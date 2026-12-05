@@ -536,6 +536,10 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
     return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
+PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe) {
+    return hashId(recipe, 0x5049475243ull);
+}
+
 PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe) {
     Bytes bytes;
     bytes.Raw(static_cast<std::uint64_t>(stages.size()));
