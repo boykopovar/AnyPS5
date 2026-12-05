@@ -190,6 +190,29 @@ bool committedWritable(std::uint64_t address, std::uint64_t bytes) {
 #endif
 }
 
+std::vector<GuestAllocations::Range> registeredOwners(std::uint64_t address, std::uint64_t bytes) {
+    std::vector<GuestAllocations::Range> owners;
+    for (auto at = address; at < address + bytes;) {
+        const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(at), false);
+        if (owner == nullptr || at < owner->address || at - owner->address >= owner->bytes) return {};
+        owners.push_back(*owner);
+        at = owner->address + owner->bytes;
+    }
+    return owners;
+}
+
+void grantGpuAccess(GuestAllocations::Mutation& mutation, const FrameMemoryChunk& chunk, std::span<const GuestAllocations::Range> owners, bool gpuWritable) {
+    for (const auto& owner : owners) {
+        const auto begin = std::max(chunk.address, owner.address);
+        const auto end = std::min<std::uint64_t>(chunk.address + chunk.bytes, owner.address + owner.bytes);
+        const bool readable = owner.readable || (chunk.access & FrameRangeAccess::Readable) != 0;
+        const bool writable = owner.writable || (chunk.access & FrameRangeAccess::Writable) != 0;
+        const bool canGpuWrite = owner.gpuWritable || gpuWritable;
+        if (owner.gpu && readable == owner.readable && writable == owner.writable && canGpuWrite == owner.gpuWritable) continue;
+        mutation.Protect(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(begin)), static_cast<std::size_t>(end - begin), readable, writable, true, canGpuWrite, [] {});
+    }
+}
+
 void commit(const FrameMemoryChunk& chunk) {
     auto first = chunk.address;
     auto last = chunk.address + chunk.bytes;
@@ -230,11 +253,18 @@ struct Skipped {
     }
 };
 
-void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
+bool hostOnly(const FrameMemoryChunk& chunk) {
+    return chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host &&
+           !GuestArena::GuestArenaContains_nid_postfix(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(chunk.address)), static_cast<std::size_t>(chunk.bytes));
+}
+
+std::vector<const FrameMemoryChunk*> mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     std::vector<const FrameMemoryChunk*> host;
     for (const auto& chunk : reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Range && chunk.rangeKind == FrameRangeKind::Host) host.push_back(&chunk);
+        if (hostOnly(chunk)) host.push_back(&chunk);
     }
+    std::sort(host.begin(), host.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
+    std::vector<const FrameMemoryChunk*> mapped;
 #ifdef _WIN32
     constexpr std::uint64_t Granularity = 64u * 1024u;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> envelopes;
@@ -250,13 +280,15 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     }
     for (const auto* chunk : host) {
         const bool blocked = std::any_of(refused.begin(), refused.end(), [&](const auto& range) { return chunk->address < range.second && range.first < chunk->address + chunk->bytes; });
-        if (!blocked && VirtualAlloc(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk->address)), static_cast<SIZE_T>(chunk->bytes), MEM_COMMIT, PAGE_READWRITE) != nullptr) continue;
+        if (!blocked && VirtualAlloc(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk->address)), static_cast<SIZE_T>(chunk->bytes), MEM_COMMIT, PAGE_READWRITE) != nullptr) {
+            mapped.push_back(chunk);
+            continue;
+        }
         if ((chunk->access & FrameRangeAccess::Gpu) != 0) throw std::runtime_error("frame replay: cannot map the GPU-visible host range at " + std::to_string(chunk->address));
         skipped.Add(*chunk);
     }
 #elif defined(__linux__)
     const auto page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
-    std::sort(host.begin(), host.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> envelopes;
     for (const auto* chunk : host) {
         const auto begin = chunk->address & ~(page - 1);
@@ -275,13 +307,17 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     }
     for (const auto* chunk : host) {
         const bool blocked = std::any_of(refused.begin(), refused.end(), [&](const auto& range) { return chunk->address < range.second && range.first < chunk->address + chunk->bytes; });
-        if (!blocked) continue;
+        if (!blocked) {
+            mapped.push_back(chunk);
+            continue;
+        }
         if ((chunk->access & FrameRangeAccess::Gpu) != 0) throw std::runtime_error("frame replay: cannot map the GPU-visible host range at " + std::to_string(chunk->address));
         skipped.Add(*chunk);
     }
 #else
     for (const auto* chunk : host) skipped.Add(*chunk);
 #endif
+    return mapped;
 }
 
 void restoreSnapshot(const FrameCaptureReader& reader, const Skipped& skipped) {
@@ -319,19 +355,39 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     if (!reader.Header().empty() && headerNumber(reader.Header(), "arena_base") != base) throw std::runtime_error("frame replay: the guest arena is at a different address than in the capture");
     progress();
     Skipped skipped;
-    mapHostRanges(reader, skipped);
-    std::vector<bool> owned;
-    for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && chunk.rangeKind != FrameRangeKind::Host && committedWritable(chunk.address, chunk.bytes));
+    const auto host = mapHostRanges(reader, skipped);
+    std::vector<std::vector<GuestAllocations::Range>> owners;
+    for (const auto& chunk : reader.Chunks()) {
+        const bool candidate = chunk.kind == FrameMemoryKind::Range && !hostOnly(chunk) && committedWritable(chunk.address, chunk.bytes);
+        owners.push_back(candidate ? registeredOwners(chunk.address, chunk.bytes) : std::vector<GuestAllocations::Range>{});
+    }
+    const bool gpuWritesRecorded = reader.Header().find("\"gpu_write_access\":1") != std::string::npos;
+    std::uint64_t assumedRanges = 0;
+    std::uint64_t assumedBytes = 0;
+    const auto gpuWritable = [&](const FrameMemoryChunk& chunk) {
+        if ((chunk.access & FrameRangeAccess::Gpu) == 0) return false;
+        if (gpuWritesRecorded) return (chunk.access & FrameRangeAccess::GpuWritable) != 0;
+        if ((chunk.access & FrameRangeAccess::Writable) == 0) {
+            ++assumedRanges;
+            assumedBytes += chunk.bytes;
+        }
+        return true;
+    };
     {
         GuestAllocations::Mutation mutation;
+        for (const auto* chunk : host) {
+            if ((chunk->access & FrameRangeAccess::Gpu) == 0) continue;
+            mutation.Add(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk->address)), static_cast<std::size_t>(chunk->bytes), (chunk->access & FrameRangeAccess::Readable) != 0, (chunk->access & FrameRangeAccess::Writable) != 0, true, gpuWritable(*chunk));
+        }
         for (std::size_t index = 0; index < reader.Chunks().size(); ++index) {
             const auto& chunk = reader.Chunks()[index];
-            if (chunk.kind != FrameMemoryKind::Range || chunk.rangeKind == FrameRangeKind::Host) continue;
+            if (chunk.kind != FrameMemoryKind::Range || hostOnly(chunk)) continue;
             const bool gpu = (chunk.access & FrameRangeAccess::Gpu) != 0;
-            if (owned[index]) {
+            if (!owners[index].empty()) {
                 if (!gpu) {
                     skipped.Add(chunk);
                 } else {
+                    grantGpuAccess(mutation, chunk, owners[index], gpuWritable(chunk));
                     std::memset(reinterpret_cast<void*>(static_cast<std::uintptr_t>(chunk.address)), 0, static_cast<std::size_t>(chunk.bytes));
 #ifdef __linux__
                     if (chunk.rangeKind == FrameRangeKind::Watched) requireWatch(chunk);
@@ -352,8 +408,12 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
 #ifdef __linux__
             if (chunk.rangeKind == FrameRangeKind::Watched) requireWatch(chunk);
 #endif
-            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu);
+            mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu, gpuWritable(chunk));
         }
+    }
+    if (assumedRanges != 0) {
+        std::fprintf(stderr, "[frame-replay] the capture does not record which GPU ranges the GPU may write; %llu GPU ranges (%.1f MiB) without CPU write access are restored as GPU-writable\n",
+                     static_cast<unsigned long long>(assumedRanges), static_cast<double>(assumedBytes) / (1024.0 * 1024.0));
     }
     restoreSnapshot(reader, skipped);
     return skipped;
