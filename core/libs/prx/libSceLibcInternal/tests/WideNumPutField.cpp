@@ -68,13 +68,12 @@ int APS5_VABI WideOverflow(GuestLocale::Streambuf* buffer, int value) {
 
 const GuestLocale::StreambufVtable g_wideOutVtable{{}, WideOverflow};
 
-WideOutStreambuf MakeWide(bool fail = false) {
-    WideOutStreambuf stream{};
+void ResetWide(WideOutStreambuf& stream, bool fail = false) {
+    stream = WideOutStreambuf{};
     stream.buffer.vtable = &g_wideOutVtable;
     stream.buffer.putNext = &stream.putNext;
     stream.buffer.putEnd = &stream.putEnd;
     stream.fail = fail;
-    return stream;
 }
 
 void APS5_VABI FacetNop(GuestLocale::Facet*) {}
@@ -107,7 +106,8 @@ std::u16string PutWideInteger(GuestLocale::Implementation** locale, std::int32_t
     ios.flags = flags;
     ios.width = width;
     ios.locale = locale;
-    auto stream = MakeWide();
+    WideOutStreambuf stream;
+    ResetWide(stream);
     std::string buffer(digits);
     const GuestLocale::OutputIterator out = WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &ios, u'*', buffer.data(), buffer.size());
     Require(!out.failed && out.buffer == &stream.buffer, "wide _Iput returns the iterator it wrote through");
@@ -175,7 +175,8 @@ void CheckErrors() {
     GuestLocale::Implementation** classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
     GuestLocale::IosBase ios{};
     ios.locale = classic;
-    auto stream = MakeWide(true);
+    WideOutStreambuf stream;
+    ResetWide(stream, true);
     char digit = '7';
     const GuestLocale::OutputIterator out = WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &ios, u'*', &digit, 1);
     Require(out.failed, "wide _Iput marks iterator failed when overflow fails");
@@ -258,7 +259,9 @@ void CheckGuestPointers() {
     Require(mprotect(guard, page, PROT_NONE) == 0, "protect guard page");
 #endif
 
-    auto stream = MakeWide();
+    WideOutStreambuf stream;
+
+    ResetWide(stream);
     char digit = '7';
     Require(ThrowsInvalidArgument([&] {
         WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, reinterpret_cast<GuestLocale::IosBase*>(guard), u'*', &digit, 1);
@@ -328,7 +331,7 @@ void CheckGuestPointers() {
     g_trappedDigitsPageSize = page;
     g_trappedDigitsReadCalls = 0;
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(ResolveTrappedDigitsHook);
-    stream = MakeWide();
+    ResetWide(stream);
     validIos.width = 4;
     errno = 74;
     const GuestLocale::OutputIterator trappedOut = WideIntegerPut(
@@ -337,7 +340,7 @@ void CheckGuestPointers() {
     g_trappedDigitsPage = nullptr;
     Require(errno == 74 && g_trappedDigitsReadCalls == 1, "read-trapped digits prepared once and preserved errno");
     Require(!trappedOut.failed && stream.accepted == u"**42" && validIos.width == 0, "read-trapped digits formatted cleanly");
-    stream = MakeWide();
+    ResetWide(stream);
 #ifdef _WIN32
     Require(VirtualFree(prefixRegion, 0, MEM_RELEASE) != 0, "release prefix test pages");
 #else
@@ -465,7 +468,7 @@ void CheckGuestPointers() {
     g_malformedGrouping.pointer = genuineLarge;
     g_malformedGrouping.size = 1;
     g_malformedGrouping.capacity = GuestStringStorage::LargeAllocation - 1;
-    stream = MakeWide();
+    ResetWide(stream);
     char groupedDigits[] = "1234";
     const GuestLocale::OutputIterator largeOut = WideIntegerPut(
         nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', groupedDigits, 4);
