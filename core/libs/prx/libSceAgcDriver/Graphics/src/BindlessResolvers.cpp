@@ -170,7 +170,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
         if (Materializer::RequiresPointSampler(mode)) state->sampler[2] = ShaderRecompiler::PointFilteredSamplerWord(state->sampler[0], state->sampler[2]);
         if (state->samplerClass == Heap::TableSamplerClass) {
             if ((state->sampler[0] & (1u << 15u)) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with unnormalized coordinates is not implemented for table images");
-            if (((state->sampler[0] >> 29u) & 3u) != 0u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
+            const auto reduction = (state->sampler[0] >> 29u) & 3u;
+            if (reduction == 1u || reduction == 2u) throw BindlessKeyRefusal("AGC graphics: a sampler table entry with a min or max reduction is not implemented for table images");
             GuestSamplerResource decoded;
             try {
                 decoded = DecodeSamplerResource(state->sampler, false, false, false);
