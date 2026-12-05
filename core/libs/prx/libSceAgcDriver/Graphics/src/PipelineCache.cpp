@@ -317,9 +317,10 @@ void PipelineCache::seedFromSibling() try {
     info.initialDataSize = data.size();
     info.pInitialData = data.data();
     VkPipelineCache sibling = VK_NULL_HANDLE;
-    if (context.Function<PFN_vkCreatePipelineCache>("vkCreatePipelineCache")(context.device, &info, nullptr, &sibling) != VK_SUCCESS) {
-        std::fprintf(stderr, "[pipeline-cache] not seeding from %s: the driver refused it\n", newest.string().c_str());
-        markSeeded("refused " + newest.parent_path().filename().string());
+    const auto createResult = context.Function<PFN_vkCreatePipelineCache>("vkCreatePipelineCache")(context.device, &info, nullptr, &sibling);
+    if (createResult != VK_SUCCESS) {
+        std::fprintf(stderr, "[pipeline-cache] not seeding from %s: driver cache creation failed (Vulkan result %d)\n", newest.string().c_str(), static_cast<int>(createResult));
+        if (createResult != VK_ERROR_OUT_OF_HOST_MEMORY && createResult != VK_ERROR_OUT_OF_DEVICE_MEMORY) markSeeded("refused " + newest.parent_path().filename().string());
         return;
     }
     const auto result = context.Function<PFN_vkMergePipelineCaches>("vkMergePipelineCaches")(context.device, cache, 1, &sibling);

@@ -59,6 +59,7 @@ std::uintptr_t next = 1;
 std::atomic<bool> armed{false};
 std::atomic<bool> failStartup{false};
 std::atomic<bool> pauseSnapshot{false};
+VkResult failSeedCreation = VK_SUCCESS;
 std::atomic<unsigned> queries{0};
 std::atomic<unsigned> faults{0};
 std::atomic<unsigned> creations{0};
@@ -81,6 +82,11 @@ std::vector<std::byte> Payload() {
 
 VKAPI_ATTR VkResult VKAPI_CALL Create(VkDevice, const VkPipelineCacheCreateInfo* info, const VkAllocationCallbacks*, VkPipelineCache* output) {
     std::lock_guard lock(mutex);
+    if (info->initialDataSize > initialBytes && failSeedCreation != VK_SUCCESS) {
+        const auto failure = failSeedCreation;
+        failSeedCreation = VK_SUCCESS;
+        return failure;
+    }
     *output = reinterpret_cast<VkPipelineCache>(next++);
     ++creations;
     if (info->initialDataSize != 0) {
@@ -545,7 +551,7 @@ std::filesystem::path MakeSibling(const std::filesystem::path& root, const Conte
     return sibling / FileName();
 }
 
-constexpr std::array<std::string_view, 12> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-optout", "seed-alloc", "seed-unloaded", "seed-concurrent-writer"};
+constexpr std::array<std::string_view, 13> SeedingModes{"own-file", "seed-merge", "seed-once", "seed-newest", "seed-invalid", "seed-foreign", "seed-driver-uuid", "seed-truncated", "seed-optout", "seed-alloc", "seed-driver-alloc", "seed-unloaded", "seed-concurrent-writer"};
 
 int RunSeeding(std::string_view mode, const std::filesystem::path& root, const Context& context, const VkPhysicalDeviceProperties& properties) {
     const auto own = root / VersionFolder() / FileName();
@@ -693,6 +699,22 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
     }
     MakeSibling(root, context, properties, older, 4096);
     merges = 0;
+    if (mode == "seed-driver-alloc") {
+        for (const auto failed : {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY}) {
+            failSeedCreation = failed;
+            {
+                PipelineCache attempt(context, properties);
+                Check(failSeedCreation == VK_SUCCESS && CacheSize(attempt.Handle()) == 64, "the transient driver allocation failure did not leave the empty cache usable");
+                Check(!std::filesystem::exists(marker), "the transient driver allocation failure left a permanent seed marker");
+            }
+            Check(!std::filesystem::exists(marker), "teardown marked a failed driver allocation");
+        }
+        PipelineCache retry(context, properties);
+        Check(CacheSize(retry.Handle()) == 4096 && merges == 1, "the sibling seed did not retry after transient driver allocation failures");
+        retry.SaveNow();
+        Check(Text(marker) == older + "\n", "the successful retry left no marker");
+        return 0;
+    }
     failMerge = true;
     bool failed = false;
     try {
