@@ -1270,7 +1270,7 @@ int main(int argc, char** argv) {
                     torn.close();
                     Require(torn.good(), "could not append an incomplete pipeline input record");
                 }
-                static_cast<void>(CompileCompute(*device, code, words, 32, true));
+                static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
                 FlushPipelineInputs();
                 const auto recovered = ReadPipelineInputs(path);
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
