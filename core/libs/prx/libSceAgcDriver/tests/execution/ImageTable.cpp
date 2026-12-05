@@ -1435,7 +1435,9 @@ void RunSelectedRecordTests(AgcDriver::VulkanDevice& device) {
     constexpr std::uint32_t UnboundRecord = 6u;
     std::fill_n(Table.data() + UnboundRecord * (Stride / 4u) + 4u, 8u, 0xffffffffu);
     Keys[3] = UnboundRecord;
-    const auto unbound = Run(device, SelectedTableCode, 1, Lanes, 64);
+    alignas(256) auto fullDescriptorCode = SelectedTableCode;
+    fullDescriptorCode[20] &= ~0x8000u;
+    const auto unbound = Run(device, fullDescriptorCode, 1, Lanes, 64);
     Require(!Faulted(unbound) && Zeros(unbound), "image table selected record: the fully unbound slot did not sample zeros without a fault:\n" + unbound.log);
 
     Keys[3] = 7u;
