@@ -228,6 +228,7 @@ Glyph& Register(GuestLibrary* library, bool isBitmap, std::size_t pointCount) {
 template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool destroy, const char* function, TOperation operation) {
     const FT_Bool nativeDestroy = destroy ? 1 : 0;
     if (!glyph) return operation(nullptr, nativeDestroy);
+    if (reinterpret_cast<std::uintptr_t>(glyph) % alignof(GuestGlyphRec*) != 0) return FT_Err_Invalid_Argument;
     GuestGlyphRec* oldRoot = nullptr;
     if (!TryCopyIn(&oldRoot, glyph, sizeof(oldRoot))) return FT_Err_Invalid_Argument;
     GuestWriteScope glyphWrite(glyph, sizeof(*glyph));
@@ -248,7 +249,7 @@ template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool dest
         oldOwner.Publish(function);
         if (!result) {
             GuestGlyphRec* cleared = nullptr;
-            GuestCopyOut_nid_no_patch(glyph, &cleared, sizeof(cleared));
+            if (!GuestCopyOut_nid_no_patch(glyph, &cleared, sizeof(cleared))) NotImplemented_nid_no_patch(function);
         }
         return error;
     }
@@ -275,7 +276,11 @@ template <typename TOperation> FT_Error Replace(GuestGlyphRec** glyph, bool dest
     auto* newRoot = replacement->Root();
     const bool inserted = glyphs.emplace(newRoot, std::move(replacement)).second;
     if (!inserted) NotImplemented_nid_no_patch(function);
-    GuestCopyOut_nid_no_patch(glyph, &newRoot, sizeof(newRoot));
+    if (!GuestCopyOut_nid_no_patch(glyph, &newRoot, sizeof(newRoot))) {
+        glyphs.erase(newRoot);
+        if (destroy) NotImplemented_nid_no_patch(function);
+        return FT_Err_Invalid_Argument;
+    }
     return error;
 }
 
