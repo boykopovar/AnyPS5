@@ -504,9 +504,25 @@ void TestBoundaryPageFaults() {
     tailHeader[0] = static_cast<std::int32_t>(MakeRes(2, 1));
     tailHeader[1] = 7;
     *fx.status = 0;
+    res_read_nid_postfix(fx.resData, fx.info, tailHeader, 24, fx.status);
+    Require(*fx.status == InvalidFormatError,
+        "res_read returns U_INVALID_FORMAT_ERROR when length < (1 + indexLength) * 4 before guard page");
+
+    *fx.status = 0;
     RequireThrows([&] {
         res_read_nid_postfix(fx.resData, fx.info, tailHeader, 64, fx.status);
     }, "res_read faults cleanly when trailing index entries cross into guard page");
+
+    auto* tailBundleTop = gp.EndMinus<std::int32_t>(20);
+    tailBundleTop[0] = static_cast<std::int32_t>(MakeRes(2, 1));
+    tailBundleTop[1] = 7;
+    tailBundleTop[2] = 0;
+    tailBundleTop[3] = 0;
+    tailBundleTop[4] = 100;
+    *fx.status = 0;
+    res_read_nid_postfix(fx.resData, fx.info, tailBundleTop, 32, fx.status);
+    Require(*fx.status == InvalidFormatError,
+        "res_read returns U_INVALID_FORMAT_ERROR when length < bundleTop * 4 before guard page");
 
     auto* badData = fx.page.At<Icu::ResourceData>(2688);
     *badData = Icu::ResourceData{};
@@ -579,6 +595,7 @@ void TestBoundaryPageFaults() {
         res_getTableItemByIndex_nid_postfix(badData, MakeRes(5, 0), 0, fx.keyOut);
     }, "res_getTableItemByIndex URES_TABLE16 faults at guard page");
 
+    *fx.status = 0;
     res_read_nid_postfix(fx.resData, fx.info, fx.root, 140 * 4, fx.status);
     Require(*fx.status == 0, "re-init fixture for key boundary tests");
     auto* unterminatedKey = gp.EndMinus<char>(4);

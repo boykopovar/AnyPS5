@@ -299,15 +299,32 @@ void APS5_VABI res_read_nid_postfix(
             const auto* guestRoot = static_cast<const std::int32_t*>(inBytes);
             headerWords[1] = ReadValue<std::int32_t>(guestRoot + 1, __func__);
             indexLength = headerWords[1] & 0xff;
-            if (indexLength > URES_INDEX_MAX_TABLE_LENGTH) {
-                const std::int32_t readIndexes = indexLength > URES_INDEX_16BIT_TOP
-                    ? (URES_INDEX_16BIT_TOP + 1)
-                    : indexLength;
-                ReadBytes(
-                    headerWords + 2,
-                    guestRoot + 2,
-                    static_cast<std::size_t>(readIndexes - 1) * sizeof(std::int32_t),
-                    __func__);
+            if (indexLength > URES_INDEX_MAX_TABLE_LENGTH &&
+                (length < 0 || length >= ((1 + indexLength) << 2))) {
+                bool lengthFitsBundle = true;
+                if (length >= 0) {
+                    headerWords[1 + URES_INDEX_BUNDLE_TOP] =
+                        ReadValue<std::int32_t>(guestRoot + 1 + URES_INDEX_BUNDLE_TOP, __func__);
+                    lengthFitsBundle = length >= (headerWords[1 + URES_INDEX_BUNDLE_TOP] << 2);
+                }
+                if (lengthFitsBundle) {
+                    headerWords[1 + URES_INDEX_KEYS_TOP] =
+                        ReadValue<std::int32_t>(guestRoot + 1 + URES_INDEX_KEYS_TOP, __func__);
+                    if (indexLength > URES_INDEX_ATTRIBUTES) {
+                        headerWords[1 + URES_INDEX_ATTRIBUTES] =
+                            ReadValue<std::int32_t>(guestRoot + 1 + URES_INDEX_ATTRIBUTES, __func__);
+                    }
+                    const std::int32_t attributes = indexLength > URES_INDEX_ATTRIBUTES
+                        ? headerWords[1 + URES_INDEX_ATTRIBUTES]
+                        : 0;
+                    const bool usesOrIsPool =
+                        (attributes & (URES_ATT_IS_POOL_BUNDLE | URES_ATT_USES_POOL_BUNDLE)) != 0;
+                    if (indexLength > URES_INDEX_16BIT_TOP &&
+                        (!usesOrIsPool || indexLength > URES_INDEX_POOL_CHECKSUM)) {
+                        headerWords[1 + URES_INDEX_16BIT_TOP] =
+                            ReadValue<std::int32_t>(guestRoot + 1 + URES_INDEX_16BIT_TOP, __func__);
+                    }
+                }
             }
         }
         ::res_read(&localData, &info, headerWords, length, &localStatus);
