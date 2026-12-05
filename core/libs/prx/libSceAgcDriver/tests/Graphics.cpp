@@ -8807,6 +8807,7 @@ void samplerTableCapabilityTests() {
         for (std::uint32_t variant = 0; variant < Abi::SamplerEntryElements; ++variant) {
             samplers.guestDescriptor.insert(samplers.guestDescriptor.end(), item.words.begin(), item.words.end());
             samplers.samplerDepthCompare.push_back(false);
+            samplers.samplerIntegerBorder.push_back(variant == 4u);
         }
         program.bindings.push_back(std::move(samplers));
         const AgcDriver::Graphics::CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
