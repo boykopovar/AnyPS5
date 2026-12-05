@@ -11,7 +11,6 @@
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
-#include <deque>
 #include <cstring>
 #include <fstream>
 #include <limits>
@@ -109,10 +108,15 @@ struct GraphicsWrite {
     ~GraphicsWrite() { if (!recorded) lostDraws.fetch_add(1, std::memory_order_relaxed); }
 };
 
+struct CapturedStage {
+    ShaderRecompiler::RecompileResult object;
+    InputRequest request;
+};
+
 struct RegisteredInput {
     std::weak_ptr<const ShaderRecompiler::RecompileResult> object;
-    PipelineInputId request;
-    std::weak_ptr<const PipelineInputRequest> deferred;
+    std::weak_ptr<const PipelineInputRequest> request;
+    std::size_t bytes;
 };
 
 struct InputStoreStamp {
@@ -144,19 +148,6 @@ struct StageInputs {
     std::chrono::steady_clock::time_point nextStoreCheck;
     InputStoreStamp observedStore;
     std::uint64_t storeGeneration = GraphicsWriteFailed + 1;
-    std::deque<std::pair<InputRequest, std::size_t>> deferred;
-    std::size_t heldBytes = 0;
-
-    void Keep(const InputRequest& request, std::size_t bytes) {
-        constexpr std::size_t budget = std::size_t{16} << 20u;
-        if (bytes > budget) return;
-        deferred.emplace_back(request, bytes);
-        heldBytes += bytes;
-        while (heldBytes > budget) {
-            heldBytes -= deferred.front().second;
-            deferred.pop_front();
-        }
-    }
 };
 
 StageInputs& registeredInputs() {
@@ -357,14 +348,18 @@ std::vector<std::uint32_t> generatorParameters(const Context& context, const Sta
 }
 
 
-}
-
-bool PipelineInputsEnabled() {
+bool pipelineInputsConfigured() {
     static const bool configured = [] {
         const char* enabled = std::getenv("APS5_PIPELINE_INPUTS");
         return enabled != nullptr && *enabled != '\0' && std::strcmp(enabled, "0") != 0;
     }();
-    return configured && PipelineJournalEnabled();
+    return configured;
+}
+
+}
+
+bool PipelineInputsEnabled() {
+    return pipelineInputsConfigured() && PipelineJournalEnabled();
 }
 
 std::filesystem::path PipelineInputsPath() {
@@ -402,26 +397,32 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
         auto& registered = registeredInputs();
         std::lock_guard lock(registered.mutex);
         const auto found = registered.entries.find(result.get());
-        const bool present = found != registered.entries.end() && !found->second.object.expired();
-        const bool same = present && found->second.request == input.id;
-        if (same && !found->second.deferred.expired()) return result;
-        const auto recorded = present && !same ? std::make_shared<const ShaderRecompiler::RecompileResult>(*result) : result;
-        const auto id = input.id;
+        const auto previous = found == registered.entries.end() ? nullptr : found->second.object.lock();
+        if (previous) {
+            const auto request = found->second.request.lock();
+            if (request && request->id == input.id) return previous;
+        }
         const auto bytes = requestBytes(input);
-        const std::array<InputRequest, 1> requests{std::make_shared<const PipelineInputRequest>(std::move(input))};
-        if (!RunOnPipelineJournalWriter([requests](const SetPipelineInputGeneration& setTarget) { writeInputs(requests, nullptr, nullptr, setTarget); }, bytes))
-            reportFailure("the pipeline input writer was unavailable or its queue was full");
-        registered.Keep(requests.front(), bytes);
+        const auto owner = std::make_shared<const CapturedStage>(*result, std::make_shared<const PipelineInputRequest>(std::move(input)));
+        const std::shared_ptr<const ShaderRecompiler::RecompileResult> recorded(owner, &owner->object);
         if (registered.entries.size() >= registered.pruneAt) {
             std::erase_if(registered.entries, [](const auto& entry) { return entry.second.object.expired(); });
             registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
         }
-        registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, id, requests.front()});
+        registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, owner->request, bytes});
         return recorded;
     } catch (const std::exception& error) {
         reportFailure(error.what());
         return result;
     }
+}
+
+std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result) {
+    if (!pipelineInputsConfigured()) return 0;
+    auto& registered = registeredInputs();
+    std::lock_guard lock(registered.mutex);
+    const auto found = registered.entries.find(&result);
+    return found == registered.entries.end() || found->second.object.expired() ? 0u : found->second.bytes;
 }
 
 void RecordGraphicsPipelineInputs(const Context& context, const State& state, const VertexInputLayout& vertexInput,
@@ -449,6 +450,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 registered.nextStoreCheck = now + std::chrono::milliseconds(250);
             }
             GraphicsInputKey key;
+            std::array<InputRequest, std::tuple_size_v<GraphicsInputRequests>> captured;
             if (shaders.size() > key.requests.size() || state.blends.size() > key.writeMasks.size() ||
                 state.colors.size() > key.colorExports.size()) {
                 lostDraws.fetch_add(1, std::memory_order_relaxed);
@@ -466,7 +468,9 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                     return;
                 }
                 const auto found = registered.entries.find(program);
-                if (found != registered.entries.end() && !found->second.object.expired()) key.requests[index] = found->second.request;
+                if (found == registered.entries.end() || found->second.object.expired()) continue;
+                captured[index] = found->second.request.lock();
+                if (captured[index]) key.requests[index] = captured[index]->id;
             }
             auto& recorded = registered.graphics[pipeline];
             const auto current = [&](const auto& publication) {
@@ -489,7 +493,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 if (stage.Generated()) stage.parameters = generatorParameters(context, state);
                 else if (request) {
                     stage.request = *request;
-                    if (auto held = registered.entries.at(shader.program).deferred.lock()) requests.push_back(std::move(held));
+                    requests.push_back(std::move(captured[index]));
                 } else return;
                 for (const auto& constant : shader.program->specialization) stage.specialization.emplace_back(constant.id, constant.value);
                 input.stages.push_back(std::move(stage));
