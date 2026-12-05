@@ -141,6 +141,53 @@ void testSharedPage(const std::filesystem::path& directory) {
 #endif
 }
 
+void testAdjacentSharedBacking(const std::filesystem::path& directory) {
+#ifdef __linux__
+    constexpr std::size_t Page = 65536;
+    auto* const bytes = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(4 * Page, Page));
+    check(bytes != nullptr, "guest reservation failed");
+    GuestArena::GuestArenaRelease_nid_postfix(bytes, 4 * Page);
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    const auto access = FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu;
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(address(bytes + Page), Page, FrameRangeKind::Watched, ReadWrite, access);
+    writer.WriteRange(address(bytes + 3 * Page), Page, FrameRangeKind::Watched, ReadWrite, access);
+    writer.WriteRange(address(bytes), Page, FrameRangeKind::Watched, ReadWrite, access);
+    writer.WriteSnapshot(address(bytes), std::vector<std::byte>(Page, std::byte{0x31}));
+    writer.WriteSnapshot(address(bytes + Page), std::vector<std::byte>(Page, std::byte{0x52}));
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+
+    const auto skipped = restoreMemory(FrameCaptureReader(directory));
+    check(skipped.bytes == 0, "a watched GPU range was skipped");
+    check(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(address(bytes), 2 * Page), "the adjacent GPU ranges lost write-watch coverage");
+    int file = -1;
+    std::uint64_t offset = 0;
+    check(GuestArena::GuestArenaSharedBacking_nid_postfix(address(bytes + Page / 2), Page, &file, &offset), "an import crossing adjacent captured ranges has no shared backing");
+    check(offset == Page / 2, "the shared backing starts at the wrong offset");
+    const int seals = fcntl(file, F_GET_SEALS);
+    check(seals >= 0 && (seals & (F_SEAL_SHRINK | F_SEAL_GROW)) == (F_SEAL_SHRINK | F_SEAL_GROW), "the backing file cannot be imported as a dma-buf");
+    std::byte left{}, right{};
+    check(pread(file, &left, 1, offset) == 1 && pread(file, &right, 1, offset + Page / 2) == 1, "the backing file does not cover both captured ranges");
+    check(left == std::byte{0x31} && right == std::byte{0x52}, "the backing file does not contain the restored snapshot");
+    close(file);
+
+    GuestArena::SharedBackingRun run{};
+    std::size_t count = 0;
+    check(GuestArena::GuestArenaSharedBackingRuns_nid_postfix(address(bytes), 2 * Page, &file, &run, 1, &count), "the run resolver missed the joined range");
+    check(count == 1 && run.offset == 0 && run.bytes == 2 * Page, "the run resolver did not return one continuous file range");
+    close(file);
+    check(!GuestArena::GuestArenaSharedBacking_nid_postfix(address(bytes + Page), 3 * Page, &file, &offset), "the backing covers a gap between captured ranges");
+    check(GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address(bytes + Page / 2), Page), "a failed import of joined replay backing cannot retry with a host pointer");
+    check(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address(bytes + Page), 3 * Page), "a range crossing a gap can retry as replay backing");
+    check(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address(bytes + 2 * Page), Page), "an unbacked range can retry as replay backing");
+    check(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address(bytes), 0), "an empty range can retry as replay backing");
+#else
+    static_cast<void>(directory);
+#endif
+}
+
 void testSubPageResets(const std::filesystem::path& directory) {
     constexpr std::size_t Block = 65536;
     auto* const block = allocate(Block);
@@ -1509,6 +1556,7 @@ int main(int argc, char** argv) {
         else if (mode == "zero") testReusedMemory(directory);
         else if (mode.starts_with("shader_prologue_")) testShaderCode(directory, true, mode);
         else if (mode == "shared_page") testSharedPage(directory);
+        else if (mode == "adjacent_shared_backing") testAdjacentSharedBacking(directory);
         else if (mode == "watched_existing") testWatchedExisting(directory);
         else if (mode == "sub_page_resets") testSubPageResets(directory);
         else if (mode == "partial_walk") testPartialWalk(directory);

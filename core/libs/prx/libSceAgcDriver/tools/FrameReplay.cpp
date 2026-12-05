@@ -38,6 +38,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <thread>
 #include <type_traits>
 #include <utility>
@@ -48,6 +49,7 @@
 #endif
 #ifdef __linux__
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
+#include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -300,6 +302,79 @@ void restoreSnapshot(const FrameCaptureReader& reader, const Skipped& skipped) {
 }
 
 #ifdef __linux__
+struct SharedRange {
+    std::uint64_t end;
+    int file;
+};
+
+std::mutex sharedRangesLock;
+std::map<std::uint64_t, SharedRange> sharedRanges;
+
+decltype(sharedRanges)::const_iterator findSharedRange(std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 0) return sharedRanges.cend();
+    const auto next = sharedRanges.upper_bound(address);
+    if (next == sharedRanges.begin()) return sharedRanges.cend();
+    const auto range = std::prev(next);
+    if (address >= range->second.end || bytes > range->second.end - address) return sharedRanges.cend();
+    return range;
+}
+
+bool sharedRangeOf(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset) {
+    const std::lock_guard lock(sharedRangesLock);
+    const auto range = findSharedRange(address, bytes);
+    if (range == sharedRanges.cend()) return false;
+    const int duplicate = fcntl(range->second.file, F_DUPFD_CLOEXEC, 0);
+    if (duplicate < 0) throw std::system_error(errno, std::generic_category(), "frame replay: duplicate a shared range backing");
+    *file = duplicate;
+    *offset = address - range->first;
+    return true;
+}
+
+bool sharedRangeAllowsHostFallback(std::uintptr_t address, std::size_t bytes) {
+    const std::lock_guard lock(sharedRangesLock);
+    return findSharedRange(address, bytes) != sharedRanges.cend();
+}
+
+bool sharedRangeRuns(std::uintptr_t address, std::size_t bytes, int* file, GuestArena::SharedBackingRun* runs, std::size_t capacity, std::size_t* count) {
+    *count = 0;
+    std::uint64_t offset = 0;
+    if (capacity == 0 || !sharedRangeOf(address, bytes, file, &offset)) return false;
+    runs[0] = GuestArena::SharedBackingRun{offset, bytes};
+    *count = 1;
+    return true;
+}
+
+void shareRange(std::uint64_t begin, std::uint64_t end) {
+    const auto bytes = end - begin;
+    const int file = memfd_create("frame replay range", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+    if (file < 0) throw std::system_error(errno, std::generic_category(), "frame replay: create a shared range backing");
+    if (ftruncate(file, static_cast<off_t>(bytes)) != 0 || fcntl(file, F_ADD_SEALS, F_SEAL_SHRINK | F_SEAL_GROW) != 0 || mmap(reinterpret_cast<void*>(static_cast<std::uintptr_t>(begin)), static_cast<std::size_t>(bytes), PROT_READ | PROT_WRITE, MAP_SHARED | MAP_FIXED, file, 0) == MAP_FAILED) {
+        const int error = errno;
+        close(file);
+        throw std::system_error(error, std::generic_category(), "frame replay: map a shared range backing at " + std::to_string(begin));
+    }
+    const std::lock_guard lock(sharedRangesLock);
+    sharedRanges[begin] = SharedRange{end, file};
+}
+
+void shareWatchedGpuRanges(std::span<const FrameMemoryChunk* const> watched) {
+    const auto page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    for (const auto* chunk : watched) {
+        if ((chunk->access & FrameRangeAccess::Gpu) != 0 && chunk->address % page == 0 && chunk->bytes % page == 0) {
+            ranges.emplace_back(chunk->address, chunk->address + chunk->bytes);
+        }
+    }
+    std::sort(ranges.begin(), ranges.end());
+    for (std::size_t index = 0; index < ranges.size();) {
+        auto [begin, end] = ranges[index++];
+        while (index < ranges.size() && ranges[index].first <= end) {
+            end = std::max(end, ranges[index++].second);
+        }
+        shareRange(begin, end);
+    }
+}
+
 void requireWatch(const FrameMemoryChunk& chunk) {
     const auto page = static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE));
     const auto first = chunk.address & ~(page - 1);
@@ -320,6 +395,12 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     progress();
     Skipped skipped;
     mapHostRanges(reader, skipped);
+#ifdef __linux__
+    GuestArena::GuestArenaSetSharedBacking_nid_postfix(&sharedRangeOf);
+    GuestArena::GuestArenaSetSharedBackingRuns_nid_postfix(&sharedRangeRuns);
+    GuestArena::GuestArenaSetSharedBackingHostFallback_nid_no_patch(&sharedRangeAllowsHostFallback);
+    std::vector<const FrameMemoryChunk*> newlyWatched;
+#endif
     std::vector<bool> owned;
     for (const auto& chunk : reader.Chunks()) owned.push_back(chunk.kind == FrameMemoryKind::Range && chunk.rangeKind != FrameRangeKind::Host && committedWritable(chunk.address, chunk.bytes));
     {
@@ -350,11 +431,15 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
             }
             commit(chunk);
 #ifdef __linux__
-            if (chunk.rangeKind == FrameRangeKind::Watched) requireWatch(chunk);
+            if (chunk.rangeKind == FrameRangeKind::Watched) newlyWatched.push_back(&chunk);
 #endif
             mutation.Add(pointer, bytes, (chunk.access & FrameRangeAccess::Readable) != 0, (chunk.access & FrameRangeAccess::Writable) != 0, gpu);
         }
     }
+#ifdef __linux__
+    shareWatchedGpuRanges(newlyWatched);
+    for (const auto* chunk : newlyWatched) requireWatch(*chunk);
+#endif
     restoreSnapshot(reader, skipped);
     return skipped;
 }
