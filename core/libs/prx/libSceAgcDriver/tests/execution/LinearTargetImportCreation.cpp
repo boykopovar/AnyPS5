@@ -528,31 +528,28 @@ bool DmaBufHostFallback(AgcDriver::VulkanDevice& device, bool settle) {
     DmaBufOriginalDeviceProc = context.deviceProc;
     RefusedSettleQueue = context.settleQueue;
     context.deviceProc = settle ? ResolveSettleRefusal : ResolveDmaBufRefusal;
-    for (const auto requester : {ImportRequester::Access, ImportRequester::ColorTarget}) {
-        Block block(ResidentBytes, 0, true);
-        GuestArena::GuestArenaSetSharedBackingHostFallback_nid_no_patch(FallbackRange);
-        if (!settle) GuestArena::GuestArenaSetSharedBackingRuns_nid_postfix(RefuseBackingDuplicate);
-        struct ResetFallback {
-            ~ResetFallback() { FallbackAddress.store(0, std::memory_order_relaxed); }
-        } reset;
-        Require(block.Watched(), "the fallback fixture did not start watched");
-        FallbackAddress.store(block.Address(), std::memory_order_relaxed);
-        FallbackRefusals.store(0, std::memory_order_relaxed);
-        DmaBufHostPointerQueries.store(0, std::memory_order_relaxed);
-        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-        const auto* imported = HostImportFor(context, block.Address(), block.bytes, requester);
-        Require(FallbackRefusals.load(std::memory_order_relaxed) == 1, "the injected dma-buf refusal was not reached exactly once");
-        if (requester == ImportRequester::ColorTarget) {
-            Require(imported == nullptr && block.Watched(), "color target fallback accepted an import or dropped tracking");
-            Require(DmaBufHostPointerQueries.load(std::memory_order_relaxed) == 0, "the color target attempted an unwatched host-pointer import");
-        } else {
-            Require(DmaBufHostPointerQueries.load(std::memory_order_relaxed) == 1, "access did not attempt one host-pointer import");
-            if (imported != nullptr) {
-                Require(!imported->dmaBuf && imported->unwatched, "access did not use the host-pointer import it accepted");
-            } else {
-                Require(block.Watched() && ExistingHostImportFor(context, block.Address(), block.bytes) == nullptr, "access could not fall back to copies with tracking intact");
-            }
-        }
+    Block block(ResidentBytes, 0, true);
+    GuestArena::GuestArenaSetSharedBackingHostFallback_nid_no_patch(FallbackRange);
+    if (!settle) GuestArena::GuestArenaSetSharedBackingRuns_nid_postfix(RefuseBackingDuplicate);
+    struct ResetFallback {
+        ~ResetFallback() { FallbackAddress.store(0, std::memory_order_relaxed); }
+    } reset;
+    Require(block.Watched(), "the fallback fixture did not start watched");
+    FallbackAddress.store(block.Address(), std::memory_order_relaxed);
+    FallbackRefusals.store(0, std::memory_order_relaxed);
+    DmaBufHostPointerQueries.store(0, std::memory_order_relaxed);
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    const auto* color = HostImportFor(context, block.Address(), block.bytes, ImportRequester::ColorTarget);
+    Require(FallbackRefusals.load(std::memory_order_relaxed) == 1, "the color target did not reach the injected dma-buf refusal");
+    Require(color == nullptr && block.Watched(), "color target fallback accepted an import or dropped tracking");
+    Require(DmaBufHostPointerQueries.load(std::memory_order_relaxed) == 0, "the color target attempted an unwatched host-pointer import");
+    const auto* access = HostImportFor(context, block.Address(), block.bytes, ImportRequester::Access);
+    Require(FallbackRefusals.load(std::memory_order_relaxed) == 2, "access did not retry the same dma-buf after the color restriction");
+    Require(DmaBufHostPointerQueries.load(std::memory_order_relaxed) == 1, "access did not attempt one host-pointer import");
+    if (access != nullptr) {
+        Require(!access->dmaBuf && access->unwatched, "access did not use the host-pointer import it accepted");
+    } else {
+        Require(block.Watched() && ExistingHostImportFor(context, block.Address(), block.bytes) == nullptr, "access could not fall back to copies with tracking intact");
     }
     std::puts(settle ? "settle refusal uses the host fallback policy" : "descriptor refusal uses the host fallback policy");
     return true;

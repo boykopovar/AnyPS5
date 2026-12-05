@@ -2768,9 +2768,10 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }, watchedHostPointer);
     if (step == readTrapped) return nullptr;
 #ifndef _WIN32
+    const bool fallbackWouldUnwatchColor = requester == ImportRequester::ColorTarget && !watchedHostPointer;
     const auto retryHostPointer = [&](const char* reason) {
         discardFailedImport(context, entry);
-        if (requester == ImportRequester::ColorTarget && !watchedHostPointer) return false;
+        if (fallbackWouldUnwatchColor) return false;
         std::fprintf(stderr, "[gpu] dma-buf import of 0x%llx+0x%llx %s at %s; host-pointer import\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), reason, step);
         step = readTrapped;
         GuestMemory::ImportWatched(base, bytes, [&] {
@@ -2800,7 +2801,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         const bool refused = step != nullptr && (std::strcmp(step, "UDMABUF_CREATE") == 0 || std::strcmp(step, "UDMABUF_CREATE_LIST") == 0);
         if (step != nullptr) {
             if (!refused && !hostFallback) failDmaBuf();
-            if (!retryHostPointer(refused ? "refused by udmabuf" : "failed")) return failedImport();
+            if (!retryHostPointer(refused ? "refused by udmabuf" : "failed")) return fallbackWouldUnwatchColor ? nullptr : failedImport();
         }
     } else if (step != nullptr && watchedDmaBuf != watchedHostPointer && state.dmaBufImportsCoherent) {
         int runsFile = -1;
@@ -2820,7 +2821,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         VkResult drainFailure = VK_SUCCESS;
         if ((step = settleImport(context, state, entry, result, &drainFailure)) != nullptr) {
             if (hostFallback && drainFailure == VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
-                if (!retryHostPointer("failed")) return failedImport();
+                if (!retryHostPointer("failed")) return fallbackWouldUnwatchColor ? nullptr : failedImport();
             } else {
                 discardFailedImport(context, entry);
                 if (dmaBufOnly || drainFailure != VK_SUCCESS) failDmaBuf();
