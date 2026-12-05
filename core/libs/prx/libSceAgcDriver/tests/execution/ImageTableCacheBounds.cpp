@@ -7,6 +7,7 @@
 #include "Optimization/ResourceMaterializer.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -355,7 +356,43 @@ void SrtMovingPerDraw(const GuestBlock& block) {
     std::puts(("image table draw cache bounds passed" + counts).c_str());
 }
 
+void AttachmentSetLayouts() {
+    using namespace AgcDriver::Graphics;
+    using namespace ShaderRecompiler;
+    Context context{};
+    context.limits.maxPerStageResources = 3;
+    context.limits.maxPerStageDescriptorStorageBuffers = 4;
+    context.limits.maxDescriptorSetStorageBuffers = 4;
+    context.storageBufferUpdateAfterBind = true;
+    context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers = 8;
+    RecompileResult fragment;
+    DescriptorBinding buffer{};
+    buffer.role = DescriptorRole::GuestBuffers;
+    buffer.kind = DescriptorKind::StorageBuffer;
+    buffer.count = 2;
+    fragment.bindings = {buffer};
+    const std::array<CompiledShader, 1> shaders{{{ShaderStage::Fragment, &fragment, 0}}};
+    Require(AttachmentSetLayoutRefusal(context, shaders, 1).empty(), "an attachment at the stage limit changed the layout");
+    Require(AttachmentSetLayoutRefusal(context, shaders, 2).find("require an update-after-bind descriptor pool") != std::string::npos,
+            "attachments crossing the stage limit did not report the pool change");
+
+    DescriptorBinding samplerTable{};
+    samplerTable.role = DescriptorRole::SamplerTable;
+    samplerTable.kind = DescriptorKind::Sampler;
+    samplerTable.count = 1;
+    fragment.bindings.push_back(samplerTable);
+    context.samplerTableCapacity = 1;
+    context.samplerTableUpdateAfterBind = true;
+    Require(AttachmentSetLayoutRefusal(context, shaders, 2).find("change the storage-buffer update-after-bind flags") != std::string::npos,
+            "attachments crossing the stage limit did not report changed flags in an existing update-after-bind pool");
+
+    fragment.bindings[0].role = DescriptorRole::GuestImages;
+    fragment.bindings[0].kind = DescriptorKind::SampledImage;
+    Require(AttachmentSetLayoutRefusal(context, shaders, 2).empty(), "attachments with unchanged pool and binding flags were refused");
+}
+
 void HeapSeed(const GuestBlock& block) {
+    AttachmentSetLayouts();
     Dispatch(block, 0);
     std::memcpy(block.Bytes(VertexOffset), TriangleVertexCode.data(), sizeof(TriangleVertexCode));
     std::memcpy(block.Bytes(PixelOffset), TablePixelCode.data(), sizeof(TablePixelCode));

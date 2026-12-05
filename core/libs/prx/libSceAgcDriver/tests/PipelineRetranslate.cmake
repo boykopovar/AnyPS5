@@ -65,7 +65,8 @@ message("${report}")
 if(HEAP_SEED)
     if(NOT warmed STREQUAL "0" OR
        NOT report MATCHES "compute records: [1-9][0-9]* verified, 0 deferred, 0 uncovered" OR
-       NOT report MATCHES "graphics records: [1-9][0-9]* verified, 0 substituted, 0 deferred, 0 uncovered")
+       NOT report MATCHES "graphics records: [1-9][0-9]* verified, 0 substituted, 0 deferred, 0 uncovered" OR
+       NOT report MATCHES "pipeline build jobs: 2 for 2 distinct pipeline IDs; 0 graphics inputs journaled for first draw")
         fail("Bindless compute and graphics retranslation" "${warmed}")
     endif()
     file(REMOVE_RECURSE "${fixture}")
