@@ -1,12 +1,47 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "unicode/ucnv.h"
+#include "ucnv_bld.h"
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
+
+#undef ucnv_setFromUCallBack
+#undef ucnv_setToUCallBack
+#undef ucnv_cbFromUWriteBytes
 
 namespace {
+
+std::array<std::uintptr_t, 5> expectedWrites{};
+std::uint32_t observedWrites = 0;
+
+void ObserveHostWrite(std::uintptr_t address, std::size_t bytes) {
+    for (std::size_t index = 0; index < expectedWrites.size(); ++index)
+        if (bytes && address == expectedWrites[index]) observedWrites |= 1u << index;
+    errno = EIO;
+}
+
+static_assert(std::is_same_v<decltype(&ucnv_setFromUCallBack),
+                             void (APS5_VABI*)(UConverter*, Icu::ConverterFromUCallback, const void*,
+                                               Icu::ConverterFromUCallback*, const void**, std::int32_t*)>);
+static_assert(std::is_same_v<decltype(&ucnv_setToUCallBack),
+                             void (APS5_VABI*)(UConverter*, Icu::ConverterToUCallback, const void*,
+                                               Icu::ConverterToUCallback*, const void**, std::int32_t*)>);
 
 void Require(bool condition, const char* message) {
     if (condition) return;
@@ -191,6 +226,339 @@ void ReplacementCallbacks() {
     Require(status == 10, "invalid replacement reasons preserve the error");
 }
 
+void WriteBytes() {
+    std::array<char, 8> target{'L', 'x', 'x', 'x', 'x', 'x', 'x', 'R'};
+    std::array<std::int32_t, 8> offsets{11, 12, 13, 14, 15, 16, 17, 18};
+    const std::array<char, 4> source{'a', '\0', static_cast<char>(0xff), 'z'};
+    UConverterFromUnicodeArgs arguments{};
+    arguments.size = sizeof(arguments);
+    arguments.target = target.data() + 2;
+    arguments.targetLimit = target.data() + 6;
+    arguments.offsets = offsets.data() + 2;
+    std::int32_t error = U_ZERO_ERROR;
+    errno = 73;
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), source.data(), 4, -19, &error);
+    Require(error == U_ZERO_ERROR, "byte writer success status");
+    Require(arguments.target == target.data() + 6, "byte writer advances target");
+    Require(arguments.offsets == offsets.data() + 6, "byte writer advances offsets");
+    Require(target == std::array<char, 8>{'L', 'x', 'a', '\0', static_cast<char>(0xff), 'z', 'x', 'R'}, "byte writer output and guards");
+    Require(offsets == std::array<std::int32_t, 8>{11, 12, -19, -19, -19, -19, 17, 18}, "byte writer offsets and guards");
+    Require(source == std::array<char, 4>{'a', '\0', static_cast<char>(0xff), 'z'}, "byte writer preserves source");
+    Require(errno == 73, "byte writer preserves errno");
+
+    UConverter converter{};
+    target = {'L', 'x', 'x', 'x', 'x', 'x', 'x', 'R'};
+    offsets = {11, 12, 13, 14, 15, 16, 17, 18};
+    arguments.converter = &converter;
+    arguments.target = target.data() + 2;
+    arguments.targetLimit = target.data() + 4;
+    arguments.offsets = offsets.data() + 2;
+    error = U_ZERO_ERROR;
+    expectedWrites = {reinterpret_cast<std::uintptr_t>(&arguments),
+                      reinterpret_cast<std::uintptr_t>(arguments.target),
+                      reinterpret_cast<std::uintptr_t>(arguments.offsets),
+                      reinterpret_cast<std::uintptr_t>(&converter),
+                      reinterpret_cast<std::uintptr_t>(&error)};
+    observedWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ObserveHostWrite);
+    errno = 73;
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), source.data(), 4, 23, &error);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(observedWrites == 31, "byte writer guards every native output");
+    Require(errno == 73, "byte writer preserves errno across write-watch hooks");
+    Require(error == U_BUFFER_OVERFLOW_ERROR, "byte writer overflow status");
+    Require(arguments.target == target.data() + 4 && arguments.offsets == offsets.data() + 4, "byte writer overflow advances output pointers");
+    Require(target == std::array<char, 8>{'L', 'x', 'a', '\0', 'x', 'x', 'x', 'R'}, "byte writer overflow target and guards");
+    Require(offsets == std::array<std::int32_t, 8>{11, 12, 23, 23, 15, 16, 17, 18}, "byte writer overflow offsets and guards");
+    Require(converter.charErrorBufferLength == 2 && converter.charErrorBuffer[0] == 0xff && converter.charErrorBuffer[1] == 'z', "byte writer overflow buffer");
+
+    constexpr auto capacity = sizeof(converter.charErrorBuffer);
+    std::array<char, capacity + 2> boundarySource{};
+    boundarySource.fill('b');
+    arguments.target = target.data() + 2;
+    arguments.targetLimit = arguments.target + 1;
+    arguments.offsets = offsets.data() + 2;
+    const auto beforeTarget = target;
+    const auto beforeOffsets = offsets;
+    error = U_ZERO_ERROR;
+    Require(Rejects([&] {
+        ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), boundarySource.data(),
+                             static_cast<std::int32_t>(boundarySource.size()), 9, &error);
+    }), "byte writer rejects overflow beyond converter capacity");
+    Require(target == beforeTarget && offsets == beforeOffsets && error == U_ZERO_ERROR &&
+            converter.charErrorBufferLength == 2 && arguments.target == target.data() + 2 &&
+            arguments.offsets == offsets.data() + 2, "capacity rejection preserves callback state");
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), boundarySource.data(),
+                         static_cast<std::int32_t>(capacity + 1), 9, &error);
+    Require(error == U_BUFFER_OVERFLOW_ERROR && converter.charErrorBufferLength == capacity &&
+            converter.charErrorBuffer[capacity - 1] == 'b', "byte writer accepts exact overflow capacity");
+
+    arguments.converter = reinterpret_cast<UConverter*>(std::uintptr_t{1});
+    arguments.target = target.data() + 4;
+    arguments.targetLimit = target.data() + 4;
+    arguments.offsets = nullptr;
+    error = U_ZERO_ERROR;
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), reinterpret_cast<const char*>(std::uintptr_t{1}), 0, INT32_MIN, &error);
+    Require(error == U_ZERO_ERROR && arguments.target == target.data() + 4, "byte writer zero length no access");
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(&arguments), reinterpret_cast<const char*>(std::uintptr_t{1}), -1, INT32_MAX, &error);
+    Require(error == U_ZERO_ERROR && arguments.target == target.data() + 4, "byte writer negative length no access");
+
+    error = U_ILLEGAL_ARGUMENT_ERROR;
+    errno = 91;
+    ucnv_cbFromUWriteBytes(reinterpret_cast<Icu::ConverterFromUnicodeArgs*>(std::uintptr_t{1}), reinterpret_cast<const char*>(std::uintptr_t{1}), INT32_MAX, INT32_MIN, &error);
+    Require(error == U_ILLEGAL_ARGUMENT_ERROR && errno == 91, "byte writer prefailed no access");
+    ucnv_cbFromUWriteBytes(nullptr, nullptr, INT32_MAX, INT32_MIN, &error);
+    Require(error == U_ILLEGAL_ARGUMENT_ERROR && errno == 91, "byte writer prefailed null arguments");
+
+    Require(Rejects([] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, nullptr); }), "byte writer rejects null status");
+    error = U_ZERO_ERROR;
+    Require(Rejects([&] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, &error); }), "byte writer rejects null arguments");
+    error = U_USING_DEFAULT_WARNING;
+    Require(Rejects([&] { ucnv_cbFromUWriteBytes(nullptr, nullptr, 0, 0, &error); }), "byte writer checks arguments on warning status");
+    Require(error == U_USING_DEFAULT_WARNING, "byte writer rejected arguments preserve warning");
+}
+
+void SetterArguments() {
+    std::int32_t error = 0;
+    const void* context = reinterpret_cast<const void*>(std::uintptr_t{0x1234});
+    auto fromAction = UCNV_FROM_U_CALLBACK_SKIP_nid_postfix;
+    auto toAction = UCNV_TO_U_CALLBACK_SKIP_nid_postfix;
+    ucnv_setFromUCallBack(nullptr, UCNV_FROM_U_CALLBACK_STOP_nid_postfix, context, &fromAction, &context, &error);
+    Require(error == 1, "FROM setter rejects a null converter");
+    Require(fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, "FROM setter leaves old action untouched on error");
+    Require(context == reinterpret_cast<const void*>(std::uintptr_t{0x1234}), "FROM setter leaves old context untouched on error");
+
+    error = 4;
+    ucnv_setToUCallBack(nullptr, UCNV_TO_U_CALLBACK_STOP_nid_postfix, context, &toAction, &context, &error);
+    Require(error == 4, "TO setter honors a pre-failed status");
+    Require(toAction == UCNV_TO_U_CALLBACK_SKIP_nid_postfix, "TO setter leaves old action untouched on pre-failed status");
+    Require(context == reinterpret_cast<const void*>(std::uintptr_t{0x1234}), "TO setter leaves old context untouched on pre-failed status");
+}
+
+int fromCalls = 0;
+
+void APS5_VABI CountingSkip(const void* context, Icu::ConverterFromUnicodeArgs*, const char16_t*, std::int32_t,
+                            std::int32_t codePoint, std::int32_t reason, std::int32_t* error) {
+    if (context != &fromCalls || reason > 2) return;
+    Require(codePoint == 0xd800 && reason == 1, "guest FROM callback sees the lone surrogate");
+    ++fromCalls;
+    *error = 0;
+}
+
+void SetterRoundTrip() {
+    std::int32_t error = 0;
+    UConverter* converter = u_getDefaultConverter_nid_postfix(&error);
+    Require(error == 0 && converter, "default converter opens");
+    Icu::ConverterFromUCallback fromAction = nullptr;
+    Icu::ConverterToUCallback toAction = nullptr;
+    const void* context = &error;
+    const char* first = "first";
+    const void* reset = &toAction;
+
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, first, &fromAction, &context, &error);
+    Require(error == 0 && fromAction && !context, "FROM default pair");
+    ucnv_setFromUCallBack(converter, CountingSkip, &fromCalls, &fromAction, &context, &error);
+    Require(error == 0 && fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix && context == first, "FROM replaced pair");
+    char output[8]{};
+    UErrorCode converted = U_ZERO_ERROR;
+    constexpr char16_t input[]{u'a', 0xd800, u'b'};
+    Require(ucnv_fromUChars(converter, output, sizeof(output), input, 3, &converted) == 2 && U_SUCCESS(converted),
+            "guest FROM callback skips");
+    Require(fromCalls == 1 && std::string_view(output) == "ab", "guest FROM callback runs once");
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_STOP_nid_postfix, nullptr, &fromAction, &context, &error);
+    Require(error == 0 && fromAction == CountingSkip && context == &fromCalls, "FROM guest pair");
+    ucnv_setFromUCallBack(converter, nullptr, reset, &fromAction, &context, &error);
+    Require(error == 0 && fromAction == UCNV_FROM_U_CALLBACK_STOP_nid_postfix && !context, "FROM reset pair");
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SUBSTITUTE_nid_postfix, nullptr, &fromAction, &context, &error);
+    Require(error == 0 && !fromAction && context == reset, "FROM reset context");
+
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, first, &toAction, &context, &error);
+    Require(error == 0 && toAction && !context, "TO default pair");
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_STOP_nid_postfix, nullptr, &toAction, &context, &error);
+    Require(error == 0 && toAction == UCNV_TO_U_CALLBACK_SKIP_nid_postfix && context == first, "TO replaced pair");
+    ucnv_setToUCallBack(converter, nullptr, reset, &toAction, &context, &error);
+    Require(error == 0 && toAction == UCNV_TO_U_CALLBACK_STOP_nid_postfix && !context, "TO reset pair");
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SUBSTITUTE_nid_postfix, nullptr, &toAction, &context, &error);
+    Require(error == 0 && !toAction && context == reset, "TO reset context");
+
+    u_releaseDefaultConverter_nid_postfix(converter);
+}
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteBytes = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteBytes) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+template<class TCall>
+void RequireRuntimeErrorKeepingErrno(TCall call, const char* message) {
+    errno = 71;
+    bool threw = false;
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    Require(threw && errno == 71, message);
+}
+
+void GetterRoundTrip() {
+    std::int32_t error = 0;
+    UConverter* converter = u_getDefaultConverter_nid_postfix(&error);
+    Require(error == 0 && converter, "getter converter opens");
+    Icu::ConverterFromUCallback fromAction = nullptr;
+    Icu::ConverterToUCallback toAction = nullptr;
+    Icu::ConverterFromUCallback previousFrom = nullptr;
+    Icu::ConverterToUCallback previousTo = nullptr;
+    const void* context = &error;
+    const void* previous = nullptr;
+    const char* first = "first";
+
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, first, &previousFrom, &previous, &error);
+    errno = 71;
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(errno == 71 && fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix && context == first, "FROM getter default pair");
+    ucnv_setFromUCallBack(converter, CountingSkip, &fromCalls, &previousFrom, &previous, &error);
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(fromAction == CountingSkip && context == &fromCalls, "FROM getter guest pair");
+    ucnv_setFromUCallBack(converter, previousFrom, previous, nullptr, nullptr, &error);
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(error == 0 && fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix && context == first, "FROM getter restored pair");
+
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_STOP_nid_postfix, first, &previousTo, &previous, &error);
+    ucnv_getToUCallBack_nid_postfix(converter, &toAction, &context);
+    Require(error == 0 && toAction == UCNV_TO_U_CALLBACK_STOP_nid_postfix && context == first, "TO getter pair");
+
+    auto* badContext = reinterpret_cast<const void**>(std::uintptr_t{0x10});
+    auto* badAction = reinterpret_cast<Icu::ConverterToUCallback*>(std::uintptr_t{0x10});
+    toAction = UCNV_TO_U_CALLBACK_SKIP_nid_postfix;
+    errno = 71;
+    Require(Rejects([&] { ucnv_getToUCallBack_nid_postfix(converter, &toAction, badContext); }) && errno == 71,
+            "getter rejects an unwritable context");
+    Require(toAction == UCNV_TO_U_CALLBACK_SKIP_nid_postfix, "rejected getter leaves the action unchanged");
+    context = first;
+    Require(Rejects([&] { ucnv_getToUCallBack_nid_postfix(converter, badAction, &context); }) && context == first,
+            "getter rejects an unwritable action");
+    u_releaseDefaultConverter_nid_postfix(converter);
+}
+
+void SetterHostWrite() {
+#ifdef _WIN32
+    const std::size_t pageSize = 4096;
+    auto* page = static_cast<char*>(VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(page != nullptr, "allocate read-only callback output page");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(page, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect callback output page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED, "allocate read-only callback output page");
+    auto* page = static_cast<char*>(mapping);
+    Require(mprotect(page, pageSize, PROT_READ) == 0, "protect callback output page");
+#endif
+
+    std::int32_t error = 0;
+    UConverter* converter = u_getDefaultConverter_nid_postfix(&error);
+    Require(error == 0 && converter, "default converter opens for HostWrite test");
+
+    auto* roFromAction = reinterpret_cast<Icu::ConverterFromUCallback*>(page);
+    auto* roToAction = reinterpret_cast<Icu::ConverterToUCallback*>(page);
+    auto* roContext = reinterpret_cast<const void**>(page + 32);
+    auto* badFromAction = reinterpret_cast<Icu::ConverterFromUCallback*>(std::uintptr_t{0x10});
+    auto* badContext = reinterpret_cast<const void**>(std::uintptr_t{0x10});
+    Icu::ConverterFromUCallback validFromAction = nullptr;
+    Icu::ConverterToUCallback validToAction = nullptr;
+    const void* validContext = nullptr;
+
+    {
+        const ScopedHostWriteHook hostWriteHook;
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roFromAction);
+        g_expectedHostWriteBytes = sizeof(*roFromAction);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, roFromAction, &validContext, &error); },
+            "FROM setter rejects read-only oldAction and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "FROM setter opens HostWrite for read-only oldAction");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roContext);
+        g_expectedHostWriteBytes = sizeof(*roContext);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, &validFromAction, roContext, &error); },
+            "FROM setter rejects read-only oldContext and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "FROM setter opens HostWrite for read-only oldContext");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(badFromAction);
+        g_expectedHostWriteBytes = sizeof(*badFromAction);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, badFromAction, nullptr, &error); },
+            "FROM setter rejects unmapped oldAction and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "FROM setter opens HostWrite for unmapped oldAction");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roToAction);
+        g_expectedHostWriteBytes = sizeof(*roToAction);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, roToAction, &validContext, &error); },
+            "TO setter rejects read-only oldAction and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "TO setter opens HostWrite for read-only oldAction");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roContext);
+        g_expectedHostWriteBytes = sizeof(*roContext);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, &validToAction, roContext, &error); },
+            "TO setter rejects read-only oldContext and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "TO setter opens HostWrite for read-only oldContext");
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(badContext);
+        g_expectedHostWriteBytes = sizeof(*badContext);
+        g_expectedHostWriteHits = 0;
+        RequireRuntimeErrorKeepingErrno(
+            [&] { ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, nullptr, badContext, &error); },
+            "TO setter rejects unmapped oldContext and preserves errno");
+        Require(g_expectedHostWriteHits == 1, "TO setter opens HostWrite for unmapped oldContext");
+
+        errno = EBUSY;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&validFromAction);
+        g_expectedHostWriteBytes = sizeof(validFromAction);
+        g_expectedHostWriteHits = 0;
+        ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, nullptr, &validFromAction, &validContext, &error);
+        Require(error == 0 && g_expectedHostWriteHits >= 2 && errno == EBUSY,
+                "FROM setter opens HostWrite on valid output and preserves host errno");
+
+        errno = EBUSY;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&validToAction);
+        g_expectedHostWriteBytes = sizeof(validToAction);
+        g_expectedHostWriteHits = 0;
+        ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_SKIP_nid_postfix, nullptr, &validToAction, &validContext, &error);
+        Require(error == 0 && g_expectedHostWriteHits >= 2 && errno == EBUSY,
+                "TO setter opens HostWrite on valid output and preserves host errno");
+    }
+
+    u_releaseDefaultConverter_nid_postfix(converter);
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, pageSize);
+#endif
+}
+
 }
 
 int main() {
@@ -198,4 +566,9 @@ int main() {
     IgnoredPointers();
     InvalidReasons();
     ReplacementCallbacks();
+    SetterArguments();
+    SetterRoundTrip();
+    GetterRoundTrip();
+    WriteBytes();
+    SetterHostWrite();
 }

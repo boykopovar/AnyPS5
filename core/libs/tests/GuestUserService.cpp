@@ -1,4 +1,5 @@
 #include "SceTypes.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include <array>
 #include <cerrno>
@@ -111,6 +112,13 @@ void VerifyLoggedInUser(int userId) {
 }
 
 int main() {
+    std::uint64_t uninitialisedAccountId = 0xdeadbeefu;
+    Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, &uninitialisedAccountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(uninitialisedAccountId == 0xdeadbeefu);
+    Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceGetNpAccountId(123, nullptr) == USER_SERVICE_ERROR_NOT_INITIALIZED);
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK);
+
     Require(sceUserServiceGetForegroundUser(nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     int foreground = -1;
     Require(sceUserServiceGetForegroundUser(&foreground) == USER_SERVICE_OK);
@@ -312,7 +320,28 @@ int main() {
     Require(sceUserServiceGetUserGroupNameList(-1, nullptr, sizeof(groupNameList), &groupNameCount) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     Require(sceUserServiceGetUserGroupNameList(-1, groupNameList, sizeof(groupNameList), nullptr) == USER_SERVICE_ERROR_INVALID_ARGUMENT);
     std::int32_t currentGroup = -7;
+    static int hostWriteCalls = 0;
+    static std::pair<std::uintptr_t, std::size_t> hostWriteRanges[2]{};
+    hostWriteCalls = 0;
+    hostWriteRanges[0] = {};
+    hostWriteRanges[1] = {};
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t addr, std::size_t size) {
+        if (hostWriteCalls < 2) {
+            hostWriteRanges[hostWriteCalls] = {addr, size};
+        }
+        ++hostWriteCalls;
+        errno = 99;
+    });
+    errno = 71;
     const int globalListError = sceUserServiceGetUserGroupNameList(-1, groupNameList, sizeof(groupNameList), &groupNameCount);
+    const int afterGlobalListErrno = errno;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(hostWriteCalls >= 2);
+    Require(hostWriteRanges[0].first == reinterpret_cast<std::uintptr_t>(&groupNameCount));
+    Require(hostWriteRanges[0].second == sizeof(groupNameCount));
+    Require(hostWriteRanges[1].first == reinterpret_cast<std::uintptr_t>(groupNameList));
+    Require(hostWriteRanges[1].second == sizeof(groupNameList));
+    Require(afterGlobalListErrno == 71);
     Require(globalListError == sceUserServiceGetCurrentUserGroupIndex(&currentGroup));
     Require(static_cast<unsigned>(globalListError) >> 16 == 0x8002u);
 
