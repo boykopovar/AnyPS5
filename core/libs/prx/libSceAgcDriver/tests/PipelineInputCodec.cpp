@@ -56,6 +56,13 @@ int main() {
     Require(contents.skipped.size() == 3, "the reader did not count the unsupported record version");
     Require(contents.compute.size() == 1 && contents.compute.front().id == compute.id && contents.compute.front().pushConstants, "compute record did not round-trip");
     Require(contents.requests.size() == 1, "request record did not round-trip");
+    unsigned streamedRequests = 0;
+    const auto streamed = ReadPipelineInputs(file, [&](const PipelineInputRequest& entry) {
+        Require(entry.id == request.id && entry.request == request.request, "streamed input did not preserve the request");
+        ++streamedRequests;
+    });
+    Require(streamedRequests == 1 && streamed.requests.empty() && streamed.validBytes == contents.validBytes,
+            "streaming the requests changed the valid prefix or retained the decoded body");
     const auto& decoded = contents.requests.front();
     Require(decoded.id == request.id && decoded.request == request.request && decoded.switches == request.switches &&
             decoded.target == request.target && decoded.context == request.context && decoded.imageViews == request.imageViews,
