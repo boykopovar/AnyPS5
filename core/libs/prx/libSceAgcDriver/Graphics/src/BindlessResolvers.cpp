@@ -66,6 +66,9 @@ ShaderRecompiler::DescriptorImageShape ShapeOf(ShaderRecompiler::RdnaImageDimens
 
 bool GuestBindlessMemory::Read(std::uint64_t address, std::span<std::uint32_t> words) {
     const auto bytes = words.size() * sizeof(std::uint32_t);
+    std::unique_lock gpu(GuestMemory::GpuMutex(), std::defer_lock);
+    if (!GuestMemory::GpuMutex().HeldByThisThread() && !gpu.try_lock())
+        throw std::runtime_error("bindless descriptor read deferred while the GPU lock is busy");
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes)) return false;
     GuestMemory::ReadCommittedUnsynced(address, std::as_writable_bytes(words));
     return true;

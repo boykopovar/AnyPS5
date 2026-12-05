@@ -1231,6 +1231,25 @@ void driverTests(const Device& device) {
     AgcDriver::Graphics::TextureDetiler detiler(context);
     context.detiler = &detiler;
     GuestBlock block;
+    {
+        AgcDriver::Graphics::GuestBindlessMemory memory;
+        const auto address = reinterpret_cast<std::uintptr_t>(block.memory);
+        std::array<std::uint32_t, 1> words{};
+        bool deferred = false;
+        {
+            std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+            std::thread background([&] {
+                try {
+                    static_cast<void>(memory.Read(address, words));
+                } catch (const std::runtime_error& error) {
+                    deferred = std::string_view(error.what()) == "bindless descriptor read deferred while the GPU lock is busy";
+                }
+            });
+            background.join();
+            Require(deferred, "a background descriptor read did not defer under the GPU lock");
+        }
+        Require(memory.Read(address, words), "a deferred descriptor read did not recover when the GPU lock was released");
+    }
     ShaderRecompiler::ImageResource image{};
     image.resourceClass = ShaderRecompiler::ImageResourceClass::Sampled;
     image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2D;

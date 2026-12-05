@@ -164,6 +164,10 @@ TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessRes
 }
 
 TextureService::~TextureService() {
+    StopAndJoinWorker();
+}
+
+void TextureService::StopAndJoinWorker() {
     StopWorker();
     if (worker.joinable()) worker.join();
 }
