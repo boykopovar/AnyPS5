@@ -1068,6 +1068,32 @@ void servingTests(const Device& device) {
     std::cout << "key table full within one batch: " << totals.evicted << " entries of tables not being served evicted, each of 3 dispatches in the batch read its own tables\n";
 }
 
+void pendingMissTests(const Device& device) {
+    Fixture fixture(device, 128u, 128u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    constexpr std::uint32_t Ready = 64u;
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Ready))};
+    service.Serve(served, recorder);
+    Require(service.Totals().entries == Ready, "the table was not full before the unrelated misses");
+    const auto misses = service.Totals().misses;
+    fixture.Dispatch(recorder, 0x810u);
+    Advance(recorder);
+    service.Serve(served, recorder);
+    Require(service.Totals().misses > misses, "the dispatch did not produce an unrelated miss");
+    for (std::uint32_t record = 0u; record < Ready; ++record) {
+        Require(service.Find(fixture.Key(record)).has_value(), "a pending miss displaced a key used by the served table");
+    }
+    fixture.Dispatch(recorder, 0x811u);
+    recorder.Sync();
+    Require(fixture.Check("ready table with unrelated misses", [](std::uint32_t record) { return record < Ready; }) == 0u,
+            "a ready table failed to sample while an unrelated miss was deferred");
+}
+
 void retryTests(const Device& device) {
     Fixture fixture(device, 64u, 64u);
     Recorder recorder(fixture.context, device.Timeline());
@@ -1956,6 +1982,7 @@ int main(int argc, char** argv) {
         stormTests(*device);
         fullTests(*device);
         servingTests(*device);
+        pendingMissTests(*device);
         retryTests(*device);
         perUseTests(*device);
         descriptorReuseTests(*device);

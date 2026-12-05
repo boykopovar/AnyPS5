@@ -520,6 +520,15 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
     if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
 }
 
+namespace {
+
+class BindlessKeyTableFull : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+}
+
 void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder) {
     if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     ++totals.fullEvictions;
@@ -532,7 +541,7 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
         if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     }
     const auto counts = table.Totals();
-    throw std::runtime_error("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and " + (serving.empty() ? std::string("every entry is used by the batch being recorded") : std::string("no entry outside the tables being served and the keys found through misses can be retired")));
+    throw BindlessKeyTableFull("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and " + (serving.empty() ? std::string("every entry is used by the batch being recorded") : std::string("no entry outside the tables being served and the keys found through misses can be retired")));
 }
 
 void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed) {
@@ -1218,7 +1227,11 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
                 }
                 revalidateServed(tracked, recorder, lock);
             }
-            resolveMisses(recorder, lock);
+            try {
+                resolveMisses(recorder, lock);
+            } catch (const BindlessKeyTableFull&) {
+                if (serving.empty()) throw;
+            }
             refreshPerUse(served, recorder, lock);
             retireNow(recorder);
         } catch (...) {
