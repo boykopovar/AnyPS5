@@ -159,6 +159,9 @@ def drain_replay_group(process):
                 os.killpg(process.pid, 0)
             except ProcessLookupError:
                 return
+            except PermissionError:
+                if sys.platform != "darwin":
+                    raise
             if time.monotonic() >= deadline:
                 raise RuntimeError("replay process group remains after termination")
             time.sleep(0.02)
@@ -466,7 +469,7 @@ def main(argv=None):
         return 2
     try:
         pattern = re.compile(args.match_regex)
-    except re.error as error:
+    except (re.error, RecursionError, OverflowError) as error:
         print(f"invalid --match-regex: {error}", file=sys.stderr)
         return 2
     minimizer = Minimizer(args, pattern)
