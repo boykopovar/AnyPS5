@@ -95,6 +95,14 @@ constexpr unsigned long UDMABUF_CREATE_LIST = 0;
 
 namespace AgcDriver::Graphics {
 
+std::uint64_t GuestAliasSerial() {
+#ifdef _WIN32
+    return GuestArena::GuestArenaAliasSerial_nid_no_patch();
+#else
+    return GuestWriteWatch::GuestWriteWatchAliasSerial_nid_postfix();
+#endif
+}
+
 // Image mirrors. The main guest image (the PE at 0x7ff6b...) is MEM_IMAGE memory, which
 // VK_EXT_external_memory_host refuses, and address-based shaders map every registered range, so each
 // of their builds copied the whole image (~55 MiB: ~40 MiB of read-only sections snapshotted and copied
@@ -7744,16 +7752,12 @@ struct GuestTopology {
     ViewListing listing = ViewListing::Refused;
     std::uint64_t stamp = 0;
     GuestViews views;
-    bool operator==(const GuestTopology&) const = default;
-};
+    std::uint64_t serial = 0;
 
-std::uint64_t guestAliasSerial() {
-#ifdef _WIN32
-    return GuestArena::GuestArenaAliasSerial_nid_no_patch();
-#else
-    return GuestWriteWatch::GuestWriteWatchAliasSerial_nid_postfix();
-#endif
-}
+    bool operator==(const GuestTopology& other) const {
+        return listing == other.listing && stamp == other.stamp && views == other.views;
+    }
+};
 
 GuestTopology listGuestViews(std::uint64_t begin, std::uint64_t end) {
     constexpr std::size_t MaxViews = 32;
@@ -7800,7 +7804,7 @@ GuestTopologies& Topologies() {
 }
 
 GuestTopology guestTopology(std::uint64_t begin, std::uint64_t end) {
-    const auto serial = guestAliasSerial();
+    const auto serial = GuestAliasSerial();
     auto& topologies = Topologies();
     if (serial != 0) {
         std::lock_guard lock(topologies.mutex);
@@ -7810,6 +7814,7 @@ GuestTopology guestTopology(std::uint64_t begin, std::uint64_t end) {
         }
     }
     auto topology = listGuestViews(begin, end);
+    topology.serial = serial;
     if (serial == 0) return topology;
     std::lock_guard lock(topologies.mutex);
     if (topologies.entries.size() >= GuestTopologies::MaxEntries) topologies.entries.clear();
@@ -7819,7 +7824,8 @@ GuestTopology guestTopology(std::uint64_t begin, std::uint64_t end) {
 
 
 void noteReadOverViews(Recorder& recorder, const GuestTopology& topology, std::uint64_t begin, std::uint64_t end) {
-    if (topology.listing == ViewListing::Capped || topology.listing == ViewListing::Refused) recorder.NoteGpuCopyWithUnknownAliases();
+    const bool unknown = topology.listing == ViewListing::Capped || topology.listing == ViewListing::Refused;
+    if (unknown || topology.serial != 0) recorder.NoteGpuCopyAliases(unknown ? 0u : topology.serial);
     recorder.NotePendingRead(begin, static_cast<std::size_t>(end - begin), Recorder::ReadKind::GpuCopy);
     for (const auto& [from, to] : topology.views) {
         if (from != begin || to != end) recorder.NotePendingRead(from, static_cast<std::size_t>(to - from), Recorder::ReadKind::GpuCopy);
@@ -8226,6 +8232,7 @@ bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* co
     }
     for (std::size_t index = 0; index < copies.size(); ++index) {
         auto* region = copies[index];
+        region->carriedAliasGeneration = joined[index]->generation;
         region->passShadow = std::move(joined[index]);
         region->copiedBack = true;
         region->shadowCopy = nullptr;
@@ -9512,6 +9519,10 @@ void GuestBufferMemory::RecordStagingCopies(Recorder& recorder) {
     }
     if (copies.empty()) return;
     Require(Recorder::Active() == &recorder, "staging copies recorded into a recorder that is not the device's");
+    for (const auto* region : copies) {
+        recorder.OpenBatch();
+        flushStorageOverViews(region->begin, region->end, "cached copied buffer region");
+    }
     if (profile) Copies().stagedReused.fetch_add(copies.size(), std::memory_order_relaxed);
     recordGpuCopies(copies, false);
 }
