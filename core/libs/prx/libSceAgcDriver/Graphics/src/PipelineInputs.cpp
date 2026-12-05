@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -220,6 +221,10 @@ std::vector<std::byte> encodeStages(std::span<const PipelineInputStage> stages) 
     return std::move(bytes.out);
 }
 
+bool validShaderStage(std::uint32_t stage) {
+    return stage <= static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh);
+}
+
 bool decodeStages(std::span<const std::byte> bytes, std::vector<PipelineInputStage>& stages) {
     Cursor cursor(bytes);
     const auto count = cursor.Raw<std::uint64_t>();
@@ -227,7 +232,9 @@ bool decodeStages(std::span<const std::byte> bytes, std::vector<PipelineInputSta
     stages.clear();
     for (std::uint64_t index = 0; index < count; ++index) {
         PipelineInputStage stage;
-        stage.stage = static_cast<ShaderRecompiler::ShaderStage>(cursor.Raw<std::uint32_t>());
+        const auto shaderStage = cursor.Raw<std::uint32_t>();
+        if (!validShaderStage(shaderStage)) return false;
+        stage.stage = static_cast<ShaderRecompiler::ShaderStage>(shaderStage);
         const auto generator = cursor.Raw<std::uint32_t>();
         if (generator > static_cast<std::uint32_t>(PipelineInputGenerator::TessellationCaptureGeometry)) return false;
         stage.generator = static_cast<PipelineInputGenerator>(generator);
@@ -582,8 +589,8 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 PipelineInputRequest request;
                 request.id = id;
                 std::uint32_t stage = 0;
-                if (!readRaw(at(fields, PipelineInputField::Stage), stage) ||
-                    stage > static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh)) return badRecord("unreadable: malformed stage");
+                if (!readRaw(at(fields, PipelineInputField::Stage), stage) || !validShaderStage(stage))
+                    return badRecord("unreadable: malformed stage");
                 request.stage = static_cast<ShaderRecompiler::ShaderStage>(stage);
                 if (!decodeSwitches(at(fields, PipelineInputField::Switches), request.switches)) return badRecord("unreadable: malformed switches");
                 if (!decodeNamed(at(fields, PipelineInputField::Target), request.target)) return badRecord("unreadable: malformed target");
@@ -621,7 +628,17 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 if (!readRaw(at(fields, PipelineInputField::RecipeFormat), graphics.recipeFormat)) return badRecord("unreadable: malformed graphics recipe format");
                 if (graphics.recipeFormat != PipelineInputsRecipeVersion) return skipped("incompatible: graphics recipe format");
                 const auto recipe = at(fields, PipelineInputField::Recipe);
-                if (recipe.empty()) return skipped("unreadable: empty graphics recipe");
+                GraphicsPipelineRecipe decoded;
+                if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) return badRecord("unreadable: malformed graphics recipe");
+                const bool stagesMatch = std::ranges::equal(graphics.stages, decoded.stages,
+                    [](const PipelineInputStage& input, const GraphicsPipelineRecipe::Stage& stage) {
+                        return input.stage == stage.stage && input.output == stage.identity &&
+                               input.pushConstantOffset == stage.pushConstantOffset;
+                    });
+                if (!stagesMatch) return badRecord("unreadable: graphics stages differ from recipe");
+                for (auto& stage : decoded.stages) stage.identity = {};
+                if (GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(decoded)) != id)
+                    return badRecord("unreadable: graphics input id mismatch");
                 if (!seenGraphics.insert(id).second) return skipped("duplicate: record held twice");
                 graphics.recipe.assign(recipe.begin(), recipe.end());
                 contents.graphics.push_back(std::move(graphics));
