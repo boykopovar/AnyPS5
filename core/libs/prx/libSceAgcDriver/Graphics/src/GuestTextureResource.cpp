@@ -1,3 +1,4 @@
+#include <atomic>
 #include <cstdio>
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
@@ -242,9 +243,8 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // reports which mips were wanted. Nothing is reported back here, which only affects what the title
     // chooses to stream, not what this access returns.
     if (minLodWarn != 0 || mipStatsCntId != 0 || mipStatsCntEn) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
+        static std::atomic_flag reported;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
             std::fprintf(stderr, "[gpu] texture streaming feedback (LOD warning / mip statistics) is not reported\n");
         }
     }
@@ -258,9 +258,8 @@ GuestTextureResource DecodeTextureResource(std::span<const std::uint32_t> descri
     // only the fast-clear keys in DCC metadata change what a read returns (see DccMetadata.hpp).
     static_cast<void>(writeCompress);
     if (dccColorTransf) {
-        static bool reported = false;
-        if (!reported) {
-            reported = true;
+        static std::atomic_flag reported;
+        if (!reported.test_and_set(std::memory_order_relaxed)) {
             std::fprintf(stderr, "[gpu] texture DCC color transform is ignored (word6=0x%08x word7=0x%08x)\n", words[6], words[7]);
         }
     }
