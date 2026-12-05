@@ -82,6 +82,8 @@ struct CrossThreadTaskHandlerState {
     bool killed = false;
     bool destroyed = false;
     bool replyScheduled = false;
+    bool completionRunning = false;
+    VoidCallableWrapper* completionToDelete = nullptr;
 };
 
 }  // namespace NKWebKit::WtfAbi
@@ -207,6 +209,7 @@ void* APS5_VABI RunTasks(void* argument) {
                     sizeof(completionCallback))) {
                 completionCallback = nullptr;
             }
+            state->completionRunning = completionCallback != nullptr;
         }
     }
     if (completionCallback) {
@@ -218,6 +221,13 @@ void* APS5_VABI RunTasks(void* argument) {
             && callbackVtable.call) {
             callbackVtable.call(completionCallback);
         }
+        VoidCallableWrapper* deferred = nullptr;
+        {
+            std::lock_guard lock(state->mutex);
+            state->completionRunning = false;
+            deferred = std::exchange(state->completionToDelete, nullptr);
+        }
+        Delete(deferred);
     }
     Release(state);
     return nullptr;
@@ -319,6 +329,8 @@ void Construct(CrossThreadTaskHandler* self, const char* function) {
 
 void Destroy(CrossThreadTaskHandler* self, const char* function) {
     if (!self) throw std::invalid_argument("null WTF::CrossThreadTaskHandler");
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(CrossThreadTaskHandler) != 0)
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     RequireReadableGuestBytes(self, sizeof(CrossThreadTaskHandler), function);
     const GuestArena::HostWrite writeGuard(self, sizeof(CrossThreadTaskHandler));
     if (!writeGuard.Open() || !GuestWritable_nid_no_patch(self, sizeof(CrossThreadTaskHandler)))
@@ -350,30 +362,21 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
     }
     StateRef pinned(pinnedState);
 
-    CrossThreadTaskHandlerState* nullState = nullptr;
-    if (!GuestCopyOut_nid_no_patch(
-            reinterpret_cast<unsigned char*>(self) + offsetof(CrossThreadTaskHandler, state),
-            &nullState,
-            sizeof(nullState))) {
-        std::lock_guard liveLock(LiveStatesLock());
-        const auto it = LiveStates().find(state);
-        if (it != LiveStates().end()) it->second.retiring = false;
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    }
     VoidCallableWrapper* nullCallback = nullptr;
     if (!GuestCopyOut_nid_no_patch(
             reinterpret_cast<unsigned char*>(self) + offsetof(CrossThreadTaskHandler, completionCallback),
             &nullCallback,
             sizeof(nullCallback))) {
-        static_cast<void>(GuestCopyOut_nid_no_patch(
-            reinterpret_cast<unsigned char*>(self) + offsetof(CrossThreadTaskHandler, state),
-            &state,
-            sizeof(state)));
         std::lock_guard liveLock(LiveStatesLock());
         const auto it = LiveStates().find(state);
         if (it != LiveStates().end()) it->second.retiring = false;
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
+    CrossThreadTaskHandlerState* nullState = nullptr;
+    const bool stateCleared = GuestCopyOut_nid_no_patch(
+        reinterpret_cast<unsigned char*>(self) + offsetof(CrossThreadTaskHandler, state),
+        &nullState,
+        sizeof(nullState));
     {
         std::lock_guard liveLock(LiveStatesLock());
         LiveStates().erase(state);
@@ -387,12 +390,14 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
         tasks.swap(state->tasks);
         replies.swap(state->replies);
         state->owner = nullptr;
+        if (state->completionRunning) state->completionToDelete = std::exchange(completionCallback, nullptr);
     }
     state->condition.notify_all();
     Delete(completionCallback);
     for (VoidCallableWrapper* reply : replies) Delete(reply);
     for (VoidCallableWrapper* task : tasks) Delete(task);
     Release(state);
+    if (!stateCleared) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 void PostTaskImpl(CrossThreadTaskHandler* self, VoidFunction* task, const char* function) {

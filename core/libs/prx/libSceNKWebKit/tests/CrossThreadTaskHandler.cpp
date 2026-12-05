@@ -355,6 +355,26 @@ static void TestTheCompletionCallback() {
     Require(TakeLog().empty() && liveCallables.load() == 0);
 }
 
+static void TestDestroyDuringCompletion() {
+    Handler handler;
+    std::atomic<bool> started{false};
+    std::atomic<bool> release{false};
+    handler.OnCompletion("done", [&] {
+        started = true;
+        while (!release) std::this_thread::yield();
+    });
+    handler.Sync();
+    killHandler(handler.get());
+    Wait(started);
+    destroy(handler.get());
+    Require(handler.get()->state == nullptr && handler.get()->completionCallback == nullptr);
+    Require(Same(TakeLog(), {"call:done:other"}));
+    release = true;
+    while (liveCallables.load() != 0) std::this_thread::yield();
+    Settle();
+    Require(Same(TakeLog(), {"delete:done:other"}));
+}
+
 static void TestDestruction() {
     Handler handler;
     std::atomic<bool> started{false};
@@ -611,6 +631,7 @@ int main() {
     TestTheEmptyTask();
     TestTheCompletionCallback();
     TestDestruction();
+    TestDestroyDuringCompletion();
     TestTheDeletingDestructor();
     TestNullArguments();
     TestGuestPointers();
