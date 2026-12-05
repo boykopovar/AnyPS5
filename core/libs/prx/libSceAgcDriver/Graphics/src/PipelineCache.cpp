@@ -284,17 +284,6 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
     if (liveBytes == settledBytes && onDisk == settledFile) return;
     const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
     if (!fileUnchanged) holdsFile = false;
-#ifdef _WIN32
-    if (!orphansSwept && mappedSaveFromBytes()) {
-        std::error_code error;
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-        if (!error) {
-            const auto removed = MappedCacheFile::RemoveOrphans(native);
-            orphansSwept = true;
-            if (removed != 0) std::fprintf(stderr, "[pipeline-cache] removed %zu mapped save files left by ended processes beside %s\n", removed, path.string().c_str());
-        }
-    }
-#endif
     const auto started = std::chrono::steady_clock::now();
     const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
@@ -387,7 +376,14 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             if (!affordable(window != 0 && window < size / 4 ? 4 * static_cast<std::uint64_t>(window) : size)) return;
             std::error_code error;
             const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-            if (!error) mapped = MappedCacheFile::Create(native, sizeof(FileHeader) + size, window, [](std::function<void()> body) { return Libc::StartHostThread(std::move(body)); });
+            if (!error) {
+                if (!orphansSwept) {
+                    const auto removed = MappedCacheFile::RemoveOrphans(native);
+                    orphansSwept = true;
+                    if (removed != 0) std::fprintf(stderr, "[pipeline-cache] removed %zu abandoned mapped saves beside %s\n", removed, path.string().c_str());
+                }
+                mapped = MappedCacheFile::Create(native, sizeof(FileHeader) + size, window, [](std::function<void()> body) { return Libc::StartHostThread(std::move(body)); });
+            }
             if (mapped != nullptr) contents = mapped->Data();
             else std::fprintf(stderr, "[pipeline-cache] cannot map a new file beside %s; saving from a buffer\n", path.string().c_str());
         }
