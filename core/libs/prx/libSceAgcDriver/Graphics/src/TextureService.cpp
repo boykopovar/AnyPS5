@@ -334,6 +334,7 @@ bool TextureService::readTable(TableReadJob& job) {
 }
 
 void TextureService::workerLoop() {
+    std::uint64_t lastAttempted = 0;
     while (true) {
         Lock lock(mutex);
         changed.wait_for(lock, std::chrono::milliseconds(4), [&] { return stopping || !queue.empty(); });
@@ -381,16 +382,22 @@ void TextureService::workerLoop() {
             }
             if (auto* recorder = Recorder::Active(); recorder != nullptr) {
                 lock.lock();
-                bool committed = false;
-                for (auto& [id, tracked] : tables) {
-                    if (tracked.state != TableState::Prepared) continue;
+                const auto prepared = [](const auto& item) { return item.second.state == TableState::Prepared; };
+                const auto split = tables.upper_bound(lastAttempted);
+                auto candidate = std::find_if(split, tables.end(), prepared);
+                if (candidate == tables.end()) {
+                    candidate = std::find_if(tables.begin(), split, prepared);
+                    if (candidate == split) candidate = tables.end();
+                }
+                if (candidate != tables.end()) {
+                    lastAttempted = candidate->first;
+                    auto& tracked = candidate->second;
                     const auto before = tracked.pending.size();
                     commitTable(tracked, *recorder, lock, options.commitChunk);
                     totals.workerCommitted += before - tracked.pending.size();
-                    committed = true;
-                    break;
+                } else {
+                    commitMisses(*recorder, lock, true);
                 }
-                if (!committed) commitMisses(*recorder, lock, true);
                 lock.unlock();
             }
         } catch (const std::exception& error) {
