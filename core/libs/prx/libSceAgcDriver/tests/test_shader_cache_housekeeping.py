@@ -73,6 +73,16 @@ def main():
             (current / name).write_bytes(b'cached bytes')
         for name in ('shader.bin', 'old.tmp.1', 'last-used'):
             os.utime(current / name, (old, old))
+        driver = root / 'driver'
+        (driver / 'binaries').mkdir(parents=True)
+        (driver / 'old.tmp.1').mkdir()
+        stale = [driver / 'vk-pipelines-t.bin.tmp.1.2', driver / 'vk-pipelines-t.bin.tmp.map.1.2.3', driver / 'binaries' / '0f.bin.tmp.1.2']
+        kept = [driver / 'vk-pipelines-t.bin', driver / 'binaries' / '0f.bin', driver / 'binaries' / '0f.bin.threshold']
+        fresh = [driver / 'vk-pipelines-t.bin.tmp.3.4', driver / 'binaries' / '0f.bin.tmp.3.4']
+        for path in stale + kept + fresh:
+            path.write_bytes(b'cached bytes')
+        for path in stale + kept + [driver / 'old.tmp.1']:
+            os.utime(path, (old, old))
         before = snapshot(outside)
         if mode.startswith('extended'):
             environment['ANYPS5_SHADER_CACHE_DIR'] = str(root)
@@ -96,6 +106,9 @@ def main():
         assert not (current / 'old.tmp.1').exists(), 'old temporary file was not removed'
         assert (current / 'fresh.tmp.1').read_bytes() == b'cached bytes'
         assert (current / 'shader.bin').read_bytes() == b'cached bytes'
+        assert not any(path.exists() for path in stale), 'old temporary file of the driver cache was not removed'
+        assert all(path.read_bytes() == b'cached bytes' for path in kept + fresh), 'a driver cache file was removed'
+        assert (driver / 'old.tmp.1').is_dir(), 'a directory in the driver cache was removed'
         print(mode + ': returned, active stamp refreshed, outside tree intact, eviction policy verified')
     finally:
         assert sandbox.parent == temporary and sandbox.name.startswith('aps5-housekeeping-')
