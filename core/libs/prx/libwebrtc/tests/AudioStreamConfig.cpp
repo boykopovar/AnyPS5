@@ -2,6 +2,7 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cerrno>
@@ -117,6 +118,64 @@ struct InaccessiblePage : ReadOnlyPage {
     }
 };
 
+template<typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 struct FakeReference {
     const void* const* vtable;
     char name;
@@ -207,7 +266,8 @@ void TestSendCodecSpec() {
     InitFormat(format, "multiopus-codec-name", 48000, 6);
     AddParameter(format, "channel_mapping", "0,4,1,2,3,5");
 
-    WebRtcAudioSendCodecSpec spec;
+    MappedObject<WebRtcAudioSendCodecSpec> specObj;
+    auto& spec = specObj.ref();
     std::memset(&spec, 0xcd, sizeof(spec));
     errno = 31;
     _ZN6webrtc15AudioSendStream6Config13SendCodecSpecC1EiRKNS_14SdpAudioFormatE_nid_postfix(&spec, 111, &format);
@@ -235,10 +295,18 @@ void TestSendCodecSpec() {
     InitFormat(format, "opus", 48000, 2);
     const auto liveBaseline = live;
     Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6Config13SendCodecSpecC1EiRKNS_14SdpAudioFormatE_nid_postfix(nullptr, 111, &format); }));
-    Require(ThrowsInvalid([&] {
-        _ZN6webrtc15AudioSendStream6Config13SendCodecSpecC1EiRKNS_14SdpAudioFormatE_nid_postfix(
-            static_cast<WebRtcAudioSendCodecSpec*>(readOnly.address), 111, &format);
-    }));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+        g_expectedHostWriteSize = sizeof(WebRtcAudioSendCodecSpec);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        Require(ThrowsInvalid([&] {
+            _ZN6webrtc15AudioSendStream6Config13SendCodecSpecC1EiRKNS_14SdpAudioFormatE_nid_postfix(
+                static_cast<WebRtcAudioSendCodecSpec*>(readOnly.address), 111, &format);
+        }));
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+    }
     Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6Config13SendCodecSpecC1EiRKNS_14SdpAudioFormatE_nid_postfix(&spec, 111, nullptr); }));
     Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6Config13SendCodecSpecD1Ev_nid_postfix(nullptr); }));
     Require(live == liveBaseline);
@@ -247,7 +315,8 @@ void TestSendCodecSpec() {
 }
 
 void TestSendStats() {
-    WebRtcAudioSendStreamStats stats;
+    MappedObject<WebRtcAudioSendStreamStats> statsObj;
+    auto& stats = statsObj.ref();
     std::memset(&stats, 0, sizeof(stats));
     InitGuestString(stats.codecName, std::string(5000, 'o'));
     stats.reportBlockDatas.begin = static_cast<unsigned char*>(_Znwm_nid_postfix(256));
@@ -286,7 +355,8 @@ void InitSendConfig(WebRtcAudioSendStreamConfig& config) {
 }
 
 void TestSendConfig() {
-    WebRtcAudioSendStreamConfig config;
+    MappedObject<WebRtcAudioSendStreamConfig> configObj;
+    auto& config = configObj.ref();
     InitSendConfig(config);
     releases.clear();
     _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(&config);
@@ -331,7 +401,8 @@ void TestSendConfigInvalid() {
     FakeReference factory{FakeVtable, 'f'};
     FakeReference broken{NoReleaseVtable, 'b'};
     FakeReference empty{nullptr, 'n'};
-    WebRtcAudioSendStreamConfig config;
+    MappedObject<WebRtcAudioSendStreamConfig> configObj;
+    auto& config = configObj.ref();
     InitSendConfig(config);
     InitGuestString(config.rtp.rid, "a-long-rid-value-on-the-heap");
     InitExtensions(config.rtp.extensions);
@@ -342,7 +413,14 @@ void TestSendConfigInvalid() {
     ReadOnlyPage readOnly;
     errno = 34;
     Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(nullptr); }));
-    Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(static_cast<WebRtcAudioSendStreamConfig*>(readOnly.address)); }));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+        g_expectedHostWriteSize = sizeof(WebRtcAudioSendStreamConfig);
+        g_expectedHostWriteHits = 0;
+        Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(static_cast<WebRtcAudioSendStreamConfig*>(readOnly.address)); }));
+        Require(g_expectedHostWriteHits == 1 && errno == 34);
+    }
     config.frameTransformer = &broken;
     Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(&config); }));
     config.frameTransformer = &empty;
@@ -370,7 +448,8 @@ void TestSendConfigInvalid() {
 }
 
 void TestReceiveStats() {
-    WebRtcAudioReceiveStreamStatsPrefix stats;
+    MappedObject<WebRtcAudioReceiveStreamStatsPrefix> statsObj;
+    auto& stats = statsObj.ref();
     std::memset(&stats, 0, sizeof(stats));
     InitGuestString(stats.codecName, "telephone-event-codec");
     errno = 35;
@@ -417,7 +496,8 @@ void AttachDecoders(WebRtcAudioReceiveStreamConfig& config) {
 }
 
 void TestReceiveConfig() {
-    WebRtcAudioReceiveStreamConfig config;
+    MappedObject<WebRtcAudioReceiveStreamConfig> configObj;
+    auto& config = configObj.ref();
     InitReceiveConfig(config);
     releases.clear();
     _ZN6webrtc27AudioReceiveStreamInterface6ConfigD1Ev_nid_postfix(&config);
@@ -441,7 +521,8 @@ void TestReceiveConfig() {
 
 void TestReceiveConfigInvalid() {
     FakeReference broken{NoReleaseVtable, 'b'};
-    WebRtcAudioReceiveStreamConfig config;
+    MappedObject<WebRtcAudioReceiveStreamConfig> configObj;
+    auto& config = configObj.ref();
     InitReceiveConfig(config);
     InitGuestString(config.syncGroup, "a-sync-group-on-the-heap");
     AttachDecoders(config);
@@ -451,7 +532,14 @@ void TestReceiveConfigInvalid() {
     ReadOnlyPage readOnly;
     errno = 37;
     Require(ThrowsInvalid([&] { _ZN6webrtc27AudioReceiveStreamInterface6ConfigD1Ev_nid_postfix(nullptr); }));
-    Require(ThrowsInvalid([&] { _ZN6webrtc27AudioReceiveStreamInterface6ConfigD1Ev_nid_postfix(static_cast<WebRtcAudioReceiveStreamConfig*>(readOnly.address)); }));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+        g_expectedHostWriteSize = sizeof(WebRtcAudioReceiveStreamConfig);
+        g_expectedHostWriteHits = 0;
+        Require(ThrowsInvalid([&] { _ZN6webrtc27AudioReceiveStreamInterface6ConfigD1Ev_nid_postfix(static_cast<WebRtcAudioReceiveStreamConfig*>(readOnly.address)); }));
+        Require(g_expectedHostWriteHits == 1 && errno == 37);
+    }
     config.decoderMap.size = 2;
     Require(ThrowsInvalid([&] { _ZN6webrtc27AudioReceiveStreamInterface6ConfigD1Ev_nid_postfix(&config); }));
     config.decoderMap.size = 4;
@@ -480,7 +568,8 @@ void TestReceiveConfigInvalid() {
 
 void TestSendConfigConstructor() {
     int transport = 0;
-    WebRtcAudioSendStreamConfig config;
+    MappedObject<WebRtcAudioSendStreamConfig> configObj;
+    auto& config = configObj.ref();
     std::memset(&config, 0xAA, sizeof(config));
     errno = 38;
     _ZN6webrtc15AudioSendStream6ConfigC1EPNS_9TransportE_nid_postfix(&config, &transport);
@@ -524,7 +613,8 @@ void TestSendConfigConstructor() {
 }
 
 void TestReceiveConfigConstructor() {
-    WebRtcAudioReceiveStreamConfig config;
+    MappedObject<WebRtcAudioReceiveStreamConfig> configObj;
+    auto& config = configObj.ref();
     std::memset(&config, 0xAA, sizeof(config));
     errno = 40;
     _ZN6webrtc27AudioReceiveStreamInterface6ConfigC1Ev_nid_postfix(&config);
@@ -558,7 +648,8 @@ void TestInaccessibleObjects() {
     InaccessiblePage hidden;
     WebRtcSdpAudioFormat format;
     InitFormat(format, "opus", 48000, 2);
-    WebRtcAudioSendCodecSpec spec;
+    MappedObject<WebRtcAudioSendCodecSpec> specObj;
+    auto& spec = specObj.ref();
     std::memset(&spec, 0xcd, sizeof(spec));
     const auto liveBaseline = live;
     releases.clear();
@@ -577,7 +668,8 @@ void TestInaccessibleObjects() {
 
     FakeReference factory{FakeVtable, 'f'};
     FakeReference hiddenVtable{static_cast<const void* const*>(hidden.address), 'h'};
-    WebRtcAudioSendStreamConfig sendConfig;
+    MappedObject<WebRtcAudioSendStreamConfig> sendConfigObj;
+    auto& sendConfig = sendConfigObj.ref();
     InitSendConfig(sendConfig);
     sendConfig.encoderFactory = &factory;
     sendConfig.frameTransformer = &hiddenVtable;
@@ -585,7 +677,8 @@ void TestInaccessibleObjects() {
     sendConfig.frameTransformer = static_cast<FakeReference*>(hidden.address);
     Require(ThrowsInvalid([&] { _ZN6webrtc15AudioSendStream6ConfigD1Ev_nid_postfix(&sendConfig); }));
 
-    WebRtcAudioReceiveStreamConfig receiveConfig;
+    MappedObject<WebRtcAudioReceiveStreamConfig> receiveConfigObj;
+    auto& receiveConfig = receiveConfigObj.ref();
     InitReceiveConfig(receiveConfig);
     receiveConfig.decoderMap.root = static_cast<WebRtcAudioDecoderMapNode*>(hidden.address);
     receiveConfig.decoderMap.beginNode = receiveConfig.decoderMap.root;
