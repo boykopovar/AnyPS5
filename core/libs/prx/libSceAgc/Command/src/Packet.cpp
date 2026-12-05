@@ -3,6 +3,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -92,9 +93,9 @@ private:
 
 std::uint32_t* StoreRegisterRange(CommandBuffer* buffer, std::uint32_t opcode, std::uint32_t offset, const std::uint32_t* values, std::uint32_t count, const char* function) {
     auto* packet = Allocate(buffer, count + 2u, function);
-    packet[0] = Header(opcode, count + 2u);
-    packet[1] = offset;
-    if (values != nullptr) std::copy(values, values + count, packet + 2);
+    const std::uint32_t head[] = {Header(opcode, count + 2u), offset};
+    StoreWords(packet, head, 2);
+    if (values != nullptr) StoreWords(packet + 2, values, count);
     return packet;
 }
 
@@ -210,13 +211,23 @@ std::uint32_t* Allocate(CommandBuffer* buffer, std::uint32_t count, const char* 
     return result;
 }
 
+#ifdef ANYPS5_ENABLE_TSAN
+static void ClearWords(std::uint32_t* destination, std::size_t count) {
+    for (std::size_t index = 0; index < count; ++index) std::atomic_ref<std::uint32_t>(destination[index]).store(0u, std::memory_order_relaxed);
+}
+#else
+static void ClearWords(std::uint32_t* destination, std::size_t count) {
+    std::fill_n(destination, count, 0u);
+}
+#endif
+
 std::uint32_t* Emit(CommandBuffer* buffer, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload, const char* function) {
     Require(payload.size() <= 0x4000u, function, "packet payload exceeds maximum size");
     const auto count = static_cast<std::uint32_t>(payload.size()) + 1u;
     const auto header = Header(opcode, count);
     auto* packet = Allocate(buffer, count, function);
-    packet[0] = header;
-    std::copy(payload.begin(), payload.end(), packet + 1);
+    StoreWords(packet, &header, 1);
+    StoreWords(packet + 1, payload.begin(), payload.size());
     return packet;
 }
 
@@ -228,8 +239,8 @@ void ValidatePacket(const std::uint32_t* packet, std::uint32_t opcode, std::uint
 std::uint32_t* WriteNop(CommandBuffer* buffer, std::uint32_t count, const char* function) {
     const auto header = count == 1 ? 0xffff1000u : Header(0x10u, count);
     auto* packet = Allocate(buffer, count, function);
-    packet[0] = header;
-    std::fill_n(packet + 1, count - 1u, 0u);
+    StoreWords(packet, &header, 1);
+    ClearWords(packet + 1, count - 1u);
     return packet;
 }
 
