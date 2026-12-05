@@ -2640,7 +2640,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         }
         if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
-    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, std::set<Bindless::TableUse>> runs;
+    std::map<std::tuple<std::uint64_t, std::uint32_t, std::uint32_t, std::uint32_t>, Bindless::TableUses> runs;
     for (const auto& [table, tableUses] : uses) {
         if (tableUses.empty()) continue;
         const auto& column = columns[table];
@@ -2648,10 +2648,18 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         if (dwords == 0u || dwords > Bindless::Table::DescriptorWords) continue;
         const bool linear = !column.indirect && column.stride >= dwords * 4u && column.stride % 4u == 0u;
         const auto stride = linear ? column.stride : DescriptorBytes;
+        const Bindless::TableUses shared(std::vector<Bindless::TableUse>(tableUses.begin(), tableUses.end()));
         std::uint64_t first = 0;
         std::uint32_t count = 0;
         const auto flush = [&] {
-            if (count != 0u) runs[{first, count, stride, dwords}].insert(tableUses.begin(), tableUses.end());
+            if (count != 0u) {
+                const auto [run, inserted] = runs.try_emplace({first, count, stride, dwords}, shared);
+                if (!inserted && run->second != shared) {
+                    std::vector<Bindless::TableUse> combined;
+                    std::ranges::set_union(run->second.Values(), shared.Values(), std::back_inserter(combined));
+                    run->second = Bindless::TableUses(std::move(combined));
+                }
+            }
             count = 0;
         };
         for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
@@ -2672,7 +2680,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
     }
     std::vector<Bindless::TableRegistration> out;
     out.reserve(runs.size());
-    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), std::vector<Bindless::TableUse>(runUses.begin(), runUses.end()), std::get<3>(run)});
+    for (const auto& [run, runUses] : runs) out.push_back({std::get<0>(run), std::get<1>(run), std::get<2>(run), runUses, std::get<3>(run)});
     return out;
 }
 
