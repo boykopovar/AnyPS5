@@ -3954,9 +3954,25 @@ std::mutex& copyDestinationsMutex() {
     return mutex;
 }
 
-std::vector<std::pair<std::uint64_t, std::uint64_t>>& copyDestinations() {
-    static auto* ranges = new std::vector<std::pair<std::uint64_t, std::uint64_t>>();
+struct CopyDestination {
+    std::uint64_t first = 0u;
+    std::uint64_t second = 0u;
+    std::uint64_t serial = 0u;
+};
+
+std::vector<CopyDestination>& copyDestinations() {
+    static auto* ranges = new std::vector<CopyDestination>();
     return *ranges;
+}
+
+std::uint64_t& copyDestinationSerial() {
+    static std::uint64_t serial = 0u;
+    return serial;
+}
+
+std::uint64_t newestCopyDestination() {
+    std::lock_guard lock(copyDestinationsMutex());
+    return copyDestinationSerial();
 }
 
 bool copiedOver(std::uint64_t address, std::size_t bytes) {
@@ -3964,9 +3980,9 @@ bool copiedOver(std::uint64_t address, std::size_t bytes) {
     return std::any_of(copyDestinations().begin(), copyDestinations().end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
 }
 
-void forgetCopiesInside(std::uint64_t address, std::size_t bytes) {
+void forgetCopiesInside(std::uint64_t address, std::size_t bytes, std::uint64_t notAfter = std::numeric_limits<std::uint64_t>::max()) {
     std::lock_guard lock(copyDestinationsMutex());
-    std::erase_if(copyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
+    std::erase_if(copyDestinations(), [&](const auto& range) { return range.serial <= notAfter && address <= range.first && range.second <= address + bytes; });
 }
 
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
@@ -5153,14 +5169,15 @@ void NoteCopyDestination(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(copyDestinationsMutex());
     auto& ranges = copyDestinations();
     std::erase_if(ranges, [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
-    ranges.emplace_back(address, address + bytes);
+    ranges.push_back({address, address + bytes, ++copyDestinationSerial()});
     if (ranges.size() > 256u) ranges.erase(ranges.begin());
 }
 
 namespace {
 
 bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote* pending) {
-    forgetCopiesInside(htileAddress, bytes);
+    if (pending == nullptr) forgetCopiesInside(htileAddress, bytes);
+    const auto copiesBefore = pending != nullptr ? newestCopyDestination() : 0u;
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(htileAddress, bytes);
     bool existing = false;
@@ -5204,6 +5221,11 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
         cleared[htileAddress] = bytes;
         publishRegisteredHtileFills();
     }
+    if (pending != nullptr) {
+        pending->copyAddress = htileAddress;
+        pending->copyBytes = bytes;
+        pending->copiesBefore = copiesBefore;
+    }
     return completionCandidate;
 }
 
@@ -5219,17 +5241,20 @@ bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
 }
 
 void CommitHtileFill(HtileFillNote& note) {
-    if (note.serial == 0u) return;
-    {
+    if (note.serial != 0u) {
         std::lock_guard lock(surfacesMutex());
         auto& states = htileFillStates();
         if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) found->second.pending = false;
     }
+    if (note.copyBytes != 0u) forgetCopiesInside(note.copyAddress, note.copyBytes, note.copiesBefore);
     note = {};
 }
 
 void DropHtileFill(HtileFillNote& note) noexcept {
-    if (note.serial == 0u) return;
+    if (note.serial == 0u) {
+        note = {};
+        return;
+    }
     {
         std::lock_guard lock(surfacesMutex());
         auto& states = htileFillStates();

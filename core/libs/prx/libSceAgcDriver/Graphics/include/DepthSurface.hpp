@@ -94,6 +94,9 @@ struct HtileFillNote {
     std::optional<std::size_t> previousBytes;
     std::uint64_t previousSerial = 0u;
     bool previousPending = false;
+    std::uint64_t copyAddress = 0u;
+    std::size_t copyBytes = 0u;
+    std::uint64_t copiesBefore = 0u;
 };
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
 void CommitHtileFill(HtileFillNote& note);

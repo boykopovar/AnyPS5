@@ -709,6 +709,32 @@ void htileDescriptorProofTests() {
     forgetCopies();
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill containing the straddling copy must give the descriptor its clear again");
 
+    NoteCopyDestination(address + bytes / 2u, 16u);
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        stored(descriptor, "a copy into the metadata under a fill whose dispatch is not recorded yet");
+    }
+    forget();
+    stored(descriptor, "a copy into the metadata after a fill whose dispatch was dropped");
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        fill.Commit();
+    }
+    forget();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill whose dispatch was recorded must give the descriptor its clear again after a copy");
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        NoteCopyDestination(address + bytes / 2u, 16u);
+        fill.Commit();
+    }
+    forget();
+    stored(descriptor, "a copy into the metadata made after a fill was noted and before its dispatch was recorded");
+    forgetCopies();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill noted after that copy must give the descriptor its clear again");
+
     NoteCopyDestination(address - 32u, 16u);
     NoteCopyDestination(address + bytes + 16u, 16u);
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "copies next to the metadata but outside it must not stop the proof");
