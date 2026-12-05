@@ -1786,6 +1786,27 @@ void stateConsistencyTests(const Device& device) {
         Require(resident && resident->fault == 0u, "a refusal prepared before remapping was installed after remapping");
         recorder.Sync();
     }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.idleSubmits = 1u;
+        options.maxIdleTables = 2u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        for (std::uint32_t index = 0u; index < 4u; ++index) {
+            const auto id = service.Register(fixture.Registration(index, 1u));
+            Require(service.WaitPrimed(id, 10000u) && service.Primed(id), "the worker did not finish its unserved table");
+        }
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        service.Revalidate(recorder);
+        Require(service.Registrations().size() == 4u, "the table limit reclaimed recently primed tables");
+        Advance(recorder);
+        Advance(recorder);
+        service.Revalidate(recorder);
+        Require(service.Registrations().size() == options.maxIdleTables, "unserved primed tables could not be reclaimed");
+        recorder.Sync();
+    }
     std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, and idle table reclamation passed\n";
 }
 
