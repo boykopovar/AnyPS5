@@ -1435,7 +1435,14 @@ void testBusyStart(const std::filesystem::path& tool) {
             waitUntil([&] { return passed(trailing + step - 1); }, "the compute queue did not pass the gate the released REWIND tail wrote");
         }
         waitUntil([&] { return (step + 1 == Flips || parkedOn(controls[step].load())) && parkedOn(gates + step) && passed(early + step); }, "the queues did not park on the REWIND and the gate of the next frame");
-        if (step == 1) std::atomic_ref<std::uint32_t>(early[step]).store(Kept, std::memory_order_release);
+        if (step == 1) {
+            std::vector<AgcDriver::DriverDetail::ParkedSubmission> parked;
+            std::vector<std::uint64_t> finished;
+            std::string refusal;
+            check(!AgcDriver::DriverDetail::Driver::Get().ParkedSubmissions(parked, finished, refusal) && parked.empty(),
+                  "parked submissions were inspected without holding the workers for capture");
+            std::atomic_ref<std::uint32_t>(early[step]).store(Kept, std::memory_order_release);
+        }
         const auto began = std::chrono::steady_clock::now();
         flip();
         slowest = std::max(slowest, std::chrono::steady_clock::now() - began);

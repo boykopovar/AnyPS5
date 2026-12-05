@@ -206,6 +206,7 @@ private:
     static constexpr std::uint64_t ParkWithoutGuestCommands = 3;
     static constexpr std::uint64_t ParkAfterQueueState = 4;
     static constexpr std::uint64_t ParkWordsChanged = 5;
+    static constexpr std::uint64_t ParkWithRegisterLists = 6;
     static ParkPoint& parkPoint();
     static ParkResume resumeAt(const Submission& submission, std::optional<std::size_t> parked);
     static ParkResume resumeAtRewind(const Submission& stalled);
@@ -515,11 +516,7 @@ private:
         std::atomic<std::uint64_t> mask{0};
         std::atomic<std::uint64_t> shape{0};
         std::atomic<std::uint64_t> generation{0};
-        std::atomic<std::uint64_t> resume{0};
-        std::atomic<std::uint64_t> resumeWords{0};
-        std::atomic<std::uint64_t> resumeSerial{0};
-        std::atomic<std::uint64_t> resumeCopied{0};
-        std::atomic<std::uint64_t> resumeHash{0};
+        ParkPoint park;
     };
     struct AwaitedFields {
         std::uint64_t address;
