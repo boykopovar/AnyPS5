@@ -42,6 +42,10 @@ void WaitUntil(const std::function<bool()>& condition, const std::string& messag
     Require(Eventually(condition), message);
 }
 
+bool ObservedBackgroundWait(CompileMemory& memory, const std::atomic<bool>& done) {
+    return Eventually([&] { return done.load() || memory.BackgroundWaiting() != 0; }) && memory.BackgroundWaiting() != 0;
+}
+
 void WaitForGatedWorker(const std::function<bool()>& condition, std::atomic<bool>& release, std::thread& worker, const std::string& message) {
     const bool ready = Eventually(condition);
     if (!ready) {
@@ -448,6 +452,27 @@ void CheckBackgroundThatNeverFitsIsSkipped() {
     Require(!admission.Admitted() && memory.Skipped() == 1 && memory.BackgroundInFlight() == 0, "a background compile that leaves no room for one like it at use with nothing in flight was not skipped");
 }
 
+void CheckRefusedBuildDoesNotRaiseTheEstimate() {
+    auto headroom = 3 * ModuleCost;
+    CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom}; }, 1ms, ModuleCost);
+    {
+        const CompileMemory::Background oversized(memory, Giant);
+        Require(!oversized.Admitted(), "the oversized build was admitted");
+    }
+    {
+        const CompileMemory::Background small(memory, Module);
+        Require(small.Admitted(), "a refused build raised the estimate for a later build");
+    }
+    headroom = ModuleCost + 2 * CompileMemory::EstimateHostBytes(Giant);
+    {
+        const CompileMemory::Background large(memory, Giant);
+        Require(large.Admitted(), "the large build did not fit once headroom grew");
+    }
+    headroom = 3 * ModuleCost;
+    const CompileMemory::Background small(memory, Module);
+    Require(!small.Admitted(), "a successful large admission did not raise the estimate for first use");
+}
+
 void CheckBackgroundLeavesTheReserve() {
     const std::uint64_t reserve = ModuleCost * 2;
     CompileMemory tight([&] { return std::optional<std::uint64_t>{2 * ModuleCost + reserve - 1}; }, 1ms, reserve);
@@ -474,16 +499,17 @@ void CheckBackgroundBesideForegroundLeavesTheReserve() {
     });
     WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
     std::atomic<bool> admitted{false};
+    std::atomic<bool> done{false};
     std::thread background([&] {
         const CompileMemory::Background admission(memory, Module / 2);
         admitted = admission.Admitted();
+        done = true;
     });
-    std::this_thread::sleep_for(50ms);
-    const bool early = admitted.load();
+    const bool waited = ObservedBackgroundWait(memory, done);
     releaseForeground = true;
     foreground.join();
     background.join();
-    Require(!early, "a background compile that fits beside a foreground compile only by using the reserve started");
+    Require(waited, "a background compile did not wait for the foreground compile to free the reserve");
     Require(admitted.load(), "a background compile that leaves the reserve once the foreground compile ended was not admitted");
 }
 
@@ -507,35 +533,44 @@ void CheckBackgroundWaitsForForeground() {
     });
     WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
     std::atomic<bool> admitted{false};
+    std::atomic<bool> done{false};
     std::thread background([&] {
         const CompileMemory::Background admission(memory, Module);
         admitted = admission.Admitted();
+        done = true;
     });
-    std::this_thread::sleep_for(50ms);
-    const bool early = admitted.load();
+    const bool waited = ObservedBackgroundWait(memory, done);
     releaseForeground = true;
     foreground.join();
     background.join();
-    Require(!early, "a background compile started while a foreground compile held the headroom it needed");
+    Require(waited, "a background compile did not wait for the foreground compile's headroom");
     Require(admitted.load(), "a background compile that fits once the foreground compile ended was not admitted");
 }
 
 void CheckBackgroundWaitsForHeadroom() {
     std::atomic<std::uint64_t> headroom{2 * ModuleCost};
     CompileMemory memory([&] { return std::optional<std::uint64_t>{headroom.load()}; }, 1ms);
-    const CompileMemory::Background first(memory, Module);
-    Require(first.Admitted(), "the first background compile was held");
     std::atomic<bool> admitted{false};
-    std::thread second([&] {
-        const CompileMemory::Background admission(memory, Module);
-        admitted = admission.Admitted();
-    });
-    std::this_thread::sleep_for(30ms);
-    const bool early = admitted.load();
-    headroom = ModuleCost * 3;
+    std::atomic<bool> done{false};
+    std::jthread second;
+    bool waited = false;
+    bool finishedWithFirstHeld = false;
+    {
+        const CompileMemory::Background first(memory, Module);
+        Require(first.Admitted(), "the first background compile was held");
+        second = std::jthread([&](std::stop_token stop) {
+            const CompileMemory::Background admission(memory, Module, stop);
+            admitted = admission.Admitted();
+            done = true;
+        });
+        waited = ObservedBackgroundWait(memory, done);
+        headroom = ModuleCost * 3;
+        finishedWithFirstHeld = Eventually([&] { return done.load(); });
+    }
+    if (!finishedWithFirstHeld) second.request_stop();
     second.join();
-    Require(!early, "a second background compile started without headroom for both and one at use");
-    Require(admitted.load(), "a background compile was not admitted once the headroom grew");
+    Require(waited, "a second background compile did not wait for headroom for both and one at use");
+    Require(finishedWithFirstHeld && admitted, "a background compile did not finish after headroom grew with the first build still held");
 }
 
 void CheckRetryWaitsForBackground() {
@@ -741,6 +776,7 @@ int main() {
         CheckUnknownHeadroomUsesWorkerLimit();
         CheckBackgroundThatFitsAlonePasses();
         CheckBackgroundThatNeverFitsIsSkipped();
+        CheckRefusedBuildDoesNotRaiseTheEstimate();
         CheckBackgroundLeavesTheReserve();
         CheckBackgroundBesideForegroundLeavesTheReserve();
         CheckForegroundIsNeverHeld();

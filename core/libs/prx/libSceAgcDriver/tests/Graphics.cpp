@@ -15612,6 +15612,37 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         const auto repeated = PipelineJournalTotals();
         Require(repeated.recordedGraphics == recorded.recordedGraphics && repeated.recordedCompute == recorded.recordedCompute && repeated.recordedModules == recorded.recordedModules, "a repeated pipeline was recorded again");
         Require(std::filesystem::file_size(journalFile) > 0, "the journal file is empty");
+        {
+            constexpr auto heldBytes = AgcDriver::CompileMemory::BuildBytes;
+            AgcDriver::CompileMemory memory([] { return std::optional<std::uint64_t>{2 * heldBytes}; }, std::chrono::seconds(30));
+            auto blocked = context;
+            blocked.compileMemory = &memory;
+            const auto until = [](const auto& ready) {
+                const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+                while (!ready()) {
+                    if (std::chrono::steady_clock::now() >= deadline) return false;
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                return true;
+            };
+            const auto beforeCancel = PipelineJournalTotals();
+            std::shared_ptr<PipelineJournalReplay> replay;
+            bool waited = false;
+            bool finishedWithCompileHeld = false;
+            {
+                const AgcDriver::CompileMemory::Background hold(memory, 0);
+                Require(hold.Admitted(), "the fixture could not hold a background compile");
+                replay = StartPipelineJournalReplay(blocked, fingerprint, {[](const ShaderRecompiler::RecompileResult&, bool) { return ComputePipelineReplayStatus::Present; }});
+                Require(replay != nullptr, "the replay for the cancellation fixture did not start");
+                waited = until([&] { return replay->Done() || memory.BackgroundWaiting() != 0; }) && memory.BackgroundWaiting() != 0;
+                replay->Cancel();
+                finishedWithCompileHeld = until([&] { return replay->Done(); });
+            }
+            replay->Wait();
+            Require(waited && finishedWithCompileHeld, "cancelled graphics replay did not leave admission while headroom was still held");
+            const auto afterCancel = PipelineJournalTotals();
+            Require(afterCancel.replayedGraphics == beforeCancel.replayedGraphics && afterCancel.replayMemoryRefused == beforeCancel.replayMemoryRefused, "cancelled admission was counted as a graphics build or a memory refusal");
+        }
         const auto storeBefore = PipelineStoreTotals();
         std::vector<std::byte> receivedWords;
         ShaderRecompiler::RecompileResult received;

@@ -15,6 +15,7 @@
 #include <list>
 #include <mutex>
 #include <optional>
+#include <stop_token>
 #include <string>
 #include <system_error>
 #include <utility>
@@ -188,32 +189,36 @@ public:
 
     class Background {
     public:
-        Background(CompileMemory& memory, std::uint64_t spirvBytes) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
+        Background(CompileMemory& memory, std::uint64_t spirvBytes, std::stop_token stop = {}) : memory(memory), bytes(EstimateHostBytes(spirvBytes)), outer(current) {
             std::unique_lock lock(memory.mutex);
-            memory.largest = std::max(memory.largest, bytes);
-            for (;;) {
-                if (memory.retrying == 0) {
-                    const auto available = memory.headroom();
-                    const auto job = memory.jobHeadroom ? memory.jobHeadroom() : std::nullopt;
-                    const auto unlimited = std::numeric_limits<std::uint64_t>::max();
-                    const auto host = available ? *available - std::min(*available, memory.reserve) : unlimited;
-                    const auto usable = std::min(host, job.value_or(unlimited));
-                    const auto needed = bytes + memory.largest + memory.backgroundBytes + memory.foregroundBytes;
-                    if ((!available.has_value() || *available >= memory.reserve) && needed <= usable) break;
-                    if (memory.background == 0 && memory.foreground == 0) {
-                        if (++memory.skipped > ReportedSkips) return;
-                        std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and room for a %llu MiB compile at use, and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(memory.largest >> 20u), static_cast<unsigned long long>(usable >> 20u));
-                        return;
-                    }
-                }
+            bool fits = false;
+            const auto decided = [&] {
+                if (stop.stop_requested()) return true;
+                if (memory.retrying != 0) return false;
+                const auto available = memory.headroom();
+                const auto job = memory.jobHeadroom ? memory.jobHeadroom() : std::nullopt;
+                const auto unlimited = std::numeric_limits<std::uint64_t>::max();
+                const auto host = available ? *available - std::min(*available, memory.reserve) : unlimited;
+                const auto usable = std::min(host, job.value_or(unlimited));
+                const auto firstUse = std::max(memory.largest, bytes);
+                const auto needed = bytes + firstUse + memory.backgroundBytes + memory.foregroundBytes;
+                fits = (!available.has_value() || *available >= memory.reserve) && needed <= usable;
+                if (fits) return true;
+                if (memory.background != 0 || memory.foreground != 0) return false;
+                if (++memory.skipped <= ReportedSkips) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and room for a %llu MiB compile at use, and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(firstUse >> 20u), static_cast<unsigned long long>(usable >> 20u));
+                return true;
+            };
+            if (!decided()) {
                 struct Wait {
                     std::uint64_t& count;
                     explicit Wait(std::uint64_t& count) : count(count) { ++count; }
                     ~Wait() { --count; }
                 } waiting(memory.backgroundWaiting);
-                memory.changed.wait_for(lock, memory.poll);
+                while (!memory.changed.wait_for(lock, stop, memory.poll, decided)) {}
             }
+            if (!fits || stop.stop_requested()) return;
             admitted = true;
+            memory.largest = std::max(memory.largest, bytes);
             ++memory.background;
             memory.backgroundBytes += bytes;
             current = this;
@@ -310,11 +315,6 @@ public:
         return foreground;
     }
 
-    std::uint64_t ForegroundBytes() const {
-        std::lock_guard lock(mutex);
-        return foregroundBytes;
-    }
-
     std::uint64_t Retries() const {
         std::lock_guard lock(mutex);
         return retries;
@@ -337,7 +337,7 @@ private:
 
     static inline thread_local Background* current = nullptr;
     mutable std::mutex mutex;
-    std::condition_variable changed;
+    std::condition_variable_any changed;
     Headroom headroom;
     Headroom jobHeadroom;
     std::chrono::milliseconds poll;

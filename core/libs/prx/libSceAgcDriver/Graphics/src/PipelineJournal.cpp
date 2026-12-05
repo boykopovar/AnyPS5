@@ -22,6 +22,7 @@
 #include <mutex>
 #include <set>
 #include <span>
+#include <stop_token>
 #include <system_error>
 #include <thread>
 #include <type_traits>
@@ -1396,7 +1397,7 @@ public:
         Wait();
     }
 
-    void Cancel() override { cancelled.store(true, std::memory_order_relaxed); }
+    void Cancel() override { stop.request_stop(); }
 
     void Wait() override {
         for (auto& worker : workers) {
@@ -1443,7 +1444,7 @@ private:
             }
         });
         for (;;) {
-            if (cancelled.load(std::memory_order_relaxed)) break;
+            if (stop.stop_requested()) break;
             const auto index = cursor.fetch_add(1, std::memory_order_relaxed);
             if (index >= loaded.entries.size()) break;
             try {
@@ -1543,16 +1544,17 @@ private:
             shaders.push_back({entry.graphics.stages[index].stage, result.get(), entry.graphics.stages[index].pushConstantOffset});
             results.push_back(std::move(result));
         }
-        std::uint64_t spirvBytes = 0;
-        for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
-        const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
-        if (!admission.Admitted()) {
-            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
-            return;
-        }
         const auto layouts = DescribeSetLayouts(context, shaders);
         if (!std::ranges::equal(layouts.mainKey, entry.graphics.mainLayoutKey) || !std::ranges::equal(layouts.fragmentKey, entry.graphics.fragmentLayoutKey) || layouts.layouts.split != entry.graphics.splitSets) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        std::uint64_t spirvBytes = 0;
+        for (const auto& result : results) spirvBytes += result->spirv.size() * sizeof(std::uint32_t);
+        const CompileMemory::Background admission(PipelineCompileMemory(context.compileMemory), spirvBytes, stop.get_token());
+        if (stop.stop_requested()) return;
+        if (!admission.Admitted()) {
+            counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
         bool created = false;
@@ -1568,7 +1570,7 @@ private:
     std::atomic<std::size_t> cursor{0};
     std::atomic<unsigned> active{0};
     std::atomic<bool> finished{false};
-    std::atomic<bool> cancelled{false};
+    std::stop_source stop;
     std::chrono::steady_clock::time_point started;
 };
 
