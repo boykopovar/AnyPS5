@@ -1796,7 +1796,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
         source.shader.code = linked.code;
         source.context.linkedCallFallbacks = linked.fallbacks;
     }
-    std::unique_lock lock(snapshot.prepared->mutex);
+    auto lock = LockPreparation(snapshot.prepared->mutex);
     AwaitRegisteredPreparation(*snapshot.prepared, lock);
     if (std::ranges::find(snapshot.prepared->convertedSamples, codeOffset) != snapshot.prepared->convertedSamples.end()) source.context.convertedSamples = true;
     if (std::ranges::find(snapshot.prepared->layerRowSamples, codeOffset) != snapshot.prepared->layerRowSamples.end()) source.context.layerRowSamples = true;
@@ -2718,7 +2718,17 @@ void SubmitComputePrebuild(std::function<void()> task) {
 }
 
 bool TrySubmitComputePrebuild(std::function<void()> task) {
-    return RegistrationPreparePool::Prebuild().TrySubmit(task, true, 0);
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    return pool != nullptr && pool->TrySubmit(task, true, 0);
+}
+
+bool SkippedDispatchPrebuildEnabled() {
+    static const bool enabled = std::getenv("APS5_NO_SKIPPED_DISPATCH_PREBUILD") == nullptr;
+    return enabled;
+}
+
+void StartSkippedDispatchPrebuilds() {
+    if (SkippedDispatchPrebuildEnabled()) static_cast<void>(RegistrationPreparePool::Prebuild());
 }
 
 namespace {
@@ -2733,7 +2743,8 @@ SpeculativePreparation::~SpeculativePreparation() {
 
 void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source) {
     auto* speculative = speculativePreparation;
-    if (speculative == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    if (speculative == nullptr || pool == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     std::size_t bytes = source.shader.code.size() * sizeof(std::uint32_t) + source.shader.header.size() + source.context.userData.size() * sizeof(std::uint32_t) + source.context.linkedCallFallbacks.size() * sizeof(std::uint32_t);
     for (const auto& region : source.context.memory) bytes += region.bytes.size();
     auto ticket = speculative->admit(bytes);
@@ -2749,7 +2760,7 @@ void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset
             return;
         }
     };
-    if (!RegistrationPreparePool::Prebuild().TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    if (!pool->TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
 }
 

@@ -427,6 +427,7 @@ public:
         OVERLAPPED overlapped{};
         const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0);
         if (!LockFileEx(handle, flags, 0, 1, 0, &overlapped)) {
+            contended = GetLastError() == ERROR_LOCK_VIOLATION;
             CloseHandle(handle);
             handle = INVALID_HANDLE_VALUE;
         }
@@ -434,6 +435,7 @@ public:
         descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0);
         if (descriptor >= 0 && ::flock(descriptor, flags) != 0) {
+            contended = errno == EWOULDBLOCK;
             ::close(descriptor);
             descriptor = -1;
         }
@@ -462,7 +464,10 @@ public:
     bool Held() const { return descriptor >= 0; }
 #endif
 
+    bool Contended() const { return contended; }
+
 private:
+    bool contended = false;
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
 #else
@@ -1728,7 +1733,7 @@ void FlushPipelineJournal() {
 void ReportPipelineJournal() {
     if (!profiling() || !Journal::Instance().Enabled()) return;
     const auto totals = PipelineJournalTotals();
-    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
+    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped, %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
                                          static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
                                          static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
                                          static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
@@ -1755,9 +1760,12 @@ struct PipelineJournalUse::Lock {
 
 PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::move(lock)) {}
 
-std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode) {
+std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure) {
     auto lock = std::make_unique<Lock>(directory, mode);
-    if (!lock->file.Held()) return nullptr;
+    if (!lock->file.Held()) {
+        if (failure != nullptr) *failure = lock->file.Contended() ? Failure::Contended : Failure::Io;
+        return nullptr;
+    }
     return std::unique_ptr<PipelineJournalUse>(new PipelineJournalUse(std::move(lock)));
 }
 

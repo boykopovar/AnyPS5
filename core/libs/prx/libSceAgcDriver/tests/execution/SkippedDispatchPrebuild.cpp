@@ -201,6 +201,11 @@ int PrebuildBeforeUse(bool off) {
         Require(Prebuilds().submitted == 0 && Prebuilds().preparations == 0, "APS5_NO_SKIPPED_DISPATCH_PREBUILD=1 still prebuilt: " + Describe(Prebuilds()));
     } else {
         CheckCaptureRefusal();
+        const auto beforeThreads = Prebuilds();
+        RunIndirect(code, Empty, "an empty dispatch in thread dimensions", GroupCounts | 0x20u);
+        AwaitPrebuilds("the skipped thread-dimension dispatch");
+        const auto afterThreads = Prebuilds();
+        Require(afterThreads.noPipeline == beforeThreads.noPipeline + 1 && afterThreads.preparations == beforeThreads.preparations && afterThreads.submitted == beforeThreads.submitted, "a count-dependent empty dispatch started a prebuild");
         SkipUntilPrebuilt(code);
     }
     const auto skipped = AgcDriver::VulkanDevice::ComputePipelineCounts();
