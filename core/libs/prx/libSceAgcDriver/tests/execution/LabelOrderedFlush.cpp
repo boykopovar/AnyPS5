@@ -175,7 +175,14 @@ private:
     std::size_t allocationBytes;
 };
 
-void LabelAfterStore(const Surface& surface, std::uint32_t* label, std::uint32_t width = Side, std::uint32_t height = Side, std::uint32_t tile = TileR64KBX, std::span<const std::uint32_t> code = StoreCode, std::uint32_t expected = Stored, std::uint32_t threads = 8, std::uint32_t rows = 1, std::size_t minimumStored = 8) {
+struct LabelReadbacks {
+    std::uint64_t occasional;
+    std::uint64_t completion;
+
+    static LabelReadbacks Sample() { return {StorageTexture::OccasionalLabelStores(), StorageTexture::CompletionLabelStores()}; }
+};
+
+LabelReadbacks LabelAfterStore(const Surface& surface, std::uint32_t* label, std::uint32_t width = Side, std::uint32_t height = Side, std::uint32_t tile = TileR64KBX, std::span<const std::uint32_t> code = StoreCode, std::uint32_t expected = Stored, std::uint32_t threads = 8, std::uint32_t rows = 1, std::size_t minimumStored = 8) {
     std::vector<std::uint32_t> words;
     Store(words, surface.Texels(), width, height, tile, code, threads, rows);
     const auto labelAddress = AddressOf(label);
@@ -187,6 +194,7 @@ void LabelAfterStore(const Surface& surface, std::uint32_t* label, std::uint32_t
         Require(std::chrono::steady_clock::now() < deadline, "label ordered flush: the label never landed");
         std::this_thread::yield();
     }
+    const auto atLabel = LabelReadbacks::Sample();
     if (minimumStored != 0) {
         std::vector<std::uint32_t> landed(surface.Bytes() / sizeof(std::uint32_t));
         std::memcpy(landed.data(), surface.Texels(), surface.Bytes());
@@ -194,6 +202,7 @@ void LabelAfterStore(const Surface& surface, std::uint32_t* label, std::uint32_t
         Require(static_cast<std::size_t>(stored) >= minimumStored, "label ordered flush: the label was visible before the image store it follows (" + std::to_string(stored) + " of " + std::to_string(minimumStored) + " expected texels)");
     }
     AgcDriverWaitIdle_nid_postfix();
+    return atLabel;
 }
 
 void SubmitWords(std::vector<std::uint32_t>& words) {
@@ -269,9 +278,12 @@ int main(int argc, char** argv) {
             const auto completion = StorageTexture::CompletionLabelStores();
             auto* label = &words[0];
             *label = 0;
-            LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsCode, Stored, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
-            Require(StorageTexture::OccasionalLabelStores() == occasional + 1u && StorageTexture::CompletionLabelStores() == completion,
-                    "label ordered flush: the initial store was not counted only as occasional");
+            const auto atLabel = LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsCode, Stored, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
+            const auto afterIdle = LabelReadbacks::Sample();
+            Require(afterIdle.occasional == occasional + 1u && afterIdle.completion == completion,
+                    "label ordered flush: the initial store was not counted only as occasional (before/at label/after idle: occasional " +
+                    std::to_string(occasional) + "/" + std::to_string(atLabel.occasional) + "/" + std::to_string(afterIdle.occasional) +
+                    ", completion " + std::to_string(completion) + "/" + std::to_string(atLabel.completion) + "/" + std::to_string(afterIdle.completion) + ")");
             *label = 0;
             const auto repeatedWriteFlip = StorageTexture::FlipSerial();
             LabelAfterStore(surface, label, 256, 256, TileStandard4KB, StoreRowsAgainCode, StoredAgain, 256, 256, LargeSurfaceBytes / sizeof(std::uint32_t));
