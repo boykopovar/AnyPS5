@@ -5,6 +5,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <mswsock.h>
+#include <iphlpapi.h>
 #include <fcntl.h>
 #include <io.h>
 #else
@@ -16,6 +17,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <time.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
@@ -26,6 +28,8 @@
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
+#include <netinet/tcp_fsm.h>
+#include <cstddef>
 #endif
 #endif
 #include "SceTypes.hpp"
@@ -392,7 +396,28 @@ bool ConnectedDatagramDestination(const Socket& socket, const sockaddr_storage& 
     return PeerConnected(socket);
 }
 constexpr std::int64_t NotAnswered = -2;
+bool UnknownScope(const sockaddr_in6& address) {
+    const auto& host = address.sin6_addr;
+    if (address.sin6_scope_id == 0 || (!IN6_IS_ADDR_LINKLOCAL(&host) && !IN6_IS_ADDR_MC_LINKLOCAL(&host) && !IN6_IS_ADDR_MC_NODELOCAL(&host))) return false;
+#ifdef _WIN32
+    NET_LUID luid{};
+    return ConvertInterfaceIndexToLuid(address.sin6_scope_id, &luid) != NO_ERROR;
+#else
+    char name[IF_NAMESIZE];
+    return if_indextoname(address.sin6_scope_id, name) == nullptr;
+#endif
+}
 std::int64_t ZeroPortSend(const Socket& socket, const sockaddr_storage& destination, std::uint64_t length) {
+    if (socket.type == 2 && socket.family == 28 && destination.ss_family == AF_INET6) {
+        const auto& remote = reinterpret_cast<const sockaddr_in6&>(destination);
+        if (remote.sin6_port != 0) return NotAnswered;
+        if (UnknownScope(remote)) return Fail(6);
+        int ipv6Only = 0;
+        socklen_t size = sizeof(ipv6Only);
+        if (IN6_IS_ADDR_V4MAPPED(&remote.sin6_addr)
+            && (::getsockopt(socket.value, IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<char*>(&ipv6Only), &size) || !ipv6Only)) return NotAnswered;
+        return Fail(49);
+    }
     if (socket.type != 2 || socket.family != 2 || destination.ss_family != AF_INET) return NotAnswered;
     const auto& remote = reinterpret_cast<const sockaddr_in&>(destination);
     if (remote.sin_port != 0) return NotAnswered;
@@ -463,7 +488,20 @@ int Disconnect(Socket& socket) {
     socket.localAddressCleared = true;
     return 0;
 }
-#ifdef _WIN32
+#ifdef __APPLE__
+bool DroppedTcpConnection(const Socket& socket) {
+    if (socket.type != 1 || (socket.family != 2 && socket.family != 28)) return false;
+    const int saved = errno;
+    tcp_connection_info info{};
+    socklen_t size = sizeof(info);
+    const bool dropped = ::getsockopt(socket.value, IPPROTO_TCP, TCP_CONNECTION_INFO, &info, &size) == 0
+        && size >= offsetof(tcp_connection_info, tcpi_state) + sizeof(info.tcpi_state)
+        && info.tcpi_state == TCPS_CLOSED;
+    errno = saved;
+    return dropped;
+}
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
 void LoopbackForUnspecifiedInet(sockaddr_storage& native) {
     if (native.ss_family == AF_INET) {
         auto& inet = reinterpret_cast<sockaddr_in&>(native);
@@ -827,6 +865,14 @@ short ClosedStreamEvents(int descriptor, short revents, short requested) {
     if ((received.revents & POLLHUP) && (sent.revents & POLLHUP)) return revents;
     revents = static_cast<short>(revents & ~POLLHUP);
     return (sent.revents & (POLLOUT | POLLHUP)) ? static_cast<short>(revents | (requested & POLLOUT)) : revents;
+}
+
+short UnrequestedHangUp(int descriptor, int value) {
+    const auto socket = Find(descriptor);
+    if (!socket || socket->type != 1) return 0;
+    pollfd probe{value, POLLIN, 0};
+    if (::poll(&probe, 1, 0) <= 0) return 0;
+    return ClosedStreamEvents(descriptor, static_cast<short>(probe.revents & (POLLHUP | POLLERR)), 0);
 }
 #endif
 [[noreturn]] void ThrowReadEndWritable(int descriptor) {
@@ -2286,6 +2332,8 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
     if (::connect(socket->value, reinterpret_cast<sockaddr*>(&native), size)) {
 #ifdef _WIN32
         if (socket->type == 1) return Fail(NoteConnectError(*socket));
+#elif defined(__APPLE__)
+        if (errno == EISCONN && DroppedTcpConnection(*socket)) return Fail(61);
 #endif
 #ifdef __linux__
         const int host = errno;
@@ -2736,6 +2784,8 @@ std::int64_t APS5_VABI sendto_nid_postfix(int descriptor, const void* buffer, st
 #ifdef _WIN32
         LoopbackForUnspecifiedInet(native);
         if (SourceFaults(buffer, length)) return Fail(14);
+#elif defined(__APPLE__)
+        LoopbackForUnspecifiedInet(native);
 #endif
         result = static_cast<int>(::sendto(socket->value, static_cast<const char*>(buffer), static_cast<int>(length), SocketSendFlags(*socket, flags),
             reinterpret_cast<sockaddr*>(&native), size));
@@ -3344,8 +3394,10 @@ static int SendAll(Socket& socket, const void* data, std::uint64_t length, std::
     return 0;
 }
 static int SendIovecs(Socket& socket, const KernelIovec* iov, int count, std::int64_t& sent) {
-    for (int i = 0; iov && i < count; ++i)
+    for (int i = 0; iov && i < count; ++i) {
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(iov[i].base, iov[i].length);
         if (const int error = SendAll(socket, iov[i].base, iov[i].length, sent)) return error;
+    }
     return 0;
 }
 int APS5_VABI sendfile_nid_postfix(int file, int descriptor, std::int64_t offset, std::uint64_t length,
@@ -3510,9 +3562,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                 continue;
             }
             if (File::IsRandomDevice(entry.descriptor)) {
-                if (unknownEvents) UnsupportedPollEvents(entry.events, "the random device");
                 const short readable = static_cast<short>(entry.events & GuestPollReadable);
                 entry.revents = readable != 0 ? readable : entry.events;
+                if ((entry.revents & GuestPollHangUp) != 0) entry.revents = static_cast<short>(entry.revents & ~GuestPollWritable);
                 if (entry.revents) ++ready;
                 continue;
             }
@@ -3753,6 +3805,10 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             if (WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice) < 0) return Fail(NativeError());
 #else
             if (::poll(native.data(), static_cast<nfds_t>(native.size()), slice) < 0) return Fail(NativeError());
+#endif
+#ifdef __APPLE__
+            for (std::size_t i = 0; i < socketCount; ++i)
+                if (native[i].events == 0) native[i].revents = static_cast<short>(native[i].revents | UnrequestedHangUp(descriptors[owners[i]].descriptor, native[i].fd));
 #endif
         } else if (!ready && !checkedReady && !urgent) {
             const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);

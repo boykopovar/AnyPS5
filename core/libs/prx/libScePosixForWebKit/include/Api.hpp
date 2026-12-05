@@ -34,6 +34,8 @@ static_assert(offsetof(PosixForWebKitPasswd, pw_fields) == 72);
 extern "C" {
 
 PosixForWebKitPasswd* APS5_VABI getpwuid_nid_postfix(std::uint32_t uid);
+int APS5_VABI getpwuid_r_nid_postfix(std::uint32_t uid, PosixForWebKitPasswd* pwd, char* buffer, std::size_t bufsize, PosixForWebKitPasswd** result);
+int APS5_VABI getpwnam_r_nid_postfix(const char* name, PosixForWebKitPasswd* pwd, char* buffer, std::size_t bufsize, PosixForWebKitPasswd** result);
 PosixForWebKitPasswd* APS5_VABI getpwnam_nid_postfix(const char* name);
 PosixForWebKitPasswd* APS5_VABI getpwent_nid_postfix();
 void APS5_VABI setpwent_nid_postfix();
@@ -77,13 +79,17 @@ int APS5_VABI mkstemp_nid_postfix(char* pattern);
 int APS5_VABI mkstemps_nid_postfix(char* pattern, int suffixLength);
 char* APS5_VABI mkdtemp_nid_postfix(char* pattern);
 int APS5_VABI isatty_nid_postfix(int descriptor);
+char* APS5_VABI ttyname_nid_postfix(int descriptor);
+int APS5_VABI ttyname_r_nid_postfix(int descriptor, char* buffer, std::size_t length);
 GuestResolver::HostEntry* APS5_VABI gethostbyname_nid_postfix(const char* name);
+GuestResolver::HostEntry* APS5_VABI gethostbyaddr_nid_postfix(const void* address, std::uint32_t length, int family);
 int APS5_VABI scePosixForWebKit_gethostbyname_r(const char* name, GuestResolver::HostEntry* entry, char* buffer, std::size_t length, GuestResolver::HostEntry** result, int* hostError);
 GuestResolver::ServiceEntry* APS5_VABI getservbyname_nid_postfix(const char* name, const char* protocol);
 void APS5_VABI freeaddrinfo_nid_postfix(GuestResolver::AddressInfo* first);
 int APS5_VABI getaddrinfo_nid_postfix(const char* node, const char* service, const GuestResolver::AddressInfo* hints, GuestResolver::AddressInfo** output);
 int APS5_VABI getnameinfo_nid_postfix(const void* address, std::uint32_t length, char* host, std::uint32_t hostLength, char* service, std::uint32_t serviceLength, int flags);
 const char* APS5_VABI gai_strerror_nid_postfix(int error);
+const char* APS5_VABI hstrerror_nid_postfix(int error);
 
 struct PosixForWebKitTms;
 std::int32_t APS5_VABI times_nid_postfix(PosixForWebKitTms* output);
