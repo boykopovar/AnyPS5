@@ -110,9 +110,11 @@ LibcxxLocaleImp* MakeClassic() {
     for (LibcxxLocaleId* id : classicFacetIds) {
         const auto index = static_cast<std::size_t>(_ZNSt3__16locale2id5__getEv_nid_postfix(id));
         if (index >= imp->facets.size()) imp->facets.resize(index + 1);
-        imp->facets[index] = id == &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix
-            ? ClassicCharCodecvt() : &unprovidedFacet;
+        imp->facets[index] = &unprovidedFacet;
     }
+    const auto codecvtIndex = static_cast<std::size_t>(
+        _ZNSt3__16locale2id5__getEv_nid_postfix(&_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix));
+    imp->facets[codecvtIndex] = ClassicCharCodecvt();
     return imp.release();
 }
 
