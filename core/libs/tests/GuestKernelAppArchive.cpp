@@ -425,8 +425,32 @@ void Status() {
 void Refusals() {
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_EROFS);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == SCE_KERNEL_ERROR_EROFS);
+    for (const int lock : {SCE_KERNEL_O_SHLOCK, SCE_KERNEL_O_EXLOCK}) {
+        const int flags = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | lock;
+        Check(sceKernelOpen("/app0/Data/Small.txt", flags, 0) == SCE_KERNEL_ERROR_EROFS);
+        Check(sceKernelOpen("/app0/Data", flags, 0) == SCE_KERNEL_ERROR_EISDIR);
+    }
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_EEXIST);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelMkdir("/app0/Data", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/Small.txt", 0777) == SCE_KERNEL_ERROR_EEXIST);
+    Check(sceKernelMkdir("/app0/Data/New", 0777) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelMkdir("/app0/Data/New/", 0777) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelMkdir("/app0/Data/Small.txt/New", 0777) == SCE_KERNEL_ERROR_ENOTDIR);
+    Check(sceKernelMkdir("/app0/Data/Missing/New", 0777) == SCE_KERNEL_ERROR_ENOENT);
+    Check(mkdir_nid_postfix("/app0/Data", 0777) == -1 && *__error_nid_postfix() == 17);
+    Check(mkdir_nid_postfix("/app0/Data/New", 0777) == -1 && *__error_nid_postfix() == 30);
+    Check(mkdir_nid_postfix("/app0/Data/Small.txt/New", 0777) == -1 && *__error_nid_postfix() == 20);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_TRUNC, 0666) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_RDWR | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_EROFS);
+    Check(sceKernelOpen("/app0/Data/New.txt", SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelOpen("/app0/Data/Small.txt/New.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT, 0666) == SCE_KERNEL_ERROR_ENOTDIR);
+    const int existing = sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_CREAT, 0666);
+    Check(existing >= 0 && sceKernelClose(existing) == 0);
+    FileStat created{};
+    Check(sceKernelStat("/app0/Data/New", &created) == SCE_KERNEL_ERROR_ENOENT);
+    Check(sceKernelStat("/app0/Data/New.txt", &created) == SCE_KERNEL_ERROR_ENOENT);
     Check(sceKernelOpen("/app0/Data/Missing.txt", SCE_KERNEL_O_RDONLY, 0) == SCE_KERNEL_ERROR_ENOENT);
     const int directory = sceKernelOpen("/app0/Data", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
     Check(directory >= 0 && sceKernelClose(directory) == 0);
