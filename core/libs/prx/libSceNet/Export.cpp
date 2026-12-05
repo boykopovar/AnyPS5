@@ -117,14 +117,17 @@ constexpr int NET_EBUSY = 16;
 constexpr int NET_EINVAL = 22;
 constexpr int NET_ENOTTY = 25;
 constexpr int NET_ENOSPC = 28;
+constexpr int NET_EPIPE = 32;
 constexpr int NET_EDOM = 33;
 constexpr int NET_EAGAIN = 35;
 constexpr int NET_EINPROGRESS = 36;
 constexpr int NET_EALREADY = 37;
 constexpr int NET_ENOTSOCK = 38;
+constexpr int NET_EDESTADDRREQ = 39;
 constexpr int NET_ENOPROTOOPT = 42;
 constexpr int NET_EOPNOTSUPP = 45;
 constexpr int NET_EPROTONOSUPPORT = 43;
+constexpr int NET_EPROTOTYPE = 41;
 constexpr int NET_EAFNOSUPPORT = 47;
 constexpr int NET_EADDRINUSE = 48;
 constexpr int NET_EADDRNOTAVAIL = 49;
@@ -831,6 +834,12 @@ bool message_flags_supported(int flags, int accepted) {
     return (flags & ~accepted) == 0;
 }
 
+#ifdef _WIN32
+bool receive_shut_down(const Sock& socket) {
+    return WSAGetLastError() == WSAESHUTDOWN && (socket.native->shutdownFlags.load() & KernelSocketPoll::ReceiveShut) != 0;
+}
+#endif
+
 template <typename TOperation>
 auto native_transfer(const NativeSocketHandle& socket, int flags, bool send, TOperation operation, bool timed = true, int length = 0) {
 #ifdef _WIN32
@@ -1400,7 +1409,7 @@ int APS5_VABI sceNetSocket(const char* name, int family, int type, int protocol)
     if (guestType == NET_SOCK_DGRAM_P2P) type = NET_SOCK_DGRAM;
     if (guestType == NET_SOCK_STREAM_P2P) type = NET_SOCK_STREAM;
     if (type != NET_SOCK_STREAM && type != NET_SOCK_DGRAM && type != NET_SOCK_RAW) {
-        return fail(NET_EPROTONOSUPPORT);
+        return fail(protocol == 0 && type != 0 ? NET_EPROTOTYPE : NET_EPROTONOSUPPORT);
     }
     if (!initialize_sockets()) return fail(5);
     const NativeSocket native = ::socket(family == NET_AF_INET ? AF_INET : AF_INET6, type, protocol);
@@ -1919,6 +1928,7 @@ static int64_t ReceiveStream(int s, void* buf, size_t len, int flags) {
     });
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) return static_cast<int64_t>(len);
+    if (result < 0 && receive_shut_down(socket)) return 0;
 #endif
     return result >= 0 ? result : fail(native_error());
 }
@@ -1976,6 +1986,11 @@ static int64_t ReceiveFrom(int s, void* buf, size_t len, int flags, void* from, 
     });
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(len);
+    if (result < 0 && receive_shut_down(socket)) {
+        constexpr std::uint32_t empty = 0;
+        if (from && !GuestCopyOut_nid_no_patch(fromlen, &empty, sizeof(empty))) return fail(NET_EFAULT);
+        return 0;
+    }
 #endif
     if (result < 0) return fail(native_error());
     if (from) {
@@ -1992,6 +2007,17 @@ int64_t APS5_VABI sceNetRecvfrom(int s, void* buf, size_t len, int flags, void* 
     const int64_t result = ReceiveFrom(s, buf, len, flags, from, fromlen);
     if (result >= 0 && IsPeerDescriptor(s)) NotImplemented_nid_no_patch(__func__);
     return result;
+}
+
+static int send_error(const Sock& socket) {
+#ifdef _WIN32
+    const int error = WSAGetLastError();
+    if (socket.type == NET_SOCK_DGRAM && error == WSAENOTCONN) return NET_EDESTADDRREQ;
+    if (socket.type == NET_SOCK_STREAM && (error == WSAECONNABORTED || error == WSAECONNRESET)) return NET_EPIPE;
+#else
+    static_cast<void>(socket);
+#endif
+    return native_error();
 }
 
 int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
@@ -2015,7 +2041,7 @@ int64_t APS5_VABI sceNetSend(int s, const void* buf, size_t len, int flags) {
         return ::send(socket.native->value, offset ? static_cast<const char*>(buf) + offset : static_cast<const char*>(buf), static_cast<int>(len) - offset, NATIVE_SEND_FLAGS | native_message_flags(flags));
     }, true, static_cast<int>(len));
 #endif
-    return result >= 0 ? result : fail(native_error());
+    return result >= 0 ? result : fail(send_error(socket));
 }
 
 int64_t APS5_VABI GuestNetSend_nid_no_patch(int s, const void* buf, size_t len, int flags) {
@@ -2136,7 +2162,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
         }, true, static_cast<int>(len));
 #endif
     }
-    if (result < 0) return fail(native_error());
+    if (result < 0) return fail(send_error(socket));
 #if defined(_WIN32) || defined(__APPLE__)
     note_local_address(s, socket);
 #endif
@@ -2228,6 +2254,13 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     });
     if (received < 0) {
 #ifdef _WIN32
+        if (receive_shut_down(socket)) {
+            header.flags = 0;
+            if (header.name) header.name_length = 0;
+            header.control_length = 0;
+            *msg = header;
+            return 0;
+        }
         if (!datagram || WSAGetLastError() != WSAEMSGSIZE) return fail(native_error());
         received = static_cast<std::int64_t>(buffer.size());
 #else
