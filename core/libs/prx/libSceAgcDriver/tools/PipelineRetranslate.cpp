@@ -258,8 +258,9 @@ void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations,
 
 void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::PipelineInputsContents& existing,
                          const std::vector<Recipe>& recipes, const std::vector<GraphicsBuild>& graphics,
-                         const std::map<PipelineInputId, TranslatedRequest>& translations) {
-    if (recipes.empty() && graphics.empty()) return;
+                         const std::map<PipelineInputId, TranslatedRequest>& translations,
+                         std::span<const Graphics::PipelineInputGap> losses) {
+    if (recipes.empty() && graphics.empty() && losses.empty()) return;
     std::set<std::pair<PipelineInputId, ShaderStage>> storedRequests;
     std::set<std::pair<PipelineInputId, ComputeKey>> storedRecipes;
     std::set<PipelineInputId> storedGraphics;
@@ -277,7 +278,7 @@ void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::Pipe
             out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
             if (!out) throw std::runtime_error("could not append to the target pipeline input store");
         };
-        if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader());
+        if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(Graphics::NewPipelineInputStoreGeneration()));
         const auto writeRequest = [&](const PipelineInputRequest& source, PipelineIdentity identity) {
             if (!storedRequests.emplace(source.id, source.stage).second) return;
             auto request = source;
@@ -312,6 +313,11 @@ void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::Pipe
             input.id = Graphics::GraphicsPipelineInputId(input.stages, Graphics::EncodeGraphicsPipelineRecipe(recipe));
             if (storedGraphics.insert(input.id).second) write(Graphics::EncodePipelineInputGraphics(input));
         }
+        std::set<PipelineInputId> storedLosses;
+        for (const auto& gap : existing.gaps) storedLosses.insert(gap.id);
+        for (const auto& gap : losses) {
+            if (storedLosses.insert(gap.id).second) write(Graphics::EncodePipelineInputGap(gap));
+        }
         out.close();
         if (!out) throw std::runtime_error("could not close the target pipeline input store after appending");
     } catch (...) {
@@ -326,7 +332,7 @@ void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::Pipe
 
 RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsContents& source, VulkanDevice& device,
                                           unsigned workers, const std::function<bool()>& cancelled) {
-    if (!StoreComplete(source)) throw std::runtime_error("the source pipeline input store is incomplete or incompatible");
+    if (!source.headerValid) throw std::runtime_error("the source pipeline input store is incompatible");
     if (!device.BindPipelineJournal()) throw std::runtime_error("the target pipeline journal could not be bound");
     const auto outputPath = Graphics::PipelineInputsPath();
     const auto existing = Graphics::ReadPipelineInputs(outputPath);
@@ -346,6 +352,16 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     RestoreRequests(translations, workers, cancelled);
 
     RetranslateReport report;
+    report.priorLosses = source.gaps.size() + existing.gaps.size();
+    auto losses = source.gaps;
+    const auto lose = [&](Graphics::PipelineInputGapSubject subject, PipelineIdentity output, std::string reason) {
+        reason.resize(std::min(reason.size(), std::size_t{4000}));
+        losses.push_back({Graphics::PipelineInputGapId(subject, output, reason), subject, output, std::move(reason)});
+    };
+    if (!StoreComplete(source)) {
+        ++report.priorLosses;
+        lose(Graphics::PipelineInputGapSubject::Store, {}, "the source store contains missing or unreadable records");
+    }
     std::map<ComputeKey, BuildJob> builds;
     std::vector<Recipe> recipes;
     for (const auto& input : source.compute) {
@@ -353,11 +369,14 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         const auto* translated = found == translations.end() ? nullptr : &found->second;
         if (!translated || !translated->shader) {
             ++report.uncovered;
-            std::fprintf(stderr, "[pipeline-retranslate] compute input uncovered: %s\n", translated ? translated->refusal.c_str() : "its request is missing");
+            const auto* reason = translated ? translated->refusal.c_str() : "its request is missing";
+            lose(Graphics::PipelineInputGapSubject::Dispatch, input.output, reason);
+            std::fprintf(stderr, "[pipeline-retranslate] compute input uncovered: %s\n", reason);
             continue;
         }
         if (translated->input->stage != ShaderStage::Compute || input.output != translated->input->output) {
             ++report.uncovered;
+            lose(Graphics::PipelineInputGapSubject::Dispatch, input.output, "the recorded output differs from its request");
             std::fputs("[pipeline-retranslate] compute input uncovered: the recorded output differs from its request\n", stderr);
             continue;
         }
@@ -404,6 +423,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             const auto* reason = build.outcome == BuildOutcome::Cancelled ? "build cancelled" :
                 build.outcome == BuildOutcome::Refused ? build.reason.c_str() : "the target journal did not retain the compute recipe";
             std::fprintf(stderr, "[pipeline-retranslate] compute input uncovered: %s\n", reason);
+            carried.push_back(recipe);
             continue;
         }
         if (build.outcome == BuildOutcome::Journaled) ++report.deferred;
@@ -419,6 +439,8 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             const auto* reason = result.outcome == BuildOutcome::Cancelled ? "build cancelled" :
                 result.outcome == BuildOutcome::Refused ? result.reason.c_str() : "the target journal did not retain the graphics recipe";
             std::fprintf(stderr, "[pipeline-retranslate] graphics input uncovered: %s\n", reason);
+            if (!result.graphicsRecipe.empty()) carriedGraphics.push_back(std::move(build));
+            else lose(Graphics::PipelineInputGapSubject::Graphics, Graphics::PipelineInputRecipeSubject(build.input->recipe), reason);
             continue;
         }
         if (result.outcome == BuildOutcome::Journaled) ++report.graphicsDeferred;
@@ -426,7 +448,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         else ++report.graphicsVerified;
         carriedGraphics.push_back(std::move(build));
     }
-    CarryPipelineInputs(outputPath, existing, carried, carriedGraphics, translations);
+    CarryPipelineInputs(outputPath, existing, carried, carriedGraphics, translations, losses);
     device.FinishRetranslatedBuilds();
     return report;
 }

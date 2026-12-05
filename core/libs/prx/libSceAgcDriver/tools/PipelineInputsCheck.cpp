@@ -68,6 +68,8 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     const auto store = Graphics::ReadPipelineInputs(options.inputs);
     if (!store.headerValid || store.validBytes != store.bytes || std::ranges::any_of(store.skipped, [](const auto& entry) {
         return entry.first != "duplicate: record held twice";
+    }) || std::ranges::any_of(store.gaps, [](const auto& gap) {
+        return gap.subject == Graphics::PipelineInputGapSubject::Store;
     })) return {};
 
     std::map<Graphics::PipelineInputId, const Graphics::PipelineInputRequest*> requests;

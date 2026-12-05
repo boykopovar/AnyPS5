@@ -11,6 +11,7 @@
 #include <memory>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -33,7 +34,7 @@ inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
 
 inline constexpr std::uint32_t PipelineInputsRecipeVersion = 1u;
 
-enum class PipelineInputKind : std::uint32_t { Request = 1, Compute = 2, Graphics = 3 };
+enum class PipelineInputKind : std::uint32_t { Request = 1, Compute = 2, Graphics = 3, Gap = 5 };
 
 enum class PipelineInputField : std::uint32_t {
     Id = 1,
@@ -50,6 +51,8 @@ enum class PipelineInputField : std::uint32_t {
     Target = 12,
     Context = 13,
     ImageViews = 14,
+    Subject = 17,
+    Reason = 18,
 };
 
 enum class PipelineInputSubstitution : std::uint8_t {
@@ -123,6 +126,15 @@ struct PipelineInputGraphics {
     std::vector<std::byte> recipe;
 };
 
+enum class PipelineInputGapSubject : std::uint32_t { Module = 1, Graphics = 2, Dispatch = 3, Store = 4 };
+
+struct PipelineInputGap {
+    PipelineInputId id{};
+    PipelineInputGapSubject subject = PipelineInputGapSubject::Module;
+    ShaderRecompiler::PipelineIdentity output;
+    std::string reason;
+};
+
 struct PipelineInputsContents {
     bool present = false;
     bool headerValid = false;
@@ -133,6 +145,7 @@ struct PipelineInputsContents {
     std::vector<PipelineInputRequest> requests;
     std::vector<PipelineInputCompute> compute;
     std::vector<PipelineInputGraphics> graphics;
+    std::vector<PipelineInputGap> gaps;
     std::map<std::string, std::uint64_t> skipped;
     std::uint64_t records = 0;
     std::uint64_t validBytes = 0;
@@ -155,6 +168,9 @@ struct PipelineInputsContents {
 [[nodiscard]] PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe);
 [[nodiscard]] PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& graphics);
+[[nodiscard]] PipelineInputId PipelineInputGapId(PipelineInputGapSubject subject, const ShaderRecompiler::PipelineIdentity& output, std::string_view reason);
+[[nodiscard]] ShaderRecompiler::PipelineIdentity PipelineInputRecipeSubject(std::span<const std::byte> recipe);
+[[nodiscard]] std::vector<std::byte> EncodePipelineInputGap(const PipelineInputGap& gap);
 [[nodiscard]] PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest = {});
 

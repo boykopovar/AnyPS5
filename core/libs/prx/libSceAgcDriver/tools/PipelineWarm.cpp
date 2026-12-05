@@ -268,7 +268,7 @@ int Run(const Options& options) {
             return InUse;
         }
         captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath);
-        if (!captured->headerValid || captured->validBytes != captured->bytes) throw std::runtime_error("the source pipeline input store is unreadable or incomplete");
+        if (!captured->headerValid) throw std::runtime_error("the source pipeline input store is unreadable or incomplete");
     }
     const auto runMode = captured ? "retranslate" : options.probe ? "probe" : options.dryRun ? "dry-run" : "build";
     std::fprintf(stdout, "[pipeline-warm] key %s root %s mode %s workers %u free %llu MiB memory cap %llu MiB\n", Hex(key).c_str(), options.cacheRoot.string().c_str(), runMode, options.workers, static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(cap / MiB));
@@ -310,8 +310,10 @@ int Run(const Options& options) {
         std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
         if (stopped) return Memory;
-        if (!published) return Uncovered;
-        if (retranslated.uncovered != 0 || retranslated.graphicsUncovered != 0) return Uncovered;
+        if (retranslated.priorLosses != 0) {
+            std::fprintf(stderr, "[pipeline-retranslate] preserved %zu prior input losses\n", retranslated.priorLosses);
+        }
+        if (!published || retranslated.priorLosses != 0 || retranslated.uncovered != 0 || retranslated.graphicsUncovered != 0) return Uncovered;
         return retranslated.deferred == 0 && retranslated.graphicsDeferred == 0 && retranslated.graphicsSubstituted == 0 ? Done : Deferred;
     }
     const auto journal = AgcDriver::Graphics::PipelineJournalTotals();
