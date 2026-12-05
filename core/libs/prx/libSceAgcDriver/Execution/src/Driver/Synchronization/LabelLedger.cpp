@@ -189,7 +189,7 @@ std::size_t PollLabelLedger() {
     }
     for (const auto& [address, watch] : watches) {
         std::uint64_t value = 0;
-        const bool accessible = GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address), watch.bytes);
+        const bool accessible = GuestCopyInUnsynced_nid_no_patch(&value, reinterpret_cast<const void*>(address), watch.bytes);
         if (accessible && value != (watch.bytes == 8 ? watch.value : watch.value & 0xffffffffull)) continue;
         std::lock_guard lock(ledger.mutex);
         const auto current = ledger.watches.find(address);

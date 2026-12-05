@@ -1,15 +1,19 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/QueueCensus.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver::DriverDetail {
@@ -88,6 +92,7 @@ Labels labels;
 volatile std::uint32_t& labelA = labels.a;
 volatile std::uint32_t& labelB = labels.b;
 alignas(64) volatile std::uint32_t outside = 0;
+std::atomic<bool> pollTriedGpuMutex{false};
 
 void CensusAtRewind() {
     using AgcDriver::DriverDetail::TakeQueueCensus;
@@ -175,7 +180,21 @@ void Ledger() {
     LedgerStored(0, reinterpret_cast<std::uintptr_t>(&outside), std::as_bytes(std::span(&five, 1)));
     Check(PollLabelLedger() == 0, "a store not yet in memory is not observed");
     labelA = 5;
-    Check(PollLabelLedger() == 1, "the store is observed once memory holds its value");
+    namespace GuestMemory = AgcDriver::GuestMemory;
+    const auto savedFlush = GuestMemory::CurrentFlushHook();
+    GuestMemory::SetFlushHook([](std::uint64_t address, std::size_t) {
+        if (address != reinterpret_cast<std::uintptr_t>(&labelA)) return;
+        std::unique_lock gpu(GuestMemory::GpuMutex(), std::try_to_lock);
+        if (!gpu.owns_lock()) pollTriedGpuMutex.store(true, std::memory_order_relaxed);
+    });
+    std::size_t observed = 0;
+    {
+        std::lock_guard gpu(GuestMemory::GpuMutex());
+        std::jthread poll([&] { observed = PollLabelLedger(); });
+    }
+    GuestMemory::SetFlushHook(savedFlush);
+    Check(!pollTriedGpuMutex.load(std::memory_order_relaxed), "polling a label must not enter the flush hook while a writer holds the GPU mutex");
+    Check(observed == 1, "the store is observed once memory holds its value");
     Check(PollLabelLedger() == 0, "an observed store is observed once");
     LedgerFlip("test flip %u", 1u);
     const auto totals = LabelLedgerCounts();
