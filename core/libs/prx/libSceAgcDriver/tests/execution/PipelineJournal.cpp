@@ -245,16 +245,16 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         auto entered = std::make_shared<std::promise<void>>();
         auto started = entered->get_future();
         std::promise<void> release;
-        Require(RunOnPipelineJournalWriter([entered, released = release.get_future().share()] {
+        Require(RunOnPipelineJournalWriter([entered, released = release.get_future().share()](const SetPipelineInputGeneration&) {
             entered->set_value();
             released.wait();
         }, 0), "could not pause the journal writer");
         started.wait();
         constexpr std::size_t queueBytes = std::size_t{64} << 20u;
         constexpr std::size_t reserve = std::size_t{1} << 20u;
-        Require(RunOnPipelineJournalWriter([] {}, queueBytes - reserve), "could not reserve the input queue");
+        Require(RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, queueBytes - reserve), "could not reserve the input queue");
         device.Draw(state, draw, shaders);
-        const bool kept = RunOnPipelineJournalWriter([] {}, reserve);
+        const bool kept = RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, reserve);
         release.set_value();
         Require(kept, "a repeated draw queued a duplicate graphics recipe");
     }
