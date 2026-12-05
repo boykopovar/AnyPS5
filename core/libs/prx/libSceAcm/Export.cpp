@@ -287,6 +287,12 @@ int EncodeTransforms(AcmBatchInfo* batch, bool inverse, std::int32_t transformSi
     return 0;
 }
 
+int PublishBatchId(AcmBatchId* batch) {
+    AcmBatchId id = g_nextId.fetch_add(1, std::memory_order_relaxed);
+    while (id == 0) id = g_nextId.fetch_add(1, std::memory_order_relaxed);
+    return storeGuest(batch, id) ? 0 : SCE_ACM_ERROR_BAD_POINTER;
+}
+
 }
 
 extern "C" {
@@ -517,30 +523,29 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput_2() {
 }
 
 int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batch_commands, size_t batch_size, AcmBatchError* batch_error, AcmBatchId* batch) {
-    (void)batch_commands;
-    (void)batch_size;
     if (!batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
     if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_contexts.contains(context)) return SCE_ACM_ERROR_BAD_CONTEXT;
-    AcmBatchId id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    while (id == 0) id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    const bool copied = GuestCopyOut_nid_no_patch(batch, &id, sizeof(id));
-    if (!copied) return SCE_ACM_ERROR_BAD_POINTER;
-    return 0;
+    if (!GuestReadable_nid_no_patch(batch_commands, batch_size)) return SCE_ACM_ERROR_BAD_POINTER;
+    return PublishBatchId(batch);
 }
 
 int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t batch_info_count, const AcmBatchInfo* const batch_info[], AcmBatchError* batch_error, AcmBatchId* batch) {
-    (void)batch_info_count;
     if (!batch_info || !batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
     if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_contexts.contains(context)) return SCE_ACM_ERROR_BAD_CONTEXT;
-    AcmBatchId id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    while (id == 0) id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    const bool copied = GuestCopyOut_nid_no_patch(batch, &id, sizeof(id));
-    if (!copied) return SCE_ACM_ERROR_BAD_POINTER;
-    return 0;
+    const auto arrayBytes = static_cast<std::size_t>(batch_info_count) * sizeof(*batch_info);
+    if (!GuestReadable_nid_no_patch(batch_info, arrayBytes)) return SCE_ACM_ERROR_BAD_POINTER;
+    for (std::uint32_t index = 0; index < batch_info_count; ++index) {
+        const AcmBatchInfo* address = nullptr;
+        AcmBatchInfo descriptor{};
+        if (!loadGuest(address, batch_info + index) || !loadGuest(descriptor, address) ||
+            descriptor.offset > descriptor.buffer_size ||
+            !GuestReadable_nid_no_patch(descriptor.buffer, descriptor.offset)) return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    return PublishBatchId(batch);
 }
 
 int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {
