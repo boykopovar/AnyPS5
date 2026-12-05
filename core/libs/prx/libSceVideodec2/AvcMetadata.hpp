@@ -36,7 +36,7 @@ struct Sps {
 struct State {
     std::array<std::optional<Sps>, 32> sps;
     std::array<std::optional<unsigned>, 256> pps;
-    std::optional<unsigned> activeSps;
+    std::optional<std::pair<unsigned, std::vector<std::uint8_t>>> activeSps;
     std::string unsupported;
 };
 
