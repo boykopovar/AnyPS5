@@ -1377,11 +1377,11 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
         RetireDepthSurfaces(owned.device, base, stride);
         NoteHtileDepthClear(htileAddress, htileBytes);
         Require(storeCovering(), "a storage image covering a depth plane that two retired pairings share must be stored back");
-        Require(touches(imageB) && !touches(imageA), "a covering store-back with no live plane owner must write the newest retired surface that covers the plane and leave an older one with a pending clear");
+        Require(touches(imageB) && touches(imageA), "a proven whole-plane store-back must write both retired pairings");
         AgcDriver::GuestMemory::BumpCollectEpoch();
         clearedImages.clear();
         Require(DepthSurfaceView(owned, newerFirst ? pairingB : pairingA) == (newerFirst ? viewB : viewA), "rebinding the " + which + " of two retired pairings first must reuse its surface");
-        Require((std::ranges::find(clearedImages, newerFirst ? imageB : imageA) == clearedImages.end()) == newerFirst, newerFirst ? "a storage write over a depth plane must supersede a depth clear noted before it on the newer of two retired pairings, bound again first" : "a storage write that may store nothing must keep a depth clear noted before it on the older of two retired pairings, bound again first");
+        Require(std::ranges::find(clearedImages, newerFirst ? imageB : imageA) == clearedImages.end(), "the proven whole-plane write must supersede the clear on the " + which + " pairing");
         ClearDepthSurfaces(owned.device);
     }
 
@@ -1394,11 +1394,11 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     Require(liveImage != besideImage, "a pairing that takes the depth plane of a stencil-less surface must create its own surface");
     NoteHtileDepthClear(htileAddress, htileBytes);
     Require(storeCovering(), "a storage image covering a depth plane with a live owner must be stored back");
-    Require(touches(liveImage) && !touches(besideImage), "a covering store-back must write the live plane owner and leave an older retired surface of another format with a pending clear");
+    Require(touches(liveImage) && touches(besideImage), "a proven whole-plane store-back must write the live owner and the retired covering surface");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     clearedImages.clear();
     Require(DepthSurfaceView(owned, retiredBeside) == retiredBesideView, "rebinding a retired surface beside a covering plane owner must reuse it");
-    Require(std::ranges::find(clearedImages, besideImage) != clearedImages.end(), "a storage write that may store nothing must keep a depth clear noted before it on an older retired surface beside a covering owner of another format");
+    Require(std::ranges::find(clearedImages, besideImage) == clearedImages.end(), "the proven whole-plane write must supersede the clear on the retired surface");
     ClearDepthSurfaces(owned.device);
 
     const auto rebindKeepsWrite = [&](const DepthTarget& target, VkImageView view, VkImage image, const std::string& what) {
