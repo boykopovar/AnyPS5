@@ -258,7 +258,7 @@ inline constexpr std::uint32_t GraphicsBorderColorBase = 0x20;
 inline constexpr std::uint32_t ComputeBorderColorBase = 0x380;
 std::optional<std::uint64_t> BorderColorTableBase(const Registers& registers, std::uint32_t low);
 std::uint32_t StageWaveSize(const ShaderStages& stages, ShaderRecompiler::ShaderStage stage);
-std::optional<ShaderRecompiler::MeshConfiguration> StageMeshConfiguration(const ShaderStages& stages, ShaderRecompiler::ShaderStage stage);
+std::optional<ShaderRecompiler::MeshConfiguration> StageMeshConfiguration(const ShaderStages& stages, ShaderRecompiler::ShaderStage stage, std::uint32_t geometryItemDwords = 0);
 std::uint32_t StagePushLimit(const ShaderStages& stages, std::uint32_t pushOffset, bool depthRemap);
 std::array<VkSampleLocationEXT, 32> SampleLocations(const State& state);
 std::array<std::uint8_t, 32> PixelSampleLocations(const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel);
