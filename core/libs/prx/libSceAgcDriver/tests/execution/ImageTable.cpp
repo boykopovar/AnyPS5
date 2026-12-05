@@ -1030,6 +1030,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Keys[0] = 1;
         Keys[1] = 0;
         const auto activeImage = RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage);
+        Require(activeImage.bindlessHeap == BindlessHeap(), name + ": the integer table T# did not use the requested image path");
         if (activeImage.bindlessHeap) {
             Require(!Faulted(activeImage), name + ": the bindless heap failed to pair the direct border S# with the integer T#:\n" + activeImage.log);
             RequireRed(activeImage, 0, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, name + " heap direct S#/integer table T# texels");
