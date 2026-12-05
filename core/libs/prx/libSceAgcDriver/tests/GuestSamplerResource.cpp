@@ -12,6 +12,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <type_traits>
 
 namespace {
@@ -494,7 +495,20 @@ void RunSamplerCacheDegammaTests(const Fields& base) {
 
 }
 
+void RunPairedSamplerTests() {
+    const auto visited = [](std::uint64_t pairs, std::size_t samplers) {
+        std::vector<std::uint32_t> result;
+        ForEachPairedSampler(pairs, samplers, [&](std::uint32_t sampler) { result.push_back(sampler); });
+        return result;
+    };
+    const std::uint64_t pairs = (std::uint64_t{1} << 0u) | (std::uint64_t{1} << 31u) | (std::uint64_t{1} << 32u) | (std::uint64_t{1} << 40u) | (std::uint64_t{1} << 63u);
+    Require(visited(pairs, 64u) == std::vector<std::uint32_t>{0u, 31u, 32u, 40u, 63u}, "an image paired with sampler elements 32 and above did not visit them");
+    Require(visited(pairs, 33u) == std::vector<std::uint32_t>{0u, 31u, 32u}, "an image paired with sampler elements past the shader's samplers visited them");
+    Require(visited(0u, 64u).empty(), "an image paired with no sampler visited one");
+}
+
 void RunGuestSamplerResourceTests() {
+    RunPairedSamplerTests();
     Fields base;
     auto result = DecodeSamplerResource(pack(base));
     Require(result.magFilter == VK_FILTER_LINEAR && result.minFilter == VK_FILTER_LINEAR, "linear filter fields decoded incorrectly");
