@@ -565,11 +565,11 @@ std::uint64_t NewPipelineInputStoreGeneration() {
 bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
                                   std::span<const std::uint64_t> lostGenerations, bool unresolvedGeneration) {
     const auto previous = readIncompleteMark(path);
-    if (previous.present && (!previous.readable || (previous.generations.empty() && !previous.unknownGeneration))) return true;
+    const bool unknownPreviousGeneration = previous.present && (!previous.readable || previous.generations.empty());
     std::set<std::uint64_t> generations(previous.generations.begin(), previous.generations.end());
     generations.insert(lostGenerations.begin(), lostGenerations.end());
     auto text = std::to_string(pendingJobs) + " input writes failed or remained pending at shutdown\n";
-    if (unresolvedGeneration || lostGenerations.empty() || previous.unknownGeneration) text += "unknown generation\n";
+    if (unresolvedGeneration || lostGenerations.empty() || previous.unknownGeneration || unknownPreviousGeneration) text += "unknown generation\n";
     for (const auto generation : generations) {
         std::array<char, 16> digits{};
         const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), generation, 16);

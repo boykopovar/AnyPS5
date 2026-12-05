@@ -1947,12 +1947,12 @@ bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGenerat
 
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr && journal->Enabled()) journal->Flush();
+    if (journal != nullptr) journal->Flush();
 }
 
 void FlushPipelineJournalAtShutdown(std::chrono::milliseconds timeout) {
     auto* journal = Journal::Existing();
-    if (journal != nullptr && journal->Enabled()) journal->FlushAtShutdown(timeout);
+    if (journal != nullptr) journal->FlushAtShutdown(timeout);
 }
 
 void ReportPipelineJournal() {
