@@ -329,7 +329,7 @@ void CreationOrderCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarn
     AgcDriver::Graphics::NoteHtileDepthClear(htile, DepthFastClearHarness::HtileBytes);
     if (independent) StoreIndependent(device, plane, 0.125f);
     else StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 1);
-    RequireCount(DepthFastClearHarness::Draw(device, shaders, retired, {}), independent && retiredCreatedLast ? 0u : Covered, what);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, retired, {}), independent ? 0u : Covered, what);
 }
 
 void ConditionalStoreCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint8_t* stencil, std::uint8_t* metadata, std::uint32_t groups, const std::string& what) {
