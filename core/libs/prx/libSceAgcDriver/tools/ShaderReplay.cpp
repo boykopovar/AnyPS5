@@ -70,6 +70,7 @@ bool g_robust2 = false;
 bool g_waveLdsMemoryBarriers = false;
 bool g_deviceScopeLdsMemoryBarriers = false;
 bool g_ldsLockFences = false;
+bool g_laneOrderedLdsAtomics = false;
 bool g_deviceAtomicWorkgroupMemoryBarriers = false;
 bool g_shaderFma = false;
 bool g_f16HostNans = false;
@@ -114,6 +115,7 @@ bool Replay(const std::filesystem::path& path) {
     if (g_waveLdsMemoryBarriers) request.request.target.waveLdsMemoryBarriers = true;
     if (g_deviceScopeLdsMemoryBarriers) request.request.target.deviceScopeLdsMemoryBarriers = true;
     if (g_ldsLockFences) request.request.target.ldsLockFences = true;
+    if (g_laneOrderedLdsAtomics) request.request.target.laneOrderedLdsAtomics = true;
     if (g_deviceAtomicWorkgroupMemoryBarriers) request.request.target.deviceAtomicWorkgroupMemoryBarriers = true;
     if (g_f16HostNans) request.request.target.float16HostNans = true;
     if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
@@ -303,7 +305,7 @@ int main(int argc, char** argv) {
         arguments.push_back(std::move(argument));
     }
     if (arguments.size() < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--lane-ordered-lds-atomics] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
         return 2;
     }
     int failures = 0;
@@ -342,6 +344,10 @@ int main(int argc, char** argv) {
         }
         if (arguments[i] == "--lds-lock-fences") {
             g_ldsLockFences = true;
+            continue;
+        }
+        if (arguments[i] == "--lane-ordered-lds-atomics") {
+            g_laneOrderedLdsAtomics = true;
             continue;
         }
         if (arguments[i] == "--device-atomic-workgroup-memory-barriers") {
