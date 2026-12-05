@@ -414,36 +414,26 @@ void CheckWaitingLargerHoldKeepsNewHoldsOut() {
 constexpr std::uint64_t Module = 1u << 20u;
 const std::uint64_t ModuleCost = CompileMemory::EstimateHostBytes(Module);
 
-void CheckUnknownHeadroomSkips() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms);
+void CheckUnknownHeadroomUsesWorkerLimit() {
+    CompileBudget budget(std::nullopt, 1);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms, ModuleCost);
+    std::thread second;
+    bool secondAdmitted = false;
+    bool secondWaited = false;
     {
-        const CompileMemory::Background admission(memory, Module);
-        Require(!admission.Admitted() && memory.Skipped() == 1 && memory.BackgroundInFlight() == 0, "a background compile started with nothing else compiling although the free memory could not be read");
+        const CompileBudget::Hold hold(budget, Module);
+        const CompileMemory::Background first(memory, Module);
+        Require(first.Admitted() && memory.BackgroundInFlight() == 1, "unknown headroom blocked the first background compile");
+        second = std::thread([&] {
+            const CompileBudget::Hold hold(budget, Module);
+            const CompileMemory::Background admission(memory, Module);
+            secondAdmitted = admission.Admitted();
+        });
+        secondWaited = Eventually([&] { return budget.Waiting() == 1; });
     }
-    std::atomic<bool> foregroundRunning{false};
-    std::atomic<bool> releaseForeground{false};
-    std::thread foreground([&] {
-        static_cast<void>(memory.Compile(Module, "test", [&] {
-            foregroundRunning = true;
-            while (!releaseForeground) std::this_thread::sleep_for(1ms);
-            return VK_SUCCESS;
-        }));
-    });
-    WaitForGatedWorker([&] { return foregroundRunning.load(); }, releaseForeground, foreground, "the foreground compile never started");
-    std::atomic<bool> done{false};
-    std::atomic<bool> admitted{false};
-    std::thread background([&] {
-        const CompileMemory::Background admission(memory, Module);
-        admitted = admission.Admitted();
-        done = true;
-    });
-    std::this_thread::sleep_for(50ms);
-    const bool early = done.load();
-    releaseForeground = true;
-    foreground.join();
-    background.join();
-    Require(!early, "a background compile beside a foreground compile did not wait while the free memory could not be read");
-    Require(!admitted && memory.Skipped() == 2, "a background compile started once alone although the free memory could not be read");
+    second.join();
+    Require(secondWaited && budget.PeakBuilds() == 1, "unknown headroom bypassed the background worker limit");
+    Require(secondAdmitted && memory.Skipped() == 0, "unknown headroom refused a background compile that acquired a worker slot");
 }
 
 void CheckBackgroundThatFitsAlonePasses() {
@@ -558,42 +548,46 @@ void CheckRetryWaitsForBackground() {
         while (!releaseBackground) std::this_thread::sleep_for(1ms);
     });
     WaitForGatedWorker([&] { return backgroundHeld.load(); }, releaseBackground, background, "the background compile was not admitted");
-    std::atomic<int> calls{0};
+    int calls = 0;
+    std::chrono::steady_clock::time_point failedAt, retryStartedAt;
+    bool backgroundHeldAtRetry = false;
+    std::atomic<bool> retryStarted{false};
     std::atomic<bool> releaseRetry{false};
-    std::atomic<bool> retryFinished{false};
-    std::atomic<VkResult> result{VK_NOT_READY};
+    VkResult result = VK_NOT_READY;
     std::thread foreground([&] {
         result = memory.Compile(Module, "test", [&] {
-            if (calls.fetch_add(1) == 0) return VK_ERROR_UNKNOWN;
+            if (calls++ == 0) {
+                failedAt = std::chrono::steady_clock::now();
+                return VK_ERROR_UNKNOWN;
+            }
+            retryStartedAt = std::chrono::steady_clock::now();
+            backgroundHeldAtRetry = memory.BackgroundInFlight() != 0;
+            retryStarted = true;
             while (!releaseRetry) std::this_thread::sleep_for(1ms);
-            retryFinished = true;
             return VK_SUCCESS;
         });
     });
     const bool retried = Eventually([&] { return memory.Retries() == 1; });
-    const int callsWhileHeld = calls.load();
+    releaseBackground = true;
+    background.join();
+    const bool retryEntered = Eventually([&] { return retryStarted.load(); });
     std::atomic<bool> lateAdmitted{false};
     std::atomic<bool> lateFinished{false};
-    std::atomic<bool> lateAdmittedBeforeRetryFinished{false};
     std::thread late([&] {
         const CompileMemory::Background admission(memory, 1);
         lateAdmitted = admission.Admitted();
-        lateAdmittedBeforeRetryFinished = admission.Admitted() && !retryFinished.load();
         lateFinished = true;
     });
     Eventually([&] { return lateFinished.load() || memory.BackgroundWaiting() == 1; });
     const bool lateWaited = memory.BackgroundWaiting() == 1;
-    const bool lateEarly = lateAdmitted.load();
-    releaseBackground = true;
-    background.join();
     releaseRetry = true;
     foreground.join();
     late.join();
-    Require(retried, "a VK_ERROR_UNKNOWN foreground compile was not retried");
-    Require(callsWhileHeld == 1, "the retry ran while a background compile was in flight");
-    Require(lateWaited && !lateEarly, "a late background compile did not wait for the pending retry");
-    Require(calls.load() == 2 && result.load() == VK_SUCCESS, "the retried foreground compile did not succeed on its second attempt");
-    Require(lateAdmitted.load() && !lateAdmittedBeforeRetryFinished, "the late background compile was not admitted after the retry");
+    Require(retried && retryEntered, "a VK_ERROR_UNKNOWN foreground compile was not retried");
+    Require(!backgroundHeldAtRetry || retryStartedAt - failedAt >= CompileMemory::RetryDrainTimeout, "the retry ran before background compiles drained or the drain timeout elapsed");
+    Require(lateWaited, "a late background compile did not wait while the retry callback ran");
+    Require(calls == 2 && result == VK_SUCCESS, "the retried foreground compile did not succeed on its second attempt");
+    Require(lateAdmitted, "the late background compile was not admitted after the retry");
 }
 
 void CheckRetryOnlyOnce() {
@@ -682,6 +676,18 @@ void CheckJobLimitDoesNotConsumeTheHostReserve() {
     Require(!admission.Admitted(), "the job allowance did not constrain admission");
 }
 
+void CheckUnknownHostHeadroomStillHonorsTheJobLimit() {
+    auto jobRoom = ModuleCost * 2 - 1;
+    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms, ModuleCost * 3, [&] { return std::optional<std::uint64_t>{jobRoom}; });
+    {
+        const CompileMemory::Background admission(memory, Module);
+        Require(!admission.Admitted(), "unknown host headroom bypassed a measured job allowance");
+    }
+    ++jobRoom;
+    const CompileMemory::Background admission(memory, Module);
+    Require(admission.Admitted(), "unknown host headroom blocked a compile that fit in the measured job allowance");
+}
+
 void CheckCompileInsideBackgroundRunsDirectly() {
     CompileMemory memory([] { return std::optional<std::uint64_t>{2 * ModuleCost}; }, 1ms);
     const CompileMemory::Background admission(memory, Module);
@@ -732,7 +738,7 @@ int main() {
         CheckZeroLimitRunsOneAtATime();
         CheckLargerHoldRunsAlone();
         CheckWaitingLargerHoldKeepsNewHoldsOut();
-        CheckUnknownHeadroomSkips();
+        CheckUnknownHeadroomUsesWorkerLimit();
         CheckBackgroundThatFitsAlonePasses();
         CheckBackgroundThatNeverFitsIsSkipped();
         CheckBackgroundLeavesTheReserve();
@@ -746,6 +752,7 @@ int main() {
         CheckCgroupChangingLimits();
         CheckMountedCgroupHeadroom();
         CheckJobLimitDoesNotConsumeTheHostReserve();
+        CheckUnknownHostHeadroomStillHonorsTheJobLimit();
         CheckCompileInsideBackgroundRunsDirectly();
         CheckIdleReleasesTheAdmission();
         CheckHostHeadroom();

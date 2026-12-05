@@ -199,11 +199,10 @@ public:
                     const auto host = available ? *available - std::min(*available, memory.reserve) : unlimited;
                     const auto usable = std::min(host, job.value_or(unlimited));
                     const auto needed = bytes + memory.largest + memory.backgroundBytes + memory.foregroundBytes;
-                    if (available.has_value() && *available >= memory.reserve && needed <= usable) break;
+                    if ((!available.has_value() || *available >= memory.reserve) && needed <= usable) break;
                     if (memory.background == 0 && memory.foreground == 0) {
                         if (++memory.skipped > ReportedSkips) return;
-                        if (available.has_value()) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and room for a %llu MiB compile at use, and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(memory.largest >> 20u), static_cast<unsigned long long>(usable >> 20u));
-                        else std::fprintf(stderr, "[pipeline-compile] background compile skipped: the free host memory could not be read\n");
+                        std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and room for a %llu MiB compile at use, and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(memory.largest >> 20u), static_cast<unsigned long long>(usable >> 20u));
                         return;
                     }
                 }
