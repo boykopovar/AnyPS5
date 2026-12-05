@@ -427,7 +427,7 @@ static bool HostAccessible(std::uintptr_t address) {
         std::uintptr_t last = 0;
         char dash = 0;
         std::string permissions;
-        if (fields >> std::hex >> begin >> dash >> last >> permissions && dash == '-' && begin <= address && address < last) return permissions.size() >= 2 && (permissions[0] == 'r' || permissions[1] == 'w');
+        if (fields >> std::hex >> begin >> dash >> last >> permissions && dash == '-' && begin <= address && address < last) return permissions.size() >= 3 && (permissions[0] == 'r' || permissions[1] == 'w' || permissions[2] == 'x');
     }
     return false;
 #endif
