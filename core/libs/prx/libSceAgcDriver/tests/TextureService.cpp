@@ -1209,8 +1209,7 @@ void pendingProducerTests(const Device& device) {
     Require(initial && initial->fault == 0u && initialControl && initialControl->fault == 0u, "both producer test entries must initially resolve");
 
     fixture.resolver->producer = fixture.resolver->Surface(0u);
-    ++fixture.resolver->producerSerial;
-    fixture.resolver->refuseWhilePending = true;
+    fixture.resolver->refuseWhilePending = false;
     service.Serve(served, recorder);
     const auto blocked = service.Find(key);
     Require(blocked && blocked->fault != 0u, "a pending producer with unchanged guest generation left the stale heap entry visible");

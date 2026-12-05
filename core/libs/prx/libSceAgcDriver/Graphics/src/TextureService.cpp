@@ -614,7 +614,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (!reused) prepared = prepare(key);
     const auto prepareNanoseconds = Elapsed(started);
     BindlessResolution fresh;
-    std::string refusal = prepared.refusal;
+    std::string refusal = producerPending ? "a pending render producer has not published the sampled image" : prepared.refusal;
     const bool permanent = prepared.permanent;
     if (refusal.empty()) {
         try {
@@ -926,7 +926,7 @@ void TextureService::scanProducers(std::span<const DeviceImageKeys::Key> keys) {
         if (found == entries.end()) continue;
         auto& entry = found->second;
         const auto& resolution = entry.resolution;
-        if (resolution.bytes == 0u || (!entry.producerPending && serial && entry.producerSerial == serial)) continue;
+        if (resolution.bytes == 0u) continue;
         queries.push_back({&resolution, resolution.address, resolution.address + resolution.bytes});
         selected.push_back(&entry);
     }
@@ -1200,6 +1200,8 @@ void TextureService::checkRefusalMapping(Recorder& recorder) {
     std::uint64_t keptRefusals = 0;
     for (const auto& [key, entry] : entries) {
         if (entry.value.fault == 0u) continue;
+        if (entry.retryProducer && entry.resolution.bytes != 0u &&
+            memory->Mapped(entry.resolution.address, static_cast<std::size_t>(entry.resolution.bytes))) continue;
         if (permanentRefusals.contains(key)) ++keptRefusals;
         else invalidated.insert(key);
     }
