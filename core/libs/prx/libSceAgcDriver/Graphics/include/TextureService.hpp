@@ -49,6 +49,7 @@ struct BindlessPrepared {
     std::optional<DeviceImageValue> settled;
     std::string refusal;
     bool permanent = false;
+    std::uint64_t mappingSerial = 0;
     std::uint64_t address = 0;
     std::uint64_t bytes = 0;
     std::uint64_t generation = 0;
@@ -170,7 +171,7 @@ public:
     BindlessTable& Table() { return table; }
     const BindlessTable& Table() const { return table; }
     std::uint64_t Register(const BindlessTableRegistration& registration);
-    void StopWorker();
+    void StopWorker(bool wait = false);
     bool WorkerRunning() const;
     bool Primed(std::uint64_t id) const;
     std::vector<BindlessTableRegistration> Registrations() const;
@@ -196,6 +197,7 @@ private:
         std::vector<std::uint32_t> words;
         std::vector<std::uint64_t> pageGenerations;
         std::uint64_t oldest = 0;
+        std::uint64_t readMapping = 0;
         std::uint64_t firstPage = 0;
         std::uint64_t span = 0;
         std::vector<BindlessPrepared> pending;
@@ -229,6 +231,7 @@ private:
     using Lock = std::unique_lock<std::mutex>;
 
     void workerLoop();
+    void prepareTable(Tracked& table, Lock& lock);
     void readTable(Tracked& table);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
@@ -266,6 +269,7 @@ private:
     mutable std::mutex mutex;
     std::condition_variable changed;
     std::map<std::uint64_t, Tracked> tables;
+    std::span<const std::uint64_t> serving;
     std::size_t preparedTables = 0;
     std::map<BindlessTableRegistration, std::uint64_t> ids;
     std::deque<std::uint64_t> queue;

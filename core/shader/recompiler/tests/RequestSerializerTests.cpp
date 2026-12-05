@@ -809,7 +809,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 67u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 68u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1350,7 +1350,26 @@ void VerifyDescriptorLimits() {
     }
 }
 
+void VerifyBindlessTarget() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    request.target.bindlessImages = true;
+    for (const bool withLimits : {false, true}) {
+        if (withLimits) request.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{.heapSampledImages = 1024u};
+        const auto encoded = serializer.Serialize(request);
+        Require(serializer.Version(encoded) == ShaderRecompiler::BindlessImagesRequestVersion);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.target.bindlessImages);
+        const auto wantedLimits = ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true) ? request.target.descriptorLimits : std::nullopt;
+        Require(replay.request.target.descriptorLimits == wantedLimits);
+        Require(serializer.Serialize(replay.request) == encoded);
+    }
+    request.target.bindlessImages = false;
+    Require(!serializer.Deserialize(serializer.Serialize(request)).request.target.bindlessImages);
+}
+
 int main() {
+    VerifyBindlessTarget();
     VerifySplitState();
     VerifyDescriptorLimits();
     VerifySingleSampleVersion63();

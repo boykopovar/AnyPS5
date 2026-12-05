@@ -1304,8 +1304,10 @@ struct VulkanDevice::State {
                 }
             }
             Graphics::DestroyShadows(device);
-            textureService.reset();
+            if (textureService) textureService->StopWorker(true);
             recorder.reset();
+            textureService.reset();
+            context.textureService = nullptr;
             // Cached graphics pipelines (with their framebuffers, modules, render passes and layouts)
             // belong to this device and must be destroyed while it lives.
             Graphics::ClearCachedPipelines(device);
@@ -2754,9 +2756,23 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         }
     }
     deviceInfo.pNext = &bdaFeatures;
-    auto shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
     check(state->InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice")(selected, &deviceInfo, nullptr, &state->device), "vkCreateDevice");
-    state->shaderProfile = std::move(shaderProfile);
+    if (state->bindlessImages) {
+        Graphics::Context heapContext{};
+        heapContext.device = state->device;
+        heapContext.deviceProc = state->deviceProc;
+        heapContext.limits = state->properties.limits;
+        describeDescriptorIndexing(heapContext);
+        const auto capacities = Graphics::DescriptorHeap::DeviceCapacities(heapContext);
+        const VkShaderStageFlags graphicsStages = VK_SHADER_STAGE_ALL_GRAPHICS | (state->meshShader ? VK_SHADER_STAGE_MESH_BIT_EXT : 0u);
+        if (!Graphics::DescriptorHeap::SupportsLayout(heapContext, capacities, VK_SHADER_STAGE_COMPUTE_BIT) ||
+            !Graphics::DescriptorHeap::SupportsLayout(heapContext, capacities, graphicsStages)) {
+            state->bindlessUnsupported = "support for the bindless descriptor set layout";
+            state->bindlessImages = false;
+            std::fprintf(stderr, "[bindless] APS5_BINDLESS_IMAGES=1 is ignored: the device lacks %s\n", state->bindlessUnsupported.c_str());
+        }
+    }
+    state->shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
     if (compileOnly) return;
     if (state->deferDestruction) state->contextDeviceProc = Graphics::DeferDestructionToIdle(state->device, state->deviceProc);
     if (calibratedTimestamps != nullptr) {

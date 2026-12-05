@@ -20,7 +20,15 @@ int main() {
         if (!first) return VulkanTestSkipped;
         const auto* firstService = first->BindlessService();
         if (firstService == nullptr) {
-            std::cout << "heap device replacement: skipped, the bindless heap is off\n";
+            const char* setting = std::getenv("APS5_BINDLESS_IMAGES");
+            if (setting == nullptr || std::string_view(setting) != "1") {
+                std::cout << "heap device replacement: skipped, APS5_BINDLESS_IMAGES=1 was not requested\n";
+                return VulkanTestSkipped;
+            }
+            const auto reason = first->BindlessUnsupportedReason();
+            Require(!reason.empty(), "the device did not start the requested bindless texture service");
+            Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "heap device replacement: the required heap is unavailable: " + std::string(reason));
+            std::cout << "heap device replacement: skipped, " << reason << '\n';
             return VulkanTestSkipped;
         }
         Require(firstService->WorkerRunning(), "the first device's texture service has no worker to stop");

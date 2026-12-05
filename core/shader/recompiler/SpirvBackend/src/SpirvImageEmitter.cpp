@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -2892,7 +2893,12 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
         if (heap.size() != 2u) ctx.Fail(inst, "has a bindless pointer column without its two address dwords");
         auto address = Binary(state, spv::OpIAdd, u64, BindlessPair(state, word(0), word(1)), BindlessWide(state, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u))));
         address = Binary(state, spv::OpBitwiseAnd, u64, BindlessAddSigned(state, address, info.offset), BdaConstant(state, ~std::uint64_t{3u}));
-        return {address, ConstantU32(state, info.dwordCount), 0u, address};
+        if (info.foldedCarry == 0u) return {address, ConstantU32(state, info.dwordCount), 0u, address};
+        const auto atOrAboveAddend = Binary(state, spv::OpUGreaterThanEqual, boolean, offset, ConstantU32(state, info.foldedAddend));
+        const auto reachesCarry = Binary(state, spv::OpUGreaterThan, boolean, offset, ConstantU32(state, 0xffffffffu - info.foldedCarry));
+        const auto carried = Binary(state, spv::OpLogicalAnd, boolean, atOrAboveAddend, reachesCarry);
+        const auto count = Select(state, u32, carried, ConstantU32(state, 0u), ConstantU32(state, info.dwordCount));
+        return {address, count, carried, address};
     }
     if (heap.size() != 4u) ctx.Fail(inst, "has a bindless buffer column without its four V# dwords");
     const auto base = Binary(state, spv::OpBitwiseAnd, u64, BindlessPair(state, word(0), word(1)), BdaConstant(state, 0xffffffffffffull));
@@ -3071,7 +3077,12 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
         addressed = 1u;
     } else if (samplerClass == BindlessImageAbi::DirectSamplerClass) {
         const auto words = BindlessDirectSampler(ctx, inst);
-        samplerWords = BindlessVector(state, ctx.Def(words[0]), ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
+        const auto word0 = ctx.Def(words[0]);
+        constexpr std::uint32_t reductionMask = 3u << 29u;
+        const auto reduction = EmitAndConstant(state, word0, reductionMask);
+        const auto blending = Binary(state, spv::OpIEqual, boolean, reduction, ConstantU32(state, reductionMask));
+        const auto normalized = Select(state, u32, blending, EmitAndConstant(state, word0, ~reductionMask), word0);
+        samplerWords = BindlessVector(state, normalized, ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
     }
     const auto id = ResourceMaterializer::BindlessInterfaceId(info.images.at(memory.resource), info.runtimeImageModes.at(memory.resource));
     const auto counts = Binary(state, spv::OpBitwiseOr, u32, image.count, Binary(state, spv::OpShiftLeftLogical, u32, samplerCount, ConstantU32(state, 4u)));
@@ -3189,6 +3200,7 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     access.valid = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, first, ConstantU32(state, BindlessStatusShift)), ConstantU32(state, BindlessOk));
     access.selector = BindlessExtract(state, result, 1u);
     state.tableAccess = {};
+    state.tableAccess.bindless = true;
     state.tableAccess.element = Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, BindlessImageAbi::SlotMask));
     DecorateTableNonUniform(state, state.tableAccess.element);
     state.tableAccess.dword3 = BindlessExtract(state, result, 2u);
@@ -3197,7 +3209,6 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         DecorateTableNonUniform(state, state.tableAccess.samplerElement);
     }
     state.tableAccess.active = true;
-    state.tableAccess.bindless = true;
     return access;
 }
 
@@ -3633,6 +3644,11 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
         }
     }
     const auto components = BindlessLoopComponents(state.program);
+    std::set<const IrBlock*> loopHeaders;
+    const auto& blockInfo = state.program.Metadata().blockInfo;
+    for (std::size_t index = 0; index < order.size(); ++index) {
+        if (blockInfo[index].terminator.loopHeader) loopHeaders.insert(order[index]);
+    }
     const auto& info = state.program.Info();
     const auto stage = state.program.Resources().stage;
     for (const auto& [block, component] : components) {
@@ -3641,7 +3657,7 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
             const auto found = idom.find(target);
             target = found == idom.end() || found->second == target ? nullptr : found->second;
         }
-        if (target == nullptr) continue;
+        if (target == nullptr || loopHeaders.contains(target)) continue;
         for (const IrValue* inst : block->Instructions()) {
             if (ImageOpcodeInfoOf(inst->Opcode()).access == ImageAccess::None) continue;
             const auto& memory = ctx.Memory(*inst);

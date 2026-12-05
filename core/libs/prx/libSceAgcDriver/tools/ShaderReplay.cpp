@@ -58,7 +58,11 @@ bool CapturedWithRuntimeDescriptorFields(const char* path) {
     std::string head(16, '\0');
     file.read(head.data(), static_cast<std::streamsize>(head.size()));
     head.resize(static_cast<std::size_t>(file.gcount()));
-    return ShaderRecompiler::RequestSerializer::Version(head) >= ShaderRecompiler::DescriptorLimitsRequestVersion;
+    const auto version = ShaderRecompiler::RequestSerializer::Version(head);
+    if (version == ShaderRecompiler::BindlessImagesRequestVersion) {
+        return ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path)).request.target.descriptorLimits.has_value();
+    }
+    return version >= ShaderRecompiler::DescriptorLimitsRequestVersion;
 }
 
 void FollowCapturedRuntimeDescriptorFields(const std::vector<const char*>& paths) {
