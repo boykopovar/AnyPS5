@@ -299,6 +299,24 @@ int APS5_VABI DoubleBytes(const void*, ConversionState*, const char* first, cons
     return first == last ? 0 : 1;
 }
 
+void CheckNoconvInputOwnership(const char* path) {
+    auto* const file = MakeInput(path, "abcdefghi");
+    char external[8]{};
+    char internal[8]{};
+    const CodecvtMethods methods{.in = NoInputConversion};
+    const Codecvt facet{.methods = &methods};
+    Filebuf input{.external = external, .externalSize = sizeof(external), .internal = internal,
+                  .internalSize = sizeof(internal), .file = file, .codecvt = &facet};
+    Require(ReadUnderflow(&input) == 'a' && input.getBegin == external && input.getEnd == external + 8 &&
+            input.externalCurrent == input.externalEnd, "expose noconv input only through the get area");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'i' && input.getEnd - input.getCurrent == 1,
+            "read the byte after a consumed noconv get area");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == EOF, "report EOF after the last noconv byte");
+    Require(fclose_nid_postfix(file) == 0, "close the noconv ownership fixture");
+}
+
 void CheckPendingInputAtEnd(const char* path) {
     auto* const file = MakeInput(path, "abcdefgh");
     char external[8]{};
@@ -686,6 +704,7 @@ int main(int argc, char** argv) {
         CheckRawUnderflow(argv[1]);
         CheckConvertedUnderflow(argv[1]);
         CheckPendingInputAtEnd(argv[1]);
+        CheckNoconvInputOwnership(argv[1]);
         Require(std::remove(argv[1]) == 0, "remove the underflow temporary file");
         std::puts("PASS: libc++ filebuf input refill and conversion");
         return 0;

@@ -216,6 +216,7 @@ int RefillConvertedInput(Filebuf* buffer, const Filebuf& state, BufferArea area,
     Write(&buffer->externalWindow, BufferWindow{
         Advance(state.external, static_cast<std::size_t>(ByteCount(state.external, next))), inputEnd});
     if (converted == ConversionNoconv) {
+        Write(&buffer->externalWindow, BufferWindow{inputEnd, inputEnd});
         Write(&buffer->get, BufferArea{state.external, state.external, inputEnd});
         return Read(reinterpret_cast<const unsigned char*>(state.external));
     }
