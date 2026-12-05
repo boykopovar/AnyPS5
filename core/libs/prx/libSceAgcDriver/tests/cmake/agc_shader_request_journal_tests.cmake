@@ -11,9 +11,11 @@ if(BUILD_TESTING)
     set_target_properties(agc_shader_request_journal_tests PROPERTIES CXX_EXTENSIONS OFF)
     configure_windows_unwind(agc_shader_request_journal_tests)
     add_test(NAME agc_shader_request_journal COMMAND agc_shader_request_journal_tests)
+    add_test(NAME agc_shader_request_journal_shutdown_held_lock COMMAND agc_shader_request_journal_tests --shutdown-held-lock)
     set_tests_properties(agc_shader_request_journal PROPERTIES TIMEOUT 30)
+    set_tests_properties(agc_shader_request_journal_shutdown_held_lock PROPERTIES TIMEOUT 10)
     if(WIN32)
-        set_tests_properties(agc_shader_request_journal PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_shader_request_journal agc_shader_request_journal_shutdown_held_lock PROPERTIES ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()
