@@ -1037,6 +1037,22 @@ void ComputeInputIdentityTests() {
     writeStore(true);
     const auto matched = check();
     Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
+    {
+        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
+        auto unrelated = request;
+        unrelated.stage = ShaderRecompiler::ShaderStage::Vertex;
+        unrelated.request.assign(std::size_t{64} << 20u, 'A');
+        for (char marker = '0'; marker < '9'; ++marker) {
+            unrelated.request.back() = marker;
+            unrelated.id = Inputs::PipelineRequestInputId(unrelated);
+            const auto bytes = Inputs::EncodePipelineInputRequest(unrelated);
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        }
+        out.close();
+        Require(static_cast<bool>(out), "the large decoded input fixture could not be written");
+    }
+    const auto streamed = check();
+    Require(streamed.readable && streamed.matched == 1, "unrelated decoded requests hid a matching compute input");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
     recipe.pushConstants = !pushConstants;
@@ -1141,6 +1157,20 @@ void CompileOnlyReplayTests() {
         AgcDriver::Graphics::FlushPipelineJournal();
     }
     Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
+    std::promise<void> releaseInput;
+    const auto release = releaseInput.get_future().share();
+    std::promise<void> inputEntered;
+    const auto entered = inputEntered.get_future();
+    Require(AgcDriver::Graphics::RunOnPipelineJournalWriter([&inputEntered, release] {
+        inputEntered.set_value();
+        release.wait();
+    }, 1), "the journal rejected a test input");
+    const bool running = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool refusedWhileWriting = Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr;
+    releaseInput.set_value();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(running && refusedWhileWriting, "an exclusive cache claim overlapped an accepted input write");
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "an idle input writer retained the cache-use lock");
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
         if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
@@ -1154,6 +1184,12 @@ void CompileOnlyReplayTests() {
         const auto after = Snapshot();
         Require(after.journal.replaySkipped == before.journal.replaySkipped + 1 && after.journal.replayFailed == before.journal.replayFailed && after.journal.replayRejected == before.journal.replayRejected, "compile-only replay did not skip exactly the graphics record");
         Require(warm.ComputePipelinesCreated() == 1, "the compile-only device did not count its compute pipeline");
+        const auto code = ComputeCode(0);
+        const auto shader = CompileCompute(warm, code, AddressWords(compute), 32);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+        const bool push = AgcDriver::Graphics::PushConstantStages(stages) != 0;
+        Require(warm.ReplayComputePipeline(shader, push) == AgcDriver::Graphics::ComputePipelineReplayStatus::Built &&
+                warm.HasComputePipeline(shader), "compile-only replay did not retain the compute pipeline for teardown");
         auto captured = CompileCompute(warm, ComputeCode(0), AddressWords(compute), 32);
         Require(!warm.DescribeComputePipeline(captured, false).spirv.empty(), "the ordinary compute capture has no shader");
         captured.bindlessHeap = true;

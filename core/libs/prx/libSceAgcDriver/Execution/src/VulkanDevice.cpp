@@ -1302,6 +1302,7 @@ struct VulkanDevice::State {
         }
         Graphics::ResetCheckpointSnapshots();
         if (compileOnly && device != VK_NULL_HANDLE) {
+            computePipelines.clear();
             if (workgroupMemoryLayout != VK_NULL_HANDLE) DeviceFunction<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(device, workgroupMemoryLayout, nullptr);
             if (!retranslatedPipelines.empty()) Graphics::WaitForOptimizedPipelines(device);
             retranslatedPipelines.clear();
@@ -3224,6 +3225,10 @@ VkPipelineShaderStageCreateFlags VulkanDevice::computeStageFlags(const ShaderRec
 
 bool VulkanDevice::ComputeFullSubgroups() const {
     return state->computeFullSubgroups;
+}
+
+bool VulkanDevice::CanPersistPipelineJournal() const {
+    return state->persistPipelines;
 }
 
 void VulkanDevice::WaitForPipelineJournalReplay() {
