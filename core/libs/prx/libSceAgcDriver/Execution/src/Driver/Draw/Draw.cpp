@@ -1456,6 +1456,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             return drawDescriptorsFit();
         };
         bool recordedOne = false;
+        bool layoutFits = true;
+        const SynchronousDrawCompileScope synchronous;
         std::optional<SpecializedSelectorsScope> recordSelectors;
         for (std::uint32_t record = 0; record < records.size(); ++record) {
             const auto& arguments = records[record];
@@ -1521,7 +1523,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 ++stagesRecompiled;
                 rematerialized = true;
             }
-            const bool recordOverLimit = rematerialized && ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false) && !recordFits();
+            if (rematerialized && ShaderRecompiler::PipelineSpecialization::RuntimeGraphicsFields(false)) layoutFits = recordFits();
+            const bool recordOverLimit = !layoutFits;
             const auto refuseOverLimit = [&] {
                 {
                     std::lock_guard cacheLock(drawCacheMutex);
@@ -1559,7 +1562,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     std::lock_guard cacheLock(drawCacheMutex);
                     ++drawEntryCounters.recordSelectorRebuilds;
                 }
-                if (!recordFits()) {
+                layoutFits = recordFits();
+                if (!layoutFits) {
                     refuseOverLimit();
                     continue;
                 }

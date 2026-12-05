@@ -5454,7 +5454,9 @@ Graphics::Context VulkanDevice::graphicsContext() const {
         clampDescriptorLimits(context);
         return context;
     }
-    return buildContext();
+    auto context = buildContext();
+    clampDescriptorLimits(context);
+    return context;
 }
 
 void VulkanDevice::describeDescriptorIndexing(Graphics::Context& context) const {
@@ -5567,7 +5569,6 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.functions = state->functionsReady ? &state->deviceFunctions : nullptr;
     context.imageInt64Atomics = state->imageInt64Atomics;
     describeDescriptorIndexing(context);
-    clampDescriptorLimits(context);
     context.geometryShader = state->geometryShader;
     context.multiViewport = state->multiViewport;
     context.largePoints = state->largePoints;

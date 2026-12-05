@@ -42,6 +42,7 @@ struct VulkanObjects {
     bool failAfterLayout = false;
     bool failAfterPool = false;
     bool rejectChainPool = false;
+    std::uint32_t rejectedChainPools = 0u;
     std::array<bool, 32> poolUsed{};
 } objects;
 
@@ -65,7 +66,10 @@ VKAPI_ATTR void VKAPI_CALL DestroyLayout(VkDevice, VkDescriptorSetLayout, const 
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo* info, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
-    if (objects.rejectChainPool && info->maxSets > 1u) return VK_ERROR_FRAGMENTATION;
+    if (objects.rejectChainPool && info->maxSets > 1u) {
+        ++objects.rejectedChainPools;
+        return VK_ERROR_FRAGMENTATION;
+    }
     RequireTest(objects.next < objects.poolUsed.size(), "mock pool capacity exceeded");
     *pool = reinterpret_cast<VkDescriptorPool>(objects.next++);
     ++objects.pools;
@@ -201,7 +205,7 @@ int main() {
         const auto layout = cache.Layout(key, std::span(&binding, 1), true);
         objects.rejectChainPool = true;
         const auto allocation = cache.Allocate(layout, std::span(&size, 1), true);
-        RequireTest(allocation.set != VK_NULL_HANDLE && cache.Counters().dedicatedPools == 1u, "an update-after-bind pool under pressure did not allocate the exact set");
+        RequireTest(objects.rejectedChainPools != 0u && allocation.set != VK_NULL_HANDLE && cache.Counters().dedicatedPools == 1u, "an update-after-bind pool under pressure did not allocate the exact set");
         cache.Free(allocation);
     }
     RequireTest(objects.layouts == 0u && objects.pools == 0u, "the fallback pool was leaked");

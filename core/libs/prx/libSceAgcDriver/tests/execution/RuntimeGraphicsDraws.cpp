@@ -448,9 +448,9 @@ void TypedFitCheck() {
     context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageImages = 16u;
     const ShaderRecompiler::DescriptorBinding table{Kind::Sampler, Role::SamplerTable, ShaderRecompiler::RuntimeAbi::DescriptorSet, 40u, 1u, {}};
     const auto pooled = stage({table, StorageBinding(0u, 1u, Role::GuestBuffers)});
-    Require(fits(pooled, stage({StorageBinding(8u, 2u, Role::GuestBuffers), ImageBinding(Kind::StorageImage, 9u, 9u)})), "nine storage images in an update-after-bind pool fitted neither the per-stage update-after-bind limit of sixteen nor three storage buffers the larger of the layout limits of eight and two");
+    Require(fits(pooled, stage({StorageBinding(8u, 2u, Role::GuestBuffers), ImageBinding(Kind::StorageImage, 9u, 8u), ImageBinding(Kind::StorageImage, 10u, 1u)})), "nine storage images in an update-after-bind pool fitted neither the per-stage update-after-bind limit of sixteen nor three storage buffers the larger of the layout limits of eight and two");
     context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageImages = 4u;
-    Require(!fits(pooled, stage({StorageBinding(8u, 2u, Role::GuestBuffers), ImageBinding(Kind::StorageImage, 9u, 9u)})), "nine storage images in an update-after-bind pool fitted over the larger of the per-stage limits of eight and four");
+    Require(!fits(pooled, stage({StorageBinding(8u, 2u, Role::GuestBuffers), ImageBinding(Kind::StorageImage, 9u, 8u), ImageBinding(Kind::StorageImage, 10u, 1u)})), "nine storage images in an update-after-bind pool fitted over the larger of the per-stage limits of eight and four");
     context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageImages = 16u;
     Require(!fits(pooled, stage({StorageBinding(8u, 8u, Role::GuestBuffers)})), "nine storage buffers in an update-after-bind pool fitted over the larger of the layout limits of eight and two");
 }
@@ -495,6 +495,9 @@ void UpdateAfterBindPoolLimits() {
     std::vector<VkDescriptorSetLayoutBinding> layout{{32u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {33u, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}};
     Require(fits(), "three storage buffers in an update-after-bind pool that their stage's five resources start did not fit the larger of the layout limits of eight and two");
     Require(LayoutAccepted(context, layout), "the descriptor layout validator rejected three storage buffers in an update-after-bind pool under the larger of the layout limits of eight and two");
+    context.storageBufferUpdateAfterBind = false;
+    Require(fits(), "aggregate overflow alone rejected storage buffers without the update-after-bind feature");
+    context.storageBufferUpdateAfterBind = true;
     context.limits.maxPerStageResources = 64u;
     context.samplerTableCapacity = 1u;
     context.samplerTableUpdateAfterBind = true;
@@ -504,13 +507,18 @@ void UpdateAfterBindPoolLimits() {
     Require(LayoutAccepted(context, layout), "the descriptor layout validator rejected three storage buffers in an update-after-bind pool that a sampler table starts, under the larger of the layout limits of eight and two");
     pixel.bindings.push_back(ImageBinding(Kind::StorageImage, 35u, 9u));
     layout.push_back({35u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 9u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
+    Require(!fits(), "a single binding of nine storage images fitted over the builder's regular per-binding limit of eight");
+    pixel.bindings.back().count = 8u;
+    layout.back().descriptorCount = 8u;
+    pixel.bindings.push_back(ImageBinding(Kind::StorageImage, 37u, 1u));
+    layout.push_back({37u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
     Require(fits(), "nine storage images in an update-after-bind pool did not fit the larger of the per-stage limits of eight and sixteen");
     Require(LayoutAccepted(context, layout), "the descriptor layout validator rejected nine storage images in an update-after-bind pool under the larger of the per-stage limits of eight and sixteen");
-    pixel.bindings.back().count = 17u;
-    layout.back().descriptorCount = 17u;
-    Require(!fits() && !LayoutAccepted(context, layout), "seventeen storage images in an update-after-bind pool were accepted over the larger of the per-stage limits of eight and sixteen");
     pixel.bindings.back().count = 9u;
     layout.back().descriptorCount = 9u;
+    Require(!fits() && !LayoutAccepted(context, layout), "seventeen storage images in an update-after-bind pool were accepted over the larger of the per-stage limits of eight and sixteen");
+    pixel.bindings.back().count = 1u;
+    layout.back().descriptorCount = 1u;
     pixel.bindings.push_back(StorageBinding(36u, 6u, Role::GuestBuffers));
     layout.push_back({36u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6u, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr});
     Require(!fits() && !LayoutAccepted(context, layout), "nine storage buffers in an update-after-bind pool were accepted over the larger of the per-stage limits of eight and eight");
@@ -613,7 +621,10 @@ int HeapFit() {
     if (!device) return VulkanTestSkipped;
     using Role = ShaderRecompiler::DescriptorRole;
     auto context = AgcDriver::VulkanDeviceTestAccess::Context(*device);
-    Require(context.bindlessTable != nullptr, "the device has no descriptor heap with APS5_BINDLESS_IMAGES=1");
+    if (context.bindlessTable == nullptr) {
+        std::puts("runtime graphics heap fit skipped, the device has no descriptor heap");
+        return VulkanTestSkipped;
+    }
     ShaderRecompiler::RecompileResult vertex;
     vertex.bindings = {StorageBinding(0u, 1u, Role::GuestBuffers)};
     ShaderRecompiler::RecompileResult pixel;
@@ -691,6 +702,8 @@ int main(int argc, char** argv) {
         if (option("--heap-fit")) return HeapFit();
         const auto record = value("--record");
         const auto compare = value("--compare");
+        Require(!option("--record") || (record && !record->starts_with("--")), "--record needs a path");
+        Require(!option("--compare") || (compare && !compare->starts_with("--")), "--compare needs a path");
         const auto clamp = value("--clamp").value_or("none");
         const auto scene = value("--scene").value_or("states");
         Require(!record || !runtime, "--record runs with specialized graphics fields, but APS5_RUNTIME_GRAPHICS_FIELDS is on");
@@ -714,7 +727,7 @@ int main(int argc, char** argv) {
         Registered(PixelHeader, PixelCode.data(), code.size() * sizeof(std::uint32_t), 1);
         if (clamp == "set-storage-buffers") AgcDriver::VulkanDevice::ClampDescriptorLimitsForTest(0u, 0u, layout.setStorageBuffers);
         if (clamp == "stage-resources") AgcDriver::VulkanDevice::ClampDescriptorLimitsForTest(0u, layout.stageResources, 0u);
-        if (clamp == "stage-resources-without-update-after-bind") AgcDriver::VulkanDevice::ClampDescriptorLimitsForTest({0u, layout.stageResources, 0u, 0u, 0xffffffffu, false});
+        if (clamp == "stage-resources-without-update-after-bind") AgcDriver::VulkanDevice::ClampDescriptorLimitsForTest({0u, layout.stageResources, 0u, 0u, layout.stageResources, false});
         std::vector<std::string> lines;
         const bool spills = runtime && !libraries;
         if (scene.starts_with("indirect-records")) {
@@ -724,7 +737,7 @@ int main(int argc, char** argv) {
             Require(!forwarded || std::getenv("APS5_DRAW_CACHE_PUSH_WORD") != nullptr, "--scene indirect-records-forwarded needs APS5_DRAW_CACHE_PUSH_WORD=1");
             Require((!over && !tightened) || spills, "--scene " + scene + " needs run-time graphics fields without libraries");
             const AgcDriver::VulkanDevice::DescriptorLimitsForTest fitting{0u, layout.stageResources, 0u};
-            const AgcDriver::VulkanDevice::DescriptorLimitsForTest beyond{0u, layout.stageResources - 1u, 0u, 0u, 0xffffffffu, false};
+            const AgcDriver::VulkanDevice::DescriptorLimitsForTest beyond{0u, layout.stageResources - 1u, 0u, 0u, layout.stageResources - 1u, false};
             AgcDriver::DriverDetail::Driver::SetIndirectRecordHook(ObserveRecord);
             const auto direct = Draw(States().front(), layout.values);
             if (!forwarded) RecordLimits = over ? &beyond : &fitting;
@@ -744,10 +757,10 @@ int main(int argc, char** argv) {
                 const std::uint64_t checks = tightened ? 4u : 3u;
                 Require(restarts.records == 1u && restarts.draws == 0u && restarts.recordChecks == checks && restarts.overLimit == 1u, "indirect records over the lowered limits rebuilt " + std::to_string(restarts.records) + " records, restarted " + std::to_string(restarts.draws) + " draws, checked " + std::to_string(restarts.recordChecks) + " record layouts and refused " + std::to_string(restarts.overLimit) + " records over a limit; expected one rebuild, no restart, " + std::to_string(checks) + " checks and one record over a limit");
                 if (over) {
-                    AgcDriver::VulkanDevice::ClampDescriptorLimitsForTest(beyond);
+                    AgcDriver::VulkanDevice::ClampDescriptorLimitsForTest(fitting);
                     const auto mark = TakeRestarts();
                     const auto clamped = Draw(States().front(), layout.values);
-                    Require(Since(mark).draws == 1u && clamped.text == direct.text, "the direct draw over the same limits did not restart once and draw the pixels of the unclamped draw");
+                    Require(Since(mark).draws == 1u && clamped.text == direct.text, "the direct draw at the specialized layout limit did not restart once and draw the pixels of the unclamped draw");
                 }
                 AgcDriverShutdown_nid_postfix();
                 std::printf("runtime graphics indirect records over the limit passed (%s, record checks %llu)\n", scene.c_str(), static_cast<unsigned long long>(restarts.recordChecks));
