@@ -2745,6 +2745,9 @@ static void CheckKernelSocketGetOption() {
     int expected = 0;
     std::uint32_t expectedSize = sizeof(expected);
     Require(getsockopt_nid_postfix(kernel, 0xffff, 0x1001, &expected, &expectedSize) == 0 && value == expected);
+    value = 0x5a5a5a5a;
+    size = 0x80000000u;
+    Require(Failed(sceNetGetsockopt(kernel, 0xffff, 0x1001, &value, &size), 22) && size == 0x80000000u && value == 0x5a5a5a5a);
     const int one = 1;
     Require(sceNetSetsockopt(kernel, 6, 1, &one, sizeof(one)) == 0);
     value = 0;
@@ -3351,6 +3354,10 @@ int main(int argc, char** argv) {
     option = 0;
     optionSize = sizeof(option);
     Require(getsockopt_nid_postfix(closed, 0xffff, 0x20, &option, &optionSize) == 0 && option == 0x20 && optionSize == sizeof(option));
+    option = 0x5a5a5a5a;
+    optionSize = 0xffffffffu;
+    Require(getsockopt_nid_postfix(closed, 0xffff, 0x20, &option, &optionSize) == -1 && *__error_nid_postfix() == 22);
+    Require(optionSize == 0xffffffffu && option == 0x5a5a5a5a);
     KernelTimeval receiveTimeout{0, 250000};
     Require(setsockopt_nid_postfix(closed, 0xffff, 0x1006, &receiveTimeout, sizeof(receiveTimeout)) == 0);
     receiveTimeout = {};
