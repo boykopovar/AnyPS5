@@ -1,5 +1,7 @@
+#include "SceShaders.hpp"
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
@@ -15,6 +17,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -131,6 +134,32 @@ void DispatchSlot(std::vector<std::uint32_t>& words, Slot& slot, const void* cod
     WriteData(words, &slot.done, 1);
 }
 
+void RegisterNewReader() {
+    struct Header {
+        Shader shader{};
+        std::array<ShaderRegister, 7> registers{};
+        ShaderSpecialRegs specials{};
+    };
+    alignas(8) static Header header{};
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(NewReaderCode.data()));
+    header.shader.file_header = 0x34333231u;
+    header.shader.version = 0x18;
+    header.shader.header_size = sizeof(Header);
+    header.shader.shader_size = sizeof(NewReaderCode);
+    header.shader.code = NewReaderCode.data();
+    header.shader.sh_registers = header.registers.data();
+    header.shader.num_sh_registers = header.registers.size();
+    header.shader.specials = &header.specials;
+    header.specials.dispatch_modifier = 0x8000u;
+    header.registers = {{{0x20c, static_cast<std::uint32_t>(address >> 8u)}, {0x20d, static_cast<std::uint32_t>(address >> 40u)}, {0x207, 1}, {0x208, 1}, {0x209, 1}, {0x212, 0}, {0x213, 4u << 1u}}};
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
+    const auto start = std::chrono::steady_clock::now();
+    while (AgcDriver::DriverDetail::RegistrationPreparationsPending() != std::optional<std::size_t>{0}) {
+        Require(std::chrono::steady_clock::now() - start < std::chrono::seconds(60), "the registered program's preparation did not settle");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
 void WaitDone(const Slot& slot, const char* what) {
     const auto start = std::chrono::steady_clock::now();
     while (slot.done == 0) {
@@ -152,7 +181,8 @@ int main(int argc, char** argv) {
         const bool refused = argc == 2 && std::string_view(argv[1]) == "refused";
         const bool registerList = argc == 2 && std::string_view(argv[1]) == "register-list";
         const bool reused = argc == 2 && std::string_view(argv[1]) == "reused-address";
-        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused, "unknown prebuild fixture mode");
+        const bool registered = argc == 2 && std::string_view(argv[1]) == "registered";
+        Require(argc == 1 || renderingWait || eopFlip || refused || registerList || reused || registered, "unknown prebuild fixture mode");
         constexpr std::uint32_t Handle = 7;
         std::shared_ptr<ReadyOutput> output;
         if (renderingWait || eopFlip) {
@@ -167,6 +197,7 @@ int main(int argc, char** argv) {
         Require(sceAgcDriverSubmitAcb(0x28, &warmPacket) == 0, "the warm-up submit failed");
         WaitDone(Slots[2], "the warm-up dispatch did not finish");
         Require(Slots[2].output[0] == 0x9abcu, "the warm-up dispatch stored " + std::to_string(Slots[2].output[0]));
+        if (registered) RegisterNewReader();
         Prepare(Slots[0], 0x1234u);
         Prepare(Slots[1], 0x5678u);
         std::vector<std::uint32_t> words;
