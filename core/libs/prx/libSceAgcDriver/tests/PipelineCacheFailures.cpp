@@ -503,8 +503,12 @@ int main(int argc, char** argv) {
         Check(external.size() == 24 + 96 && external[24 + 40] == static_cast<char>(0xb1), "the second writer did not update the cache file");
         Mark(cache->Handle(), 48, std::byte{0xa1});
         auto before = creations.load();
-        cache->SaveNow();
-        Check(creations == before + 1 && Read(file) == external, "a smaller cache did not merge and keep the other writer's file");
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Saved, "equal-sized changed cache content was not published");
+        const auto combined = Read(file);
+        Check(creations == before + 1 && combined.size() == external.size() &&
+              combined[24 + 40] == static_cast<char>(0xb1) && combined[24 + 48] == static_cast<char>(0xa1),
+              "equal-sized cache publication dropped one writer's entry");
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Unchanged, "identical cache content was published again");
         for (const std::size_t bytes : {std::size_t{128}, std::size_t{160}}) {
             Grow(cache->Handle(), bytes);
             before = creations.load();
