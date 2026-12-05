@@ -2205,6 +2205,37 @@ static void CheckUsleep() {
     Require(printed == "[LIBNET] usleep -1\n[LIBNET] usleep -2147483648\n");
 }
 
+static void CheckEmptyDatagramReceive() {
+    const int receiver = sceNetSocket("empty-datagram", 2, 2, 17);
+    const int sender = sceNetSocket("empty-datagram-sender", 2, 2, 17);
+    Require(receiver >= 0 && sender >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(receiver, address.data(), address.size()) == 0);
+    Require(sceNetGetsockname(receiver, address.data(), &size) == 0 && size == address.size());
+    Require(sceNetRecv(receiver, nullptr, 0, 0x80) == 0);
+    auto answers = std::async(std::launch::async, [receiver] {
+        char byte = 'p';
+        std::array<std::uint8_t, 16> source{};
+        source.fill(0xaa);
+        std::uint32_t sourceSize = source.size();
+        NetIovec vector{&byte, 0};
+        NetMsghdr message{source.data(), static_cast<std::uint32_t>(source.size()), &vector, 1, nullptr, 0, -1};
+        return sceNetRecv(receiver, &byte, 0, 0) == 0 &&
+            sceNetRecvfrom(receiver, &byte, 0, 0, source.data(), &sourceSize) == 0 && sourceSize == 0 &&
+            sceNetRecvmsg(receiver, &message, 0) == 0 && message.name_length == 0 && message.flags == 0 &&
+            byte == 'p' && source[0] == 0xaa;
+    });
+    const bool answered = answers.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    for (int sent = 0; sent < 3 && answers.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready; ++sent)
+        Require(sceNetSendto(sender, "x", 1, 0, address.data(), size) == 1);
+    Require(answered && answers.get());
+    Require(sceNetSendto(sender, "y", 1, 0, address.data(), size) == 1);
+    char received = 0;
+    Require(sceNetRecv(receiver, &received, 1, 0) == 1 && received == 'y');
+    Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
+}
+
 static void CheckEpollIdent() {
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
     const int receiver = sceNetSocket("epoll-ident", 2, 2, 17);
@@ -3316,6 +3347,7 @@ int main(int argc, char** argv) {
     CheckUsleep();
     CheckSystemTime();
     CheckEpollIdent();
+    CheckEmptyDatagramReceive();
     CheckEpollClosedStream();
     CheckTcpNoDelay();
     CheckLinkLocalAllNodesIpv6();
