@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBC_INCLUDE_REMOVETREE_HPP
 #define CORE_LIBS_PRX_LIBC_INCLUDE_REMOVETREE_HPP
 
+#include <cstddef>
 #include <filesystem>
 #include <string>
 #include <system_error>
@@ -50,7 +51,12 @@ inline void ForEachDirectoryEntry(const std::filesystem::path& directory, std::e
 inline void RemoveTree(const std::filesystem::path& target, std::error_code& error) {
     error.clear();
 #ifdef _WIN32
-    const std::wstring wide = target.wstring();
+    std::wstring wide = target.wstring();
+    const std::size_t rootLength = target.root_path().wstring().size();
+    const std::size_t minLength = rootLength > 0 ? rootLength : (wide.empty() ? 0 : 1);
+    while (wide.size() > minLength && (wide.back() == L'/' || wide.back() == L'\\')) {
+        wide.pop_back();
+    }
     const DWORD attributes = GetFileAttributesW(wide.c_str());
     if (attributes == INVALID_FILE_ATTRIBUTES) {
         const DWORD missing = GetLastError();
@@ -59,14 +65,20 @@ inline void RemoveTree(const std::filesystem::path& target, std::error_code& err
         return;
     }
     const bool directory = (attributes & FILE_ATTRIBUTE_DIRECTORY) != 0;
-    if (directory && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
-        File::ForEachDirectoryEntry(target, error, [&](const auto& child) { RemoveTree(child, error); });
+    const bool reparsePoint = (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0;
+    if (directory && !reparsePoint) {
+        File::ForEachDirectoryEntry(std::filesystem::path(wide), error, [&](const auto& child) { RemoveTree(child, error); });
         if (error) return;
     }
     if (directory ? RemoveDirectoryW(wide.c_str()) != 0 : DeleteFileW(wide.c_str()) != 0) return;
     const DWORD failed = GetLastError();
-    SetFileAttributesW(wide.c_str(), FILE_ATTRIBUTE_NORMAL);
-    if (directory ? RemoveDirectoryW(wide.c_str()) != 0 : DeleteFileW(wide.c_str()) != 0) return;
+    if (!reparsePoint && (attributes & FILE_ATTRIBUTE_READONLY) != 0) {
+        const DWORD writableAttributes = attributes & ~(FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_DIRECTORY);
+        if (SetFileAttributesW(wide.c_str(), writableAttributes != 0 ? writableAttributes : FILE_ATTRIBUTE_NORMAL) != 0) {
+            if (directory ? RemoveDirectoryW(wide.c_str()) != 0 : DeleteFileW(wide.c_str()) != 0) return;
+            SetFileAttributesW(wide.c_str(), attributes);
+        }
+    }
     error = std::error_code(static_cast<int>(failed), std::system_category());
 #else
     std::error_code removal;
