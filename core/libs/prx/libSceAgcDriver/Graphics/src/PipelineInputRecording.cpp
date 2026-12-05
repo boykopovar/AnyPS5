@@ -122,8 +122,11 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
         const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
             current.requests.insert(entry.id);
         });
-        if (previous.present && !previous.headerValid && !previous.skipped.contains("unreadable: file header missing")) {
+        if (previous.present && !previous.headerValid && !previous.repairableHeader) {
             throw std::runtime_error("could not read a compatible pipeline input store");
+        }
+        if (previous.recordErrors) {
+            throw std::runtime_error("the pipeline input store contains incompatible or malformed records");
         }
         for (const auto& entry : previous.compute) current.compute.insert(entry.id);
         current.size = size;

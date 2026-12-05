@@ -69,6 +69,8 @@ struct PipelineInputCompute {
 struct PipelineInputsContents {
     bool present = false;
     bool headerValid = false;
+    bool repairableHeader = false;
+    bool recordErrors = false;
     std::uint32_t format = 0;
     std::vector<PipelineInputRequest> requests;
     std::vector<PipelineInputCompute> compute;

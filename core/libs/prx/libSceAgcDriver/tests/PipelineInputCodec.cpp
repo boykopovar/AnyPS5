@@ -63,7 +63,8 @@ int main() try {
     Require(contents.skipped.contains("duplicate: record held twice"), "the reader did not reject a duplicate record");
     const auto rejectedVersion = contents.skipped.find("incompatible: record version " + std::to_string(unsupportedVersion) +
         " above this build's " + std::to_string(PipelineInputsRecordVersion));
-    Require(rejectedVersion != contents.skipped.end() && rejectedVersion->second == 1, "the reader did not reject the unsupported record version");
+    Require(contents.recordErrors && rejectedVersion != contents.skipped.end() && rejectedVersion->second == 1,
+            "the reader did not reject the unsupported record version");
     Require(contents.compute.size() == 2 && contents.compute.front().id == compute.id && contents.compute.front().pushConstants &&
             contents.compute.back().id == compute.id && !contents.compute.back().pushConstants, "one push-constant mode was removed as a duplicate");
     Require(contents.requests.size() == 2 && contents.requests.back().id == request.id &&

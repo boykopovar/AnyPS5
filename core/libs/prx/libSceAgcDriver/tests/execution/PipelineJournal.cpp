@@ -1224,7 +1224,8 @@ int main(int argc, char** argv) {
                     const auto path = PipelineInputsPath();
                     std::filesystem::create_directories(path.parent_path());
                     std::ofstream partialHeader(path, std::ios::binary);
-                    Require(static_cast<bool>(partialHeader.put('x')), "could not seed the incomplete input store header");
+                    const auto header = EncodePipelineInputsHeader();
+                    Require(static_cast<bool>(partialHeader.put(static_cast<char>(header.front()))), "could not seed the incomplete input store header");
                 }
                 Block block(BlockBytes);
                 const auto words = AddressWords(block);
