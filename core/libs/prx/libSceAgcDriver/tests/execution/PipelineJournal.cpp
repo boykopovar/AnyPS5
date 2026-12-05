@@ -995,6 +995,7 @@ void ComputeInputIdentityTests() {
     const bool queued = started && Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
     auto replay = started ? Inputs::StartPipelineJournalReplay({}, header.back(), {}) : nullptr;
     if (replay) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
         replay->Cancel();
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
         while (!replay->Done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));

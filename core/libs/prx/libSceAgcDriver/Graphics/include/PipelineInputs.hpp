@@ -145,7 +145,7 @@ struct PipelineInputsContents {
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
 [[nodiscard]] std::uint64_t NewPipelineInputStoreGeneration();
 [[nodiscard]] bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
-                                                std::span<const std::uint64_t> lostGenerations);
+                                                std::span<const std::uint64_t> lostGenerations, bool unresolvedGeneration = false);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader(std::uint64_t generation = 0);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
