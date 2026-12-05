@@ -1037,6 +1037,31 @@ void ComputeInputIdentityTests() {
         torn.put('x');
     }
     Require(!check().readable, "a torn input store was accepted as complete");
+
+    writeStore(true);
+    {
+        const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+        auto replay = decoded.request;
+        auto large = request;
+        {
+            const std::vector<std::byte> bytes(std::size_t{40} << 20u);
+            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{replay.shader.codeAddress, bytes}}};
+            replay.context.memory = memory;
+            large.request = ShaderRecompiler::RequestSerializer{}.Serialize(replay);
+        }
+        large.id = Inputs::PipelineRequestInputId(large);
+        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
+        constexpr std::size_t retainedLimit = std::size_t{512} << 20u;
+        for (std::size_t index = 0; index <= retainedLimit / large.request.size(); ++index) {
+            ++large.sourceVersion;
+            const auto encoded = Inputs::EncodePipelineInputRequest(large);
+            out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+        }
+        out.close();
+        Require(static_cast<bool>(out), "the expanded input store fixture could not be written");
+    }
+    const auto streamed = check();
+    Require(streamed.readable && streamed.matched == 1, "the checker rejected a recording larger than its decoded request budget");
 }
 
 std::uint64_t PeakResidentBytes() {
