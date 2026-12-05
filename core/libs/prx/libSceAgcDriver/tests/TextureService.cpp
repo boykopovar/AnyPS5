@@ -24,6 +24,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -465,7 +466,12 @@ private:
 class HostMemory final : public BindlessMemory {
 public:
     bool Read(std::uint64_t address, std::span<std::uint32_t> words) override {
-        std::lock_guard lock(mutex);
+        std::unique_lock lock(mutex);
+        if (std::exchange(stallNext, false)) {
+            stalled = true;
+            readState.notify_all();
+            readState.wait(lock, [&] { return !stalled; });
+        }
         if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
         reads += words.size();
         if (!mappedLocked(address, words.size() * 4u)) return false;
@@ -512,6 +518,20 @@ public:
         holes.clear();
         ++mapping;
     }
+    void StallNextRead() {
+        std::lock_guard lock(mutex);
+        stallNext = true;
+    }
+    bool WaitForStalledRead() {
+        std::unique_lock lock(mutex);
+        return readState.wait_for(lock, std::chrono::seconds(10), [&] { return stalled; });
+    }
+    void ResumeRead() {
+        std::lock_guard lock(mutex);
+        stalled = false;
+        stallNext = false;
+        readState.notify_all();
+    }
     void FailNextRead() {
         std::lock_guard lock(mutex);
         failRead = true;
@@ -533,6 +553,9 @@ private:
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
     bool failRead = false;
+    bool stallNext = false;
+    bool stalled = false;
+    std::condition_variable readState;
 };
 
 class TestResolver final : public BindlessResolver {
@@ -1550,6 +1573,25 @@ void rejectionCapTests(const Device& device) {
 }
 
 void stateConsistencyTests(const Device& device) {
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        struct ResumeOnExit {
+            HostMemory& memory;
+            ~ResumeOnExit() { memory.ResumeRead(); }
+        } resume{*fixture.memory};
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        fixture.memory->StallNextRead();
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        Require(fixture.memory->WaitForStalledRead(), "the primer did not begin reading the test table");
+        service.Serve(served, recorder);
+        const auto resident = service.Find(fixture.Key(0u));
+        Require(resident && resident->fault == 0u, "Serve did not take over a blocked primer read");
+        fixture.memory->ResumeRead();
+        recorder.Sync();
+    }
     {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
