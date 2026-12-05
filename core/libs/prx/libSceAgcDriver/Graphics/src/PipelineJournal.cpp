@@ -604,8 +604,6 @@ struct RecordSpan {
     ShaderRecompiler::PipelineIdentity identity{};
     std::vector<ShaderRecompiler::PipelineIdentity> needs;
     bool decodable = false;
-    bool computeModule = false;
-    std::optional<bool> pushConstants;
 };
 
 class PayloadHash {
@@ -659,17 +657,15 @@ private:
 
 struct SpanScan {
     bool headerValid = false;
-    bool complete = false;
-    std::uint64_t sourceVersion = 0;
     std::vector<RecordSpan> spans;
 };
 
-bool readSpanPayload(std::ifstream& file, const RecordHeader& record, std::array<std::byte, 20>& prefix, std::vector<std::byte>& graphics, std::uint64_t& hash) {
+bool readSpanPayload(std::ifstream& file, const RecordHeader& record, std::span<std::byte> prefix, std::vector<std::byte>* graphics, std::uint64_t& hash) {
     constexpr std::uint64_t MaxGraphicsBytes = 16u * 1024u * 1024u;
     PayloadHash hasher(record.payloadBytes);
     std::array<std::byte, 64u * 1024u> chunk{};
-    const bool capture = record.kind == GraphicsRecord && record.payloadBytes <= MaxGraphicsBytes;
-    if (capture) graphics.resize(static_cast<std::size_t>(record.payloadBytes));
+    const bool capture = graphics != nullptr && record.kind == GraphicsRecord && record.payloadBytes <= MaxGraphicsBytes;
+    if (capture) graphics->resize(static_cast<std::size_t>(record.payloadBytes));
     std::size_t copied = 0;
     std::uint64_t left = record.payloadBytes;
     while (left != 0) {
@@ -682,14 +678,14 @@ bool readSpanPayload(std::ifstream& file, const RecordHeader& record, std::array
         std::memcpy(prefix.data() + copied, bytes.data(), prefixBytes);
         if (prefixBytes < take) copied = prefix.size();
         else copied += take;
-        if (capture) std::memcpy(graphics.data() + (static_cast<std::size_t>(record.payloadBytes) - static_cast<std::size_t>(left)), bytes.data(), take);
+        if (capture) std::memcpy(graphics->data() + (static_cast<std::size_t>(record.payloadBytes) - static_cast<std::size_t>(left)), bytes.data(), take);
         left -= take;
     }
     hash = hasher.Finish();
     return true;
 }
 
-bool scanSpans(const std::filesystem::path& path, std::optional<std::uint64_t> device, SpanScan& scan) {
+bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan& scan) {
     std::error_code error;
     const auto fileSize = std::filesystem::file_size(path, error);
     if (error) return false;
@@ -699,9 +695,8 @@ bool scanSpans(const std::filesystem::path& path, std::optional<std::uint64_t> d
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     if (file.gcount() != sizeof(header)) return false;
     if (header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
-        (device && (header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != *device))) return false;
+        header.sourceVersion != ShaderRecompiler::ShaderDiskCache::SourceVersion() || header.device != device) return false;
     scan.headerValid = true;
-    scan.sourceVersion = header.sourceVersion;
     auto cursor = padded(sizeof(FileHeader));
     while (cursor + sizeof(RecordHeader) <= fileSize) {
         file.clear();
@@ -716,7 +711,7 @@ bool scanSpans(const std::filesystem::path& path, std::optional<std::uint64_t> d
         std::array<std::byte, 20> prefix{};
         std::vector<std::byte> graphics;
         std::uint64_t hash = 0;
-        if (!readSpanPayload(file, record, prefix, graphics, hash) || hash != record.payloadHash) break;
+        if (!readSpanPayload(file, record, prefix, &graphics, hash) || hash != record.payloadHash) break;
         RecordSpan span;
         span.offset = cursor;
         span.bytes = end - cursor;
@@ -726,13 +721,7 @@ bool scanSpans(const std::filesystem::path& path, std::optional<std::uint64_t> d
             if (record.payloadBytes < 20u) break;
             std::memcpy(&span.identity.low, prefix.data(), sizeof(span.identity.low));
             std::memcpy(&span.identity.high, prefix.data() + 8, sizeof(span.identity.high));
-            std::uint32_t stage = 0;
-            std::memcpy(&stage, prefix.data() + 16, sizeof(stage));
-            span.computeModule = record.payloadBytes >= ModuleHeaderBytes && stage == static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Compute);
         } else if (record.kind == ComputeRecord) {
-            if (record.payloadBytes == 17u && std::to_integer<std::uint8_t>(prefix[16]) <= 1u) {
-                span.pushConstants = prefix[16] != std::byte{};
-            }
             if (record.payloadBytes >= 16u) {
                 std::memcpy(&span.identity.low, prefix.data(), sizeof(span.identity.low));
                 std::memcpy(&span.identity.high, prefix.data() + 8, sizeof(span.identity.high));
@@ -749,7 +738,6 @@ bool scanSpans(const std::filesystem::path& path, std::optional<std::uint64_t> d
         scan.spans.push_back(std::move(span));
         cursor = end;
     }
-    scan.complete = cursor == fileSize;
     return true;
 }
 
@@ -1719,29 +1707,6 @@ bool PipelineJournalReplaying() {
     return replayingHere;
 }
 
-std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path) {
-    SpanScan scan;
-#ifdef _WIN32
-    std::error_code error;
-    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-    if (error || !scanSpans(native, std::nullopt, scan)) return std::nullopt;
-#else
-    if (!scanSpans(path, std::nullopt, scan)) return std::nullopt;
-#endif
-    if (!scan.complete) return std::nullopt;
-    std::set<ShaderRecompiler::PipelineIdentity> computeModules;
-    for (const auto& span : scan.spans) {
-        if (span.computeModule) computeModules.insert(span.identity);
-    }
-    std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
-    for (const auto& span : scan.spans) {
-        if (span.kind != ComputeRecord) continue;
-        if (!span.pushConstants || !computeModules.contains(span.identity)) return std::nullopt;
-        keys.emplace(span.identity, *span.pushConstants);
-    }
-    return JournalComputeRecipes{scan.sourceVersion, {keys.begin(), keys.end()}};
-}
-
 std::filesystem::path PipelineJournalPath() {
     return Journal::Instance().Path();
 }
@@ -1763,6 +1728,106 @@ PipelineJournalCounters PipelineJournalTotals() {
 
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders) {
     Journal::Instance().RecordGraphics(recipe, shaders);
+}
+
+namespace {
+
+struct ComputeJournalScan {
+    std::uint64_t sourceVersion = 0;
+    bool complete = false;
+    std::vector<JournalComputePipeline> pipelines;
+};
+
+ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sameSourceVersion) {
+    std::ifstream file(path, std::ios::binary);
+    Require(file.good(), "cannot open the pipeline journal");
+    const auto size = std::filesystem::file_size(path);
+    FileHeader header{};
+    file.read(reinterpret_cast<char*>(&header), sizeof(header));
+    Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
+    Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && (!sameSourceVersion || header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion()), "the pipeline journal was written by another build");
+    std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
+    std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
+    auto cursor = padded(sizeof(FileHeader));
+    bool validRecords = true;
+    for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
+        RecordHeader record{};
+        file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
+        file.read(reinterpret_cast<char*>(&record), sizeof(record));
+        const auto payloadOffset = cursor + sizeof(RecordHeader);
+        if (file.gcount() != sizeof(record) || record.kind == 0 || record.kind > ComputeRecord || record.payloadBytes > size - payloadOffset || padded(payloadOffset + record.payloadBytes) > size) break;
+        std::array<std::byte, ModuleHeaderBytes> prefix{};
+        std::uint64_t hash = 0;
+        if (!readSpanPayload(file, record, prefix, nullptr, hash) || hash != record.payloadHash) break;
+        const auto payload = std::span<const std::byte>(prefix).first(static_cast<std::size_t>(std::min<std::uint64_t>(record.payloadBytes, prefix.size())));
+        if (record.kind == ModuleRecord) {
+            if (payload.size() < ModuleHeaderBytes) break;
+            Reader reader(payload);
+            const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
+            const auto stage = static_cast<ShaderRecompiler::ShaderStage>(reader.Raw<std::uint32_t>());
+            const auto bytes = reader.Raw<std::uint32_t>();
+            if (stage == ShaderRecompiler::ShaderStage::Compute) modules.try_emplace(identity, JournalComputePipeline{identity, false, payloadOffset, record.payloadBytes, record.payloadHash, bytes, header.device});
+        } else if (record.kind == ComputeRecord && record.payloadBytes == 17u) {
+            validRecords &= std::to_integer<std::uint8_t>(payload[16]) <= 1u;
+            Reader reader(payload);
+            const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
+            const bool pushConstants = reader.Bool();
+            if (reader.Done()) finished.emplace(identity, pushConstants);
+        } else if (record.kind == ComputeRecord) {
+            validRecords = false;
+        }
+        cursor = padded(payloadOffset + record.payloadBytes);
+    }
+    ComputeJournalScan result{header.sourceVersion, validRecords && cursor == size, {}};
+    for (const auto& [identity, pushConstants] : finished) {
+        const auto module = modules.find(identity);
+        if (module == modules.end()) {
+            result.complete = false;
+            continue;
+        }
+        result.pipelines.push_back(module->second);
+        result.pipelines.back().pushConstants = pushConstants;
+    }
+    return result;
+}
+
+}
+
+std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path) {
+    return readComputeJournal(path, true).pipelines;
+}
+
+std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path) {
+    try {
+#ifdef _WIN32
+        std::error_code error;
+        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+        if (error) return std::nullopt;
+#else
+        const auto& native = path;
+#endif
+        const auto scan = readComputeJournal(native, false);
+        if (!scan.complete) return std::nullopt;
+        JournalComputeRecipes recipes{scan.sourceVersion, {}};
+        recipes.keys.reserve(scan.pipelines.size());
+        for (const auto& pipeline : scan.pipelines) recipes.keys.emplace_back(pipeline.identity, pipeline.pushConstants);
+        return recipes;
+    } catch (const std::exception&) {
+        return std::nullopt;
+    }
+}
+
+std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline) {
+    std::ifstream file(path, std::ios::binary);
+    Require(file.good(), "cannot open the pipeline journal");
+    std::vector<std::byte> payload(static_cast<std::size_t>(pipeline.modulePayloadBytes));
+    file.seekg(static_cast<std::streamoff>(pipeline.moduleOffset), std::ios::beg);
+    file.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
+    Require(file.gcount() == static_cast<std::streamsize>(payload.size()) && ShaderRecompiler::HashBytes(payload) == pipeline.modulePayloadHash, "the journal module record is unreadable");
+    auto bytes = std::make_shared<std::vector<std::byte>>();
+    auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
+    Require(expandModule(payload, *bytes) && ShaderRecompiler::ShaderDiskCache::DecodeResult(*bytes, *result, bytes) && DescribedPipelineIdentity(*result) == pipeline.identity, "the journal module does not decode to its identity");
+    return result;
 }
 
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
