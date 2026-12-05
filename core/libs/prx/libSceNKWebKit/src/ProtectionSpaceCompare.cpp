@@ -80,10 +80,18 @@
  * Derived from neonmodder123/PS5-WebKit-11.x/Source/WebCore/platform/network/curl/CertificateInfo.h@80f77e94c63ee7202eec3d4b5b1a021dd89011ba
  */
 
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/include/ProtectionSpaceCompareExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 
 namespace {
@@ -92,7 +100,37 @@ using NKWebKit::WebCoreAbi::ByteVector;
 using NKWebKit::WebCoreAbi::CertificateChain;
 using NKWebKit::WebCoreAbi::CertificateInfo;
 using NKWebKit::WebCoreAbi::ProtectionSpace;
-using NKWebKit::WtfAbi::String;
+using NKWebKit::WtfAbi::StringImpl;
+
+struct RawCertificateInfo {
+    int verificationError;
+    CertificateChain certificateChain;
+    ByteVector privateKey;
+    StringImpl* privateKeyPassword;
+};
+
+struct RawProtectionSpace {
+    StringImpl* host;
+    StringImpl* realm;
+    int port;
+    std::uint8_t serverType;
+    std::uint8_t authenticationScheme;
+    bool isHashTableDeletedValue;
+    RawCertificateInfo certificateInfo;
+};
+
+static_assert(sizeof(RawCertificateInfo) == sizeof(CertificateInfo));
+static_assert(offsetof(RawCertificateInfo, certificateChain) == offsetof(CertificateInfo, certificateChain));
+static_assert(offsetof(RawCertificateInfo, privateKey) == offsetof(CertificateInfo, privateKey));
+static_assert(offsetof(RawCertificateInfo, privateKeyPassword) == offsetof(CertificateInfo, privateKeyPassword));
+static_assert(sizeof(RawProtectionSpace) == sizeof(ProtectionSpace));
+static_assert(offsetof(RawProtectionSpace, host) == offsetof(ProtectionSpace, host));
+static_assert(offsetof(RawProtectionSpace, realm) == offsetof(ProtectionSpace, realm));
+static_assert(offsetof(RawProtectionSpace, port) == offsetof(ProtectionSpace, port));
+static_assert(offsetof(RawProtectionSpace, serverType) == offsetof(ProtectionSpace, serverType));
+static_assert(offsetof(RawProtectionSpace, authenticationScheme) == offsetof(ProtectionSpace, authenticationScheme));
+static_assert(offsetof(RawProtectionSpace, isHashTableDeletedValue) == offsetof(ProtectionSpace, isHashTableDeletedValue));
+static_assert(offsetof(RawProtectionSpace, certificateInfo) == offsetof(ProtectionSpace, certificateInfo));
 
 enum ServerType : std::uint8_t {
     ProxyHTTP = 5,
@@ -101,31 +139,168 @@ enum ServerType : std::uint8_t {
     ProxySOCKS = 8,
 };
 
-bool Equal(const String& a, const String& b) {
-    return _ZN3WTF5equalEPKNS_10StringImplES2_(a.impl, b.impl);
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!source) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(source);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
 }
 
-bool Equal(const ByteVector& a, const ByteVector& b) {
-    if (a.size != b.size) return false;
-    return !a.size || !std::memcmp(a.buffer, b.buffer, a.size);
+bool CheckReadable(const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard guard;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes);
 }
 
-bool Equal(const CertificateChain& a, const CertificateChain& b) {
-    if (a.size != b.size) return false;
-    for (unsigned i = 0; i < a.size; ++i) {
-        if (!Equal(a.buffer[i], b.buffer[i])) return false;
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard guard;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) &&
+        GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+template<typename T>
+bool CopyIn(const void* source, T& out) {
+    return CopyInBytes(&out, source, sizeof(T));
+}
+
+struct ValidatedString {
+    bool present = false;
+    bool is8Bit = true;
+    unsigned length = 0;
+    const void* data = nullptr;
+};
+
+ValidatedString ReadGuestString(const StringImpl* impl) {
+    if (!impl) return {};
+    StringImpl copy{};
+    if (!CopyIn(impl, copy)) throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable string");
+    const bool is8Bit = (copy.hashAndFlags & 4u) != 0;
+    const std::size_t unitSize = is8Bit ? 1u : 2u;
+    if (copy.length > 0) {
+        if (!copy.data || static_cast<std::size_t>(copy.length) > std::numeric_limits<std::size_t>::max() / unitSize)
+            throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable string data");
+        const std::size_t bytes = static_cast<std::size_t>(copy.length) * unitSize;
+        if (!CheckReadable(copy.data, bytes))
+            throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable string data");
+    }
+    return {true, is8Bit, copy.length, copy.data};
+}
+
+bool EqualStrings(const StringImpl* aImpl, const StringImpl* bImpl) {
+    if (!aImpl && !bImpl) return true;
+    const ValidatedString a = ReadGuestString(aImpl);
+    const ValidatedString b = (aImpl == bImpl) ? a : ReadGuestString(bImpl);
+    if (!a.present || !b.present) return false;
+    if (a.length != b.length) return false;
+    if (a.length == 0 || aImpl == bImpl) return true;
+
+    constexpr unsigned chunkUnits = 512;
+    std::array<unsigned char, chunkUnits * 2> aBuf{};
+    std::array<unsigned char, chunkUnits * 2> bBuf{};
+    const std::size_t aUnit = a.is8Bit ? 1u : 2u;
+    const std::size_t bUnit = b.is8Bit ? 1u : 2u;
+    const auto aBase = reinterpret_cast<std::uintptr_t>(a.data);
+    const auto bBase = reinterpret_cast<std::uintptr_t>(b.data);
+
+    for (unsigned offset = 0; offset < a.length;) {
+        const unsigned count = std::min(chunkUnits, a.length - offset);
+        const std::size_t aBytes = static_cast<std::size_t>(count) * aUnit;
+        const std::size_t bBytes = static_cast<std::size_t>(count) * bUnit;
+        if (!CopyInBytes(aBuf.data(), reinterpret_cast<const void*>(aBase + static_cast<std::size_t>(offset) * aUnit), aBytes) ||
+            !CopyInBytes(bBuf.data(), reinterpret_cast<const void*>(bBase + static_cast<std::size_t>(offset) * bUnit), bBytes))
+            throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable string data");
+        if (a.is8Bit == b.is8Bit) {
+            if (std::memcmp(aBuf.data(), bBuf.data(), aBytes) != 0) return false;
+        } else {
+            for (unsigned i = 0; i < count; ++i) {
+                char16_t aChar = 0;
+                char16_t bChar = 0;
+                if (a.is8Bit) aChar = aBuf[i];
+                else std::memcpy(&aChar, aBuf.data() + i * 2u, sizeof(aChar));
+                if (b.is8Bit) bChar = bBuf[i];
+                else std::memcpy(&bChar, bBuf.data() + i * 2u, sizeof(bChar));
+                if (aChar != bChar) return false;
+            }
+        }
+        offset += count;
     }
     return true;
 }
 
-bool Equal(const CertificateInfo& a, const CertificateInfo& b) {
-    return a.verificationError == b.verificationError
-        && Equal(a.certificateChain, b.certificateChain)
-        && Equal(a.privateKey, b.privateKey)
-        && Equal(a.privateKeyPassword, b.privateKeyPassword);
+void ValidateByteVector(const ByteVector& vec) {
+    if (vec.size > vec.capacity) throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: invalid byte vector");
+    if (vec.size > 0 && (!vec.buffer || !CheckReadable(vec.buffer, vec.size)))
+        throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable byte vector");
 }
 
-bool IsProxy(const ProtectionSpace& space) {
+bool EqualBytes(const ByteVector& a, const ByteVector& b) {
+    ValidateByteVector(a);
+    ValidateByteVector(b);
+    if (a.size != b.size) return false;
+    if (a.size == 0) return true;
+    constexpr std::size_t chunkBytes = 4096;
+    std::array<std::uint8_t, chunkBytes> aBuf{};
+    std::array<std::uint8_t, chunkBytes> bBuf{};
+    const auto aBase = reinterpret_cast<std::uintptr_t>(a.buffer);
+    const auto bBase = reinterpret_cast<std::uintptr_t>(b.buffer);
+    for (std::size_t offset = 0; offset < a.size;) {
+        const std::size_t count = std::min(chunkBytes, static_cast<std::size_t>(a.size) - offset);
+        if (!CopyInBytes(aBuf.data(), reinterpret_cast<const void*>(aBase + offset), count) ||
+            !CopyInBytes(bBuf.data(), reinterpret_cast<const void*>(bBase + offset), count))
+            throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable byte vector");
+        if (std::memcmp(aBuf.data(), bBuf.data(), count) != 0) return false;
+        offset += count;
+    }
+    return true;
+}
+
+void ValidateCertificateChain(const CertificateChain& chain) {
+    if (chain.size > chain.capacity) throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: invalid certificate chain");
+    if (chain.size > 0) {
+        if (!chain.buffer ||
+            static_cast<std::size_t>(chain.size) > std::numeric_limits<std::size_t>::max() / sizeof(ByteVector))
+            throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable certificate chain");
+        if (!CheckReadable(chain.buffer, static_cast<std::size_t>(chain.size) * sizeof(ByteVector)))
+            throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable certificate chain");
+    }
+}
+
+bool EqualCertificateChains(const CertificateChain& a, const CertificateChain& b) {
+    ValidateCertificateChain(a);
+    ValidateCertificateChain(b);
+    if (a.size != b.size) return false;
+    const auto aBase = reinterpret_cast<std::uintptr_t>(a.buffer);
+    const auto bBase = reinterpret_cast<std::uintptr_t>(b.buffer);
+    for (unsigned i = 0; i < a.size; ++i) {
+        ByteVector aElem{};
+        ByteVector bElem{};
+        const std::size_t offset = static_cast<std::size_t>(i) * sizeof(ByteVector);
+        if (!CopyIn(reinterpret_cast<const void*>(aBase + offset), aElem) ||
+            !CopyIn(reinterpret_cast<const void*>(bBase + offset), bElem))
+            throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable certificate chain");
+        if (!EqualBytes(aElem, bElem)) return false;
+    }
+    return true;
+}
+
+bool EqualCertificateInfos(const RawCertificateInfo& a, const RawCertificateInfo& b) {
+    return a.verificationError == b.verificationError
+        && EqualCertificateChains(a.certificateChain, b.certificateChain)
+        && EqualBytes(a.privateKey, b.privateKey)
+        && EqualStrings(a.privateKeyPassword, b.privateKeyPassword);
+}
+
+bool IsProxy(const RawProtectionSpace& space) {
     return space.serverType == ProxyHTTP
         || space.serverType == ProxyHTTPS
         || space.serverType == ProxyFTP
@@ -138,19 +313,21 @@ extern "C" {
 
 bool APS5_VABI _ZN7WebCore19ProtectionSpaceBase7compareERKNS_15ProtectionSpaceES3_(const ProtectionSpace* first, const ProtectionSpace* second) {
     if (!first || !second) throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare requires two protection spaces");
-    const ProtectionSpace& a = *first;
-    const ProtectionSpace& b = *second;
-    if (!Equal(a.host, b.host))
+    RawProtectionSpace a{};
+    RawProtectionSpace b{};
+    if (!CopyIn(first, a) || !CopyIn(second, b))
+        throw std::invalid_argument("WebCore::ProtectionSpaceBase::compare: unreadable protection space");
+    if (!EqualStrings(a.host, b.host))
         return false;
     if (a.port != b.port)
         return false;
     if (a.serverType != b.serverType)
         return false;
-    if (!IsProxy(a) && !Equal(a.realm, b.realm))
+    if (!IsProxy(a) && !EqualStrings(a.realm, b.realm))
         return false;
     if (a.authenticationScheme != b.authenticationScheme)
         return false;
-    return Equal(a.certificateInfo, b.certificateInfo);
+    return EqualCertificateInfos(a.certificateInfo, b.certificateInfo);
 }
 
 }

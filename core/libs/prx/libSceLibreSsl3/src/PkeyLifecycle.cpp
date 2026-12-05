@@ -424,6 +424,8 @@ void APS5_VABI EVP_PKEY_free_nid_disambig1_nid_postfix(LibreSsl3EvpPkey* key) {
 
 int APS5_VABI EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(LibreSsl3EvpPkey* key, LibreSsl3Rsa* rsa) {
     if (!key) throw std::invalid_argument("EVP_PKEY_set1_RSA requires an EVP_PKEY");
+    RequireReadableGuest(key, __func__, "unreadable key");
+    RequireWritableGuest(key, __func__, "unwritable key");
     ReleasePkeyData(key);
     const auto* method = FindNativePkeyAsn1Method_nid_no_patch(RsaType);
     if (!method) NotImplemented_nid_no_patch(__func__);
