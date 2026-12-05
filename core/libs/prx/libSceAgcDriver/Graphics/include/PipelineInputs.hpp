@@ -101,7 +101,7 @@ struct PipelineInputsContents {
 [[nodiscard]] bool PipelineInputsEnabled();
 [[nodiscard]] const PipelineInputSwitches& PipelineInputCurrentSwitches();
 [[nodiscard]] std::filesystem::path PipelineInputsPath();
-void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
+bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
 void FlushPipelineInputs();
 
