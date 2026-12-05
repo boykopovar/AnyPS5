@@ -262,8 +262,9 @@ void BindlessTable::ForgetReportedMisses() {
 
 std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {
     std::lock_guard lock(rings->mutex);
-    const auto misses = std::exchange(rings->misses, {});
-    return DistinctDeviceImageMisses(misses);
+    auto misses = DistinctDeviceImageMisses(rings->misses);
+    rings->misses.clear();
+    return misses;
 }
 
 BindlessTable::Counts BindlessTable::Totals() const {

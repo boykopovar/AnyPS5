@@ -177,6 +177,17 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
         if (item.stages == stages) return item;
     }
     Require(views.size() < maxViews, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
+    views.reserve(maxViews);
+    std::array<std::vector<VkDescriptorImageInfo>, static_cast<std::size_t>(Array::Count)> descriptors;
+    for (std::size_t index = 0; index < arrays.size(); ++index) {
+        const auto& slots = arrays[index];
+        auto& current = descriptors[index];
+        current.resize(slots.entries.size());
+        for (std::size_t slot = 0; slot < current.size(); ++slot) current[slot] = slot == Abi::NullSlot || slots.live[slot] ? slots.entries[slot] : slots.entries[Abi::NullSlot];
+    }
+    const auto allocateSets = context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets");
+    const auto destroyLayout = context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout");
+    const auto updateSets = context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets");
     View created{stages, VK_NULL_HANDLE, VK_NULL_HANDLE};
     const HeapLayout definition({Capacity(Array::Samplers), Capacity(Array::SampledImages), Capacity(Array::StorageImages)}, stages);
     Require(definition.Supported(context), "the device does not support this bindless descriptor set layout");
@@ -186,25 +197,23 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
     allocation.descriptorPool = pool;
     allocation.descriptorSetCount = 1;
     allocation.pSetLayouts = &created.layout;
-    if (const auto result = context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocation, &created.set); result != VK_SUCCESS) {
-        context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, created.layout, nullptr);
+    if (const auto result = allocateSets(context.device, &allocation, &created.set); result != VK_SUCCESS) {
+        destroyLayout(context.device, created.layout, nullptr);
         Check(result, "vkAllocateDescriptorSets descriptor heap");
     }
-    const auto& added = views.emplace_back(created);
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         const auto& slots = arrays[index];
-        std::vector<VkDescriptorImageInfo> current(slots.entries.size());
-        for (std::size_t slot = 0; slot < current.size(); ++slot) current[slot] = slot == Abi::NullSlot || slots.live[slot] ? slots.entries[slot] : slots.entries[Abi::NullSlot];
+        const auto& current = descriptors[index];
         VkWriteDescriptorSet update{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        update.dstSet = added.set;
+        update.dstSet = created.set;
         update.dstBinding = static_cast<std::uint32_t>(index);
         update.descriptorCount = static_cast<std::uint32_t>(current.size());
         update.descriptorType = slots.type;
         update.pImageInfo = current.data();
-        context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, 1, &update, 0, nullptr);
+        updateSets(context.device, 1, &update, 0, nullptr);
     }
-    writeHeader(added);
-    return added;
+    writeHeader(created);
+    return views.emplace_back(created);
 }
 
 VkDescriptorSetLayout DescriptorHeap::EmptyLayout() {
@@ -242,6 +251,12 @@ std::uint32_t DescriptorHeap::allocate(Array array, const VkDescriptorImageInfo&
         slots.entries[slot] = entry;
     } else {
         Require(slot < slots.capacity, std::string("the descriptor heap has no free ") + ArrayNames[static_cast<std::size_t>(array)] + " slot: " + std::to_string(slots.capacity) + " are live or retiring");
+        if (slots.entries.capacity() <= slot || slots.generations.capacity() <= slot || slots.live.capacity() <= slot) {
+            const auto grown = std::min<std::size_t>(slots.capacity, std::max<std::size_t>(slot + 1u, slots.entries.capacity() * 2u));
+            slots.entries.reserve(grown);
+            slots.generations.reserve(grown);
+            slots.live.reserve(grown);
+        }
         slots.entries.push_back(entry);
         slots.generations.push_back(1u);
         slots.live.push_back(false);
@@ -267,8 +282,8 @@ void DescriptorHeap::Release(Array array, std::uint32_t slot, std::uint64_t reti
     const auto index = Abi::SlotIndex(slot);
     Require(index != Abi::NullSlot && index < slots.entries.size() && slots.live[index] && slots.generations[index] == Abi::SlotGeneration(slot), std::string("released a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
     Require(slots.retired.empty() || slots.retired.back().serial <= retireSerial, "descriptor heap slots retire in submission order");
-    slots.live[index] = false;
     slots.retired.push_back({index, retireSerial});
+    slots.live[index] = false;
 }
 
 std::uint32_t DescriptorHeap::Collect(std::uint64_t completedSerial) {
@@ -278,12 +293,12 @@ std::uint32_t DescriptorHeap::Collect(std::uint64_t completedSerial) {
         auto& slots = arrays[index];
         while (!slots.retired.empty() && slots.retired.front().serial <= completedSerial) {
             const auto slot = slots.retired.front().slot;
+            slots.free.push_back(slot);
             slots.retired.pop_front();
             slots.entries[slot] = slots.entries[Abi::NullSlot];
             for (const auto& item : views) write(item, static_cast<Array>(index), slot, 1);
             slots.generations[slot] = (slots.generations[slot] + 1u) & Abi::GenerationMask;
             if (slots.generations[slot] == 0u) slots.generations[slot] = 1u;
-            slots.free.push_back(slot);
             ++freed;
         }
     }

@@ -14,7 +14,7 @@ namespace AgcDriver::Graphics {
 
 class DescriptorHeap {
 public:
-    static constexpr std::uint32_t MaxViews = 16u;
+    static constexpr std::uint32_t MaxViews = 1u << 5u;
     enum class Array : std::uint32_t { Samplers, SampledImages, StorageImages, Count };
     struct Capacities {
         std::uint32_t samplers;

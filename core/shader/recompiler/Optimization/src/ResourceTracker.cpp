@@ -936,6 +936,8 @@ private:
         std::uint32_t descriptorOffset = 0;
         const auto runtimeAddress = [&] {
             if (!dynamic) return false;
+            plan.hopReads.clear();
+            plan.hopMemory.clear();
             DescriptorSource direct;
             MakeSource(handle, width, sampler, false, direct);
             std::uint32_t badDword = 0;
@@ -3072,10 +3074,10 @@ private:
             } else {
                 const bool sampleAdjust = (memory.imageSampleFlags & RdnaImageSampleFlagAdjust) != 0;
                 GetHandle(inst, inst.Argument(1), IrOpcode::GetSamplerResource, 4, samplerHandle, samplerSource, true, sampleAdjust);
-                if (m_bindlessHandles && !m_directSamplerWords.contains(samplerHandle)) {
+                if (m_bindlessHandles) {
                     DescriptorSource local;
                     MakeSource(*samplerHandle, 4u, true, sampleAdjust, local);
-                    m_directSamplerWords.emplace(samplerHandle, std::vector<IrValue*>(local.dwords.begin(), local.dwords.begin() + 4));
+                    m_directSamplerWords.emplace(&inst, std::vector<IrValue*>(local.dwords.begin(), local.dwords.begin() + 4));
                 }
             }
             sampler = AddSampler(samplerSource, flags.pc);

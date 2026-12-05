@@ -2852,7 +2852,7 @@ BindlessColumn BindlessColumnOf(SpirvValueEmitContext& ctx, const IrValue& inst,
 std::array<const IrValue*, 4> BindlessDirectSampler(SpirvValueEmitContext& ctx, const IrValue& inst) {
     const IrValue* handle = inst.Argument(1)->Resolve();
     const auto& kept = ctx.state.program.Metadata().bindlessHandleWords;
-    const auto words = kept.find(handle);
+    const auto words = kept.find(&inst);
     if (handle->Opcode() != IrOpcode::GetSamplerResource || words == kept.end() || words->second.size() != 4u) ctx.Fail(inst, "has a bindless direct sampler handle without its canonical S# dwords");
     return {words->second[0]->Argument(0), words->second[1]->Argument(0), words->second[2]->Argument(0), words->second[3]->Argument(0)};
 }
@@ -3161,8 +3161,16 @@ SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& 
 
 bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator, const IrBlock* block);
 
-const SpirvBindlessProbe& BindlessProbeFor(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
+bool CacheBindlessProbes(const ShaderInfo& info) {
+    const auto writtenBuffer = [](const BufferResource& buffer) { return buffer.written || buffer.atomic; };
+    const auto writtenImage = [](const ImageResource& image) { return image.written || image.atomic || image.atomic64; };
+    return !info.bdaWrites && !std::ranges::any_of(info.buffers, writtenBuffer) && !std::ranges::any_of(info.images, writtenImage) &&
+        !std::ranges::any_of(info.runtimeImageModes, [&](const auto& modes) { return std::ranges::any_of(modes, writtenImage); });
+}
+
+SpirvBindlessProbe BindlessProbeFor(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
     auto& state = ctx.state;
+    if (!CacheBindlessProbes(state.program.Info())) return EmitBindlessProbe(ctx, inst, memory);
     const auto key = BindlessKeyOf(ctx, BindlessInputsOf(ctx, inst, memory));
     if (const auto found = state.bindlessHoisted.find(key); found != state.bindlessHoisted.end()) {
         for (const auto& [block, probe] : found->second) {
@@ -3687,6 +3695,7 @@ bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator,
 void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
     auto& state = ctx.state;
     state.bindlessHoistPlanned = true;
+    if (!CacheBindlessProbes(state.program.Info())) return;
     const auto& order = state.program.BlockOrder();
     if (order.empty() || !order.front()->Predecessors().empty()) return;
     std::vector<const IrBlock*> postorder;

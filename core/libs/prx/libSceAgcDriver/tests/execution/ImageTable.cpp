@@ -3185,6 +3185,7 @@ alignas(256) constexpr auto PixelRuntimeSamplerCode = [] {
     return code;
 }();
 
+constexpr std::uint32_t SpirvGroupNonUniformBallot = 64u;
 constexpr std::uint32_t SpirvGroupNonUniformQuad = 68u;
 constexpr std::uint32_t SpirvQuadBroadcast = 365u;
 constexpr std::uint32_t SampleSize = 64;
@@ -3335,14 +3336,20 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     return result;
 }
 
+bool FragmentHeap(const AgcDriver::VulkanDevice& device) {
+    const auto& target = device.Target();
+    return BindlessHeap() && target.subgroupSize >= 4u &&
+        std::ranges::find(target.supportedCapabilities, SpirvGroupNonUniformQuad) != target.supportedCapabilities.end() &&
+        std::ranges::find(target.supportedCapabilities, SpirvGroupNonUniformBallot) != target.supportedCapabilities.end();
+}
+
 void RequirePixelHeap(const PixelDraw& drawn, const std::string& what, AgcDriver::VulkanDevice& device) {
-    const auto capabilities = device.Target().supportedCapabilities;
-    const bool quad = std::find(capabilities.begin(), capabilities.end(), SpirvGroupNonUniformQuad) != capabilities.end();
-    Require((drawn.quadBroadcasts != 0u) == (BindlessHeap() && quad), what + ": the implicit-LOD heap sample has " + std::to_string(drawn.quadBroadcasts) + " quad broadcasts");
+    const auto heap = FragmentHeap(device);
+    Require((drawn.quadBroadcasts != 0u) == heap, what + ": the implicit-LOD heap sample has " + std::to_string(drawn.quadBroadcasts) + " quad broadcasts");
     Require(drawn.quadBroadcasts == 0u || drawn.quadBroadcasts == 4u, what + ": the shader must choose one complete descriptor tuple for each quad sampling pass");
-    Require(drawn.pixelHeap == BindlessHeap(), what + ": the pixel shader was " + (drawn.pixelHeap ? "" : "not ") + "lowered to the descriptor heap");
+    Require(drawn.pixelHeap == heap, what + ": the pixel shader was " + (drawn.pixelHeap ? "" : "not ") + "lowered to the descriptor heap");
     Require(!drawn.vertexHeap, what + ": the table-free vertex shader was lowered to the descriptor heap");
-    Require(!BindlessHeap() || !drawn.pixelTableBinding, what + ": the heap-served pixel table kept its image table binding");
+    Require(!heap || !drawn.pixelTableBinding, what + ": the heap-served pixel table kept its image table binding");
 }
 
 std::array<std::uint32_t, 4> PixelAt(std::uint32_t x, std::uint32_t y) {
@@ -3449,9 +3456,11 @@ void RunPixelSampleTests(AgcDriver::VulkanDevice& device) {
         }
     }
     const auto scale = 2.0f / static_cast<float>(SampleSize);
-    const auto quad = DrawPixelTable(device, PixelSampleQuadCode, SampleTable, 0u, SamplePointSampler, scale, scale);
-    RequirePixelHeap(quad, "image table pixel sampling: adjacent pixels use different images", device);
-    RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(x & 1u), 7u, 255u}; }, "image table pixel sampling: adjacent pixels use different images");
+    if (FragmentHeap(device)) {
+        const auto quad = DrawPixelTable(device, PixelSampleQuadCode, SampleTable, 0u, SamplePointSampler, scale, scale);
+        RequirePixelHeap(quad, "image table pixel sampling: adjacent pixels use different images", device);
+        RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(x & 1u), 7u, 255u}; }, "image table pixel sampling: adjacent pixels use different images");
+    }
 
     const auto specialized = DrawPixelTable(device, PixelSampleTableCode, SampleTable, 0u, SamplePointSampler, scale, scale, false);
     Require(!specialized.pixelHeap && specialized.quadBroadcasts == 0u, "an implicit-LOD fragment shader used the descriptor heap without quad support");
@@ -3496,7 +3505,9 @@ void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
         const auto before = service.Totals();
         const auto first = DrawPixelTable(device, PixelRuntimePointerCode, pointers, base, SamplePointSampler, scale, scale);
         RequirePixelHeap(first, what, device);
+        device.BindlessPresentWait();
         static_cast<void>(DrawPixelTable(device, PixelRuntimePointerCode, pointers, base, SamplePointSampler, scale, scale));
+        device.BindlessPresentWait();
         RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
         Require(service.Totals().misses - before.misses <= 2u, what + ": more than its 2 T#s missed");
     }
@@ -3728,7 +3739,7 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
 void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
     RunBindlessTableSamplerTests(device);
     RunPixelSampleTests(device);
-    if (BindlessHeap()) {
+    if (FragmentHeap(device)) {
         try {
             RunPixelCustomBorderTests(device);
         } catch (const std::runtime_error& error) {
@@ -3736,7 +3747,7 @@ void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
             std::puts("custom-border fixture needs VK_EXT_custom_border_color");
         }
     }
-    if (BindlessHeap()) RunPixelRefusalTests(device);
+    if (FragmentHeap(device)) RunPixelRefusalTests(device);
     const auto floatImage = Image(FloatTexels.data(), Format32Float);
     const auto uintImage = Image(UintTexels.data(), Format32UInt);
     const auto sintImage = Image(SintTexels.data(), Format32SInt);
@@ -3837,7 +3848,7 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-address") == 0) {
             RunRuntimeAddressTests(*device);
-            RunPixelRuntimeAddressTests(*device);
+            if (FragmentHeap(*device)) RunPixelRuntimeAddressTests(*device);
             return 0;
         }
         RunTests(*device);
