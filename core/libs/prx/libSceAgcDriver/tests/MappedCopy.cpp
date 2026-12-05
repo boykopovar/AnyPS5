@@ -59,6 +59,32 @@ unsigned flushes = 0;
 void NoteRead(std::uint64_t, std::size_t) { ++readGuards; }
 void NoteFlush(std::uint64_t, std::size_t) { ++flushes; }
 
+void CheckRefusedWaits(std::uint64_t address) {
+    struct ResetHooks {
+        ~ResetHooks() {
+            SetReadGuard(nullptr);
+            SetFlushHook(nullptr);
+        }
+    } reset;
+    SetReadGuard(&NoteRead, [](std::uint64_t, std::size_t) { return false; });
+    SetFlushHook(&NoteFlush, [](std::uint64_t, std::size_t) { return true; });
+    {
+        const auto before = ThreadWaitPoints();
+        const RefuseWaits scope;
+        GuardRead(address, 4);
+        try {
+            FlushGpuWrites(address, 4);
+        } catch (const WouldWait& error) {
+            Require(error.Reason() == WaitRefusal::Flush, "the pending flush reported the wrong refusal");
+        }
+        Require(scope.Refused() == WaitRefusal::Flush, "a pending flush was not refused");
+        Require(ThreadWaitPoints() == before && readGuards == 0 && flushes == 0, "the speculative read ran an access hook");
+    }
+    GuardRead(address, 4);
+    FlushGpuWrites(address, 4);
+    Require(readGuards == 1 && flushes == 1, "an ordinary read did not run its access hooks");
+}
+
 void Check(std::string_view mode) {
     std::array<std::byte, 256> out{};
     if (mode == "boundaries") {
@@ -69,6 +95,10 @@ void Check(std::string_view mode) {
     }
     Range range;
     Require(Accessible(range.Data(), 2 * Unit), "readable fixture cannot prime the access cache");
+    if (mode == "refused-waits") {
+        CheckRefusedWaits(range.Address());
+        return;
+    }
     if (mode == "hooks") {
         SetReadGuard(&NoteRead);
         SetFlushHook(&NoteFlush);
