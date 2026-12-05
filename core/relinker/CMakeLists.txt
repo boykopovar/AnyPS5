@@ -741,6 +741,15 @@ if(BUILD_TESTING)
         add_test(NAME windows_executable_exports COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_executable_exports.py $<TARGET_FILE:relinker>)
         set_tests_properties(windows_executable_exports PROPERTIES TIMEOUT 20)
+        add_test(NAME executable_module_imports_resolved COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_executable_module_imports.py $<TARGET_FILE:relinker> resolved)
+        set_tests_properties(executable_module_imports_resolved PROPERTIES TIMEOUT 30)
+        add_test(NAME executable_module_imports_unnamed COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_executable_module_imports.py $<TARGET_FILE:relinker> unnamed)
+        set_tests_properties(executable_module_imports_unnamed PROPERTIES TIMEOUT 30)
+        add_test(NAME executable_module_imports_rejected COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_executable_module_imports.py $<TARGET_FILE:relinker> rejected)
+        set_tests_properties(executable_module_imports_rejected PROPERTIES TIMEOUT 30)
         add_test(NAME windows_fixed_base COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_fixed_base.py $<TARGET_FILE:relinker>)
         set_tests_properties(windows_fixed_base PROPERTIES TIMEOUT 20)
@@ -915,6 +924,11 @@ if(BUILD_TESTING)
         set_tests_properties(tls_initial_image PROPERTIES TIMEOUT 20)
         add_test(NAME guest_needed_modules COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_needed_modules.py $<TARGET_FILE:relinker>)
+        foreach(target windows linux macos)
+            add_test(NAME guest_import_scope_${target} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_import_scope.py $<TARGET_FILE:relinker> ${target})
+            set_tests_properties(guest_import_scope_${target} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME guest_module_dir COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_module_dir.py $<TARGET_FILE:relinker>)
         add_test(NAME guest_module_directories COMMAND ${Python3_EXECUTABLE}
