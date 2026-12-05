@@ -74,13 +74,15 @@ const std::vector<ShaderRecompiler::TableCallee>& SiblingRepeatCallees() {
     return callees;
 }
 
-std::vector<std::uint32_t> Caller(std::uint32_t marker = 48u, std::uint32_t pick = 0u) {
+std::vector<std::uint32_t> Caller(std::uint32_t marker = 48u, std::uint32_t pick = 0u, const std::vector<std::uint32_t>& narrowed = {}, const std::vector<std::uint32_t>& tail = {}) {
     std::vector<std::uint32_t> code{Lanes == 64u ? 0x8f15860eu : 0x8f15850eu, 0x4a060015u, 0x34040682u, 0xe0301000u, 0x80000102u, 0xbf8c3f70u, 0xbeaa047eu, 0x7e000281u | (marker << 17u)};
     if (pick != 0u) code.push_back(0x7e000300u | (pick << 17u));
     const auto loop = static_cast<std::int32_t>(code.size());
     code.insert(code.end(), {0x7e280500u | pick, 0xbea8047eu, 0x7da40014u | (pick << 9u), 0x7e000280u | (marker << 17u)});
+    code.insert(code.end(), narrowed.begin(), narrowed.end());
     code.insert(code.end(), {0x8f148414u, 0xf4080406u, 0xfa000270u, 0xbf8cc07fu, 0xf4280208u, 0x28000000u, 0xbf8cc07fu, 0xbe8e0308u, 0xbe8f0309u, 0xbe8e210eu});
     code.insert(code.end(), {0xbefe0428u, 0x7daa0080u | (marker << 9u)});
+    code.insert(code.end(), tail.begin(), tail.end());
     code.push_back(0xbf890000u | (static_cast<std::uint32_t>(loop - static_cast<std::int32_t>(code.size() + 1u)) & 0xffffu));
     code.insert(code.end(), {0xbefe042au, 0xe0701000u, 0x80010102u, 0xbf810000u});
     return code;
@@ -266,6 +268,19 @@ void RunContinued(AgcDriver::VulkanDevice& device, const ShaderRecompiler::Spirv
     }
     device.WaitIdle();
     Check("continued", ExpectedLoop);
+}
+
+bool SharesCallees(const std::vector<std::uint32_t>& code, const std::vector<ShaderRecompiler::TableCallee>& callees, const std::string& name) {
+    const auto program = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(code);
+    const auto calls = ShaderRecompiler::FindTableCalls(program, ShaderRecompiler::SwappcInfo{false, 0u, UserData, Lanes});
+    Require(calls.size() == 1u, name + " holds " + std::to_string(calls.size()) + " table calls");
+    std::string refusal;
+    const auto split = ShaderRecompiler::SplitTableCall(program, calls[0], callees, Lanes, refusal);
+    Require(split.has_value(), name + " cannot split: " + refusal);
+    const auto programs = ShaderRecompiler::BuildSplitTableCallPrograms(program, calls[0], callees, *split, Vectors);
+    bool shares = false;
+    for (const auto& part : programs.callees) shares = shares || std::ranges::find(part.code, code[3]) == part.code.end();
+    return shares;
 }
 
 void RunSplit(AgcDriver::VulkanDevice& device, const ShaderRecompiler::SpirvTarget& target, const ShaderRecompiler::SplitTableCallPrograms& programs, bool indirect, bool stuck = false, std::uint32_t (*expectedOf)(std::uint32_t) = Expected, bool gpuRounds = false, std::uint32_t threads = 0, bool fullExec = false) {
@@ -461,6 +476,12 @@ int main() {
             const auto narrowPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(siblingProgram, siblingCalls[0], RepeatCallees(), *siblingRepeat, 44u);
             Require(narrowPrograms.callees[2].code == repeatPrograms.callees[2].code && narrowPrograms.callees[2].plan == repeatPrograms.callees[2].plan, "a callee that touches VGPRs above the caller's allocation builds a part of its own");
             RunSplit(*device, target, narrowPrograms, false, false, ExpectedOnce);
+            Require(SharesCallees(Caller(), Callees(), "the waterfall caller"), "the waterfall caller shares no split callee part");
+            Require(!SharesCallees(Caller(48u, 0u, {0x7e000289u}), Callees(), "a caller that rewrites its pick register"), "a caller that rewrites its pick register after the pick shares a split callee part");
+            Require(!SharesCallees(Caller(48u, 0u, {}, {0x7daa6081u}), RepeatCallees(), "a caller that tests its marker against 1"), "a caller whose waterfall tail tests its marker for more than nonzero shares a split callee part");
+            Require(!SharesCallees(Caller(48u, 0u, {}, {0x7daa6480u}), Callees(), "a caller that filters on v50"), "a caller whose waterfall tail filters on a register it does not clear shares a split callee part");
+            const std::vector<ShaderRecompiler::TableCallee> twoMarkers{Callees()[0], RepeatCallees()[2], {0x40000u, {0x4a020281u, 0x36500281u, 0xbe80200eu}}};
+            Require(!SharesCallees(Caller(48u, 0u, {0x7e500280u}, {0x7daa5080u}), twoMarkers, "a caller whose callees repeat on different markers"), "callees that repeat on different markers share split callee parts");
             const auto loopCaller = LoopCaller();
             const auto loopProgram = ShaderRecompiler::RdnaInstructionDecoder{}.Decode(loopCaller);
             const auto loopCalls = ShaderRecompiler::FindTableCalls(loopProgram, swappc);

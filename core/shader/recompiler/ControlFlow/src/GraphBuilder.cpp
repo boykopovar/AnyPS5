@@ -2348,7 +2348,7 @@ std::optional<TableCallSplit> SplitTableCall(const RdnaProgram& program, const T
         if (repeatsVisibly(program.instructions[index])) return refuse("the instruction at program counter " + toHexString(program.instructions[index].programCounter) + " before the waterfall loop writes memory or reads a value that changes between dispatches, and every part runs it again");
     }
     if (const auto reg = calleeRegisterReadAfterCall(program, callIndex, written, waveSize)) return refuse("a callee writes " + splitRegisterName(*reg) + ", which the program may read after the table call before writing it, so its value would depend on the order the waterfall loop serves its lanes in");
-    TableCallSplit split{loopProgramCounter, call.programCounter, exitProgramCounter, {}};
+    TableCallSplit split{loopProgramCounter, call.programCounter, exitProgramCounter, {}, waveSize};
     for (std::uint32_t reg = 0; reg < vectors.size(); ++reg) {
         if (vectors[reg]) split.vectors.push_back(reg);
     }
@@ -2394,7 +2394,7 @@ RdnaProgram decodeCallee(std::span<const std::uint32_t> code) {
 }
 
 template <typename Exit>
-std::vector<SplitRegisters> scalarLiveness(const RdnaProgram& program, Exit&& exit) {
+std::vector<SplitRegisters> scalarLiveness(const RdnaProgram& program, std::uint32_t waveSize, Exit&& exit) {
     const auto size = static_cast<std::uint32_t>(program.instructions.size());
     const auto index = instructionIndexByWord(program);
     std::vector<std::vector<std::uint32_t>> successors(size);
@@ -2402,8 +2402,8 @@ std::vector<SplitRegisters> scalarLiveness(const RdnaProgram& program, Exit&& ex
     std::vector<SplitRegisters> reads(size), kills(size), live(size);
     for (std::uint32_t at = 0; at < size; ++at) {
         const auto& instruction = program.instructions[at];
-        reads[at] = splitReads(instruction, 64u);
-        kills[at] = splitKills(instruction, 64u);
+        reads[at] = splitReads(instruction, waveSize);
+        kills[at] = splitKills(instruction, waveSize);
         const auto op = instruction.op;
         if (op == RdnaOpcode::SEndpgm || op == RdnaOpcode::SSetpcB64 || op == RdnaOpcode::SSwappcB64) {
             terminal[at] = true;
@@ -2677,13 +2677,19 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
         marker = vector->reg;
     }
     bool zeroed = false;
-    const auto narrows = [&](const RdnaInstruction& instruction) {
-        if (instruction.op != RdnaOpcode::VCmpxEqU32) return false;
+    const auto comparesPick = [&](const RdnaInstruction& instruction, RdnaOpcode op) {
+        if (instruction.op != op || instruction.family != RdnaInstructionFamily::VOPC) return false;
         const auto reads = [&](const RdnaOperand& scalar, const RdnaOperand& vector) {
             return scalar.kind == pick.destination.kind && (scalar.kind != RdnaOperandKind::ScalarRegister || scalar.reg == pick.destination.reg) && vector.kind == RdnaOperandKind::VectorRegister && vector.reg == pickVector;
         };
         return reads(instruction.source0, instruction.source1) || reads(instruction.source1, instruction.source0);
     };
+    const auto narrows = [&](const RdnaInstruction& instruction) { return comparesPick(instruction, RdnaOpcode::VCmpxEqU32); };
+    const auto& restore = program.instructions[callIndex + 1u];
+    if (restore.op != RdnaOpcode::SMovB64 || restore.destination.kind != RdnaOperandKind::ExecLo || restore.source0.kind != RdnaOperandKind::ScalarRegister || restore.source0.reg + 1u >= SplitScalarRegisters) return std::nullopt;
+    const auto saved = restore.source0.reg;
+    bool savesExec = false;
+    SplitVectors cleared;
     std::vector<std::uint32_t> body;
     SplitVectors dropped;
     std::uint32_t narrowings = 0;
@@ -2702,12 +2708,20 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
                 if (destination->kind != RdnaOperandKind::VectorRegister) continue;
                 for (auto reg = destination->reg; reg < destination->reg + vectorOperandDwords(instruction.op) && reg < written.size(); ++reg) written.set(reg);
             }
+            if (written[pickVector]) return std::nullopt;
+            const bool clears = narrowings == 1u && instruction.op == RdnaOpcode::VMovB32 && instruction.family == RdnaInstructionFamily::VOP1 && instruction.wordCount == 1u && zero(instruction.source0) && written.count() == 1u;
             if ((written & touched).any()) {
-                if (!marker || instruction.op != RdnaOpcode::VMovB32 || !zero(instruction.source0) || written.count() != 1u || !written[*marker]) return std::nullopt;
+                if (!marker || !clears || !written[*marker]) return std::nullopt;
                 zeroed = true;
             }
+            cleared &= ~written;
+            if (clears) cleared |= written;
             dropped |= written;
             continue;
+        }
+        if (scalars[saved] || scalars[saved + 1u]) {
+            if (savesExec || narrowings != 0u || instruction.op != RdnaOpcode::SMovB64 || instruction.destination.kind != RdnaOperandKind::ScalarRegister || instruction.destination.reg != saved || instruction.source0.kind != RdnaOperandKind::ExecLo) return std::nullopt;
+            savesExec = true;
         }
         if (exec) {
             if (index < *pickIndex || !narrows(instruction)) return std::nullopt;
@@ -2724,22 +2738,24 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
         if ((reads & dropped).any()) return std::nullopt;
         body.push_back(index);
     }
-    if (narrowings != 1u) return std::nullopt;
-    const auto& restore = program.instructions[callIndex + 1u];
-    if (restore.op != RdnaOpcode::SMovB64 || restore.destination.kind != RdnaOperandKind::ExecLo || restore.source0.kind != RdnaOperandKind::ScalarRegister) return std::nullopt;
+    if (narrowings != 1u || !savesExec) return std::nullopt;
     for (auto index = callIndex + 2u; index < backIndex; ++index) {
         const auto& instruction = program.instructions[index];
-        auto scalars = scalarWritesOf(instruction);
-        scalars[SplitScc] = false;
-        SplitVectors reads;
-        if (!vectorFamily(instruction.family) || !writesExec(instruction) || scalars.any() || !touchedVectors(instruction, reads)) return std::nullopt;
-        reads &= touched;
-        if (reads.any() && (!marker || reads.count() != 1u || !reads[*marker])) return std::nullopt;
+        if (instruction.op != RdnaOpcode::VCmpxNeU32 || instruction.family != RdnaInstructionFamily::VOPC || instruction.wordCount != 1u) return std::nullopt;
+        const auto* vector = zero(instruction.source0) ? &instruction.source1 : zero(instruction.source1) ? &instruction.source0 : nullptr;
+        if (vector != nullptr && vector->kind == RdnaOperandKind::VectorRegister && vector->reg < touched.size()) {
+            if (!cleared[vector->reg] || (touched[vector->reg] && (!marker || *marker != vector->reg))) return std::nullopt;
+            continue;
+        }
+        if (!comparesPick(instruction, RdnaOpcode::VCmpxNeU32)) return std::nullopt;
+        for (const auto& calleeInstruction : decoded.instructions) {
+            if (scalarWritesOf(calleeInstruction)[pickCode]) return std::nullopt;
+        }
     }
     if (marker && !zeroed) return std::nullopt;
     const auto link = call.linkRegister;
     const auto liveFrom = [&](const SplitRegisters& leaving) {
-        return scalarLiveness(decoded, [&](std::uint32_t at) -> std::optional<SplitRegisters> {
+        return scalarLiveness(decoded, split.waveSize, [&](std::uint32_t at) -> std::optional<SplitRegisters> {
             const auto op = decoded.instructions[at].op;
             if (op == RdnaOpcode::SSetpcB64) return leaving;
             if (op == RdnaOpcode::SEndpgm) return SplitRegisters{};
@@ -2753,15 +2769,15 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     const auto& swappc = program.instructions[callIndex];
     SplitRegisters atLoop;
     for (;;) {
-        auto live = splitReads(restore, 64u) | splitReads(pick, 64u) | atLoop;
+        auto live = splitReads(restore, split.waveSize) | splitReads(pick, split.waveSize) | atLoop;
         live[SplitScc] = false;
         auto entering = calleeIn(live);
         entering.reset(link);
         entering.reset(link + 1u);
-        live = splitReads(swappc, 64u) | entering;
+        live = splitReads(swappc, split.waveSize) | entering;
         for (auto at = body.size(); at-- > 0u;) {
             const auto& instruction = program.instructions[body[at]];
-            live = splitReads(instruction, 64u) | (live & ~splitKills(instruction, 64u));
+            live = splitReads(instruction, split.waveSize) | (live & ~splitKills(instruction, split.waveSize));
         }
         if (live == atLoop) break;
         atLoop = live;
@@ -2776,7 +2792,7 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
         if (!(scalarWritesOf(instruction) & need).any()) continue;
         const bool scalar = instruction.family == RdnaInstructionFamily::SOP1 || instruction.family == RdnaInstructionFamily::SOP2 || instruction.family == RdnaInstructionFamily::SOPK || instruction.family == RdnaInstructionFamily::SOPC || instruction.family == RdnaInstructionFamily::SMEM;
         if (!scalar || touchesExec(instruction) || repeatsVisibly(instruction)) return std::nullopt;
-        need = splitReads(instruction, 64u) | (need & ~splitKills(instruction, 64u));
+        need = splitReads(instruction, split.waveSize) | (need & ~splitKills(instruction, split.waveSize));
         slice.push_back(index);
     }
     for (std::uint32_t reg = 106u; reg < need.size(); ++reg) {
@@ -2817,6 +2833,7 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     code.insert(code.end(), restoreWords.begin(), restoreWords.end());
     code.push_back(pickWord);
     code.push_back(0x7daa0000u | (pickCopy << 9u) | pickCode);
+    if (code.size() + 3u > 0x8000u) return std::nullopt;
     code.push_back(branchWord(0xbf890000u, static_cast<std::uint32_t>(code.size()), loop, "shared split callee loop"));
     shared.saveProgramCounter = static_cast<std::uint32_t>(code.size()) * 4u;
     code.push_back(EndProgramWord);
@@ -2832,7 +2849,7 @@ std::optional<SharedSplitCallee> sharedSplitCallee(const RdnaProgram& program, c
     shared.code = std::move(linked.code);
     shared.marker = marker;
     shared.pickVector = pickVector;
-    for (const auto& instruction : RdnaInstructionDecoder{}.Decode(shared.code).instructions) shared.lds = shared.lds || instruction.family == RdnaInstructionFamily::DS;
+    for (const auto& instruction : RdnaInstructionDecoder{}.Decode(shared.code).instructions) shared.lds = shared.lds || instruction.family == RdnaInstructionFamily::DS || instruction.lds;
     return shared;
 }
 
@@ -2861,7 +2878,13 @@ SplitTableCallPrograms BuildSplitTableCallPrograms(const RdnaProgram& program, c
         shared.push_back(sharedSplitCallee(program, call, callee, split));
         if (!shared.back()) continue;
         sharedVectors = std::max(sharedVectors, shared.back()->vectors);
-        if (shared.back()->marker && marker && *marker != *shared.back()->marker) throw std::logic_error("shared split callees name different waterfall markers");
+        if (shared.back()->marker && marker && *marker != *shared.back()->marker) {
+            shared.assign(callees.size(), std::nullopt);
+            sharedVectors = 0;
+            marker.reset();
+            pickVector.reset();
+            break;
+        }
         if (shared.back()->marker) marker = shared.back()->marker;
         pickVector = shared.back()->pickVector;
     }
