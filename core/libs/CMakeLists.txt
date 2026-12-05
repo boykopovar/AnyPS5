@@ -258,6 +258,7 @@ add_library(webrtc_yuv STATIC EXCLUDE_FROM_ALL
 target_include_directories(webrtc_yuv PUBLIC ${CMAKE_SOURCE_DIR}/3rdparty/libyuv/include)
 set_target_properties(webrtc_yuv PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
 target_compile_options(webrtc_yuv PRIVATE -w)
+set_source_files_properties(${CMAKE_SOURCE_DIR}/3rdparty/libyuv/source/scale_common.cc PROPERTIES COMPILE_OPTIONS -fwrapv)
 target_link_libraries(libwebrtc PRIVATE webrtc_yuv)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(libwebrtc PRIVATE LINKER:--exclude-libs,ALL)
@@ -308,6 +309,16 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(guest_abstract_youtube_immediate_returns PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAbstractYoutube>")
+    endif()
+
+    add_test_executable(guest_playready_profile_tests tests/GuestPlayReadyProfile.cpp)
+    target_include_directories(guest_playready_profile_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_playready_profile_tests PRIVATE libScePlayReady4 libc)
+    configure_windows_unwind(guest_playready_profile_tests)
+    add_test(NAME guest_playready_profile COMMAND guest_playready_profile_tests)
+    if(WIN32)
+        set_tests_properties(guest_playready_profile PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePlayReady4>")
     endif()
 endif()
 
