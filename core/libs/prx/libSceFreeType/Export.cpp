@@ -442,7 +442,9 @@ int APS5_VABI FT_Activate_Size_nid_postfix(GuestSizeRec* size) {
 }
 
 int APS5_VABI FT_Done_Size_nid_postfix(GuestSizeRec* size) {
-    FT_Size host = size ? static_cast<FT_Size>(size->internal) : nullptr;
+    GuestSizeRec guestSize{};
+    if (size && !CopyGuestIn(&guestSize, size, sizeof(guestSize))) return FT_Err_Invalid_Size_Handle;
+    FT_Size host = size ? static_cast<FT_Size>(guestSize.internal) : nullptr;
     auto* owner = host && host->face ? static_cast<GuestFace*>(host->face->generic.data) : nullptr;
     const FT_Error error = FT_Done_Size(host);
     if (error != 0) return error;
