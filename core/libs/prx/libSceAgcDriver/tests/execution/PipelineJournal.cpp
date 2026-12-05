@@ -284,6 +284,7 @@ ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device
 
 std::atomic<bool> backgroundCreateEntered{false};
 std::atomic<bool> cancelBackgroundCreate{false};
+std::atomic<unsigned> foregroundCreateCalls{0};
 std::uint64_t joinsBeforeBackgroundCreate = 0;
 std::chrono::steady_clock::time_point backgroundCreateDeadline;
 
@@ -292,7 +293,10 @@ struct InjectedBackgroundCreateFailure : std::runtime_error {
 };
 
 void FailJoinedBackgroundCreate(bool background) {
-    if (!background) return;
+    if (!background) {
+        foregroundCreateCalls.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
     backgroundCreateEntered.store(true, std::memory_order_release);
     while (AgcDriver::VulkanDevice::ComputePipelineCounts().joined == joinsBeforeBackgroundCreate) {
         if (cancelBackgroundCreate.load(std::memory_order_acquire)) throw std::runtime_error("the background creation fixture was cancelled");
@@ -327,6 +331,7 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     backgroundCreateDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     backgroundCreateEntered.store(false, std::memory_order_relaxed);
     cancelBackgroundCreate.store(false, std::memory_order_relaxed);
+    foregroundCreateCalls.store(0, std::memory_order_relaxed);
     std::future<bool> prebuild;
     struct ResetHook {
         ~ResetHook() {
@@ -353,7 +358,8 @@ void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
     Require(prebuild.get(), "the background pipeline did not report the injected failure");
     ExpectConstantStore(output, "the dispatch after the background create failed");
     const auto after = VulkanDevice::ComputePipelineCounts();
-    Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
+    Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.ahead == before.ahead, "the dispatch did not join and fall back after the background build failed");
+    Require(foregroundCreateCalls.load(std::memory_order_relaxed) == 1 && device.HasComputePipeline(shader), "the fallback did not build exactly one foreground base pipeline");
 }
 
 void CompileReserveTest(AgcDriver::VulkanDevice& device) {
