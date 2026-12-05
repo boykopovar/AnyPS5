@@ -1,4 +1,5 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cerrno>
@@ -8,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <new>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -68,6 +70,67 @@ struct ReadOnlyPage {
 #else
         munmap(address, size);
 #endif
+    }
+};
+
+template<typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    explicit MappedObject(const T& value) : MappedObject() {
+        *get() = value;
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     }
 };
 
@@ -140,7 +203,8 @@ const void* const NullSlot1VTable[2] = {
 };
 
 void TestConstructor() {
-    FakeStorage storage{StorageVTable, 1, '1', nullptr};
+    MappedObject<FakeStorage> storageObj(FakeStorage{StorageVTable, 1, '1', nullptr});
+    auto& storage = storageObj.ref();
     WebRtcEnvironment env{
         &storage,
         reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x1010)),
@@ -150,7 +214,8 @@ void TestConstructor() {
     };
     auto* const taskQueue = reinterpret_cast<WebRtcTaskQueueBase*>(static_cast<std::uintptr_t>(0x2000));
 
-    WebRtcCallConfig config{};
+    MappedObject<WebRtcCallConfig> configObj;
+    auto& config = configObj.ref();
     std::memset(&config, 0xCC, sizeof(config));
     errno = EINVAL;
     _ZN6webrtc10CallConfigC1ERKNS_11EnvironmentEPNS_13TaskQueueBaseE_nid_postfix(&config, &env, taskQueue);
@@ -207,25 +272,41 @@ void TestConstructor() {
     }));
 
     ReadOnlyPage readOnly;
-    errno = ENOENT;
-    Require(ThrowsInvalid([&] {
-        _ZN6webrtc10CallConfigC1ERKNS_11EnvironmentEPNS_13TaskQueueBaseE_nid_postfix(
-            static_cast<WebRtcCallConfig*>(readOnly.address), &env, taskQueue);
-    }));
-    Require(errno == ENOENT);
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+        g_expectedHostWriteSize = sizeof(WebRtcCallConfig);
+        g_expectedHostWriteHits = 0;
+        errno = ENOENT;
+        Require(ThrowsInvalid([&] {
+            _ZN6webrtc10CallConfigC1ERKNS_11EnvironmentEPNS_13TaskQueueBaseE_nid_postfix(
+                static_cast<WebRtcCallConfig*>(readOnly.address), &env, taskQueue);
+        }));
+        Require(g_expectedHostWriteHits == 1 && errno == ENOENT);
+    }
     Require(storage.refCount == 1);
 
     WebRtcEnvironment readOnlyStorageEnv = env;
     readOnlyStorageEnv.storage = readOnly.address;
-    WebRtcCallConfig untouched{};
+    MappedObject<WebRtcCallConfig> untouchedObj;
+    auto& untouched = untouchedObj.ref();
     std::memset(&untouched, 0x77, sizeof(untouched));
     WebRtcCallConfig snapshot = untouched;
-    Require(ThrowsInvalid([&] {
-        _ZN6webrtc10CallConfigC1ERKNS_11EnvironmentEPNS_13TaskQueueBaseE_nid_postfix(&untouched, &readOnlyStorageEnv, taskQueue);
-    }));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+        g_expectedHostWriteSize = sizeof(WebRtcRefCountedBase);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        Require(ThrowsInvalid([&] {
+            _ZN6webrtc10CallConfigC1ERKNS_11EnvironmentEPNS_13TaskQueueBaseE_nid_postfix(&untouched, &readOnlyStorageEnv, taskQueue);
+        }));
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+    }
     Require(std::memcmp(&untouched, &snapshot, sizeof(untouched)) == 0);
 
-    FakeStorage negativeStorage{StorageVTable, -1, 'n', nullptr};
+    MappedObject<FakeStorage> negativeStorageObj(FakeStorage{StorageVTable, -1, 'n', nullptr});
+    auto& negativeStorage = negativeStorageObj.ref();
     WebRtcEnvironment negativeEnv = env;
     negativeEnv.storage = &negativeStorage;
     Require(ThrowsInvalid([&] {
@@ -233,7 +314,8 @@ void TestConstructor() {
     }));
     Require(std::memcmp(&untouched, &snapshot, sizeof(untouched)) == 0);
 
-    FakeStorage maxStorage{StorageVTable, std::numeric_limits<std::int32_t>::max(), 'm', nullptr};
+    MappedObject<FakeStorage> maxStorageObj(FakeStorage{StorageVTable, std::numeric_limits<std::int32_t>::max(), 'm', nullptr});
+    auto& maxStorage = maxStorageObj.ref();
     WebRtcEnvironment maxEnv = env;
     maxEnv.storage = &maxStorage;
     Require(ThrowsInvalid([&] {
@@ -251,8 +333,10 @@ void TestConstructor() {
 }
 
 void TestDestructor() {
-    WebRtcCallConfig config{};
-    FakeStorage storage{StorageVTable, 0, 's', &config};
+    MappedObject<WebRtcCallConfig> configObj;
+    auto& config = configObj.ref();
+    MappedObject<FakeStorage> storageObj(FakeStorage{StorageVTable, 0, 's', &config});
+    auto& storage = storageObj.ref();
     WebRtcEnvironment env{
         &storage,
         reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x3010)),
@@ -285,7 +369,8 @@ void TestDestructor() {
     Require(config.audioState == nullptr);
     Require(config.env.storage == nullptr);
 
-    FakeStorage sharedStorage{StorageVTable, 1, 'q', &config};
+    MappedObject<FakeStorage> sharedStorageObj(FakeStorage{StorageVTable, 1, 'q', &config});
+    auto& sharedStorage = sharedStorageObj.ref();
     env.storage = &sharedStorage;
     _ZN6webrtc10CallConfigC1ERKNS_11EnvironmentEPNS_13TaskQueueBaseE_nid_postfix(&config, &env, nullptr);
     Require(sharedStorage.refCount == 2);
@@ -296,8 +381,10 @@ void TestDestructor() {
     Require(events == "CcAa");
     Require(sharedStorage.refCount == 1);
 
-    FakeStorage badZeroStorage{StorageVTable, 0, 'z', nullptr};
-    FakeStorage badNullSlotStorage{NullSlot1VTable, 1, 'v', nullptr};
+    MappedObject<FakeStorage> badZeroStorageObj(FakeStorage{StorageVTable, 0, 'z', nullptr});
+    auto& badZeroStorage = badZeroStorageObj.ref();
+    MappedObject<FakeStorage> badNullSlotStorageObj(FakeStorage{NullSlot1VTable, 1, 'v', nullptr});
+    auto& badNullSlotStorage = badNullSlotStorageObj.ref();
     FakeOwned badAudioState{NullSlot1VTable, 'x', nullptr};
     FakeOwned badController{nullptr, 'y', nullptr};
 
@@ -348,9 +435,15 @@ void TestDestructor() {
     }));
 
     ReadOnlyPage readOnly;
+    const ScopedHostWriteHook hook;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
+    g_expectedHostWriteSize = sizeof(WebRtcCallConfig);
+    g_expectedHostWriteHits = 0;
+    errno = 72;
     Require(ThrowsInvalid([&] {
         _ZN6webrtc10CallConfigD1Ev_nid_postfix(static_cast<WebRtcCallConfig*>(readOnly.address));
     }));
+    Require(g_expectedHostWriteHits == 1 && errno == 72);
 }
 
 }
