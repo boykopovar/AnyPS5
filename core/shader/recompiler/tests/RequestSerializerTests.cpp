@@ -808,7 +808,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 66u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 67u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1317,7 +1317,8 @@ void VerifyBindlessTargetFlags() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const bool heap : {false, true}) {
         for (const bool fragmentSubgroups : {false, true}) {
-            ShaderRecompiler::RecompileRequest request;
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
             request.target.bindlessImages = heap;
             request.target.bindlessFragmentSubgroups = fragmentSubgroups;
             const auto replay = serializer.Deserialize(serializer.Serialize(request));
