@@ -3172,6 +3172,19 @@ alignas(256) constexpr std::array<std::uint32_t, 31> PixelRuntimePointerCode{
     0x8afe6a2au, 0xbf89fff3u, 0xbefe0428u, 0xbf8c3f70u, 0xf800180fu, 0x07060504u, 0xbf810000u,
 };
 
+alignas(256) constexpr auto PixelRuntimeSamplerCode = [] {
+    std::array<std::uint32_t, PixelRuntimePointerCode.size() + 3u> code{};
+    std::copy_n(PixelRuntimePointerCode.begin(), 19u, code.begin());
+    code[19] = 0xf40c030bu;
+    code[20] = PixelRuntimePointerCode[20];
+    code[21] = PixelSampleTableCode[1];
+    code[22] = PixelSampleTableCode[2];
+    code[23] = PixelSampleTableCode[3];
+    std::copy(PixelRuntimePointerCode.begin() + 21u, PixelRuntimePointerCode.end(), code.begin() + 24u);
+    code[28] = 0xbf89fff0u;
+    return code;
+}();
+
 constexpr std::uint32_t SpirvGroupNonUniformQuad = 68u;
 constexpr std::uint32_t SpirvQuadBroadcast = 365u;
 constexpr std::uint32_t SampleSize = 64;
@@ -3486,6 +3499,46 @@ void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
         static_cast<void>(DrawPixelTable(device, PixelRuntimePointerCode, pointers, base, SamplePointSampler, scale, scale));
         RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
         Require(service.Totals().misses - before.misses <= 2u, what + ": more than its 2 T#s missed");
+    }
+    const auto refusal = [&](auto shader, auto table, std::uint32_t key, const auto& sampler) {
+        StderrCapture capture;
+        std::string reason;
+        try {
+            static_cast<void>(DrawPixelTable(device, shader, table, key, sampler, scale, scale));
+        } catch (const std::exception& error) {
+            reason = error.what();
+        }
+        return reason + capture.Finish();
+    };
+    auto customBorder = SamplePointSampler;
+    customBorder[0] |= 4u;
+    customBorder[3] = 3u << 30u;
+    const auto border = refusal(std::span(PixelRuntimePointerCode), std::span(pointers), 0u, customBorder);
+    Require(border.find("the bindless heap has no draw-local border color") != std::string::npos, "runtime image address pixel: a cold custom-border lookup did not refuse: " + border);
+
+    alignas(256) static std::array<std::uint32_t, 24> runtimeSamplers{};
+    alignas(256) static std::array<std::uint32_t, 16> samplerRoots{};
+    for (std::size_t record = 0u; record < runtimeSamplers.size(); record += 8u) {
+        std::copy(SamplePointSampler.begin(), SamplePointSampler.end(), runtimeSamplers.begin() + record);
+    }
+    PixelRegistration registeredSamplers(runtimeSamplers.data(), sizeof(runtimeSamplers));
+    const auto address = reinterpret_cast<std::uintptr_t>(runtimeSamplers.data());
+    for (std::size_t slot = 0; slot < 2u; ++slot) {
+        samplerRoots[slot * 2u] = static_cast<std::uint32_t>(address);
+        samplerRoots[slot * 2u + 1u] = static_cast<std::uint32_t>(address >> 32u);
+    }
+    std::copy_n(SampleTable.begin(), 8u, samplerRoots.begin() + 8u);
+    const auto* lazy = std::getenv("APS5_BINDLESS_LAZY");
+    if (lazy != nullptr && std::string_view(lazy) == "1") {
+        static_cast<void>(DrawPixelTable(device, PixelRuntimeSamplerCode, samplerRoots, 1u, SamplePointSampler, scale, scale));
+        device.BindlessPresentWait();
+        static_cast<void>(DrawPixelTable(device, PixelRuntimeSamplerCode, samplerRoots, 1u, SamplePointSampler, scale, scale));
+        RequirePixels([&](std::uint32_t, std::uint32_t) {
+            return std::array<std::uint32_t, 4>{SampleLevelMark(0u), SampleTextureMark(0u), 7u, 255u};
+        }, "runtime sampler address pixel: lazy mode resolves a deferred sampler key");
+    } else {
+        const auto exact = refusal(std::span(PixelRuntimeSamplerCode), std::span(samplerRoots), 1u, SamplePointSampler);
+        Require(exact.find("refused an unseen GPU-derived sampler key in exact mode") != std::string::npos, "runtime sampler address pixel: an uncaptured sampler key did not refuse in exact mode: " + exact);
     }
     std::puts("runtime image address pixel: T#s behind a waterfall pointer are served through the miss ring");
 }

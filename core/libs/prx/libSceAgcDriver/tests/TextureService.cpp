@@ -1495,6 +1495,15 @@ void stateConsistencyTests(const Device& device) {
         service.Serve(first, recorder);
         const auto firstSlot = service.Find(fixture.Key(0u));
         Require(firstSlot.has_value() && firstSlot->slot != 0u, "the initial view filled no slot");
+        const std::array both{first.front(), second.front()};
+        std::string refusal;
+        try {
+            service.Serve(both, recorder);
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        Require(refusal.find("sampled-image heap exhausted with no reclaimable slot") != std::string::npos, "a full active heap did not report why the draw could not proceed: " + refusal);
+        Require(service.Find(fixture.Key(0u)) == firstSlot && !service.Find(fixture.Key(1u)).has_value(), "a full active heap published a replacement over a live view");
         Advance(recorder);
         service.Serve(second, recorder);
         const auto replacement = service.Find(fixture.Key(1u));
@@ -1618,7 +1627,7 @@ void stateConsistencyTests(const Device& device) {
         try {
             service.Revalidate(recorder);
         } catch (const std::runtime_error& error) {
-            exhausted = std::string(error.what()).find("no free sampled image slot") != std::string::npos;
+            exhausted = std::string(error.what()).find("sampled-image heap exhausted with no reclaimable slot") != std::string::npos;
         }
         Require(exhausted, "replacing an entry in a 1-slot heap did not report slot exhaustion");
         const auto after = service.Totals();

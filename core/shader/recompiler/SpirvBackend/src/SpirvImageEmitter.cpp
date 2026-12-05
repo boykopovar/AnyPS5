@@ -3068,8 +3068,11 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
     std::uint32_t samplerBase = 0u;
     std::uint32_t samplerUnreadable = 0u;
     std::uint32_t addressed = 0u;
+    bool gpuSamplerAddress = false;
     if (samplerClass == BindlessImageAbi::TableSamplerClass) {
-        const auto sampler = EmitBindlessAddress(ctx, inst, BindlessColumnOf(ctx, inst, info.samplers.at(memory.sampler).source, 1u, 4u), recording);
+        const auto column = BindlessColumnOf(ctx, inst, info.samplers.at(memory.sampler).source, 1u, 4u);
+        gpuSamplerAddress = column.column->dynamic;
+        const auto sampler = EmitBindlessAddress(ctx, inst, column, recording);
         samplerAddress = sampler.address;
         samplerCount = sampler.count;
         samplerInvalid = sampler.invalid;
@@ -3086,7 +3089,8 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
         samplerWords = BindlessVector(state, normalized, ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
     }
     const auto id = ResourceMaterializer::BindlessInterfaceId(info.images.at(memory.resource), info.runtimeImageModes.at(memory.resource));
-    const auto counts = Binary(state, spv::OpBitwiseOr, u32, image.count, Binary(state, spv::OpShiftLeftLogical, u32, samplerCount, ConstantU32(state, 4u)));
+    auto counts = Binary(state, spv::OpBitwiseOr, u32, image.count, Binary(state, spv::OpShiftLeftLogical, u32, samplerCount, ConstantU32(state, 4u)));
+    if (gpuSamplerAddress) counts = Binary(state, spv::OpBitwiseOr, u32, counts, ConstantU32(state, DeviceImageTableAbi::GpuSamplerAddress));
     SpirvBindlessProbe probe;
     probe.image = image.address;
     probe.sampler = samplerAddress;
@@ -3498,8 +3502,31 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
     status = Select(state, u32, present, status, constant(BindlessMiss));
     status = Select(state, u32, null, constant(BindlessNull), status);
     status = Select(state, u32, slow, constant(BindlessSlow), status);
+    const auto masked = [&](std::uint32_t value, std::uint32_t mask) { return binary(spv::OpBitwiseAnd, u32, value, constant(mask)); };
+    if (!addressed) {
+        const auto borderType = equal(masked(key[Table::SamplerWord + 3u], SamplerBorderColorTypeMask), constant(SamplerBorderColorTypeMask));
+        const auto borderClamp = negate(equal(masked(key[Table::SamplerWord], SamplerBorderClampMask), constant(0u)));
+        const auto direct = equal(key[Table::SamplerClassWord], constant(BindlessImageAbi::DirectSamplerClass));
+        const auto customBorder = both(both(direct, both(borderType, borderClamp)), both(negate(null), negate(slow)));
+        if (full) {
+            EmitIfCondition(state, both(record, customBorder), [&] {
+                RecordBdaFaultWords(state, BindlessLow(state, image), BindlessHigh(state, image), constant(0u), pc, BdaAbi::FaultReason::BindlessCustomBorder);
+            });
+        }
+        status = Select(state, u32, customBorder, constant(full ? BindlessNull : BindlessMiss), status);
+    }
     if (full) {
-        EmitIfCondition(state, both(record, equal(status, constant(BindlessMiss))), [&] {
+        auto miss = equal(status, constant(BindlessMiss));
+        if (addressed) {
+            const auto dynamic = negate(equal(masked(counts, Table::GpuSamplerAddress), constant(0u)));
+            const auto exact = negate(equal(masked(BindlessHeaderWord(state, Table::HeaderFlags), Table::ExactSamplerLookup), constant(0u)));
+            const auto exactSamplerMiss = both(miss, both(dynamic, exact));
+            EmitIfCondition(state, both(record, exactSamplerMiss), [&] {
+                RecordBdaFaultWords(state, BindlessLow(state, sampler), BindlessHigh(state, sampler), constant(0u), pc, BdaAbi::FaultReason::BindlessExactSamplerMiss);
+            });
+            miss = both(miss, negate(exactSamplerMiss));
+        }
+        EmitIfCondition(state, both(record, miss), [&] {
             const auto seen = BindlessPair(state, BindlessHeaderWord(state, Table::HeaderSeenLow), BindlessHeaderWord(state, Table::HeaderSeenHigh));
             const auto seenSlots = BindlessHeaderWord(state, Table::HeaderSeenSlots);
             auto tag = constant(Table::SeenTagSeed);
@@ -3552,6 +3579,9 @@ std::uint32_t DefineBindlessLookup(SpirvEmitterState& state, bool full, bool add
                     };
                     for (std::uint32_t word = 0; word < Table::KeyWords; ++word) store(word, key[word]);
                     store(Table::RecordPcWord, pc);
+                });
+                EmitIfCondition(state, binary(spv::OpUGreaterThanEqual, boolean, index, capacity), [&] {
+                    RecordBdaFaultWords(state, BindlessLow(state, image), BindlessHigh(state, image), capacity, pc, BdaAbi::FaultReason::BindlessMiss);
                 });
             });
         });

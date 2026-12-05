@@ -474,6 +474,7 @@ std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layou
                 heap.Collect(recorder.CompletedThrough());
             }
         }
+        Require(heap.HasFreeSlot(sampled), "bindless images: sampled-image heap exhausted with no reclaimable slot, and no per-draw fallback is available");
     }
     auto& ref = imageSlots[view];
     if (ref.references++ == 0u) {
@@ -1124,7 +1125,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         for (const auto id : served) tables.at(id).lastUsed = recorder.OpenSerial();
         ++totals.serves;
     }
-    table.Publish(recorder);
+    table.Publish(recorder, !options.lazy);
     std::lock_guard lock(mutex);
     totals.serveNanoseconds += Elapsed(started);
 }
@@ -1138,7 +1139,7 @@ void TextureService::Publish(Recorder& recorder) {
         retireNow(recorder);
         ++totals.serves;
     }
-    table.Publish(recorder);
+    table.Publish(recorder, !options.lazy);
     std::lock_guard lock(mutex);
     totals.serveNanoseconds += Elapsed(started);
 }
