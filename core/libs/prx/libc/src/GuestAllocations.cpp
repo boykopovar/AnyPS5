@@ -322,6 +322,11 @@ void GuestAllocationsEnd_nid_postfix(void* mutation) noexcept {
     const bool noted = !state->gpuMapped.empty();
     registry().readableLease.reset();
     registry().allLease.reset();
+    for (const auto& [address, bytes] : state->unpinned) {
+        auto& retiring = registry().retiring;
+        retiring.erase(std::find(retiring.begin(), retiring.end(), std::pair<std::uintptr_t, std::uintptr_t>{address, address + bytes}));
+        retiringRanges.fetch_sub(1, std::memory_order_release);
+    }
     endUntrapped(state);
     delete state;
     if (!weak.empty()) observer(weak, ended);
@@ -608,6 +613,12 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
     const auto deadline = std::chrono::steady_clock::now() + pinWait();
     int syncedRounds = 0;
     bool marked = false;
+    const auto mark = [&] {
+        if (marked || state == nullptr || !state->lock.owns_lock()) return;
+        registry().retiring.emplace_back(address, end);
+        retiringRanges.fetch_add(1, std::memory_order_release);
+        marked = true;
+    };
     const auto unmark = [&] {
         if (!marked) return;
         if (!state->lock.owns_lock()) state->lock.lock();
@@ -637,15 +648,14 @@ void GuestAllocationsRequireUnpinned_nid_postfix(void* mutation, const void* poi
             }
         }
         if (!pinned) {
-            unmark();
-            if (state != nullptr && bytes != 0) state->unpinned.emplace_back(address, bytes);
+            if (state != nullptr && bytes != 0) {
+                mark();
+                state->unpinned.emplace_back(address, bytes);
+                marked = false;
+            }
             return;
         }
-        if (!marked && state != nullptr && state->lock.owns_lock()) {
-            registry().retiring.emplace_back(address, end);
-            retiringRanges.fetch_add(1, std::memory_order_release);
-            marked = true;
-        }
+        mark();
         if (std::chrono::steady_clock::now() >= deadline) PinnedFailure(address, bytes, ("waited " + std::to_string(pinWait().count()) + " ms for the lease (APS5_PIN_WAIT_MS)").c_str());
         const auto waiter = pinWaiter.load(std::memory_order_acquire);
         bool progressed = false;
@@ -1034,6 +1044,14 @@ void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std
 std::shared_ptr<const Range> GuestAllocationsLookup_nid_postfix(std::uintptr_t address, bool next) {
     std::lock_guard lock(registry().mutex);
     return lookupLocked(address, next);
+}
+
+std::shared_ptr<const Range> GuestAllocationsPinReadable_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return nullptr;
+    std::lock_guard lock(registry().mutex);
+    auto range = lookupLocked(address, false);
+    if (range == nullptr || !range->HostReadable() || bytes > range->bytes - (address - range->address) || isRetiring(*range)) return nullptr;
+    return range;
 }
 
 Lease GuestAllocationsAcquireAll_nid_postfix() {
