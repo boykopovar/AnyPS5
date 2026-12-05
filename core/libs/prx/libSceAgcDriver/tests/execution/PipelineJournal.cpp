@@ -1008,12 +1008,6 @@ void ComputeInputIdentityTests() {
     Require(cancelled, "journal replay cancellation waited for a stalled writer");
     Require(queued && !check().readable, "an unverified queued write inherited the active job's stale generation");
     Require(std::filesystem::remove(marker), "the shutdown marker was not retained");
-    constexpr std::size_t queueBytes = std::size_t{64} << 20u;
-    Require(!Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, queueBytes + 1u),
-            "the input writer accepted a job over its byte limit");
-    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
-    Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
-    Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
     Require(check().matched == 0, "an input with different push constants matched the journal");
@@ -1047,6 +1041,14 @@ void ComputeInputIdentityTests() {
     Require(check().matched == 1, "shutdown marked the replacement store incomplete");
     writeStore(true);
     Require(!check().readable && std::filesystem::exists(marker), "shutdown treated a failed input write as complete");
+    Require(std::filesystem::remove(marker), "the known-generation marker was not retained");
+    writeStore(true, false, 43u);
+    constexpr std::size_t queueBytes = std::size_t{64} << 20u;
+    Require(!Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, queueBytes + 1u),
+            "the input writer accepted a job over its byte limit");
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
+    Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
 }
 
 std::uint64_t PeakResidentBytes() {
