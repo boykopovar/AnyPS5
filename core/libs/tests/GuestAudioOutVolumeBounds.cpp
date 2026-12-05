@@ -1,10 +1,18 @@
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdlib>
 #include <stdexcept>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -95,6 +103,48 @@ void TestVolumeChannelBoundsAndRemapping() {
     const int portF32Std = sceAudioOutOpen(userId, 0, 0, 256, 48000, 7);
     Require(portF32Std > 0);
     Require(sceAudioOutSetVolume(portF32Std, 0xFF, testVolumes) == 0);
+
+    static int readHookHits = 0;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch([](std::uintptr_t, std::size_t) {
+        ++readHookHits;
+        errno = 99;
+    });
+    readHookHits = 0;
+    errno = 71;
+    Require(sceAudioOutSetVolume(portF32Std, 0x1, reinterpret_cast<int*>(static_cast<std::uintptr_t>(0x10))) == audioOutErrorInvalidPointer);
+    Require(readHookHits > 0 && errno == 71);
+
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    auto* const guarded = static_cast<char*>(VirtualAlloc(nullptr, 2 * pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(guarded != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(guarded + pageSize, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+    const long rawPageSize = sysconf(_SC_PAGESIZE);
+    Require(rawPageSize > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(rawPageSize);
+    auto* const guarded = static_cast<char*>(mmap(nullptr, 2 * pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(guarded != MAP_FAILED);
+    Require(mprotect(guarded + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+    int* const partialVol = reinterpret_cast<int*>(guarded + pageSize) - 5;
+    for (int index = 0; index < 5; ++index) {
+        partialVol[index] = 16384;
+    }
+    readHookHits = 0;
+    errno = 71;
+    Require(sceAudioOutSetVolume(portF32Std, 0x10, partialVol) == audioOutErrorInvalidPointer);
+    Require(readHookHits > 0 && errno == 71);
+    Require(sceAudioOutSetVolume(portF32Std, 0x0F, partialVol) == 0);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+#ifdef _WIN32
+    Require(VirtualFree(guarded, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(guarded, 2 * pageSize) == 0);
+#endif
     Require(sceAudioOutClose(portF32Std) == 0);
 }
 
