@@ -2191,6 +2191,51 @@ static void CheckSystemTime() {
     Require(*sceNetErrnoLoc() == 22 && errno == 71);
 }
 
+static void CheckSendErrors() {
+    constexpr int NoSignal = 0x20000;
+    char byte = 'x';
+    NetIovec vector{&byte, 1};
+    NetMsghdr message{nullptr, 0, &vector, 1, nullptr, 0, 0};
+    const int datagram = sceNetSocket("send-errors-datagram", 2, 2, 17);
+    Require(datagram >= 0);
+    Require(Failed(sceNetSend(datagram, &byte, 1, 0), 39));
+    Require(Failed(sceNetSendto(datagram, &byte, 1, 0, nullptr, 0), 39));
+    Require(Failed(sceNetSendmsg(datagram, &message, 0), 39));
+    Require(sceNetSocketClose(datagram) == 0);
+    const int listener = sceNetSocket("send-errors-listener", 2, 1, 6);
+    const int client = sceNetSocket("send-errors-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    Require(sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0 && sceNetSocketClose(accepted) == 0);
+    std::int64_t sent = 0;
+    for (int i = 0; i < 100 && sent >= 0; ++i) {
+        sent = sceNetSend(client, &byte, 1, NoSignal);
+        if (sent >= 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    Require(Failed(sent, 32));
+    Require(Failed(sceNetSendto(client, &byte, 1, NoSignal, nullptr, 0), 32));
+    Require(Failed(sceNetSendmsg(client, &message, NoSignal), 32));
+    const int reset = sceNetSocket("send-errors-reset", 2, 1, 6);
+    Require(reset >= 0 && sceNetConnect(reset, address.data(), size) == 0);
+    const int unread = sceNetAccept(listener, nullptr, nullptr);
+    Require(unread >= 0 && sceNetSend(reset, "unread", 6, NoSignal) == 6);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(sceNetSocketClose(unread) == 0);
+    sent = 0;
+    for (int i = 0; i < 100 && sent >= 0; ++i) {
+        sent = sceNetSend(reset, &byte, 1, NoSignal);
+        if (sent >= 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    Require(Failed(sent, 32));
+    Require(sceNetSocketClose(reset) == 0);
+    Require(sceNetSocketClose(client) == 0 && sceNetSocketClose(listener) == 0);
+}
+
 static void CheckUsleep() {
     Require(CaptureStdout([] { Require(sceNetUsleep(0) == 0); }).empty());
     const auto start = std::chrono::steady_clock::now();
@@ -3314,6 +3359,7 @@ int main(int argc, char** argv) {
     CheckInetPtonExParts();
     CheckInetPtonEx();
     CheckUsleep();
+    CheckSendErrors();
     CheckSystemTime();
     CheckEpollIdent();
     CheckEpollClosedStream();
