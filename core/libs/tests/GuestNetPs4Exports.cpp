@@ -340,20 +340,49 @@ void CheckSyncHostWrite() {
     }
 
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        MappedPage controlPage(true);
         std::memset(sync, 0, sizeof(*sync));
+        std::memset(controlPage.address, 0, controlPage.size);
         const auto base = reinterpret_cast<std::uintptr_t>(writablePage.address);
+        const auto controlBase = reinterpret_cast<std::uintptr_t>(controlPage.address);
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(writablePage.address, writablePage.size);
         if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(base, writablePage.size)) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(controlPage.address, controlPage.size);
+            const bool controlCovered = GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(controlBase, controlPage.size);
             bool dirty = false;
-            Require(GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            Require(!dirty);
+            if (controlCovered) {
+                bool controlDirty = false;
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(controlBase, controlPage.size, RecordWrittenRange, &controlDirty));
+                controlDirty = false;
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(controlBase, controlPage.size, RecordWrittenRange, &controlDirty));
+                Require(!controlDirty);
+            }
             dirty = false;
             Require(sceNetSyncCreate(sync, 7, "GuestNetPs4Exports") == 0);
             Require(sync->mutex != nullptr && sync->condition != nullptr && sync->signals == 7);
-            Require(GuestWriteWatch::GuestWriteWatchCollectFresh_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
             Require(dirty);
+            if (controlCovered) {
+                bool controlDirty = false;
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(controlBase, controlPage.size, RecordWrittenRange, &controlDirty));
+                Require(!controlDirty);
+            }
+            dirty = false;
             Require(sceNetSyncDestroy(sync) == 0);
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, writablePage.size, RecordWrittenRange, &dirty));
+            Require(dirty);
+            if (controlCovered) {
+                bool controlDirty = false;
+                Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(controlBase, controlPage.size, RecordWrittenRange, &controlDirty));
+                Require(!controlDirty);
+                Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(controlPage.address, controlPage.size));
+            }
+            Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(writablePage.address, writablePage.size));
         }
-        Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(writablePage.address, writablePage.size));
     }
 }
 
