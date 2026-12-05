@@ -2,6 +2,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/LibcxxIosInit.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include <algorithm>
 #include <bit>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <source_location>
 #include <stdexcept>
 #include <string>
@@ -417,11 +419,25 @@ void TestFlush() {
 
 int erased = 0;
 void* erasedStream = nullptr;
+const void* erasedVtable = nullptr;
 
 void APS5_VABI CountErase(int event, void* stream, int index) {
     Require(event == 0 && index == 7);
     ++erased;
     erasedStream = stream;
+    erasedVtable = static_cast<BasicIos*>(stream)->base.vtable;
+}
+
+void InstallErase(BasicIos& ios, void* buffer) {
+    _ZNSt3__18ios_base4initEPv_nid_postfix(&ios, buffer);
+    auto* const callbacks = static_cast<GuestLocale::LibcxxIosCallback*>(malloc_nid_postfix(sizeof(GuestLocale::LibcxxIosCallback)));
+    auto* const indexes = static_cast<int*>(malloc_nid_postfix(sizeof(int)));
+    callbacks[0] = CountErase;
+    indexes[0] = 7;
+    ios.base.callbacks = callbacks;
+    ios.base.callbackIndexes = indexes;
+    ios.base.callbackCount = 1;
+    ios.base.callbackCapacity = 1;
 }
 
 void TestDestructors() {
@@ -429,15 +445,7 @@ void TestDestructors() {
     InitBuffer(buffer);
     WideStream stream;
     InitStream(stream, &buffer);
-    _ZNSt3__18ios_base4initEPv_nid_postfix(&stream.ios, &buffer);
-    auto* const callbacks = static_cast<GuestLocale::LibcxxIosCallback*>(malloc_nid_postfix(sizeof(GuestLocale::LibcxxIosCallback)));
-    auto* const indexes = static_cast<int*>(malloc_nid_postfix(sizeof(int)));
-    callbacks[0] = CountErase;
-    indexes[0] = 7;
-    stream.ios.base.callbacks = callbacks;
-    stream.ios.base.callbackIndexes = indexes;
-    stream.ios.base.callbackCount = 1;
-    stream.ios.base.callbackCapacity = 1;
+    InstallErase(stream.ios, &buffer);
 
     WideStream before;
     std::memcpy(&before, &stream, sizeof(stream));
@@ -446,6 +454,57 @@ void TestDestructors() {
 
     _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(&stream);
     Require(erased == 1 && erasedStream == &stream.ios);
+}
+
+void TestGuestVtables() {
+    const auto& baseTable = _ZTVNSt3__18ios_baseE_nid_postfix;
+    const auto& iosTable = _ZTVNSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto& ostreamTable = _ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto& ostreamVtt = _ZTTNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto& iosType = _ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix;
+    const auto& ostreamType = _ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix;
+
+    Require(baseTable.offsetToTop == 0 && baseTable.type == iosType.base);
+    Require(iosTable.offsetToTop == 0 && iosTable.type == &iosType);
+    Require(ostreamTable.iosOffset == 0x08 && ostreamTable.primary.offsetToTop == 0);
+    Require(ostreamTable.iosVcallOffset == -0x08 && ostreamTable.secondary.offsetToTop == -0x08);
+    Require(ostreamTable.primary.type == &ostreamType && ostreamTable.secondary.type == &ostreamType);
+    Require(ostreamVtt[0] == &ostreamTable.primary.destructors &&
+            ostreamVtt[1] == &ostreamTable.secondary.destructors);
+    Require(std::strcmp(ostreamType.name, "NSt3__113basic_ostreamIcNS_11char_traitsIcEEEE") == 0 &&
+            ostreamType.flags == 0 && ostreamType.baseCount == 1 &&
+            ostreamType.bases[0].type == &iosType && ostreamType.bases[0].offsetFlags == -0x17fd);
+
+    auto initialize = [&](NarrowStream& stream) {
+        stream.vptr = static_cast<const std::intptr_t*>(ostreamVtt[0]);
+        stream.ios.base.vtable = ostreamVtt[1];
+        InstallErase(stream.ios, nullptr);
+    };
+
+    NarrowStream stream;
+    initialize(stream);
+    using ClassType = __cxxabiv1::__class_type_info;
+    const auto* const target = reinterpret_cast<const ClassType*>(&ostreamType);
+    Require(__dynamic_cast_nid_postfix(&stream.ios, reinterpret_cast<const ClassType*>(&iosType), target, -1) == &stream);
+    Require(__dynamic_cast_nid_postfix(&stream.ios, reinterpret_cast<const ClassType*>(iosType.base), target, -1) == &stream);
+    int expected = erased;
+    ostreamTable.secondary.destructors.complete(&stream.ios);
+    Require(erased == ++expected && erasedStream == &stream.ios && erasedVtable == &baseTable.destructors);
+
+    for (bool secondary : {false, true}) {
+        auto* const heapStream = std::construct_at(static_cast<NarrowStream*>(_Znwm_nid_postfix(sizeof(NarrowStream))));
+        initialize(*heapStream);
+        if (secondary) ostreamTable.secondary.destructors.deleting(&heapStream->ios);
+        else ostreamTable.primary.destructors.deleting(heapStream);
+        Require(erased == ++expected && erasedVtable == &baseTable.destructors);
+    }
+    for (const auto* table : {&baseTable, &iosTable}) {
+        auto* const heapIos = std::construct_at(static_cast<BasicIos*>(_Znwm_nid_postfix(sizeof(BasicIos))));
+        heapIos->base.vtable = &table->destructors;
+        InstallErase(*heapIos, nullptr);
+        table->destructors.deleting(heapIos);
+        Require(erased == ++expected && erasedVtable == &baseTable.destructors);
+    }
 }
 
 void TestInvalid() {
@@ -489,6 +548,7 @@ int main() {
     TestWrite();
     TestFlush();
     TestDestructors();
+    TestGuestVtables();
     TestInvalid();
     std::puts("libc++ ostream tests passed");
     return 0;

@@ -1,4 +1,5 @@
 #include "prx/libc/include/LibcxxIosInit.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
@@ -108,9 +109,11 @@ void* APS5_VABI _ZNSt3__18ios_base5imbueERKNS_6localeE_nid_postfix(void* result,
     return result;
 }
 
-void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(void* self) {
+void APS5_VABI _ZNSt3__18ios_baseD2Ev_nid_postfix(void* self) {
     auto* const ios = static_cast<IosBase*>(self);
     if (Read(&ios->locale).imp == nullptr) return;
+    const void* const addressPoint = &_ZTVNSt3__18ios_baseE_nid_postfix.destructors;
+    Write(&ios->vtable, addressPoint);
     Notify(ios, EraseEvent);
     auto base = Read(ios);
     _ZNSt3__16localeD1Ev_nid_postfix(&base.locale);
@@ -118,6 +121,28 @@ void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(void* 
     free_nid_postfix(const_cast<int*>(base.callbackIndexes));
     free_nid_postfix(base.integers);
     free_nid_postfix(base.pointers);
+}
+
+void APS5_VABI _ZNSt3__18ios_baseD1Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+}
+
+void APS5_VABI _ZNSt3__18ios_baseD0Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
+}
+
+void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+}
+
+void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+}
+
+void APS5_VABI _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED0Ev_nid_postfix(void* self) {
+    _ZNSt3__18ios_baseD2Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
 }
 
 }
