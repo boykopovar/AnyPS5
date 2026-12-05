@@ -41,6 +41,7 @@ std::atomic<void (*)(std::uintptr_t, std::size_t)> hostReadHook{nullptr};
 
 #ifdef _WIN32
 std::atomic<std::uint64_t> commitGeneration{1};
+std::atomic<std::uint64_t> commitsInFlight{0};
 std::atomic<void (*)(std::uintptr_t, std::size_t, std::uint64_t)> privateMappingObserver{nullptr};
 #endif
 std::atomic<void (*)(std::uintptr_t, std::size_t)> accessObserver{nullptr};
@@ -790,6 +791,10 @@ std::uint64_t GuestArenaCommitGeneration_nid_postfix() {
     return commitGeneration.load(std::memory_order_acquire);
 }
 
+std::uint64_t GuestArenaCommitsInFlight_nid_postfix() {
+    return commitsInFlight.load(std::memory_order_acquire);
+}
+
 void GuestArenaSetPrivateMappingObserver_nid_postfix(void (*callback)(std::uintptr_t, std::size_t, std::uint64_t)) {
     privateMappingObserver.store(callback, std::memory_order_release);
 }
@@ -811,6 +816,14 @@ void ForgetTrapsOverResidentRuns(std::uintptr_t address, std::size_t bytes) {
     const auto [begin, end] = WithResidentRuns(address, bytes);
     static_cast<void>(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(begin), static_cast<std::size_t>(end - begin)));
 }
+
+class CommitInFlight {
+public:
+    CommitInFlight() { commitsInFlight.fetch_add(1, std::memory_order_acq_rel); }
+    ~CommitInFlight() { commitsInFlight.fetch_sub(1, std::memory_order_acq_rel); }
+    CommitInFlight(const CommitInFlight&) = delete;
+    CommitInFlight& operator=(const CommitInFlight&) = delete;
+};
 
 class TrapFence {
 public:
@@ -838,6 +851,7 @@ private:
 void GuestArenaCommit_nid_postfix(void* pointer, std::size_t bytes, std::uint32_t protection, std::size_t granule) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("commit", pointer, bytes);
     const TrapFence fence(pointer, bytes);
+    const CommitInFlight inFlight;
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     const auto created = WindowsMappings::Get().Commit(pointer, bytes, protection, granule, Arena::Get().WriteWatched());
     if (const auto callback = privateMappingObserver.load(std::memory_order_acquire)) {
@@ -862,6 +876,7 @@ void GuestArenaMap_nid_postfix(void* pointer, std::size_t bytes, void* section, 
 void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("zero page mapping", pointer, bytes);
     const TrapFence fence(pointer, bytes);
+    const CommitInFlight inFlight;
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     WindowsMappings::Get().MapZero(pointer, bytes);
     if (const auto callback = privateMappingObserver.load(std::memory_order_acquire)) callback(reinterpret_cast<std::uintptr_t>(pointer), bytes, generation);
@@ -871,6 +886,7 @@ void GuestArenaMapZero_nid_postfix(void* pointer, std::size_t bytes) {
 void GuestArenaMapDirect_nid_postfix(void* pointer, std::size_t bytes, void* section, std::uint64_t offset, std::uint32_t protection) {
     if (!Arena::Get().Contains(pointer, bytes)) throw OutsideArena("direct memory mapping", pointer, bytes);
     const TrapFence fence(pointer, bytes);
+    const CommitInFlight inFlight;
     const auto generation = commitGeneration.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::vector<std::pair<std::uintptr_t, std::size_t>> created;
     std::exception_ptr failure;

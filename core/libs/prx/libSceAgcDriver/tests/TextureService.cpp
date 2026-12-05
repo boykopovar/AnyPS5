@@ -481,9 +481,60 @@ public:
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
         return true;
     }
-    std::uint64_t Collect(std::uint64_t, std::size_t) override {
+    std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
-        return generation;
+        return overlapsLocked(untracked, address, bytes) ? 0u : generation;
+    }
+    std::optional<std::array<std::uint64_t, 4>> CommittedLayout() override {
+        std::lock_guard lock(mutex);
+        if (inFlight) return std::nullopt;
+        return std::array<std::uint64_t, 4>{layout, 0u, 0u, 0u};
+    }
+    std::uint64_t CollectCommitted(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) override {
+        std::lock_guard lock(mutex);
+        ranges = committedLocked(address, bytes);
+        return ranges.empty() ? 0u : generation;
+    }
+    bool UnchangedCommitted(std::uint64_t address, std::size_t bytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t since) override {
+        std::lock_guard lock(mutex);
+        if (since == 0 || ranges.empty() || !std::ranges::equal(committedLocked(address, bytes), ranges) || overlapsLocked(pendingGpu, address, bytes)) return false;
+        for (const auto& [begin, end] : ranges) {
+            for (auto page = begin / TextureService::PageBytes; page <= (end - 1u) / TextureService::PageBytes; ++page) {
+                const auto found = stamps.find(page);
+                if (found != stamps.end() && found->second > since) return false;
+            }
+        }
+        if (std::exchange(moveAfterProof, false)) ++layout;
+        return true;
+    }
+    void MoveLayout() {
+        std::lock_guard lock(mutex);
+        ++layout;
+    }
+    void MoveAfterNextProof() {
+        std::lock_guard lock(mutex);
+        moveAfterProof = true;
+    }
+    void SetCommitInFlight(bool value) {
+        std::lock_guard lock(mutex);
+        inFlight = value;
+    }
+    void Untrack(std::uint64_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        untracked.emplace_back(address, address + bytes);
+    }
+    void Decommit(std::uint64_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        uncommitted.emplace_back(address, address + bytes);
+        ++layout;
+    }
+    void PendGpuWrite(std::uint64_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        pendingGpu.emplace_back(address, address + bytes);
+    }
+    void FinishGpuWrites() {
+        std::lock_guard lock(mutex);
+        pendingGpu.clear();
     }
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t since) override {
         std::lock_guard lock(mutex);
@@ -520,6 +571,7 @@ public:
         std::lock_guard lock(mutex);
         holes.clear();
         ++mapping;
+        ++layout;
     }
     void StallNextRead() {
         std::lock_guard lock(mutex);
@@ -548,17 +600,42 @@ private:
     bool mappedLocked(std::uint64_t address, std::size_t bytes) const {
         return std::none_of(holes.begin(), holes.end(), [&](const auto& hole) { return address < hole.second && hole.first < address + bytes; });
     }
+    static bool overlapsLocked(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, std::uint64_t address, std::size_t bytes) {
+        return std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return address < span.second && span.first < address + bytes; });
+    }
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> committedLocked(std::uint64_t address, std::size_t bytes) const {
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pieces{{address, address + bytes}};
+        for (const auto& [holeBegin, holeEnd] : uncommitted) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> next;
+            for (const auto& [begin, end] : pieces) {
+                if (holeEnd <= begin || end <= holeBegin) {
+                    next.emplace_back(begin, end);
+                    continue;
+                }
+                if (begin < holeBegin) next.emplace_back(begin, holeBegin);
+                if (holeEnd < end) next.emplace_back(holeEnd, end);
+            }
+            pieces = std::move(next);
+        }
+        return pieces;
+    }
 
     std::mutex mutex;
     std::map<std::uint64_t, std::uint64_t> stamps;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> holes;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> untracked;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncommitted;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingGpu;
     std::uint64_t generation = 1;
     std::uint64_t mapping = 1;
+    std::uint64_t layout = 1;
     std::uint64_t reads = 0;
     bool failRead = false;
     bool stallNext = false;
     bool stalled = false;
     std::condition_variable readState;
+    bool moveAfterProof = false;
+    bool inFlight = false;
 };
 
 class TestResolver final : public BindlessResolver {
@@ -601,7 +678,10 @@ public:
 #endif
         return resolution;
     }
-    bool Current(const BindlessResolution&) override { return true; }
+    bool Current(const BindlessResolution& resolution) override {
+        if (std::exchange(moveInCurrent, false)) memory.MoveLayout();
+        return std::none_of(notCurrent.begin(), notCurrent.end(), [&](std::uint32_t image) { return resolution.owner == owners[image]; });
+    }
     void ScanProducers(std::span<BindlessProducerQuery> queries) override {
         for (auto& query : queries) query.pending = producer && query.begin <= *producer && *producer < query.end;
     }
@@ -627,6 +707,8 @@ public:
     std::optional<std::uint64_t> producer;
     std::uint64_t producerSerial = 0;
     bool refuseWhilePending = false;
+    std::set<std::uint32_t> notCurrent;
+    bool moveInCurrent = false;
 
 private:
     const Images& images;
@@ -1338,6 +1420,90 @@ void descriptorReuseTests(const Device& device) {
             Abi::SlotGeneration(current->slot) != Abi::SlotGeneration(old->slot),
             "admission did not reuse the completed descriptor slot with a new generation");
     recorder.Sync();
+}
+
+void committedTests(const Device& device) {
+    using Reason = AgcDriver::Graphics::BindlessStaleReason;
+    constexpr std::uint32_t Entries = 8u;
+    constexpr auto Page = TextureService::PageBytes;
+    Fixture fixture(device);
+    auto& memory = *fixture.memory;
+    auto& resolver = *fixture.resolver;
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    memory.Untrack(resolver.Surface(0u), Entries * Page);
+    memory.Decommit(resolver.Surface(0u), Page);
+    memory.Decommit(resolver.Surface(1u) + Page / 2u, Page / 2u);
+    memory.Touch(resolver.Surface(2u), 64u);
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Entries))};
+    service.Serve(served, recorder);
+    recorder.Sync();
+    struct Frame {
+        std::array<std::uint64_t, static_cast<std::size_t>(Reason::Count)> stale{};
+        std::uint64_t provable = 0;
+        std::uint64_t revalidated = 0;
+        std::uint64_t prepares = 0;
+    };
+    const auto present = [&] {
+        const auto before = service.Totals();
+        const auto prepares = resolver.prepares.load();
+        Advance(recorder);
+        Present(service, recorder);
+        const auto after = service.Totals();
+        Frame frame;
+        for (std::size_t reason = 0; reason < frame.stale.size(); ++reason) frame.stale[reason] = after.staleReasons[reason] - before.staleReasons[reason];
+        frame.provable = after.provable - before.provable;
+        frame.revalidated = after.revalidated - before.revalidated;
+        frame.prepares = resolver.prepares.load() - prepares;
+        return frame;
+    };
+    const auto expect = [](const Frame& frame, Reason reason, std::uint64_t count, std::uint64_t provable, const std::string& what) {
+        for (std::size_t index = 0; index < frame.stale.size(); ++index) {
+            const auto want = index == static_cast<std::size_t>(Reason::Untracked) ? 1u : 0u;
+            const auto expected = index == static_cast<std::size_t>(reason) ? want + count : want;
+            Require(frame.stale[index] == expected, what + ": stale reason " + std::to_string(index) + " counted " + std::to_string(frame.stale[index]) + ", expected " + std::to_string(expected));
+        }
+        Require(frame.revalidated == Entries && frame.provable == provable, what + ": " + std::to_string(frame.provable) + " of " + std::to_string(frame.revalidated) + " entries had provable coverage, expected " + std::to_string(provable) + " of " + std::to_string(Entries));
+        Require(frame.prepares == count + 1u, what + ": " + std::to_string(frame.prepares) + " entries were prepared again, expected " + std::to_string(count + 1u));
+    };
+    expect(present(), Reason::Changed, 0u, Entries - 1u, "an unchanged committed subset, with a write before the proof");
+    memory.Touch(resolver.Surface(3u), 64u);
+    expect(present(), Reason::CommittedChanged, 1u, Entries - 1u, "a write over a committed range after the proof");
+    expect(present(), Reason::Changed, 0u, Entries - 1u, "the entry refreshed after a write");
+    memory.Touch(resolver.Surface(3u) + 128u, 64u);
+    memory.Touch(resolver.Surface(5u), 64u);
+    expect(present(), Reason::CommittedChanged, 2u, Entries - 1u, "writes after a refreshed proof");
+    memory.Decommit(resolver.Surface(4u), Page / 4u);
+    expect(present(), Reason::LayoutMoved, Entries - 1u, Entries - 1u, "a new committed hole");
+    expect(present(), Reason::Changed, 0u, Entries - 1u, "the proofs taken over the new committed layout");
+    memory.Remap();
+    expect(present(), Reason::LayoutMoved, Entries - 1u, Entries - 1u, "a remap");
+    resolver.notCurrent = {5u};
+    expect(present(), Reason::NotCurrent, 1u, Entries - 1u, "a released texture or a write through an alias that Current sees");
+    resolver.notCurrent.clear();
+    expect(present(), Reason::Changed, 0u, Entries - 1u, "the entry after Current holds again");
+    memory.PendGpuWrite(resolver.Surface(6u), 64u);
+    expect(present(), Reason::CommittedChanged, 1u, Entries - 1u, "a pending GPU write over a committed range");
+    memory.FinishGpuWrites();
+    expect(present(), Reason::Changed, 0u, Entries - 1u, "the entry after its GPU write completed");
+    memory.MoveAfterNextProof();
+    expect(present(), Reason::LayoutMoved, Entries - 1u, Entries - 1u, "a commit that lands after the range enumeration and the write checks of a proof");
+    expect(present(), Reason::Changed, 0u, Entries - 1u, "the proofs taken after that commit");
+    resolver.moveInCurrent = true;
+    expect(present(), Reason::LayoutMoved, Entries - 1u, Entries - 1u, "a commit that lands while Current checks a proven entry");
+    expect(present(), Reason::Changed, 0u, Entries - 1u, "the proofs taken after a commit during Current");
+    memory.SetCommitInFlight(true);
+    expect(present(), Reason::LayoutMoved, Entries - 1u, Entries - 1u, "a commit in flight during the proof");
+    memory.SetCommitInFlight(false);
+    expect(present(), Reason::Untracked, Entries - 1u, 0u, "entries prepared while a commit was in flight, which have no proof");
+    expect(present(), Reason::Changed, 0u, Entries - 1u, "the proofs taken once no commit is in flight");
+    const auto line = service.TakeFrameLine(0u);
+    Require(line.find("; stale by reason: changed ") != std::string::npos && line.find("; provable coverage ") != std::string::npos, "the frame line does not split the stale entries by reason: " + line);
+    std::cout << "committed-range proof: unchanged subsets kept, writes, holes, remaps, Current, pending GPU writes and commits during or in flight across the proof refreshed\n";
 }
 
 void budgetTests(const Device& device) {
@@ -2135,6 +2301,10 @@ int main(int argc, char** argv) {
         }
         if (mode == "--pending-producer") {
             pendingProducerTests(*device);
+            return 0;
+        }
+        if (mode == "--committed") {
+            committedTests(*device);
             return 0;
         }
         serviceTests(*device);

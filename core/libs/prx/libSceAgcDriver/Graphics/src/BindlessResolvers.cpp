@@ -4,12 +4,15 @@
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "Optimization/DescriptorBindingBuilder.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #include "BindlessImageAbi.hpp"
@@ -90,6 +93,27 @@ std::uint64_t GuestBindlessMemory::MappingSerial() {
 
 bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
     return GuestMemory::Accessible(reinterpret_cast<const void*>(address), bytes) || !GuestMemory::CommittedRanges(address, bytes).empty();
+}
+
+std::optional<std::array<std::uint64_t, 4>> GuestBindlessMemory::CommittedLayout() {
+#ifdef _WIN32
+    const auto commits = GuestArena::GuestArenaCommitGeneration_nid_postfix();
+    if (GuestArena::GuestArenaCommitsInFlight_nid_postfix() != 0) return std::nullopt;
+#else
+    const std::uint64_t commits = 0;
+#endif
+    return std::array<std::uint64_t, 4>{GuestMemory::UnwatchSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), commits, GuestMemory::ForgetSerial()};
+}
+
+std::uint64_t GuestBindlessMemory::CollectCommitted(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    return GuestMemory::CollectCommittedWrites(address, bytes, ranges);
+}
+
+bool GuestBindlessMemory::UnchangedCommitted(std::uint64_t address, std::size_t bytes, std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::uint64_t generation) {
+    if (generation == 0 || ranges.empty()) return false;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> current;
+    if (GuestMemory::CollectCommittedWrites(address, bytes, current) == 0 || !std::ranges::equal(current, ranges)) return false;
+    return !Recorder::SnapshotWriteOverlaps(address, bytes) && GuestMemory::UnchangedCommittedSince(ranges, generation);
 }
 
 DriverBindlessResolver::DriverBindlessResolver(const Context& context, InterfaceLookup lookup) : context(context), lookup(lookup != nullptr ? std::move(lookup) : InterfaceLookup(&ShaderRecompiler::ResourceMaterializer::FindBindlessInterface)) {
