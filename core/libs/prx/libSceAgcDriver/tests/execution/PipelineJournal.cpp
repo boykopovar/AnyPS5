@@ -162,7 +162,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
           bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
-          bool retryStageInputs = false) {
+          bool retryStageInputs = false, bool expectDeferredInputs = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -242,6 +242,11 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     const auto capture = invocation.Capture(runtime);
     auto pixelResult = invocation.Materialize(*capture);
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
+    if (expectDeferredInputs) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        Require(!ReadPipelineInputs(PipelineInputsPath()).present, "a stage-only write used space before its graphics recipe");
+    }
     if (retryStageInputs) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
@@ -980,7 +985,7 @@ int main(int argc, char** argv) {
                 const auto code = Program(red);
                 const auto color = DecodeTarget(target);
                 for (std::uint32_t input = 0; input < 3; ++input) {
-                    Draw(*device, color, code, false, true, input);
+                    Draw(*device, color, code, false, true, input, false, false, input == 0);
                     FlushPipelineInputs();
                 }
                 const auto limited = ReadPipelineInputs(PipelineInputsPath());
