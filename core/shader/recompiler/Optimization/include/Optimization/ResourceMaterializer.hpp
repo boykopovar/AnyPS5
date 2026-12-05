@@ -53,6 +53,10 @@ struct ImageTableReuseCounts {
     std::uint64_t columns = 0;
     std::uint64_t resolutions = 0;
     std::uint64_t resolutionsShared = 0;
+    std::uint64_t decodes = 0;
+    std::uint64_t decodesShared = 0;
+    std::uint64_t columnHits = 0;
+    std::uint64_t columnInsertions = 0;
 };
 
 struct RuntimeImageModeMatch {
@@ -78,6 +82,7 @@ public:
     void ApplyStaticInterface(IrProgram& program, bool nativeSampleOffsets = true) const;
     static std::vector<ImageResource> RuntimeImageModes(const ImageResource& image);
     static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
+    static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool gcn);
     static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
     static void PrepareImageModes(ShaderInfo& info);
     static std::uint32_t StorageReadImage(const ShaderInfo& info, std::uint32_t sampled);
