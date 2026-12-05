@@ -62,7 +62,7 @@ int APS5_VABI sceGameLiveStreamingScreenTerminate(void);
 int APS5_VABI sceGameLiveStreamingScreenCloseSeparateMode(void);
 int APS5_VABI sceGameLiveStreamingScreenConfigureSeparateMode(void);
 int APS5_VABI sceGameLiveStreamingScreenOpenSeparateMode(void);
-int APS5_VABI sceGameLiveStreamingScreenSetMode(void);
+int APS5_VABI sceGameLiveStreamingScreenSetMode(int mode);
 int APS5_VABI sceGameLiveStreamingPermitLiveStreaming(bool permit);
 int APS5_VABI sceGameLiveStreamingSetMaxBitrate(std::uint32_t bitrate);
 int APS5_VABI sceGameLiveStreamingGetCurrentStatus(GameLiveStreamingStatus* status);
