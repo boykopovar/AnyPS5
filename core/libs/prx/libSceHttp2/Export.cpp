@@ -247,6 +247,12 @@ int APS5_VABI sceHttp2DeleteTemplate(int tmpl_id) {
 }
 
 int APS5_VABI sceHttp2GetAllResponseHeaders(int req_id, char** header, size_t* header_size) {
+    {
+        std::lock_guard lock(g_handlesMutex);
+        const auto* handle = FindHandle(req_id, Http2Kind::Request);
+        if (!handle) return ERROR_INVALID_ID;
+        if (!handle->transport) return ERROR_NOT_CONNECTED;
+    }
     const auto request = Transport(req_id, false);
     return request ? request->Headers(header, header_size) : ERROR_INVALID_ID;
 }
@@ -381,6 +387,8 @@ int APS5_VABI sceHttp2SetStripGZIPHeadersEnabled(int id, int enable) {
     {
         std::lock_guard lock(g_handlesMutex);
         if (FindHandle(id, Http2Kind::Context)) return ERROR_INVALID_ID;
+        const auto* request = FindHandle(id, Http2Kind::Request);
+        if (request && request->transport) return 0;
     }
     return Update(id, __func__, [&](auto& settings) { settings.stripGzipHeaders = enable != 0; });
 }
@@ -643,14 +651,18 @@ int APS5_VABI sceHttp2SetAuthInfoCallback(int id, Http2AuthInfoCallback cb_func,
     }, true);
 }
 
-int APS5_VABI sceHttp2SetCookieRecvCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceHttp2SetCookieRecvCallback(int id, Http2CookieRecvCallback cb_func, void* user_arg) {
+    return Update(id, __func__, [&](auto& settings) {
+        settings.cookieRecvCallback = cb_func;
+        settings.cookieRecvArgument = user_arg;
+    }, true);
 }
 
-int APS5_VABI sceHttp2SetCookieSendCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceHttp2SetCookieSendCallback(int id, Http2CookieSendCallback cb_func, void* user_arg) {
+    return Update(id, __func__, [&](auto& settings) {
+        settings.cookieSendCallback = cb_func;
+        settings.cookieSendArgument = user_arg;
+    }, true);
 }
 
 int APS5_VABI sceHttp2SetPreSendCallback(int id, void* cb_func, void* user_arg) {
@@ -681,4 +693,8 @@ extern "C" void Http2SetCheckHook_nid_no_patch(Http2::CheckHook hook) {
 
 extern "C" void Http2SetWriteHook_nid_no_patch(Http2::WriteHook hook) {
     Http2::WriteHookSlot().store(hook, std::memory_order_release);
+}
+
+extern "C" void Http2SetReadHook_nid_no_patch(Http2::ReadHook hook) {
+    Http2::ReadHookSlot().store(hook, std::memory_order_release);
 }
