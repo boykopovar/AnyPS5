@@ -287,11 +287,11 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         auto entered = std::make_shared<std::promise<void>>();
         auto started = entered->get_future();
         std::promise<void> release;
-        Require(RunOnPipelineJournalWriter([entered, released = release.get_future().share()](const SetPipelineInputGeneration&) {
+        Require(RunOnPipelineJournalWriter([entered = std::move(entered), released = release.get_future().share()](const SetPipelineInputGeneration&) {
             entered->set_value();
             released.wait();
         }, 0), "could not pause the journal writer");
-        started.wait();
+        started.get();
         constexpr std::size_t queueBytes = std::size_t{64} << 20u;
         constexpr std::size_t reserve = std::size_t{1} << 20u;
         Require(RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, queueBytes - reserve), "could not reserve the input queue");
@@ -1024,6 +1024,13 @@ void ComputeInputIdentityTests() {
     writeStore(true);
     writeMark("shutdown timed out\ngeneration incomplete\n");
     Require(!check().readable, "an unreadable marker was accepted as complete");
+    Require(Inputs::MarkPipelineInputsIncomplete(inputsPath, 2u, staleGeneration), "could not replace the unreadable marker");
+    {
+        std::ifstream saved(marker);
+        std::string line;
+        Require(std::getline(saved, line) && line.starts_with("2 input writes"), "publication did not replace the unreadable marker");
+        Require(std::getline(saved, line) && line == "unknown generation", "the replacement lost the unresolved generation");
+    }
     Require(std::filesystem::remove(marker), "the input store marker fixture could not be removed");
     std::promise<void> release;
     std::promise<void> active;
@@ -1109,6 +1116,21 @@ void ComputeInputIdentityTests() {
     Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
     Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
     Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
+
+    std::promise<void> releaseMismatched;
+    auto activeMismatched = std::make_shared<std::promise<void>>();
+    auto startedMismatched = activeMismatched->get_future();
+    Require(Inputs::RunOnPipelineJournalWriter([active = std::move(activeMismatched), wait = releaseMismatched.get_future().share()](const Inputs::SetPipelineInputGeneration&) {
+        active->set_value();
+        wait.wait();
+    }, 1u), "could not pause the journal writer before mismatching the device");
+    startedMismatched.get();
+    const bool mismatched = !Inputs::StartPipelineJournalReplay({}, header.back() ^ 1u, {});
+    auto flush = std::async(std::launch::async, [] { Inputs::FlushPipelineJournal(); });
+    const bool completedWhilePaused = flush.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+    releaseMismatched.set_value();
+    flush.get();
+    Require(mismatched && !completedWhilePaused, "flushing skipped an accepted callback after a device mismatch");
 }
 
 std::string ReadFileBytes(const std::filesystem::path& path) {
