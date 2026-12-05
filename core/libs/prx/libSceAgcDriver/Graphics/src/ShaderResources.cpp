@@ -1636,7 +1636,8 @@ struct StorageTextureCache {
     std::atomic<std::uint64_t> allRecentAtPresent{0};
     std::atomic<std::uint64_t> reclaimScans{0};
     std::uint64_t hold = 0;
-    std::unordered_set<StorageKey, StorageKeyHash> holdKeys;
+    std::optional<StorageKey> firstHoldKey;
+    std::unordered_set<StorageKey, StorageKeyHash> otherHoldKeys;
     std::size_t peak = 0;
     std::uint64_t peakPresent = 0;
     StalledStretch stalled;
@@ -1655,13 +1656,18 @@ void touchStorageHold(StorageTextureCache& cache, CachedStorageTexture& entry) {
     const auto hold = GuestMemory::GpuHoldSerial();
     if (hold != cache.hold) {
         cache.hold = hold;
-        cache.holdKeys.clear();
+        cache.firstHoldKey.reset();
+        cache.otherHoldKeys.clear();
     }
     if (entry.lastHold == hold) return;
     entry.lastHold = hold;
-    if (!cache.holdKeys.insert(entry.key).second) return;
+    if (!cache.firstHoldKey) {
+        cache.firstHoldKey = entry.key;
+    } else if (*cache.firstHoldKey == entry.key || !cache.otherHoldKeys.insert(entry.key).second) {
+        return;
+    }
     decayStoragePeak(cache, Recorder::Presents());
-    cache.peak = std::max(cache.peak, cache.holdKeys.size());
+    cache.peak = std::max(cache.peak, cache.otherHoldKeys.size() + 1u);
 }
 
 std::size_t storageAllocationLimit(const Context& context) {
