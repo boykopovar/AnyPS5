@@ -1108,7 +1108,8 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_post
         try {
             return fclose_nid_postfix(state.file);
         } catch (...) {
-            if (FileStreamOperation_nid_no_patch(state.file).Open()) {
+            const FileStreamOperation_nid_no_patch operation(state.file);
+            if (operation.Open()) {
                 const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
                 FileStream* current = nullptr;
                 if (access.Open() && GuestCopyIn_nid_no_patch(&current, &buffer->file, sizeof(current)) && current == nullptr)
