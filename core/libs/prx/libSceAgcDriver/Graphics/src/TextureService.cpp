@@ -1336,7 +1336,15 @@ void TextureService::Revalidate(Recorder& recorder) {
     }
     lock.unlock();
     const auto collectStarted = std::chrono::steady_clock::now();
-    for (const auto& [begin, end] : merged) memory->CollectForPresent(begin, static_cast<std::size_t>(end - begin));
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncollected;
+    for (const auto& [begin, end] : merged) {
+        if (memory->CollectForPresent(begin, static_cast<std::size_t>(end - begin))) continue;
+        const auto first = std::lower_bound(ranges.begin(), ranges.end(), std::pair{begin, std::uint64_t{0}});
+        for (auto range = first; range != ranges.end() && range->first < end; ++range) {
+            if (!memory->CollectForPresent(range->first, static_cast<std::size_t>(range->second - range->first)))
+                uncollected.push_back(*range);
+        }
+    }
     const auto collectNanoseconds = Elapsed(collectStarted);
     lock.lock();
     totals.revalidateCollectNanoseconds += collectNanoseconds;
@@ -1345,7 +1353,10 @@ void TextureService::Revalidate(Recorder& recorder) {
     for (const auto& [key, entry] : entries) {
         if (entry.resolution.owner == nullptr) continue;
         ++totals.revalidated;
-        const bool unchanged = entry.resolution.bytes == 0 || memory->Unchanged(entry.resolution.address, static_cast<std::size_t>(entry.resolution.bytes), entry.resolution.generation);
+        const auto begin = entry.resolution.address;
+        const auto bytes = entry.resolution.bytes;
+        const bool covered = !std::binary_search(uncollected.begin(), uncollected.end(), std::pair{begin, begin + bytes});
+        const bool unchanged = bytes == 0u || (covered && memory->Unchanged(begin, static_cast<std::size_t>(bytes), entry.resolution.generation));
         if (unchanged && resolver->Current(entry.resolution)) continue;
         stale.push_back(key);
     }

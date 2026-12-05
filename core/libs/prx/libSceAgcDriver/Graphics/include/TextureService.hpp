@@ -88,7 +88,7 @@ public:
     virtual ~BindlessMemory() = default;
     virtual bool Read(std::uint64_t address, std::span<std::uint32_t> words) = 0;
     virtual std::uint64_t Collect(std::uint64_t address, std::size_t bytes) = 0;
-    virtual void CollectForPresent(std::uint64_t address, std::size_t bytes) { Collect(address, bytes); }
+    virtual bool CollectForPresent(std::uint64_t address, std::size_t bytes) { return Collect(address, bytes) != 0u; }
     virtual bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) = 0;
     virtual std::uint64_t MappingSerial() = 0;
     virtual bool Mapped(std::uint64_t address, std::size_t bytes) = 0;

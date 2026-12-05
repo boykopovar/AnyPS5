@@ -483,6 +483,18 @@ public:
         std::lock_guard lock(mutex);
         return generation;
     }
+    bool CollectForPresent(std::uint64_t address, std::size_t bytes) override {
+        if (rejectedPresentSpan != 0u && bytes > rejectedPresentSpan) {
+            ++rejectedPresentCollections;
+            return false;
+        }
+        if (rejectedPresentSpan != 0u) ++retriedPresentCollections;
+        return Collect(address, bytes) != 0u;
+    }
+    std::size_t rejectedPresentSpan = 0u;
+    std::size_t rejectedPresentCollections = 0u;
+    std::size_t retriedPresentCollections = 0u;
+
     bool Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t since) override {
         std::lock_guard lock(mutex);
         if (since == 0) return false;
@@ -763,6 +775,11 @@ void serviceTests(const Device& device) {
     recorder.Submit();
     recorder.Sync();
     Require(fixture.Check("primed table", all) == 0u, "the primed table read wrong texels");
+    fixture.memory->rejectedPresentSpan = TextureService::PageBytes;
+    service.Revalidate(recorder);
+    Require(fixture.memory->rejectedPresentCollections != 0u && fixture.memory->retriedPresentCollections > 1u,
+            "a failed merged present collection did not retry its individual texture ranges");
+    fixture.memory->rejectedPresentSpan = 0u;
     Present(service, recorder);
     Require(service.PresentSerial(recorder) == 0u, "an idle present created another bindless miss ring");
     Require(service.Totals().misses == 0u, "a fully primed table missed");
