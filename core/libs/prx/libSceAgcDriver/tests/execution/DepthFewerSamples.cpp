@@ -5,8 +5,15 @@
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "VulkanTestDevice.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -51,8 +58,12 @@ alignas(256) std::array<float, Width * Height> DepthCopyTarget{};
 alignas(256) constexpr std::array<std::uint32_t, 4> EmptyRecord{0, 1, 0, 0};
 constexpr std::size_t PlaneBytes = 65536;
 std::array<std::byte, PlaneBytes * 3> PlaneStorage{};
-std::byte* const DepthMemory = reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(PlaneStorage.data()) + PlaneBytes - 1) & ~(PlaneBytes - 1));
-std::byte* const StencilMemory = DepthMemory + PlaneBytes;
+std::byte* DepthMemory = reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(PlaneStorage.data()) + PlaneBytes - 1) & ~(PlaneBytes - 1));
+std::byte* StencilMemory = DepthMemory + PlaneBytes;
+
+void ClearPlanes() {
+    std::fill(DepthMemory, DepthMemory + PlaneBytes * 2, std::byte{0});
+}
 
 struct Header {
     Shader shader{};
@@ -189,7 +200,7 @@ void StoredSamplesFollowLeadingCoverage(std::uint32_t locations, const std::stri
     std::array<std::size_t, 2> drawn{};
     for (std::uint32_t sample = 0; sample < 2; ++sample) {
         const auto [x, y] = Location(locations, sample);
-        std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+        ClearPlanes();
         CopyTarget.fill(Untouched);
         std::vector<std::uint32_t> commands;
         AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = BaseStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations});
@@ -309,7 +320,7 @@ std::uint8_t Unorm(float value) {
 }
 
 void CoverFollowsAnchoredStencil(std::uint32_t locations, const std::string& what) {
-    std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+    ClearPlanes();
     {
         std::vector<std::uint32_t> commands;
         AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = BaseStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations});
@@ -392,7 +403,7 @@ void ReusedTwinFollowsEachSource(std::uint32_t locations, const std::string& wha
     constexpr std::array<std::uint32_t, 2> masks{0x3u, 0xcu};
     const AnchorTarget target{PlainColor, Rgba8Blended, FourFragments, nullptr, nullptr, "a four-sample color target"};
     const auto registers = TargetRegisters(target);
-    std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+    ClearPlanes();
     std::vector<std::uint32_t> commands;
     AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .pixel = ConstantCode[Black].data(), .extra = registers});
     for (std::size_t draw = 0; draw < stencils.size(); ++draw) {
@@ -540,7 +551,7 @@ void StencilWritingColorCollapses(std::uint32_t locations, const std::string& wh
     for (const auto& target : targets) {
         for (const auto& write : StencilWrites) {
             const auto label = what + ", " + target.what + ", " + write.what;
-            std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+            ClearPlanes();
             StoredStencil before{};
             StoredStencil after{};
             for (std::size_t index = 0; index < before.size(); ++index) {
@@ -618,7 +629,7 @@ bool Refusal(const std::exception& error) {
 }
 
 void MemoryWritingPixelShaderRefusedThenShutdown() {
-    std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+    ClearPlanes();
     std::vector<std::uint32_t> commands;
     AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = DrawnStencil | 0xff00u | 0xff0000u, .shiftX = TestShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = 0xa66acc44u, .pixel = StorePixelCode.data(), .shaderControl = 0xc00});
     Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
@@ -656,8 +667,17 @@ int main(int argc, char** argv) {
         AgcDriverResolveShaderAbi_nid_postfix(&StorePixelHeader.shader, pixelContext, {});
         const bool stencilWriting = argc == 2 && std::string_view(argv[1]) == "--stencil-writing-color";
         if (stencilWriting) {
+#ifdef _WIN32
+            Require(GuestArena::GuestArenaAvailable_nid_postfix() && GuestArena::GuestArenaWriteWatched_nid_postfix(), "the stencil-writing color test needs the guest arena reserved with page write watching");
+            DepthMemory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(PlaneBytes * 2, PlaneBytes));
+            Require(DepthMemory != nullptr, "the stencil-writing color test cannot allocate the depth and stencil planes in the guest arena");
+            GuestArena::GuestArenaCommit_nid_postfix(DepthMemory, PlaneBytes * 2, PAGE_READWRITE, PlaneBytes * 2);
+            StencilMemory = DepthMemory + PlaneBytes;
+#else
             Require(GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix(), std::string("the stencil-writing color test needs the guest write watch: ") + GuestWriteWatch::GuestWriteWatchUnavailableReason_nid_postfix());
             GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(DepthMemory, PlaneBytes * 2);
+#endif
+            Require(AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uintptr_t>(DepthMemory), PlaneBytes * 2), "the depth and stencil planes of the stencil-writing color test are not write-watched");
             GuestAllocations::Mutation mutation;
             mutation.Add(DepthMemory, PlaneBytes * 2, true, true, true);
         }
