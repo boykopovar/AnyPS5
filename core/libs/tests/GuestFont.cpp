@@ -1387,6 +1387,31 @@ int main() {
     Require(sceFontWritingInit(&writing, string, characters) == SCE_FONT_OK);
     Require(sceFontWritingRefersRenderStep(&writing) != nullptr);
     Require(sceFontWritingRefersRenderStep(&writing) != nullptr);
+    auto* const unmappedLetterStep = reinterpret_cast<const FontWritingLetterStep**>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(sceFontWritingRefersRenderStepCharacter(&writing, unmappedLetterStep) == nullptr && errno == 71);
+#ifdef _WIN32
+    SYSTEM_INFO fontSysInfo{};
+    GetSystemInfo(&fontSysInfo);
+    const std::size_t fontPageSize = fontSysInfo.dwPageSize;
+    void* const readOnlyLetterPage = VirtualAlloc(nullptr, fontPageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(readOnlyLetterPage != nullptr);
+    DWORD fontOldProtect = 0;
+    Require(VirtualProtect(readOnlyLetterPage, fontPageSize, PAGE_READONLY, &fontOldProtect) != 0);
+#else
+    const long fontRawPageSize = sysconf(_SC_PAGESIZE);
+    Require(fontRawPageSize > 0);
+    const std::size_t fontPageSize = static_cast<std::size_t>(fontRawPageSize);
+    void* const readOnlyLetterPage = mmap(nullptr, fontPageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(readOnlyLetterPage != MAP_FAILED);
+#endif
+    errno = 71;
+    Require(sceFontWritingRefersRenderStepCharacter(&writing, static_cast<const FontWritingLetterStep**>(readOnlyLetterPage)) == nullptr && errno == 71);
+#ifdef _WIN32
+    Require(VirtualFree(readOnlyLetterPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(readOnlyLetterPage, fontPageSize) == 0);
+#endif
     Require(sceFontWritingRefersRenderStepCharacter(&writing, &out.letter) == characters + 1 && out.letter == retainedLetter && out.guard == guard);
     Require(sceFontWritingRefersRenderStepCharacter(&writing, &out.letter) == nullptr && out.letter == nullptr);
     Require(sceFontDestroyString(&string) == SCE_FONT_OK);
