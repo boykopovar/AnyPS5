@@ -1211,7 +1211,7 @@ void CompileOnlyReplayTests() {
     const auto release = releaseInput.get_future().share();
     std::promise<void> inputEntered;
     const auto entered = inputEntered.get_future();
-    Require(AgcDriver::Graphics::RunOnPipelineJournalWriter([&inputEntered, release] {
+    Require(AgcDriver::Graphics::RunOnPipelineJournalWriter([&inputEntered, release](const AgcDriver::Graphics::SetPipelineInputGeneration&) {
         inputEntered.set_value();
         release.wait();
     }, 1), "the journal rejected a test input");
