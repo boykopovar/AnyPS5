@@ -20,6 +20,7 @@
 #include <stdexcept>
 #include <functional>
 #include <utility>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -1056,6 +1057,7 @@ struct MeshOutputBudget {
 [[nodiscard]] MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, const MeshTargetLimits& limits, const MeshOutputUse& use);
 
 [[nodiscard]] RecompileResult Recompile(const RecompileRequest& request);
+[[nodiscard]] std::string SpecializationConstantName(std::uint32_t id);
 
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);
@@ -1075,6 +1077,15 @@ struct ResourcePlanInterval {
     std::uint64_t evictions = 0;
 };
 [[nodiscard]] ResourcePlanInterval TakeResourcePlanInterval();
+struct SpecializedWordsCounters {
+    std::uint64_t rebuilt = 0;
+    std::uint64_t reloaded = 0;
+    std::uint64_t reloadedBytes = 0;
+    std::uint64_t reloadedPending = 0;
+    std::uint64_t diskMisses = 0;
+    std::uint64_t mismatches = 0;
+};
+[[nodiscard]] SpecializedWordsCounters SpecializedWordsTotals();
 void SetResourcePlanReportHook(std::function<void()> hook);
 
 // Debug aid (see DebugProbe in Translation/TranslationContext.hpp): the APS5_PROBE register probe is

@@ -5,6 +5,7 @@
 #include "CacheKey.hpp"
 #include "ShaderCachePack.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "SpirvBackend/src/SpirvInstructionOperands.hpp"
 #include "ThreadOwned.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #ifdef _WIN32
@@ -36,6 +37,7 @@
 #include <deque>
 #include <fstream>
 #include <limits>
+#include <map>
 #include <mutex>
 #include <optional>
 #include <string>
@@ -1482,13 +1484,13 @@ constexpr std::string_view NeutralSwitches[] = {
     "APS5_NO_PERF_DOM_INTERSECTION",
     "APS5_NO_PERF_ITERATION_SELECTION",
     "APS5_NO_PERF_LAYOUT_PAIR",
-    "APS5_NO_BUFFER_SUBSTITUTES",
     "APS5_NO_RESULT_MEMO",
     "APS5_NO_SPECIALIZED_CACHE",
     "APS5_NO_TABLE_RESOLUTION_REUSE",
     "APS5_NO_TABLE_SNAPSHOT_REUSE",
     "APS5_RESOURCE_PLAN_MB",
     "APS5_RESULT_MEMO_MB",
+    "APS5_TRACE_SPECIALIZATION_VARIANTS",
 };
 
 const std::vector<std::byte>& switchKey() {
@@ -1590,7 +1592,19 @@ public:
         enqueue({std::move(key), nullptr, std::move(plan)});
     }
 
-    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+    bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending) {
+        if (pending != nullptr) *pending = false;
+        std::shared_ptr<const std::vector<std::uint32_t>> queued;
+        {
+            std::lock_guard lock(mutex);
+            if (const auto found = pendingWords.find(key); found != pendingWords.end()) queued = found->second;
+        }
+        if (queued != nullptr) {
+            words = *queued;
+            specializedHits.fetch_add(1, std::memory_order_relaxed);
+            if (pending != nullptr) *pending = true;
+            return true;
+        }
         return load(key, [&](std::span<const std::byte> file, std::shared_ptr<const void>) {
             std::span<const std::byte> payload;
             const auto status = unwrapEntry(file, key, payload);
@@ -1603,7 +1617,7 @@ public:
     }
 
     void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
-        enqueue({std::move(key), nullptr, nullptr, std::move(words)});
+        enqueue({std::move(key), nullptr, nullptr, std::make_shared<const std::vector<std::uint32_t>>(std::move(words))});
     }
 
     std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, const CompiledVariant& variant) {
@@ -1620,7 +1634,6 @@ public:
         ReleaseMapped(persisted->artifact.spirv);
         persisted->layout = variant.layout;
         persisted->artifact.variantId = variant.artifact.variantId;
-        persisted->substitutes = variant.substitutes;
         return persisted;
     }
 
@@ -1716,7 +1729,7 @@ private:
         std::vector<std::byte> key;
         std::shared_ptr<const CompiledVariant> variant;
         std::shared_ptr<const IrResourcePlan> plan;
-        std::vector<std::uint32_t> words;
+        std::shared_ptr<const std::vector<std::uint32_t>> words;
     };
 
     bool loadPrebuilt(std::span<const std::byte> key, CompiledVariant& variant) {
@@ -1810,6 +1823,8 @@ private:
     }
 
     void enqueue(Job job) {
+        std::vector<std::byte> indexKey;
+        if (job.words != nullptr) indexKey = job.key;
         {
             std::unique_lock lock(mutex);
             if (stopping) {
@@ -1818,6 +1833,7 @@ private:
                 return;
             }
             jobs.push_back(std::move(job));
+            if (jobs.back().words != nullptr) pendingWords.insert_or_assign(std::move(indexKey), jobs.back().words);
         }
         wake.notify_one();
     }
@@ -1834,6 +1850,11 @@ private:
                 writing = true;
                 lock.unlock();
                 write(job);
+                lock.lock();
+                if (job.words != nullptr) {
+                    if (const auto found = pendingWords.find(job.key); found != pendingWords.end() && found->second == job.words) pendingWords.erase(found);
+                }
+                lock.unlock();
                 job = {};
                 lock.lock();
                 writing = false;
@@ -1848,9 +1869,9 @@ private:
     }
 
     void write(const Job& job) {
-        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : !job.words.empty() ? wrapEntry(job.key, std::as_bytes(std::span(job.words))) : EncodeEntry(job.key, *job.variant);
+        const auto file = job.plan != nullptr ? EncodePlanEntry(job.key, *job.plan) : job.words != nullptr ? wrapEntry(job.key, std::as_bytes(std::span(*job.words))) : EncodeEntry(job.key, *job.variant);
         if (!file.empty() && WriteFileAtomically(directory / EntryName(job.key), file)) {
-            (job.plan != nullptr ? planWrites : !job.words.empty() ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
+            (job.plan != nullptr ? planWrites : job.words != nullptr ? specializedWrites : writes).fetch_add(1, std::memory_order_relaxed);
             bytesWritten.fetch_add(file.size(), std::memory_order_relaxed);
         } else {
             const auto failures = writeFailures.fetch_add(1, std::memory_order_relaxed);
@@ -1966,6 +1987,11 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Job> jobs;
+    struct KeyLess {
+        using is_transparent = void;
+        bool operator()(std::span<const std::byte> left, std::span<const std::byte> right) const { return std::ranges::lexicographical_compare(left, right); }
+    };
+    std::map<std::vector<std::byte>, std::shared_ptr<const std::vector<std::uint32_t>>, KeyLess> pendingWords;
     bool writing = false;
     bool stopping = false;
     std::thread writer;
@@ -2105,6 +2131,13 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     decodeInfo(reader, decoded.info);
     decodeAllocation(reader, decoded.bindings);
     if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
+    const auto words = decoded.artifact.spirv.Words();
+    if (words.size() < 5u || words[0] != spv::MagicNumber) return LoadStatus::Rejected;
+    try {
+        for (std::size_t cursor = 5; cursor < words.size();) cursor += SpirvInstructions::InstructionWordCount(words, cursor);
+    } catch (const std::runtime_error&) {
+        return LoadStatus::Rejected;
+    }
     variant.info = std::move(decoded.info);
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);
@@ -2170,18 +2203,19 @@ void StorePlan(std::vector<std::byte> key, std::shared_ptr<const IrResourcePlan>
     if (instance.Enabled() && plan != nullptr) instance.StorePlan(std::move(key), std::move(plan));
 }
 
-bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words) {
+bool LoadSpecialized(std::span<const std::byte> key, std::vector<std::uint32_t>& words, bool* pending) {
     auto& instance = store();
+    if (pending != nullptr) *pending = false;
     if (!instance.Enabled()) return false;
     const auto& switches = switchKey();
     std::vector<std::byte> full(key.begin(), key.end());
     full.insert(full.end(), switches.begin(), switches.end());
-    return instance.LoadSpecialized(full, words);
+    return instance.LoadSpecialized(full, words, pending);
 }
 
 void StoreSpecialized(std::vector<std::byte> key, std::vector<std::uint32_t> words) {
     auto& instance = store();
-    if (!instance.Enabled() || words.empty()) return;
+    if (!instance.Enabled() || words.size() < 5u) return;
     const auto& switches = switchKey();
     key.insert(key.end(), switches.begin(), switches.end());
     instance.StoreSpecialized(std::move(key), std::move(words));
