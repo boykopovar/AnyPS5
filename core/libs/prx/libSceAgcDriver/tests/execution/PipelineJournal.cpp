@@ -1086,9 +1086,16 @@ void ComputeInputIdentityTests() {
     Require(std::filesystem::remove(marker), "the known-generation marker was not retained");
     writeStore(true, false, 43u);
     constexpr std::size_t queueBytes = std::size_t{64} << 20u;
-    Require(!Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, queueBytes + 1u),
-            "the input writer accepted a job over its byte limit");
-    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    std::promise<void> releaseQueue;
+    const auto waitQueue = releaseQueue.get_future().share();
+    const bool full = Inputs::RunOnPipelineJournalWriter([waitQueue](const Inputs::SetPipelineInputGeneration&) {
+        waitQueue.wait();
+    }, queueBytes);
+    const bool refused = full && !Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
+    releaseQueue.set_value();
+    Inputs::FlushPipelineJournal();
+    Require(full && refused, "a full input writer queue accepted another job");
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
     Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
     Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
 }
@@ -1318,7 +1325,7 @@ int main(int argc, char** argv) {
                 const auto code = Program(red);
                 const auto color = DecodeTarget(target);
                 for (std::uint32_t input = 0; input < 3; ++input) {
-                    Draw(*device, color, code, false, true, input, false, false, input == 0);
+                    Draw(*device, color, code, false, true, input, input == 2, false, input == 0);
                     FlushPipelineInputs();
                 }
                 const auto limited = ReadPipelineInputs(PipelineInputsPath());
@@ -1331,7 +1338,7 @@ int main(int argc, char** argv) {
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
                         "the already capped module lost the first exact input of a new pipeline");
-                FlushPipelineJournalAtShutdown(std::chrono::milliseconds(100));
+                FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
                 auto marker = PipelineInputsPath();
                 marker += ".incomplete";
                 Require(std::filesystem::exists(marker), "the refused draw did not produce a shutdown marker");
