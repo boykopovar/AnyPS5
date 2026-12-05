@@ -903,6 +903,15 @@ void ComputeInputIdentityTests() {
     writeStore(false);
     Require(check().matched == 0, "a compute input without its request matched the journal");
     writeStore(true);
+    const auto journalSize = std::filesystem::file_size(journalPath);
+    {
+        std::ofstream torn(journalPath, std::ios::binary | std::ios::app);
+        torn.put('x');
+        torn.close();
+        Require(static_cast<bool>(torn), "the torn journal fixture could not be written");
+    }
+    Require(!check().readable, "a torn journal was accepted as complete");
+    std::filesystem::resize_file(journalPath, journalSize);
     {
         std::ofstream torn(inputsPath, std::ios::binary | std::ios::app);
         torn.put('x');
@@ -986,6 +995,36 @@ std::uint64_t PeakResidentBytes() {
     return static_cast<std::uint64_t>(usage.ru_maxrss) * 1024u;
 #endif
 #endif
+}
+
+void ComputeBenchTests() {
+    using namespace NarrowConstantStoreFixture;
+    Block compute(BlockBytes);
+    const auto words = AddressWords(compute);
+    const auto path = AgcDriver::Graphics::PipelineJournalPath();
+    const auto code = ComputeCode(5);
+    ShaderRecompiler::RecompileResult recorded;
+    {
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "the device recording the benchmarked compute pipeline could not be opened");
+        device->WaitForPipelineJournalReplay();
+        recorded = CompileCompute(*device, code, words, 32);
+        device->Dispatch(recorded, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        device->WaitIdle();
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    const auto entries = AgcDriver::Graphics::ReadJournalComputePipelines(path);
+    Require(entries.size() == 1u && entries.front().identity == AgcDriver::Graphics::DescribedPipelineIdentity(recorded), "the journal reader did not find exactly the recorded compute pipeline: " + std::to_string(entries.size()) + " found");
+    const auto module = AgcDriver::Graphics::ReadJournalComputeModule(path, entries.front());
+    Require(module->spirv.Copy() == recorded.spirv.Copy() && module->specialization.size() == recorded.specialization.size() && module->bindings.size() == recorded.bindings.size(), "the journal reader's module differs from the recorded one");
+    AgcDriver::VulkanDevice device(AgcDriver::VulkanDevice::CompileOnly{});
+    const auto capture = device.DescribeComputePipeline(*module, entries.front().pushConstants);
+    Require(capture.spirv == recorded.spirv.Copy() && capture.pushConstants.size() == (entries.front().pushConstants ? 1u : 0u) && capture.specialization.size() == recorded.specialization.size(), "the described pipeline does not carry the module, push constants and specialization");
+    Require(!capture.sets.empty() && !capture.sets.front().bindings.empty(), "the described pipeline has no resource bindings");
+    capture.Validate();
+    const auto replay = device.ReplayComputePipeline(capture, {}, false, false);
+    Require(replay.pipelineMilliseconds >= 0.0 && replay.totalMilliseconds >= replay.pipelineMilliseconds && replay.cache.empty(), "the described pipeline did not build without exporting its cache");
+    Require(entries.front().device == device.JournalDeviceFingerprint(), "the journal reader does not report the device that wrote the journal");
 }
 
 void UndecodableModuleIsNotExpanded() {
@@ -1135,6 +1174,11 @@ int main(int argc, char** argv) {
         }
         if (argc >= 2 && std::string(argv[1]) == "--compile-only") {
             CompileOnlyReplayTests();
+            return 0;
+        }
+        if (argc >= 2 && std::string(argv[1]) == "--compute-bench") {
+            ComputeBenchTests();
+            std::puts("pipeline journal compute bench passed");
             return 0;
         }
         if (argc >= 2 && std::string(argv[1]) == "--undecodable-module") {

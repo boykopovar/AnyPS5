@@ -235,7 +235,7 @@ int Run(const Options& options) {
     } else if (options.retranslateFrom) {
         if (*options.retranslateFrom == key) throw std::runtime_error("--retranslate needs an older cache key");
         sourcePath = std::filesystem::absolute(options.cacheRoot / Hex(*options.retranslateFrom) /
-                                                AgcDriver::Graphics::PipelineInputsPath().filename());
+                                                "pipelines.inputs");
     }
     std::error_code error;
     const auto sourceFile = sourcePath.empty() ? directory / "pipelines.journal" : sourcePath;
