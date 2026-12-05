@@ -4,6 +4,7 @@
 #include "ShaderDiskCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/src/MappedCacheFile.hpp"
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -18,6 +19,7 @@
 #include <new>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -158,40 +160,47 @@ std::span<const std::byte> PipelineCache::File::Payload() const {
     return std::span(contents).subspan(sizeof(FileHeader));
 }
 
-PipelineCache::File PipelineCache::readFile() const {
+PipelineCache::File PipelineCache::readFile(bool verifyUnchanged) const try {
     File file;
-    if (path.empty()) {
-        file.state = FileState::Missing;
+    if (path.empty()) return file;
+    std::error_code error;
+#ifdef _WIN32
+    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error) {
+        file.state = FileState::Unreadable;
         return file;
     }
-    if (!ShaderRecompiler::ReadWholeFile(path, file.contents)) {
-        std::error_code error;
-#ifdef _WIN32
-        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-        const bool exists = !error && std::filesystem::exists(native, error);
 #else
-        const bool exists = std::filesystem::exists(path, error);
+    const auto& native = path;
 #endif
+    std::ifstream input(native, std::ios::binary | std::ios::ate);
+    if (!input) {
+        const bool exists = std::filesystem::exists(native, error);
         file.state = exists || error ? FileState::Unreadable : FileState::Missing;
         return file;
     }
+    const auto length = input.tellg();
+    if (length < 0 || static_cast<std::uint64_t>(length) > std::numeric_limits<std::size_t>::max()) {
+        file.state = FileState::Unreadable;
+        return file;
+    }
+    const auto bytes = static_cast<std::size_t>(length);
     file.state = FileState::Invalid;
-    if (file.contents.size() < sizeof(FileHeader)) {
+    if (bytes < sizeof(FileHeader)) {
         file.invalidReason = "truncated";
         return file;
     }
-    std::memcpy(&file.header, file.contents.data(), sizeof(FileHeader));
+    input.seekg(0);
+    if (!input.read(reinterpret_cast<char*>(&file.header), sizeof(file.header))) {
+        file.state = FileState::Unreadable;
+        return file;
+    }
     if (file.header.magic != FileMagic || file.header.format != FileFormat) {
         file.invalidReason = "another format";
         return file;
     }
-    if (file.header.dataBytes != file.contents.size() - sizeof(FileHeader)) {
+    if (file.header.dataBytes != bytes - sizeof(FileHeader)) {
         file.invalidReason = "truncated";
-        return file;
-    }
-    const auto data = file.Payload();
-    if (ShaderRecompiler::HashBytes(data) != file.header.dataHash) {
-        file.invalidReason = "checksum mismatch";
         return file;
     }
     struct VulkanHeader {
@@ -202,17 +211,59 @@ PipelineCache::File PipelineCache::readFile() const {
         std::uint8_t uuid[VK_UUID_SIZE];
     } vulkan{};
     static_assert(sizeof(VulkanHeader) == 32);
-    if (data.size() < sizeof(vulkan)) {
+    if (file.header.dataBytes < sizeof(vulkan)) {
         file.invalidReason = "no Vulkan header";
         return file;
     }
-    std::memcpy(&vulkan, data.data(), sizeof(vulkan));
+    if (!input.read(reinterpret_cast<char*>(&vulkan), sizeof(vulkan))) {
+        file.state = FileState::Unreadable;
+        return file;
+    }
     if (vulkan.headerSize < sizeof(vulkan) || vulkan.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE || vulkan.vendorID != properties.vendorID || vulkan.deviceID != properties.deviceID || std::memcmp(vulkan.uuid, properties.pipelineCacheUUID, VK_UUID_SIZE) != 0) {
         file.invalidReason = "made for another device or driver";
         return file;
     }
+    input.seekg(sizeof(FileHeader));
+    std::uint64_t checksum = 0;
+    if (verifyUnchanged && holdsFile && settledFile == file.header) {
+        PayloadHash hash(file.header.dataBytes);
+        std::array<std::byte, 64u * 1024u> chunk{};
+        for (auto remaining = file.header.dataBytes; remaining != 0;) {
+            const auto part = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size()));
+            if (!input.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(part))) {
+                file.state = FileState::Unreadable;
+                return file;
+            }
+            hash.Update(std::span(chunk).first(part));
+            remaining -= part;
+        }
+        checksum = hash.Finish();
+    } else {
+        if (verifyUnchanged && file.header.dataBytes >= CheckedSaveBytes) {
+            const auto memory = hostMemory();
+            if (!AffordsSave(memory.available, bytes, saveReserveBytes(memory), 0)) {
+                file.state = FileState::MemoryLimited;
+                return file;
+            }
+        }
+        file.contents.resize(bytes);
+        std::memcpy(file.contents.data(), &file.header, sizeof(FileHeader));
+        if (!input.read(reinterpret_cast<char*>(file.contents.data() + sizeof(FileHeader)), static_cast<std::streamsize>(file.header.dataBytes))) {
+            file.state = FileState::Unreadable;
+            return file;
+        }
+        checksum = ShaderRecompiler::HashBytes(file.Payload());
+    }
+    if (checksum != file.header.dataHash) {
+        file.invalidReason = "checksum mismatch";
+        return file;
+    }
     file.state = FileState::Valid;
     return file;
+} catch (const std::bad_alloc&) {
+    return File{FileState::Unreadable};
+} catch (const std::length_error&) {
+    return File{FileState::Unreadable};
 }
 
 std::optional<PipelineCache::FileHeader> PipelineCache::readHeader() const {
@@ -281,16 +332,21 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         }
         if (getData(context.device, cache, &liveBytes, nullptr) != VK_SUCCESS || liveBytes == 0) return Failed;
     }
-    const auto onDisk = readHeader();
+    const auto onDisk = verifyUnchanged ? std::nullopt : readHeader();
     if (!verifyUnchanged && liveBytes == settledBytes && onDisk == settledFile) return Unchanged;
-    const bool fileUnchanged = holdsFile && settledFile.has_value() && onDisk == settledFile;
-    if (!fileUnchanged) holdsFile = false;
+    const bool sameHeader = !verifyUnchanged && holdsFile && settledFile.has_value() && onDisk == settledFile;
     const auto started = std::chrono::steady_clock::now();
     const auto settle = [&](const std::optional<FileHeader>& file) {
         settledBytes = liveBytes;
         settledFile = file;
     };
-    auto disk = fileUnchanged && !verifyUnchanged ? File{} : readFile();
+    auto disk = sameHeader ? File{} : readFile(verifyUnchanged);
+    if (disk.state == FileState::MemoryLimited) {
+        std::fprintf(stderr, "[pipeline-cache] insufficient host memory above the save reserve to merge %s\n", path.string().c_str());
+        return Failed;
+    }
+    const bool fileUnchanged = sameHeader || (holdsFile && disk.state == FileState::Valid && settledFile == disk.header);
+    if (!fileUnchanged) holdsFile = false;
     if (disk.state == FileState::Unreadable) {
         std::fprintf(stderr, "[pipeline-cache] cannot read %s; not saving over it\n", path.string().c_str());
         return Failed;
