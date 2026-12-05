@@ -23,17 +23,23 @@ struct FilebufMethods {
 };
 
 struct CodecvtMethods {
-    void* beforeUnshift[5]{};
+    void* beforeOut[3]{};
+    int (APS5_VABI* out)(const void*, ConversionState*, const char*, const char*, const char**,
+                        char*, char*, char**){};
+    void* in{};
     int (APS5_VABI* unshift)(const void*, ConversionState*, char*, char*, char**){};
     int (APS5_VABI* encoding)(const void*){};
     void* alwaysNoconv{};
     int (APS5_VABI* length)(const void*, ConversionState*, const char*, const char*, std::size_t){};
 };
 
+enum class OutputConversion { Partial, Noconv, NoProgress, PartialError };
+
 struct Codecvt {
     const CodecvtMethods* methods{};
     int width{};
     bool fail{};
+    OutputConversion output = OutputConversion::Partial;
 };
 
 struct Filebuf {
@@ -50,7 +56,8 @@ struct Filebuf {
     char* externalEnd{};
     std::byte smallBuffer[8]{};
     std::size_t externalSize{};
-    std::byte otherBuffers[0x10]{};
+    char* internal{};
+    std::size_t internalSize{};
     FileStream* file{};
     const Codecvt* codecvt{};
     ConversionState conversion{};
@@ -61,6 +68,7 @@ struct Filebuf {
 };
 
 static_assert(offsetof(FilebufMethods, overflow) == 0x68);
+static_assert(offsetof(CodecvtMethods, out) == 0x18);
 static_assert(offsetof(CodecvtMethods, unshift) == 0x28);
 static_assert(offsetof(CodecvtMethods, length) == 0x40);
 static_assert(offsetof(Filebuf, file) == 0x78);
@@ -78,6 +86,38 @@ int APS5_VABI Overflow(Filebuf* buffer, int character) {
 
 int APS5_VABI OverflowFailure(Filebuf*, int) {
     return EOF;
+}
+
+int APS5_VABI ConvertOut(const void* self, ConversionState* state, const char* first, const char* last,
+                         const char** next, char* target, char* limit, char** targetNext) {
+    const auto mode = static_cast<const Codecvt*>(self)->output;
+    *targetNext = target;
+    if (mode == OutputConversion::Noconv) {
+        *next = last;
+        return 3;
+    }
+    if (mode == OutputConversion::NoProgress) {
+        *next = first;
+        return 1;
+    }
+    Require(first != last, "output conversion must receive pending bytes");
+    if (state->front() == std::byte{}) {
+        Require(target != limit, "output conversion must receive an external buffer");
+        *target = static_cast<char>(*first - 'a' + 'A');
+        *next = first + 1;
+        *targetNext = target + 1;
+        state->front() = std::byte{1};
+        return 1;
+    }
+    if (mode == OutputConversion::PartialError) {
+        *next = first + 1;
+        return 2;
+    }
+    Require(limit - target >= last - first, "output conversion buffer must fit the remainder");
+    for (; first != last; ++first) *target++ = static_cast<char>(*first - 'a' + 'A');
+    *next = last;
+    *targetNext = target;
+    return 0;
 }
 
 int APS5_VABI Unshift(const void* self, ConversionState* state, char* first, char* last, char** next) {
@@ -117,8 +157,88 @@ int APS5_VABI Length(const void*, ConversionState* state, const char* first, con
 }
 
 constexpr auto Sync = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix;
+constexpr auto WriteOverflow = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix;
 const FilebufMethods Methods{.overflow = Overflow};
-const CodecvtMethods ConversionMethods{.unshift = Unshift, .encoding = Encoding, .length = Length};
+const CodecvtMethods ConversionMethods{.out = ConvertOut, .unshift = Unshift, .encoding = Encoding, .length = Length};
+
+int APS5_VABI ActualOverflow(Filebuf* buffer, int character) {
+    return WriteOverflow(buffer, character);
+}
+
+void RequireBytes(FileStream* file, std::string_view expected) {
+    Require(fseeko_nid_postfix(file, 0, SEEK_SET) == 0, "rewind filebuf output");
+    char bytes[8]{};
+    const auto count = fread_nid_postfix(bytes, 1, sizeof(bytes), file);
+    Require(std::string_view(bytes, count) == expected, "write the expected filebuf output");
+    Require(fclose_nid_postfix(file) == 0, "close filebuf output");
+}
+
+void CheckRawOverflow(const char* path) {
+    char external[16]{};
+    char input[2]{};
+    auto* const file = fopen_nid_postfix(path, "w+b");
+    Require(file != nullptr, "open buffered output");
+    Filebuf buffer{.getBegin = input, .getCurrent = input, .getEnd = input + 2, .external = external,
+                   .externalSize = sizeof(external), .file = file, .currentMode = In, .noConversion = 1};
+    Require(WriteOverflow(&buffer, 0x141) == 0x141, "return the input int and write its character value");
+    Require(buffer.currentMode == Out && buffer.getBegin == nullptr && buffer.getCurrent == nullptr &&
+            buffer.getEnd == nullptr, "enter output mode and discard the get area");
+    Require(buffer.putBegin == external && buffer.putCurrent == external && buffer.putEnd == external + 15,
+            "use the external put area and reserve room for overflow");
+    external[0] = 'b';
+    external[1] = 'c';
+    buffer.putCurrent += 2;
+    Require(WriteOverflow(&buffer, EOF) == 0 && buffer.putCurrent == external,
+            "flush pending bytes when overflow receives EOF");
+    Require(WriteOverflow(&buffer, EOF) == 0, "empty overflow is successful");
+    RequireBytes(file, "Abc");
+
+    auto* const smallFile = fopen_nid_postfix(path, "w+b");
+    Require(smallFile != nullptr, "open unbuffered output");
+    Filebuf small{.external = external, .externalSize = 8, .file = smallFile, .noConversion = 1};
+    Require(WriteOverflow(&small, 'q') == 'q', "write a character without a put area");
+    Require(small.putBegin == nullptr && small.putCurrent == nullptr && small.putEnd == nullptr,
+            "leave the unbuffered put area empty");
+    RequireBytes(smallFile, "q");
+}
+
+void CheckConvertedOverflow(const char* path, OutputConversion mode, std::string_view expected) {
+    char external[16]{};
+    char internal[16]{'a', 'b'};
+    const Codecvt codecvt{.methods = &ConversionMethods, .output = mode};
+    auto* const file = fopen_nid_postfix(path, "w+b");
+    Require(file != nullptr, "open converting output");
+    Filebuf buffer{.external = external, .externalSize = sizeof(external), .internal = internal,
+                   .internalSize = sizeof(internal), .file = file, .codecvt = &codecvt};
+    Require(WriteOverflow(&buffer, EOF) == 0 && buffer.putBegin == internal && buffer.putEnd == internal + 15,
+            "set up the internal put area without converting an empty buffer");
+    buffer.putCurrent = internal + 2;
+    const bool success = mode == OutputConversion::Partial || mode == OutputConversion::Noconv;
+    Require(WriteOverflow(&buffer, 'c') == (success ? 'c' : EOF), "honor output conversion result");
+    if (success) {
+        Require(buffer.putBegin == internal && buffer.putCurrent == internal && buffer.putEnd == internal + 15,
+                "restore the internal put area after all output is written");
+    } else {
+        const bool partial = mode == OutputConversion::PartialError;
+        Require(buffer.putBegin == internal + (partial ? 1 : 0) && buffer.putCurrent == internal + 3 &&
+                buffer.putEnd == internal + (partial ? 3 : 15), "retain the remaining put area after conversion fails");
+    }
+    RequireBytes(file, expected);
+}
+
+void CheckSyncWithOverflow(const char* path) {
+    char external[16]{};
+    char internal[16]{'a', 'b'};
+    const FilebufMethods methods{.overflow = ActualOverflow};
+    const Codecvt codecvt{.methods = &ConversionMethods};
+    auto* const file = fopen_nid_postfix(path, "w+b");
+    Require(file != nullptr, "open output for filebuf sync");
+    Filebuf buffer{.methods = &methods, .putBegin = internal, .putCurrent = internal + 2, .putEnd = internal + 15,
+                   .external = external, .externalSize = sizeof(external), .file = file,
+                   .codecvt = &codecvt, .currentMode = Out};
+    Require(Sync(&buffer) == 0 && buffer.putCurrent == internal, "synchronize through concrete overflow");
+    RequireBytes(file, "ABxy");
+}
 
 void CheckOutput(const char* path) {
     char output[2]{'w', 'z'};
@@ -190,6 +310,20 @@ void CheckInput(const char* path, const InputCase& fixture) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[2]) == "--overflow") {
+        Filebuf closed;
+        Require(WriteOverflow(&closed, 'x') == EOF && WriteOverflow(&closed, EOF) == EOF,
+                "overflow fails on a closed filebuf");
+        CheckRawOverflow(argv[1]);
+        CheckConvertedOverflow(argv[1], OutputConversion::Partial, "ABC");
+        CheckConvertedOverflow(argv[1], OutputConversion::Noconv, "abc");
+        CheckConvertedOverflow(argv[1], OutputConversion::NoProgress, "");
+        CheckConvertedOverflow(argv[1], OutputConversion::PartialError, "A");
+        CheckSyncWithOverflow(argv[1]);
+        Require(std::remove(argv[1]) == 0, "remove the overflow temporary file");
+        std::puts("PASS: libc++ filebuf overflow output and synchronization");
+        return 0;
+    }
     Require(argc == 2, "supply a temporary file path");
     Filebuf closed;
     Require(Sync(&closed) == 0, "a closed buffer needs no synchronization");
