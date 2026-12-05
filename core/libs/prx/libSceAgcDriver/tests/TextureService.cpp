@@ -1110,7 +1110,9 @@ void descriptorReuseTests(const Device& device) {
 
     service.Serve(second, recorder);
     const auto current = service.Find(fixture.Key(1u));
-    Require(current.has_value() && current->slot == old->slot, "admission did not reuse the completed descriptor slot");
+    Require(current.has_value() && Abi::SlotIndex(current->slot) == Abi::SlotIndex(old->slot) &&
+            Abi::SlotGeneration(current->slot) != Abi::SlotGeneration(old->slot),
+            "admission did not reuse the completed descriptor slot with a new generation");
     recorder.Sync();
 }
 
