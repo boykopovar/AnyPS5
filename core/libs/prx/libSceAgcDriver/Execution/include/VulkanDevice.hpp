@@ -106,9 +106,12 @@ public:
         Outcome outcome;
         std::string reason;
         double milliseconds = 0;
+        std::vector<std::byte> graphicsRecipe;
     };
     [[nodiscard]] bool BindPipelineJournal();
     [[nodiscard]] RetranslatedBuild BuildRetranslatedCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+    [[nodiscard]] RetranslatedBuild BuildRetranslatedGraphics(const Graphics::State& pipelineState, std::span<const Graphics::CompiledShader> shaders, VkImageLayout attachmentLayout);
+    void FinishRetranslatedBuilds();
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {}, bool validateSpirv = true, bool exportCache = true);
     ComputePipelineCapture DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     std::uint64_t JournalDeviceFingerprint() const;

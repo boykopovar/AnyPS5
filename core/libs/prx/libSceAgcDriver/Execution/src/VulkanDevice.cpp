@@ -588,6 +588,7 @@ struct VulkanDevice::State {
     CompileOnly::Warm warm = CompileOnly::Warm::None;
     bool probeCompiles = false;
     std::mutex warmMutex;
+    std::vector<std::shared_ptr<Graphics::Pipeline>> retranslatedPipelines;
     bool warmStarted = false;
     std::atomic<bool> warmCancelled{false};
     struct WarmCounters {
@@ -1284,6 +1285,7 @@ struct VulkanDevice::State {
         Graphics::ResetCheckpointSnapshots();
         if (compileOnly && device != VK_NULL_HANDLE) {
             if (workgroupMemoryLayout != VK_NULL_HANDLE) DeviceFunction<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(device, workgroupMemoryLayout, nullptr);
+            retranslatedPipelines.clear();
             descriptorCache.reset();
             atomicLockTable.reset();
             bufferPool.reset();
@@ -3252,6 +3254,64 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
     if (replay != Graphics::ComputePipelineReplayStatus::Built && replay != Graphics::ComputePipelineReplayStatus::Present) return {Outcome::Cancelled, {}};
     Graphics::RecordComputePipeline(shader, pushConstants);
     return {Outcome::Created, {}, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()};
+}
+
+VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Graphics::State& pipelineState, std::span<const Graphics::CompiledShader> shaders, VkImageLayout attachmentLayout) {
+    using Outcome = RetranslatedBuild::Outcome;
+    require(state->compileOnly && state->warm == CompileOnly::Warm::Build, "a retranslated pipeline needs a compile-only device that builds");
+    require(!shaders.empty() && shaders.front().stage == ShaderRecompiler::ShaderStage::Vertex, "a retranslated graphics pipeline has no vertex stage");
+    std::size_t spirvBytes = 0;
+    for (const auto& shader : shaders) {
+        require(shader.program != nullptr, "a retranslated graphics stage has no program");
+        ShaderRecompiler::RuntimeAbi::RequireVersion(shader.program->runtimeAbiVersion);
+        spirvBytes += shader.program->spirv.size() * sizeof(std::uint32_t);
+    }
+    if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};
+    const auto context = graphicsContext();
+    const auto& attributes = shaders.front().program->vertexAttributes;
+    const auto vertexInput = attributes.empty() ? Graphics::VertexInputLayout{} : Graphics::BuildVertexInputLayout(context, attributes);
+    const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
+    auto outputsOnly = pipelineState;
+    outputsOnly.colors.clear();
+    const auto outputs = Graphics::ValidateShaders(shaders, outputsOnly, context.subgroup, context.fragmentShaderBarycentric,
+        context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading,
+        context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer,
+        context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader,
+        context.shaderResourceMinLod, context.fmaFloat16);
+    auto masked = pipelineState;
+    for (std::size_t index = 0; index < masked.blends.size(); ++index) {
+        if (!outputs.contains(static_cast<std::uint32_t>(index))) {
+            masked.blends[index].colorWriteMask = 0;
+        } else if (masked.blends[index].colorWriteMask == 0) {
+            return {Outcome::Refused, "the fragment stage writes an attachment whose original colour write mask was not recorded"};
+        }
+    }
+    const auto recipe = Graphics::MakeGraphicsPipelineRecipe(masked, vertexInput, layouts.View(), shaders, attachmentLayout);
+    auto encoded = Graphics::EncodeGraphicsPipelineRecipe(recipe);
+    if (std::ranges::any_of(shaders, [](const auto& shader) { return NeedsLivePipelineAddress(*shader.program); })) {
+        Graphics::RecordGraphicsPipeline(recipe, shaders);
+        return {Outcome::Journaled, "a shader embeds a live device address", 0, std::move(encoded)};
+    }
+    const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
+    const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+    if (!admission.Admitted()) return {Outcome::Refused, "not enough host memory to compile"};
+    const auto before = std::chrono::steady_clock::now();
+    auto pipeline = std::make_shared<Graphics::Pipeline>(context, masked, vertexInput, layouts.View(), shaders, attachmentLayout);
+    Graphics::RecordGraphicsPipeline(recipe, shaders);
+    if (context.graphicsPipelineLibrary) {
+        std::lock_guard lock(state->warmMutex);
+        state->retranslatedPipelines.push_back(std::move(pipeline));
+    }
+    return {Outcome::Created, {}, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - before).count(), std::move(encoded)};
+}
+
+void VulkanDevice::FinishRetranslatedBuilds() {
+    if (graphicsContext().graphicsPipelineLibrary) Graphics::WaitForOptimizedPipelines(state->device);
+    {
+        std::lock_guard lock(state->warmMutex);
+        state->retranslatedPipelines.clear();
+    }
+    SavePipelineCache();
 }
 
 std::uint64_t VulkanDevice::ComputePipelinesCreated() const {
