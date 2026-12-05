@@ -171,23 +171,37 @@ static void LongSleepReturnsDuringAStallByDefault() {
     Require(slept >= milliseconds(490) && slept < milliseconds(5000));
 }
 
+static std::atomic<bool> pausedSleepEntered{false};
+static std::uint64_t pausedSleepEntryNanos = 0;
+
+static void ObservePausedSleep(bool wokeAfterPause) {
+    if (wokeAfterPause) return;
+    pausedSleepEntryNanos = KernelGuestClockNanos_nid_no_patch();
+    pausedSleepEntered.store(true);
+}
+
 static Outcome PausedSleepHoldsAStallBeforeItsGuestDeadline(std::function<void()> sleep, milliseconds length) {
     const auto heldBefore = HeldGuestSleepsForTesting();
+    pausedSleepEntered.store(false);
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObservePausedSleep);
     Sleeper sleeper(std::move(sleep));
+    const bool entered = WaitFor(pausedSleepEntered, milliseconds(5000));
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    if (!entered) return Outcome::StartedLate;
+    const auto deadline = std::chrono::nanoseconds(pausedSleepEntryNanos) + length;
     std::this_thread::sleep_for(milliseconds(100));
-    const auto pauseStarted = Clock::now();
     KernelPauseGuestClock_nid_no_patch();
     std::this_thread::sleep_for(milliseconds(650));
     KernelResumeGuestClock_nid_no_patch();
-    const auto pause = Since(pauseStarted);
     std::this_thread::sleep_for(milliseconds(200));
-    const auto opened = Clock::now();
     const auto stall = KernelBeginHostStall_nid_no_patch();
+    const auto opened = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch());
     std::this_thread::sleep_for(milliseconds(500));
     const auto ended = Clock::now();
+    const auto guestEnded = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch());
     KernelEndHostStall_nid_no_patch(stall);
     Require(WaitFor(sleeper.done, milliseconds(5000)));
-    if (!sleeper.DeadlineBefore(opened, length) || sleeper.DeadlineBefore(opened + milliseconds(80), length + pause)) return Outcome::StartedLate;
+    if (deadline <= opened + milliseconds(80) || guestEnded <= deadline) return Outcome::StartedLate;
     return HeldGuestSleepsForTesting() > heldBefore && sleeper.ended >= ended ? Outcome::Held : Outcome::Released;
 }
 
