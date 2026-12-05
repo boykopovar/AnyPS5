@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -1757,8 +1758,10 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 }
             }
             if (exit != Exit::Abort) {
-                if (written) std::fprintf(stderr, "[run-report] wrote %s\n", reportPath.filename().string().c_str());
-                else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
+                if (written) {
+                    const auto shown = reportPath.u8string();
+                    std::fprintf(stderr, "[run-report] wrote %s\n", reinterpret_cast<const char*>(shown.c_str()));
+                } else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
             }
         } catch (const std::exception& failure) {
             if (exit != Exit::Abort) std::fprintf(stderr, "[run-report] could not write the report: %s\n", failure.what());
@@ -1826,6 +1829,10 @@ bool GameProcess() {
 }
 
 bool StartRunReport() noexcept {
+    const struct ErrnoGuard {
+        int saved = errno;
+        ~ErrnoGuard() { errno = saved; }
+    } restoreErrno{};
     try {
         const char* environment = std::getenv("APS5_REPORT");
         const auto arguments = RunReport::CommandLineArguments();
