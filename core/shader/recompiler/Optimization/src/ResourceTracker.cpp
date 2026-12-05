@@ -2665,12 +2665,12 @@ private:
                 continue;
             }
             image.table = next++;
-            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource);
+            image.nestedTable = TableSource(m_sources[image.source].tableColumn->heapSource) || m_sources[image.source].tableColumn->pointerKeyed;
         }
         for (auto& sampler : m_info.samplers) {
             if (TableSource(sampler.source)) {
                 sampler.table = next++;
-                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource);
+                sampler.nestedTable = TableSource(m_sources[sampler.source].tableColumn->heapSource) || m_sources[sampler.source].tableColumn->pointerKeyed;
             }
         }
     }
