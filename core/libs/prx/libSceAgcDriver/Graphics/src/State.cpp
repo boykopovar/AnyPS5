@@ -913,8 +913,8 @@ std::array<std::uint32_t, 4> anchorMapOf(const State& state, std::uint32_t store
 
 void requireAnchoredDepthSamples(const QueueState& queue, const State& state) {
     const auto& cx = queue.context;
+    Require(!state.depthWrite, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write or clear depth");
     Require(!state.depthTest && !state.depthBoundsTest, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws with a depth or depth-bounds test");
-    Require(!DepthStencilWrites(state), "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write depth or stencil");
     Require(!state.alphaToCoverage, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws with alpha-to-coverage");
     Require(!state.perSampleShading, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws with PS_ITER_SAMPLE");
     if (!PixelProgramSkipped(queue)) {

@@ -211,6 +211,16 @@ public:
         drawDepth(recording, twin, map, expand.region, expand.twinPass, copy->depthView, stencil ? copy->stencilView : copy->depthView, kept);
     }
 
+    void Collapse(CommandState& recording, const DepthAnchorExpand& expand, std::vector<std::shared_ptr<void>>& kept) {
+        const auto& twin = expand.twin;
+        const bool stencil = twin.method != SampleOrderMethod::Depth;
+        auto copy = copySamples(recording.Commands(), twin, expand.region, expand.twinPass, stencil);
+        kept.push_back(copy);
+        std::array<std::uint32_t, 4> map{};
+        map.fill(KeptSampleOrder | 0x88888888u);
+        drawDepth(recording, expand.source, map, expand.region, expand.sourcePass, copy->depthView, stencil ? copy->stencilView : copy->depthView, kept);
+    }
+
     void Import(CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
         constexpr std::uint32_t sameSamplesDrawn = KeptSampleOrder | 0x88888888u;
         constexpr std::array<std::uint32_t, 4> map{sameSamplesDrawn, sameSamplesDrawn, sameSamplesDrawn, sameSamplesDrawn};
@@ -716,6 +726,10 @@ std::string DepthAnchorRefusal(const Context& context, const State& state) {
     const auto stored = state.depthAnchorSamples;
     if (!depthSampleable(context, host, stored)) return "depth format " + std::to_string(host) + " cannot be sampled at " + std::to_string(stored) + " samples";
     if (stencilOf(context, *state.depth) && (context.limits.sampledImageStencilSampleCounts & stored) == 0u) return "its stencil cannot be sampled at " + std::to_string(stored) + " samples";
+    if (DepthStencilWrites(state)) {
+        if (!depthSampleable(context, host, state.samples)) return "depth format " + std::to_string(host) + " cannot be sampled at " + std::to_string(state.samples) + " samples to write the stored samples back";
+        if ((context.limits.sampledImageStencilSampleCounts & state.samples) == 0u) return "its stencil cannot be sampled at " + std::to_string(state.samples) + " samples to write the stored samples back";
+    }
     VkImageFormatProperties supported{};
     const VkImageCreateFlags flags = SampleLocationsCompatibleDepth(context, host, state.samples) ? VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT : 0u;
     constexpr VkImageUsageFlags usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
@@ -729,6 +743,18 @@ void RecordDepthAnchorExpand(const Context& context, CommandState& recording, co
     const auto commands = recording.Commands();
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
     ordersFor(context).Expand(recording, expand, kept);
+    if (expand.source.keep != nullptr) kept.push_back(expand.source.keep);
+    if (expand.twin.keep != nullptr) kept.push_back(expand.twin.keep);
+    RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, anyAccess);
+    if (Recorder::Active() != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
+}
+
+void RecordDepthAnchorCollapse(const Context& context, CommandState& recording, const DepthAnchorExpand& expand, std::vector<std::shared_ptr<void>>& kept) {
+    Require(expand.collapse && expand.source.image != VK_NULL_HANDLE && expand.source.view != VK_NULL_HANDLE && expand.twin.image != VK_NULL_HANDLE && expand.source.format == expand.twin.format && expand.source.method == expand.twin.method && expand.source.samples > 1u && expand.source.samples < expand.twin.samples, "a depth collapse needs a depth attachment and a stored depth target with fewer samples of the same format");
+    if (expand.region.width == 0 || expand.region.height == 0) return;
+    const auto commands = recording.Commands();
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
+    ordersFor(context).Collapse(recording, expand, kept);
     if (expand.source.keep != nullptr) kept.push_back(expand.source.keep);
     if (expand.twin.keep != nullptr) kept.push_back(expand.twin.keep);
     RecordMemoryBarrier(context, commands, reorderStages, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, anyAccess);

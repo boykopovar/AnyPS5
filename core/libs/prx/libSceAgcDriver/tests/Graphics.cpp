@@ -4342,6 +4342,19 @@ VkSampleCountFlags depthSampleCounts = VK_SAMPLE_COUNT_4_BIT;
 VkResult depthSampleResult = VK_SUCCESS;
 std::uint32_t depthSampleQueries = 0;
 
+VkSampleCountFlags anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+
+VKAPI_ATTR VkResult VKAPI_CALL anchorDepthProperties(VkPhysicalDevice, VkFormat, VkImageType, VkImageTiling, VkImageUsageFlags usage, VkImageCreateFlags, VkImageFormatProperties* properties) {
+    *properties = {};
+    properties->sampleCounts = (usage & VK_IMAGE_USAGE_SAMPLED_BIT) != 0 ? anchorSampledCounts : VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR void VKAPI_CALL anchorDepthFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+    *properties = {};
+    properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL sampleLocationDepthProperties(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
     Require(format == VK_FORMAT_D32_SFLOAT && type == VK_IMAGE_TYPE_2D && tiling == VK_IMAGE_TILING_OPTIMAL, "sample location query changed the depth image format or type");
     Require(usage == (VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT) && flags == VK_IMAGE_CREATE_SAMPLE_LOCATIONS_COMPATIBLE_DEPTH_BIT_EXT, "sample location query differs from depth image creation");
@@ -4697,11 +4710,46 @@ void multisampleTests() {
             change(refused);
             expectFailure([&] { DecodeState(refused); }, reason);
         };
-        constexpr std::string_view writes = "fewer samples than the rasterizer is unsupported for color-writing draws that write depth or stencil";
+        constexpr std::string_view writes = "fewer samples than the rasterizer is unsupported for color-writing draws that write or clear depth";
         constexpr std::string_view tests = "fewer samples than the rasterizer is unsupported for color-writing draws with a depth or depth-bounds test";
-        anchorRefuses([](auto& refused) { refused.context[0x10b] = 0x30u; }, writes);
-        anchorRefuses([](auto& refused) { refused.context[0x10b] = 0x30000u; }, writes);
-        anchorRefuses([](auto& refused) { refused.context[0x000] = 2u; }, writes);
+        const auto stencilWriting = [&](auto change, const std::string& what) {
+            auto writing = anchored;
+            change(writing);
+            const auto decoded = DecodeState(writing);
+            Require(decoded.samples == 4 && decoded.depth && decoded.depth->samples == 2 && decoded.depthAnchorSamples == 2 && !decoded.leadingSamples && decoded.stencilTest && !decoded.depthTest && !decoded.depthWrite && !decoded.depthBoundsTest && AgcDriver::Graphics::DepthStencilWrites(decoded) && decoded.depthAnchorMap[0] == 0x76540010u, what + " over a two-sample depth target under a four-sample rasterizer was not drawn at the four coverage samples over the two stored samples");
+            return decoded;
+        };
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x30u; writing.context[0x10c] = 0x000fff80u; }, "a color-writing REPLACE of 0x80 under write mask 0x0f");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_REPLACE && state.stencilFront.reference == 0x80u && state.stencilFront.writeMask == 0x0fu && state.stencilBack.passOp == VK_STENCIL_OP_KEEP, "a front-face REPLACE of 0x80 under write mask 0x0f did not decode as a front REPLACE beside a back KEEP");
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x30000u; }, "a color-writing back-face REPLACE");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_KEEP && state.stencilBack.passOp == VK_STENCIL_OP_REPLACE, "a back-face REPLACE with BACKFACE_ENABLE did not decode as a back REPLACE beside a front KEEP");
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x80u; writing.context[0x10c] = 0x010fff00u; }, "a color-writing INCR_WRAP under write mask 0x0f");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_INCREMENT_AND_WRAP && state.stencilFront.writeMask == 0x0fu, "ADD_WRAP of 1 under write mask 0x0f did not decode as INCREMENT_AND_WRAP");
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x70u; writing.context[0x10c] = 0x000fff00u; }, "a color-writing INVERT under write mask 0x0f");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_INVERT && state.stencilFront.writeMask == 0x0fu, "INVERT under write mask 0x0f did not decode as INVERT");
+        state = stencilWriting([](auto& writing) { writing.context[0x000] = 2u; writing.context[0x00a] = 0x5au; }, "a color-writing stencil clear");
+        Require(state.stencilFront.passOp == VK_STENCIL_OP_REPLACE && state.stencilFront.compareOp == VK_COMPARE_OP_ALWAYS && state.stencilFront.reference == 0x5au && state.stencilBack.passOp == VK_STENCIL_OP_REPLACE && state.stencilBack.reference == 0x5au, "a stencil clear with color writes did not decode as an ALWAYS REPLACE of the clear value on both faces");
+        state = stencilWriting([](auto& writing) { writing.context[0x10b] = 0x5005u; writing.context[0x10c] = 0x01ffff80u; writing.context[0x10d] = 0x01ffff80u; }, "the PPSA01317 World Map draw: two-sided INC_CLAMP on fail, LEQUAL 0x80, write mask 0xff, DB_EQAA 0x00052202 with INTERPOLATE_COMP_Z,");
+        Require(state.stencilFront.failOp == VK_STENCIL_OP_INCREMENT_AND_CLAMP && state.stencilBack.failOp == VK_STENCIL_OP_INCREMENT_AND_CLAMP && state.stencilFront.passOp == VK_STENCIL_OP_KEEP && state.stencilFront.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL && state.stencilBack.compareOp == VK_COMPARE_OP_LESS_OR_EQUAL && state.stencilFront.reference == 0x80u && state.stencilFront.writeMask == 0xffu && state.stencilBack.writeMask == 0xffu, "the PPSA01317 World Map stencil state did not decode as a two-sided INCREMENT_AND_CLAMP on fail against LEQUAL 0x80");
+        {
+            AgcDriver::Graphics::Context writeBack{};
+            writeBack.sampleRateShading = true;
+            writeBack.formatProperties = anchorDepthFormatProperties;
+            writeBack.imageFormatProperties = anchorDepthProperties;
+            writeBack.limits.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+            const auto savedSampled = anchorSampledCounts;
+            anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+            const auto readOnly = DecodeState(anchored);
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).empty() && AgcDriver::Graphics::DepthAnchorRefusal(writeBack, readOnly).empty(), "a device that samples depth and stencil at two and four samples refused a color-writing draw over a two-sample depth target: " + AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state));
+            anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT;
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).find("cannot be sampled at 4 samples to write the stored samples back") != std::string::npos, "a stencil-writing color draw over a two-sample depth target was not refused on a device that cannot sample its four-sample copy");
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, readOnly).empty(), "a stencil-testing color draw that writes no stencil was refused for a four-sample copy it never samples");
+            anchorSampledCounts = VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT;
+            writeBack.limits.sampledImageStencilSampleCounts = VK_SAMPLE_COUNT_2_BIT;
+            Require(AgcDriver::Graphics::DepthAnchorRefusal(writeBack, state).find("its stencil cannot be sampled at 4 samples to write the stored samples back") != std::string::npos, "a stencil-writing color draw over a two-sample depth target was not refused on a device that cannot sample four-sample stencil");
+            anchorSampledCounts = savedSampled;
+        }
+        anchorRefuses([](auto& refused) { refused.context[0x000] = 3u; }, writes);
         auto frontOnly = anchored;
         frontOnly.context[0x200] = 0x00300341u;
         frontOnly.context[0x10b] = 0x30000u;
@@ -4714,9 +4762,12 @@ void multisampleTests() {
         state = DecodeState(unmasked);
         Require(state.depthAnchorSamples == 2 && state.stencilFront.writeMask == 0u && state.stencilBack.writeMask == 0u, "REPLACE under a stencil write mask of 0 was refused as a stencil write for a color-writing draw over a two-sample depth target");
         anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c3u; }, tests);
-        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c7u; }, tests);
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c7u; }, writes);
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c7u; refused.context[0x10b] = 0x30u; }, writes);
         anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c9u; refused.context[0x008] = 0u; refused.context[0x009] = 0x3f800000u; }, tests);
-        anchorRefuses([](auto& refused) { refused.context[0x000] = 1u; }, tests);
+        anchorRefuses([](auto& refused) { refused.context[0x000] = 1u; }, writes);
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c9u; refused.context[0x10b] = 0x30u; refused.context[0x008] = 0u; refused.context[0x009] = 0x3f800000u; }, tests);
+        anchorRefuses([](auto& refused) { refused.context[0x200] = 0x003003c3u; refused.context[0x10b] = 0x30u; }, tests);
         auto writeWithoutTest = anchored;
         writeWithoutTest.context[0x200] = 0x003003c5u;
         state = DecodeState(writeWithoutTest);

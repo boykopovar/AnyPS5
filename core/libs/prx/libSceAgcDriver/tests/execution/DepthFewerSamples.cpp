@@ -2,8 +2,10 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
@@ -13,6 +15,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <functional>
 #include <initializer_list>
 #include <iostream>
 #include <span>
@@ -161,10 +164,10 @@ std::array<int, 2> Location(std::uint32_t locations, std::uint32_t sample) {
     return {static_cast<int>(bits & 7u) - static_cast<int>(bits & 8u), static_cast<int>((bits >> 4u) & 7u) - static_cast<int>((bits >> 4u) & 8u)};
 }
 
-bool InsideTestDraw(std::uint32_t column, std::uint32_t row, int x, int y, const std::string& what) {
+bool InsideTestDraw(std::uint32_t column, std::uint32_t row, int x, int y, const std::string& what, float shift = TestShift) {
     const auto sampleX = 32 * static_cast<int>(column) + 16 + 2 * x;
     const auto sampleY = 32 * static_cast<int>(row) + 16 + 2 * y;
-    const auto left = 32 * static_cast<int>(TestShift);
+    const auto left = 32 * static_cast<int>(shift);
     const auto bottom = 32 * static_cast<int>(Height);
     const auto edge = sampleX - left - 16 * sampleY;
     Require(sampleX != left && sampleY != bottom && edge != 0, what + ": coverage sample (" + std::to_string(x) + ", " + std::to_string(y) + ")/16 of texel " + std::to_string(row * Width + column) + " lies on an edge of the four-sample draw");
@@ -372,25 +375,148 @@ void CoverFollowsAnchoredStencil(std::uint32_t locations, const std::string& wha
     for (std::uint32_t sample = 0; sample < 2; ++sample) Require(CopiedStencil(sample, what) == before[sample], what + ": stored stencil sample " + std::to_string(sample) + " changed under the color draws that only test it");
 }
 
-constexpr std::string_view ReplacingCoverRefusal = "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write depth or stencil";
+constexpr std::uint8_t PriorStencil = 0x93;
+constexpr float WritingShift = -4.0f;
 
-void ReplacingColorDrawRefusedThenShutdown() {
-    std::vector<std::uint32_t> commands;
-    const AnchorTarget target{PlainColor, Rgba8Blended, FourFragments, nullptr, nullptr, "a four-sample color target"};
-    AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = 0x22eea66au, .pixel = ConstantCode[White].data(), .extra = TargetRegisters(target)});
-    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
-    std::string refusal;
-    try {
-        Require(sceAgcDriverSubmitDcb(&packet) == 0, "the color draw that replaces the stencil of a two-sample target under a four-sample rasterizer was not submitted");
-        AgcDriverWaitIdle_nid_postfix();
-    } catch (const std::exception& error) {
-        refusal = error.what();
+struct StencilWrite {
+    std::uint32_t depthControl;
+    std::uint32_t operations;
+    std::uint32_t refMask;
+    std::uint8_t (*apply)(std::uint8_t stored);
+    bool (*passes)(std::uint8_t stored);
+    const char* what;
+};
+
+bool AlwaysPasses(std::uint8_t) {
+    return true;
+}
+
+constexpr std::array<StencilWrite, 4> StencilWrites{{
+    {StencilEnable | Always, 0x30u, 0x80u | 0xff00u | 0x0f0000u, [](std::uint8_t stored) { return static_cast<std::uint8_t>((stored & 0xf0u) | (0x80u & 0x0fu)); }, AlwaysPasses, "REPLACE 0x80 under write mask 0x0f"},
+    {StencilEnable | Always, 0x80u, 0x01000000u | 0xff00u | 0x0f0000u, [](std::uint8_t stored) { return static_cast<std::uint8_t>((stored & 0xf0u) | ((stored + 1u) & 0x0fu)); }, AlwaysPasses, "INCR_WRAP under write mask 0x0f"},
+    {StencilEnable | Always, 0x70u, 0xff00u | 0x0f0000u, [](std::uint8_t stored) { return static_cast<std::uint8_t>((stored & 0xf0u) | (~stored & 0x0fu)); }, AlwaysPasses, "INVERT under write mask 0x0f"},
+    {0x003003c1u, 0x5005u, 0x01ffff80u, [](std::uint8_t stored) { return stored >= 0x80u ? stored : static_cast<std::uint8_t>(std::min(stored + 1u, 0xffu)); }, [](std::uint8_t stored) { return stored >= 0x80u; }, "two-sided INC_CLAMP on fail against LEQUAL 0x80 under write mask 0xff (the PPSA01317 World Map state)"},
+}};
+
+using StoredStencil = std::array<std::array<std::uint8_t, 2>, Width * Height>;
+
+void RequireResolve(const std::string& label, const std::function<bool(std::size_t, std::uint32_t)>& passing) {
+    const auto destination = reinterpret_cast<std::uintptr_t>(Resolved);
+    AgcDriver::GuestMemory::FlushGpuWrites(destination, ColorBlockBytes);
+    for (std::size_t index = 0; index < Width * Height; ++index) {
+        std::uint32_t passed = 0;
+        std::string samples;
+        for (std::uint32_t sample = 0; sample < 4; ++sample) {
+            if (!passing(index, sample)) continue;
+            ++passed;
+            samples += std::to_string(sample);
+        }
+        const auto texel = ResolvedTexel(index);
+        for (std::uint32_t channel = 0; channel < 4; ++channel) {
+            const auto expected = static_cast<float>(passed) * 255.0f * Constants[White][channel] / 4.0f;
+            Require(std::fabs(texel[channel] - expected) <= 2.0f, label + ": the resolve holds " + std::to_string(texel[channel]) + " in channel " + std::to_string(channel) + " of texel " + std::to_string(index) + ", expected " + std::to_string(expected) + " from coverage samples {" + samples + "} drawing white");
+        }
     }
-    Require(refusal.find(ReplacingCoverRefusal) != std::string::npos, "a color draw that replaces the stencil of a two-sample target under a four-sample rasterizer was not refused by name: " + refusal);
-    try {
-        AgcDriverShutdown_nid_postfix();
-    } catch (const std::exception& error) {
-        if (std::string_view(error.what()).find(ReplacingCoverRefusal) == std::string_view::npos) throw;
+}
+
+std::vector<std::pair<std::uint32_t, std::uint32_t>> ResolveRegisters(const AnchorTarget& target) {
+    auto resolve = TargetRegisters(target);
+    const auto destination = reinterpret_cast<std::uintptr_t>(Resolved);
+    resolve.insert(resolve.end(), {{0x202, 0xcc0030u}, {0x327, static_cast<std::uint32_t>(destination >> 8u)}, {0x391, static_cast<std::uint32_t>(destination >> 40u)}, {0x32a, 0u}, {0x32b, Rgba8Blended}, {0x32c, 0u}, {0x3b1, ((Width - 1u) << 14u) | (Height - 1u)}, {0x3b9, RenderTargetTiling}});
+    return resolve;
+}
+
+void RequireGuestStencil(const StoredStencil& expected, const std::string& label) {
+    static const AgcDriver::Graphics::MultisampleTextureLayout layout(AgcDriver::Graphics::TextureTileMode::kZ64KBX, 1u, 2u, Width, Height, 1u, 0u);
+    std::vector<std::byte> plane(static_cast<std::size_t>(layout.Bytes()));
+    AgcDriver::GuestMemory::Read(reinterpret_cast<std::uintptr_t>(StencilMemory), plane);
+    for (std::size_t index = 0; index < expected.size(); ++index) {
+        for (std::uint32_t sample = 0; sample < 2; ++sample) {
+            const auto guest = std::to_integer<std::uint8_t>(plane[static_cast<std::size_t>(layout.Offset(static_cast<std::uint32_t>(index % Width), static_cast<std::uint32_t>(index / Width), 0u, sample))]);
+            Require(guest == expected[index][sample], label + ": the guest stencil plane holds " + std::to_string(guest) + " for stored sample " + std::to_string(sample) + " of texel " + std::to_string(index) + ", expected " + std::to_string(expected[index][sample]));
+        }
+    }
+}
+
+void StencilWritingColorCollapses(std::uint32_t locations, const std::string& what) {
+    std::array<std::uint32_t, 4> anchors{};
+    for (std::uint32_t sample = 0; sample < 4; ++sample) anchors[sample] = Anchor(locations, sample);
+    std::array<std::array<bool, 4>, Width * Height> prior{};
+    std::array<std::array<bool, 4>, Width * Height> written{};
+    std::array<std::size_t, 4> kinds{};
+    for (std::size_t index = 0; index < prior.size(); ++index) {
+        const auto column = static_cast<std::uint32_t>(index % Width);
+        const auto row = static_cast<std::uint32_t>(index / Width);
+        for (std::uint32_t sample = 0; sample < 4; ++sample) {
+            const auto [x, y] = Location(locations, sample);
+            prior[index][sample] = sample < 2 && InsideTestDraw(column, row, x, y, what);
+            written[index][sample] = InsideTestDraw(column, row, x, y, what, WritingShift);
+        }
+        if (written[index][0] != written[index][1]) ++kinds[0];
+        if (prior[index][0] != prior[index][1]) ++kinds[1];
+        if (written[index][0] && prior[index][0]) ++kinds[2];
+        if (written[index][0] && !prior[index][0]) ++kinds[3];
+    }
+    Require(std::ranges::all_of(kinds, [](std::size_t count) { return count != 0; }), what + ": the stencil-writing color draw and the earlier stencil draw do not cover texels with stored samples drawn differently, and drawn over both stencil values");
+    const std::array<AnchorTarget, 2> targets{{{PlainColor, Rgba8Blended, FourFragments, nullptr, nullptr, "a four-sample color target"}, {EqaaColor, CompressedRgba8, TwoFragments, EqaaFmask, EqaaCmask, "a four-sample two-fragment color target with FMASK and CMASK"}}};
+    for (const auto& target : targets) {
+        for (const auto& write : StencilWrites) {
+            const auto label = what + ", " + target.what + ", " + write.what;
+            std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+            StoredStencil before{};
+            StoredStencil after{};
+            for (std::size_t index = 0; index < before.size(); ++index) {
+                for (std::uint32_t sample = 0; sample < 2; ++sample) {
+                    before[index][sample] = prior[index][sample] ? PriorStencil : BaseStencil;
+                    after[index][sample] = written[index][sample] ? write.apply(before[index][sample]) : before[index][sample];
+                }
+            }
+            const auto registers = TargetRegisters(target);
+            {
+                std::vector<std::uint32_t> commands;
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = BaseStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations});
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = PriorStencil | 0xff00u | 0xff0000u, .shiftX = TestShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations});
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .pixel = ConstantCode[Black].data(), .extra = registers});
+                Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the stencil fill, the earlier stencil draw and the black fill were not submitted");
+                AgcDriverWaitIdle_nid_postfix();
+            }
+            RequireGuestStencil(before, label + ", before the stencil-writing color draw");
+            {
+                std::vector<std::uint32_t> commands;
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = write.depthControl, .stencilOperations = write.operations, .stencilRefMask = write.refMask, .shiftX = WritingShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[White].data(), .extra = registers});
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .targetMask = 0xff, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .extra = ResolveRegisters(target)});
+                std::fill(Resolved, Resolved + ColorBlockBytes, std::byte{Untouched});
+                Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the stencil-writing color draw and the CB resolve were not submitted");
+                AgcDriverWaitIdle_nid_postfix();
+            }
+            RequireGuestStencil(after, label + ", after the stencil-writing color draw");
+            RequireResolve(label + ", the stencil-writing color draw", [&](std::size_t index, std::uint32_t sample) { return written[index][sample] && write.passes(before[index][anchors[sample]]); });
+            for (std::uint32_t sample = 0; sample < 2; ++sample) {
+                const auto copied = CopiedStencil(sample, label);
+                for (std::size_t index = 0; index < copied.size(); ++index) Require(copied[index] == after[index][sample], label + ": stored stencil sample " + std::to_string(sample) + " holds " + std::to_string(copied[index]) + " at texel " + std::to_string(index) + " after the stencil-writing color draw, expected " + std::to_string(after[index][sample]) + " from coverage sample " + std::to_string(sample) + (written[index][sample] ? " inside" : " outside") + " the draw over " + std::to_string(before[index][sample]));
+            }
+            const auto reference = write.apply(BaseStencil);
+            {
+                std::vector<std::uint32_t> commands;
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .pixel = ConstantCode[Black].data(), .extra = registers});
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = StencilEnable | Equal, .stencilRefMask = reference | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[White].data(), .extra = registers});
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .targetMask = 0xff, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .extra = ResolveRegisters(target)});
+                std::fill(Resolved, Resolved + ColorBlockBytes, std::byte{Untouched});
+                Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the black fill, the stencil-EQUAL color draw and the CB resolve were not submitted");
+                AgcDriverWaitIdle_nid_postfix();
+            }
+            std::size_t equal = 0;
+            for (const auto& stored : after) equal += (stored[0] == reference) + (stored[1] == reference);
+            Require(equal != 0 && equal != after.size() * 2u, label + ": the written stencil equals " + std::to_string(reference) + " in " + std::to_string(equal) + " stored samples, expected some but not all");
+            RequireResolve(label + ", the stencil-EQUAL " + std::to_string(reference) + " color draw after it", [&](std::size_t index, std::uint32_t sample) { return after[index][anchors[sample]] == reference; });
+            for (std::uint32_t sample = 0; sample < 2; ++sample) {
+                const auto copied = CopiedStencil(sample, label);
+                for (std::size_t index = 0; index < copied.size(); ++index) Require(copied[index] == after[index][sample], label + ": stored stencil sample " + std::to_string(sample) + " changed to " + std::to_string(copied[index]) + " at texel " + std::to_string(index) + " under the stencil-EQUAL color draw that only tests it");
+            }
+        }
     }
 }
 
@@ -437,8 +563,15 @@ int main(int argc, char** argv) {
         StorePixelCode = {0x7e0002ffu, static_cast<std::uint32_t>(store), 0x7e0202ffu, static_cast<std::uint32_t>(store >> 32u), 0x7e0402ffu, 0x5au, 0xdc708000u, 0x007d0200u, 0xf800180fu, 0x02020202u, 0xbf810000u};
         Registered(StorePixelHeader, StorePixelCode.data(), sizeof(StorePixelCode), 1);
         AgcDriverResolveShaderAbi_nid_postfix(&StorePixelHeader.shader, pixelContext, {});
-        StoredSamplesFollowLeadingCoverage(0xa66acc44u, "four coverage samples whose first two sit at the standard two-sample locations");
-        try {
+        const bool stencilWriting = argc == 2 && std::string_view(argv[1]) == "--stencil-writing-color";
+        if (stencilWriting) {
+            Require(GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix(), std::string("the stencil-writing color test needs the guest write watch: ") + GuestWriteWatch::GuestWriteWatchUnavailableReason_nid_postfix());
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(DepthMemory, PlaneBytes * 2);
+            GuestAllocations::Mutation mutation;
+            mutation.Add(DepthMemory, PlaneBytes * 2, true, true, true);
+        }
+        if (!stencilWriting) StoredSamplesFollowLeadingCoverage(0xa66acc44u, "four coverage samples whose first two sit at the standard two-sample locations");
+        if (!stencilWriting) try {
             StoredSamplesFollowLeadingCoverage(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2)");
         } catch (const std::exception& error) {
             if (std::string_view(error.what()).find("custom sample locations require VK_EXT_sample_locations support") == std::string_view::npos) throw;
@@ -449,12 +582,15 @@ int main(int argc, char** argv) {
             GuestAllocations::Mutation mutation;
             mutation.Add(PlainColor, ColorBytes * 2 + ColorBlockBytes * 3, true, true, true);
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--stencil-writing-color") {
-            ReplacingColorDrawRefusedThenShutdown();
-            std::puts("a color draw that replaces the stencil of a two-sample target under a four-sample rasterizer was refused by name");
+        std::fill(EqaaCmask, EqaaCmask + ColorBlockBytes, std::byte{0xff});
+        if (stencilWriting) {
+            StencilWritingColorCollapses(0x622ae6aeu, "the standard four-sample locations");
+            StencilWritingColorCollapses(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
+            StencilWritingColorCollapses(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317)");
+            AgcDriverShutdown_nid_postfix();
+            std::puts("color draws that write the stencil of a two-sample target under a four-sample rasterizer wrote stored sample i from coverage sample i, and a later stencil-EQUAL color draw read the written stencil back");
             return 0;
         }
-        std::fill(EqaaCmask, EqaaCmask + ColorBlockBytes, std::byte{0xff});
         CoverFollowsAnchoredStencil(0x622ae6aeu, "the standard four-sample locations");
         CoverFollowsAnchoredStencil(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
         CoverFollowsAnchoredStencil(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317), whose samples 2 and 3 are assumed to take the lower stored sample of a tie");

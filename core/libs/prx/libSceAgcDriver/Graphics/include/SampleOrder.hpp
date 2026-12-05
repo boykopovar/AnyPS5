@@ -75,6 +75,7 @@ struct DepthAnchorExpand {
     VkExtent2D region{};
     SampleOrderPass sourcePass;
     SampleOrderPass twinPass;
+    bool collapse = false;
 };
 
 HostSampleLocations HostSampleLocationsFor(const Context& context, const State& state);
@@ -90,6 +91,7 @@ void RecordSampleOrder(const Context& context, CommandState& recording, const Sa
 void RecordDepthSampleLocations(const Context& context, VkCommandBuffer commands, const DepthSampleLocations& depth);
 std::string DepthAnchorRefusal(const Context& context, const State& state);
 void RecordDepthAnchorExpand(const Context& context, CommandState& recording, const DepthAnchorExpand& expand, std::vector<std::shared_ptr<void>>& kept);
+void RecordDepthAnchorCollapse(const Context& context, CommandState& recording, const DepthAnchorExpand& expand, std::vector<std::shared_ptr<void>>& kept);
 void RecordDepthSampleImport(const Context& context, CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept);
 std::array<std::span<const std::uint32_t>, 9> SampleOrderShaderModules();
 void ClearSampleOrders(VkDevice device);
