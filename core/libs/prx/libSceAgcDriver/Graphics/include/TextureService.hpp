@@ -202,6 +202,7 @@ private:
         std::uint64_t span = 0;
         std::vector<BindlessPrepared> pending;
         std::uint64_t lastUsed = 0;
+        std::uint64_t primedSerial = 0;
         std::uint64_t evictionEpoch = 0;
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
         std::vector<DeviceImageKeys::Key> surfaceKeys;

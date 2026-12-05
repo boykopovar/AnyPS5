@@ -750,6 +750,7 @@ void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& loc
     tracked.primerNanoseconds += Elapsed(started);
     if (!tracked.pending.empty() || tracked.state != TableState::Prepared) return;
     --preparedTables;
+    tracked.primedSerial = recorder.OpenSerial();
     tracked.state = TableState::Done;
     ++totals.primed;
     totals.primerNanoseconds += tracked.primerNanoseconds;
@@ -1235,7 +1236,8 @@ void TextureService::Revalidate(Recorder& recorder) {
     if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;
         for (const auto& [id, tracked] : tables) {
-            if (tracked.state == TableState::Done && tracked.lastUsed != 0u && tracked.lastUsed < idleBefore) reclaimable.emplace_back(tracked.lastUsed, id);
+            const auto used = std::max(tracked.lastUsed, tracked.primedSerial);
+            if (tracked.state == TableState::Done && used != 0u && used < idleBefore) reclaimable.emplace_back(used, id);
         }
         std::sort(reclaimable.begin(), reclaimable.end());
         for (const auto& [used, id] : reclaimable) {
