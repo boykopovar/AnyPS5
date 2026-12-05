@@ -115,9 +115,13 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
     struct Clear {
         std::vector<DeferredLabel>& labels;
         std::uint32_t queue;
+        VulkanDevice* device;
         ~Clear() {
             const bool failed = std::uncaught_exceptions() != 0;
             if (failed) std::fprintf(stderr, "[gpu] queue 0x%x dropped %zu queued labels: their record failed\n", queue, labels.size());
+            if (failed && device != nullptr) {
+                device->DropEarlyLabelReap();
+            }
             labels.clear();
 
             Graphics::Recorder::CloseLabelGroup(failed ? 0 : GuestMemory::TrackerGeneration());
@@ -125,7 +129,7 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
             Graphics::Recorder::ForgetQueuedLabels();
             queuedLabelsNoted() = 0;
         }
-    } clear{labels, queue};
+    } clear{labels, queue, localDevice};
     bool first = true;
     for (const auto& label : labels) {
         const auto bytes = std::span<const std::byte>(label.bytes).first(label.size);
@@ -139,6 +143,9 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
             KernelWakeSleepers_nid_no_patch();
         }
         noteLabelStore(label.address, bytes, stamp, queue);
+    }
+    if (localDevice != nullptr) {
+        localDevice->ReapAfterEarlyLabel(queue);
     }
     ++labelGroups;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
