@@ -1481,6 +1481,28 @@ void rejectionCapTests(const Device& device) {
 }
 
 void stateConsistencyTests(const Device& device) {
+    {
+        Fixture fixture(device);
+        BindlessTable tiny(fixture.context, DescriptorHeap::Capacities{4u, 2u, 2u});
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(tiny, fixture.resolver, fixture.memory, options);
+        const std::array first{service.Register(fixture.Registration(0u, 1u))};
+        const std::array second{service.Register(fixture.Registration(1u, 1u))};
+        service.Serve(first, recorder);
+        const auto firstSlot = service.Find(fixture.Key(0u));
+        Require(firstSlot.has_value() && firstSlot->slot != 0u, "the initial view filled no slot");
+        Advance(recorder);
+        service.Serve(second, recorder);
+        const auto replacement = service.Find(fixture.Key(1u));
+        Require(replacement.has_value() && replacement->slot != 0u && replacement->slot != firstSlot->slot, "the pending view did not reuse the completed idle slot in a new generation");
+        Require(!service.Find(fixture.Key(0u)).has_value() && service.Totals().imageSlots == 1u, "the full heap kept the old idle view");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
     for (const bool worker : {false, true}) {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());

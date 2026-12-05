@@ -2827,9 +2827,10 @@ BindlessColumn BindlessColumnOf(SpirvValueEmitContext& ctx, const IrValue& inst,
     const auto& kept = ctx.state.program.Metadata().bindlessHandleWords;
     const auto words = kept.find(handle);
     const auto heapWords = column.dynamic ? (column.address ? 2u : 4u) : sources[column.heapSource].dwordCount;
-    if (handle->ArgumentCount() != width || words == kept.end() || words->second.size() != heapWords) ctx.Fail(inst, "has a bindless table handle without its local heap dwords");
-    BindlessColumn found{&column, handle->Argument(0), {}};
-    for (const auto* reference : words->second) found.heap.push_back(reference->Argument(0));
+    if (handle->ArgumentCount() != width || words == kept.end() || words->second.size() != heapWords + static_cast<std::uint32_t>(column.selected)) ctx.Fail(inst, "has a bindless table handle without its local heap dwords");
+    const auto* offset = column.selected ? words->second.back()->Argument(0) : handle->Argument(0);
+    BindlessColumn found{&column, offset, {}};
+    for (std::size_t index = 0u; index < heapWords; ++index) found.heap.push_back(words->second[index]->Argument(0));
     return found;
 }
 

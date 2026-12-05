@@ -1393,6 +1393,10 @@ void RunSelectedRecordTests(AgcDriver::VulkanDevice& device) {
     for (const auto record : {2u, 0u, 1u}) {
         Keys[3] = record;
         const auto selected = Run(device, SelectedTableCode, 1, Lanes, 64);
+        if (selected.bindlessHeap) {
+            const auto address = reinterpret_cast<std::uintptr_t>(Table.data()) + record * Stride + 16u;
+            Require(std::ranges::any_of(selected.bindlessTables, [&](const auto& registration) { return registration.base == address && registration.records == 1u; }), "the bindless table did not prime the one selected record");
+        }
         Require(!Faulted(selected) && (BindlessHeap() || selected.imageTableCount == 1u), "image table selected record: record " + std::to_string(record) + " faulted or bound other entries:\n" + selected.log);
         const auto* words = Table.data() + record * (Stride / 4u);
         const auto control = RunDirect(device, {words[0], words[1], words[2], words[3]}, {words[4], words[5], words[6], words[7]});

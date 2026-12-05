@@ -303,6 +303,12 @@ std::uint32_t DescriptorHeap::LiveSlots(Array array) const {
     return static_cast<std::uint32_t>(std::count(slots.live.begin(), slots.live.end(), true));
 }
 
+bool DescriptorHeap::HasFreeSlot(Array array) const {
+    std::lock_guard lock(mutex);
+    const auto& slots = arrays[static_cast<std::size_t>(array)];
+    return slots.entries.size() < slots.capacity || !slots.free.empty();
+}
+
 std::uint32_t DescriptorHeap::PendingReleases() const {
     std::lock_guard lock(mutex);
     std::size_t pending = 0;

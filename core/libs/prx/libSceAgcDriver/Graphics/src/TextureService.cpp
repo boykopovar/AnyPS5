@@ -454,12 +454,31 @@ std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std:
     return cappedRejection;
 }
 
-std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layout) {
+std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock) {
     if (view == VK_NULL_HANDLE) return 0u;
+    auto& heap = table.Heap();
+    constexpr auto sampled = DescriptorHeap::Array::SampledImages;
+    if (!imageSlots.contains(view) && !heap.HasFreeSlot(sampled)) {
+        heap.Collect(recorder.CompletedThrough());
+        if (!heap.HasFreeSlot(sampled)) {
+            const bool evicted = evictIdle(recorder, 1u, recorder.OpenSerial(), 0u, true);
+            if (evicted || heap.PendingReleases() != 0u) {
+                lock.unlock();
+                try {
+                    recorder.Sync();
+                } catch (...) {
+                    lock.lock();
+                    throw;
+                }
+                lock.lock();
+                heap.Collect(recorder.CompletedThrough());
+            }
+        }
+    }
     auto& ref = imageSlots[view];
     if (ref.references++ == 0u) {
         try {
-            ref.slot = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, view, layout);
+            ref.slot = heap.AllocateImage(sampled, view, layout);
         } catch (...) {
             imageSlots.erase(view);
             throw;
@@ -525,9 +544,9 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
     throw std::runtime_error("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and every entry is used by the batch being recorded");
 }
 
-void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed) {
+void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock) {
     auto value = resolution.value;
-    value.slot = acquireImage(resolution.view, resolution.layout);
+    value.slot = acquireImage(resolution.view, resolution.layout, recorder, lock);
     try {
         value.samplerSlot = acquireSampler(resolution.sampler);
     } catch (...) {
@@ -553,7 +572,7 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         }
     }
     const bool perUse = resolution.perUse;
-    entries[key] = Entry{value, std::move(resolution), lastUsed};
+    entries[key] = Entry{value, std::move(resolution), recorder.OpenSerial()};
     ++surfaceEpoch;
     if (perUse && perUseKeys.insert(key).second) ++perUseEpoch;
 }
@@ -569,12 +588,12 @@ BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
     return resolution;
 }
 
-void TextureService::install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder) {
+void TextureService::install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, Lock& lock) {
     if (entries.contains(key)) {
         discard(resolution, recorder);
         return;
     }
-    place(key, std::move(resolution), recorder, recorder.OpenSerial());
+    place(key, std::move(resolution), recorder, lock);
     ++totals.created;
 }
 
@@ -627,7 +646,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     auto value = fresh.value;
     try {
-        value.slot = acquireImage(fresh.view, fresh.layout);
+        value.slot = acquireImage(fresh.view, fresh.layout, recorder, lock);
     } catch (...) {
         found->second.lastUsed = lastUsed;
         discard(fresh, recorder);
@@ -697,7 +716,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 resolution = {};
                 resolution.value.fault = refuse(item.key, refusal, item.permanent && refusal == item.refusal);
             }
-            install(item.key, std::move(resolution), recorder);
+            install(item.key, std::move(resolution), recorder, lock);
         }
     } catch (...) {
         if (!lock.owns_lock()) lock.lock();
@@ -961,7 +980,7 @@ std::uint64_t TextureService::currentBudget() {
     return budgetBytes;
 }
 
-bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes) {
+bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, bool needImageSlot) {
     std::set<DeviceImageKeys::Key> protectedKeys;
     std::set<BindlessUse> protectedUses;
     for (const auto& [id, tracked] : tables) {
@@ -981,6 +1000,28 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
         idle.emplace_back(entry.lastUsed, key);
     }
     std::sort(idle.begin(), idle.end());
+    if (needImageSlot) {
+        std::map<VkImageView, std::uint32_t> idleReferences;
+        for (const auto& [used, key] : idle) {
+            const auto view = entries.at(key).resolution.view;
+            if (view != VK_NULL_HANDLE) ++idleReferences[view];
+        }
+        VkImageView victim = VK_NULL_HANDLE;
+        for (const auto& [used, key] : idle) {
+            const auto view = entries.at(key).resolution.view;
+            if (view == VK_NULL_HANDLE || idleReferences.at(view) != imageSlots.at(view).references) continue;
+            victim = view;
+            break;
+        }
+        if (victim == VK_NULL_HANDLE) return false;
+        for (const auto& [used, key] : idle) {
+            if (entries.at(key).resolution.view != victim) continue;
+            retiring.insert(key);
+            ++totals.evicted;
+        }
+        retireNow(recorder);
+        return true;
+    }
     std::uint64_t projected = pinnedBytes;
     std::map<const void*, std::uint32_t> dropping;
     std::size_t taken = 0;
