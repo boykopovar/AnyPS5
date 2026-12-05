@@ -23,6 +23,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
+#include <memory>
 #include <fstream>
 #include <initializer_list>
 #include <limits>
@@ -1247,8 +1248,9 @@ static void CopyCase(std::uint16_t pointCount, std::uint16_t contourCount, int s
     }
     GuestOutline source{contourCount, pointCount, pointCount ? points.data() + 1 : nullptr,
                         pointCount ? tags.data() + 1 : nullptr, contourCount ? contours.data() + 1 : nullptr, sourceFlags};
-    GuestOutline target{contourCount, pointCount, pointCount ? copied.data() + 1 : nullptr,
-                        pointCount ? copiedTags.data() + 1 : nullptr, contourCount ? copiedContours.data() + 1 : nullptr, targetFlags};
+    auto targetPtr = std::make_unique<GuestOutline>(GuestOutline{contourCount, pointCount, pointCount ? copied.data() + 1 : nullptr,
+                        pointCount ? copiedTags.data() + 1 : nullptr, contourCount ? copiedContours.data() + 1 : nullptr, targetFlags});
+    auto& target = *targetPtr;
     const auto originalSource = source;
     auto expectedTarget = target;
     const auto originalPoints = points;
@@ -1301,11 +1303,12 @@ static void InvalidAndSelfCopies() {
     unsigned char tags[]{1, 1, 0, 1};
     std::uint16_t contour = 3;
     for (int field = 0; field < 6; ++field) {
-        GuestVector copied[4]{};
-        unsigned char copiedTags[4]{};
-        std::uint16_t copiedContour = 0;
+        std::vector<GuestVector> copied(4);
+        std::vector<unsigned char> copiedTags(4);
+        auto copiedContour = std::make_unique<std::uint16_t>(0);
         GuestOutline from{1, 4, points, tags, &contour, 0};
-        GuestOutline to{1, 4, copied, copiedTags, &copiedContour, 0x1234};
+        auto toPtr = std::make_unique<GuestOutline>(GuestOutline{1, 4, copied.data(), copiedTags.data(), copiedContour.get(), 0x1234});
+        auto& to = *toPtr;
         if (field == 0) from.points = reinterpret_cast<GuestVector*>(std::uintptr_t{0x10});
         if (field == 1) from.tags = reinterpret_cast<unsigned char*>(std::uintptr_t{0x10});
         if (field == 2) from.contours = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
@@ -1314,7 +1317,7 @@ static void InvalidAndSelfCopies() {
         if (field == 5) to.contours = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
         const auto before = to;
         Require(FT_Outline_Copy_nid_postfix(&from, &to) == FT_Err_Invalid_Outline);
-        Require(Equal(to, before) && copiedContour == 0);
+        Require(Equal(to, before) && *copiedContour == 0);
         for (int index = 0; index < 4; ++index) Require(copied[index].x == 0 && copied[index].y == 0 && copiedTags[index] == 0);
     }
 }

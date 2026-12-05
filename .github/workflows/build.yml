@@ -715,6 +715,25 @@ jobs:
           rm -f "$zip.part"
           echo "::warning::could not prefetch $name; leaving the download to CMake"
       - run: cmake -S . -B build $CONFIGURE -DANYPS5_ENABLE_SPIRV_TOOLS=ON "-DCMAKE_EXE_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_SHARED_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_MODULE_LINKER_FLAGS=$LINKER_FLAGS"
+      - name: Check the CTest the build tree uses
+        shell: bash
+        env:
+          CMAKE_VERSION: 4.2.3
+          CMAKE_SHA256: 5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5ef650c23
+        run: |
+          ctest=$(sed -n 's/^CMAKE_CTEST_COMMAND:INTERNAL=//p' build/CMakeCache.txt)
+          if "$ctest" --version; then exit 0; fi
+
+          echo "::warning::$ctest could not start. Using the Kitware bundle."
+          dir=$(mktemp -d "$RUNNER_TEMP/anyps5-cmake.XXXXXX")
+          name=cmake-$CMAKE_VERSION-linux-x86_64.tar.gz
+          curl -fsSL --retry 3 -o "$dir/$name" "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/$name"
+          echo "$CMAKE_SHA256  $dir/$name" | sha256sum -c -
+          tar -xzf "$dir/$name" --strip-components=1 -C "$dir"
+          rm "$dir/$name"
+          "$dir/bin/cmake" -S . -B build $CONFIGURE
+          "$(sed -n 's/^CMAKE_CTEST_COMMAND:INTERNAL=//p' build/CMakeCache.txt)" --version
+          echo "$dir/bin" >> "$GITHUB_PATH"
       - name: Check that every test executable is registered with ctest
         run: python3 tools/check_test_registration.py build
       - if: ${{ inputs.select }}
