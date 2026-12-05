@@ -8,6 +8,10 @@
 #include <unistd.h>
 #endif
 #include "SceTypes.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "prx/libSceHttp2/Transport.hpp"
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include "prx/libSceNet/include/Net.hpp"
@@ -654,6 +658,178 @@ void UnmappedGzipReadData(int context) {
     Require(sceHttp2DeleteRequest(request) == 0);
 }
 
+std::uintptr_t g_hostWriteExpectedA = 0;
+std::uintptr_t g_hostWriteExpectedB = 0;
+std::size_t g_hostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t) {
+    if (address == g_hostWriteExpectedA || address == g_hostWriteExpectedB) {
+        ++g_hostWriteHits;
+    }
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+struct GuardedPage {
+    void* data = nullptr;
+    std::size_t size = 0;
+
+    GuardedPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        data = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        void* mapped = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        data = mapped == MAP_FAILED ? nullptr : mapped;
+#endif
+    }
+
+    ~GuardedPage() {
+        if (!data) return;
+#ifdef _WIN32
+        VirtualFree(data, 0, MEM_RELEASE);
+#else
+        munmap(data, size);
+#endif
+    }
+
+    bool SetReadOnly() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        return VirtualProtect(data, size, PAGE_READONLY, &oldProtect) != 0;
+#else
+        return mprotect(data, size, PROT_READ) == 0;
+#endif
+    }
+
+    bool SetReadWrite() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        return VirtualProtect(data, size, PAGE_READWRITE, &oldProtect) != 0;
+#else
+        return mprotect(data, size, PROT_READ | PROT_WRITE) == 0;
+#endif
+    }
+};
+
+void ResponseMetadataUsesHostWrite(int tmpl) {
+    const std::string response =
+        "HTTP/1.1 200 OK\r\n"
+        "Transfer-Encoding: chunked\r\n"
+        "Trailer: X-Trailer\r\n"
+        "Connection: close\r\n\r\n"
+        "4\r\ntest\r\n"
+        "0\r\n"
+        "X-Trailer: ok\r\n\r\n";
+    const std::string url = ServePlainHttpOnce(response);
+    const int request = sceHttp2CreateRequestWithURL(tmpl, "GET", url.c_str(), 0);
+    Require(request > 0);
+    Require(sceHttp2SendRequest(request, nullptr, 0) == 0);
+    std::array<char, 16> body{};
+    int total = 0;
+    while (true) {
+        const int n = sceHttp2ReadData(request, body.data() + total, body.size() - static_cast<std::size_t>(total));
+        Require(n >= 0);
+        if (n == 0) break;
+        total += n;
+    }
+    Require(total == 4);
+
+    GuardedPage page;
+    Require(page.data != nullptr);
+    auto* base = static_cast<std::uint8_t*>(page.data);
+    auto* kind = reinterpret_cast<int*>(base);
+    auto* length = reinterpret_cast<std::uint64_t*>(base + 16);
+    auto* headerPtr = reinterpret_cast<char**>(base + 32);
+    auto* headerSize = reinterpret_cast<std::size_t*>(base + 48);
+
+    {
+        ScopedHostWriteHook hook;
+        g_hostWriteExpectedA = reinterpret_cast<std::uintptr_t>(kind);
+        g_hostWriteExpectedB = reinterpret_cast<std::uintptr_t>(length);
+        g_hostWriteHits = 0;
+        errno = EINVAL;
+        Require(sceHttp2GetResponseContentLength(request, kind, length) == 0);
+        Require(g_hostWriteHits >= 2);
+        Require(errno == EINVAL);
+
+        g_hostWriteExpectedA = reinterpret_cast<std::uintptr_t>(headerPtr);
+        g_hostWriteExpectedB = reinterpret_cast<std::uintptr_t>(headerSize);
+        g_hostWriteHits = 0;
+        errno = EINVAL;
+        Require(sceHttp2GetAllResponseHeaders(request, headerPtr, headerSize) == 0);
+        Require(*headerPtr != nullptr && *headerSize > 0);
+        Require(g_hostWriteHits >= 2);
+        Require(errno == EINVAL);
+
+        g_hostWriteHits = 0;
+        errno = EINVAL;
+        Require(sceHttp2GetAllTrailingHeaders(request, headerPtr, headerSize) == 0);
+        Require(*headerPtr != nullptr && *headerSize > 0);
+        Require(g_hostWriteHits >= 2);
+        Require(errno == EINVAL);
+
+        Require(page.SetReadOnly());
+        g_hostWriteExpectedA = reinterpret_cast<std::uintptr_t>(kind);
+        g_hostWriteExpectedB = reinterpret_cast<std::uintptr_t>(length);
+        g_hostWriteHits = 0;
+        errno = EINVAL;
+        Require(sceHttp2GetResponseContentLength(request, kind, length) == nullPointer);
+        Require(g_hostWriteHits >= 1);
+        Require(errno == EINVAL);
+
+        g_hostWriteExpectedA = reinterpret_cast<std::uintptr_t>(headerPtr);
+        g_hostWriteExpectedB = reinterpret_cast<std::uintptr_t>(headerSize);
+        g_hostWriteHits = 0;
+        errno = EINVAL;
+        Require(sceHttp2GetAllResponseHeaders(request, headerPtr, headerSize) == nullPointer);
+        Require(g_hostWriteHits >= 1);
+        Require(errno == EINVAL);
+
+        g_hostWriteHits = 0;
+        errno = EINVAL;
+        Require(sceHttp2GetAllTrailingHeaders(request, headerPtr, headerSize) == nullPointer);
+        Require(g_hostWriteHits >= 1);
+        Require(errno == EINVAL);
+    }
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        Require(page.SetReadWrite());
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page.data, page.size);
+        errno = EINVAL;
+        Require(sceHttp2GetResponseContentLength(request, kind, length) == 0);
+        Require(errno == EINVAL);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page.data, page.size);
+
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page.data, page.size);
+        errno = EINVAL;
+        Require(sceHttp2GetAllResponseHeaders(request, headerPtr, headerSize) == 0);
+        Require(errno == EINVAL);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page.data, page.size);
+
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page.data, page.size);
+        errno = EINVAL;
+        Require(sceHttp2GetAllTrailingHeaders(request, headerPtr, headerSize) == 0);
+        Require(errno == EINVAL);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page.data, page.size);
+    }
+#endif
+
+    Require(sceHttp2DeleteRequest(request) == 0);
+}
+
 }
 
 int main() {
@@ -715,6 +891,7 @@ int main() {
     CopyOutAcrossWritableBoundaryReturnsInvalidValue(tmpl);
     BoundaryReadReturnsPrefixAndStaysUsable(tmpl);
     PartialCopyOutToleratesShortReads(tmpl);
+    ResponseMetadataUsesHostWrite(tmpl);
 
     std::puts("guest_http2_guest_pointers ok");
     return 0;

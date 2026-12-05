@@ -1394,7 +1394,7 @@ int Request::ContentLength(int* kind, std::uint64_t* length) {
     if (state->networkResult) return ResponseUnavailable;
     Require(kind && length, "sceHttp2GetResponseContentLength: null output");
     if (!state->ready) return ResponseUnavailable;
-    if (!GuestWritable_nid_no_patch(kind, sizeof(*kind)) || !GuestWritable_nid_no_patch(length, sizeof(*length))) return NullPointer;
+    if (!Http2Guest::Writable(kind, sizeof(*kind)) || !Http2Guest::Writable(length, sizeof(*length))) return NullPointer;
     const bool known = state->hasLength && (!state->GzipResponse() || (!state->settings.inflateGzip && ApplicationCompiledSdkVersion() >= 0x12500000));
     const int outputKind = known ? 0 : state->chunked ? 2 : 1;
     const std::uint64_t outputLength = known ? state->contentLength : 0;
@@ -1405,7 +1405,7 @@ int Request::Headers(char** header, std::size_t* size) {
     auto lock = state->Lock();
     if (state->networkResult) return state->networkResult;
     Require(header && size && state->ready, "sceHttp2GetAllResponseHeaders: null output or response unavailable");
-    if (!GuestWritable_nid_no_patch(header, sizeof(*header)) || !GuestWritable_nid_no_patch(size, sizeof(*size))) return NullPointer;
+    if (!Http2Guest::Writable(header, sizeof(*header)) || !Http2Guest::Writable(size, sizeof(*size))) return NullPointer;
     auto& block = state->version < 3 ? state->rawHeaders : state->allHeaders;
     char* outputHeader = block.data();
     std::size_t outputSize = block.size();
@@ -1426,7 +1426,7 @@ int Request::TrailingHeaders(char** header, std::size_t* size) {
     if (state->networkResult) return state->networkResult;
     Require(header && size && state->ready && state->ended, "sceHttp2GetAllTrailingHeaders: null output or response unavailable");
     Require(!state->trailerHeaders.empty(), "sceHttp2GetAllTrailingHeaders: response has no trailers");
-    if (!GuestWritable_nid_no_patch(header, sizeof(*header)) || !GuestWritable_nid_no_patch(size, sizeof(*size))) return NullPointer;
+    if (!Http2Guest::Writable(header, sizeof(*header)) || !Http2Guest::Writable(size, sizeof(*size))) return NullPointer;
     char* const outputHeader = state->trailerHeaders.data();
     const std::size_t outputSize = state->trailerHeaders.size();
     return Http2Guest::Store(header, outputHeader) && Http2Guest::Store(size, outputSize) ? 0 : NullPointer;
