@@ -2685,7 +2685,8 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool watchedHostPointer = watching.hostPointer;
     const bool watchedDmaBuf = watching.dmaBuf;
 #ifndef _WIN32
-    const bool dmaBufOnly = state.dmaBufSelected && sharedBacked(context, base, bytes);
+    const bool hostFallback = state.dmaBufSelected && context.dmaBufImport && GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
+    const bool dmaBufOnly = hostFallback || (state.dmaBufSelected && sharedBacked(context, base, bytes));
 #else
     constexpr bool dmaBufOnly = false;
 #endif
@@ -2704,8 +2705,24 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }, watchedHostPointer);
     if (step == readTrapped) return nullptr;
 #ifndef _WIN32
+    const auto retryHostPointer = [&](const char* reason) {
+        discardFailedImport(context, entry);
+        if (requester == ImportRequester::ColorTarget && !watchedHostPointer) return false;
+        std::fprintf(stderr, "[gpu] dma-buf import of 0x%llx+0x%llx %s at %s; host-pointer import\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), reason, step);
+        step = readTrapped;
+        GuestMemory::ImportWatched(base, bytes, [&] {
+            step = createHostPointerImport(context, entry, result);
+            return step == nullptr;
+        }, watchedHostPointer);
+        return step != readTrapped;
+    };
+    const auto failDmaBuf = [&] {
+        char message[160];
+        std::snprintf(message, sizeof(message), "AGC graphics: dma-buf import of 0x%llx+0x%llx failed at %s (%d)", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), step, static_cast<int>(result));
+        throw DmaBufImportFailure(message);
+    };
     if (dmaBufOnly) {
-        const bool hostFallback = GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
+        step = readTrapped;
         GuestMemory::ImportWatched(base, bytes, [&] {
             try {
                 step = createSharedBackingImport(context, entry, result);
@@ -2716,19 +2733,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             }
             return step == nullptr;
         }, watchedDmaBuf);
+        if (step == readTrapped) return nullptr;
         const bool refused = step != nullptr && (std::strcmp(step, "UDMABUF_CREATE") == 0 || std::strcmp(step, "UDMABUF_CREATE_LIST") == 0);
-        if (step != nullptr && (refused || hostFallback)) {
-            if (requester == ImportRequester::ColorTarget && !watchedHostPointer) return failedImport();
-            std::fprintf(stderr, "[gpu] dma-buf import of 0x%llx+0x%llx %s at %s; host-pointer import\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), refused ? "refused by udmabuf" : "of flexible memory failed", step);
-            discardFailedImport(context, entry);
-            GuestMemory::ImportWatched(base, bytes, [&] {
-                step = createHostPointerImport(context, entry, result);
-                return step == nullptr;
-            }, watchedHostPointer);
-        } else if (step != nullptr) {
-            char message[160];
-            std::snprintf(message, sizeof(message), "AGC graphics: dma-buf import of 0x%llx+0x%llx failed at %s (%d)", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), step, static_cast<int>(result));
-            throw DmaBufImportFailure(message);
+        if (step != nullptr) {
+            if (!refused && !hostFallback) failDmaBuf();
+            if (!retryHostPointer(refused ? "refused by udmabuf" : "failed")) return failedImport();
         }
     } else if (step != nullptr && watchedDmaBuf != watchedHostPointer && state.dmaBufImportsCoherent) {
         int runsFile = -1;
@@ -2746,14 +2755,11 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         static const bool traceSettle = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
         const auto start = std::chrono::steady_clock::now();
         if ((step = settleImport(context, state, entry, result)) != nullptr) {
-            destroyImport(context, entry);
-            entry.buffer = VK_NULL_HANDLE;
-            entry.memory = VK_NULL_HANDLE;
-            entry.chunk.reset();
-            if (dmaBufOnly) {
-                char message[160];
-                std::snprintf(message, sizeof(message), "AGC graphics: dma-buf import of 0x%llx+0x%llx failed at %s (%d)", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), step, static_cast<int>(result));
-                throw DmaBufImportFailure(message);
+            if (hostFallback && result != VK_ERROR_DEVICE_LOST) {
+                if (!retryHostPointer("failed")) return failedImport();
+            } else {
+                discardFailedImport(context, entry);
+                if (dmaBufOnly) failDmaBuf();
             }
         } else if (traceSettle) {
             std::fprintf(stderr, "[gpu] settled the dma-buf import of 0x%llx+0x%llx on the settle queue in %.2f ms\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());

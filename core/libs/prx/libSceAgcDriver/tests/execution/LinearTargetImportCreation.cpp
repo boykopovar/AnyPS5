@@ -32,6 +32,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <vector>
 
 namespace AgcDriver {
@@ -461,6 +462,72 @@ PFN_vkVoidFunction ResolveDmaBufRefusal(VkDevice device, const char* name) {
     return DmaBufOriginalDeviceProc(device, name);
 }
 
+std::atomic<std::uintptr_t> FallbackAddress{0};
+std::atomic<std::uint32_t> FallbackRefusals{0};
+VkQueue RefusedSettleQueue = VK_NULL_HANDLE;
+
+bool FallbackRange(std::uintptr_t address, std::size_t bytes) {
+    return address == FallbackAddress.load(std::memory_order_relaxed) && bytes == ResidentBytes;
+}
+
+bool RefuseBackingDuplicate(std::uintptr_t address, std::size_t bytes, int*, GuestArena::SharedBackingRun*, std::size_t, std::size_t*) {
+    if (!FallbackRange(address, bytes)) return false;
+    FallbackRefusals.fetch_add(1, std::memory_order_relaxed);
+    throw std::system_error(std::make_error_code(std::errc::too_many_files_open), "duplicate test backing");
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL RefuseSettle(VkQueue queue, std::uint32_t, const VkSubmitInfo*, VkFence) {
+    Require(queue == RefusedSettleQueue, "the injected refusal was not on the settle queue");
+    FallbackRefusals.fetch_add(1, std::memory_order_relaxed);
+    return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+}
+
+PFN_vkVoidFunction ResolveSettleRefusal(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkQueueSubmit") == 0) return reinterpret_cast<PFN_vkVoidFunction>(RefuseSettle);
+    return ResolveDmaBufRefusal(device, name);
+}
+
+bool DmaBufHostFallback(AgcDriver::VulkanDevice& device, bool settle) {
+    using namespace AgcDriver::Graphics;
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (!DmaBufImportSelected(context) || !context.hostPointerImport || (settle && (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr))) {
+        std::puts("skipped, the device does not support selected dma-buf imports with this host-pointer fallback fixture");
+        return false;
+    }
+    SetHostImportRangeWindow(0);
+    DmaBufOriginalDeviceProc = context.deviceProc;
+    RefusedSettleQueue = context.settleQueue;
+    context.deviceProc = settle ? ResolveSettleRefusal : ResolveDmaBufRefusal;
+    for (const auto requester : {ImportRequester::Access, ImportRequester::ColorTarget}) {
+        Block block(ResidentBytes, 0, true);
+        GuestArena::GuestArenaSetSharedBackingHostFallback_nid_no_patch(FallbackRange);
+        if (!settle) GuestArena::GuestArenaSetSharedBackingRuns_nid_postfix(RefuseBackingDuplicate);
+        struct ResetFallback {
+            ~ResetFallback() { FallbackAddress.store(0, std::memory_order_relaxed); }
+        } reset;
+        Require(block.Watched(), "the fallback fixture did not start watched");
+        FallbackAddress.store(block.Address(), std::memory_order_relaxed);
+        FallbackRefusals.store(0, std::memory_order_relaxed);
+        DmaBufHostPointerQueries.store(0, std::memory_order_relaxed);
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const auto* imported = HostImportFor(context, block.Address(), block.bytes, requester);
+        Require(FallbackRefusals.load(std::memory_order_relaxed) == 1, "the injected dma-buf refusal was not reached exactly once");
+        if (requester == ImportRequester::ColorTarget) {
+            Require(imported == nullptr && block.Watched(), "color target fallback accepted an import or dropped tracking");
+            Require(DmaBufHostPointerQueries.load(std::memory_order_relaxed) == 0, "the color target attempted an unwatched host-pointer import");
+        } else {
+            Require(DmaBufHostPointerQueries.load(std::memory_order_relaxed) == 1, "access did not attempt one host-pointer import");
+            if (imported != nullptr) {
+                Require(!imported->dmaBuf && imported->unwatched, "access did not use the host-pointer import it accepted");
+            } else {
+                Require(block.Watched() && ExistingHostImportFor(context, block.Address(), block.bytes) == nullptr, "access could not fall back to copies with tracking intact");
+            }
+        }
+    }
+    std::puts(settle ? "settle refusal uses the host fallback policy" : "descriptor refusal uses the host fallback policy");
+    return true;
+}
+
 PFN_vkCreateBuffer SparseOriginalCreate = nullptr;
 std::atomic<std::uint32_t> SparseRefusals{0};
 
@@ -607,6 +674,7 @@ int main(int argc, char** argv) {
         const std::string_view only = argc > 1 ? argv[1] : "";
 #ifdef __linux__
         if (only == "--dma-buf-watch-loss-before" || only == "--dma-buf-watch-loss-after") return DmaBufWatchLoss(*device, only == "--dma-buf-watch-loss-before" ? 1 : 2) ? 0 : VulkanTestSkipped;
+        if (only == "--dma-buf-settle-fallback" || only == "--dma-buf-descriptor-fallback") return DmaBufHostFallback(*device, only == "--dma-buf-settle-fallback") ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-sparse-failure") return DmaBufSparseFailure(*device) ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-created" || only == "--dma-buf-refused") return DmaBufColorTarget(*device, only == "--dma-buf-refused") ? 0 : VulkanTestSkipped;
 #endif
