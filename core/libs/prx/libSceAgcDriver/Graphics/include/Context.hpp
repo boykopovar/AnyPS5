@@ -366,6 +366,8 @@ struct Context {
     }
     VertexInputCache* vertexInputs = nullptr;
     VertexBufferFormats* vertexFormats = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 imageFormatProperties2 = nullptr;
+    bool imageViewFormatReinterpretation = true;
 
     template<typename TFunction>
     TFunction Function(FunctionName name) const {

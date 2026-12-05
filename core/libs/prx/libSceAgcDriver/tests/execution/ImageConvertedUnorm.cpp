@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -891,6 +892,55 @@ void CheckPacked16(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::u
     }
 }
 
+void CheckPacked16Clear(AgcDriver::VulkanDevice& device, std::uint32_t format) {
+    using namespace AgcDriver::Graphics;
+    GuestBlock block;
+    std::fill_n(block.Data(), BlockBytes, std::uint8_t{0x5a});
+    GuestTextureResource descriptor{};
+    descriptor.baseAddress = reinterpret_cast<std::uintptr_t>(block.Data());
+    descriptor.width = 256;
+    descriptor.height = 128;
+    descriptor.mipCount = 1;
+    descriptor.tileMode = TextureTileMode::kLinear;
+    descriptor.dimension = TextureDimension::k2D;
+    descriptor.format = format;
+    const auto context = device.graphicsContext();
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto texture = StorageTexture::Create(context, *context.detiler, descriptor, 0);
+    const auto nativeFormat = HostStorageFormat(context, ResolveTextureFormat(format));
+    if (nativeFormat != VK_FORMAT_R16_UINT) {
+        VkFormatProperties features{};
+        context.formatProperties(context.physical, nativeFormat, &features);
+        VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+        if ((features.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        const VkPhysicalDeviceImageFormatInfo2 requested{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, nullptr, nativeFormat, VK_IMAGE_TYPE_2D,
+            VK_IMAGE_TILING_OPTIMAL, usage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT};
+        VkImageFormatProperties2 supported{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+        const auto result = context.imageFormatProperties2(context.physical, &requested, &supported);
+        if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) {
+            Require(texture->AllowsViewFormat(nativeFormat) && texture->AllowsViewFormat(VK_FORMAT_R16_UINT) &&
+                !texture->AllowsViewFormat(VK_FORMAT_R16_SFLOAT), "the packed fallback did not restrict views to the native and backing formats");
+        } else {
+            Check(result, "query packed storage format for clear test");
+        }
+    }
+
+    constexpr std::uint32_t word = 0xd543d543u;
+    constexpr std::array pattern{word, word, word, word};
+    const char* refusal = nullptr;
+    const bool cleared = texture->FillClear(pattern, StorageTexture::WholeImage, refusal);
+    Require(cleared, refusal != nullptr ? refusal : "the packed storage image could not be cleared");
+    texture->WriteBack();
+    recorder.Submit();
+    Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "wait for packed storage clear");
+    for (std::size_t offset = 0; offset < BlockBytes; offset += sizeof(word)) {
+        std::uint32_t actual;
+        std::memcpy(&actual, block.Data() + offset, sizeof(actual));
+        Require(actual == word, "packed image clear changed the texel bytes for format " + std::to_string(format) + " at " + std::to_string(offset));
+    }
+}
+
 bool SameDepth24(std::uint32_t bits, std::uint32_t depth) {
     const auto actual = StoreField(bits, 0xffffffu);
     return actual + 1u >= depth && actual <= depth + 1u;
@@ -1018,6 +1068,7 @@ int main(int argc, char** argv) {
             const auto format = static_cast<std::uint32_t>(std::stoul(argv[2]));
             Require(format == 133u || format == 134u || format == 135u || format == 136u, "unsupported packed storage test format");
             CheckPacked16(*device, texels, format);
+            CheckPacked16Clear(*device, format);
             std::cout << "Packed 16-bit storage image tests passed\n";
             return 0;
         }

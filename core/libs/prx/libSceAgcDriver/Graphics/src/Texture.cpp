@@ -1786,6 +1786,27 @@ std::uint32_t Float16StorageComponents(VkFormat format) {
     }
 }
 
+bool StorageImageFitsWithUsage(const Context& context, const VkImageCreateInfo& image) {
+    VkImageFormatProperties properties{};
+    VkResult result;
+    if (context.imageFormatProperties2 != nullptr) {
+        const VkPhysicalDeviceImageFormatInfo2 requested{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2,
+            image.pNext, image.format, image.imageType, image.tiling, image.usage, image.flags};
+        VkImageFormatProperties2 supported{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+        result = context.imageFormatProperties2(context.physical, &requested, &supported);
+        properties = supported.imageFormatProperties;
+    } else if (context.imageFormatProperties != nullptr) {
+        result = context.imageFormatProperties(context.physical, image.format, image.imageType, image.tiling, image.usage, image.flags, &properties);
+    } else {
+        return true;
+    }
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) return false;
+    Check(result, "query storage image format properties");
+    return properties.maxExtent.width >= image.extent.width && properties.maxExtent.height >= image.extent.height &&
+        properties.maxExtent.depth >= image.extent.depth && properties.maxMipLevels >= image.mipLevels &&
+        properties.maxArrayLayers >= image.arrayLayers && (properties.sampleCounts & image.samples) != 0;
+}
+
 bool Float16TransfersKeepBits(const Context& context, VkFormat format, bool colorAttachment) {
     const auto components = Float16StorageComponents(format);
     if (components == 0u) return true;
@@ -1833,6 +1854,7 @@ bool Float16TransfersKeepBits(const Context& context, VkFormat format, bool colo
         if (colorAttachment) info.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        Require(StorageImageFitsWithUsage(context, info), "fp16 storage transfer probe image format is unsupported");
         Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &info, nullptr, &image), "vkCreateImage fp16 storage transfer probe");
         VkMemoryRequirements requirements{};
         context.Function<PFN_vkGetImageMemoryRequirements>("vkGetImageMemoryRequirements")(context.device, image, &requirements);
@@ -2125,17 +2147,6 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateWithStorageFormat(const Co
     return texture;
 }
 
-void StorageTexture::clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range) {
-    if (imageFormat == VK_FORMAT_R8G8B8A8_UINT && storageFormat == VK_FORMAT_R32_UINT) {
-        const auto bits = value.uint32[0];
-        for (std::uint32_t component = 0; component < 4; ++component) value.uint32[component] = (bits >> (8 * component)) & 0xffu;
-    } else if (imageFormat == UintStorageViewFormat(storageFormat)) {
-        const auto components = Float16StorageComponents(storageFormat);
-        for (std::uint32_t component = 0; component < components; ++component) value.uint32[component] = Float16Bits(value.float32[component]);
-    }
-    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
-}
-
 StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel, VkFormat rawStorageFormat, VkFormat typedViewFormat, VkFormat rawViewFormat) : context(context), detiler(detiler), descriptor(descriptor) {
     try {
         Require(!IsBlockCompressed(descriptor.format), "block-compressed textures cannot be storage images");
@@ -2146,9 +2157,8 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         storageFormat = vkFormat;
         rawUINTViewFormat = rawViewFormat;
         guestTypedStorageViewFormat = rawViewFormat != VK_FORMAT_UNDEFINED || typedViewFormat != VK_FORMAT_UNDEFINED ? typedViewFormat : storageFormat;
-        VkFormatProperties storageProperties{};
-        context.formatProperties(context.physical, vkFormat, &storageProperties);
-        attachable = (descriptor.dimension == TextureDimension::k2D || descriptor.dimension == TextureDimension::k3D || descriptor.dimension == TextureDimension::k2DArray) && (storageProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+        const auto usage = StorageImageUsage(context, vkFormat, descriptor.dimension);
+        attachable = (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
         imageFormat = descriptor.format == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float) && storageFormat == VK_FORMAT_R32_UINT ? VK_FORMAT_R8G8B8A8_UINT : StorageImageFormatFor(context, storageFormat, attachable);
 #ifdef APS5_DEBUG_LOG
         AGC_LOG_DEFERRED(stdout, "StorageTexture address=0x%llx %ux%u mips=%u mip=%u layers=%u base=%u dim=%d tile=%d format=%u vk=%d", static_cast<unsigned long long>(descriptor.baseAddress), descriptor.width, descriptor.height, descriptor.mipCount, mipLevel,
@@ -2184,7 +2194,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
 
         VkImageCreateInfo imageInfo{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
         // Sampled views of other same-size formats (sRGB, reinterpretations) read the image directly.
-        imageInfo.flags = (descriptor.dimension == TextureDimension::kCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) | (descriptor.dimension == TextureDimension::k3D ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u) | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
+        imageInfo.flags = StorageImageFlags(descriptor);
         imageInfo.imageType = ImageTypeFor(descriptor.dimension);
         imageInfo.format = imageFormat;
         imageInfo.extent = {descriptor.width, descriptor.height, geometry.imageDepth};
@@ -2193,8 +2203,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         imageInfo.arrayLayers = geometry.imageLayers;
         imageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
         imageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
-        imageInfo.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-        if (attachable) imageInfo.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+        imageInfo.usage = usage;
         imageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         imageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
         std::array<VkFormat, 3> storageViewFormats{};
@@ -2204,6 +2213,7 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
             for (std::uint32_t index = 0; index < storageViewFormatCount; ++index) {
                 if (storageViewFormats[index] == format) return;
             }
+            Require(storageViewFormatCount < storageViewFormats.size(), "too many storage image view formats");
             storageViewFormats[storageViewFormatCount++] = format;
         };
         addStorageViewFormat(imageFormat);
@@ -2211,12 +2221,26 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         addStorageViewFormat(guestTypedStorageViewFormat);
         addStorageViewFormat(rawUINTViewFormat);
         VkImageFormatListCreateInfo formatList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
-        if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && storageViewFormatCount > 1 && context.imageFormatList) {
+        const auto restrictViews = [&] {
             allowedViewFormats = storageViewFormats;
             allowedViewFormatCount = storageViewFormatCount;
             formatList.viewFormatCount = allowedViewFormatCount;
             formatList.pViewFormats = allowedViewFormats.data();
             imageInfo.pNext = &formatList;
+        };
+        if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && storageViewFormatCount > 1 && context.imageFormatList) restrictViews();
+        if (!StorageImageFitsWithUsage(context, imageInfo)) {
+            const auto fallback = PackedStorageViewFormat(storageFormat);
+            const auto reportUnsupported = [&] {
+                const auto reason = "storage image format " + std::to_string(storageFormat) + " with usage " + std::to_string(imageInfo.usage);
+                NotImplemented_nid_no_patch(reason.c_str());
+            };
+            if (fallback == VK_FORMAT_UNDEFINED || !context.imageFormatList || !context.imageViewFormatReinterpretation) reportUnsupported();
+            imageInfo.format = fallback;
+            addStorageViewFormat(fallback);
+            restrictViews();
+            if (!StorageImageFitsWithUsage(context, imageInfo)) reportUnsupported();
+            imageFormat = fallback;
         }
         Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &imageInfo, nullptr, &image), "vkCreateImage storage");
         imageAllocation = AllocateImageMemory(context, image, imageInfo, "vkAllocateMemory storage texture", true, true);
@@ -2437,6 +2461,10 @@ bool ClearLayoutFor(VkFormat format, ClearLayout& layout) {
         case VK_FORMAT_R32G32B32A32_UINT: uniform(ClearKind::Uint, 4, 32); return true;
         case VK_FORMAT_R32G32B32A32_SINT: uniform(ClearKind::Sint, 4, 32); return true;
         case VK_FORMAT_R32G32B32A32_SFLOAT: uniform(ClearKind::Float, 4, 32); return true;
+        case VK_FORMAT_R5G6B5_UNORM_PACK16: layout = {ClearKind::Unorm, 3, {{0, 5, 2}, {5, 6, 1}, {11, 5, 0}}}; return true;
+        case VK_FORMAT_A1R5G5B5_UNORM_PACK16: layout = {ClearKind::Unorm, 4, {{0, 5, 2}, {5, 5, 1}, {10, 5, 0}, {15, 1, 3}}}; return true;
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16: layout = {ClearKind::Unorm, 4, {{0, 1, 3}, {1, 5, 2}, {6, 5, 1}, {11, 5, 0}}}; return true;
+        case VK_FORMAT_B4G4R4A4_UNORM_PACK16: layout = {ClearKind::Unorm, 4, {{0, 4, 3}, {4, 4, 0}, {8, 4, 1}, {12, 4, 2}}}; return true;
         case VK_FORMAT_A2B10G10R10_UNORM_PACK32: layout = {ClearKind::Unorm, 4, {{0, 10, 0}, {10, 10, 1}, {20, 10, 2}, {30, 2, 3}}}; return true;
         case VK_FORMAT_A2B10G10R10_UINT_PACK32: layout = {ClearKind::Uint, 4, {{0, 10, 0}, {10, 10, 1}, {20, 10, 2}, {30, 2, 3}}}; return true;
         case VK_FORMAT_A2R10G10B10_UNORM_PACK32: layout = {ClearKind::Unorm, 4, {{0, 10, 2}, {10, 10, 1}, {20, 10, 0}, {30, 2, 3}}}; return true;
@@ -2639,6 +2667,29 @@ bool ClearColorForTexel(VkFormat format, std::uint32_t elementBytes, std::span<c
     return FillClearColor(format, elementBytes, pattern, clear);
 }
 
+void StorageTexture::clearImage(VkCommandBuffer commands, VkClearColorValue value, const VkImageSubresourceRange& range) {
+    if (imageFormat == PackedStorageViewFormat(storageFormat)) {
+        ClearLayout layout{};
+        Require(ClearLayoutFor(storageFormat, layout) && layout.kind == ClearKind::Unorm, "packed storage backing needs a UNORM clear layout");
+        std::uint32_t bits = 0;
+        for (std::uint32_t index = 0; index < layout.channels; ++index) {
+            const auto& channel = layout.channel[index];
+            const auto maximum = (1u << channel.bits) - 1u;
+            const auto code = static_cast<std::uint32_t>(std::lround(std::clamp(value.float32[channel.component], 0.0f, 1.0f) * maximum));
+            bits |= code << channel.offset;
+        }
+        value = {};
+        value.uint32[0] = bits;
+    } else if (imageFormat == VK_FORMAT_R8G8B8A8_UINT && storageFormat == VK_FORMAT_R32_UINT) {
+        const auto bits = value.uint32[0];
+        for (std::uint32_t component = 0; component < 4; ++component) value.uint32[component] = (bits >> (8 * component)) & 0xffu;
+    } else if (imageFormat == UintStorageViewFormat(storageFormat)) {
+        const auto components = Float16StorageComponents(storageFormat);
+        for (std::uint32_t component = 0; component < components; ++component) value.uint32[component] = Float16Bits(value.float32[component]);
+    }
+    context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &value, 1, &range);
+}
+
 VkImageView StorageTexture::createView(std::uint32_t mip, bool firstLayer, VkFormat format, bool layered) const {
     Require(mip < descriptor.mipCount, "storage texture mip level is outside the texture");
     Require(!firstLayer || descriptor.dimension == TextureDimension::k2DArray || descriptor.dimension == TextureDimension::k1DArray, "a first-layer storage view needs a 1D or 2D array surface");
@@ -2695,6 +2746,9 @@ VkImageView StorageTexture::elementLayerView(std::uint32_t level, std::uint32_t 
 
 VkImageView StorageTexture::AttachmentView(VkFormat format, std::uint32_t mip, std::uint32_t depthSlice, std::uint32_t layers, std::uint32_t layer) {
     Require(attachable, "storage image cannot be a color attachment");
+    if (!AllowsViewFormat(format)) {
+        NotImplemented_nid_no_patch(("storage image attachment view format " + std::to_string(format) + " for backing format " + std::to_string(imageFormat)).c_str());
+    }
     Require(mip < descriptor.mipCount, "attachment mip exceeds the storage image");
     const bool volume = descriptor.dimension == TextureDimension::k3D;
     const bool array = !volume && descriptor.dimension == TextureDimension::k2DArray;
