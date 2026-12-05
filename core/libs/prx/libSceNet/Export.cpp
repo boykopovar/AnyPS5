@@ -2080,10 +2080,29 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         header.flags = 0;
         if (header.name) header.name_length = 0;
         header.control_length = 0;
-        *msg = header;
+        if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
         return 0;
     }
 #endif
+    const std::uint32_t nameBytes = datagram && header.name ?
+        std::min<std::uint32_t>(header.name_length, socket.family == NET_AF_INET ? 16u : 28u) : 0u;
+    if (nameBytes != 0) {
+        const GuestArena::HostWrite nameOutput(header.name, nameBytes);
+        const int savedErrno = errno;
+        if (!nameOutput.Open() || !GuestWritable_nid_no_patch(header.name, nameBytes)) {
+            char probe{};
+            const auto probed = native_transfer(*socket.native, flags, false, [&](int) {
+                return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK | native_message_flags(flags), nullptr, nullptr);
+            });
+#ifdef _WIN32
+            if (probed < 0 && WSAGetLastError() != WSAEMSGSIZE) return fail(native_error());
+#else
+            if (probed < 0) return fail(native_error());
+#endif
+            return fail(NET_EFAULT);
+        }
+        errno = savedErrno;
+    }
     std::vector<char> buffer;
     try {
         buffer.resize(static_cast<std::size_t>(total) + (datagram ? 1u : 0u));
@@ -2114,12 +2133,16 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     for (const auto& entry : vectors) {
         if (offset >= static_cast<std::size_t>(received)) break;
         const auto count = std::min<std::size_t>(entry.length, static_cast<std::size_t>(received) - offset);
-        std::memcpy(entry.base, buffer.data() + offset, count);
+        if (!GuestCopyOut_nid_no_patch(entry.base, buffer.data() + offset, count)) return fail(NET_EFAULT);
         offset += count;
     }
-    if (header.name && !native_to_guest_address(peer, header.name, &header.name_length)) header.name_length = 0;
+    if (header.name) {
+        std::array<std::uint8_t, 28> bytes{};
+        if (!native_to_guest_address(peer, bytes.data(), &header.name_length)) header.name_length = 0;
+        else if (!GuestCopyOut_nid_no_patch(header.name, bytes.data(), header.name_length)) return fail(NET_EFAULT);
+    }
     header.control_length = 0;
-    *msg = header;
+    if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
     return received;
 }
 
