@@ -871,7 +871,14 @@ public:
             std::lock_guard lock(mutex);
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
             if (bytes > MaxInputBytes - queuedInputBytes) return false;
+            auto use = inputUse.lock();
+            if (!use) {
+                use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
+                if (!use) return false;
+                inputUse = use;
+            }
             Pending pending;
+            pending.inputUse = std::move(use);
             pending.input = std::move(work);
             pending.inputBytes = bytes;
             queue.push_back(std::move(pending));
@@ -921,6 +928,7 @@ private:
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
         std::function<void()> input;
+        std::shared_ptr<PipelineJournalUse> inputUse;
         std::size_t inputBytes = 0;
     };
 
@@ -1122,6 +1130,7 @@ private:
             {
                 std::lock_guard lock(mutex);
                 pending.input = {};
+                pending.inputUse.reset();
                 queuedInputBytes -= pending.inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
@@ -1356,6 +1365,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
+    std::weak_ptr<PipelineJournalUse> inputUse;
     std::size_t queuedInputBytes = 0;
     bool writing = false;
     bool indexed = false;

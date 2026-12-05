@@ -3140,6 +3140,10 @@ bool VulkanDevice::ComputeFullSubgroups() const {
     return state->computeFullSubgroups;
 }
 
+bool VulkanDevice::CanPersistPipelineJournal() const {
+    return state->persistPipelines;
+}
+
 void VulkanDevice::WaitForPipelineJournalReplay() {
     startJournalReplay();
     if (state->journalReplay != nullptr) state->journalReplay->Wait();

@@ -44,6 +44,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <iterator>
 #include <map>
@@ -1029,6 +1030,20 @@ void CompileOnlyReplayTests() {
         AgcDriver::Graphics::FlushPipelineJournal();
     }
     Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
+    std::promise<void> releaseInput;
+    const auto release = releaseInput.get_future().share();
+    std::promise<void> inputEntered;
+    const auto entered = inputEntered.get_future();
+    Require(AgcDriver::Graphics::RunOnPipelineJournalWriter([&inputEntered, release] {
+        inputEntered.set_value();
+        release.wait();
+    }, 1), "the journal rejected a test input");
+    const bool running = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool refusedWhileWriting = Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr;
+    releaseInput.set_value();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(running && refusedWhileWriting, "an exclusive cache claim overlapped an accepted input write");
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "an idle input writer retained the cache-use lock");
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
         if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
