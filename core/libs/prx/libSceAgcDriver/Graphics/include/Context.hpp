@@ -36,6 +36,7 @@ class Recorder;
 class CommandState;
 class DescriptorCache;
 class BindlessTable;
+class DescriptorHeap;
 class TextureService;
 class SamplerCache;
 class ShaderResources;
@@ -333,6 +334,7 @@ struct Context {
     VkDeviceAddress atomicLockTable = 0;
     const PlaceholderImages* placeholderImages = nullptr;
     BindlessTable* bindlessTable = nullptr;
+    DescriptorHeap* descriptorHeap = nullptr;
     TextureService* textureService = nullptr;
     bool viewportIndexLayer = false;
     bool demoteToHelperInvocation = false;

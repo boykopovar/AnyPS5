@@ -698,6 +698,8 @@ struct VulkanDevice::State {
     bool bindlessImages = false;
     std::string bindlessUnsupported;
     std::unique_ptr<Graphics::BindlessTable> bindlessTable;
+    std::unique_ptr<Graphics::DescriptorHeap> heapLayouts;
+    Graphics::DescriptorHeap* LayoutHeap() const { return bindlessTable ? &bindlessTable->Heap() : heapLayouts.get(); }
     std::unique_ptr<Graphics::TextureService> textureService;
     VkPhysicalDeviceDescriptorIndexingPropertiesEXT descriptorIndexingProperties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES_EXT};
     bool imageInt64Atomics = false;
@@ -1297,6 +1299,7 @@ struct VulkanDevice::State {
             if (!retranslatedPipelines.empty()) Graphics::WaitForOptimizedPipelines(device);
             retranslatedPipelines.clear();
             Graphics::ClearCachedPipelines(device);
+            heapLayouts.reset();
             descriptorCache.reset();
             atomicLockTable.reset();
             bufferPool.reset();
@@ -2813,6 +2816,11 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->descriptorCache = std::make_unique<Graphics::DescriptorCache>(graphicsContext());
         state->CreateWorkgroupMemoryLayout();
         state->context = buildContext();
+        if (state->warm == CompileOnly::Warm::Build && state->bindlessImages) {
+            const auto capacities = Graphics::DescriptorHeap::DeviceCapacities(state->context);
+            state->heapLayouts = std::make_unique<Graphics::DescriptorHeap>(state->context, capacities, Graphics::DescriptorHeap::LayoutsOnly{});
+            state->context.descriptorHeap = state->heapLayouts.get();
+        }
         state->contextReady = true;
         return;
     }
@@ -3243,6 +3251,11 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
     if (state->warmCancelled.load(std::memory_order_acquire)) {
         counters.cancelled.fetch_add(1, std::memory_order_relaxed);
         report("cancelled", 0);
+        return Outcome::Skipped;
+    }
+    if (shader.bindlessHeap) {
+        counters.skipped.fetch_add(1, std::memory_order_relaxed);
+        report("skipped-unverified-heap-capacities", 0);
         return Outcome::Skipped;
     }
     if (NeedsLivePipelineAddress(shader)) {
@@ -5681,6 +5694,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.atomicLockTable = state->atomicLockTable ? state->atomicLockTable->DeviceAddress() : 0;
     context.placeholderImages = state->placeholderImages.get();
     context.bindlessTable = state->bindlessTable.get();
+    context.descriptorHeap = state->LayoutHeap();
     context.textureService = state->textureService.get();
     context.viewportIndexLayer = state->viewportIndexLayer;
     context.imageFormatList = state->imageFormatList;
@@ -7158,8 +7172,8 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.setLayoutCount = split ? ShaderRecompiler::SplitStateAbi::DescriptorSet + 1 : scratchPool ? ShaderRecompiler::ScratchPoolDescriptorSet + 1 : shader.workgroupMemoryDwords != 0 ? ShaderRecompiler::WorkgroupMemoryDescriptorSet + 1 : 1;
     if (shader.bindlessHeap) {
-        require(state->bindlessTable != nullptr, "a bindless image program needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
-        auto& heap = state->bindlessTable->Heap();
+        require(state->LayoutHeap() != nullptr, "a bindless image program needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
+        auto& heap = *state->LayoutHeap();
         for (auto& layout : setLayouts) {
             if (layout == VK_NULL_HANDLE) layout = heap.EmptyLayout();
         }
