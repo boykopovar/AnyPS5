@@ -1703,22 +1703,28 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
 }
 
 std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path) {
-    std::ifstream file(path, std::ios::binary);
+    Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
+    std::ifstream file(path, std::ios::binary | std::ios::ate);
     Require(file.good(), "cannot open the pipeline journal");
-    const auto size = std::filesystem::file_size(path);
+    const auto end = file.tellg();
+    Require(end >= 0, "cannot size the pipeline journal");
+    const auto size = static_cast<std::uint64_t>(end);
+    file.seekg(0);
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     Require(file.gcount() == sizeof(header) && header.magic == FileMagic, "not a pipeline journal");
     Require(header.format == FileFormat && header.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && header.sourceVersion == ShaderRecompiler::ShaderDiskCache::SourceVersion(), "the pipeline journal was written by another build");
     std::map<ShaderRecompiler::PipelineIdentity, JournalComputePipeline> modules;
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> finished;
-    for (auto cursor = padded(sizeof(FileHeader)); cursor <= size && size - cursor >= sizeof(RecordHeader);) {
+    auto cursor = padded(sizeof(FileHeader));
+    for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
         RecordHeader record{};
         file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
         file.read(reinterpret_cast<char*>(&record), sizeof(record));
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (file.gcount() != sizeof(record) || record.kind == 0 || record.kind > ComputeRecord || record.payloadBytes > size - payloadOffset || padded(payloadOffset + record.payloadBytes) > size) break;
-        std::array<std::byte, ModuleHeaderBytes> prefix{};
+        constexpr std::size_t MaxZstdFrameHeaderBytes = 18u;
+        std::array<std::byte, ModuleHeaderBytes + MaxZstdFrameHeaderBytes> prefix{};
         std::uint64_t hash = 0;
         if (!readSpanPayload(file, record, prefix, nullptr, hash) || hash != record.payloadHash) break;
         const auto payload = std::span<const std::byte>(prefix).first(static_cast<std::size_t>(std::min<std::uint64_t>(record.payloadBytes, prefix.size())));
@@ -1728,7 +1734,11 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
             const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
             const auto stage = static_cast<ShaderRecompiler::ShaderStage>(reader.Raw<std::uint32_t>());
             const auto bytes = reader.Raw<std::uint32_t>();
-            if (stage == ShaderRecompiler::ShaderStage::Compute) modules.try_emplace(identity, JournalComputePipeline{identity, false, payloadOffset, record.payloadBytes, record.payloadHash, bytes, header.device});
+            if (stage == ShaderRecompiler::ShaderStage::Compute) {
+                const auto frame = payload.subspan(ModuleHeaderBytes);
+                if (frame.empty() || bytes == 0 || ZSTD_getFrameContentSize(frame.data(), frame.size()) != bytes) break;
+                modules.try_emplace(identity, JournalComputePipeline{identity, false, payloadOffset, record.payloadBytes, record.payloadHash, bytes, header.device});
+            }
         } else if (record.kind == ComputeRecord && record.payloadBytes == 17u) {
             Reader reader(payload);
             const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
@@ -1737,10 +1747,11 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
         }
         cursor = padded(payloadOffset + record.payloadBytes);
     }
+    Require(cursor == size, "the pipeline journal scan was incomplete");
     std::vector<JournalComputePipeline> result;
     for (const auto& [identity, pushConstants] : finished) {
         const auto module = modules.find(identity);
-        if (module == modules.end()) continue;
+        Require(module != modules.end(), "a recorded compute pipeline has no module");
         result.push_back(module->second);
         result.back().pushConstants = pushConstants;
     }
@@ -1748,6 +1759,7 @@ std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::files
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline) {
+    Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
     std::ifstream file(path, std::ios::binary);
     Require(file.good(), "cannot open the pipeline journal");
     std::vector<std::byte> payload(static_cast<std::size_t>(pipeline.modulePayloadBytes));

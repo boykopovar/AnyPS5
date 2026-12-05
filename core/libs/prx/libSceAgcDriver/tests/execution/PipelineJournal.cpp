@@ -872,6 +872,21 @@ void ComputeBenchTests() {
     const auto replay = device.ReplayComputePipeline(capture, {}, false, false);
     Require(replay.pipelineMilliseconds >= 0.0 && replay.totalMilliseconds >= replay.pipelineMilliseconds && replay.cache.empty(), "the described pipeline did not build without exporting its cache");
     Require(entries.front().device == device.JournalDeviceFingerprint(), "the journal reader does not report the device that wrote the journal");
+    const auto copy = path.parent_path() / "incomplete-compute.journal";
+    std::filesystem::copy_file(path, copy);
+    {
+        std::ofstream out(copy, std::ios::binary | std::ios::app);
+        out.put('x');
+        out.close();
+        Require(static_cast<bool>(out), "could not write an incomplete journal fixture");
+    }
+    bool incompleteRejected = false;
+    try {
+        static_cast<void>(AgcDriver::Graphics::ReadJournalComputePipelines(copy));
+    } catch (const std::exception&) {
+        incompleteRejected = true;
+    }
+    Require(incompleteRejected, "the benchmark accepted an incomplete journal as a complete listing");
 }
 
 void UndecodableModuleIsNotExpanded() {
