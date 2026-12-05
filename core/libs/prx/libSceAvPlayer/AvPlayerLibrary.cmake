@@ -5,6 +5,7 @@ function(add_sce_avplayer_library target)
             ${avPlayerDir}/src/Player.cpp
             ${avPlayerDir}/src/Source.cpp
             ${avPlayerDir}/src/HttpStream.cpp
+            ${avPlayerDir}/../libSceVideodec2/AvcMetadata.cpp
             ${avPlayerDir}/../libkernel/Time/TimedWait.cpp
     )
     target_include_directories(${target} PRIVATE ${LIBS_INCLUDE_DIR})
