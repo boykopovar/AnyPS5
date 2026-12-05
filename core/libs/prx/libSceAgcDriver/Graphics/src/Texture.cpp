@@ -5526,7 +5526,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
     // pending storage results alone are flushed.
     if (Recorder::Active() == nullptr) {
         static const bool hooked = [] {
-            GuestMemory::SetFlushHook(&FlushHook);
+            GuestMemory::SetFlushHook(&FlushHook, &StorageTexture::AccessMayWait);
             return true;
         }();
         static_cast<void>(hooked);
@@ -7098,6 +7098,10 @@ std::uint64_t StorageTexture::PendingSerial() {
 bool StorageTexture::PendingClearOnThread(std::uint64_t address, std::size_t bytes) {
     auto& pending = Pending();
     return pending.textures.ClearOnThread(address, bytes) && pending.flushingCount.load(std::memory_order_acquire) == 0;
+}
+
+bool StorageTexture::AccessMayWait(std::uint64_t address, std::size_t bytes) {
+    return !PendingClearOnThread(address, bytes) || AnyShadowedOverlaps(address, bytes) || DepthPlanesMayFlush(address, bytes) || AnyPublishInProgress();
 }
 
 void StorageTexture::NoteProved() const {
