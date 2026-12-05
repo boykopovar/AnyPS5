@@ -388,6 +388,7 @@ private:
         append(key, value.windowSelects);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);
+        append(key, value.float32FlushExcludesFloat16Modes);
         append(key, value.waveLdsMemoryBarriers);
         append(key, value.float32DenormPreserve);
         append(key, value.exactRobustLoads);
