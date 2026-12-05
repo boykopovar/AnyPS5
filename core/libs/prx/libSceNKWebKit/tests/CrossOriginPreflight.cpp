@@ -18,6 +18,9 @@
 #include <utility>
 #include <vector>
 
+extern "C" void* APS5_VABI _ZN8Gigacage6mallocENS_4KindEm(std::uint32_t, std::size_t size);
+extern "C" void APS5_VABI _ZN8Gigacage4freeENS_4KindEPv(std::uint32_t, void* ptr);
+
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #define NOMINMAX
@@ -975,6 +978,20 @@ static void TestGuestPointers() {
             Cache(), &origin, &url, &terminatingTablePtr);
     }, kAppendSymbol));
     Require(terminatingTablePtr == &terminatingTableItem && terminatingEntry.refCount == 2);
+
+    auto* const externalEntry = static_cast<StringImpl*>(_ZN8Gigacage6mallocENS_4KindEm(0, sizeof(StringImpl)));
+    alignas(16) unsigned char unallocatedText[32]{};
+    unallocatedText[16] = 'a';
+    *externalEntry = StringImpl{2, 1, unallocatedText + 16, 1 | 4};
+    fakeTable[0] = externalEntry;
+    CrossOriginPreflightResultCacheItem externalTableItem{Now() + 60, doNotUse, fakeTable, nullptr};
+    auto* externalTablePtr = &externalTableItem;
+    Require(ThrowsNotImplemented([&] {
+        _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF6StringERKNS1_3URLESt10unique_ptrINS_35CrossOriginPreflightResultCacheItemESt14default_deleteIS9_EE(
+            Cache(), &origin, &url, &externalTablePtr);
+    }, kAppendSymbol));
+    Require(externalTablePtr == &externalTableItem && externalEntry->refCount == 2);
+    _ZN8Gigacage4freeENS_4KindEPv(0, externalEntry);
 
     Require(ThrowsNotImplemented([&] {
         static_cast<void>(_ZN7WebCore31CrossOriginPreflightResultCache16canSkipPreflightERKN3WTF6StringERKNS1_3URLENS_23StoredCredentialsPolicyES4_RKNS_13HTTPHeaderMapE(
