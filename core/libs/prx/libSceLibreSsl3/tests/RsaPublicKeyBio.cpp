@@ -487,17 +487,36 @@ void TestRsaFreeHostWrite() {
         Require(HasHostWriteRecord(rsa, sizeof(*rsa)));
     }
 
+    const LibreSslRsaMethod method{};
+    rsa->method = &method;
+    rsa->references = 2;
+
+    {
+        const ScopedHostWriteHook hook;
+        errno = EBUSY;
+        RSA_free_nid_disambig1_nid_postfix(rsa);
+        Require(errno == EBUSY);
+        Require(rsa->references == 1);
+        Require(HasHostWriteRecord(rsa, sizeof(*rsa)));
+    }
+
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        rsa->method = nullptr;
         rsa->references = 2;
         const auto baseAddress = reinterpret_cast<std::uintptr_t>(page);
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(page, pageSize);
         if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(baseAddress, pageSize)) {
             RSA_free_nid_disambig1_nid_postfix(rsa);
             Require(rsa->references == 1);
+            rsa->method = &method;
+            rsa->references = 2;
+            RSA_free_nid_disambig1_nid_postfix(rsa);
+            Require(rsa->references == 1);
             Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(page, pageSize));
         }
     }
 
+    rsa->method = nullptr;
     rsa->references = 2;
 #ifdef _WIN32
     DWORD oldProtect = 0;

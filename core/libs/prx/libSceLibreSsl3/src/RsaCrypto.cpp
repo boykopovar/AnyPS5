@@ -1886,11 +1886,9 @@ void APS5_VABI RSA_free_nid_disambig1_nid_postfix(LibreSsl3Rsa* rsa) {
             const GuestArena::HostWrite writeGuard(rsa, sizeof(*rsa));
             if (!writeGuard.Open() || !GuestWritable_nid_no_patch(rsa, sizeof(*rsa)))
                 throw std::invalid_argument(std::string(__func__) + ": unwritable rsa");
+            LibreSslRsaFree_nid_no_patch(reinterpret_cast<LibreSslRsa*>(rsa));
+            return;
         }
-    }
-    if (copy.method) {
-        LibreSslRsaFree_nid_no_patch(reinterpret_cast<LibreSslRsa*>(rsa));
-        return;
     }
     LibreSsl3::FreeRsa_nid_no_patch(rsa);
 }
