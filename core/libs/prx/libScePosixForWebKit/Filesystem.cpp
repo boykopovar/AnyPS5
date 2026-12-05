@@ -58,7 +58,8 @@ extern "C" int APS5_VABI ttyname_r_nid_postfix(int descriptor, char* buffer, std
     (void)length;
     NotImplemented_nid_no_patch(__func__);
 #else
-    if (buffer == nullptr || length == 0) return 22;
+    if (length == 0) return 34;
+    if (buffer == nullptr) return 22;
     if (::isatty(descriptor) == 0) return errno == EBADF ? 9 : 25;
     std::array<char, 1024> name{};
     if (::ttyname_r(descriptor, name.data(), name.size()) != 0) return 25;
