@@ -3119,8 +3119,9 @@ SpirvBindlessProbe EmitBindlessProbe(SpirvValueEmitContext& ctx, const IrValue& 
 
 bool BindlessDominates(const SpirvEmitterState& state, const IrBlock* dominator, const IrBlock* block);
 
-const SpirvBindlessProbe& BindlessProbeFor(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
+SpirvBindlessProbe BindlessProbeFor(SpirvValueEmitContext& ctx, const IrValue& inst, const MemoryInfo& memory) {
     auto& state = ctx.state;
+    if (!state.reuseBindlessProbes) return EmitBindlessProbe(ctx, inst, memory);
     const auto key = BindlessKeyOf(ctx, BindlessInputsOf(ctx, inst, memory));
     if (const auto found = state.bindlessHoisted.find(key); found != state.bindlessHoisted.end()) {
         for (const auto& [block, probe] : found->second) {
@@ -3625,7 +3626,10 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
     const auto components = BindlessLoopComponents(state.program);
     const auto& info = state.program.Info();
     const auto stage = state.program.Resources().stage;
-    for (const auto& [block, component] : components) {
+    for (const IrBlock* block : order) {
+        const auto member = components.find(block);
+        if (member == components.end()) continue;
+        const auto component = member->second;
         const IrBlock* target = block;
         while (target != nullptr && components.contains(target) && components.at(target) == component) {
             const auto found = idom.find(target);
@@ -3666,7 +3670,7 @@ void DefineBindlessFunctions(SpirvEmitterState& state) {
 
 void EmitBindlessEntryProbes(SpirvValueEmitContext& ctx) {
     auto& state = ctx.state;
-    if (!state.bindlessImages) return;
+    if (!state.bindlessImages || !state.reuseBindlessProbes) return;
     if (!state.bindlessHoistPlanned) PlanBindlessHoists(ctx);
     const auto planned = state.bindlessHoistAt.find(state.currentBlock);
     if (planned == state.bindlessHoistAt.end()) return;

@@ -284,6 +284,7 @@ struct SpirvEmitterState {
     std::uint32_t tableSamplerVariable = 0;
     std::uint32_t tableMapVariable = 0;
     bool bindlessImages = false;
+    bool reuseBindlessProbes = false;
     std::vector<SpirvTableImageVariable> bindlessImageVariables;
     std::uint32_t bindlessSamplerVariable = 0;
     std::uint32_t bindlessHeaderVariable = 0;
