@@ -3430,7 +3430,9 @@ void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
         RequirePixelHeap(first, what, device);
         static_cast<void>(DrawPixelTable(device, PixelRuntimePointerCode, pointers, base, SamplePointSampler, scale, scale));
         RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
-        Require(service.Totals().misses - before.misses <= 2u, what + ": more than its 2 T#s missed");
+        const auto misses = service.Totals().misses - before.misses;
+        if (base == 0u) Require(misses == 2u, what + ": the cold pair did not produce both descriptor misses");
+        else Require(misses <= 2u, what + ": more than its 2 T#s missed");
     }
     std::puts("runtime image address pixel: T#s behind a waterfall pointer are served through the miss ring");
 }
