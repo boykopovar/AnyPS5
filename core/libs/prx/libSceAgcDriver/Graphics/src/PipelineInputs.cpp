@@ -22,7 +22,7 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
-constexpr const char* ShutdownIncomplete = "incomplete: a shutdown did not wait for the input store's writer";
+constexpr const char* ShutdownIncomplete = "incomplete: the input store's writer did not finish its work";
 
 std::filesystem::path incompletePath(const std::filesystem::path& store) {
     std::error_code error;
@@ -567,7 +567,7 @@ bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t
             generations.insert(header.generation);
         }
     }
-    auto text = std::to_string(pendingJobs) + " input writes still queued or in progress\n";
+    auto text = std::to_string(pendingJobs) + " input writes failed or remained pending at shutdown\n";
     for (const auto generation : generations) {
         std::array<char, 16> digits{};
         const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), generation, 16);

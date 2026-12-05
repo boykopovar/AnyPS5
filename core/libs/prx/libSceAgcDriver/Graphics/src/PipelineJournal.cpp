@@ -882,19 +882,19 @@ public:
 
     void FlushAtShutdown(std::chrono::milliseconds timeout) {
         std::unique_lock lock(mutex);
-        if (idle.wait_for(lock, timeout, [&] { return queue.empty() && !writing; })) return;
-        const auto inputJobs = pendingInputJobs;
-        const auto journalJobs = queue.size() + static_cast<std::size_t>(writing) - inputJobs;
+        idle.wait_for(lock, timeout, [&] { return queue.empty() && !writing; });
+        const auto inputJobs = pendingInputJobs + failedInputJobs;
+        const auto journalJobs = queue.size() + static_cast<std::size_t>(writing) - pendingInputJobs;
         lock.unlock();
         if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
         if (inputJobs == 0) return;
         try {
             const auto inputs = PipelineInputsPath();
             const bool marked = MarkPipelineInputsIncomplete(inputs, inputJobs);
-            std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes outstanding; %s shutdown marker\n",
+            std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; %s shutdown marker\n",
                          inputJobs, marked ? "saved" : "could not save");
         } catch (const std::exception& error) {
-            std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes outstanding; cannot save shutdown marker: %s\n",
+            std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; cannot save shutdown marker: %s\n",
                          inputJobs, error.what());
         }
     }
@@ -1124,6 +1124,7 @@ private:
                 queue.pop_front();
                 writing = true;
             }
+            bool failed = false;
             try {
                 if (pending.input) {
                     std::filesystem::create_directories(path.parent_path());
@@ -1134,13 +1135,17 @@ private:
                     write(pending);
                 }
             } catch (const std::exception& error) {
+                failed = true;
                 counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<std::uint64_t> reported{0};
                 if (reported.fetch_add(1) < 4) std::fprintf(stderr, "[pipeline-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
             }
             {
                 std::lock_guard lock(mutex);
-                if (pending.input) --pendingInputJobs;
+                if (pending.input) {
+                    --pendingInputJobs;
+                    if (failed) ++failedInputJobs;
+                }
                 pending.input = {};
                 queuedInputBytes -= pending.inputBytes;
                 writing = false;
@@ -1378,6 +1383,7 @@ private:
     std::deque<Pending> queue;
     std::size_t queuedInputBytes = 0;
     std::size_t pendingInputJobs = 0;
+    std::size_t failedInputJobs = 0;
     bool writing = false;
     bool indexed = false;
     bool headerValid = false;

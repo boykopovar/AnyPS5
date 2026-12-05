@@ -932,6 +932,12 @@ void ComputeInputIdentityTests() {
         torn.put('x');
     }
     Require(!check().readable, "a torn input store was accepted as complete");
+    recipe.pushConstants = pushConstants;
+    writeStore(true);
+    Require(Inputs::RunOnPipelineJournalWriter([] { throw std::runtime_error("test input write refused"); }, 1u),
+            "the failed-write fixture could not enqueue a write");
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(25));
+    Require(!check().readable && std::filesystem::exists(marker), "shutdown treated a failed input write as complete");
 }
 
 std::uint64_t PeakResidentBytes() {
