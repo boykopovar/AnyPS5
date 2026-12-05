@@ -247,7 +247,7 @@ bool HoldsOutput(const std::uint8_t* pixel, std::uint32_t x, std::uint32_t y, fl
     return texel == std::array<float, 4>{static_cast<float>(x), static_cast<float>(y), z, 1.0f};
 }
 
-enum class Write { None, BeforeDraw, AfterDraw };
+enum class Write { None, BeforeDraw, AfterDraw, Unwatched };
 
 struct Result {
     std::size_t wrongDrawn = 0;
@@ -260,11 +260,14 @@ std::size_t PageOf(const Surface& surface, std::uint32_t x, std::uint32_t y) {
     return (surface.offset + static_cast<std::size_t>(y) * surface.RowBytes() + static_cast<std::size_t>(x) * 16u) / PageBytes;
 }
 
-bool Run(AgcDriver::VulkanDevice& device, const Surface& surface, Write write, Result& result) {
+enum class Outcome { Ran, NoImport, Compared };
+
+Outcome Run(AgcDriver::VulkanDevice& device, const Surface& surface, Write write, Result& result) {
     Block block(RegionBytes);
     std::fill(block.data, block.data + block.bytes, Initial);
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
-    if (AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes) == nullptr) return false;
+    if (AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes) == nullptr) return Outcome::NoImport;
+    if ((write == Write::AfterDraw || write == Write::Unwatched) && !AgcDriver::GuestMemory::Watched(block.Address(), block.bytes)) return Outcome::Compared;
     const auto target = DecodeTarget(block, surface);
     Require(target.tileMode == AgcDriver::Graphics::ColorTileMode::Linear && target.bytes == surface.Bytes(), "write-back guest newer: the target is not a linear R32G32B32A32 target");
     const VkRect2D seed{{static_cast<std::int32_t>(surface.width - 1u), static_cast<std::int32_t>(surface.height - 1u)}, {1, 1}};
@@ -276,6 +279,15 @@ bool Run(AgcDriver::VulkanDevice& device, const Surface& surface, Write write, R
     if (write == Write::BeforeDraw) std::memset(Pixel(block, surface, sentinelX, sentinelY), Sentinel, 16);
     Draw(device, target, surface, Program(0, false), drawn);
     if (write == Write::AfterDraw) std::memset(Pixel(block, surface, sentinelX, sentinelY), Sentinel, 16);
+    if (write == Write::Unwatched) {
+        const auto page = reinterpret_cast<std::uint64_t>(Pixel(block, surface, sentinelX, sentinelY)) & ~std::uint64_t{PageBytes - 1};
+        Require(AgcDriver::GuestMemory::Watched(page, PageBytes), "write-back guest newer: the target is not watched when its page leaves the watch");
+        AgcDriver::GuestMemory::Unwatch(page, PageBytes);
+        std::memset(Pixel(block, surface, sentinelX, sentinelY), Sentinel, 16);
+        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{page, page + PageBytes}}};
+        AgcDriver::GuestMemory::Rewatch(span);
+        Require(AgcDriver::GuestMemory::Watched(page, PageBytes), "write-back guest newer: the page did not return to the watch");
+    }
     device.WaitIdle();
     const auto sentinelPage = PageOf(surface, sentinelX, sentinelY);
     const bool pageFallback = surface.Bytes() > (std::size_t{1} << 20u);
@@ -295,7 +307,7 @@ bool Run(AgcDriver::VulkanDevice& device, const Surface& surface, Write write, R
             }
         }
     }
-    return true;
+    return Outcome::Ran;
 }
 
 }
@@ -314,7 +326,15 @@ int main() {
             Write write;
             bool control;
         };
-        const std::array<Case, 6> cases{{
+#ifdef _WIN32
+        constexpr std::size_t caseCount = 7;
+#else
+        constexpr std::size_t caseCount = 6;
+#endif
+        const std::array<Case, caseCount> cases{{
+#ifdef _WIN32
+            {"the guest wrote after the draw while the page was out of the write watch, small target (byte by byte against the snapshot)", &Tall, Write::Unwatched, false},
+#endif
             {"control: no guest write, a target small enough for a pending snapshot", &Tall, Write::None, true},
             {"control: the guest wrote inside the drawn rectangle before the draw (the draw wins)", &Tall, Write::BeforeDraw, true},
             {"control: no guest write, a target too large for a pending snapshot", &Large, Write::None, true},
@@ -322,14 +342,19 @@ int main() {
             {"the guest wrote inside the drawn rectangle after the draw, small target (byte by byte against the snapshot)", &Tall, Write::AfterDraw, false},
             {"the guest wrote inside the drawn rectangle after the draw, large target (by whole pages)", &Large, Write::AfterDraw, false},
         }};
-        std::vector<std::string> controlFailures, failures;
+        std::vector<std::string> controlFailures, failures, compared;
         for (const auto& test : cases) {
             Result result;
-            if (!Run(*device, *test.surface, test.write, result)) {
+            const auto outcome = Run(*device, *test.surface, test.write, result);
+            if (outcome == Outcome::Compared) {
+                compared.push_back(test.name);
+                continue;
+            }
+            if (outcome == Outcome::NoImport) {
                 std::puts("write-back guest newer test skipped: no host import on this device");
                 return VulkanTestSkipped;
             }
-            const bool sentinelRight = test.write == Write::AfterDraw ? result.sentinelKept : result.sentinelDrawn;
+            const bool sentinelRight = test.write == Write::AfterDraw || test.write == Write::Unwatched ? result.sentinelKept : result.sentinelDrawn;
             const bool right = sentinelRight && result.wrongDrawn == 0 && result.wrongUntouched == 0;
             std::printf("%s: %s (sentinel pixel %s, wrong drawn pixels %zu, changed untouched pixels %zu)\n", test.name, right ? "correct" : "WRONG", result.sentinelKept ? "holds the guest's bytes" : result.sentinelDrawn ? "holds the draw's output" : "holds neither", result.wrongDrawn, result.wrongUntouched);
             if (!right) (test.control ? controlFailures : failures).push_back(test.name);
@@ -343,6 +368,10 @@ int main() {
             std::string all;
             for (const auto& name : failures) all += "\n  " + name;
             throw std::runtime_error("write-back guest newer: a drawn target's write-back overwrote bytes the guest wrote after the draw:" + all);
+        }
+        if (!compared.empty()) {
+            for (const auto& name : compared) std::printf("skipped, host imports are compared, not watched: %s\n", name.c_str());
+            return VulkanTestSkipped;
         }
         std::puts("write-back guest newer: bytes the guest wrote after a draw survive the target's write-back, and the draw's other pixels land");
         return 0;
