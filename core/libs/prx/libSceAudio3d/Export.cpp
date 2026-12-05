@@ -427,52 +427,41 @@ int APS5_VABI sceAudio3dPortAdvance(uint32_t port_id) {
         if (g_port.parameter_buffer_mode != AUDIO3D_BUFFER_ADVANCE_AND_PUSH) return AUDIO3D_ERROR_NOT_SUPPORTED;
         if (QueueLevel() >= g_port.queue_depth) return AUDIO3D_ERROR_NOT_READY;
         std::vector<Audio3dInternal::Source> sources;
-        Audio3dBed activeBed;
-        bool hasBed = false;
         if (!g_port.beds.empty()) {
-            activeBed = std::move(g_port.beds.front());
-            g_port.beds.pop_front();
-            hasBed = true;
-        }
-        struct ActiveObjectSource {
-            Audio3dObjectPcm pcm;
-            float gain;
-            float pan;
-        };
-        std::vector<ActiveObjectSource> activeObjects;
-        for (auto& [objId, obj] : g_port.objects) {
-            (void)objId;
-            if (obj.pcm_queue.empty()) continue;
-            Audio3dObjectPcm block = std::move(obj.pcm_queue.front());
-            obj.pcm_queue.pop_front();
-            float objGain = 1.0f;
-            float objPan = 0.0f;
-            Audio3dInternal::SpatializeObject(obj.x, obj.y, obj.z, obj.gain, obj.spread, g_port.downmix_spread_radius, false, obj.passthrough, objGain, objPan);
-            activeObjects.push_back(ActiveObjectSource{std::move(block), objGain, objPan});
-        }
-        if (hasBed) {
+            const Audio3dBed& bed = g_port.beds.front();
             sources.push_back(Audio3dInternal::Source{
-                activeBed.pcm.data(),
-                activeBed.samples,
-                activeBed.channels,
-                activeBed.format == AUDIO3D_FORMAT_FLOAT,
+                bed.pcm.data(),
+                bed.samples,
+                bed.channels,
+                bed.format == AUDIO3D_FORMAT_FLOAT,
                 1.0f,
                 0.0f,
             });
         }
-        for (const ActiveObjectSource& objSrc : activeObjects) {
+        for (const auto& [objId, obj] : g_port.objects) {
+            (void)objId;
+            if (obj.pcm_queue.empty()) continue;
+            const Audio3dObjectPcm& block = obj.pcm_queue.front();
+            float objGain = 1.0f;
+            float objPan = 0.0f;
+            Audio3dInternal::SpatializeObject(obj.x, obj.y, obj.z, obj.gain, obj.spread, g_port.downmix_spread_radius, false, obj.passthrough, objGain, objPan);
             sources.push_back(Audio3dInternal::Source{
-                objSrc.pcm.pcm.data(),
-                objSrc.pcm.samples,
+                block.pcm.data(),
+                block.samples,
                 1,
-                objSrc.pcm.format == AUDIO3D_FORMAT_FLOAT,
-                objSrc.gain,
-                objSrc.pan,
+                block.format == AUDIO3D_FORMAT_FLOAT,
+                objGain,
+                objPan,
             });
         }
         std::vector<std::int16_t> frame;
         Audio3dInternal::MixFrame(sources.empty() ? nullptr : sources.data(), sources.size(), g_port.frame_samples, frame);
         g_port.mixed.push_back(std::move(frame));
+        if (!g_port.beds.empty()) g_port.beds.pop_front();
+        for (auto& [objId, obj] : g_port.objects) {
+            (void)objId;
+            if (!obj.pcm_queue.empty()) obj.pcm_queue.pop_front();
+        }
         return 0;
     }();
     Report(port_id, AUDIO3D_OBJECT_INVALID, result, __func__, "H", port_id);
