@@ -607,11 +607,11 @@ static void HoldForHostStall(std::uint64_t nanos, std::uint64_t deadline, bool c
     if (waited) ++stall.held;
 }
 
-static void CancellableRealSleep(std::uint64_t nanos) {
+static void CancellableRealSleep(std::uint64_t nanos, std::uint64_t requestedNanos) {
     ThreadCancel::Check();
     const int savedErrno = errno;
-    if (nanos <= SleepWake::MAX_WAKEABLE_NANOS) {
-        SleepWake::Sleep(nanos);
+    if (requestedNanos <= SleepWake::MAX_WAKEABLE_NANOS) {
+        SleepWake::Sleep(nanos, requestedNanos);
     } else {
         const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
         std::mutex mutex;
@@ -627,7 +627,7 @@ static void CancellableRealSleep(std::uint64_t nanos) {
 
 static void CancellableSleep(std::uint64_t nanos) {
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
-    SleepGuestNanos(nanos, true, CancellableRealSleep);
+    SleepGuestNanos(nanos, true, [nanos](std::uint64_t remaining) { CancellableRealSleep(remaining, nanos); });
     const int savedErrno = errno;
     HoldForHostStall(nanos, deadline, true);
     errno = savedErrno;
@@ -637,7 +637,7 @@ static void CancellableSleep(std::uint64_t nanos) {
 static void SleepUntilComplete(std::uint64_t nanos) {
     ThreadCancel::Check();
     const auto deadline = SleepDeadline(TimedWait::NowNanos(), nanos);
-    SleepGuestNanos(nanos, true, [](std::uint64_t remaining) { SleepWake::Sleep(remaining); });
+    SleepGuestNanos(nanos, true, [nanos](std::uint64_t remaining) { SleepWake::Sleep(remaining, nanos); });
     HoldForHostStall(nanos, deadline, false);
     ThreadCancel::Check();
 }

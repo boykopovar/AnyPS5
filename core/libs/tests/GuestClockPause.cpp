@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
+#include "prx/libkernel/Time/include/SleepWake.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
 #include <chrono>
@@ -275,6 +277,24 @@ static void PauseFor(std::uint64_t nanos) {
     KernelResumeGuestClock_nid_no_patch();
 }
 
+static void LongSleepRemainderIgnoresGpuCompletions() {
+    constexpr auto remaining = SleepWake::MAX_WAKEABLE_NANOS;
+    std::atomic<bool> waking{false};
+    std::jthread completer([&](std::stop_token stop) {
+        while (!stop.stop_requested()) {
+            KernelWakeSleepers_nid_no_patch();
+            waking.store(true, std::memory_order_release);
+            std::this_thread::yield();
+        }
+    });
+    while (!waking.load(std::memory_order_acquire)) std::this_thread::yield();
+    for (unsigned attempt = 0; attempt < 8; ++attempt) {
+        const auto start = TimedWait::NowNanos();
+        SleepWake::Sleep(remaining, 2 * remaining);
+        Require(TimedWait::NowNanos() - start >= remaining);
+    }
+}
+
 static void SatisfiedSleepDoesNotSleepThePauseAgain() {
     unsigned calls = 0;
     const auto start = GuestNanos();
@@ -447,6 +467,7 @@ int main(int argc, char** argv) {
     SleepStartedInNestedPauseWaitsForTheOuterResume();
     NanosleepSpanningPauseWaitsOutThePause();
     LibcxxSleepForSpanningPauseWaitsOutThePause();
+    LongSleepRemainderIgnoresGpuCompletions();
     SatisfiedSleepDoesNotSleepThePauseAgain();
     SleepSpanningTwoPausesRetriesAnEarlyWake();
     ResumeWaitEndsWithTheObservedPause();
