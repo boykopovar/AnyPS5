@@ -27,24 +27,31 @@ class MappedCacheFile {
 public:
     static constexpr std::size_t TrimmedFromBytes = std::size_t{64} << 20u;
 
-    static std::size_t RemoveOrphans(const std::filesystem::path& destination) {
+    struct OrphanSweep {
+        std::size_t removed = 0;
+        bool complete = false;
+    };
+
+    static OrphanSweep RemoveOrphans(const std::filesystem::path& destination) {
         const SaveGuard guard(destination);
-        if (!guard.Acquired()) return 0;
+        if (!guard.Acquired()) return {};
         const auto prefix = destination.filename().native() + std::wstring(TemporaryInfix);
         const auto directory = destination.parent_path();
         WIN32_FIND_DATAW entry{};
         const HANDLE found = FindFirstFileW((directory / (prefix + L"*")).c_str(), &entry);
-        if (found == INVALID_HANDLE_VALUE) return 0;
+        if (found == INVALID_HANDLE_VALUE) return {0, GetLastError() == ERROR_FILE_NOT_FOUND};
         struct Close {
             HANDLE search;
             ~Close() { FindClose(search); }
         } close{found};
-        std::size_t removed = 0;
+        OrphanSweep result{0, true};
         do {
-            if ((entry.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) continue;
-            if (isMappedTemporary(entry.cFileName, prefix) && DeleteFileW((directory / entry.cFileName).c_str())) ++removed;
+            if ((entry.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0 || !isMappedTemporary(entry.cFileName, prefix)) continue;
+            if (DeleteFileW((directory / entry.cFileName).c_str())) ++result.removed;
+            else if (GetLastError() != ERROR_FILE_NOT_FOUND) result.complete = false;
         } while (FindNextFileW(found, &entry));
-        return removed;
+        result.complete = result.complete && GetLastError() == ERROR_NO_MORE_FILES;
+        return result;
     }
 
     static std::unique_ptr<MappedCacheFile> Create(const std::filesystem::path& destination, std::size_t bytes, std::size_t window, const std::function<std::thread(std::function<void()>)>& startThread) {

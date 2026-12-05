@@ -71,11 +71,18 @@ int RunMappedSweep(const std::filesystem::path& root) {
     for (const auto& file : {abandoned, legacy, other, malformed}) std::ofstream(file, std::ios::binary) << 'x';
     auto writer = MappedCacheFile::Create(destination, 8192, 4096, {});
     Check(writer != nullptr, "could not start a mapped save");
-    Check(MappedCacheFile::RemoveOrphans(destination) == 0 && std::filesystem::exists(abandoned), "a sweep ran while a mapped writer held the guard");
+    const auto busy = MappedCacheFile::RemoveOrphans(destination);
+    Check(!busy.complete && busy.removed == 0 && std::filesystem::exists(abandoned), "a sweep ran while a mapped writer held the guard");
     std::memset(writer->Data(), 0x5a, 8192);
     Check(writer->Commit(8192), "could not commit while the writer held the guard");
     writer.reset();
-    Check(MappedCacheFile::RemoveOrphans(destination) == 1 && !std::filesystem::exists(abandoned), "the abandoned mapped save file was not removed");
+    const HANDLE reader = CreateFileW(abandoned.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(reader != INVALID_HANDLE_VALUE, "could not open a temporary file to interrupt cleanup");
+    const auto partial = MappedCacheFile::RemoveOrphans(destination);
+    CloseHandle(reader);
+    Check(!partial.complete && partial.removed == 0 && std::filesystem::exists(abandoned), "a blocked cleanup was reported as complete");
+    const auto retried = MappedCacheFile::RemoveOrphans(destination);
+    Check(retried.complete && retried.removed == 1 && !std::filesystem::exists(abandoned), "the retry did not remove the abandoned mapped save");
     Check(std::filesystem::exists(legacy) && std::filesystem::exists(other) && std::filesystem::exists(malformed), "the sweep removed an unrelated file");
     return 0;
 }
