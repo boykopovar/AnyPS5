@@ -981,6 +981,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.fixedPushSlots);
     writer.WriteBool(request.target.spannedAnySubgroup);
     writer.WriteU32Span(request.context.splitState);
+    writer.WriteBool(request.target.windowSelects);
     writer.WriteBool(request.context.convertedSamples);
     writer.WriteBool(request.context.layerRowSamples);
     writer.WriteBool(request.target.robustBufferAccess2);
@@ -1001,7 +1002,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 66u || version == 65u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 66u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1081,6 +1082,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.splitState = reader.ReadU32Vector();
         result.request.context.splitState = result.splitState;
     }
+    if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
     if (version >= 66u) {
         result.request.context.convertedSamples = reader.ReadBool();
         result.request.context.layerRowSamples = reader.ReadBool();

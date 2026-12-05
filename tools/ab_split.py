@@ -1,5 +1,6 @@
 import argparse
 import codecs
+import io
 import json
 import math
 import re
@@ -115,8 +116,8 @@ def read_log(lines):
                     raise ValueError("phase index restarts in one log (multiple A/B runs); split the captures before comparing phases")
 
                 if current is not None:
-                    if current["settled"] is None and unmatched_settlement is not None:
-                        raise ValueError(f"phase {unmatched_settlement[0]} {unmatched_settlement[1]} settled does not match active phase {current['kind']} {current['index']}")
+                    if unmatched_settlement is not None:
+                        raise ValueError(unmatched_settlement)
                     previous_point = current["settled"] or current["begin"]
                     if point[0] < previous_point[0] or point[1] < previous_point[1]:
                         raise ValueError("phase began before the previous phase boundary")
@@ -129,7 +130,9 @@ def read_log(lines):
 
             elif current is not None:
                 if current["index"] != index or current["kind"] != kind:
-                    unmatched_settlement = (kind, index)
+                    if current["settled"] is None:
+                        unmatched_settlement = (f"phase {kind} {index} settled does not match active phase "
+                                                f"{current['kind']} {current['index']}")
                 else:
                     if current["settled"] is not None:
                         raise ValueError("phase settled more than once")
@@ -149,6 +152,8 @@ def read_log(lines):
                         current["reports"][name].append(report)
                 previous[name] = state
                 break
+    if unmatched_settlement is not None:
+        raise ValueError(unmatched_settlement)
     return config, phases
 
 
@@ -290,15 +295,20 @@ def program_key(value):
 
 
 def open_log(path):
-    with Path(path).open("rb") as raw:
-        bom = raw.read(4)
-    if bom in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
-        raise ValueError(f"{path} is UTF-32; "
-                         'capture the run with cmd /d /c "<command> 2> run.log" instead')
-    if bom[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
-        raise ValueError(f"{path} is UTF-16, as Windows PowerShell 5.1 writes a redirected 2>, which also wraps long lines; "
-                         'capture the run with cmd /d /c "<command> 2> run.log" instead')
-    return Path(path).open(encoding="utf-8-sig", errors="replace")
+    raw = Path(path).open("rb")
+    try:
+        bom = raw.peek(4)[:4]
+        if bom in (codecs.BOM_UTF32_LE, codecs.BOM_UTF32_BE):
+            raise ValueError(f"{path} is UTF-32; "
+                             'capture the run with cmd /d /c "<command> 2> run.log" instead')
+        if bom[:2] in (codecs.BOM_UTF16_LE, codecs.BOM_UTF16_BE):
+            raise ValueError(f"{path} is UTF-16, as Windows PowerShell 5.1 writes a redirected 2>, which also wraps long lines; "
+                             'capture the run with cmd /d /c "<command> 2> run.log" instead')
+        return io.TextIOWrapper(raw, encoding="utf-8-sig", errors="replace")
+    except BaseException:
+        raw.close()
+        raise
+
 
 
 def main(arguments=None):
