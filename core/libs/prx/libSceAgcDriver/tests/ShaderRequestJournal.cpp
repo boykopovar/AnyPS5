@@ -964,6 +964,101 @@ void TestRetryAfterFailedAppendAndQueueBudget() {
     }
 }
 
+void TestReplacementRevalidatesIndex(const std::filesystem::path& dir, bool async) {
+    using namespace AgcDriver::Graphics;
+    using namespace ShaderRecompiler;
+
+    const std::vector<std::uint32_t> firstCode{0xbf800000u, 0x7e0000a1u, 0xbf810000u};
+    const std::vector<std::uint32_t> otherCode{0xbf800000u, 0x7e0000b1u, 0xbf810000u};
+    RecompileRequest first{};
+    first.shader = {ShaderStage::Compute, 0xc0000000ull, firstCode, 0u, {}};
+    first.context.waveSize = 64u;
+    first.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {}, false, 1u, {}};
+    first.layout = {0u, 0u, 0u, 128u};
+    auto other = first;
+    other.shader.code = otherCode;
+    other.shader.codeAddress += 0x1000u;
+    auto newRequest = first;
+    newRequest.context.compute->ldsSizeDwords = 128u;
+
+    const auto path = async ? ShaderRequestJournalPath() : dir / "replace-index.journal";
+    ShaderRequestJournalWriter writer(path, 64u << 20u);
+    const auto submit = [&](const RecompileRequest& request) {
+        if (async) {
+            RecordShaderRequest(request);
+            FlushShaderRequestJournal();
+        } else {
+            Require(writer.Record(request), "request was not persisted after replacement");
+        }
+    };
+    submit(first);
+    const auto replacementPath = dir / (async ? "async-replacement.journal" : "sync-replacement.journal");
+    ShaderRequestJournalWriter replacement(replacementPath, 64u << 20u);
+    Require(replacement.Record(other), "could not write replacement journal");
+    if (!async) Require(std::filesystem::file_size(path) == std::filesystem::file_size(replacementPath), "replacement must preserve file length");
+
+    const auto replace = [&] {
+        auto lockPath = path;
+        lockPath += ".lock";
+        ExclusiveTestLock lock(lockPath);
+        Require(lock.Held(), "cannot hold lock for journal replacement");
+        std::filesystem::remove(path);
+        std::filesystem::copy_file(replacementPath, path);
+    };
+    const auto check = [&](std::uint64_t address) {
+        std::vector<JournaledShaderRequest> loaded;
+        ShaderRequestJournalLoadStats stats{};
+        Require(LoadShaderRequestJournal(path, loaded, &stats), "replaced journal failed to load");
+        Require(loaded.size() == 2u && stats.codeRecords == 2u && stats.droppedRecords == 0u,
+                "replaced journal omitted a request or its code record");
+        Require(loaded.back().codeAddress == address && *loaded.back().code == firstCode,
+                "replaced journal did not persist the expected code");
+    };
+    replace();
+    submit(first);
+    check(first.shader.codeAddress);
+
+    if (!async) {
+        std::filesystem::remove(path);
+        submit(first);
+        Require(std::filesystem::file_size(path) == std::filesystem::file_size(replacementPath), "second replacement must preserve file length");
+        replace();
+        submit(newRequest);
+        check(newRequest.shader.codeAddress);
+    }
+}
+
+void TestShutdownWithHeldLock(const std::filesystem::path& cacheRoot) {
+    using namespace AgcDriver::Graphics;
+    using namespace ShaderRecompiler;
+
+    SetEnvPath("ANYPS5_SHADER_CACHE_DIR", cacheRoot);
+    SetEnvAscii("ANYPS5_NO_SHADER_CACHE", "0");
+    SetEnvAscii("APS5_SHADER_REQUEST_JOURNAL", "1");
+    auto lockPath = ShaderRequestJournalPath();
+    std::filesystem::create_directories(lockPath.parent_path());
+    lockPath += ".lock";
+    ExclusiveTestLock blocker(lockPath);
+    Require(blocker.Held(), "cannot hold lock throughout journal shutdown");
+
+    const std::vector<std::uint32_t> code{0xbf800000u, 0x7e0000a1u, 0xbf810000u};
+    RecompileRequest request{};
+    request.shader = {ShaderStage::Compute, 0xc0000000ull, code, 0u, {}};
+    request.context.waveSize = 64u;
+    request.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {}, false, 1u, {}};
+    request.layout = {0u, 0u, 0u, 128u};
+    RecordShaderRequest(request);
+    request.context.compute->ldsSizeDwords = 128u;
+    RecordShaderRequest(request);
+
+    const auto started = std::chrono::steady_clock::now();
+    ShutdownShaderRequestJournal();
+    Require(std::chrono::steady_clock::now() - started < std::chrono::seconds(5), "journal shutdown exceeded lock wait deadline");
+    const auto totals = ShaderRequestJournalTotals();
+    Require(ShaderRequestJournalWorkers() == 0u && totals.recordedRequests == 0u && totals.writeFailures == 2u,
+            "shutdown did not account for both unwritten captures");
+}
+
 void TestShutdownDrainsAndJoinsWorker() {
     using namespace AgcDriver::Graphics;
     using namespace ShaderRecompiler;
@@ -1035,19 +1130,25 @@ void TestShutdownDrainsAndJoinsWorker() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         TempDir root("agc_shader_request_journal_test");
+        if (argc == 2 && std::string_view(argv[1]) == "--shutdown-held-lock") {
+            TestShutdownWithHeldLock(root.path / "cache");
+            return 0;
+        }
         TestAllStageRoundtrip(root.path);
         TestDedupAndTornTail(root.path);
         TestTornTailResizeFailureAndReinitIndexReset(root.path);
         TestAddressSensitiveSuppressionVariants(root.path);
         TestCorruptAndOutOfRangeRejection(root.path);
         TestMaxBytesLimit(root.path);
+        TestReplacementRevalidatesIndex(root.path, false);
         TestReadOnlyLoadDoesNotCreateLock(root.path);
         Require(AgcDriver::Graphics::ShaderRequestJournalWorkers() == 0u, "shader request journal worker started before initialization");
         TestMultiThreadGlobalRecordAndFlush(root.path / "cache");
         TestRetryAfterFailedAppendAndQueueBudget();
+        TestReplacementRevalidatesIndex(root.path, true);
         TestShutdownDrainsAndJoinsWorker();
         std::printf("agc_shader_request_journal_tests: passed\n");
         return 0;
