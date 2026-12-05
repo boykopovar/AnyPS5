@@ -859,7 +859,7 @@ void ComputeInputIdentityTests() {
     device->WaitIdle();
     Inputs::FlushPipelineJournal();
     const auto journalPath = Inputs::PipelineJournalPath();
-    const auto journal = Inputs::ReadJournalComputeRecipes(journalPath);
+    const auto journal = Inputs::ReadJournalPipelineRecipes(journalPath);
     Require(journal && journal->keys.size() == 1, "the journal reader did not find the one recorded compute recipe");
     const auto [identity, pushConstants] = journal->keys.front();
     Require(identity == Inputs::DescribedPipelineIdentity(result), "the journal reader changed the compute pipeline identity");
