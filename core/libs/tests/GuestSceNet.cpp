@@ -190,6 +190,8 @@ static void CheckSocketArgumentErrors() {
     }
     for (const int family : {2, 28}) {
         for (const int type : {0, 4, 99}) Require(Failed(sceNetSocket(nullptr, family, type, 6), 43));
+        for (const int type : {4, 5, 7, 99, -1}) Require(Failed(sceNetSocket(nullptr, family, type, 0), 41));
+        Require(Failed(sceNetSocket(nullptr, family, 0, 0), 43));
     }
 }
 
