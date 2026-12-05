@@ -721,11 +721,11 @@ void RequireRefusals(AgcDriver::VulkanDevice& device, const Context& context, co
     }
     threw = false;
     try {
-        static_cast<void>(AgcDriver::Graphics::HostDepthBiasConstant(context, VK_FORMAT_D16_UNORM_S8_UINT, 2.0f));
+        static_cast<void>(AgcDriver::Graphics::HostDepthBiasConstant(context, VK_FORMAT_D16_UNORM_S8_UINT, AgcDriver::Graphics::DepthBiasUnits::Target, 2.0f));
     } catch (const std::exception&) {
         threw = true;
     }
-    Require(threw == (HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT) == VK_FORMAT_D32_SFLOAT_S8_UINT), std::string(name) + ": the constant depth bias refusal differs from the host format");
+    Require(threw == (HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT) == VK_FORMAT_D32_SFLOAT_S8_UINT && !context.depthBiasForceUnorm && !context.depthBiasFloat), std::string(name) + ": the constant depth bias refusal differs from the host format");
     ClearDepthSurfaces(context.device);
 }
 
