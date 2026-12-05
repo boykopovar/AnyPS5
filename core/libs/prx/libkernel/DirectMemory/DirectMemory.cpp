@@ -771,7 +771,9 @@ void WatchMapping(std::uintptr_t address, std::size_t len) {
             const auto* otherAt = reinterpret_cast<const void*>(base + (first - other.phys));
             if (GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(addedAt, otherAt, last - first)) continue;
             GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addedAt, last - first);
-            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(otherAt, last - first);
+            if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(otherAt, last - first)) {
+                GuestAllocations::GuestAllocationsInvalidate_nid_postfix(reinterpret_cast<std::uintptr_t>(otherAt), last - first);
+            }
         }
     }
 }
