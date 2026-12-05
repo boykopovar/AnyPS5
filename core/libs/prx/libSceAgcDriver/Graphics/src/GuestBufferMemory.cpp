@@ -334,6 +334,7 @@ struct ImportSettle {
     VkDeviceMemory settleMemory = VK_NULL_HANDLE;
     VkCommandBuffer settleCommands = VK_NULL_HANDLE;
     VkFence settleFence = VK_NULL_HANDLE;
+    VkResult failedDrain = VK_SUCCESS;
     PFN_vkDestroyFence destroyFence = nullptr;
     PFN_vkDestroyBuffer settleDestroyBuffer = nullptr;
     PFN_vkFreeMemory settleFreeMemory = nullptr;
@@ -342,6 +343,8 @@ struct ImportSettle {
     VkBuffer batchTarget = VK_NULL_HANDLE;
     VkDeviceMemory batchMemory = VK_NULL_HANDLE;
     std::array<SettleBatch, settleBatchCount> batches{};
+#else
+    std::optional<HostImport> pendingSource;
 #endif
 };
 
@@ -1291,9 +1294,14 @@ ImportSettle& settleFor(const Context& context, HostImports& state) {
 
 std::atomic<std::uint64_t> settledImports{0};
 
-const char* settleImport(const Context& context, HostImports& state, const HostImport& entry, VkResult& result) {
+const char* settleImport(const Context& context, HostImports& state, HostImport& entry, VkResult& result, VkResult* drainFailure = nullptr) {
     std::unique_lock queueLock(*context.settleQueueMutex);
     auto& settle = settleFor(context, state);
+    if (drainFailure != nullptr && settle.failedDrain != VK_SUCCESS) {
+        result = settle.failedDrain;
+        *drainFailure = result;
+        return "vkQueueWaitIdle (settle)";
+    }
     if (settle.settleTarget == VK_NULL_HANDLE) {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         info.size = 256;
@@ -1314,6 +1322,8 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
             settle.settleMemory = VK_NULL_HANDLE;
             return "the settle target";
         }
+    }
+    if (settle.settleCommands == VK_NULL_HANDLE) {
         VkCommandBufferAllocateInfo allocate{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
         allocate.commandPool = context.settlePool;
         allocate.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
@@ -1322,15 +1332,17 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
             settle.settleCommands = VK_NULL_HANDLE;
             return "vkAllocateCommandBuffers (settle)";
         }
+    }
+    if (settle.settleFence == VK_NULL_HANDLE) {
         const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         if ((result = context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &settle.settleFence)) != VK_SUCCESS) {
             settle.settleFence = VK_NULL_HANDLE;
             return "vkCreateFence (settle)";
         }
     }
-    if (settle.settleCommands == VK_NULL_HANDLE || settle.settleFence == VK_NULL_HANDLE) return "the settle commands";
     VkBuffer source = entry.buffer;
     VkBuffer alias = VK_NULL_HANDLE;
+    bool submitted = false;
     const auto run = [&]() -> const char* {
 #ifdef _WIN32
         if (context.settleFamily != context.queueFamily) {
@@ -1356,6 +1368,7 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
         submit.commandBufferCount = 1;
         submit.pCommandBuffers = &settle.settleCommands;
         if ((result = context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.settleQueue, 1, &submit, settle.settleFence)) != VK_SUCCESS) return "vkQueueSubmit (settle)";
+        submitted = true;
 #ifdef _WIN32
         ++state.settlesWaited;
 #endif
@@ -1363,7 +1376,18 @@ const char* settleImport(const Context& context, HostImports& state, const HostI
         return nullptr;
     };
     const char* step = run();
-    if (step != nullptr) context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.settleQueue);
+    if (step != nullptr && submitted) {
+        const auto drained = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.settleQueue);
+        if (drained != VK_SUCCESS && drainFailure != nullptr) {
+            settle.failedDrain = drained;
+            *drainFailure = drained;
+            result = drained;
+#ifndef _WIN32
+            if (drained != VK_ERROR_DEVICE_LOST) settle.pendingSource.emplace(std::exchange(entry, HostImport{}));
+#endif
+            return "vkQueueWaitIdle (settle)";
+        }
+    }
     if (alias != VK_NULL_HANDLE) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, alias, nullptr);
     if (step == nullptr) settledImports.fetch_add(1, std::memory_order_relaxed);
     return step;
@@ -2759,12 +2783,13 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (step == nullptr && entry.dmaBuf && bytes >= settleFloorBytes && context.settleQueue != VK_NULL_HANDLE && context.settleQueueMutex != nullptr) {
         static const bool traceSettle = std::getenv("APS5_TRACE_HOST_IMPORT") != nullptr;
         const auto start = std::chrono::steady_clock::now();
-        if ((step = settleImport(context, state, entry, result)) != nullptr) {
-            if (hostFallback && result != VK_ERROR_DEVICE_LOST) {
+        VkResult drainFailure = VK_SUCCESS;
+        if ((step = settleImport(context, state, entry, result, &drainFailure)) != nullptr) {
+            if (hostFallback && drainFailure == VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
                 if (!retryHostPointer("failed")) return failedImport();
             } else {
                 discardFailedImport(context, entry);
-                if (dmaBufOnly) failDmaBuf();
+                if (dmaBufOnly || drainFailure != VK_SUCCESS) failDmaBuf();
             }
         } else if (traceSettle) {
             std::fprintf(stderr, "[gpu] settled the dma-buf import of 0x%llx+0x%llx on the settle queue in %.2f ms\n", static_cast<unsigned long long>(base), static_cast<unsigned long long>(bytes), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count());
@@ -4863,6 +4888,12 @@ void ClearHostImports(VkDevice device) {
         std::erase_if(state.pendingSettles, [device](const auto& settle) { return settle.second.phase == SettlePhase::Submitted && settle.second.device == device; });
 #endif
         const auto& settle = found->second;
+#ifndef _WIN32
+        if (settle.pendingSource) {
+            settle.settleDestroyBuffer(device, settle.pendingSource->buffer, nullptr);
+            MemoryAccounting::Free(settle.settleFreeMemory, device, settle.pendingSource->memory);
+        }
+#endif
         if (settle.settleFence != VK_NULL_HANDLE) settle.destroyFence(device, settle.settleFence, nullptr);
         if (settle.settleTarget != VK_NULL_HANDLE) settle.settleDestroyBuffer(device, settle.settleTarget, nullptr);
         if (settle.settleMemory != VK_NULL_HANDLE) MemoryAccounting::Free(settle.settleFreeMemory, device, settle.settleMemory);
