@@ -4770,7 +4770,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         Require(lean && binding.resident != nullptr && !binding.proxied, "a partial write of a packed color target is merged into its resident image by a recorded draw only");
         Require(storesIntoResident(*resources, *binding.resident), "the partial write of a packed color target does not store into the target's resident image");
     }
-    if (!lean && (!resolved.moved.empty() || resolved.resources->HasStagedCopies() || resolved.resources->SpaceRebased())) {
+    if (!lean && (!resolved.moved.empty() || resolved.resources->HasStagedCopies() || resolved.resources->TakeSpaceRebased())) {
         if (resolved.resources->SpaceReuse()) static_cast<void>(resolved.resources->ReleaseSpace());
         resolved.resources = std::make_shared<ShaderResources>(context, shaders, state.color, static_cast<std::uint32_t>(state.colors.size()), draw.indexAddress, static_cast<std::size_t>(indexBytes), snapshots);
         resolved.moved.clear();

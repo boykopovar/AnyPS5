@@ -1182,7 +1182,7 @@ struct NamedCase {
     Case run;
 };
 
-constexpr std::array<NamedCase, 17> DefaultCases{{
+constexpr std::array<NamedCase, 19> DefaultCases{{
     {"unchanged", UnchangedInputs},
     {"cpu-write", CpuWrite},
     {"idle-free", IdleFree},

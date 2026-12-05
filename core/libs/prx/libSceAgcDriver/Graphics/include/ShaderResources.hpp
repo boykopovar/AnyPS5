@@ -23,6 +23,7 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver { class VulkanDevice; }
@@ -371,7 +372,7 @@ public:
     bool BdaReadOnly() const { return usesBda && bdaReadOnly; }
     bool RetakeSpace() { return guestMemory.RetakeSpace(); }
     bool RebaseSpace();
-    bool SpaceRebased() const { return spaceRebased; }
+    bool TakeSpaceRebased() { return std::exchange(spaceRebased, false); }
     static std::uint64_t DrawSetWrites();
     bool SpaceHeld() const { return guestMemory.SpaceHeld(); }
     SnapshotService SnapshotsServedInPlace(std::span<const GuestMemorySnapshot> snapshots) const { return guestMemory.SnapshotsServedInPlace(snapshots); }
