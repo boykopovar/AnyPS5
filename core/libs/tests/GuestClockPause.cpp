@@ -142,6 +142,35 @@ static void ObserveSleep(bool woke) {
     sleepEntry.compare_exchange_strong(expected, GuestNanos());
 }
 
+static void* APS5_VABI CompleteSleepWorker(void*) {
+    sceKernelUsleep_nid_postfix(20000);
+    return nullptr;
+}
+
+static void CancelSleepBeforeClockResumes() {
+    sleepEntry.store(NotSleeping);
+    wokeAfterPause.store(false);
+    Pthread worker = nullptr;
+    KernelPauseGuestClock_nid_no_patch();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
+    Require(pthread_create_nid_postfix(&worker, nullptr, CompleteSleepWorker, nullptr) == 0);
+    const auto observeDeadline = Clock::now() + std::chrono::seconds(2);
+    while (!wokeAfterPause.load() && Clock::now() < observeDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool waitingForResume = wokeAfterPause.load();
+    Require(pthread_cancel_nid_postfix(worker) == 0);
+    KernelTimespec deadline{};
+    Require(clock_gettime_nid_postfix(0, &deadline) == 0);
+    ++deadline.tv_sec;
+    void* result = nullptr;
+    const int joined = pthread_timedjoin_np_nid_postfix(worker, &result, &deadline);
+    KernelResumeGuestClock_nid_no_patch();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    if (joined != 0) Require(pthread_join_nid_postfix(worker, &result) == 0);
+    Require(waitingForResume && joined == 0 && result == reinterpret_cast<void*>(std::uintptr_t{1}));
+}
+
 template <class TSleep>
 static bool SleepWhilePauserRunsOnce(TSleep sleep, std::uint64_t requested, std::uint64_t pauseNanos) {
     sleepEntry.store(NotSleeping);
@@ -395,6 +424,7 @@ int main(int argc, char** argv) {
     ProcessElapsedClockFollowsThePause();
     ClockStaysMonotonicWhileToggled();
     SleepWithoutPauseTakesRealTime();
+    CancelSleepBeforeClockResumes();
     SleepSpanningPauseWaitsOutThePause();
     SleepStartedInNestedPauseWaitsForTheOuterResume();
     NanosleepSpanningPauseWaitsOutThePause();
