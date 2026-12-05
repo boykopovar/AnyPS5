@@ -1,4 +1,10 @@
 if(BUILD_TESTING)
+    add_test(NAME agc_driver_sampled_cache_budget_no_snapshot_digest COMMAND agc_driver_sampled_cache_budget_tests)
+    set_tests_properties(agc_driver_sampled_cache_budget_no_snapshot_digest PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_SNAPSHOT_DIGEST=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_tests_properties(agc_driver_sampled_cache_budget_no_snapshot_digest PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_sampled_cache_budget_memory COMMAND agc_driver_sampled_cache_budget_tests memory)
     set_tests_properties(agc_driver_sampled_cache_budget_memory PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_BUDGET_DEMAND=0" SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_driver_sampled_cache_budget_memory_demand COMMAND agc_driver_sampled_cache_budget_tests memory)

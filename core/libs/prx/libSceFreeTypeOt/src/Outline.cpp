@@ -1,7 +1,9 @@
 #include "prx/libSceFreeTypeOt/include/Outline.hpp"
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstdint>
 
 namespace {
@@ -14,6 +16,14 @@ T* NewArray(FreeType::GuestMemoryRec* memory, std::int64_t count, std::int32_t* 
     return static_cast<T*>(FreeType::OtMemRealloc(memory, static_cast<std::int64_t>(sizeof(T)), 0, count, nullptr, error));
 }
 
+bool IsGuestWritable(void* address, std::size_t size) {
+    const int saved = errno;
+    const GuestArena::HostWrite guard(address, size);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    errno = saved;
+    return ok;
+}
+
 }
 
 extern "C" {
@@ -22,7 +32,7 @@ int APS5_VABI FT_Outline_Done_Internal_nid_postfix(FreeType::GuestMemoryRec* mem
     if (!memory || !outline) return InvalidArgument;
     FreeType::GuestOutline localOutline{};
     if (!GuestCopyIn_nid_no_patch(&localOutline, outline, sizeof(localOutline)) ||
-        !GuestWritable_nid_no_patch(outline, sizeof(*outline))) {
+        !IsGuestWritable(outline, sizeof(*outline))) {
         return InvalidArgument;
     }
     if (localOutline.flags & OutlineOwner) {
@@ -37,7 +47,7 @@ int APS5_VABI FT_Outline_Done_Internal_nid_postfix(FreeType::GuestMemoryRec* mem
 
 int APS5_VABI FT_Outline_New_Internal_nid_postfix(FreeType::GuestMemoryRec* memory, std::uint32_t numPoints, std::int32_t numContours, FreeType::GuestOutline* anoutline) {
     if (!anoutline || !memory) return InvalidArgument;
-    if (!GuestWritable_nid_no_patch(anoutline, sizeof(*anoutline))) return InvalidArgument;
+    if (!IsGuestWritable(anoutline, sizeof(*anoutline))) return InvalidArgument;
     FreeType::GuestOutline localOutline{};
     std::int32_t error = 0;
     localOutline.points = NewArray<FreeType::GuestVector>(memory, numPoints, &error);
