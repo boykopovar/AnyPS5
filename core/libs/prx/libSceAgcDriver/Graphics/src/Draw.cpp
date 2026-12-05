@@ -4948,7 +4948,11 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     if (heap) {
         Require(recorder != nullptr, "a bindless image draw needs the recorder");
         static_cast<void>(serveBindlessTables(context, *recorder, shaders));
-        if (!recorded) heldRing = context.bindlessTable->HoldRing();
+        if (!recorded) {
+            heldRing = context.bindlessTable->HoldRing();
+            recorder->Submit();
+            recorder->Sync();
+        }
     }
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
