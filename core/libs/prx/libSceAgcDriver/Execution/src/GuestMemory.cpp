@@ -4059,7 +4059,12 @@ void FlushGpuWrites(std::uint64_t address, std::size_t bytes) {
 void RetireFlushHook() {
     flushHookRetiringGeneration = flushHookGeneration.load(std::memory_order_seq_cst);
     flushHookRetired.store(true, std::memory_order_seq_cst);
+    if (flushHooksRunning.load(std::memory_order_seq_cst) == 0) return;
+    auto& gpu = GpuMutex();
+    const auto depth = gpu.DepthOnThisThread();
+    for (std::uint32_t level = 0; level < depth; ++level) gpu.unlock();
     while (flushHooksRunning.load(std::memory_order_seq_cst) != 0) std::this_thread::yield();
+    for (std::uint32_t level = 0; level < depth; ++level) gpu.lock();
 }
 
 namespace {

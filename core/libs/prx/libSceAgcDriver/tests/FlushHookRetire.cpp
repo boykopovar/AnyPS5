@@ -28,6 +28,12 @@ void CountingHook(std::uint64_t, std::size_t) {
     calls.fetch_add(1);
 }
 
+void LockingHook(std::uint64_t, std::size_t) {
+    entered.store(true);
+    const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    calls.fetch_add(1);
+}
+
 }
 
 int main() {
@@ -82,6 +88,33 @@ int main() {
     earlier.join();
     later.join();
     Require(retiredAgain.load() && calls.load() == 1, "the replacement hook ran once and its retirement returned");
+    calls.store(0);
+    entered.store(false);
+    GuestMemory::SetFlushHook(&LockingHook);
+    std::atomic<bool> holding{false};
+    std::atomic<bool> lockedRetired{false};
+    std::atomic<bool> depthKept{false};
+    std::thread lockedTeardown([&] {
+        auto& gpu = GuestMemory::GpuMutex();
+        gpu.lock();
+        gpu.lock();
+        holding.store(true);
+        while (!entered.load()) std::this_thread::yield();
+        GuestMemory::RetireFlushHook();
+        depthKept.store(gpu.DepthOnThisThread() == 2);
+        lockedRetired.store(true);
+        gpu.unlock();
+        gpu.unlock();
+    });
+    while (!holding.load()) std::this_thread::yield();
+    std::thread blocked([] { GuestMemory::FlushGpuWrites(0x5000, 0x40); });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (!lockedRetired.load() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(lockedRetired.load(), "retiring under the GPU mutex waits out a hook call that needs the mutex");
+    lockedTeardown.join();
+    blocked.join();
+    Require(depthKept.load(), "retiring restores the caller's GPU mutex depth");
+    Require(calls.load() == 1, "the hook call that waited for the mutex finished");
     GuestMemory::SetFlushHook(nullptr);
     std::puts("flush hook retire: ok");
 }
