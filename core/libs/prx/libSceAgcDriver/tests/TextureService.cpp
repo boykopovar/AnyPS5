@@ -531,7 +531,10 @@ private:
 class TestResolver final : public BindlessResolver {
 public:
     TestResolver(const Images& images, HostMemory& memory, std::uint64_t surfaces) : images(images), memory(memory), surfaces(surfaces) {
-        for (std::uint32_t image = 0; image < DistinctImages; ++image) owners.push_back(std::make_shared<std::uint32_t>(image));
+        for (std::uint32_t image = 0; image < DistinctImages; ++image) {
+            auto backing = std::make_shared<std::uint32_t>(image);
+            owners.push_back(std::make_shared<TestTexture>(TestTexture{std::move(backing)}));
+        }
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
         ++prepares;
@@ -554,6 +557,7 @@ public:
         BindlessResolution resolution;
         resolution.value = DeviceImageValue{0u, prepared.key[2] & 0xffu, 0u, 0u};
         resolution.owner = owners[image];
+        resolution.backings[0] = {owners[image]->backing.get(), TextureService::PageBytes};
         resolution.view = images.View(image);
         resolution.layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
         resolution.address = prepared.address;
@@ -573,6 +577,8 @@ public:
     }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
+    void ShareBacking(std::uint32_t image, std::uint32_t source) { owners[image]->backing = owners[source]->backing; }
+
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -583,7 +589,10 @@ private:
     const Images& images;
     HostMemory& memory;
     std::uint64_t surfaces;
-    std::vector<std::shared_ptr<std::uint32_t>> owners;
+    struct TestTexture {
+        std::shared_ptr<std::uint32_t> backing;
+    };
+    std::vector<std::shared_ptr<TestTexture>> owners;
 };
 
 std::array<std::uint32_t, Table::DescriptorWords> Descriptor(std::uint32_t image, std::uint32_t mode, std::uint32_t salt) {
@@ -953,6 +962,31 @@ void stormTests(const Device& device) {
     Present(service, recorder);
     Require(service.Totals().created == Fixture::Records && fixture.table->Totals().misses == misses && fixture.Check("storm after the fill", [](std::uint32_t) { return true; }) == 0u, "the frame after the miss storm was filled was not exact");
     std::cout << "lazy miss storm: " << Fixture::Records << " keys through a " << Ring << "-record ring, each reported once per frame, created over " << frames << " frames, then exact\n";
+}
+
+void backingTests(const Device& device) {
+    Fixture fixture(device);
+    fixture.resolver->ShareBacking(1u, 0u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+    service.Serve(served, recorder);
+    recorder.Sync();
+    Require(service.Owner(fixture.Key(0u)) != service.Owner(fixture.Key(1u)), "the test did not create distinct sampled owners");
+    const auto live = service.Totals().pinnedBytes;
+    fixture.memory->Unmap(fixture.resolver->Surface(0u), 2u * TextureService::PageBytes);
+    service.Revalidate(recorder);
+    Require(live == TextureService::PageBytes && service.Totals().pinnedBytes == 0u, "live entries did not deduplicate their shared backing or release its charge");
+    Require(recorder.OpenKeptBytes() == TextureService::PageBytes, "retired wrappers did not charge one shared backing to the open batch");
+    recorder.Submit();
+    Require(recorder.InFlightKeptBytes() == TextureService::PageBytes, "the retired backing charge did not follow submission");
+    recorder.Sync();
+    Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == 0u, "the retired backing charge survived recorder completion");
+    std::cout << "one backing charge across two live owners, one retired charge, then zero after completion\n";
 }
 
 void fullTests(const Device& device) {
@@ -1697,6 +1731,10 @@ int main(int argc, char** argv) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::cout << "skipped, no usable bindless Vulkan device: " << error.what() << '\n';
             return Skipped;
+        }
+        if (mode == "--backing") {
+            backingTests(*device);
+            return 0;
         }
         if (mode == "--driver") {
             driverTests(*device);
