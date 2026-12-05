@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_PIPELINEINPUTS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_PIPELINEINPUTS_HPP
 
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "Recompiler.hpp"
 #include <array>
 #include <cstddef>
@@ -16,6 +17,7 @@
 
 namespace AgcDriver::Graphics {
 
+class Pipeline;
 struct CompiledShader;
 struct Context;
 struct GraphicsPipelineRecipe;
@@ -31,7 +33,7 @@ inline constexpr std::uint32_t PipelineInputsFormat = 3u;
 inline constexpr std::uint32_t PipelineInputsRecordVersion = 1u;
 inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
 
-inline constexpr std::uint32_t PipelineInputsRecipeVersion = 1u;
+inline constexpr std::uint32_t PipelineInputsRecipeVersion = PipelineJournalFileFormat;
 
 enum class PipelineInputKind : std::uint32_t { Request = 1, Compute = 2, Graphics = 3 };
 
