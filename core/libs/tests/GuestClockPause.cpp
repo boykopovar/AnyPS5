@@ -43,6 +43,15 @@ static std::uint64_t ProcessElapsedNanos() {
     return ClockNanos(15);
 }
 
+static bool SameMonotonicTimeDomain() {
+#ifdef _WIN32
+    return true;
+#else
+    const char* scale = std::getenv("APS5_TIME_SCALE");
+    return scale == nullptr || std::strtod(scale, nullptr) == 1.0;
+#endif
+}
+
 static void PausedTimeIsNotCounted() {
     const auto before = sceKernelGetProcessTime();
     KernelPauseGuestClock_nid_no_patch();
@@ -108,7 +117,7 @@ static void ProcessElapsedClockFollowsThePause() {
     const auto resumed = ProcessElapsedNanos();
     const auto after = MonotonicNanos();
     Require(resumed > elapsed);
-    Require(before <= origin + resumed && origin + resumed <= after);
+    if (SameMonotonicTimeDomain()) Require(before <= origin + resumed && origin + resumed <= after);
 }
 
 static void SleepWithoutPauseTakesRealTime() {
@@ -377,11 +386,7 @@ int main(int argc, char** argv) {
     Require(expected == "enabled" || expected == "disabled");
     const bool pauseEnabled = KernelGuestClockPauseEnabled_nid_no_patch();
     Require(pauseEnabled == (expected == "enabled"));
-#ifdef _WIN32
-    MonotonicClocksAgree();
-#else
-    if (std::getenv("APS5_TIME_SCALE") == nullptr) MonotonicClocksAgree();
-#endif
+    if (SameMonotonicTimeDomain()) MonotonicClocksAgree();
     if (!pauseEnabled) {
         DisabledPauseKeepsRealTime();
         return 0;
