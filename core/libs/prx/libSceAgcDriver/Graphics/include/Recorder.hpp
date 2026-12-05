@@ -72,6 +72,10 @@ public:
     bool Known(Slot slot) const { return (valid & Mask(slot)) != 0; }
     VkPipeline BoundPipeline() const { return pipelineKnown ? pipeline : VK_NULL_HANDLE; }
     void BindPipeline(const Context& context, VkPipeline pipeline, std::uint32_t dynamicSlots);
+    void BindDescriptorSet(const Context& context, VkPipelineBindPoint bindPoint, VkPipelineLayout layout, std::uint32_t firstSet, VkDescriptorSet set);
+    void InvalidateDescriptors() noexcept { boundLayouts = {}; boundSets = {}; }
+    void BindIndexBuffer(const Context& context, VkBuffer buffer, VkDeviceSize offset, VkIndexType type);
+    void BindVertexBuffers(const Context& context, std::uint32_t count, const VkBuffer* buffers, const VkDeviceSize* offsets);
     void ExecuteCommands(const Context& context, std::uint32_t count, const VkCommandBuffer* buffers);
     void SetViewport(const Context& context, const VkViewport& viewport);
     void SetScissor(const Context& context, const VkRect2D& scissor);
@@ -134,6 +138,15 @@ private:
     std::array<std::uint32_t, 2> references{};
     ColorWriteMasks colorWriteMasks{};
     VkBool32 depthBiasEnable = 0;
+    std::array<VkPipelineLayout, 2> boundLayouts{};
+    std::array<VkDescriptorSet, 2> boundSets{};
+    VkBuffer boundIndexBuffer = VK_NULL_HANDLE;
+    VkDeviceSize boundIndexOffset = 0;
+    VkIndexType boundIndexType = VK_INDEX_TYPE_UINT32;
+    bool indexBound = false;
+    std::uint32_t boundVertexCount = 0;
+    std::array<VkBuffer, 16> boundVertexBuffers{};
+    std::array<VkDeviceSize, 16> boundVertexOffsets{};
 };
 
 // Accumulates GPU work across guest commands so the CPU does not wait for each one. Dispatches and the
