@@ -4253,9 +4253,14 @@ const char* targetObligation(const Context& context, const State& state, std::sp
 
 void recordSelectedPipelineInput(const Context& context, const State& state, const VertexInputLayout& vertexInput,
                                  const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
-    if (!PipelineInputsEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
-    const auto recipe = MakeGraphicsPipelineRecipe(state, vertexInput, layouts, shaders, attachmentLayout);
-    RecordGraphicsPipelineInputs(context, state, shaders, recipe);
+    try {
+        if (!PipelineInputsEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
+        const auto recipe = MakeGraphicsPipelineRecipe(state, vertexInput, layouts, shaders, attachmentLayout);
+        RecordGraphicsPipelineInputs(context, state, shaders, recipe);
+    } catch (const std::exception& error) {
+        static std::atomic<bool> reported{false};
+        if (!reported.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[pipeline-inputs] %s\n", error.what());
+    }
 }
 
 bool prepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, PreparedDraw& prepared) {
