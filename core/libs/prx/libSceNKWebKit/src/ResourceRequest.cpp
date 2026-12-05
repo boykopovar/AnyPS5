@@ -39,6 +39,7 @@
 
 #include <cstddef>
 #include <cstring>
+#include <deque>
 #include <initializer_list>
 #include <limits>
 #include <memory>
@@ -408,9 +409,27 @@ constexpr std::uint8_t kFileElement = 1;
 constexpr std::uint8_t kBlobElement = 2;
 constexpr std::uint8_t kValuelessElement = 0xFF;
 
-void SetHTTPBody(ResourceRequestBase& request, NKWebKit::WebCoreAbi::FormData* adopted) {
+void OpenReleasedBody(NKWebKit::WebCoreAbi::FormData* body, std::deque<GuestWriteScope>& scopes, const char* function) {
+    if (!body) return;
+    scopes.emplace_back(body, sizeof(*body), function, "null WebCore::FormData");
+    if (body->refCount != 1) return;
+    ValidateVector(body->elements, function);
+    for (unsigned i = 0; i < body->elements.size; ++i) {
+        const auto& element = body->elements.buffer[i];
+        const auto kind = static_cast<std::uint8_t>(element.index & 0xFF);
+        auto* impl = kind == kFileElement ? element.storage.file.filename
+            : kind == kBlobElement ? element.storage.blob.url.impl : nullptr;
+        if (!impl) continue;
+        ValidateGuestStringImpl(impl, function);
+        scopes.emplace_back(impl, sizeof(*impl), function, "null WTF::StringImpl");
+    }
+}
+
+void SetHTTPBody(ResourceRequestBase& request, NKWebKit::WebCoreAbi::FormData* adopted, const char* function) {
     UpdateResourceRequest(request);
     auto* previous = static_cast<NKWebKit::WebCoreAbi::FormData*>(request.httpBody);
+    std::deque<GuestWriteScope> releaseAccess;
+    OpenReleasedBody(previous, releaseAccess, function);
     request.httpBody = adopted;
     if (previous) previous->deref();
     request.resourceRequestBodyUpdated = true;
@@ -548,7 +567,7 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
         auto* body = CheckedFormData(from.httpBody, function);
         ValidateFormDataForIsolatedCopy(*body, function);
         auto isolated = _ZNK7WebCore8FormData12isolatedCopyEv(body);
-        SetHTTPBody(to, std::exchange(isolated.m_ptr, nullptr));
+        SetHTTPBody(to, std::exchange(isolated.m_ptr, nullptr), function);
     }
     if (to.allowCookies != from.allowCookies) {
         to.allowCookies = from.allowCookies;
@@ -843,9 +862,8 @@ void APS5_VABI _ZN7WebCore19ResourceRequestBase11setHTTPBodyEON3WTF6RefPtrINS_8F
     CopyInGuest(&adopted, httpBody, sizeof(adopted), __func__);
     UpdateResourceRequest(request);
     auto* previous = static_cast<NKWebKit::WebCoreAbi::FormData*>(request.httpBody);
-    std::optional<GuestWriteScope> previousAccess;
-    if (previous)
-        previousAccess.emplace(previous, sizeof(NKWebKit::WebCoreAbi::FormData), __func__, "null WebCore::FormData");
+    std::deque<GuestWriteScope> previousAccess;
+    OpenReleasedBody(previous, previousAccess, __func__);
     NKWebKit::WebCoreAbi::FormData* cleared = nullptr;
     if (!GuestCopyOut_nid_no_patch(httpBody, &cleared, sizeof(cleared)))
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
