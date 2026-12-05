@@ -140,7 +140,7 @@ struct PipelineInputsContents {
 
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
-[[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader();
+[[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader(std::uint64_t generation = 0);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute);

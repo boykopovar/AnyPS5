@@ -874,7 +874,7 @@ void ComputeInputIdentityTests() {
         const auto write = [&](const std::vector<std::byte>& bytes) {
             out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         };
-        write(Inputs::EncodePipelineInputsHeader());
+        write(Inputs::EncodePipelineInputsHeader(42u));
         if (includeRequest) write(Inputs::EncodePipelineInputRequest(request));
         write(Inputs::EncodePipelineInputCompute(recipe));
         if (duplicateRecipe) write(Inputs::EncodePipelineInputCompute(recipe));
@@ -887,6 +887,21 @@ void ComputeInputIdentityTests() {
     Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
+    auto marker = inputsPath;
+    marker += ".incomplete";
+    const auto writeMark = [&](const char* contents) {
+        std::ofstream out(marker, std::ios::binary | std::ios::trunc);
+        out << contents;
+        out.close();
+        Require(static_cast<bool>(out), "the input store marker fixture could not be written");
+    };
+    writeMark("shutdown timed out\ngeneration 000000000000002a\n");
+    Require(!check().readable, "a marker for this store generation was ignored");
+    writeMark("shutdown timed out\ngeneration 000000000000002b\n");
+    Require(check().matched == 1, "a stale marker hid the replacement store");
+    writeMark("shutdown timed out\ngeneration incomplete\n");
+    Require(!check().readable, "an unreadable marker was accepted as complete");
+    Require(std::filesystem::remove(marker), "the input store marker fixture could not be removed");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
     Require(check().matched == 0, "an input with different push constants matched the journal");
