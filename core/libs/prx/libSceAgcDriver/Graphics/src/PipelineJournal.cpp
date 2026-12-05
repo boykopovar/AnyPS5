@@ -1542,13 +1542,23 @@ private:
         }
         auto disposition = PipelineStoreDisposition::Private;
         static_cast<void>(CachedPipeline(context, entry.graphics.state, entry.graphics.vertexInput, layouts.View(), shaders, entry.graphics.attachmentLayout, nullptr, nullptr, &disposition));
-        const bool created = disposition == PipelineStoreDisposition::Created;
-        (created ? counters.graphics : counters.present).fetch_add(1, std::memory_order_relaxed);
         switch (disposition) {
-            case PipelineStoreDisposition::Created: outcome("built"); break;
-            case PipelineStoreDisposition::Resident: outcome("present"); break;
-            case PipelineStoreDisposition::Full: outcome("skipped", "(cache full)"); break;
-            case PipelineStoreDisposition::Private: outcome("rejected", "(built privately, not stored)"); break;
+            case PipelineStoreDisposition::Created:
+                counters.graphics.fetch_add(1, std::memory_order_relaxed);
+                outcome("built");
+                break;
+            case PipelineStoreDisposition::Resident:
+                counters.present.fetch_add(1, std::memory_order_relaxed);
+                outcome("present");
+                break;
+            case PipelineStoreDisposition::Full:
+                counters.skipped.fetch_add(1, std::memory_order_relaxed);
+                outcome("skipped", "(cache full)");
+                break;
+            case PipelineStoreDisposition::Private:
+                counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                outcome("rejected", "(built privately, not stored)");
+                break;
         }
     }
 

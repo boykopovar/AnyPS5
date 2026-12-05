@@ -15901,7 +15901,7 @@ void pipelineJournalReplayPriorityTests() {
 }
 #endif
 
-void pipelineJournalTests(bool longPath = false, bool extended = false) {
+void pipelineJournalTests(bool longPath = false, bool extended = false, bool privateGraphics = false) {
     using namespace AgcDriver::Graphics;
     using Stage = ShaderRecompiler::ShaderStage;
     const auto root = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-mock-" + std::to_string(std::random_device{}()));
@@ -16298,12 +16298,18 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             receivedPush = pushConstants;
             return PipelineReplayOutcome::Built;
         }};
+        const auto createdBeforeReplay = mock.pipelineCreateCount;
         auto replay = StartPipelineJournalReplay(context, fingerprint, hooks);
         Require(replay != nullptr, "the replay did not start");
         replay->Wait();
         Require(replay->Done(), "the replay did not finish");
         const auto totals = PipelineJournalTotals();
         Require(totals.loadedRecipes == 2 && totals.loadedModules == 3 && totals.droppedRecords == 0, "the replay did not load the two recorded pipelines and three modules");
+        if (privateGraphics) {
+            Require(mock.pipelineCreateCount == createdBeforeReplay + 1 && PipelineStoreTotals().cached == storeBefore.cached, "the replay did not build a private graphics pipeline");
+            Require(totals.replayRejected == 1 && totals.replayPresent == 0 && totals.replayedGraphics == 0 && totals.replayFailed == 0, "a private graphics replay must count as rejected");
+            return;
+        }
         Require(totals.replayedGraphics == 1 && totals.replayedCompute == 1 && totals.replayRejected == 0 && totals.replayFailed == 0, "the replay did not build one graphics and one compute pipeline");
         Require(computeCalls == 1 && receivedPush && received.Identity() == compute.Identity() && received.spirv == compute.spirv && received.bindings.size() == 1 && received.bindings[0].count == 2 && received.pushConstants.size() == 16 && received.hostSubgroupSize == 32, "the compute hook did not receive the recorded result");
         replayedComputeIdentityLow = received.Identity().low;
@@ -17105,6 +17111,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--command-batch-fence-failure") {
             commandBatchFenceFailureTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-journal-private-graphics") {
+            pipelineJournalTests(false, false, true);
             return 0;
         }
         if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-journal" || std::string_view(argv[1]) == "--pipeline-journal-long-paths" || std::string_view(argv[1]) == "--pipeline-journal-extended-paths")) {
