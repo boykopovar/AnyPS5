@@ -1266,6 +1266,23 @@ if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIS
     endif()
 endif()
 
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PackedUnorm4444PartialWrite" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    add_dependencies(agc_driver_packed_unorm4444_partial_write_tests agc_pipeline_warm)
+    add_test(NAME agc_driver_pipeline_retranslate_counted_replay COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_packed_unorm4444_partial_write_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_packed_unorm4444_partial_write_tests>"
+        -DKIND=counted
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
+    set_tests_properties(agc_driver_pipeline_retranslate_counted_replay PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "pipeline retranslation fixture requires Vulkan"
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_retranslate_counted_replay PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
 add_executable(agc_journal_compute_bench EXCLUDE_FROM_ALL tools/JournalComputeBench.cpp)
 target_include_directories(agc_journal_compute_bench PRIVATE
         ${LIBS_INCLUDE_DIR}
