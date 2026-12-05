@@ -603,6 +603,7 @@ private:
         VkBuffer copySource = VK_NULL_HANDLE;
         std::uint64_t copySourceBase = 0;
         VkDeviceAddress copySourceAddress = 0;
+        std::optional<std::uint64_t> carriedAliasGeneration;
         bool copiedBack = false;
         std::shared_ptr<Buffer> shadowCopy;
         std::weak_ptr<Buffer> releasedShadowCopy;

@@ -7819,6 +7819,7 @@ GuestTopology guestTopology(std::uint64_t begin, std::uint64_t end) {
 
 
 void noteReadOverViews(Recorder& recorder, const GuestTopology& topology, std::uint64_t begin, std::uint64_t end) {
+    if (topology.listing == ViewListing::Capped || topology.listing == ViewListing::Refused) recorder.NoteGpuCopyWithUnknownAliases();
     recorder.NotePendingRead(begin, static_cast<std::size_t>(end - begin), Recorder::ReadKind::GpuCopy);
     for (const auto& [from, to] : topology.views) {
         if (from != begin || to != end) recorder.NotePendingRead(from, static_cast<std::size_t>(to - from), Recorder::ReadKind::GpuCopy);
@@ -7829,6 +7830,20 @@ void flushStorageOverViews(std::uint64_t begin, std::uint64_t end, const char* r
     const auto topology = guestTopology(begin, end);
     if (topology.listing != ViewListing::Listed) {
         StorageTexture::FlushPending(begin, static_cast<std::size_t>(end - begin), nullptr, reason);
+        if (topology.listing == ViewListing::Unwatched) return;
+        constexpr auto entireSpace = std::numeric_limits<std::size_t>::max();
+        auto pending = LiveShadowedRanges(0u, entireSpace, PublishScope::Whole);
+        for (auto& range : pending) range.second -= range.first;
+        StorageTexture::AppendPendingRanges(0u, entireSpace, pending);
+        std::ranges::sort(pending);
+        pending.erase(std::unique(pending.begin(), pending.end()), pending.end());
+        for (const auto& [address, bytes] : pending) {
+            if (begin <= address && address + bytes <= end) continue;
+            const auto candidates = guestTopology(address, address + bytes);
+            if (candidates.listing == ViewListing::Unwatched) continue;
+            if (candidates.listing == ViewListing::Listed && std::ranges::none_of(candidates.views, [&](const auto& view) { return view.first < end && begin < view.second; })) continue;
+            StorageTexture::FlushPending(address, static_cast<std::size_t>(bytes), nullptr, reason);
+        }
         return;
     }
     for (const auto& [from, to] : topology.views) StorageTexture::FlushPending(from, static_cast<std::size_t>(to - from), nullptr, reason);
@@ -7873,6 +7888,7 @@ struct CarriedShadow {
     std::uint64_t importSerial = 0;
     std::uint64_t note = 0;
     std::uint64_t generation = 0;
+    std::uint64_t aliasGeneration = 0;
     GuestTopology topology;
 };
 
@@ -7929,13 +7945,15 @@ CarriedShadow takeCarriedShadow(const Context& context, const Recorder& recorder
     if (shadow.importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow.importSerial) {
         return {};
     }
+    const auto acceptedGeneration = GuestMemory::TrackerGeneration();
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
     if (!GuestMemory::UnchangedSince(begin, bytes, shadow.generation)) {
         return {};
     }
-    if (!otherViewsUnchanged(topology, begin, end, shadow.generation)) {
+    if (!otherViewsUnchanged(topology, begin, end, shadow.aliasGeneration)) {
         return {};
     }
+    shadow.aliasGeneration = acceptedGeneration;
     return shadow;
 }
 
@@ -8299,7 +8317,7 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder, std::span<c
         std::lock_guard lock(shadows.mutex);
         auto [entry, inserted] = shadows.entries.try_emplace({region.begin, region.end});
         if (inserted) shadows.bytes += bytes;
-        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, std::move(topology)};
+        entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, region.carriedAliasGeneration.value_or(generation), std::move(topology)};
         if (shadows.entries.size() > CarriedShadows::MaxEntries || shadows.bytes > CarriedShadows::MaxBytes) {
             shadows.entries.clear();
             shadows.bytes = 0;
@@ -8391,6 +8409,7 @@ void GuestBufferMemory::recordGpuCopies(std::span<Region* const> copies, bool ad
         recorder->Keep(region->buffer);
         CarriedShadow carried;
         if (region->deviceLocal && inputSnapshot == nullptr && !region->sparse && region->mirror == nullptr && region->bufferEnd == 0) carried = takeCarriedShadow(context, *recorder, region->begin, region->end);
+        region->carriedAliasGeneration = carried.buffer != nullptr ? std::optional{carried.aliasGeneration} : std::nullopt;
         if (carried.buffer != nullptr) {
             carriedShadowCopies.fetch_add(1, std::memory_order_relaxed);
             if (carried.buffer->Handle() != region->buffer->Handle()) {
