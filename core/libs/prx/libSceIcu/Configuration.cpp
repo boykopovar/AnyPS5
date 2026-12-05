@@ -151,8 +151,8 @@ void APS5_VABI u_setMemoryFunctions_nid_postfix(const void* context, Icu::Memory
     const std::lock_guard lock(MemoryLock);
     auto nativeStatus = static_cast<UErrorCode>(*status);
     u_setMemoryFunctions(nullptr, NativeAllocate, NativeReallocate, NativeRelease, &nativeStatus);
-    *status = nativeStatus;
     if (U_SUCCESS(nativeStatus)) Memory = {context, allocate, reallocate, release};
+    *status = nativeStatus;
 }
 
 
