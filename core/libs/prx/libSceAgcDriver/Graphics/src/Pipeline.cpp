@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/InlineList.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
@@ -988,6 +989,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
     }
     try {
         std::vector<VkPipelineShaderStageCreateInfo> stages(shaders.size());
+        PipelineLibraryShaderBytes shaderBytes;
         std::vector<PipelineSpecialization> specializations;
         specializations.reserve(shaders.size());
         const VkPipelineShaderStageRequiredSubgroupSizeCreateInfoEXT meshSubgroup{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO_EXT, nullptr, 32u};
@@ -999,7 +1001,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             const bool fragment = shaders[i].stage == ShaderRecompiler::ShaderStage::Fragment;
             const auto patched = (barycentricPatches || state.rectList) && shaders[i].stage == ShaderRecompiler::ShaderStage::Vertex ? DemoteVertexLayerOutput(shader.spirv.Words()) : quantizeDepth16 && fragment ? QuantizeFragmentDepth16(shaders[i]) : maskAfterEarlyTests && fragment && !DeclaresEarlyFragmentTests(shader) ? WithEarlyFragmentTests(shader.spirv.Words()) : std::vector<std::uint32_t>{};
             const auto words = patched.empty() ? shader.spirv.Words() : std::span<const std::uint32_t>(patched);
-            _modules[i] = CreateShaderModule(context, words.data(), words.size() * sizeof(std::uint32_t), "vkCreateShaderModule graphics");
+            _modules[i] = CreateShaderModule(context, words.data(), words.size_bytes(), "vkCreateShaderModule graphics");
+            (fragment ? shaderBytes.fragment : shaderBytes.preRasterization) += words.size_bytes();
             const auto stage = VulkanStage(shaders[i].stage);
             stages[i].sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
             stages[i].stage = stage;
@@ -1247,7 +1250,7 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         }
         if (prebuilding) {
             if (PipelineBuildStartLogging()) LogPipelineBuildStart("graphics prebuild libraries", shaders);
-            static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, true, _modules));
+            static_cast<void>(LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, true, _modules));
             for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
             _modules.clear();
             prebuilt = true;
@@ -1255,20 +1258,22 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         }
         const VkPipelineCache pipelineCache = (state.stages.tessellation || barycentricPatches || state.rectList) && !context.tessellationPipelineCache ? VK_NULL_HANDLE : context.pipelineCache;
         if (PipelineBuildStartLogging()) LogPipelineBuildStart(libraries ? "graphics libraries" : "graphics", shaders);
-        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, &optimized, false, _modules);
-        else {
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &pipeline), "vkCreateGraphicsPipelines");
-        }
+        const auto spirvBytes = shaderBytes.preRasterization + (staticDiscard ? 0u : shaderBytes.fragment);
+        const auto create = [&](VkPipeline* created) {
+            Check(PipelineCompileMemory().Compile(spirvBytes, "vkCreateGraphicsPipelines", [&] {
+                auto pipelineCacheLock = context.LockPipelineCacheForUse();
+                return context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, created);
+            }), "vkCreateGraphicsPipelines");
+        };
+        if (libraries) pipeline = LinkPipelineFromLibraries(context, pipelineInfo, rendering, layoutInfo, keys, shaderBytes, &optimized, false, _modules);
+        else create(&pipeline);
         if (alternateAlpha) {
             blend.pAttachments = secondChannels.data();
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &secondChannel), "vkCreateGraphicsPipelines");
+            create(&secondChannel);
         }
         if (state.depthBiasPerFace) {
             raster.cullMode = VK_CULL_MODE_FRONT_BIT;
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            Check(context.Function<PFN_vkCreateGraphicsPipelines>("vkCreateGraphicsPipelines")(context.device, pipelineCache, 1, &pipelineInfo, nullptr, &backFaces), "vkCreateGraphicsPipelines");
+            create(&backFaces);
         }
         for (const auto module : _modules) context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, module, nullptr);
         _modules.clear();
@@ -1844,9 +1849,11 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     const auto length = pipelineKey(storage, context, state, vertexInput, resources, shaders, attachmentLayout, narrowLibraryKeys);
     const std::span<const std::byte> key(storage.data(), length);
     if (key.empty()) {
-        std::lock_guard lock(store.mutex);
-        ++store.uncached;
-        ++store.totals.uncached;
+        {
+            std::lock_guard lock(store.mutex);
+            ++store.uncached;
+            ++store.totals.uncached;
+        }
         return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
     }
     const auto hash = hashKey(key);
@@ -1870,10 +1877,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         abandon(store, it);
         return nullptr;
     };
+    bool collision = false;
     {
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
-        bool collision = false;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
             ++store.totals.hits;
@@ -1884,16 +1891,17 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             // A different configuration with the same hash keeps the resident entry; this one stays private.
             ++store.uncached;
             ++store.totals.uncached;
-            return std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+        } else {
+            ++store.misses;
+            ++store.totals.misses;
+            noteStoreReturn(store, hash);
         }
-        ++store.misses;
-        ++store.totals.misses;
-        noteStoreReturn(store, hash);
     }
     // Built outside the mutex: a draw that finds its pipeline resident is not held behind another
     // thread's build (the journal replay builds here too), and a device's driver compiles in
     // parallel when several threads build at once.
     auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+    if (collision) return pipeline;
     const bool replaying = PipelineJournalReplaying();
     {
         std::lock_guard lock(store.mutex);
@@ -1902,7 +1910,6 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             ++store.totals.uncached;
             return pipeline;
         }
-        bool collision = false;
         if (auto raced = lookup(collision)) {
             if (storeHash != nullptr) *storeHash = hash;
             return raced;
