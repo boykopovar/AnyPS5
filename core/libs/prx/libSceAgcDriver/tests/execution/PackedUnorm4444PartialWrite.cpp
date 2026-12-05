@@ -1,12 +1,16 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -29,10 +33,12 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <iostream>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <utility>
@@ -777,10 +783,192 @@ void DiscardedCountStart(AgcDriver::VulkanDevice& device, Block& block, const Co
     Require(counts.back() - counts.front() == expected, "a counted killing merge counted " + std::to_string(counts.back() - counts.front()) + " samples, expected " + std::to_string(expected) + ", after the batch that started counting was discarded");
 }
 
+alignas(256) constexpr std::array<std::uint32_t, 16> GuestVertexCode{
+    0x7e000d05u, 0x080200f4u, 0x10020300u, 0x100202f4u, 0x060202f3u, 0x060400f3u, 0x10040500u, 0x060404f3u,
+    0x7e060280u, 0x7e0802f2u, 0xf80008cfu, 0x04030201u, 0xbf810000u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
+};
+constexpr std::uint16_t GuestFill = 0u;
+constexpr std::size_t GuestDumpBytes = 4096;
+alignas(256) volatile std::uint32_t GuestDone = 0;
+
+struct GuestHeader {
+    Shader shader{};
+    ShaderUserData userData{};
+};
+
+std::array<GuestHeader, 4> GuestHeaders{};
+std::size_t guestHeaderCount = 0;
+
+void RegisterGuestShader(std::span<const std::uint32_t> code, std::uint8_t type) {
+    Require(guestHeaderCount < GuestHeaders.size(), "too many guest shaders");
+    auto& header = GuestHeaders[guestHeaderCount++];
+    header.shader.file_header = 0x34333231u;
+    header.shader.version = 0x18u;
+    header.shader.header_size = sizeof(GuestHeader);
+    header.shader.shader_size = static_cast<std::uint32_t>(code.size_bytes());
+    header.shader.code = code.data();
+    header.shader.type = type;
+    header.shader.user_data = &header.userData;
+    AgcDriverRegisterShader_nid_postfix(&header.shader);
+}
+
+void AppendPacket(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::initializer_list<std::uint32_t> payload) {
+    commands.push_back(0xc0000000u | (static_cast<std::uint32_t>(payload.size() - 1) << 16u) | (opcode << 8u));
+    commands.insert(commands.end(), payload);
+}
+
+void AppendDump(std::vector<std::uint32_t>& commands, std::uint64_t address) {
+    AppendPacket(commands, 0x46, {0x139u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)});
+}
+
+std::uint64_t GuestCountedDraw(const Block& target, Block& dumps, std::size_t dumpOffset, std::uint32_t targetMask, std::uint32_t shaderControl, std::uint32_t inputs, std::span<const std::uint32_t> pixelCode, bool counted = true) {
+    RegisterGuestShader(pixelCode, 1);
+    const auto vertex = reinterpret_cast<std::uintptr_t>(GuestVertexCode.data());
+    const auto pixel = reinterpret_cast<std::uintptr_t>(pixelCode.data());
+    const auto color = target.Address();
+    const auto slots = dumps.Address() + dumpOffset;
+    std::memset(dumps.data + dumpOffset, 0, GuestDumpBytes);
+    const std::uint32_t scissor = ScissorWidth | (Height << 16u);
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> context{
+        {0x2d5, 0x2000},
+        {0x1b6, 0}, {0x207, 0}, {0x200, 0}, {0x203, 0x800u | shaderControl}, {0x1b3, inputs}, {0x1b4, inputs},
+        {0x2dc, 0xaa00}, {0x2f8, 0}, {0x292, 2}, {0x293, 0},
+        {0x80, 0}, {0x8d, 0}, {0x83, 0xffff}, {0x8c, 0xa},
+        {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
+        {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
+        {0x8e, targetMask}, {0x8f, 0xf}, {0x202, 0xcc0010},
+        {0x1c4, 0}, {0x1c5, Float32Export}, {0x1c3, 4}, {0x1e0, 0},
+        {0x318, static_cast<std::uint32_t>(color >> 8u)}, {0x390, static_cast<std::uint32_t>(color >> 40u)},
+        {0x31b, 0}, {0x31c, Unorm4_4_4_4Info}, {0x31d, 0}, {0x3b0, ((Width - 1u) << 14u) | (Height - 1u)}, {0x3b8, TiledAttrib3},
+        {0xc, 0}, {0xd, scissor},
+        {0x81, 0x80000000}, {0x82, scissor},
+        {0x90, 0x80000000}, {0x91, scissor},
+        {0x94, 0x80000000}, {0x95, scissor},
+        {0x10f, std::bit_cast<std::uint32_t>(static_cast<float>(ScissorWidth) / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>(static_cast<float>(ScissorWidth) / 2.0f)},
+        {0x111, std::bit_cast<std::uint32_t>(-static_cast<float>(Height) / 2.0f)}, {0x112, std::bit_cast<std::uint32_t>(static_cast<float>(Height) / 2.0f)},
+        {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
+        {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
+        {0x2fe, 0}, {0x302, 0}, {0x306, 0}, {0x30a, 0},
+    };
+    const std::vector<std::pair<std::uint32_t, std::uint32_t>> shader{
+        {0xc8, static_cast<std::uint32_t>(vertex >> 8u)}, {0xc9, static_cast<std::uint32_t>(vertex >> 40u)}, {0x8b, 1u << 1u}, {0x8c, 0},
+        {0x008, static_cast<std::uint32_t>(pixel >> 8u)}, {0x009, static_cast<std::uint32_t>(pixel >> 40u)}, {0x00b, 1u << 1u}, {0x00c, 0},
+    };
+    std::vector<std::uint32_t> commands;
+    AppendPacket(commands, 0x79, {0x242, 4});
+    for (const auto& [offset, value] : context) AppendPacket(commands, 0x69, {offset, value});
+    for (const auto& [offset, value] : shader) AppendPacket(commands, 0x76, {offset, value});
+    if (counted) AppendDump(commands, slots);
+    AppendPacket(commands, 0x2d, {3, 2});
+    if (counted) AppendDump(commands, slots + 8u);
+    const auto done = reinterpret_cast<std::uintptr_t>(&GuestDone);
+    GuestDone = 0;
+    AppendPacket(commands, 0x37, {0x00100200u, static_cast<std::uint32_t>(done), static_cast<std::uint32_t>(done >> 32u), 1u});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, "the guest submission failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Require(GuestDone == 1, "the guest submission did not finish");
+    if (!counted) return 0;
+    AgcDriver::GuestMemory::FlushGpuWrites(slots, GuestDumpBytes);
+    std::array<std::uint64_t, 2> counts{};
+    AgcDriver::GuestMemory::Read(slots, std::as_writable_bytes(std::span(counts)), 8);
+    Require((counts[0] & SampleReady) != 0 && (counts[1] & SampleReady) != 0, "an occlusion counter dump around the guest draw has no ready bit");
+    Require((counts[1] & ~SampleReady) >= (counts[0] & ~SampleReady), "the occlusion counter went backwards over the guest draw");
+    return (counts[1] & ~SampleReady) - (counts[0] & ~SampleReady);
+}
+
+std::uint64_t GuestWritten(const Block& target, const ColorTargetLayout& layout, bool checkerboard, const std::string& what) {
+    AgcDriver::Graphics::StorageTexture::FlushPending(target.Address(), target.bytes, nullptr, "test guest read-back");
+    AgcDriver::GuestMemory::FlushGpuWrites(target.Address(), target.bytes);
+    std::vector<std::uint16_t> stored(target.bytes / 2u);
+    AgcDriver::GuestMemory::Read(target.Address(), std::as_writable_bytes(std::span(stored)), 1);
+    std::optional<std::uint16_t> written;
+    std::uint64_t pixels = 0;
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto word = stored[layout.Offset(x, y) / 2u];
+            if (word == GuestFill) continue;
+            const bool may = x < ScissorWidth && (!checkerboard || ((x ^ y) & 1u) == 0u);
+            if (!written) written = word;
+            if (may && word == *written) {
+                ++pixels;
+                continue;
+            }
+            char detail[192];
+            std::snprintf(detail, sizeof(detail), ": pixel (%u, %u) holds 0x%04x, expected the fill 0x%04x%s", x, y, word, GuestFill, may ? " or the word the draw wrote elsewhere" : "");
+            throw std::runtime_error(what + detail);
+        }
+    }
+    Require(pixels != 0, what + " wrote no pixel");
+    return pixels;
+}
+
+int GuestCounted(bool verifyReplay) {
+    using namespace AgcDriver::Graphics;
+    bool interlock = false;
+    bool precise = false;
+    {
+        const auto device = OpenVulkanTestDevice();
+        if (!device) return VulkanTestSkipped;
+        interlock = TargetHasCapability(device->Target(), spv::CapabilityFragmentShaderPixelInterlockEXT) && TargetHasCapability(device->Target(), spv::CapabilityStorageImageReadWithoutFormat);
+        precise = device->graphicsContext().occlusionQueryPrecise;
+    }
+    if (!interlock) {
+        std::puts("pipeline retranslation fixture lacks pixel interlock or formatless storage image reads");
+        return VulkanTestSkipped;
+    }
+    RegisterGuestShader(GuestVertexCode, 2);
+    if (verifyReplay) {
+        AgcDriverWaitForPipelineJournal_nid_postfix();
+        const auto replay = PipelineJournalTotals();
+        Require(replay.loadedRecipes == 3 && replay.replayedGraphics == 3 &&
+                    replay.replayFailed == 0 && replay.replayRejected == 0,
+                "the live device did not build all three retranslated pipelines at boot");
+    }
+    const auto pipelinesBefore = PipelineStoreTotals();
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
+    {
+        Block dumps(BlockBytes);
+        Block control(layout.Bytes());
+        Block merged(layout.Bytes());
+        Block uncounted(layout.Bytes());
+        const std::vector<std::uint16_t> filled(control.bytes / 2u, GuestFill);
+        std::memcpy(control.data, filled.data(), control.bytes);
+        std::memcpy(merged.data, filled.data(), merged.bytes);
+        std::memcpy(uncounted.data, filled.data(), uncounted.bytes);
+        const std::array<float, 4> full{0.1f, 0.7f, 0.9f, 0.3f};
+        const auto controlCounted = GuestCountedDraw(control, dumps, 0, 0xfu, 0u, 0u, Float32Program(full));
+        const auto controlWritten = GuestWritten(control, layout, false, "the guest full write");
+        std::printf("guest counted: a full write wrote %llu pixels and counted %llu samples (hardware intervals %s)\n", static_cast<unsigned long long>(controlWritten), static_cast<unsigned long long>(controlCounted), precise ? "exact" : "nonzero");
+        Require(precise ? controlCounted == controlWritten : controlCounted != 0u, "the guest full write counted " + std::to_string(controlCounted) + " samples for " + std::to_string(controlWritten) + " written pixels");
+        const std::array<float, 4> wide{0.6f, 0.2f, 0.8f, 0.4f};
+        const auto counted = GuestCountedDraw(merged, dumps, GuestDumpBytes, 0x7u, LateKill, PositionInputs, Float32Program(wide, Kill::BeforeExport));
+        const auto survivors = GuestWritten(merged, layout, true, "the guest killing X, Y and Z merge");
+        std::printf("guest counted: a killing X, Y and Z merge kept %llu pixels and counted %llu samples\n", static_cast<unsigned long long>(survivors), static_cast<unsigned long long>(counted));
+        Require(counted == survivors, "the guest killing X, Y and Z merge counted " + std::to_string(counted) + " samples for " + std::to_string(survivors) + " surviving pixels");
+        static_cast<void>(GuestCountedDraw(uncounted, dumps, 0, 0x7u, 0u, 0u, Float32Program(wide), false));
+        const auto mergedWritten = GuestWritten(uncounted, layout, false, "the guest X, Y and Z merge without a kill");
+        std::printf("guest counted: an X, Y and Z merge without a kill wrote %llu pixels\n", static_cast<unsigned long long>(mergedWritten));
+        Require(mergedWritten == controlWritten, "the guest X, Y and Z merge without a kill wrote " + std::to_string(mergedWritten) + " pixels, the full write " + std::to_string(controlWritten));
+    }
+    if (verifyReplay) {
+        const auto drawn = PipelineStoreTotals();
+        Require(drawn.hits == pipelinesBefore.hits + 3 && drawn.misses == pipelinesBefore.misses &&
+                    drawn.uncached == pipelinesBefore.uncached,
+                "the first three draws did not reuse the pipelines built at boot");
+        std::puts("boot replay built three pipelines and all three first draws reused them");
+    }
+    AgcDriverShutdown_nid_postfix();
+    std::puts("4_4_4_4 unorm partial write test passed with a guest killing merge counted through occlusion counter dumps");
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "guest-counted") == 0) return GuestCounted(false);
+        if (argc == 2 && std::strcmp(argv[1], "verify-counted-replay") == 0) return GuestCounted(true);
         const bool discardedStart = argc > 1 && std::strcmp(argv[1], "discarded-start") == 0;
         const bool withoutGpuCounter = argc > 1 && std::strcmp(argv[1], "no-gpu-counter") == 0;
         const bool multisampledKill = argc > 1 && std::strcmp(argv[1], "multisampled-kill") == 0;
