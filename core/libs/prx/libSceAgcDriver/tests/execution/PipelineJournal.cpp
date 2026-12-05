@@ -1113,10 +1113,12 @@ int main(int argc, char** argv) {
                 const auto contents = ReadPipelineInputs(PipelineInputsPath());
                 Require(contents.headerValid && contents.requests.size() == 2 && contents.graphics.size() == 1, "the input store did not record both stages and their graphics recipe");
                 const auto& graphics = contents.graphics.front();
-                std::ifstream journal(PipelineJournalPath(), std::ios::binary);
-                std::array<std::uint32_t, 2> journalHeader{};
-                journal.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
-                Require(journal && graphics.recipeFormat == journalHeader[1], "the graphics recipe version differs from the journal codec");
+                {
+                    std::ifstream headerFile(PipelineJournalPath(), std::ios::binary);
+                    std::array<std::uint32_t, 2> journalHeader{};
+                    headerFile.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
+                    Require(headerFile && graphics.recipeFormat == journalHeader[1], "the graphics recipe version differs from the journal codec");
+                }
                 GraphicsPipelineRecipe recipe;
                 Require(graphics.stages.size() == 2 && DecodeGraphicsPipelineRecipe(graphics.recipe, recipe) && recipe.stages.size() == 2,
                         "the recorded graphics recipe did not decode with both stages");
