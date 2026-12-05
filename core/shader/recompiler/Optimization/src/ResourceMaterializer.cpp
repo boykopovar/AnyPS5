@@ -2228,7 +2228,6 @@ ResolutionMemo& resolutionMemo() {
 }
 
 constexpr std::size_t ResolutionMemoEntries = 256;
-constexpr std::size_t ResolutionMemoInputEntries = 4;
 constexpr std::size_t ResolutionMemoWords = std::size_t{1} << 23u;
 
 bool sameColumns(const std::vector<ImageTableColumnSnapshot>& left, const std::vector<ImageTableColumnSnapshot>& right) {
@@ -2585,15 +2584,11 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
         return shared;
     }
     memo.entries.insert(memo.entries.begin(), std::move(added));
-    const auto& inputs = memo.entries.front().inputs;
     std::size_t kept = 0;
-    std::size_t inputEntries = 0;
     std::size_t total = 0;
     for (std::size_t index = 0; index < memo.entries.size(); index++) {
         auto& entry = memo.entries[index];
-        const bool related = entry.inputs == inputs;
-        if ((related && inputEntries == ResolutionMemoInputEntries) || kept == ResolutionMemoEntries || total + entry.footprint > ResolutionMemoWords) continue;
-        if (related) inputEntries++;
+        if (kept == ResolutionMemoEntries || total + entry.footprint > ResolutionMemoWords) continue;
         total += entry.footprint;
         if (kept != index) memo.entries[kept] = std::move(entry);
         kept++;
