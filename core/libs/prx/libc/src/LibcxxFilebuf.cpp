@@ -154,7 +154,7 @@ char* RetainBuffer(const Filebuf& previous, char* storage, std::size_t size) {
         const auto ownedBegin = reinterpret_cast<std::uintptr_t>(owned);
         const auto ownedEnd = reinterpret_cast<std::uintptr_t>(Advance(owned, capacity));
         if (begin >= ownedEnd || end <= ownedBegin) return nullptr;
-        if (begin != ownedBegin || end > ownedEnd)
+        if (begin != ownedBegin || end != ownedEnd)
             throw std::invalid_argument("libc++ filebuf: replacement aliases an owned buffer");
         return owned;
     };
