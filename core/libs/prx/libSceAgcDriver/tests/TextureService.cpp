@@ -1354,6 +1354,18 @@ void driverTests(const Device& device) {
             return resolver.Commit(resolver.Prepare(Abi::MakeKey(descriptor, Interface, Abi::DirectSamplerClass, sampler)));
         };
         const auto linear = resolve(normal);
+        constexpr std::uint32_t Format8888Srgb = 130u;
+        const auto srgbDescriptor = GuestDescriptor(block.Surface(3u), GuestBlock::SurfaceSide, Format8888Srgb);
+        auto disableDegamma = normal;
+        disableDegamma[0] |= 1u << 31u;
+        const auto disabledKey = Abi::MakeKey(srgbDescriptor, Interface, Abi::DirectSamplerClass, disableDegamma);
+        bool refused = false;
+        try {
+            static_cast<void>(resolver.Commit(resolver.Prepare(disabledKey)));
+        } catch (const std::exception& error) {
+            refused = std::string_view(error.what()).find("disables degamma with an sRGB texture") != std::string_view::npos;
+        }
+        Require(refused, "the sRGB heap entry accepted a sampler that disables degamma");
         const auto srgb = resolve(forceDegamma);
         const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(srgb.owner);
         Require(texture != nullptr && texture->HasSrgbView(), "the test image has no sRGB view");
