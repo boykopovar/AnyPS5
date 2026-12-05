@@ -934,7 +934,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     Writer writer(buffer);
     const bool descriptorLimits = request.target.descriptorLimits.has_value() && PipelineSpecialization::RuntimeDescriptorFields(true);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(descriptorLimits ? DescriptorLimitsRequestVersion : 64u);
+    writer.WriteU32(descriptorLimits ? DescriptorLimitsRequestVersion : 65u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -989,6 +989,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.fixedPushSlots);
     writer.WriteBool(request.target.spannedAnySubgroup);
     writer.WriteU32Span(request.context.splitState);
+    writer.WriteBool(request.target.windowSelects);
     if (descriptorLimits) {
         auto limits = *request.target.descriptorLimits;
         for (const auto* field : descriptorLimitFields(limits)) writer.WriteU32(*field);
@@ -1012,7 +1013,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 65u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > DescriptorLimitsRequestVersion || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1092,6 +1093,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.splitState = reader.ReadU32Vector();
         result.request.context.splitState = result.splitState;
     }
+    if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
     if (version >= DescriptorLimitsRequestVersion) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
