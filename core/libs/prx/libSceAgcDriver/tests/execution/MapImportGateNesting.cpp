@@ -23,13 +23,19 @@ struct ReleaseOnExit {
     ~ReleaseOnExit() { release.store(true, std::memory_order_release); }
 };
 
-std::shared_ptr<std::atomic<bool>> StartImport(std::uint64_t stripe) {
-    const auto done = std::make_shared<std::atomic<bool>>(false);
-    std::thread([done, stripe] {
+struct Import {
+    std::shared_ptr<std::atomic<bool>> attempting = std::make_shared<std::atomic<bool>>(false);
+    std::shared_ptr<std::atomic<bool>> done = std::make_shared<std::atomic<bool>>(false);
+};
+
+Import StartImport(std::uint64_t stripe) {
+    Import import;
+    std::thread([attempting = import.attempting, done = import.done, stripe] {
+        attempting->store(true, std::memory_order_release);
         { Gate::ImportHold hold(Stripe(stripe)); }
         done->store(true, std::memory_order_release);
     }).detach();
-    return done;
+    return import;
 }
 
 bool Completes(const std::shared_ptr<std::atomic<bool>>& done) {
@@ -42,7 +48,7 @@ bool Completes(const std::shared_ptr<std::atomic<bool>>& done) {
 }
 
 bool ImportCompletes(std::uint64_t stripe) {
-    return Completes(StartImport(stripe));
+    return Completes(StartImport(stripe).done);
 }
 
 bool StaysWaiting(const std::shared_ptr<std::atomic<bool>>& done) {
@@ -76,7 +82,7 @@ void NestedInStripedPublication() {
     const ReleaseOnExit releaseOnExit{release};
     while (!holding.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     const auto before = Gate::CountersForTest();
-    std::shared_ptr<std::atomic<bool>> outerImport;
+    Import outerImport;
     {
         Gate::PublishHold outer(10u * StripeBytes, StripeBytes);
         {
@@ -85,9 +91,10 @@ void NestedInStripedPublication() {
             outerImport = StartImport(10u);
         }
         Require(ImportCompletes(12u), "an import of the stripe a nested publication added did not go ahead once that publication ended");
-        Require(StaysWaiting(outerImport), "an import of the outer publication's stripe went ahead while the outer publication still held it");
+        Require(Completes(outerImport.attempting), "the import of the outer publication's stripe did not start");
+        Require(StaysWaiting(outerImport.done), "an import of the outer publication's stripe went ahead while the outer publication still held it");
     }
-    Require(Completes(outerImport), "an import of the outer publication's stripe did not go ahead once it ended");
+    Require(Completes(outerImport.done), "an import of the outer publication's stripe did not go ahead once it ended");
     const auto after = Gate::CountersForTest();
     Require(after.stripedPublications == before.stripedPublications + 1u && after.fastPublications == before.fastPublications, "publications nested in a striped one were not counted with the outer one");
 }
