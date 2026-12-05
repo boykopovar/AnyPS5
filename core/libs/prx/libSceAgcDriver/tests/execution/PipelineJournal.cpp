@@ -1153,6 +1153,7 @@ int main(int argc, char** argv) {
                 Require(checked.readable && checked.compute == 1 && checked.matched == 1,
                         "the rebuilt pipeline's input store does not match the target journal");
                 Block block(BlockBytes);
+                std::memset(block.data, NarrowConstantStoreFixture::Fill, block.bytes);
                 const auto code = ComputeCode(0);
                 const auto shader = CompileCompute(*device, code, AddressWords(block), 32);
                 const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
