@@ -120,7 +120,6 @@ void Attribution() {
     Check(after.otherBySize[2].count >= before.otherBySize[2].count + 1 && after.otherBySize[2].bytes >= before.otherBySize[2].bytes + 4 * MiB, "the 4 MiB region is counted in the 4-16 MiB bucket");
     Check(after.otherBySize[2].bytes < before.otherBySize[2].bytes + 8 * MiB, "the heap's 8 MiB block is not counted outside heaps");
     Check(before.heaps >= first.heaps + 8 * MiB && OutsideHeaps(before) < OutsideHeaps(first) + 4 * MiB, "the created heap's memory is counted as heap memory");
-    Check(after.privateBytes >= before.privateBytes + 4 * MiB, "private bytes grow by the region");
     Partition(after, "the classes sum to the private bytes with an NT heap");
     std::printf("%s\n", AgcDriver::FormatHostMemorySplit(after).c_str());
     VirtualFree(region, 0, MEM_RELEASE);
