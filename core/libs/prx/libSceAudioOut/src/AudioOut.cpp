@@ -699,6 +699,8 @@ int APS5_VABI sceAudioOutSetVolume(int handle, std::uint32_t flag, int* vol) {
         return missingPortError(handle);
     }
     const bool isStd = formatIsStd(port->format);
+    std::array<int, 8> updatedVolumes{};
+    std::array<bool, 8> hasUpdated{};
     for (int i = 0; i < port->channels; i++, flag >>= 1u) {
         if ((flag & 1u) == 0) {
             continue;
@@ -710,7 +712,20 @@ int APS5_VABI sceAudioOutSetVolume(int handle, std::uint32_t flag, int* vol) {
             else if (i == 6) srcIdx = 4;
             else if (i == 7) srcIdx = 5;
         }
-        port->volume[i] = vol[srcIdx];
+        int value = 0;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyIn_nid_no_patch(&value, vol + srcIdx, sizeof(value));
+        errno = savedErrno;
+        if (!copied) {
+            return -2144993276;
+        }
+        updatedVolumes[i] = value;
+        hasUpdated[i] = true;
+    }
+    for (int i = 0; i < port->channels; ++i) {
+        if (hasUpdated[i]) {
+            port->volume[i] = updatedVolumes[i];
+        }
     }
     return 0;
 }
