@@ -6943,7 +6943,13 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable);
     const auto subgroupSize = computeSubgroupSize(shader);
     const auto stageFlags = computeStageFlags(shader);
-    if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !state->probingFloatControls && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
+    const auto* directory = ComputePipelineDumpDirectory();
+    const bool captureRequested = directory != nullptr && *directory != 0 && !state->probingFloatControls && ComputePipelineCapture::OptionalEnabled();
+    if (captureRequested && shader.bindlessHeap) {
+        static std::atomic_flag logged;
+        if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("Vulkan: compute pipeline capture cannot replay the bindless heap layout\n", stderr);
+    }
+    if (captureRequested && !shader.bindlessHeap && CaptureComputePipeline(shader.spirv.size())) {
         ComputePipelineCapture capture;
         capture.spirv = shader.spirv.Copy();
         ComputeDescriptorSetLayout resourcesLayout;
