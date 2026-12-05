@@ -126,9 +126,9 @@ def submit_wait_text(record):
 
 
 def validate_transfer_bytes(record):
-    transfers = record.get("transfer_bytes")
-    if transfers is None:
+    if "transfer_bytes" not in record:
         return
+    transfers = record["transfer_bytes"]
     if not isinstance(transfers, dict) or any(not isinstance(name, str) or type(value) is not int or not 0 <= value <= COUNTER_MAX for name, value in transfers.items()):
         raise ValueError(f"transfer_bytes must map names to integers from 0 to {COUNTER_MAX}")
     unknown = sorted(set(transfers) - {*TRANSFER_REASONS, "total"})
