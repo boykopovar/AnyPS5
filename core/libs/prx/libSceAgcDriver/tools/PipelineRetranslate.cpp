@@ -29,6 +29,7 @@ using Graphics::PipelineInputRequest;
 using ShaderRecompiler::PipelineIdentity;
 using ShaderRecompiler::ShaderStage;
 using ComputeKey = std::pair<PipelineIdentity, bool>;
+using RecordedRequestKey = std::pair<PipelineInputId, PipelineIdentity>;
 using BuildOutcome = VulkanDevice::RetranslatedBuild::Outcome;
 
 template<typename Work>
@@ -101,7 +102,7 @@ bool TargetStoreRecoverable(const Graphics::PipelineInputsContents& store) {
     });
 }
 
-void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations, const std::filesystem::path& sourcePath, unsigned workers,
+void RestoreRequests(std::map<RecordedRequestKey, TranslatedRequest>& translations, const std::filesystem::path& sourcePath, unsigned workers,
                      const std::function<bool()>& cancelled) {
     using PreparedKey = std::pair<std::uint64_t, std::vector<std::uint64_t>>;
     std::map<PreparedKey, std::vector<TranslatedRequest*>> byCode;
@@ -223,11 +224,12 @@ RetranslateReport RetranslateComputeInputs(const Graphics::PipelineInputsContent
     const auto existing = Graphics::ReadPipelineInputs(outputPath, {}, Graphics::PipelineInputReadMode::Metadata);
     if (!TargetStoreRecoverable(existing)) throw std::runtime_error("the target pipeline input store is incomplete or incompatible");
 
-    std::set<PipelineInputId> needed;
-    for (const auto& recipe : source.compute) needed.insert(recipe.request);
-    std::map<PipelineInputId, TranslatedRequest> translations;
+    std::set<RecordedRequestKey> needed;
+    for (const auto& recipe : source.compute) needed.emplace(recipe.request, recipe.output);
+    std::map<RecordedRequestKey, TranslatedRequest> translations;
     for (const auto& input : source.requests) {
-        if (input.stage == ShaderStage::Compute && needed.contains(input.id)) translations.try_emplace(input.id, TranslatedRequest{&input});
+        const RecordedRequestKey key{input.id, input.output};
+        if (input.stage == ShaderStage::Compute && needed.contains(key)) translations.try_emplace(key, TranslatedRequest{&input});
     }
     RestoreRequests(translations, sourcePath, workers, cancelled);
 
@@ -235,16 +237,11 @@ RetranslateReport RetranslateComputeInputs(const Graphics::PipelineInputsContent
     std::map<ComputeKey, BuildJob> builds;
     std::vector<Recipe> recipes;
     for (const auto& input : source.compute) {
-        const auto found = translations.find(input.request);
+        const auto found = translations.find({input.request, input.output});
         const auto* translated = found == translations.end() ? nullptr : &found->second;
         if (!translated || !translated->shader) {
             ++report.uncovered;
             std::fprintf(stderr, "[pipeline-retranslate] compute input uncovered: %s\n", translated ? translated->refusal.c_str() : "its request is missing");
-            continue;
-        }
-        if (input.output != translated->input->output) {
-            ++report.uncovered;
-            std::fputs("[pipeline-retranslate] compute input uncovered: the recorded output differs from its request\n", stderr);
             continue;
         }
         const auto& shader = *translated->shader;
