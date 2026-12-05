@@ -1,6 +1,8 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPILEBUDGET_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_COMPILEBUDGET_HPP
 
+#include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -9,7 +11,10 @@
 #include <functional>
 #include <mutex>
 #include <optional>
+#include <istream>
+#include <limits>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vulkan/vulkan_core.h>
 
@@ -80,7 +85,12 @@ inline CompileBudget& BackgroundCompileBudget() {
 }
 
 inline std::uint64_t CompileReserveFor(const char* configured) {
-    return (configured != nullptr ? std::strtoull(configured, nullptr, 10) : 0) << 20u;
+    if (configured == nullptr) return 0;
+    const std::string_view text(configured);
+    std::uint64_t mib = 0;
+    const auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), mib);
+    if (error != std::errc{} || end != text.data() + text.size() || mib > (std::numeric_limits<std::uint64_t>::max() >> 20u)) return 0;
+    return mib << 20u;
 }
 
 class CompileMemory {
@@ -102,9 +112,13 @@ public:
             for (;;) {
                 if (memory.retrying == 0) {
                     const auto available = memory.headroom();
-                    if (!available || (*available >= memory.reserve && bytes + memory.backgroundBytes + memory.foregroundBytes <= *available - memory.reserve)) break;
+                    const auto job = memory.jobHeadroom ? memory.jobHeadroom() : std::nullopt;
+                    const auto unlimited = std::numeric_limits<std::uint64_t>::max();
+                    const auto host = available ? *available - std::min(*available, memory.reserve) : unlimited;
+                    const auto usable = std::min(host, job.value_or(unlimited));
+                    if ((!available || *available >= memory.reserve) && bytes + memory.backgroundBytes + memory.foregroundBytes <= usable) break;
                     if (memory.background == 0 && memory.foreground == 0) {
-                        if (++memory.skipped <= ReportedSkips) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and %llu MiB are available, %llu MiB of them reserved\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(*available >> 20u), static_cast<unsigned long long>(memory.reserve >> 20u));
+                        if (++memory.skipped <= ReportedSkips) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(usable >> 20u));
                         return;
                     }
                 }
@@ -156,7 +170,7 @@ public:
         Background* held;
     };
 
-    explicit CompileMemory(Headroom headroom, std::chrono::milliseconds poll = std::chrono::milliseconds(500), std::uint64_t reserve = 0) : headroom(std::move(headroom)), poll(poll), reserve(reserve) {}
+    explicit CompileMemory(Headroom headroom, std::chrono::milliseconds poll = std::chrono::milliseconds(500), std::uint64_t reserve = 0, Headroom jobHeadroom = {}) : headroom(std::move(headroom)), jobHeadroom(std::move(jobHeadroom)), poll(poll), reserve(reserve) {}
 
     VkResult Compile(std::uint64_t spirvBytes, const char* what, const std::function<VkResult()>& create) {
         if (current != nullptr && &current->memory == this) return create();
@@ -220,6 +234,7 @@ private:
     mutable std::mutex mutex;
     std::condition_variable changed;
     Headroom headroom;
+    Headroom jobHeadroom;
     std::chrono::milliseconds poll;
     std::uint64_t reserve;
     std::uint64_t background = 0;
@@ -232,6 +247,7 @@ private:
 };
 
 std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
+std::optional<std::uint64_t> MountedCgroupHeadroom(std::istream& mounts, const std::string& leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber);
 std::optional<std::uint64_t> HostCompileHeadroom();
 CompileMemory& PipelineCompileMemory();
 
