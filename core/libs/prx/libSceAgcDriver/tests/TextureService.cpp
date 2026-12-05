@@ -96,7 +96,7 @@ public:
 #else
         library = SDL_LoadObject("libvulkan.so.1");
 #endif
-        Require(library != nullptr, "cannot load Vulkan");
+        if (library == nullptr) throw AgcDriver::VulkanUnavailable("cannot load Vulkan");
         try {
             instanceProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_LoadFunction(library, "vkGetInstanceProcAddr"));
             Require(instanceProc != nullptr, "missing Vulkan instance resolver");
@@ -108,7 +108,7 @@ public:
             std::uint32_t count = 0;
             const auto enumerate = function<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
             Check(enumerate(instance, &count, nullptr), "vkEnumeratePhysicalDevices");
-            Require(count != 0, "no Vulkan device");
+            if (count == 0) throw AgcDriver::VulkanUnavailable("no Vulkan device");
             std::vector<VkPhysicalDevice> devices(count);
             Check(enumerate(instance, &count, devices.data()), "vkEnumeratePhysicalDevices");
             const auto physicalProperties = function<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties");
@@ -160,7 +160,7 @@ public:
                 family = candidateFamily;
                 selectedRank = rank;
             }
-            Require(context.physical != VK_NULL_HANDLE, "no Vulkan 1.2 device supports the bindless heap requirements and subgroup ballot");
+            if (context.physical == VK_NULL_HANDLE) throw AgcDriver::VulkanUnavailable("no Vulkan 1.2 device supports the bindless heap requirements and subgroup ballot");
             const auto hasExtension = [&](const char* name) { return std::any_of(available.begin(), available.end(), [&](const VkExtensionProperties& item) { return std::strcmp(item.extensionName, name) == 0; }); };
             VkPhysicalDeviceRobustness2FeaturesEXT enabledRobustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
             enabledRobustness.nullDescriptor = VK_TRUE;
@@ -649,6 +649,7 @@ struct Fixture {
     void Dispatch(Recorder& recorder, std::uint32_t pc) {
         const Push push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results->DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), 2u, 1u, mask, pc};
         pipeline->Record(recorder.Commands(), table->Heap(), push, Groups);
+        recorder.OweHostRead();
     }
 
     std::uint32_t Check(std::string_view what, const std::function<bool(std::uint32_t)>& served) const {
@@ -1608,7 +1609,7 @@ int flagTests(bool on) {
     const auto device = [] {
         try {
             return std::make_unique<AgcDriver::VulkanDevice>();
-        } catch (const std::exception& error) {
+        } catch (const AgcDriver::VulkanUnavailable& error) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::cout << "skipped, no usable Vulkan device: " << error.what() << '\n';
             return std::unique_ptr<AgcDriver::VulkanDevice>{};
@@ -1838,7 +1839,7 @@ int main(int argc, char** argv) {
         std::unique_ptr<Device> device;
         try {
             device = std::make_unique<Device>();
-        } catch (const std::exception& error) {
+        } catch (const AgcDriver::VulkanUnavailable& error) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::cout << "skipped, no usable bindless Vulkan device: " << error.what() << '\n';
             return Skipped;

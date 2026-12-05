@@ -860,7 +860,7 @@ bool BindlessHeap() {
 }
 
 void RequireSnapshotFault(const Outcome& outcome, const char* reason, const std::string& what, bool unmapped = false) {
-    if (!BindlessHeap()) {
+    if (!outcome.bindlessHeap) {
         Require(Faulted(outcome) && outcome.log.find(reason) != std::string::npos, what + ":\n" + outcome.log);
         return;
     }
@@ -2219,7 +2219,11 @@ void RunPointerChainRecordTests(AgcDriver::VulkanDevice& device) {
     Require(!Faulted(cut) && cut.log.find("BDA access failed") == std::string::npos, "image table: an unmapped link in a record's pointer chain selected with EXEC clear faulted:\n" + cut.log);
     if (BindlessHeap()) {
         const auto active = RunIndirectRecords(device, PointerChainRecordCode, 3);
-        Require(active.log.find("BDA access failed") != std::string::npos, "image table (bindless heap): an unmapped link in a record's pointer chain selected with EXEC set did not fault:\n" + active.log);
+        char inaccessible[64];
+        std::snprintf(inaccessible, sizeof(inaccessible), "BDA access failed: address=0x%llx ", static_cast<unsigned long long>(lost + 16u));
+        const auto first = active.log.find(inaccessible);
+        const auto line = first == std::string::npos ? std::string_view{} : std::string_view(active.log).substr(first, active.log.find('\n', first) - first);
+        Require(line.ends_with(" reason=1"), "image table (bindless heap): an unmapped link in a record's pointer chain selected with EXEC set did not fault:\n" + active.log);
     }
     Table[Stride / 4u + 2u] = kept[0];
     Table[Stride / 4u + 3u] = kept[1];
@@ -2965,7 +2969,7 @@ void RunPointerStorageWriteTests(AgcDriver::VulkanDevice& device) {
     RequireRed(separate, 0, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); }, "pointer image table with a separate storage image write");
     const auto aliased = run(PointerStorageWriteCode, true);
     RequireSnapshotFault(aliased, "is written by its own dispatch", "pointer image table: an overlapping storage image write did not fault");
-    Require(BindlessHeap() || Zeros(aliased), "pointer image table: an overlapping storage image write did not suppress the sampled value");
+    Require(aliased.bindlessHeap || Zeros(aliased), "pointer image table: an overlapping storage image write did not suppress the sampled value");
     const auto isolated = run(PointerStorageIsolationCode, true, 32u);
     Require(isolated.imageTableReadRanges.size() == 2u && !isolated.imageTableReadRanges[0].empty() && !isolated.imageTableReadRanges[1].empty(), "pointer image table isolation: both tables were not captured");
     for (const auto& [first, firstBytes] : isolated.imageTableReadRanges[0]) {
@@ -2981,7 +2985,7 @@ void RunPointerStorageWriteTests(AgcDriver::VulkanDevice& device) {
     const auto selected = run(PointerStorageIsolationCode, true, 32u, 32u);
     Require(selected.imageTableReadRanges == isolated.imageTableReadRanges, "pointer image table isolation: selecting the written table changed the captured ranges");
     RequireSnapshotFault(selected, "is written by its own dispatch", "pointer image table isolation: selecting the written table did not fault");
-    Require(BindlessHeap() || Zeros(selected), "pointer image table isolation: selecting the written table did not suppress the sampled value");
+    Require(selected.bindlessHeap || Zeros(selected), "pointer image table isolation: selecting the written table did not suppress the sampled value");
 }
 
 std::array<std::uint32_t, 4> VertexBuffer(const void* data, std::uint32_t stride, std::uint32_t count) {

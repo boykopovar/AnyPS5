@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <array>
 #include <cstring>
+#include <cstdlib>
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
@@ -92,10 +93,17 @@ int main(int argc, char** argv) {
     try {
         const bool heap = argc == 2 && std::string_view(argv[1]) == "--heap";
         if (argc != 1 && !heap) throw std::invalid_argument("expected --heap");
+        if (heap) {
+            const auto* requested = std::getenv("APS5_BINDLESS_IMAGES");
+            Require(requested != nullptr && std::string_view(requested) == "1", "--heap requires APS5_BINDLESS_IMAGES=1");
+        }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (heap && !device->BindlessImagesEnabled()) {
-            std::cout << "bindless images: skipped, the device lacks the descriptor indexing features for the bindless descriptor heap\n";
+            const auto& reason = device->BindlessUnsupportedReason();
+            Require(!reason.empty(), "a supported device failed to initialize the bindless heap");
+            Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, reason);
+            std::cout << "bindless images: skipped, the device lacks " << reason << '\n';
             return VulkanTestSkipped;
         }
         Run(*device, heap);
