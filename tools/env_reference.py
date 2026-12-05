@@ -482,6 +482,8 @@ def computed_reads(text, prefixes=PREFIXES):
 
 SHADOW = re.compile(r'(?<![\w.:>])[A-Za-z_][\w:]*(?:\s*[*&]+\s*|\s+)(?:const\s+)?(?P<name>[A-Za-z_]\w*)\s*(?P<after>[=;,)\[{(])')
 INCLUDE = re.compile(r'^[ \t]*#[ \t]*include[ \t]*"([^"]+)"', re.M)
+ARRAY_EXTENT = re.compile(r'\[\s*\w*\s*\]\s*')
+ARRAY_INSIDE = re.compile(r'\s*\w*\s*')
 
 
 def literal_start(prefixes=PREFIXES):
@@ -508,22 +510,40 @@ def declared_constants(commentless, prefixes=PREFIXES):
         end = match.start()
         while end > 0 and commentless[end - 1].isspace():
             end -= 1
+        if end > 0 and commentless[end - 1] == "]":
+            opening = commentless.rfind("[", 0, end - 1)
+            if opening >= 0 and ARRAY_INSIDE.fullmatch(commentless, opening + 1, end - 1):
+                end = opening
+                while end > 0 and commentless[end - 1].isspace():
+                    end -= 1
         start = end
         while start > 0 and (commentless[start - 1].isalnum() or commentless[start - 1] == "_"):
             start -= 1
+        before = start
+        while before > 0 and commentless[before - 1].isspace():
+            before -= 1
+        if commentless.endswith((".", "->", "::"), 0, before):
+            continue
         if start < end and (commentless[start].isascii() and (commentless[start].isalpha() or commentless[start] == "_")):
             found.setdefault(commentless[start:end], set()).add(match.group("name"))
     return found
 
 
 def shadowed_names(commentless, prefixes=PREFIXES):
-    literal = literal_start(prefixes)
+    literal = _declared_rhs(tuple(prefixes))
     names = set()
+    offset = 0
     for line in commentless.split("\n"):
+        start = offset
+        offset += len(line) + 1
         if "constexpr" in line:
             continue
         for match in SHADOW.finditer(line):
-            if match.group("after") == "=" and literal.match(line, match.start("after")):
+            position = start + match.start("after")
+            if match.group("after") == "[":
+                extent = ARRAY_EXTENT.match(commentless, position)
+                position = extent.end() if extent else position
+            if literal.match(commentless, position):
                 continue
             names.add(match.group("name"))
     return names
