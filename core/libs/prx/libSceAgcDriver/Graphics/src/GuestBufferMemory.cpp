@@ -392,6 +392,13 @@ struct GrowthRun {
     std::uint64_t pinnedBytes = 0;
 };
 
+struct OwedRewatch {
+    std::uint64_t begin;
+    std::uint64_t end;
+    std::weak_ptr<const GuestAllocations::Range> range;
+    bool refused = false;
+};
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -442,6 +449,8 @@ struct HostImports {
     // fallback keeps main's pre-probe behaviour and only an incoherent measurement skips it.
     bool dmaBufImportsCoherent = true;
     bool watchPrivateImports = false;
+    std::vector<OwedRewatch> retiredUnwatched;
+    std::uint64_t owedChangesSeen = 0;
     std::map<VkDevice, ImportSettle> settles;
 #ifdef _WIN32
     std::map<std::uint64_t, PendingSettle> pendingSettles;
@@ -530,16 +539,14 @@ bool settleBatchRunning(const ImportSettle& settle, VkDevice device, const Settl
     return batch.busy && settle.waitForFences != nullptr && settle.waitForFences(device, 1, &batch.fence, VK_TRUE, 0) == VK_TIMEOUT;
 }
 
-SettleBatch* forgetSettle(HostImports& state, std::uint64_t base) {
+SettleBatch* settleReading(HostImports& state, std::uint64_t base) {
     const auto found = state.pendingSettles.find(base);
     if (found == state.pendingSettles.end()) return nullptr;
-    SettleBatch* running = nullptr;
     if (const auto settle = state.settles.find(found->second.device); found->second.phase == SettlePhase::Submitted && settle != state.settles.end()) {
         auto& batch = settle->second.batches[found->second.batch];
-        if (batch.busy) running = &batch;
+        if (batch.busy) return &batch;
     }
-    state.pendingSettles.erase(found);
-    return running;
+    return nullptr;
 }
 
 void drainSettles(HostImports& state) {
@@ -597,11 +604,14 @@ using ImportNode = std::map<std::uint64_t, HostImport>::node_type;
 // Frees a dropped import's Vulkan objects when it is released. Never copied: a copy would destroy the
 // same handles twice (and a temporary would destroy them at once).
 struct RetiredImport {
+    RetiredImport(VkDevice device, PFN_vkDestroyBuffer destroyBuffer, PFN_vkFreeMemory freeMemory)
+        : device(device), destroyBuffer(destroyBuffer), freeMemory(freeMemory) {}
     RetiredImport(VkDevice device, PFN_vkDestroyBuffer destroyBuffer, PFN_vkFreeMemory freeMemory, ImportNode node)
         : device(device), destroyBuffer(destroyBuffer), freeMemory(freeMemory), node(std::move(node)) {}
     RetiredImport(const RetiredImport&) = delete;
     RetiredImport& operator=(const RetiredImport&) = delete;
     ~RetiredImport() {
+        if (node.empty()) return;
         const auto& entry = node.mapped();
         destroyBuffer(device, entry.buffer, nullptr);
         MemoryAccounting::Free(freeMemory, device, entry.memory);
@@ -671,19 +681,30 @@ bool retireFreesAtOnce(bool hold) {
 std::atomic<std::uint64_t> retiredImports{0};
 
 void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, HostImport>::iterator it, const GuestAllocations::Lease& lease, bool hold = true) {
+    const auto base = it->first;
 #ifdef _WIN32
-    auto* reading = forgetSettle(state, it->first);
+    auto* reading = settleReading(state, base);
 #endif
-    state.pendingImports.erase(it->first);
     // Results shadowed for the import reach its (old) buffer first where the memory is still a
     // readable registered range (the import retires because its registration vanished or changed
     // size); the holder below outlives the batch that copies them.
     RetireShadow(device, it->second, [&lease, joined = it->second.joined](std::uint64_t begin, std::uint64_t end) { return runCovers(lease, begin, end) || (joined && joinedCovers(lease, begin, end)); });
+    auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory);
+#ifdef _WIN32
+    if (reading != nullptr && reading->retired.size() == reading->retired.capacity()) reading->retired.reserve(std::max<std::size_t>(4, 2 * reading->retired.capacity()));
+#endif
+    auto* recorder = retireFreesAtOnce(hold) ? nullptr : Recorder::Active();
+    if (recorder != nullptr && hold) recorder->ReserveKeptThroughHold();
+    else if (recorder != nullptr) recorder->ReserveKept(1);
+#ifdef _WIN32
+    state.pendingSettles.erase(base);
+#endif
+    state.pendingImports.erase(base);
     bumpEpoch(state);
     retiredImports.fetch_add(1, std::memory_order_release);
     state.liveBytes -= it->second.pinnedBytes;
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
-    auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
+    holder->node = state.imports.extract(it);
 #ifdef _WIN32
     if (reading != nullptr) {
         holder->Pin();
@@ -691,15 +712,10 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
         ++state.settlesParked;
     }
 #endif
-    if (retireFreesAtOnce(hold)) return;
-    auto* recorder = Recorder::Active();
-    if (hold) {
-        holder->Pin();
-        recorder->KeepThroughHold(std::move(holder));
-    } else {
-        holder->Pin();
-        recorder->Keep(std::move(holder));
-    }
+    if (recorder == nullptr) return;
+    holder->Pin();
+    if (hold) recorder->KeepThroughHold(std::move(holder));
+    else recorder->Keep(std::move(holder));
 }
 
 bool releaseParkedImports(HostImports& state, std::uint64_t begin, std::uint64_t end) {
@@ -1485,8 +1501,8 @@ void reapSettleBatches(const Context& context, HostImports& state) {
                 state.pendingSettles.erase(settle);
                 continue;
             }
-            settle->second.phase = SettlePhase::Settled;
             state.settleReady.push_back(base);
+            settle->second.phase = SettlePhase::Settled;
         }
         for (const auto alias : batch.aliases) deviceSettle.settleDestroyBuffer(context.device, alias, nullptr);
         batch.aliases.clear();
@@ -1513,10 +1529,10 @@ void rewatchSettledImports(HostImports& state) {
     if (state.settleReady.empty()) return;
     std::vector<std::uint64_t> bases;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::uint64_t keptCompared = 0;
     for (const auto base : state.settleReady) {
         const auto settle = state.pendingSettles.find(base);
         if (settle == state.pendingSettles.end() || settle->second.phase != SettlePhase::Settled) continue;
-        state.pendingSettles.erase(settle);
         const auto import = state.imports.find(base);
         if (import == state.imports.end() || !import->second.unwatched) continue;
         const auto first = base & ~(settleBlockBytes - 1);
@@ -1525,19 +1541,23 @@ void rewatchSettledImports(HostImports& state) {
         const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> span{{{first, stop}}};
         static const bool keepUnderImages = std::getenv("APS5_NO_REWATCH_UNDER_IMAGES") != nullptr;
         if (keepUnderImages && StorageTexture::AnyLiveOverlaps(span)) {
-            ++state.settlesKeptCompared;
+            ++keptCompared;
             continue;
         }
         if (DepthSurfacePendingResultsOverlap(first, stop - first)) {
-            ++state.settlesKeptCompared;
+            ++keptCompared;
             continue;
         }
         bases.push_back(base);
         ranges.emplace_back(base & ~(settlePageBytes - 1), (base + import->second.bytes + settlePageBytes - 1) & ~(settlePageBytes - 1));
     }
+    if (!ranges.empty()) GuestMemory::Rewatch(ranges);
+    for (const auto base : state.settleReady) {
+        const auto settle = state.pendingSettles.find(base);
+        if (settle != state.pendingSettles.end() && settle->second.phase == SettlePhase::Settled) state.pendingSettles.erase(settle);
+    }
     state.settleReady.clear();
-    if (ranges.empty()) return;
-    GuestMemory::Rewatch(ranges);
+    state.settlesKeptCompared += keptCompared;
     for (const auto base : bases) {
         const auto import = state.imports.find(base);
         if (import == state.imports.end() || !GuestMemory::Watched(base, static_cast<std::size_t>(import->second.bytes))) continue;
@@ -2034,35 +2054,145 @@ bool evictingRefusalCurrent(const HostImports& state, const EvictingRefusal& ref
     return refusal.epoch == state.epoch && refusal.frames == state.framesEnded && refusal.pinnedBytes == pinnedTotal(state) && refusal.immediate == retireFreesAtOnce(true) && budget <= refusal.budget && refusal.window == importWindow.load(std::memory_order_relaxed) && state.useCounter < refusal.ready && (state.buildFloor <= refusal.floor || state.useCounter < refusal.readyHeld);
 }
 
-void noteRetiredUnwatched(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans, const HostImport& entry, const GuestAllocations::Lease& lease) {
+void noteUnwatchedRange(std::vector<OwedRewatch>& owed, const HostImport& entry, const std::shared_ptr<const GuestAllocations::Range>& range) {
+    const auto begin = std::max(range->address, entry.base);
+    const auto end = std::min(range->address + range->bytes, entry.base + entry.bytes);
+    if (begin < end) owed.push_back({begin, end, range});
+}
+
+void noteRetiredUnwatched(std::vector<OwedRewatch>& owed, const HostImport& entry, const GuestAllocations::Lease& lease) {
     if (!entry.unwatched) return;
     for (const auto& range : entry.ranges) {
-        if (leasedRangeOwner(lease, range->address) != range) continue;
-        const auto begin = std::max(range->address, entry.base);
-        const auto end = std::min(range->address + range->bytes, entry.base + entry.bytes);
-        if (begin < end) spans.emplace_back(begin, end);
+        if (leasedRangeOwner(lease, range->address) == range) noteUnwatchedRange(owed, entry, range);
     }
 }
 
-void rewatchRetired(const HostImports& state, std::vector<std::pair<std::uint64_t, std::uint64_t>> spans) {
-    std::erase_if(spans, [&](const auto& span) {
-        auto it = state.imports.upper_bound(span.first);
-        if (it != state.imports.begin()) --it;
-        for (; it != state.imports.end() && it->first < span.second; ++it) {
-            if (it->second.unwatched && span.first < it->first + it->second.bytes) return true;
-        }
-        const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> one{{span}};
-        if (StorageTexture::AnyLiveOverlaps(one)) return true;
-        const auto first = span.first & ~(writeWatchBlockBytes - 1);
-        const auto stop = (span.second + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
-        return DepthSurfacePendingResultsOverlap(first, stop - first);
+void noteSurvivingUnwatched(std::vector<OwedRewatch>& owed, const HostImport& entry, std::uint64_t removed, std::uint64_t removedEnd) {
+    if (!entry.unwatched) return;
+    for (const auto& range : entry.ranges) {
+        if (range->address >= removedEnd || removed >= range->address + range->bytes) noteUnwatchedRange(owed, entry, range);
+    }
+}
+
+void mergeSpans(std::vector<std::pair<std::uint64_t, std::uint64_t>>& spans) {
+    std::sort(spans.begin(), spans.end());
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < spans.size(); ++index) {
+        if (kept != 0 && spans[index].first <= spans[kept - 1].second) spans[kept - 1].second = std::max(spans[kept - 1].second, spans[index].second);
+        else spans[kept++] = spans[index];
+    }
+    spans.resize(kept);
+}
+
+bool sameRegistration(const OwedRewatch& first, const OwedRewatch& second) {
+    return !first.range.owner_before(second.range) && !second.range.owner_before(first.range);
+}
+
+bool joinsOwed(const OwedRewatch& merged, const OwedRewatch& debt) {
+    if (!sameRegistration(merged, debt)) return false;
+    return merged.refused == debt.refused ? debt.begin <= merged.end : debt.begin < merged.end;
+}
+
+void mergeOwed(std::vector<OwedRewatch>& owed) {
+    std::sort(owed.begin(), owed.end(), [](const OwedRewatch& first, const OwedRewatch& second) {
+        if (!sameRegistration(first, second)) return first.range.owner_before(second.range);
+        return first.begin < second.begin;
     });
-    if (!spans.empty()) GuestMemory::Rewatch(spans);
+    std::size_t kept = 0;
+    for (std::size_t index = 0; index < owed.size(); ++index) {
+        auto& debt = owed[index];
+        if (kept != 0 && joinsOwed(owed[kept - 1], debt)) {
+            auto& merged = owed[kept - 1];
+            merged.end = std::max(merged.end, debt.end);
+            merged.refused = merged.refused && debt.refused;
+        } else if (kept++ != index) {
+            owed[kept - 1] = std::move(debt);
+        }
+    }
+    owed.erase(owed.begin() + static_cast<std::ptrdiff_t>(kept), owed.end());
+}
+
+bool changedOver(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& changes, std::uint64_t begin, std::uint64_t end) {
+    const auto after = std::upper_bound(changes.begin(), changes.end(), begin, [](std::uint64_t address, const auto& change) { return address < change.second; });
+    return after != changes.end() && after->first < end;
+}
+
+void splitBlocked(std::uint64_t begin, std::uint64_t end, std::vector<std::pair<std::uint64_t, std::uint64_t>>& blockers, const auto& rewatch, const auto& keep) {
+    blockers.clear();
+    StorageTexture::AppendLiveRanges(begin, static_cast<std::size_t>(end - begin), blockers);
+    const auto first = begin & ~(writeWatchBlockBytes - 1);
+    const auto stop = (end + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1);
+    AppendDepthSurfacePendingResultRanges(first, static_cast<std::size_t>(stop - first), blockers);
+    for (auto& blocker : blockers) {
+        blocker.first = std::max(begin, blocker.first & ~(writeWatchBlockBytes - 1));
+        blocker.second = std::min(end, (blocker.second + writeWatchBlockBytes - 1) & ~(writeWatchBlockBytes - 1));
+    }
+    std::erase_if(blockers, [](const auto& blocker) { return blocker.second <= blocker.first; });
+    mergeSpans(blockers);
+    auto cursor = begin;
+    for (const auto& [blockedBegin, blockedEnd] : blockers) {
+        if (blockedBegin > cursor) rewatch(cursor, blockedBegin);
+        keep(blockedBegin, blockedEnd);
+        cursor = blockedEnd;
+    }
+    if (cursor < end) rewatch(cursor, end);
+}
+
+void rewatchRetired(HostImports& state) {
+    auto& owed = state.retiredUnwatched;
+    if (owed.empty()) return;
+    mergeOwed(owed);
+    std::vector<std::uintptr_t> addresses;
+    addresses.reserve(owed.size());
+    for (const auto& debt : owed) addresses.push_back(static_cast<std::uintptr_t>(debt.begin));
+    std::vector<std::shared_ptr<const GuestAllocations::Range>> registered(owed.size());
+    GuestAllocations::GuestAllocationsLookupEach_nid_postfix(addresses.data(), addresses.size(), registered.data());
+    const bool anyRefused = std::any_of(owed.begin(), owed.end(), [](const OwedRewatch& debt) { return debt.refused; });
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> changes;
+    auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
+    const bool changesKnown = anyRefused && GuestAllocations::GuestAllocationsChangesSince_nid_no_patch(state.owedChangesSeen, changes, generation);
+    mergeSpans(changes);
+    std::vector<OwedRewatch> kept;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> eligible;
+    std::vector<std::size_t> owners;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> blockers;
+    for (std::size_t index = 0; index < owed.size(); ++index) {
+        const auto& debt = owed[index];
+        if (registered[index] == nullptr || registered[index] != debt.range.lock()) continue;
+        if (debt.refused && changesKnown && !changedOver(changes, debt.begin, debt.end)) {
+            kept.push_back(debt);
+            continue;
+        }
+        const auto rewatch = [&](std::uint64_t begin, std::uint64_t end) {
+            eligible.emplace_back(begin, end);
+            owners.push_back(index);
+        };
+        const auto keep = [&](std::uint64_t begin, std::uint64_t end) { kept.push_back({begin, end, debt.range}); };
+        auto cursor = debt.begin;
+        auto it = state.imports.upper_bound(debt.begin);
+        if (it != state.imports.begin()) --it;
+        for (; it != state.imports.end() && it->first < debt.end && cursor < debt.end; ++it) {
+            const auto importEnd = it->first + it->second.bytes;
+            if (!it->second.unwatched || importEnd <= cursor) continue;
+            if (it->first > cursor) splitBlocked(cursor, it->first, blockers, rewatch, keep);
+            cursor = importEnd;
+        }
+        if (cursor < debt.end) splitBlocked(cursor, debt.end, blockers, rewatch, keep);
+    }
+    if (!eligible.empty()) {
+        std::size_t at = 0;
+        for (const auto& piece : GuestMemory::Rewatch(eligible)) {
+            while (eligible[at] != piece) ++at;
+            kept.push_back({piece.first, piece.second, owed[owners[at]].range, true});
+        }
+    }
+    owed.swap(kept);
+    state.owedChangesSeen = generation;
 }
 
 std::uint64_t retireLeastRecent(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t wanted, std::uint64_t begin, std::uint64_t end) {
     std::uint64_t freed = 0;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     while (freed < wanted) {
         auto oldest = state.imports.end();
         for (auto it = state.imports.begin(); it != state.imports.end(); ++it) {
@@ -2074,7 +2204,6 @@ std::uint64_t retireLeastRecent(const Context& context, HostImports& state, cons
         noteRetiredUnwatched(unwatched, oldest->second, lease);
         retireImport(context.device, state, oldest, lease);
     }
-    rewatchRetired(state, std::move(unwatched));
     return freed;
 }
 
@@ -2474,7 +2603,7 @@ const HostImport* importJoined(const Context& context, HostImports& state, std::
 
 bool reserveLabelImport(const Context& context, HostImports& state, const GuestAllocations::Lease& lease, std::uint64_t base, std::uint64_t bytes) {
     if (bytes > LabelImportLimit) return false;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     bool reserved = true;
     while (state.labelBytes + bytes > LabelImportLimit) {
         auto oldest = state.imports.end();
@@ -2489,7 +2618,7 @@ bool reserveLabelImport(const Context& context, HostImports& state, const GuestA
         noteRetiredUnwatched(unwatched, oldest->second, lease);
         retireImport(context.device, state, oldest, lease);
     }
-    rewatchRetired(state, std::move(unwatched));
+    rewatchRetired(state);
     return reserved;
 }
 
@@ -2583,6 +2712,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             auto idleReadyHeld = std::numeric_limits<std::uint64_t>::max();
             if (const auto idle = evictableBytes(state, base, base + bytes, idleReady, idleReadyHeld); idle != 0 && live + bytes <= budget + idle) {
                 retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
+                rewatchRetired(state);
                 state.heapOwedBase = base;
                 state.heapOwedBytes = bytes;
                 state.heapOwedAt = state.heapBuilds;
@@ -2620,6 +2750,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const UntrappedImport untrapped(base, bytes);
     if (!untrapped.Held()) return nullptr;
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);
+    rewatchRetired(state);
     ImportConstruction owner(context, base, bytes);
     auto& entry = owner.entry;
     entry.range = run.ranges.front();
@@ -2684,6 +2815,9 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #endif
     const bool watchedHostPointer = watching.hostPointer;
     const bool watchedDmaBuf = watching.dmaBuf;
+    if (!watchedHostPointer || !watchedDmaBuf) {
+        for (const auto& range : entry.ranges) noteUnwatchedRange(state.retiredUnwatched, entry, range);
+    }
 #ifndef _WIN32
     const bool dmaBufOnly = state.dmaBufSelected && sharedBacked(context, base, bytes);
 #else
@@ -2802,7 +2936,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     if (requester == ImportRequester::ColorTarget && !GuestMemory::Watched(base, static_cast<std::size_t>(bytes))) return failedImport();
     first = state.imports.lower_bound(base);
     if (first != state.imports.begin() && std::prev(first)->second.base + std::prev(first)->second.bytes > base) --first;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     for (auto it = first; it != state.imports.end() && it->first < base + bytes;) {
         const auto next = std::next(it);
         noteRetiredUnwatched(unwatched, it->second, lease);
@@ -2849,7 +2983,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     coverGrowth(state, base, bytes);
     owner.armed = false;
-    rewatchRetired(state, std::move(unwatched));
+    rewatchRetired(state);
     return &placed->second;
 }
 
@@ -2903,14 +3037,17 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
 #ifdef _WIN32
         drainSettles(state);
 #endif
+        auto* parking = state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr && !state.imports.empty() ? &state.parked[state.device] : nullptr;
+        if (parking != nullptr) parking->reserve(parking->size() + state.imports.size());
         while (!state.imports.empty()) {
-            auto node = state.imports.extract(state.imports.begin());
-            if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
-                auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, std::move(node));
+            if (parking != nullptr) {
+                auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory);
+                parked->node = state.imports.extract(state.imports.begin());
                 parked->Pin();
-                state.parked[state.device].push_back(std::move(parked));
+                parking->push_back(std::move(parked));
                 continue;
             }
+            const auto node = state.imports.extract(state.imports.begin());
 #ifdef _WIN32
             GuestArena::GuestArenaUnmapAlias_nid_postfix(node.mapped().alias);
 #endif
@@ -2948,6 +3085,16 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     if (state.freeMemory == nullptr) state.freeMemory = context.Function<PFN_vkFreeMemory>("vkFreeMemory");
     const auto generation = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (generation == state.refreshedGeneration) return;
+    struct UnfinishedWalk {
+        HostImports& state;
+        std::uint64_t generation;
+        bool armed = true;
+        ~UnfinishedWalk() {
+            if (!armed) return;
+            state.refreshedGeneration = generation;
+            state.refreshedWindow = 0;
+        }
+    } unfinished{state, state.refreshedGeneration};
     state.refreshedGeneration = generation;
     state.gateRefusals.clear();
     const auto budget = effectiveBudget(context, state);
@@ -2969,7 +3116,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
     };
     std::erase_if(state.sparseRunEnds, [&](const auto& entry) { return affected(entry.first, 1) && !starts(entry.first); });
     std::erase_if(state.sparseRunJoins, [&](const auto& entry) { return affected(entry.first, 1) && !starts(entry.first); });
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     std::vector<std::uint64_t> kept;
     const auto check = [&](std::map<std::uint64_t, HostImport>::iterator it) {
         if (sameRange(it->second, lease)) {
@@ -3001,7 +3148,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
             if (const auto it = state.imports.find(base); it != state.imports.end()) check(it);
         }
     }
-    rewatchRetired(state, std::move(unwatched));
+    rewatchRetired(state);
     for (auto it = state.failed.begin(); it != state.failed.end();) it = !affected(it->second.base, it->second.bytes) || sameRange(it->second, lease, budget) ? std::next(it) : state.failed.erase(it);
     for (auto it = state.failedJoins.begin(); it != state.failedJoins.end();) it = !affected(it->second.base, it->second.bytes) || sameRun(it->second, joinedRun(lease, it->second.base, it->second.base + it->second.bytes)) ? std::next(it) : state.failedJoins.erase(it);
     for (auto it = state.failedBlocks.begin(); it != state.failedBlocks.end();) it = !affected(it->first.first, it->first.second) || sameRun(it->second, exactRun(lease, it->first.first, it->first.second)) ? std::next(it) : state.failedBlocks.erase(it);
@@ -3030,6 +3177,7 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
         if (run.blocked == GrowthBlock::Failed) run.blocked = GrowthBlock::Untried;
     }
     resetGrowthFloor(state);
+    unfinished.armed = false;
 }
 
 void promoteGrowth(const Context& context, HostImports& state, const GuestAllocations::Lease& lease) {
@@ -4513,10 +4661,12 @@ bool retireImportsOver(HostImports& imports, std::uint64_t address, std::uint64_
                     break;
                 }
                 const auto next = std::next(it);
+                noteSurvivingUnwatched(imports.retiredUnwatched, it->second, address, end);
                 retireImport(imports.device, imports, it, lease, false);
                 it = next;
                 retired = true;
             }
+            rewatchRetired(imports);
         }
         if (!needed) break;
         lease = GuestAllocations::GuestAllocationsAcquireRegistered_nid_postfix();
@@ -4858,7 +5008,7 @@ void ClearHostImports(VkDevice device) {
         state.settles.erase(found);
     }
     if (state.device != device) return;
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> unwatched;
+    auto& unwatched = state.retiredUnwatched;
     GuestAllocations::Lease lease;
     if (std::any_of(state.imports.begin(), state.imports.end(), [](const auto& import) { return import.second.unwatched; })) {
         lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
@@ -4872,7 +5022,7 @@ void ClearHostImports(VkDevice device) {
 #endif
     }
     state.imports.clear();
-    rewatchRetired(state, std::move(unwatched));
+    rewatchRetired(state);
     state.pendingImports.clear();
     state.growth.clear();
     state.growthFloor = std::numeric_limits<std::uint64_t>::max();

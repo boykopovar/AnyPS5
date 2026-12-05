@@ -283,28 +283,19 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
         std::uint64_t size;
     };
     std::vector<Piece> pieces;
-    const auto commands = recorder->Commands();
-    const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::ShadowPublish);
-    constexpr VkAccessFlags transferAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transferAccess);
-    Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
-    const auto copyBuffer = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+    std::vector<std::vector<VkBufferCopy>> regions;
+    regions.reserve(copies.size());
     std::uint64_t offset = 0;
     for (const auto& entry : copies) {
-        std::vector<VkBufferCopy> regions;
+        auto& slabRegions = regions.emplace_back();
+        slabRegions.reserve(entry.regions.size());
         for (const auto& region : entry.regions) {
-            regions.push_back({region.srcOffset, offset, region.size});
+            slabRegions.push_back({region.srcOffset, offset, region.size});
             pieces.push_back({shadow.importBase + region.dstOffset - shadow.importLead, offset, region.size});
             offset += region.size;
         }
-        copyBuffer(commands, entry.slab->buffer, host->Handle(), static_cast<std::uint32_t>(regions.size()), regions.data());
-        recorder->Keep(entry.slab);
     }
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
-    Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
-    recorder->EndGpuTiming(timing, bytes);
-    recorder->NotePendingWrites(ranges);
-    recorder->OnComplete([host, pieces = std::move(pieces), checked] {
+    std::function<void()> complete = [host, pieces = std::move(pieces), checked] {
         host->Invalidate();
         for (const auto& piece : pieces) {
             for (std::uint64_t at = piece.address; at < piece.address + piece.size;) {
@@ -315,7 +306,21 @@ bool recordCopiesOnCpu(const UnitShadow& shadow, const std::vector<SlabCopies>& 
                 at = next;
             }
         }
-    });
+    };
+    const auto commands = recorder->Commands();
+    recorder->Keep(host);
+    for (const auto& entry : copies) recorder->Keep(entry.slab);
+    recorder->NotePendingWrites(ranges);
+    const auto timing = recorder->BeginGpuTiming(Recorder::CommandClass::ShadowPublish);
+    constexpr VkAccessFlags transferAccess = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, transferAccess);
+    Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
+    const auto copyBuffer = context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+    for (std::size_t index = 0; index < copies.size(); ++index) copyBuffer(commands, copies[index].slab->buffer, host->Handle(), static_cast<std::uint32_t>(regions[index].size()), regions[index].data());
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+    Recorder::CountBarriers(Recorder::CommandClass::ShadowPublish);
+    recorder->EndGpuTiming(timing, bytes);
+    recorder->OnComplete(std::move(complete));
     return true;
 }
 
@@ -331,6 +336,8 @@ void recordCopies(const UnitShadow& shadow, const std::vector<SlabCopies>& copie
     auto timing = Recorder::NoTiming;
     if (recorder != nullptr) {
         commands = recorder->Commands(&covered);
+        for (const auto& entry : copies) recorder->Keep(entry.slab);
+        recorder->NoteStampedWrites(ranges);
         timing = recorder->BeginGpuTiming(CommandClass::ShadowPublish);
         if (Recorder::BarrierValidate()) recorder->NoteAccess(CommandClass::ShadowPublish, Recorder::Access{{}, ranges, {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
     } else {
@@ -358,9 +365,6 @@ void recordCopies(const UnitShadow& shadow, const std::vector<SlabCopies>& copie
     }
     recorder->EndGpuTiming(timing, bytes);
     recorder->MarkCovered(publishedAccess);
-    for (const auto& entry : copies) recorder->Keep(entry.slab);
-    // CPU readers reach the import's bytes only after the hook's SyncThrough waits by this note.
-    recorder->NoteStampedWrites(ranges);
 }
 
 // APS5_SHADOW_VERIFY=1: the published bytes read back from the slabs equal the guest bytes.
@@ -399,12 +403,26 @@ public:
     PublishInProgress& operator=(const PublishInProgress&) = delete;
 };
 
+void markPublished(UnitShadow& shadow, std::uint64_t first, const std::vector<std::uint64_t>& publishedAt) {
+    std::lock_guard lock(Registry().mutex);
+    std::uint32_t marked = 0;
+    for (std::size_t k = 0; k < publishedAt.size(); ++k) {
+        const auto unit = first + k;
+        if (publishedAt[k] == 0 || shadow.generation[unit] != publishedAt[k] || shadow.published[unit] != 0) continue;
+        shadow.published[unit] = 1;
+        ++marked;
+    }
+    shadow.liveUnits -= marked;
+    if (marked != 0) liveChanged();
+}
+
 // The publish of one shadow: `selected[k]` (k = unit - first) names the units the scope chose.
 std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_t first, std::uint64_t last, const std::vector<std::uint8_t>& selected, PublishReason reason) {
     const PublishInProgress inProgress;
     auto& registry = Registry();
     std::vector<SlabCopies> copies;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::vector<std::uint64_t> publishedAt(selected.size(), 0);
     std::uint64_t bytes = 0;
     std::size_t units = 0;
     const auto checked = GuestMemory::TrackerGeneration();
@@ -466,9 +484,12 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
                 bytes += end - begin;
                 copied = true;
             }
-            shadow->published[unit] = 1;
-            ++ended;
-            if (!copied) continue;
+            if (!copied) {
+                shadow->published[unit] = 1;
+                ++ended;
+                continue;
+            }
+            publishedAt[k] = shadow->generation[unit];
             slab->lastUse = Recorder::Presents();
             ++units;
         }
@@ -484,6 +505,7 @@ std::size_t publishUnits(const std::shared_ptr<UnitShadow>& shadow, std::uint64_
     }
     if (const auto hook = publishSelectedHook.load(std::memory_order_acquire)) hook(ranges.front().first, ranges.front().second);
     if (!publishOnCpu() || !recordCopiesOnCpu(*shadow, copies, ranges, bytes, checked)) recordCopies(*shadow, copies, ranges, bytes);
+    markPublished(*shadow, first, publishedAt);
     if (ShadowVerify()) verifyPublished(*shadow, copies);
     return units;
 }
