@@ -151,7 +151,7 @@ void BindlessTable::Publish(Recorder& recorder) {
     const auto words = keys.Words();
     const auto bytes = words.size() * sizeof(std::uint32_t);
     if (grown) {
-        if (table != nullptr) recorder.Keep(table);
+        Require(table == nullptr || recorder.KeepWithOutstanding(table), "could not keep the previous bindless key table alive");
         table = std::make_shared<Buffer>(context, bytes, DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
         tableBuckets = keys.Buckets();
     }
