@@ -247,7 +247,7 @@ private:
     void failRead(const TableReadJob& job);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
-    void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
+    void prepareServedTable(Tracked& table, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
     void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock);
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder);
@@ -264,7 +264,7 @@ private:
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::span<const std::uint64_t> kept = {});
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
     std::uint64_t currentBudget();
-    void redecode(Tracked& table, Recorder& recorder, Lock& lock);
+    void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);

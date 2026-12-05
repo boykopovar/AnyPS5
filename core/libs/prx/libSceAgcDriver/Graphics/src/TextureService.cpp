@@ -782,7 +782,7 @@ void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& loc
     changed.notify_all();
 }
 
-void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& lock) {
+void TextureService::prepareServedTable(Tracked& tracked, Lock& lock) {
     if (tracked.state == TableState::Prepared) {
         const auto address = tracked.registration.base;
         const auto bytes = static_cast<std::size_t>(tracked.span);
@@ -814,10 +814,9 @@ void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& l
         }
         lock.lock();
     }
-    if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
 }
 
-void TextureService::redecode(Tracked& tracked, Recorder& recorder, Lock& lock) {
+void TextureService::redecode(Tracked& tracked, Lock& lock) {
     const auto& registration = tracked.registration;
     if (tracked.unmapped || tracked.pageGenerations.empty()) return;
     lock.unlock();
@@ -865,31 +864,15 @@ void TextureService::redecode(Tracked& tracked, Recorder& recorder, Lock& lock) 
     tracked.oldest = *std::min_element(tracked.pageGenerations.begin(), tracked.pageGenerations.end());
     totals.pagesChanged += pagesChanged;
     totals.recordsRead += recordsRead;
-    if (rewritten.empty()) return;
-    const auto savedEpoch = tracked.evictionEpoch;
-    tracked.perUseEpoch = ~std::uint64_t{0};
-    tracked.surfaceEpoch = ~std::uint64_t{0};
-    tracked.evictionEpoch = ~std::uint64_t{0};
+    if (!rewritten.empty()) {
+        tracked.perUseEpoch = ~std::uint64_t{0};
+        tracked.surfaceEpoch = ~std::uint64_t{0};
+        tracked.evictionEpoch = ~std::uint64_t{0};
+    }
     for (const auto& [record, words] : rewritten) {
         std::copy(words.begin(), words.end(), tracked.words.begin() + static_cast<std::ptrdiff_t>(record) * Abi::DescriptorWords);
         ++totals.recordsChanged;
     }
-    std::set<DeviceImageKeys::Key> wanted;
-    for (const auto& [record, words] : rewritten) {
-        for (const auto& key : recordKeys(tracked, record)) {
-            if (!entries.contains(key)) wanted.insert(key);
-        }
-    }
-    if (wanted.empty()) {
-        tracked.evictionEpoch = savedEpoch;
-        return;
-    }
-    std::vector<BindlessPrepared> prepared;
-    lock.unlock();
-    for (const auto& key : wanted) prepared.push_back(prepare(key));
-    lock.lock();
-    commitPrepared(prepared, recorder, lock);
-    tracked.evictionEpoch = savedEpoch;
 }
 
 void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) {
@@ -1220,11 +1203,13 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
                     tracked.unmapped = false;
                     tracked.state = TableState::Queued;
                 }
-                if (tracked.state != TableState::Done) completeTable(tracked, recorder, lock);
-                if (tracked.state == TableState::Done) {
-                    redecode(tracked, recorder, lock);
-                    if (tracked.evictionEpoch != evictionEpoch) reverify(tracked, recorder, lock);
-                }
+                if (tracked.state == TableState::Done) redecode(tracked, lock);
+                else prepareServedTable(tracked, lock);
+            }
+            for (const auto id : served) {
+                auto& tracked = tables.at(id);
+                if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
+                if (tracked.state == TableState::Done && tracked.evictionEpoch != evictionEpoch) reverify(tracked, recorder, lock);
                 revalidateServed(tracked, recorder, lock);
             }
             try {
