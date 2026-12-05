@@ -1245,8 +1245,8 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
         constexpr auto keptMode = std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec;
         Require(std::filesystem::create_directory(lockedSource));
         Require(std::filesystem::create_directories(keptTarget));
-        std::filesystem::permissions(lockedSource, std::filesystem::perms::none);
         std::filesystem::permissions(keptTarget, keptMode);
+        std::filesystem::permissions(otherParent, keptMode);
         struct stat keptBefore{};
         struct stat keptAfter{};
         Require(::stat(keptTarget.c_str(), &keptBefore) == 0);
@@ -1257,6 +1257,7 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
         Require(renameat_nid_postfix(lockedBase, "locked-rename-source", lockedBase, "locked-rename-parent/target") == -1 && Error() == 13);
         Require(sceKernelClose(lockedBase) == 0);
         Require(::stat(keptTarget.c_str(), &keptAfter) == 0 && keptAfter.st_ino == keptBefore.st_ino && keptAfter.st_mode == keptBefore.st_mode);
+        std::filesystem::permissions(otherParent, std::filesystem::perms::owner_all);
         Require(std::filesystem::remove(lockedSource) && std::filesystem::remove(keptTarget) && std::filesystem::remove(otherParent));
     }
 #endif
