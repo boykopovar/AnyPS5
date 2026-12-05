@@ -750,11 +750,21 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 }
             }
             lock.lock();
+            bool retryProducer = false;
             if (!refusal.empty()) {
                 resolution = {};
                 const bool permanent = item.permanent && refusal == item.refusal;
                 const auto refusalSerial = item.refusal.empty() ? serial : item.mappingSerial;
                 Require(permanent || refusalSerial == memory->MappingSerial(), "the texture mapping changed during bindless key resolution");
+                if (!permanent && item.address != 0u && item.bytes != 0u) {
+                    BindlessProducerQuery query{&resolution, item.address, item.address + item.bytes};
+                    resolver->ScanProducers(std::span(&query, 1));
+                    retryProducer = query.pending;
+                    if (retryProducer) {
+                        resolution.address = item.address;
+                        resolution.bytes = item.bytes;
+                    }
+                }
                 resolution.value.fault = refuse(item.key, refusal, permanent);
             }
             const auto retry = [&] {
@@ -765,6 +775,11 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             try {
                 install(item.key, std::move(resolution), recorder);
                 if (deferFull) missPendingKeys.erase(item.key);
+                if (retryProducer) {
+                    auto& queued = entries.at(item.key);
+                    queued.retryProducer = true;
+                    queued.producerPending = true;
+                }
             } catch (const BindlessKeyTableFull&) {
                 retry();
             } catch (const DescriptorHeapExhausted&) {
@@ -1363,7 +1378,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     checkMapping(recorder);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     for (const auto& [key, entry] : entries) {
-        if (entry.resolution.bytes != 0 && entry.resolution.owner != nullptr) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
+        if (entry.resolution.bytes != 0 && (entry.resolution.owner != nullptr || entry.retryProducer)) ranges.emplace_back(entry.resolution.address, entry.resolution.address + entry.resolution.bytes);
     }
     std::sort(ranges.begin(), ranges.end());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;

@@ -1224,6 +1224,15 @@ void pendingProducerTests(const Device& device) {
     const auto recovered = service.Find(key);
     Require(recovered && recovered->fault == 0u && recovered->slot != initial->slot, "present did not refresh the refused key after the producer cleared");
     Require(service.Find(control) == initialControl, "an unrelated heap entry was refreshed with the producer");
+    const auto laterKey = fixture.Key(2u);
+    fixture.resolver->producer = fixture.resolver->Surface(2u);
+    fixture.resolver->refuseWhilePending = true;
+    const std::array later{service.Register(fixture.Registration(2u, 1u))};
+    service.Serve(later, recorder);
+    Require(service.Find(laterKey).value().fault != 0u, "an initially blocked producer admitted a sampleable image");
+    fixture.resolver->producer.reset();
+    service.Revalidate(recorder);
+    Require(service.Find(laterKey).value().fault == 0u, "an initially blocked producer lost its retry range");
     recorder.Sync();
 }
 
