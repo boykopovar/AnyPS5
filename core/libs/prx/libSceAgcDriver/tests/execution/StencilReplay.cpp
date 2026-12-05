@@ -314,20 +314,49 @@ int main() {
             (0x10u << 25u) | (7u << 17u) | (1u << 9u) | 0x80u, 0xf8000082u, 5u << 8u,
             0xf800180fu, 0x07070707u, 0xbf810000u
         };
+        constexpr std::array<std::uint32_t, 4> nativeFrontFacing{
+            (0x10u << 25u) | (7u << 17u) | (1u << 9u) | 0x80u,
+            0xf800180fu, 0x07070707u, 0xbf810000u
+        };
+        constexpr std::array<std::uint32_t, 8> singleFrontFacing{
+            0x7e0a02ffu, 0xffu,
+            (0x10u << 25u) | (7u << 17u) | (1u << 9u) | 0x80u, 0xf8000082u, 5u << 8u,
+            0xf800180fu, 0x07070707u, 0xbf810000u
+        };
+        const auto matchesNative = [&](const std::array<std::byte, Width * Height * 4>& native, std::string_view what) {
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) {
+                    const auto index = (y * Width + x) * 4u;
+                    Require(Pixels[index] == native[index], std::string(what) + " reads a different FrontFacing than the native strip at pixel (" + std::to_string(x) + ", " + std::to_string(y) + "): " + std::to_string(static_cast<unsigned>(Pixels[index])) + " against " + std::to_string(static_cast<unsigned>(native[index])));
+                }
+            }
+        };
         std::array<std::byte, 2> faces{};
         for (std::uint32_t variant = 0; variant < 2u; ++variant) {
+            const auto face = [variant](AgcDriver::Graphics::State& state) {
+                state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+                state.frontFace = variant != 0u ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            };
+            Draw(*device, nativeFrontFacing, plain, replace(0u), 4u, 1u, false, face, {}, stripVertices, VertexCode, {}, {}, {}, 0u, 0x1100u);
+            const auto native = Pixels;
+            Require(native[0] == std::byte{0} || native[0] == std::byte{255}, "a native triangle strip did not write FrontFacing to its color target");
+            Draw(*device, PlainPixelCode, plain, replace(0u));
+            Draw(*device, singleFrontFacing, exported, replace(), 4u, 1u, false, face, {}, stripVertices, VertexCode, {}, {}, {}, 0u, 0x1100u);
+            Require(LastDraws == 1u, "a single-reference stencil replay split its triangle strip into " + std::to_string(LastDraws) + " draws");
+            matchesNative(native, "a single-reference replayed triangle strip");
+            Draw(*device, PlainPixelCode, plain, equal(255u));
+            Check(all, "a single-reference replayed triangle strip writes its stencil reference");
             bool refused = false;
             try {
-                Draw(*device, frontFacingColor, exported, replace(), 4u, 1u, false, [variant](AgcDriver::Graphics::State& state) {
-                    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
-                    state.frontFace = variant != 0u ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
-                }, {}, stripVertices, VertexCode, {}, {}, {}, 0u, 0x1100u);
+                Draw(*device, frontFacingColor, exported, replace(), 4u, 1u, false, face, {}, stripVertices, VertexCode, {}, {}, {}, 0u, 0x1100u);
             } catch (const std::exception& error) {
                 refused = std::string_view(error.what()).find("reads FrontFacing") != std::string_view::npos;
                 if (!refused) throw;
             }
             Require(refused != dynamicFace, dynamicFace ? "a replayed triangle strip that reads FrontFacing was refused with graphics pipeline libraries" : "a replayed triangle strip that reads FrontFacing was accepted without graphics pipeline libraries");
             if (refused) continue;
+            Require(LastDraws == 4u, "a two-reference stencil replay did not split its triangle strip");
+            matchesNative(native, "a split replayed triangle strip");
             faces[variant] = Pixels[0];
             Require(faces[variant] == std::byte{0} || faces[variant] == std::byte{255}, "a replayed triangle strip did not write FrontFacing to its color target");
             for (std::uint32_t y = 0; y < Height; ++y) {
