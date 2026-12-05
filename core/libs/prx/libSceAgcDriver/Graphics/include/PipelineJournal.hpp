@@ -12,7 +12,9 @@
 #include <filesystem>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -80,7 +82,26 @@ struct PipelineJournalCounters {
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+[[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
 void FlushPipelineJournal();
+struct JournalComputeRecipes {
+    std::uint64_t sourceVersion = 0;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
+};
+
+[[nodiscard]] std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path);
+
+struct JournalComputePipeline {
+    ShaderRecompiler::PipelineIdentity identity;
+    bool pushConstants = false;
+    std::uint64_t moduleOffset = 0;
+    std::uint64_t modulePayloadBytes = 0;
+    std::uint64_t modulePayloadHash = 0;
+    std::uint32_t moduleBytes = 0;
+    std::uint64_t device = 0;
+};
+[[nodiscard]] std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path);
+[[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline);
 void ReportPipelineJournal();
 
 // Cancel stops the threads taking further entries (the pipeline each is building completes);
