@@ -29,14 +29,15 @@ public:
 
     class Hold {
     public:
-        Hold(CompileBudget& budget, std::uint64_t bytes) : budget(budget), bytes(bytes), outer(current) {
+        Hold(CompileBudget& budget, std::uint64_t bytes, std::stop_token stop = {}) : budget(budget), bytes(bytes), outer(current) {
             {
                 std::unique_lock lock(budget.mutex);
                 const auto self = budget.waiting.insert(budget.waiting.end(), bytes);
                 const bool alone = budget.limit.has_value() && bytes > *budget.limit;
                 if (alone) ++budget.waitingAlone;
                 const Turn turn{budget, self, alone};
-                budget.released.wait(lock, [&] { return budget.admits(self); });
+                if (!budget.released.wait(lock, stop, [&] { return budget.admits(self); }) || stop.stop_requested()) return;
+                admitted = true;
                 budget.held += bytes;
                 ++budget.running;
                 budget.peak = std::max(budget.peak, budget.held);
@@ -46,9 +47,12 @@ public:
         }
 
         ~Hold() {
+            if (!admitted) return;
             current = outer;
             budget.leave(bytes);
         }
+
+        bool Admitted() const { return admitted; }
 
         Hold(const Hold&) = delete;
         Hold& operator=(const Hold&) = delete;
@@ -59,6 +63,7 @@ public:
         CompileBudget& budget;
         std::uint64_t bytes;
         const Hold* outer;
+        bool admitted = false;
     };
 
     class Idle {
@@ -139,7 +144,7 @@ private:
     }
 
     mutable std::mutex mutex;
-    std::condition_variable released;
+    std::condition_variable_any released;
     std::optional<std::uint64_t> limit;
     unsigned builds = 1;
     std::list<std::uint64_t> waiting;
