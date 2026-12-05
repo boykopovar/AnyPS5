@@ -20,6 +20,7 @@ public:
         std::uint32_t samplers;
         std::uint32_t sampledImages;
         std::uint32_t storageImages;
+        bool operator==(const Capacities&) const = default;
     };
     struct StageReservation {
         std::uint64_t samplers;
@@ -27,7 +28,10 @@ public:
         std::uint64_t storageImages;
     };
 
+    struct LayoutsOnly {};
+
     DescriptorHeap(const Context& context, Capacities capacities);
+    DescriptorHeap(const Context& context, Capacities capacities, LayoutsOnly);
     ~DescriptorHeap();
     DescriptorHeap(const DescriptorHeap&) = delete;
     DescriptorHeap& operator=(const DescriptorHeap&) = delete;
@@ -40,6 +44,7 @@ public:
     void SetHeader(VkBuffer buffer, VkDeviceSize bytes);
     VkDescriptorSet Set(VkShaderStageFlags stages);
     std::uint32_t Capacity(Array array) const { return arrays[static_cast<std::size_t>(array)].capacity; }
+    Capacities Held() const { return {Capacity(Array::Samplers), Capacity(Array::SampledImages), Capacity(Array::StorageImages)}; }
     std::uint32_t AllocateSampler(VkSampler sampler);
     std::uint32_t AllocateImage(Array array, VkImageView view, VkImageLayout layout);
     void Release(Array array, std::uint32_t slot, std::uint64_t retireSerial);
@@ -69,6 +74,8 @@ private:
         std::deque<Retired> retired;
     };
     const View& view(VkShaderStageFlags stages);
+    VkDescriptorSetLayout createLayout(VkShaderStageFlags stages);
+    void requireCapacities(const Capacities& capacities);
     std::uint32_t allocate(Array array, const VkDescriptorImageInfo& entry);
     void write(const View& target, Array array, std::uint32_t first, std::uint32_t count);
     void writeHeader(const View& target);

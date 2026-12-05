@@ -59,7 +59,7 @@ std::optional<std::string> DescriptorHeap::Unfit(const Capacities& capacities) {
     return "room in the update-after-bind descriptor limits beside the per-draw arrays (" + std::to_string(capacities.samplers) + " samplers, " + std::to_string(capacities.sampledImages) + " sampled images, " + std::to_string(capacities.storageImages) + " storage images left for the heap)";
 }
 
-DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : context(context) {
+void DescriptorHeap::requireCapacities(const Capacities& capacities) {
     Require(capacities.samplers > 1u && capacities.sampledImages > 1u && capacities.storageImages > 1u, "the descriptor heap needs room for its null descriptors and one guest descriptor of each type");
     Require(capacities.sampledImages <= Abi::SlotMask + 1u && capacities.storageImages <= Abi::SlotMask + 1u && capacities.samplers <= Abi::SlotMask + 1u, "the descriptor heap is larger than a packed slot can name");
     Require(context.nullDescriptors, "the descriptor heap's null image descriptors need VK_EXT_robustness2 nullDescriptor");
@@ -74,6 +74,14 @@ DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : 
         arrays[index].capacity = types[index].first;
         arrays[index].type = types[index].second;
     }
+}
+
+DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities, LayoutsOnly) : context(context) {
+    requireCapacities(capacities);
+}
+
+DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : context(context) {
+    requireCapacities(capacities);
     try {
         std::array<VkDescriptorPoolSize, static_cast<std::size_t>(Array::Count) + 1u> sizes{};
         for (std::size_t index = 0; index < arrays.size(); ++index) sizes[index] = {arrays[index].type, arrays[index].capacity * maxViews};
@@ -140,12 +148,7 @@ void DescriptorHeap::writeHeader(const View& target) {
     context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, 1, &update, 0, nullptr);
 }
 
-const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
-    for (const auto& item : views) {
-        if (item.stages == stages) return item;
-    }
-    Require(views.size() < maxViews, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
-    View created{stages, VK_NULL_HANDLE, VK_NULL_HANDLE};
+VkDescriptorSetLayout DescriptorHeap::createLayout(VkShaderStageFlags stages) {
     std::array<VkDescriptorSetLayoutBinding, static_cast<std::size_t>(Array::Count) + 1u> bindings{};
     std::array<VkDescriptorBindingFlags, static_cast<std::size_t>(Array::Count) + 1u> flags{};
     for (std::size_t index = 0; index < arrays.size(); ++index) {
@@ -161,7 +164,27 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
     layoutInfo.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
     layoutInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
     layoutInfo.pBindings = bindings.data();
-    Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &layoutInfo, nullptr, &created.layout), "vkCreateDescriptorSetLayout descriptor heap");
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkCreateDescriptorSetLayout>("vkCreateDescriptorSetLayout")(context.device, &layoutInfo, nullptr, &layout), "vkCreateDescriptorSetLayout descriptor heap");
+    return layout;
+}
+
+const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
+    for (const auto& item : views) {
+        if (item.stages == stages) return item;
+    }
+    Require(views.size() < maxViews, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
+    if (pool == VK_NULL_HANDLE) {
+        auto& added = views.emplace_back(View{stages, VK_NULL_HANDLE, VK_NULL_HANDLE});
+        try {
+            added.layout = createLayout(stages);
+        } catch (...) {
+            views.pop_back();
+            throw;
+        }
+        return added;
+    }
+    View created{stages, createLayout(stages), VK_NULL_HANDLE};
     VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     allocation.descriptorPool = pool;
     allocation.descriptorSetCount = 1;
@@ -197,6 +220,7 @@ VkDescriptorSetLayout DescriptorHeap::EmptyLayout() {
 
 void DescriptorHeap::SetHeader(VkBuffer buffer, VkDeviceSize bytes) {
     std::lock_guard lock(mutex);
+    Require(pool != VK_NULL_HANDLE, "the descriptor heap holds set layouts only, so it has no header to write");
     Require(buffer != VK_NULL_HANDLE && bytes != 0u, "the descriptor heap header needs a buffer");
     header = {buffer, 0, bytes};
     for (const auto& item : views) writeHeader(item);
@@ -209,11 +233,13 @@ VkDescriptorSetLayout DescriptorHeap::Layout(VkShaderStageFlags stages) {
 
 VkDescriptorSet DescriptorHeap::Set(VkShaderStageFlags stages) {
     std::lock_guard lock(mutex);
+    Require(pool != VK_NULL_HANDLE, "the descriptor heap holds set layouts only, so it has no descriptor set to bind");
     return view(stages).set;
 }
 
 std::uint32_t DescriptorHeap::allocate(Array array, const VkDescriptorImageInfo& entry) {
     std::lock_guard lock(mutex);
+    Require(pool != VK_NULL_HANDLE, "the descriptor heap holds set layouts only, so it has no slot to allocate");
     auto& slots = arrays[static_cast<std::size_t>(array)];
     auto slot = static_cast<std::uint32_t>(slots.entries.size());
     if (!slots.free.empty()) {

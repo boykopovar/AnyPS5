@@ -1,3 +1,5 @@
+#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "Recompiler.hpp"
 #include "ImageTableAbi.hpp"
@@ -97,6 +99,25 @@ int main(int argc, char** argv) {
         if (heap && !device->BindlessImagesEnabled()) {
             std::cout << "bindless images: skipped, the device lacks the descriptor indexing features for the bindless descriptor heap\n";
             return VulkanTestSkipped;
+        }
+        if (heap) {
+            using AgcDriver::Graphics::DescriptorHeap;
+            const auto context = device->graphicsContext();
+            auto& live = context.bindlessTable->Heap();
+            DescriptorHeap layouts(context, DescriptorHeap::DeviceCapacities(context), DescriptorHeap::LayoutsOnly{});
+            Require(layouts.Held() == live.Held(), "layout-only mode changed the heap capacities");
+            for (const auto stages : {VK_SHADER_STAGE_COMPUTE_BIT, VK_SHADER_STAGE_FRAGMENT_BIT}) {
+                const auto layout = layouts.Layout(stages);
+                Require(layout != VK_NULL_HANDLE && layouts.Layout(stages) == layout, "layout-only mode did not reuse the descriptor layout");
+            }
+            Require(layouts.EmptyLayout() != VK_NULL_HANDLE, "layout-only mode could not create an empty descriptor layout");
+            bool refused = false;
+            try {
+                static_cast<void>(layouts.Set(VK_SHADER_STAGE_COMPUTE_BIT));
+            } catch (const std::runtime_error&) {
+                refused = true;
+            }
+            Require(refused, "layout-only mode returned a descriptor set");
         }
         Run(*device, heap);
         std::cout << "bindless image materialization tests passed\n";
