@@ -93,7 +93,7 @@ using SrtSnapshotCurrent = bool (*)(void* userData, std::span<const RegisteredIm
 // flattened loop through `leaf`/`leafSlot` around that slot's evaluation, and every other raw read
 // address.
 struct SrtReadTrace {
-    const IrValue* leaf = nullptr;
+    const void* leaf = nullptr;
     std::uint32_t leafSlot = 0;
     std::vector<std::pair<std::uint32_t, std::uint64_t>> leaves;
     std::vector<std::uint64_t> otherReads;
