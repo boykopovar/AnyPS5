@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <memory>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -679,7 +680,8 @@ void Outlines() {
     std::vector<GuestVector> copiedPoints(points.size());
     std::vector<unsigned char> copiedTags(tags.size());
     std::vector<std::uint16_t> copiedContours(contours.size());
-    GuestOutline copy{2, 9, copiedPoints.data(), copiedTags.data(), copiedContours.data(), FT_OUTLINE_OWNER};
+    auto copyPtr = std::make_unique<GuestOutline>(GuestOutline{2, 9, copiedPoints.data(), copiedTags.data(), copiedContours.data(), FT_OUTLINE_OWNER});
+    auto& copy = *copyPtr;
     Require(ot.copy(&outline, &copy) == FT_Err_Ok, "copy");
     for (std::size_t index = 0; index < points.size(); ++index) {
         Require(copiedPoints[index].x == points[index].x && copiedPoints[index].y == points[index].y && copiedTags[index] == tags[index], "copied points");

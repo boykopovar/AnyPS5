@@ -64,9 +64,9 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     state->pointer = state->base;
     state->count = 0;
 #elif defined(__linux__)
-    ::__fpurge(native);
+    if (resume < 0) ::__fpurge(native);
 #else
-    if (::fpurge(native) != 0) return -1;
+    if (resume < 0 && ::fpurge(native) != 0) return -1;
 #endif
     if (resume >= 0) {
         SeekDescriptor(native, resume);
@@ -74,5 +74,6 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     }
     stream->GuestState().position = stream->GuestState().buffer;
     stream->SyncUnlockedStatus();
+    for (const char byte : kept) stream->NotePushedBackByte(byte, stream->PushbackLive());
     return 0;
 }
