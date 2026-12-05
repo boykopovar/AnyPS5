@@ -75,6 +75,7 @@ struct TableCallSplit {
     std::uint32_t callProgramCounter = 0;
     std::uint32_t exitProgramCounter = 0;
     std::vector<std::uint32_t> vectors;
+    std::uint32_t waveSize = 64;
 };
 
 [[nodiscard]] std::optional<TableCallSplit> SplitTableCall(const RdnaProgram& program, const TableCall& call, std::span<const TableCallee> callees, std::uint32_t waveSize, std::string& refusal);
@@ -82,11 +83,13 @@ struct TableCallSplit {
 struct SplitTableCallProgram {
     std::vector<std::uint32_t> code;
     std::vector<std::uint32_t> plan;
+    bool shared = false;
 };
 
 struct SplitTableCallPrograms {
     SplitTableCallProgram entry;
     std::vector<SplitTableCallProgram> callees;
+    SplitTableCallProgram repeat;
     SplitTableCallProgram resume;
     std::uint32_t stateVectors = 0;
     bool continuation = false;
