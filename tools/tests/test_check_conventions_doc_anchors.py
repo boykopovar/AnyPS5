@@ -55,6 +55,21 @@ class HeadingAnchorTests(unittest.TestCase):
         text = "# Real\n\n    # Not a heading\n\n    Setup\n    -----\n"
         self.assertEqual(feature("heading_anchors")(text), {"real"})
 
+    def test_an_emphasized_setext_title_is_a_heading(self):
+        self.assertEqual(feature("heading_anchors")("*Setup*\n-----\n"), {"setup"})
+
+    def test_a_multiline_setext_heading_uses_the_whole_paragraph(self):
+        text = "First line\nsecond line\n============\n"
+        self.assertEqual(feature("heading_anchors")(text), {"first-line-second-line"})
+
+    def test_a_nested_list_paragraph_is_prose_not_code(self):
+        text = "- outer\n\n    - inner\n\n      [setup](docs/guide.md#setup)\n"
+        self.assertNotIn(5, feature("indented_code_lines")(text))
+
+    def test_a_deeply_indented_block_after_a_list_is_still_code(self):
+        text = "- outer\n\n    - inner\n\n          [setup](docs/guide.md#setup)\n"
+        self.assertIn(5, feature("indented_code_lines")(text))
+
 
 class FragmentLinkTests(unittest.TestCase):
     def test_a_link_to_a_markdown_file_with_a_fragment_is_checked(self):

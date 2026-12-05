@@ -92,8 +92,9 @@ ALIGNMENT_LIMIT = 8192
 LINK = re.compile(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<)[^)\s]+)")
 FENCE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 SETEXT = re.compile(r"^ {0,3}(?:=+|-+)[ \t]*$")
-BLOCK_START = re.compile(r"^[ \t]*(?:[>#*+]|[-](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3,}|~{3,})")
+BLOCK_START = re.compile(r"^[ \t]*(?:[>#]|[-*+](?:[ \t]|$)|\d{1,9}[.)](?:[ \t]|$)|`{3,}|~{3,})")
 LIST_ITEM = re.compile(r"^( {0,3})([-*+]|\d{1,9}[.)])([ \t]+|$)")
+NESTED_ITEM = re.compile(r"^( *)([-*+]|\d{1,9}[.)])([ \t]+|$)")
 BACKSLASH_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 BACKTICKS = re.compile(r"`+")
 INLINE = re.compile(BACKSLASH_ESCAPE.pattern + r"|`+")
@@ -743,8 +744,10 @@ def indented_code_lines(text):
         expanded = line.expandtabs(4)
         indent = len(expanded) - len(expanded.lstrip(" "))
         item = LIST_ITEM.match(expanded)
+        if item is None and content is not None and content <= indent <= content + 3:
+            item = NESTED_ITEM.match(expanded)
         if item:
-            content = len(item.group(1)) + len(item.group(2)) + max(1, len(item.group(3).expandtabs(4)))
+            content = indent + len(item.group(2)) + max(1, len(item.group(3).expandtabs(4)))
             block = False
         elif indent >= (4 if content is None else content + 4) and (block or previous_blank):
             inside.add(number)
@@ -833,16 +836,27 @@ def heading_anchors(text):
         anchors.add(base if count == 0 else f"{base}-{count}")
         seen[base] = count + 1
 
+    paragraph = []
     for number, line in enumerate(lines, 1):
-        if number in code:
+        stripped = line.removesuffix("\r")
+        if number in code or not stripped.strip():
+            paragraph = []
             continue
-        match = HEADING.match(line.removesuffix("\r"))
+        match = HEADING.match(stripped)
         if match:
             record(match.group(2))
-        elif number < len(lines) and number + 1 not in code and SETEXT.match(lines[number].removesuffix("\r")):
-            title = setext_title(line)
-            if title:
-                record(title)
+            paragraph = []
+            continue
+        if SETEXT.match(stripped):
+            if paragraph:
+                record(" ".join(paragraph))
+            paragraph = []
+            continue
+        title = setext_title(stripped)
+        if title:
+            paragraph.append(title)
+        else:
+            paragraph = []
     return anchors
 
 
