@@ -1080,11 +1080,13 @@ void pendingMissTests(const Device& device) {
     const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, Ready))};
     service.Serve(served, recorder);
     Require(service.Totals().entries == Ready, "the table was not full before the unrelated misses");
-    const auto misses = service.Totals().misses;
+    const auto before = service.Totals();
     fixture.Dispatch(recorder, 0x810u);
-    Advance(recorder);
+    recorder.Sync();
     service.Serve(served, recorder);
-    Require(service.Totals().misses > misses, "the dispatch did not produce an unrelated miss");
+    const auto after = service.Totals();
+    Require(after.misses > before.misses, "the dispatch did not produce an unrelated miss");
+    Require(after.fullEvictions > before.fullEvictions, "the unrelated misses did not reach a full key table");
     for (std::uint32_t record = 0u; record < Ready; ++record) {
         Require(service.Find(fixture.Key(record)).has_value(), "a pending miss displaced a key used by the served table");
     }
