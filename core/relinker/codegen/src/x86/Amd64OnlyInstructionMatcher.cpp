@@ -29,6 +29,7 @@
 #include <codegen/x86/LaneSplitLowering.hpp>
 #include <codegen/x86/PermuteLowering.hpp>
 #include <codegen/x86/WidenBroadcastLowering.hpp>
+#include <codegen/x86/XsaveLowering.hpp>
 #include <codegen/CodegenException.hpp>
 #include <algorithm>
 #include <cstring>
@@ -295,6 +296,15 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::_matchRosetta(const D
         replacement[instr.OpcodeOffset() + 2] &= static_cast<std::uint8_t>(~(2u << X64OpcodeConstants::ModRmRegShift));
         return Amd64OnlyMatch{kXsaveopt.Name, instr.Length, Amd64OnlyLowering::InPlace, std::move(replacement), {}, 0};
     }
+    if (const auto xsavec = _target == Amd64OnlyTarget::Rosetta ? DecodeXsavec(instr.Data, instr.Length) : std::nullopt)
+        return _trampoline(kXsavec.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitXsavec(body, *xsavec); }), false, true);
+    if (const auto xrstor = _target == Amd64OnlyTarget::Rosetta ? DecodeXrstor(instr.Data, instr.Length) : std::nullopt) {
+        try {
+            return _trampoline(kXrstor.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { EmitXrstor(body, *xrstor); }), true);
+        } catch (const CodegenException&) {
+            return Amd64OnlyMatch{kXrstor.Name, instr.Length, Amd64OnlyLowering::Kept, {}, {}, 0};
+        }
+    }
     if (instr.IsRdpid())
         return _trampoline(kRdpid.Name, instr.Length, _outOfLine(instr.Length, trailing, [&](StubBodyBuilder& body) { body.Raw(_rdpidReplacement(instr)); }), true);
     if (_target == Amd64OnlyTarget::Rosetta && instr.IsRdtscp())
@@ -406,6 +416,14 @@ const char* Amd64OnlyInstructionMatcher::_emitOutOfLine(StubBodyBuilder& body, c
         EmitMaskedStore(body, *masked);
         return masked->Name;
     }
+    if (const auto xsavec = _target == Amd64OnlyTarget::Rosetta ? DecodeXsavec(instr.Data, instr.Length) : std::nullopt) {
+        EmitXsavec(body, *xsavec);
+        return kXsavec.Name;
+    }
+    if (const auto xrstor = _target == Amd64OnlyTarget::Rosetta ? DecodeXrstor(instr.Data, instr.Length) : std::nullopt) {
+        EmitXrstor(body, *xrstor);
+        return kXrstor.Name;
+    }
     if (const auto mulx = _lowersBmi() ? DecodeMulx(instr.Data, instr.Length) : std::nullopt) {
         EmitMulx(body, *mulx);
         return "MULX";
@@ -471,7 +489,8 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::MatchSequence(
     }
     _moveTrailing(body, trailing);
     const DecodedInstruction first{instructions.front().data(), instructions.front().size()};
-    const bool optional = DecodeReciprocal(first.Data, first.Length).has_value() || (_lowersBmi() && (first.IsRdpid() || first.IsRdtscp()));
+    const bool optional = DecodeReciprocal(first.Data, first.Length).has_value() || (_lowersBmi() && (first.IsRdpid() || first.IsRdtscp()))
+        || (_target == Amd64OnlyTarget::Rosetta && DecodeXrstor(first.Data, first.Length).has_value());
     return _trampoline(name, instructions.front().size(), body.Finish(), optional);
 }
 
