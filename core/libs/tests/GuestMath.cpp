@@ -172,6 +172,27 @@ static void CheckExactOperations() {
     Require(std::isnan(fmaf_nid_postfix(INFINITY, 0.f, 1.f)));
 }
 
+static void CheckRandomStateAndClassificationGuestPointers() {
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); }
+        catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+    static const unsigned int readOnlyState = 1;
+    Require(rejectsKeepingErrno([] { rand_r_nid_postfix(reinterpret_cast<unsigned int*>(std::uintptr_t{0x10})); }));
+    Require(rejectsKeepingErrno([] { rand_r_nid_postfix(const_cast<unsigned int*>(&readOnlyState)); }));
+    Require(*static_cast<const volatile unsigned int*>(&readOnlyState) == 1u);
+    Require(rejectsKeepingErrno([] { _Dtest_nid_postfix(reinterpret_cast<const double*>(std::uintptr_t{0x10})); }));
+    Require(rejectsKeepingErrno([] { _FDtest_nid_postfix(reinterpret_cast<const float*>(std::uintptr_t{0x10})); }));
+    static const double readOnlyDouble = 1.0;
+    static const float readOnlyFloat = 0.0f;
+    Require(_Dtest_nid_postfix(&readOnlyDouble) == -1 && _FDtest_nid_postfix(&readOnlyFloat) == 0);
+    unsigned int state = 16807u;
+    Require(rand_r_nid_postfix(&state) == 282475249 && state == 282475249u);
+}
+
 static void CheckNearbyint() {
     std::feclearexcept(FE_ALL_EXCEPT);
     const double zero = nearbyint_nid_postfix(0.5);
@@ -307,6 +328,41 @@ static void CheckFegetenv() {
     threw = false;
     try { feupdateenv_nid_postfix(unmapped); } catch (const std::invalid_argument&) { threw = true; }
     Require(threw && _mm_getcsr() == csrBefore && X87ControlWord() == controlBefore);
+}
+
+static void CheckRemquoGuestPointers() {
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); }
+        catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+    static const int readOnlyQuotient = 7;
+    auto* const unmappedQuotient = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    Require(rejectsKeepingErrno([&] { remquo_nid_postfix(7.0, 3.0, unmappedQuotient); }));
+    Require(rejectsKeepingErrno([&] { remquo_nid_postfix(INFINITY, 3.0, const_cast<int*>(&readOnlyQuotient)); }));
+    Require(rejectsKeepingErrno([&] { remquof_nid_postfix(7.0f, 3.0f, unmappedQuotient); }));
+    Require(rejectsKeepingErrno([&] { remquof_nid_postfix(7.0f, 0.0f, const_cast<int*>(&readOnlyQuotient)); }));
+    Require(*static_cast<const volatile int*>(&readOnlyQuotient) == 7);
+}
+
+static void CheckSincosErrno() {
+    double sine = 5.0;
+    double cosine = 5.0;
+    float sineFloat = 5.0f;
+    float cosineFloat = 5.0f;
+    errno = 0;
+    sincos_nid_postfix(INFINITY, &sine, &cosine);
+    Require(std::isnan(sine) && std::isnan(cosine) && errno == EDOM);
+    errno = 0;
+    sincosf_nid_postfix(INFINITY, &sineFloat, &cosineFloat);
+    Require(std::isnan(sineFloat) && std::isnan(cosineFloat) && errno == EDOM);
+    errno = 0;
+    sincos_nid_postfix(0.0, &sine, &cosine);
+    Require(sine == 0.0 && cosine == 1.0 && errno == 0);
+    sincosf_nid_postfix(0.0f, &sineFloat, &cosineFloat);
+    Require(sineFloat == 0.0f && cosineFloat == 1.0f && errno == 0);
 }
 
 template<typename Bits>
@@ -5246,10 +5302,52 @@ static void CheckLog1pDomainEnvironment() {
     _mm_setcsr(savedCsr);
 }
 
+template<typename Call>
+static bool RejectsKeepingErrno(Call call) {
+    errno = 71;
+    bool caught = false;
+    try { call(); }
+    catch (const std::invalid_argument&) { caught = true; }
+    return caught && errno == 71;
+}
+
+static void CheckFrexpModfGuestPointers() {
+    static const int readOnlyExponent = 7;
+    static const double readOnlyDouble = 7.0;
+    static const float readOnlyFloat = 7.0f;
+    auto* const unmappedExponent = reinterpret_cast<int*>(std::uintptr_t{0x10});
+    auto* const lockedExponent = const_cast<int*>(&readOnlyExponent);
+    Require(RejectsKeepingErrno([&] { frexp_nid_postfix(12.0, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexp_nid_postfix(0.0, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(12.0f, unmappedExponent); }));
+    Require(RejectsKeepingErrno([&] { frexpf_nid_postfix(INFINITY, lockedExponent); }));
+    Require(RejectsKeepingErrno([&] { modf_nid_postfix(2.5, reinterpret_cast<double*>(std::uintptr_t{0x10})); }));
+    Require(RejectsKeepingErrno([&] { modf_nid_postfix(0.5, const_cast<double*>(&readOnlyDouble)); }));
+    Require(RejectsKeepingErrno([&] { modff_nid_postfix(2.5f, reinterpret_cast<float*>(std::uintptr_t{0x10})); }));
+    Require(RejectsKeepingErrno([&] { modff_nid_postfix(0x1p30f, const_cast<float*>(&readOnlyFloat)); }));
+    const unsigned savedCsr = _mm_getcsr();
+    _mm_setcsr(savedCsr & ~63u);
+    Require(RejectsKeepingErrno([&] { modff_nid_postfix(std::bit_cast<float>(0x7fa00000u), reinterpret_cast<float*>(std::uintptr_t{0x10})); }));
+    const unsigned rejectedCsr = _mm_getcsr();
+    _mm_setcsr(savedCsr);
+    Require((rejectedCsr & 63u) == 0);
+    Require(*static_cast<const volatile int*>(&readOnlyExponent) == 7);
+    Require(*static_cast<const volatile double*>(&readOnlyDouble) == 7.0);
+    Require(*static_cast<const volatile float*>(&readOnlyFloat) == 7.0f);
+    int exponent = 0;
+    Require(frexp_nid_postfix(12.0, &exponent) == 0.75 && exponent == 4);
+    Require(frexpf_nid_postfix(12.0f, &exponent) == 0.75f && exponent == 4);
+    double whole = 0.0;
+    Require(modf_nid_postfix(-2.5, &whole) == -0.5 && whole == -2.0);
+    float wholeFloat = 0.0f;
+    Require(modff_nid_postfix(-2.5f, &wholeFloat) == -0.5f && wholeFloat == -2.0f);
+}
+
 int main() {
     CheckFdimFlags();
     CheckRoundFlagsAndSignalingNans();
     CheckRemainderConsoleBits();
+    CheckRandomStateAndClassificationGuestPointers();
     CheckFloatClassification();
     CheckDinkumwareConstants();
     CheckNoConversionZero();
@@ -5597,6 +5695,8 @@ int main() {
     CheckNearbyint();
     CheckNearbyintEnvironment();
     CheckFegetenv();
+    CheckRemquoGuestPointers();
+    CheckSincosErrno();
     CheckLongDouble();
     CheckScalbnErrno();
     CheckAtanConsoleBits();
@@ -5946,4 +6046,5 @@ int main() {
     CheckLongDoubleErf();
     CheckDinkumwareFloatCharacteristics();
     CheckFrexpfEnvironment();
+    CheckFrexpModfGuestPointers();
 }

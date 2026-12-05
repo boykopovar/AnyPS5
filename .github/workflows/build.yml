@@ -357,6 +357,19 @@ jobs:
           repeat=until-pass:2
           if [ "$RUNNER_OS" = Windows ]; then repeat=until-pass:3; fi
           ctest --test-dir build-relinker --output-on-failure --timeout 120 --parallel 4 --no-tests=error --repeat "$repeat" --output-log ctest.log
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report slow and flaky tests
         if: ${{ !cancelled() }}
         run: |
@@ -702,6 +715,25 @@ jobs:
           rm -f "$zip.part"
           echo "::warning::could not prefetch $name; leaving the download to CMake"
       - run: cmake -S . -B build $CONFIGURE -DANYPS5_ENABLE_SPIRV_TOOLS=ON "-DCMAKE_EXE_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_SHARED_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_MODULE_LINKER_FLAGS=$LINKER_FLAGS"
+      - name: Check the CTest the build tree uses
+        shell: bash
+        env:
+          CMAKE_VERSION: 4.2.3
+          CMAKE_SHA256: 5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5ef650c23
+        run: |
+          ctest=$(sed -n 's/^CMAKE_CTEST_COMMAND:INTERNAL=//p' build/CMakeCache.txt)
+          if "$ctest" --version; then exit 0; fi
+
+          echo "::warning::$ctest could not start. Using the Kitware bundle."
+          dir=$(mktemp -d "$RUNNER_TEMP/anyps5-cmake.XXXXXX")
+          name=cmake-$CMAKE_VERSION-linux-x86_64.tar.gz
+          curl -fsSL --retry 3 -o "$dir/$name" "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/$name"
+          echo "$CMAKE_SHA256  $dir/$name" | sha256sum -c -
+          tar -xzf "$dir/$name" --strip-components=1 -C "$dir"
+          rm "$dir/$name"
+          "$dir/bin/cmake" -S . -B build $CONFIGURE
+          "$(sed -n 's/^CMAKE_CTEST_COMMAND:INTERNAL=//p' build/CMakeCache.txt)" --version
+          echo "$dir/bin" >> "$GITHUB_PATH"
       - name: Check that every test executable is registered with ctest
         run: python3 tools/check_test_registration.py build
       - if: ${{ inputs.select }}
@@ -756,6 +788,19 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ !cancelled() }}
         run: ccache --show-stats
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report tests slower than 30 s
         if: ${{ !cancelled() }}
         shell: bash
@@ -1015,6 +1060,19 @@ jobs:
       - name: Report compiler cache statistics
         if: ${{ !cancelled() }}
         run: ccache --show-stats
+      - name: List failed tests
+        if: ${{ failure() }}
+        shell: bash
+        run: |
+          [ -f ctest.log ] || exit 0
+          awk '{ sub(/\r$/, "") }
+            /^The following tests FAILED:/ { listing = 1; next }
+            listing && /^[ \t]+[0-9]+ - / { name = $0; sub(/^[ \t]+[0-9]+ - /, "", name); sub(/\)[^)]*$/, "", name)
+              match(name, /.* \(/); why = substr(name, RLENGTH + 1); name = substr(name, 1, RLENGTH - 2)
+              if (!count++) printf "### Failed tests on %s\n\n", ENVIRON["RUNNER_OS"] >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "- `%s` (%s)\n", name, why >> ENVIRON["GITHUB_STEP_SUMMARY"]
+              printf "::error title=Failed test::%s (%s) on %s\n", name, why, ENVIRON["RUNNER_OS"]; next }
+            { listing = 0 }' ctest.log
       - name: Report slow and flaky tests
         if: ${{ !cancelled() }}
         shell: bash
