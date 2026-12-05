@@ -115,6 +115,35 @@ struct TestBignum {
     std::int32_t flags;
 };
 
+struct TestCertificateInfo {
+    const void* version;
+    const void* serialNumber;
+    const void* signature;
+    const void* issuer;
+    const void* validity;
+    const void* subject;
+    const void* key;
+    const void* issuerUid;
+    const void* subjectUid;
+    const void* extensions;
+    LibreSslAsn1Encoding encoding;
+};
+
+struct TestCertificate {
+    TestCertificateInfo* certificateInfo;
+    TestX509Algor* signatureAlgorithm;
+    Asn1String* signature;
+    std::int32_t valid;
+    std::int32_t references;
+};
+
+static_assert(sizeof(TestCertificateInfo) == 104);
+static_assert(sizeof(TestCertificate) == 32);
+
+int PrintCertificate(LibreSsl::Bio* bio, const void* certificate, std::uint64_t nameFlags, std::uint64_t certFlags) {
+    return X509_print_ex_nid_postfix(bio, static_cast<const LibreSslX509*>(certificate), nameFlags, certFlags);
+}
+
 void Require(bool condition, const char* what = nullptr, std::source_location location = std::source_location::current()) {
     if (condition) return;
     std::fprintf(stderr, "X509_print_ex check failed at line %u: %s\n", location.line(), what ? what : "");
@@ -304,8 +333,8 @@ struct CertificateFixture {
     void* extPtrs[2]{};
     LibreSslStack extStack{};
 
-    LibreSslX509CertInfo info{};
-    LibreSslX509 cert{};
+    TestCertificateInfo info{};
+    TestCertificate cert{};
 
     CertificateFixture() {
         std::memcpy(signatureBytes, SignatureBytes, sizeof(SignatureBytes));
@@ -360,11 +389,11 @@ struct CertificateFixture {
         pubkey.publicKey = &pubKeyBits;
         validity = TestX509Validity{&notBefore, &notAfter};
 
-        info = LibreSslX509CertInfo{
+        info = TestCertificateInfo{
             &version, &serial, &sigAlg, &issuer, &validity, &subject, &pubkey,
             nullptr, nullptr, &extStack, {},
         };
-        cert = LibreSslX509{&info, &sigAlg, &signature, 1, 1};
+        cert = TestCertificate{&info, &sigAlg, &signature, 1, 1};
     }
 };
 
@@ -401,7 +430,7 @@ void CheckFullRsaAndAttachedPkey() {
     CertificateFixture fixture;
     CaptureBio bio;
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
     Require(printed == ExpectedRsaFull(), "full RSA certificate literal mismatch");
     Require(liveBlocks == 0);
 
@@ -416,7 +445,7 @@ void CheckFullRsaAndAttachedPkey() {
     fixture.pubkey.publicKey = nullptr;
     fixture.pubkey.pkey = &pkey;
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
     Require(printed == ExpectedRsaFull(), "attached EVP_PKEY RSA certificate literal mismatch");
 }
 
@@ -430,7 +459,7 @@ void CheckEcCertificate() {
     fixture.info.extensions = nullptr;
     CaptureBio bio;
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 1);
     const std::string expected =
         "Certificate:\n"
         "    Data:\n"
@@ -466,7 +495,7 @@ void CheckEcCertificate() {
     std::memcpy(fixture.pubKeyData, EcCompressedP256Bytes, sizeof(EcCompressedP256Bytes));
     fixture.pubKeyBits.length = sizeof(EcCompressedP256Bytes);
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
     Require(printed ==
         "        Subject Public Key Info:\n"
         "            Public Key Algorithm: id-ecPublicKey\n"
@@ -481,7 +510,7 @@ void CheckEcCertificate() {
     fixture.pubKeyData[0] = 0x04;
     fixture.pubKeyBits.length = 1;
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
     Require(printed ==
         "        Subject Public Key Info:\n"
         "            Public Key Algorithm: id-ecPublicKey\n"
@@ -491,7 +520,7 @@ void CheckEcCertificate() {
     fixture.pubKeyData[sizeof(EcPubPointBytes) - 1] ^= 1;
     fixture.pubKeyBits.length = sizeof(EcPubPointBytes);
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
     Require(printed ==
         "        Subject Public Key Info:\n"
         "            Public Key Algorithm: id-ecPublicKey\n"
@@ -502,7 +531,7 @@ void CheckEcCertificate() {
     std::memcpy(fixture.pubKeyData, EcSecp224k1PointBytes, sizeof(EcSecp224k1PointBytes));
     fixture.pubKeyBits.length = sizeof(EcSecp224k1PointBytes);
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
     Require(printed.find("Public-Key: (225 bit)\n") != std::string::npos);
     Require(printed.find("ASN1 OID: secp224k1\n") != std::string::npos);
 }
@@ -524,7 +553,7 @@ void CheckDsaSignature() {
         X509FlagNoHeader | X509FlagNoVersion | X509FlagNoSerial | X509FlagNoSigName |
         X509FlagNoIssuer | X509FlagNoValidity | X509FlagNoSubject | X509FlagNoPubkey |
         X509FlagNoExtensions | X509FlagNoAux;
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
     const std::string expectedDsa =
         "    Signature Algorithm: dsaWithSHA1\n"
         "         r:    4660 (0x1234)\n"
@@ -536,7 +565,7 @@ void CheckDsaSignature() {
     std::memcpy(fixture.signatureBytes, badDsaSig, sizeof(badDsaSig));
     fixture.signature.length = sizeof(badDsaSig);
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
     const std::string expectedFallback =
         "    Signature Algorithm: dsaWithSHA1\n"
         "         01:02:03\n";
@@ -547,7 +576,7 @@ void CheckDsaSignature() {
     std::memcpy(fixture.signatureBytes, dsaSigDer, sizeof(dsaSigDer));
     fixture.signature.length = sizeof(dsaSigDer);
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, sigOnly) == 1);
     const std::string expectedDsa256 =
         "    Signature Algorithm: dsa_with_SHA256\n"
         "         r:    4660 (0x1234)\n"
@@ -603,7 +632,7 @@ void CheckFlagsAndNameFormats() {
         Require(pos != std::string::npos);
         expected.erase(pos, std::strlen(entry.omitted));
         printed.clear();
-        Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, entry.flag) == 1);
+        Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, entry.flag) == 1);
         Require(printed == expected, "individual NO_* flag should omit only its section");
     }
 
@@ -612,20 +641,20 @@ void CheckFlagsAndNameFormats() {
         X509FlagNoIssuer | X509FlagNoValidity | X509FlagNoSubject | X509FlagNoPubkey |
         X509FlagNoExtensions | X509FlagNoSigDump | X509FlagNoAux;
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, allOff) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, allOff) == 1);
     Require(printed.empty());
 
     const std::uint64_t issuerSubjectOnly = allOff & ~(X509FlagNoIssuer | X509FlagNoSubject);
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, XnFlagRfc2253, issuerSubjectOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, XnFlagRfc2253, issuerSubjectOnly) == 1);
     Require(printed == "        Issuer: CN=AnyPS5 CA,C=JP\n        Subject: CN=AnyPS5 Server,C=JP\n");
 
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, XnFlagOneline, issuerSubjectOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, XnFlagOneline, issuerSubjectOnly) == 1);
     Require(printed == "        Issuer: C = JP, CN = AnyPS5 CA\n        Subject: C = JP, CN = AnyPS5 Server\n");
 
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, XnFlagMultiline, issuerSubjectOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, XnFlagMultiline, issuerSubjectOnly) == 1);
     const std::string expectedMultiline =
         "        Issuer:\n"
         "            countryName               = JP\n"
@@ -637,11 +666,11 @@ void CheckFlagsAndNameFormats() {
 
     const std::uint64_t extOnly = allOff & ~X509FlagNoExtensions;
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, extOnly | ExtErrorUnknown) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, extOnly | ExtErrorUnknown) == 1);
     Require(printed.find("<Not Supported>") != std::string::npos);
 
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, extOnly | ExtDumpUnknown) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, extOnly | ExtDumpUnknown) == 1);
     Require(printed.find("0000 - 61 62 63 01") != std::string::npos);
 }
 
@@ -659,7 +688,7 @@ void CheckSerialVersionTimeAndUnloadableKey() {
     std::memcpy(fixture.notBeforeBytes, "20261117200104Z", 15);
     fixture.notBefore = Asn1String{15, 24, fixture.notBeforeBytes, 0};
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly) == 1);
     const std::string expected1 =
         "        Version: 1 (0x0)\n"
         "        Serial Number: -2 (-0x2)\n"
@@ -671,14 +700,14 @@ void CheckSerialVersionTimeAndUnloadableKey() {
     fixture.serial = Asn1String{1, 0x102, fixture.serialBytes, 0};
     fixture.serialBytes[0] = 1;
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly | X509FlagNoVersion | X509FlagNoValidity) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly | X509FlagNoVersion | X509FlagNoValidity) == 1);
     Require(printed == "        Serial Number:\n             (Negative)01\n");
 
     const unsigned char msbSerial[8] = {0x80, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07};
     std::memcpy(fixture.serialBytes, msbSerial, 8);
     fixture.serial = Asn1String{8, 2, fixture.serialBytes, 0};
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly | X509FlagNoVersion | X509FlagNoValidity) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly | X509FlagNoVersion | X509FlagNoValidity) == 1);
     Require(printed == "        Serial Number:\n            80:01:02:03:04:05:06:07\n");
 
     fixture.pubKeyData[0] = 0x05;
@@ -687,7 +716,7 @@ void CheckSerialVersionTimeAndUnloadableKey() {
     const std::uint64_t pubOnly = X509FlagNoHeader | X509FlagNoVersion | X509FlagNoSerial |
         X509FlagNoSigName | X509FlagNoIssuer | X509FlagNoValidity | X509FlagNoSubject |
         X509FlagNoExtensions | X509FlagNoSigDump | X509FlagNoAux;
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, pubOnly) == 1);
     Require(printed ==
         "        Subject Public Key Info:\n"
         "            Public Key Algorithm: rsaEncryption\n"
@@ -695,7 +724,7 @@ void CheckSerialVersionTimeAndUnloadableKey() {
 
     fixture.notAfter.length = 2;
     printed.clear();
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly | X509FlagNoVersion | X509FlagNoSerial) == 0);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, verSerValOnly | X509FlagNoVersion | X509FlagNoSerial) == 0);
     Require(printed.find("Bad time value") != std::string::npos);
 }
 
@@ -709,17 +738,17 @@ void CheckErrorsAndGuardPages() {
         X509FlagNoExtensions | X509FlagNoSigDump | X509FlagNoAux;
 
     printed.clear();
-    Require(X509_print_ex_nid_postfix(nullptr, &fixture.cert, X509FlagCompat, X509FlagCompat) == 0);
-    Require(X509_print_ex_nid_postfix(nullptr, &fixture.cert, X509FlagCompat, allSectionsOff) == 0);
-    Require(X509_print_ex_nid_postfix(nullptr, nullptr, X509FlagCompat, X509FlagCompat) == 0);
+    Require(PrintCertificate(nullptr, &fixture.cert, X509FlagCompat, X509FlagCompat) == 0);
+    Require(PrintCertificate(nullptr, &fixture.cert, X509FlagCompat, allSectionsOff) == 0);
+    Require(PrintCertificate(nullptr, nullptr, X509FlagCompat, X509FlagCompat) == 0);
     Require(printed.empty());
 
     writesBeforeFailure = 0;
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 0);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 0);
     Require(printed.empty());
 
     writesBeforeFailure = 12;
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 0);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 0);
     Require(!printed.empty() && printed != ExpectedRsaFull());
     writesBeforeFailure = -1;
 
@@ -727,7 +756,7 @@ void CheckErrorsAndGuardPages() {
     writeCallIndex = 0;
     shortWriteOnCall = 0;
     shortWriteTriggered = false;
-    Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 0);
+    Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, X509FlagCompat) == 0);
     Require(shortWriteTriggered);
     Require(printed == "C");
     shortWriteOnCall = -1;
@@ -738,7 +767,7 @@ void CheckErrorsAndGuardPages() {
         writeCallIndex = 0;
         recordedWriteSizes.clear();
         recordWriteSizes = true;
-        Require(X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, mask) == 1);
+        Require(PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, mask) == 1);
         recordWriteSizes = false;
         const std::vector<int> sizes = recordedWriteSizes;
         Require(!sizes.empty());
@@ -747,7 +776,7 @@ void CheckErrorsAndGuardPages() {
             printed.clear();
             writeCallIndex = 0;
             failOnlyCall = static_cast<int>(idx);
-            const int res = X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, mask);
+            const int res = PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, mask);
             failOnlyCall = -1;
             Require(writeCallIndex == static_cast<int>(idx) + 1);
             Require(res == 0);
@@ -761,7 +790,7 @@ void CheckErrorsAndGuardPages() {
             writeCallIndex = 0;
             shortWriteOnCall = static_cast<int>(idx);
             shortWriteTriggered = false;
-            const int res = X509_print_ex_nid_postfix(&bio.bio, &fixture.cert, X509FlagCompat, mask);
+            const int res = PrintCertificate(&bio.bio, &fixture.cert, X509FlagCompat, mask);
             shortWriteOnCall = -1;
             const bool triggered = shortWriteTriggered;
             shortWriteTriggered = false;
@@ -788,36 +817,36 @@ void CheckErrorsAndGuardPages() {
         bad.curveObj.nid = 0;
         bad.curveObj.length = 8;
         bad.curveObj.data = nullptr;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null OID data");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null OID data");
     }
 
-    RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, nullptr, X509FlagCompat, X509FlagCompat); }, "null cert");
+    RequireThrows([&] { PrintCertificate(&bio.bio, nullptr, X509FlagCompat, X509FlagCompat); }, "null cert");
 
     {
         CertificateFixture bad;
         bad.cert.certificateInfo = nullptr;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null info");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null info");
     }
     {
         CertificateFixture bad;
         bad.info.serialNumber = nullptr;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null serial");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null serial");
     }
     {
         CertificateFixture bad;
         bad.info.validity = nullptr;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null validity");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null validity");
     }
     {
         CertificateFixture bad;
         bad.info.key = nullptr;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null pubkey");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "null pubkey");
     }
     {
         CertificateFixture bad;
         std::memcpy(bad.sigAlgOid, OidRsaSsaPss, sizeof(OidRsaSsaPss));
         bad.sigAlgObj.length = sizeof(OidRsaSsaPss);
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "RSA-PSS");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "RSA-PSS");
     }
 
 #ifdef _WIN32
@@ -832,17 +861,17 @@ void CheckErrorsAndGuardPages() {
 #endif
 
     errno = 33;
-    Require(X509_print_ex_nid_postfix(nullptr, static_cast<const LibreSslX509*>(guardPage), X509FlagCompat, X509FlagCompat) == 0);
+    Require(PrintCertificate(nullptr, static_cast<const LibreSslX509*>(guardPage), X509FlagCompat, X509FlagCompat) == 0);
     Require(errno == 33, "errno preserved on null BIO with unmapped cert");
     {
         CertificateFixture badSerial;
         badSerial.info.serialNumber = guardPage;
-        Require(X509_print_ex_nid_postfix(nullptr, &badSerial.cert, X509FlagCompat, X509FlagNoHeader | X509FlagNoVersion) == 0);
+        Require(PrintCertificate(nullptr, &badSerial.cert, X509FlagCompat, X509FlagNoHeader | X509FlagNoVersion) == 0);
     }
 
     errno = 42;
     RequireThrows([&] {
-        X509_print_ex_nid_postfix(&bio.bio, static_cast<const LibreSslX509*>(guardPage), X509FlagCompat, X509FlagCompat);
+        PrintCertificate(&bio.bio, static_cast<const LibreSslX509*>(guardPage), X509FlagCompat, X509FlagCompat);
     }, "unmapped cert");
     Require(errno == 42, "errno preserved on guard page cert");
 
@@ -850,33 +879,33 @@ void CheckErrorsAndGuardPages() {
         CertificateFixture bad;
         bad.info.issuer = guardPage;
         errno = 77;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped issuer");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped issuer");
         Require(errno == 77, "errno preserved on guard page issuer");
     }
     {
         CertificateFixture bad;
         bad.pubkey.publicKey = static_cast<const Asn1String*>(guardPage);
         errno = 99;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped spk");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "unmapped spk");
         Require(errno == 99, "errno preserved on guard page publicKey");
     }
     {
         CertificateFixture bad;
         bad.subjectStack.num = 3;
         bad.subjectStack.numAlloc = 2;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "name num > numAlloc");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "name num > numAlloc");
         bad.subjectStack.num = -1;
         bad.subjectStack.numAlloc = 2;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "negative name num");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "negative name num");
     }
     {
         CertificateFixture bad;
         bad.extStack.num = 3;
         bad.extStack.numAlloc = 2;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "ext num > numAlloc");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "ext num > numAlloc");
         bad.extStack.num = -1;
         bad.extStack.numAlloc = 2;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "negative ext num");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "negative ext num");
     }
     {
         CertificateFixture bad;
@@ -890,16 +919,16 @@ void CheckErrorsAndGuardPages() {
         TestEvpPkey pkey{6, 6, 1, 0, nullptr, nullptr, &rsa, 1, 0, nullptr};
         bad.pubkey.publicKey = nullptr;
         bad.pubkey.pkey = &pkey;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "bn top > dmax");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "bn top > dmax");
         nBn.top = -1;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "negative bn top");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "negative bn top");
     }
     {
         CertificateFixture bad;
         bad.extStack.num = 2;
         bad.extStack.numAlloc = 2;
         bad.extStack.data = reinterpret_cast<char**>(std::numeric_limits<std::uintptr_t>::max() - 4);
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "ext address wrap");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "ext address wrap");
     }
     {
         CertificateFixture bad;
@@ -907,7 +936,7 @@ void CheckErrorsAndGuardPages() {
         bad.subjectStack.numAlloc = std::numeric_limits<int>::max();
         bad.subjectStack.data = static_cast<char**>(guardPage);
         errno = 51;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "huge name stack guard");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "huge name stack guard");
         Require(errno == 51, "errno preserved on huge name stack guard");
     }
     {
@@ -916,7 +945,7 @@ void CheckErrorsAndGuardPages() {
         bad.extStack.numAlloc = std::numeric_limits<int>::max();
         bad.extStack.data = static_cast<char**>(guardPage);
         errno = 52;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "huge ext stack guard");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "huge ext stack guard");
         Require(errno == 52, "errno preserved on huge ext stack guard");
     }
     {
@@ -931,8 +960,36 @@ void CheckErrorsAndGuardPages() {
         bad.pubkey.publicKey = nullptr;
         bad.pubkey.pkey = &pkey;
         errno = 53;
-        RequireThrows([&] { X509_print_ex_nid_postfix(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "huge bn guard");
+        RequireThrows([&] { PrintCertificate(&bio.bio, &bad.cert, X509FlagCompat, X509FlagCompat); }, "huge bn guard");
         Require(errno == 53, "errno preserved on huge bn guard");
+    }
+    {
+#ifdef _WIN32
+        const std::size_t pageBytes = 4096;
+        auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageBytes * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        Require(pages != nullptr);
+        DWORD previous{};
+        Require(VirtualProtect(pages + pageBytes, pageBytes, PAGE_NOACCESS, &previous) != 0);
+#else
+        const auto pageBytes = static_cast<std::size_t>(pageSize);
+        auto* pages = static_cast<unsigned char*>(mmap(nullptr, pageBytes * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        Require(pages != MAP_FAILED);
+        Require(mprotect(pages + pageBytes, pageBytes, PROT_NONE) == 0);
+#endif
+        for (const std::size_t prefixBytes : {std::size_t{24}, sizeof(TestCertificate)}) {
+            auto* prefix = pages + pageBytes - prefixBytes;
+            std::memcpy(prefix, &fixture.cert, prefixBytes);
+            printed.clear();
+            errno = 53;
+            Require(PrintCertificate(&bio.bio, prefix, X509FlagCompat, X509FlagCompat) == 1);
+            Require(printed == ExpectedRsaFull(), "certificate prefix beside guard page");
+            Require(errno == 53, "errno preserved for certificate prefix");
+        }
+#ifdef _WIN32
+        Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(pages, pageBytes * 2) == 0);
+#endif
     }
     freeGuard();
 }
