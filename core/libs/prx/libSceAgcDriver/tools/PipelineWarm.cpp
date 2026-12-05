@@ -222,6 +222,20 @@ std::string Quote(const std::string& text) {
     return result + "\"";
 }
 
+bool SameCacheDirectory(const std::filesystem::path& left, const std::filesystem::path& right) {
+    std::error_code error;
+    if (std::filesystem::equivalent(left, right, error)) return true;
+    const auto resolvedLeft = std::filesystem::weakly_canonical(left, error);
+    if (error) return false;
+    const auto resolvedRight = std::filesystem::weakly_canonical(right, error);
+    return !error && resolvedLeft == resolvedRight;
+}
+
+bool LaunchDisables(const char* name) {
+    const auto* value = std::getenv(name);
+    return value != nullptr && std::string_view(value) != "0";
+}
+
 int Run(const Options& options) {
     const auto key = ShaderRecompiler::ShaderDiskCache::SourceVersion();
     if (options.key && *options.key != key) {
@@ -345,6 +359,18 @@ int main(int argc, char** argv) {
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs, 6 deferred inputs.\n";
             return Done;
+        }
+        if (options.inputs || options.retranslateFrom) {
+            const auto* launchRoot = std::getenv("ANYPS5_SHADER_CACHE_DIR");
+            if (launchRoot != nullptr && *launchRoot != '\0' && !SameCacheDirectory(launchRoot, options.cacheRoot)) {
+                std::fputs("pipeline warm: ANYPS5_SHADER_CACHE_DIR and --cache-root resolve to different directories\n", stderr);
+                return Failed;
+            }
+            if (LaunchDisables("ANYPS5_NO_SHADER_CACHE") || LaunchDisables("APS5_NO_PIPELINE_JOURNAL") ||
+                LaunchDisables("APS5_NO_PIPELINE_CACHE") || AgcDriver::Graphics::PipelineSwitch("APS5_PIPELINE_JOURNAL_THREADS", 1u) == 0) {
+                std::fputs("pipeline warm: the launch settings disable the shader cache, the pipeline cache, or journal replay\n", stderr);
+                return Uncovered;
+            }
         }
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", options.cacheRoot.string(), false);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0", false);
