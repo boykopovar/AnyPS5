@@ -44,6 +44,24 @@ bool Throws(Call call) {
     return false;
 }
 
+const char* FindFtAlias(const unsigned char* table, const char* name) {
+    std::uint16_t magic = 0;
+    std::memcpy(&magic, table, sizeof(magic));
+    if (magic != 0x1fa0) return nullptr;
+    std::uint32_t count = 0;
+    std::memcpy(&count, table + 4, sizeof(count));
+    std::uint64_t top = 0;
+    std::memcpy(&top, table + 8, sizeof(top));
+    for (std::uint32_t index = 0; index != count; ++index) {
+        std::uint64_t aliasAddress = 0;
+        std::uint64_t pathAddress = 0;
+        std::memcpy(&aliasAddress, reinterpret_cast<const unsigned char*>(top) + static_cast<std::uint64_t>(index) * 16, sizeof(aliasAddress));
+        std::memcpy(&pathAddress, reinterpret_cast<const unsigned char*>(top) + static_cast<std::uint64_t>(index) * 16 + 8, sizeof(pathAddress));
+        if (std::strcmp(reinterpret_cast<const char*>(aliasAddress), name) == 0) return reinterpret_cast<const char*>(pathAddress);
+    }
+    return nullptr;
+}
+
 }
 
 int main() {
@@ -102,6 +120,10 @@ int main() {
     Require(sceFontFtInitAliases(&handle) == 0 && handle);
     Require(sceFontFtSetAliasFont("m2", 0x18070043u) == 0);
     Require(std::memcmp(table + 0x23, "/:dev_font:/SST-EU-ROMAN-L.OTF", 30) == 0 && Count(table) == 1);
+    Require(std::strcmp(FindFtAlias(table, "m2"), "/:dev_font:/SST-EU-ROMAN-L.OTF") == 0);
+    Require(FindFtAlias(table, "nope") == nullptr);
+    Require(sceFontFtSetAliasPath("m2", "/late.ttf") == 0);
+    Require(std::strcmp(FindFtAlias(table, "m2"), "/late.ttf") == 0 && Count(table) == 2);
     Require(sceFontFtTermAliases(&handle) == 0 && !handle);
     std::puts("GuestFontFtAliases passed");
     return 0;
