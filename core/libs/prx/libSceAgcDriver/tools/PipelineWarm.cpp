@@ -336,7 +336,7 @@ int Run(const Options& options) {
         std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
         if (samplingFailed) return Failed;
-        if (stopped) return Memory;
+        if (stopped || retranslated.memoryRefused) return Memory;
         if (retranslated.priorLosses != 0) {
             std::fprintf(stderr, "[pipeline-retranslate] preserved %zu prior input losses\n", retranslated.priorLosses);
         }
@@ -374,7 +374,7 @@ int main(int argc, char** argv) {
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs, 6 deferred inputs.\n";
             return Done;
         }
-        if (options.inputs || options.retranslateFrom) {
+        if (!options.dryRun) {
             const auto* launchRoot = std::getenv("ANYPS5_SHADER_CACHE_DIR");
             if (launchRoot != nullptr && *launchRoot != '\0' && !SameCacheDirectory(launchRoot, options.cacheRoot)) {
                 std::fputs("pipeline warm: ANYPS5_SHADER_CACHE_DIR and --cache-root resolve to different directories\n", stderr);
