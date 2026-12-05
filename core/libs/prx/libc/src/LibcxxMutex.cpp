@@ -29,15 +29,8 @@ struct SavedErrno {
 };
 
 PthreadMutex* CheckedMutex(PthreadMutex* self, const char* function) {
-    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0)
-        throw std::invalid_argument(std::string(function) + ": invalid recursive mutex address");
-    bool writable = false;
-    {
-        SavedErrno savedErrno;
-        const GuestArena::HostWrite write(self, sizeof(PthreadMutex));
-        writable = write.Open() && GuestWritable_nid_no_patch(self, sizeof(PthreadMutex));
-    }
-    if (!writable)
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0 ||
+        !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
         throw std::invalid_argument(std::string(function) + ": invalid recursive mutex address");
     return self;
 }
@@ -56,7 +49,12 @@ void RegisterLibcxxMutexForwards_nid_no_patch(const LibcxxMutexForwards_nid_no_p
 
 void APS5_VABI _ZNSt3__115recursive_mutexC1Ev_nid_postfix(PthreadMutex* self) {
     auto& kernel = Kernel(__func__);
-    CheckedMutex(self, __func__);
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0)
+        throw std::invalid_argument(std::string(__func__) + ": invalid recursive mutex address");
+    SavedErrno savedErrno;
+    const GuestArena::HostWrite write(self, sizeof(PthreadMutex));
+    if (!write.Open() || !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
+        throw std::invalid_argument(std::string(__func__) + ": invalid recursive mutex address");
     PthreadMutexattr attr = nullptr;
     CheckError(kernel.mutexAttrInit(&attr), __func__);
     const int typeError = kernel.mutexAttrSettype(&attr, 2);
@@ -75,7 +73,13 @@ void APS5_VABI _ZNSt3__115recursive_mutexC1Ev_nid_postfix(PthreadMutex* self) {
 
 void APS5_VABI _ZNSt3__115recursive_mutexD1Ev_nid_postfix(PthreadMutex* self) {
     auto& kernel = Kernel(__func__);
-    static_cast<void>(kernel.mutexDestroy(CheckedMutex(self, __func__)));
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0)
+        throw std::invalid_argument(std::string(__func__) + ": invalid recursive mutex address");
+    SavedErrno savedErrno;
+    const GuestArena::HostWrite write(self, sizeof(PthreadMutex));
+    if (!write.Open() || !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
+        throw std::invalid_argument(std::string(__func__) + ": invalid recursive mutex address");
+    static_cast<void>(kernel.mutexDestroy(self));
 }
 
 void APS5_VABI _ZNSt3__115recursive_mutex4lockEv_nid_postfix(PthreadMutex* self) {
