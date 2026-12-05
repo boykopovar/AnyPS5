@@ -19,6 +19,8 @@
 
 namespace AgcDriver::Graphics {
 
+std::uint64_t GuestAliasSerial();
+
 void ShutdownGuestBufferWorkers();
 
 struct GuestMemorySnapshot {

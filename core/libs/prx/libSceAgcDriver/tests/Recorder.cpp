@@ -5088,13 +5088,16 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
     const auto element = address + 4096;
     constexpr std::size_t elementBytes = 1u << 20u;
     std::vector<std::unique_ptr<GuestBufferMemory>> kept;
-    const auto useAt = [&](Recorder& target, std::uint64_t at, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach, Buffer* readback = nullptr) {
+    const bool trackReads = Recorder::ReadTracking();
+    if (!trackReads) std::cout << "carried shadow pending-read checks disabled\n";
+    const auto useAt = [&](Recorder& target, std::uint64_t at, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach, const std::shared_ptr<Buffer>& readback = {}) {
         auto& memory = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
         memory.AllowDeviceStaging();
         memory.AddWritable(at, elementBytes, false, true);
         memory.Upload(false);
         Require(memory.InPlaceReads().empty(), "a read and written 1 MiB element was bound in place");
         if (readback != nullptr) {
+            target.Keep(readback);
             std::uint32_t adjustment = 0;
             const auto view = memory.Descriptor(at, elementBytes, adjustment);
             const auto commands = target.Commands();
@@ -5110,6 +5113,17 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
         memory.NoteCarriedShadows(target, reach);
     };
     const auto use = [&](Recorder& target, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) { useAt(target, element, reach); };
+    [[maybe_unused]] const auto writeWhite = [&](const std::shared_ptr<StorageTexture>& image) {
+        image->Refresh();
+        const auto commands = recorder.Commands();
+        recorder.Keep(image);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        const VkClearColorValue value{{1.0f, 1.0f, 1.0f, 1.0f}};
+        const VkImageSubresourceRange range{VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+        context.Function<PFN_vkCmdClearColorImage>("vkCmdClearColorImage")(commands, image->Image(), VK_IMAGE_LAYOUT_GENERAL, &value, 1, &range);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
+        image->MarkDirty();
+    };
     const auto carriedAfter = [&](const std::function<void()>& between) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
         use(recorder);
@@ -5209,7 +5223,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 control.AllowDeviceStaging();
                 control.AddReadable(readAt, 64);
                 control.Upload(false);
-                Require(!recorder.PendingReadOverlaps(readAt, 64), "a misaligned read-only copy-in with no pending writer was not snapshotted on the CPU");
+                if (trackReads) Require(!recorder.PendingReadOverlaps(readAt, 64), "a misaligned read-only copy-in with no pending writer was not snapshotted on the CPU");
                 recorder.Sync();
                 kept.clear();
                 if (misaligned) {
@@ -5218,7 +5232,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                     reader.AllowDeviceStaging();
                     reader.AddReadable(readAt, 64);
                     reader.Upload(false);
-                    Require(recorder.PendingReadOverlaps(readAt, 64), "a read-only copy-in was snapshotted on the CPU while a GPU write through another guest view of its range was pending");
+                    if (trackReads) Require(recorder.PendingReadOverlaps(readAt, 64), "a read-only copy-in was snapshotted on the CPU while a GPU write through another guest view of its range was pending");
                     recorder.Sync();
                     kept.clear();
                 }
@@ -5226,7 +5240,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 written.AllowDeviceStaging();
                 written.AddWritable(element, elementBytes, false, true);
                 written.Upload(false);
-                Require(recorder.PendingReadOverlaps(viewAddress + 8192, 4096), "a written staged copy-in did not note its import read over another guest view of its range");
+                if (trackReads) Require(recorder.PendingReadOverlaps(viewAddress + 8192, 4096), "a written staged copy-in did not note its import read over another guest view of its range");
                 written.RecordCopyBacks(recorder);
                 recorder.NotePendingWrites(written.Writes());
                 written.MarkDirectWrites();
@@ -5239,7 +5253,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                     behind.AllowDeviceStaging();
                     behind.AddReadable(readAt, 64);
                     behind.Upload(false);
-                    Require(recorder.PendingReadOverlaps(viewAddress + 4, 64), "a copy-in behind a pending writer at its own range did not note its import read over another guest view of its range");
+                    if (trackReads) Require(recorder.PendingReadOverlaps(viewAddress + 4, 64), "a copy-in behind a pending writer at its own range did not note its import read over another guest view of its range");
                     recorder.Sync();
                     kept.clear();
                 }
@@ -5291,7 +5305,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                         }
                     }
                 } release{aliases};
-                for (std::size_t index = 0; index != 32u; ++index) {
+                for (std::size_t index = 0; index != 33u; ++index) {
                     auto* alias = AllocateWatched(elementBytes, 65536);
                     Require(alias != nullptr, "could not allocate a view for the capped alias listing");
                     aliases.push_back(alias);
@@ -5301,43 +5315,63 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 std::size_t count = 0;
                 std::uint64_t stamp = 0;
                 Require(!GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(element, elementBytes, ranges.data(), ranges.size() / 2, &count, &stamp), "the alias fixture did not exceed the view limit");
-                GuestAllocations::Mutation().Add(aliases.back(), elementBytes, true, true, true);
+                Require(count == ranges.size() / 2u, "the capped alias listing did not fill its prefix");
+                const auto outside = std::find_if(aliases.begin(), aliases.end(), [&](void* alias) {
+                    const auto begin = reinterpret_cast<std::uintptr_t>(alias);
+                    for (std::size_t i = 0; i < count; ++i) {
+                        if (ranges[2u * i] < begin + elementBytes && begin < ranges[2u * i + 1u]) return false;
+                    }
+                    return true;
+                });
+                Require(outside != aliases.end(), "the capped alias listing omitted no test peer");
+                auto* peer = *outside;
+                GuestAllocations::Mutation().Add(peer, elementBytes, true, true, true);
                 struct RemoveAliasAllocation {
                     void* address;
                     ~RemoveAliasAllocation() { GuestAllocations::Mutation().Remove(address); }
-                } removeAllocation{aliases.back()};
+                } removeAllocation{peer};
                 auto surface = GuestTextureResource{};
-                surface.baseAddress = reinterpret_cast<std::uintptr_t>(aliases.back()) + 8192u;
-                surface.width = 32;
-                surface.height = 32;
+                surface.baseAddress = reinterpret_cast<std::uintptr_t>(peer) + 8192u;
+                surface.width = 64;
+                surface.height = 16;
                 surface.mipCount = 1;
                 surface.dimension = TextureDimension::k2D;
                 surface.tileMode = TextureTileMode::kLinear;
                 surface.format = 56;
+                surface.dstSelX = 4;
+                surface.dstSelY = 5;
+                surface.dstSelZ = 6;
+                surface.dstSelW = 7;
                 TextureDetiler detiler(context);
                 auto image = StorageTexture::Create(context, detiler, surface, 0);
-                image->Refresh();
-                image->MarkDirty();
+                auto* backing = reinterpret_cast<std::uint8_t*>(surface.baseAddress);
+                std::memset(backing, 0x29, image->GuestBytes());
+                writeWhite(image);
                 Require(StorageTexture::FindPending(surface.baseAddress, image->GuestBytes()) == image, "the capped alias fixture has no pending storage result");
                 auto& staged = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
                 staged.AllowDeviceStaging();
                 staged.AddWritable(element, elementBytes, false, true);
                 staged.Upload(false);
                 Require(StorageTexture::FindPending(surface.baseAddress, image->GuestBytes()) == nullptr, "staging skipped the pending storage result of an unlisted alias");
-                Require(recorder.PendingReadOverlaps(reinterpret_cast<std::uintptr_t>(aliases.back()) + 1024u, 4), "the capped listing left a possible alias without pending-read protection");
+                if (trackReads) Require(recorder.PendingReadOverlaps(reinterpret_cast<std::uintptr_t>(peer) + 1024u, 4), "the capped listing left a possible alias without pending-read protection");
                 recorder.Sync();
+                Require(std::all_of(backing, backing + image->GuestBytes(), [](auto byte) { return byte == 0xff; }), "staging did not publish the pending bytes of the omitted peer");
                 kept.clear();
             }
             {
-                AgcDriver::GuestMemory::Unwatch(viewAddress, elementBytes);
-                std::array<std::uintptr_t, 64> ranges{};
-                std::size_t count = 0;
-                for (const auto address : {element, viewAddress}) {
-                    Require(!GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(address, elementBytes, ranges.data(), ranges.size() / 2u, &count, nullptr) && count != 0,
-                        "the listing did not report a mapped but unwatched peer as incomplete");
-                }
-                Require(!carriedAfter([&] { recorder.NotePendingWrite(viewAddress + 8192u, 4096u); }),
-                    "a fresh carry survived a pending write through a mapped but unwatched peer");
+                Require(!carriedAfter([&] {
+                    const auto before = GuestBufferMemory::CarriedShadowCopies();
+                    use(recorder);
+                    Require(GuestBufferMemory::CarriedShadowCopies() == before + 1, "the unwatch fixture did not establish a carry");
+                    AgcDriver::GuestMemory::Unwatch(viewAddress, elementBytes);
+                    std::array<std::uintptr_t, 64> ranges{};
+                    std::size_t count = 0;
+                    for (const auto address : {element, viewAddress}) {
+                        Require(!GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(address, elementBytes, ranges.data(), ranges.size() / 2u, &count, nullptr) && count != 0,
+                            "the listing did not report a mapped but unwatched peer as incomplete");
+                    }
+                    recorder.NotePendingWrite(viewAddress + 8192u, 4096u);
+                }), "a carry survived a pending write through a mapped but unwatched peer");
             }
 #endif
             std::cout << "carried shadows over linked guest views: checked\n";
@@ -5452,13 +5486,40 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
             recorder.NotePendingWrite(secondElement + 8192, 4096);
             const auto beforeShared = GuestBufferMemory::CarriedShadowCopies();
-            Buffer readback(context, 4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
-            useAt(recorder, firstElement, {}, &readback);
+            auto readback = std::make_shared<Buffer>(context, 4096, VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            useAt(recorder, firstElement, {}, readback);
             Require(GuestBufferMemory::CarriedShadowCopies() == beforeShared, "a staged region whose second shared guest view a GPU write reached since its last use was copied in from that use's device shadow");
             recorder.Sync();
-            readback.Invalidate();
-            Require(std::ranges::all_of(readback.Bytes(), [](std::byte value) { return value == std::byte{0x44}; }), "staging did not read the GPU write through the second shared guest view");
+            readback->Invalidate();
+            Require(std::ranges::all_of(readback->Bytes(), [](std::byte value) { return value == std::byte{0x44}; }), "staging did not read the GPU write through the second shared guest view");
             kept.clear();
+            GuestBufferMemory cached(context);
+            cached.AllowDeviceStaging();
+            cached.AddWritable(firstElement, elementBytes, false, true);
+            cached.Upload(false);
+            cached.RecordCopyBacks(recorder);
+            recorder.Sync();
+            GuestTextureResource surface{};
+            surface.baseAddress = secondElement + 8192u;
+            surface.width = 64;
+            surface.height = 16;
+            surface.mipCount = 1;
+            surface.dimension = TextureDimension::k2D;
+            surface.tileMode = TextureTileMode::kLinear;
+            surface.format = 56;
+            surface.dstSelX = 4;
+            surface.dstSelY = 5;
+            surface.dstSelZ = 6;
+            surface.dstSelW = 7;
+            TextureDetiler detiler(context);
+            auto image = StorageTexture::Create(context, detiler, surface, 0);
+            writeWhite(image);
+            Require(StorageTexture::FindPending(surface.baseAddress, image->GuestBytes()) == image, "the cached alias fixture has no pending storage result");
+            cached.RecordStagingCopies(recorder);
+            Require(StorageTexture::FindPending(surface.baseAddress, image->GuestBytes()) == nullptr, "cached staging skipped the pending storage result of its alias");
+            recorder.Sync();
+            const auto* backing = reinterpret_cast<const std::uint8_t*>(surface.baseAddress);
+            Require(std::all_of(backing, backing + image->GuestBytes(), [](auto byte) { return byte == 0xff; }), "cached staging did not publish the alias's pending storage bytes");
             AgcDriver::GuestMemory::BumpCollectEpoch();
             useAt(recorder, firstElement, {});
             useAt(recorder, firstElement, {});
@@ -5468,6 +5529,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
             auto* temporary =static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(sharedBytes, 65536));
             Require(temporary != nullptr, "cannot allocate the temporary shared guest view");
             GuestArena::GuestArenaMap_nid_postfix(temporary, sharedBytes, section, 0, PAGE_READWRITE);
+            if (trackReads) Require(recorder.PendingReadOverlaps(reinterpret_cast<std::uintptr_t>(temporary) + 65536 + 8192, 4096), "a view mapped after copy-in lacked pending-read protection");
             recorder.NotePendingWrite(reinterpret_cast<std::uint64_t>(temporary) + 65536 + 8192, 4096);
             GuestArena::GuestArenaReset_nid_postfix(temporary, sharedBytes);
             GuestArena::GuestArenaRelease_nid_postfix(temporary, sharedBytes);
