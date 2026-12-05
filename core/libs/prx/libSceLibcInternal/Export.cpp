@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -455,7 +456,7 @@ struct GentimeText {
 GentimeText GentimeField(const char* guest, int index, const char* function = "_Gentime") {
     std::string copy;
     if (CopyGuestString_nid_no_patch(guest, 0x10000, copy) != 0) throw std::invalid_argument(std::string(function) + ": an unreadable time information string");
-    if (copy.empty() || index < 0) return {guest + copy.size(), 0};
+    if (copy.empty()) return {guest, 0};
     const char separator = copy[0];
     std::size_t start = 1;
     for (; index > 0; --index) {
@@ -1026,7 +1027,7 @@ int APS5_VABI _Getstr_nid_postfix() {
 
 const char* APS5_VABI _Gettime_nid_postfix(const char* s, int n, int* len) {
     const int savedErrno = errno;
-    const GentimeText field = s == nullptr ? GentimeText{"", 0} : GentimeField(s, n, "_Gettime");
+    const GentimeText field = s == nullptr ? GentimeText{"", 0} : GentimeField(s, n < 0 ? std::numeric_limits<int>::max() : n, "_Gettime");
     const bool stored = len == nullptr || GuestCopyOut_nid_no_patch(len, &field.length, sizeof(field.length));
     errno = savedErrno;
     if (!stored) throw std::invalid_argument("_Gettime: an unwritable length");
