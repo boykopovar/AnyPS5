@@ -405,6 +405,84 @@ class ConflictTests(unittest.TestCase):
                 os.chdir(previous)
 
 
+    def test_uncomparable_pull_request_ignores_a_function_from_another_file(self):
+        previous = os.getcwd()
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            os.chdir(root)
+            try:
+                def git(*args):
+                    return subprocess.run(
+                        ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com", *args],
+                        capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
+
+                library = root / "core/libs/prx/libExample"
+                library.mkdir(parents=True)
+                shared = library / "Shared.cpp"
+                first = library / "A.cpp"
+                second = library / "B.cpp"
+                shared.write_text("""int shared_value(int value) {
+    return value;
+}
+""", encoding="utf-8")
+                first.write_text("""int helper(int value) {
+    return value;
+}
+""", encoding="utf-8")
+                second.write_text("""int helper(int value) {
+    return value + 1;
+}
+""", encoding="utf-8")
+                git("init", "-q")
+                git("add", ".")
+                git("commit", "-qm", "test: base")
+                base = git("rev-parse", "HEAD")
+
+                def edit(name, parent, files):
+                    git("checkout", "-qb", name, parent)
+                    for path, text in files.items():
+                        path.write_text(text, encoding="utf-8")
+                    git("add", ".")
+                    git("commit", "-qm", f"test: {name}")
+                    return git("rev-parse", "HEAD")
+
+                older = edit("older", base, {
+                    shared: """int shared_value(int value) {
+    return value + 1;
+}
+""",
+                    first: """int helper(int value) {
+    return value + 2;
+}
+"""})
+                main = edit("updated", base, {
+                    shared: """int shared_value(int value) {
+    return value + 2;
+}
+"""})
+                branch = edit("branch", main, {
+                    shared: """int shared_value(int value) {
+    return value + 3;
+}
+""",
+                    second: """int helper(int value) {
+    return value + 3;
+}
+"""})
+                git("update-ref", "refs/pr/base", main)
+                prs = {1: {"ref": older, "author": "older-author", "depends": set()},
+                       0: {"ref": branch, "author": None, "depends": set()}}
+                for pr in prs.values():
+                    pr_overlap.scan(pr)
+                found = pr_overlap.overlaps(prs, 0, 1)
+                self.assertIsNone(prs[1]["tree"])
+                self.assertEqual(found["uncompared"], {"core/libs/prx/libExample/Shared.cpp"})
+                self.assertEqual(found["uncompared_functions"], {"shared_value"})
+                self.assertNotIn("helper", found["uncompared_functions"])
+            finally:
+                os.chdir(previous)
+
+
 class UnicodePathTests(unittest.TestCase):
     @unittest.skipIf(os.name == "nt", "POSIX filenames containing control characters")
     def test_control_characters_keep_exact_paths_in_scans_and_conflicts(self):
@@ -760,6 +838,24 @@ class HelperPathTests(unittest.TestCase):
         diff = ("@@ -5 +5 @@ static_assert(sizeof(KernelTimespec) == 16);\n"
                 "@@ -7 +7 @@ static_assert(sizeof(SceRtcTick) == 8);\n")
         self.assertEqual(pr_overlap.diff_functions(diff), set())
+
+    def test_diff_file_functions_keeps_the_file_each_hunk_belongs_to(self):
+        diff = """diff --git a/core/libs/prx/libExample/A.cpp b/core/libs/prx/libExample/A.cpp
+--- a/core/libs/prx/libExample/A.cpp
++++ b/core/libs/prx/libExample/A.cpp
+@@ -2 +2 @@ int helper(int value) {
+-    return value + 1;
++    return value + 2;
+diff --git a/core/libs/prx/libExample/B.cpp b/core/libs/prx/libExample/B.cpp
+--- a/core/libs/prx/libExample/B.cpp
++++ b/core/libs/prx/libExample/B.cpp
+@@ -2 +2 @@ int other(int value) {
+-    return value + 1;
++    return value + 2;
+"""
+        self.assertEqual(pr_overlap.diff_file_functions(diff), {
+            "core/libs/prx/libExample/A.cpp": {"helper"},
+            "core/libs/prx/libExample/B.cpp": {"other"}})
 
     def test_depends_on_reads_plain_and_linked_pull_request_numbers(self):
         self.assertEqual(pr_overlap.depends_on("- [ ] Depends on: #12, #34"), {12, 34})

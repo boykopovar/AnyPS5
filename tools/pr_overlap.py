@@ -431,13 +431,29 @@ def exports(diff, prefix="+"):
     return found
 
 
-def diff_functions(diff):
-    found = set()
-    for context in HUNK_CONTEXT.findall(diff):
-        name = next((name for name in CALL.findall(context) if name not in NOT_A_FUNCTION), None)
-        if name is not None:
-            found.add(name)
+def diff_file_functions(diff):
+    found = {}
+    path = None
+    for line in diff.split("\n"):
+        line = line.removesuffix("\r")
+        if line.startswith("diff --git "):
+            path = None
+        elif line.startswith(("--- ", "+++ ")):
+            candidate = unquote_path(line[4:])
+            if candidate != "/dev/null":
+                path = candidate[2:] if candidate.startswith(("a/", "b/")) else candidate
+        elif line.startswith("@@"):
+            context = HUNK_CONTEXT.match(line)
+            if context is None:
+                continue
+            name = next((name for name in CALL.findall(context.group(1)) if name not in NOT_A_FUNCTION), None)
+            if name is not None:
+                found.setdefault(path, set()).add(name)
     return found
+
+
+def diff_functions(diff):
+    return {name for names in diff_file_functions(diff).values() for name in names}
 
 
 def unquote_path(path):
@@ -642,7 +658,8 @@ def scan(pr):
             pr["added"].add(path)
     diff, identity_diff = export_diffs(old, new)
     pr["exports"] = exports(diff)
-    pr["functions"] = diff_functions(diff)
+    pr["file_functions"] = diff_file_functions(diff)
+    pr["functions"] = {name for names in pr["file_functions"].values() for name in names}
     pr["added_exports"] = source_changed_exports(identity_diff, "+")
     pr["removed_exports"] = source_changed_exports(identity_diff, "-")
 
@@ -749,7 +766,10 @@ def overlaps(prs, a, b):
             uncompared = pa.get("files", set()) & pb.get("files", set())
             if uncompared:
                 found["uncompared"] = uncompared
-                shared_functions = pa.get("functions", set()) & pb.get("functions", set())
+                shared_functions = set()
+                for path in uncompared:
+                    shared_functions.update(
+                        pa.get("file_functions", {}).get(path, set()) & pb.get("file_functions", {}).get(path, set()))
                 if shared_functions:
                     found["uncompared_functions"] = shared_functions
     return found if any(found.values()) else None
