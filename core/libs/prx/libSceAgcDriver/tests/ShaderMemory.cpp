@@ -7226,7 +7226,7 @@ void verifyBindlessHeapLowering() {
     require(bindless.result->bindlessTables.size() == 1u, "bindless heap lowering: expected 1 bindless table registration");
     const auto& reg = bindless.result->bindlessTables[0];
     require(reg.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && reg.records == 4u && reg.stride == 32u, "bindless heap lowering: bindless table registration base, records or stride is wrong");
-    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses[0].interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
+    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses.Values().front().interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
 
     const auto disabledRequest = TableRequest(TableWholeCode, userData);
     const auto disabled = CompileTable(disabledRequest);
