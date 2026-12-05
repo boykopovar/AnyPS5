@@ -262,6 +262,8 @@ struct Scan {
     std::uint64_t validBytes = 0;
 };
 
+constexpr std::uint64_t MaxEncodedRecordBytes = std::uint64_t{128} << 20u;
+
 Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::function<void(const ScannedRecord&)>& visit) {
     Scan scan;
     std::error_code error;
@@ -296,6 +298,7 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         RecordHeader record{};
         in.read(reinterpret_cast<char*>(&record), sizeof(record));
         if (in.gcount() != sizeof(record)) break;
+        if (record.payloadBytes > MaxEncodedRecordBytes) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (record.payloadBytes > scan.size - payloadOffset ||
             record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -416,6 +419,7 @@ std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::ui
     std::vector<std::byte> payload;
     for (const auto& [tag, bytes] : fields) {
         const auto encoded = field(static_cast<PipelineInputField>(tag), bytes);
+        if (encoded.size() > MaxEncodedRecordBytes - payload.size()) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
         payload.insert(payload.end(), encoded.begin(), encoded.end());
     }
     Bytes record;
