@@ -358,8 +358,10 @@ private:
 std::uintptr_t g_hostWriteAddr = 0;
 std::size_t g_hostWriteBytes = 0;
 std::size_t g_hostWriteHits = 0;
+std::size_t g_hostWriteTotal = 0;
 
 void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    ++g_hostWriteTotal;
     if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
     errno = EIO;
 }
@@ -408,9 +410,14 @@ void CheckGuestPointers() {
     Require(_Xp_getw_nid_postfix(unmapped, 0) == 0.0, "no words reads nothing");
 
     const ReadOnlyPage page(Words{std::numeric_limits<double>::infinity(), Sentinel, 0.0, 0.0});
-    Require(_Xp_getw_nid_postfix(page.Data(), 4) == std::numeric_limits<double>::infinity(), "_Xp_getw reads read-only words");
     g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(page.Data());
     g_hostWriteBytes = sizeof(Words);
+    g_hostWriteHits = 0;
+    g_hostWriteTotal = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+    Require(_Xp_getw_nid_postfix(page.Data(), 4) == std::numeric_limits<double>::infinity(), "_Xp_getw reads read-only words");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hostWriteTotal == 0, "_Xp_getw opens no HostWrite guard for read-only words");
     g_hostWriteHits = 0;
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
     RequireUnsafeRejected([&] { _Xp_addh_nid_postfix(page.Data(), 4, -std::numeric_limits<double>::infinity()); },
