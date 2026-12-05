@@ -233,7 +233,7 @@ bool WriteAll(Handle destination, const char* data, std::size_t length) {
     std::size_t done = 0;
     while (done < length) {
         DWORD written = 0;
-        if (!WriteFile(reinterpret_cast<HANDLE>(destination), data + done, static_cast<DWORD>(std::min<std::size_t>(length - done, 1u << 20)), &written, nullptr) || written == 0) return false;
+        if (!WriteFile(reinterpret_cast<HANDLE>(destination), data + done, static_cast<DWORD>(std::min<std::size_t>(length - done, MAXDWORD)), &written, nullptr) || written == 0) return false;
         done += written;
     }
     return true;

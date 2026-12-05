@@ -156,13 +156,16 @@ void StopWithProducers() {
 
 int MergedChild() {
     const std::string payload(3000, 'x');
+    const std::string largePayload(1100000, 'x');
     std::vector<std::thread> threads;
     for (int thread = 0; thread < 2; ++thread) {
         threads.emplace_back([thread] {
             for (int line = thread; line < 2000; line += 2) APS5_LOG_OUT("stdout-line %d end", line);
         });
-        threads.emplace_back([thread, &payload] {
-            for (int frame = thread; frame < 200; frame += 2) AgcDriver::ProfilePrint_nid_no_patch("[bindless] frame %d %s end %d\n", frame, payload.c_str(), frame);
+        threads.emplace_back([thread, &payload, &largePayload] {
+            for (int frame = thread; frame < 200; frame += 2) {
+                AgcDriver::ProfilePrint_nid_no_patch("[bindless] frame %d %s end %d\n", frame, (frame == 0 ? largePayload : payload).c_str(), frame);
+            }
         });
     }
     for (auto& thread : threads) thread.join();
