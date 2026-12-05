@@ -2157,8 +2157,7 @@ std::shared_ptr<StorageTexture> StorageTexture::CreateRaw16Depth(const Context& 
     const bool typedStorage = typed != VK_FORMAT_R16_SINT && StorageFormatOrUndefined(context, typed) == typed && StorageImageFits(context, typed, descriptor);
     const auto backing = typedStorage ? typed : VK_FORMAT_R16_UINT;
     Require(StorageFormatOrUndefined(context, VK_FORMAT_R16_UINT) == VK_FORMAT_R16_UINT, "raw depth storage needs R16_UINT storage support");
-    Require(StorageImageFits(context, backing, descriptor), "raw depth storage backing is not usable for this image");
-    Require(backing == VK_FORMAT_R16_UINT || StorageImageFitsWithUsage(context, VK_FORMAT_R16_UINT, descriptor, VK_IMAGE_USAGE_STORAGE_BIT), "raw depth storage has no usable R16_UINT view");
+    Require(typedStorage || StorageImageFits(context, backing, descriptor), "raw depth storage backing is not usable for this image");
     return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, backing, typedStorage ? typed : VK_FORMAT_UNDEFINED, VK_FORMAT_R16_UINT);
 }
 
@@ -2277,23 +2276,42 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         };
         if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && storageViewFormatCount > 1 && context.imageFormatList) restrictViews();
         const bool primaryFits = StorageImageFitsWithUsage(context, imageInfo);
-        if (!context.imageViewFormatReinterpretation && PackedStorageViewFormat(originalFormat) != VK_FORMAT_UNDEFINED) {
-            NotImplemented_nid_no_patch(("packed storage image format " + std::to_string(originalFormat) + " requires imageViewFormatReinterpretation").c_str());
+        const auto packedView = PackedStorageViewFormat(storageFormat);
+        if (!context.imageViewFormatReinterpretation) {
+            if (packedView != VK_FORMAT_UNDEFINED && (packedView != imageFormat || storageFormat != imageFormat)) {
+                NotImplemented_nid_no_patch(("packed storage image format " + std::to_string(storageFormat) + " requires imageViewFormatReinterpretation").c_str());
+            }
+            if (imageFormat == VK_FORMAT_R16_UINT && PackedStorageViewFormat(originalFormat) == imageFormat) {
+                allowedViewFormats[0] = imageFormat;
+                allowedViewFormatCount = 1;
+            }
         }
         if (!primaryFits) {
-            const auto fallback = PackedStorageViewFormat(storageFormat);
-            const auto reportUnsupported = [&] {
-                const auto reason = "storage image format " + std::to_string(storageFormat) + " with usage " + std::to_string(imageInfo.usage);
-                NotImplemented_nid_no_patch(reason.c_str());
-            };
-            if (fallback == VK_FORMAT_UNDEFINED) reportUnsupported();
-            imageInfo.format = fallback;
-            if (context.imageFormatList) {
-                addStorageViewFormat(fallback);
-                restrictViews();
+            if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && guestTypedStorageViewFormat != VK_FORMAT_UNDEFINED) {
+                storageFormat = imageFormat = imageInfo.format = rawUINTViewFormat;
+                guestTypedStorageViewFormat = VK_FORMAT_UNDEFINED;
+                imageInfo.usage = StorageImageUsage(context, imageFormat, descriptor.dimension);
+                attachable = (imageInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
+                allowedViewFormatCount = 0;
+                imageInfo.pNext = nullptr;
+                Require(StorageImageFitsWithUsage(context, imageInfo), "raw depth storage backing is not usable for this image");
+            } else {
+                const auto reportUnsupported = [&] {
+                    const auto reason = "storage image format " + std::to_string(storageFormat) + " with usage " + std::to_string(imageInfo.usage);
+                    NotImplemented_nid_no_patch(reason.c_str());
+                };
+                if (packedView == VK_FORMAT_UNDEFINED) reportUnsupported();
+                imageInfo.format = packedView;
+                if (context.imageFormatList) {
+                    addStorageViewFormat(packedView);
+                    restrictViews();
+                }
+                if (!StorageImageFitsWithUsage(context, imageInfo)) reportUnsupported();
+                imageFormat = packedView;
             }
-            if (!StorageImageFitsWithUsage(context, imageInfo)) reportUnsupported();
-            imageFormat = fallback;
+        }
+        if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && guestTypedStorageViewFormat != VK_FORMAT_UNDEFINED) {
+            Require(StorageImageFitsWithUsage(context, rawUINTViewFormat, descriptor, VK_IMAGE_USAGE_STORAGE_BIT), "raw depth storage has no usable R16_UINT view");
         }
         Check(context.Function<PFN_vkCreateImage>("vkCreateImage")(context.device, &imageInfo, nullptr, &image), "vkCreateImage storage");
         imageAllocation = AllocateImageMemory(context, image, imageInfo, "vkAllocateMemory storage texture", true, true);
