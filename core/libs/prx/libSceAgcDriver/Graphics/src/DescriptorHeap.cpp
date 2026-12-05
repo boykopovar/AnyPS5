@@ -145,6 +145,10 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
         if (item.stages == stages) return item;
     }
     Require(views.size() < maxViews, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
+    views.reserve(maxViews);
+    std::vector<VkDescriptorImageInfo> current;
+    for (const auto& slots : arrays) current.resize(std::max(current.size(), slots.entries.size()));
+    const auto updateDescriptors = context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets");
     View created{stages, VK_NULL_HANDLE, VK_NULL_HANDLE};
     std::array<VkDescriptorSetLayoutBinding, static_cast<std::size_t>(Array::Count) + 1u> bindings{};
     std::array<VkDescriptorBindingFlags, static_cast<std::size_t>(Array::Count) + 1u> flags{};
@@ -170,21 +174,19 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
         context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, created.layout, nullptr);
         Check(result, "vkAllocateDescriptorSets descriptor heap");
     }
-    const auto& added = views.emplace_back(created);
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         const auto& slots = arrays[index];
-        std::vector<VkDescriptorImageInfo> current(slots.entries.size());
-        for (std::size_t slot = 0; slot < current.size(); ++slot) current[slot] = slot == Abi::NullSlot || slots.live[slot] ? slots.entries[slot] : slots.entries[Abi::NullSlot];
+        for (std::size_t slot = 0; slot < slots.entries.size(); ++slot) current[slot] = slot == Abi::NullSlot || slots.live[slot] ? slots.entries[slot] : slots.entries[Abi::NullSlot];
         VkWriteDescriptorSet update{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        update.dstSet = added.set;
+        update.dstSet = created.set;
         update.dstBinding = static_cast<std::uint32_t>(index);
-        update.descriptorCount = static_cast<std::uint32_t>(current.size());
+        update.descriptorCount = static_cast<std::uint32_t>(slots.entries.size());
         update.descriptorType = slots.type;
         update.pImageInfo = current.data();
-        context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, 1, &update, 0, nullptr);
+        updateDescriptors(context.device, 1, &update, 0, nullptr);
     }
-    writeHeader(added);
-    return added;
+    writeHeader(created);
+    return views.emplace_back(created);
 }
 
 VkDescriptorSetLayout DescriptorHeap::EmptyLayout() {
