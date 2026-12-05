@@ -275,7 +275,7 @@ int Run(const Options& options) {
             std::fprintf(stderr, "pipeline warm: another process uses the source pipeline input store\n");
             return InUse;
         }
-        captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath);
+        captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath, {}, AgcDriver::Graphics::PipelineInputReadMode::Metadata);
         if (!captured->headerValid) throw std::runtime_error("the source pipeline input store is unreadable or incomplete");
     }
     const auto runMode = captured ? "retranslate" : options.probe ? "probe" : options.dryRun ? "dry-run" : "build";
@@ -300,7 +300,7 @@ int Run(const Options& options) {
         if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
         {
             Watchdog watchdog(options, bounds, device);
-            if (captured) retranslated = AgcDriver::Tools::RetranslatePipelineInputs(*captured, device, options.workers, [&] { return watchdog.Stopped(); });
+            if (captured) retranslated = AgcDriver::Tools::RetranslatePipelineInputs(*captured, sourcePath, device, options.workers, [&] { return watchdog.Stopped(); });
             else totals = device.WarmPipelineJournal();
             watchdog.Finish();
             stopped = watchdog.Stopped();

@@ -925,6 +925,27 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
+void AppendLargeSavedRequests(const std::filesystem::path& path, AgcDriver::Graphics::PipelineInputRequest large) {
+    const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(large.request);
+    auto replay = decoded.request;
+    {
+        const std::vector<std::byte> bytes(std::size_t{40} << 20u);
+        const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{replay.shader.codeAddress, bytes}}};
+        replay.context.memory = memory;
+        large.request = ShaderRecompiler::RequestSerializer{}.Serialize(replay);
+    }
+    large.id = AgcDriver::Graphics::PipelineRequestInputId(large);
+    std::ofstream out(path, std::ios::binary | std::ios::app);
+    constexpr std::size_t retainedLimit = std::size_t{512} << 20u;
+    for (std::size_t index = 0; index <= retainedLimit / large.request.size(); ++index) {
+        ++large.sourceVersion;
+        const auto encoded = AgcDriver::Graphics::EncodePipelineInputRequest(large);
+        out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+    }
+    out.close();
+    Require(static_cast<bool>(out), "the expanded input store fixture could not be written");
+}
+
 void ComputeInputIdentityTests() {
     using namespace NarrowConstantStoreFixture;
     namespace Inputs = AgcDriver::Graphics;
@@ -1057,27 +1078,7 @@ void ComputeInputIdentityTests() {
     Require(!check().readable, "a torn input store was accepted as complete");
 
     writeStore(true);
-    {
-        const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
-        auto replay = decoded.request;
-        auto large = request;
-        {
-            const std::vector<std::byte> bytes(std::size_t{40} << 20u);
-            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{replay.shader.codeAddress, bytes}}};
-            replay.context.memory = memory;
-            large.request = ShaderRecompiler::RequestSerializer{}.Serialize(replay);
-        }
-        large.id = Inputs::PipelineRequestInputId(large);
-        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
-        constexpr std::size_t retainedLimit = std::size_t{512} << 20u;
-        for (std::size_t index = 0; index <= retainedLimit / large.request.size(); ++index) {
-            ++large.sourceVersion;
-            const auto encoded = Inputs::EncodePipelineInputRequest(large);
-            out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
-        }
-        out.close();
-        Require(static_cast<bool>(out), "the expanded input store fixture could not be written");
-    }
+    AppendLargeSavedRequests(inputsPath, request);
     const auto streamed = check();
     Require(streamed.readable && streamed.matched == 1, "the checker rejected a recording larger than its decoded request budget");
 
@@ -1443,7 +1444,10 @@ int main(int argc, char** argv) {
                     Require(request != contents.requests.end() && request->stage == stage.stage && request->output == stage.output && stage.output == recipe.stages[index].identity,
                             "the graphics recipe lost its recorded stage input identity");
                 }
-                if (externalDirectory) return 0;
+                if (externalDirectory) {
+                    AppendLargeSavedRequests(PipelineInputsPath(), contents.requests.front());
+                    return 0;
+                }
                 const auto journal = PipelineJournalPath();
                 const auto inputs = PipelineInputsPath();
                 const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputs, journal}); };
@@ -1570,6 +1574,7 @@ int main(int argc, char** argv) {
                     device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
                     device->WaitIdle();
                     FlushPipelineJournal();
+                    AppendLargeSavedRequests(path, input);
                 }
                 return 0;
             }
