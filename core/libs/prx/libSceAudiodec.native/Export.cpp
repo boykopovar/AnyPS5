@@ -63,7 +63,7 @@ constexpr std::uint32_t M4aacConfigAdts = 0;
 constexpr std::uint32_t M4aacConfigRaw = 1;
 constexpr std::int32_t M4aacResultDecodeError = static_cast<std::int32_t>(0x80000001u);
 constexpr std::int32_t M4aacResultInsufficientData = static_cast<std::int32_t>(0x80000004u);
-constexpr std::size_t MaxDecode2InputBytes = 1024 * 1024;
+constexpr std::size_t MaxInputBytes = 1024 * 1024;
 using ContextIds = std::array<std::uint32_t, 2>;
 
 union ParamBuffer {
@@ -329,7 +329,7 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
     const auto* au = static_cast<const std::uint8_t*>(auInfo.p_au_addr);
     std::vector<std::uint8_t> auData;
     if (decode2 != 0) {
-        if (auInfo.ui_au_size > MaxDecode2InputBytes) NotImplemented_nid_no_patch(__func__);
+        if (auInfo.ui_au_size > MaxInputBytes) NotImplemented_nid_no_patch(__func__);
         const int savedErrno = errno;
         const bool readable = GuestReadable_nid_no_patch(au, auInfo.ui_au_size);
         errno = savedErrno;
@@ -341,6 +341,7 @@ int DecodeInternal(const void* context, std::uint32_t handle, AudiodecCtrl* ctrl
         if (current == g_instances.end() || current->second != entry) return AudiodecErrorInvalidHandle;
     } else {
         for (std::size_t wanted; (wanted = instance.decoder->InputBytes(auData.data(), auData.size(), auInfo.ui_au_size)) > auData.size();) {
+            if (wanted > MaxInputBytes) NotImplemented_nid_no_patch(__func__);
             const std::size_t old = auData.size();
             auData.resize(old + std::min(wanted - old, MaxCopyStep));
             if (!CopyInBytes(auData.data() + old, au + old, auData.size() - old)) return AudiodecErrorInvalidAuPointer;
