@@ -122,7 +122,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> BindlessReadableRanges(cons
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     if (!program.bindlessHeap) return ranges;
     for (const auto& [base, bytes] : program.imageTableRanges) {
-        if (bytes != 0u) ranges.emplace_back(base, bytes);
+        if (base != 0u && bytes != 0u) ranges.emplace_back(base, bytes);
     }
     for (const auto& table : program.bindlessTables) {
         if (table.records != 0u) ranges.emplace_back(table.base, static_cast<std::uint64_t>(table.records - 1u) * table.stride + table.dwords * 4u);
@@ -1243,8 +1243,9 @@ void TextureService::AfterPresentWait(Recorder& recorder, std::uint64_t waitedNa
     Revalidate(recorder);
     table.ForgetReportedMisses();
     const auto started = std::chrono::steady_clock::now();
-    Publish(recorder);
-    std::lock_guard lock(mutex);
+    Lock lock(mutex);
+    resolveMisses(recorder, lock);
+    retireNow(recorder);
     totals.publishNanoseconds += Elapsed(started);
 }
 
