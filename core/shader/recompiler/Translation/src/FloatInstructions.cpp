@@ -816,6 +816,8 @@ bool TranslationContext::floatTernary(const RdnaInstruction& inst, IrOpcode opco
         IrValue& nan = ir.UGreaterThan(ir.BitwiseAnd(bits, ir.Constant(0x7fffffffu)), ir.Constant(0x7f800000u));
         IrValue& invalid = invalidOperationF32({args[0], args[1], args[2]}, invalidProductF32(args[0], args[1]));
         result = &ir.BitCastF32(ir.Select(ir.LogicalAnd(nan, invalid), ir.Constant(0xffc00000u), bits));
+    } else if (opcode == IrOpcode::FPMad32 && accumulator && (accumulatorOperand(inst).absolute || accumulatorOperand(inst).negate)) {
+        result = nanResultF32({args[0], args[1], args[2]}, result, &invalidProductF32(args[0], args[1], true));
     } else if (opcode == IrOpcode::FPFma32) {
         std::array<IrValue*, 3> sources = args;
         for (std::uint32_t index = 0u; mix && index < (accumulator ? 2u : 3u); ++index) {
