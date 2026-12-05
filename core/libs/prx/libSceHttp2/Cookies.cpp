@@ -388,6 +388,11 @@ void Http2AddCookieBox(int cookieBoxId) {
     g_cookieBoxes.try_emplace(cookieBoxId);
 }
 
+bool Http2HasCookieBox(int cookieBoxId) {
+    std::lock_guard lock(g_cookiesMutex);
+    return FindBox(cookieBoxId) != nullptr;
+}
+
 void Http2ForgetCookies(int cookieBoxId) {
     std::lock_guard lock(g_cookiesMutex);
     g_cookieBoxes.erase(cookieBoxId);

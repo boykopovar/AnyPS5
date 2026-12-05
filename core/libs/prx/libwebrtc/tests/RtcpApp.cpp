@@ -1,6 +1,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -426,6 +427,79 @@ void TestGuardedPointers() {
     }
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    GuardedPage roPage;
+    roPage.SetReadOnly();
+    const std::vector<std::uint8_t> packet = Packet(30, 0x54455354u, 8);
+    WebRtcRtcpCommonHeader header{};
+    Require(_ZN6webrtc4rtcp12CommonHeader5ParseEPKhm_nid_postfix(&header, packet.data(), packet.size()));
+
+    {
+        const ScopedHostWriteHook hook;
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<WebRtcRtcpApp>());
+        g_expectedHostWriteSize = sizeof(WebRtcRtcpApp);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN6webrtc4rtcp3AppC1Ev_nid_postfix(roPage.As<WebRtcRtcpApp>()); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN6webrtc4rtcp3App5ParseERKNS0_12CommonHeaderE_nid_postfix(roPage.As<WebRtcRtcpApp>(), &header); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        WebRtcRtcpApp appWithRoData = Default();
+        appWithRoData.data.data = roPage.As<std::uint8_t>();
+        appWithRoData.data.capacity = 8;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::uint8_t>());
+        g_expectedHostWriteSize = 8;
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN6webrtc4rtcp3App5ParseERKNS0_12CommonHeaderE_nid_postfix(&appWithRoData, &header); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        WebRtcRtcpApp validApp = Default();
+        Require(_ZN6webrtc4rtcp3App5ParseERKNS0_12CommonHeaderE_nid_postfix(&validApp, &header));
+        std::vector<std::uint8_t> outBuf(64, 0);
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::size_t>());
+        g_expectedHostWriteSize = sizeof(std::size_t);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { Slot<Create>(validApp, 3)(&validApp, outBuf.data(), roPage.As<std::size_t>(), outBuf.size(), nullptr, nullptr); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        std::size_t index = 0;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPage.As<std::uint8_t>());
+        g_expectedHostWriteSize = packet.size();
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { Slot<Create>(validApp, 3)(&validApp, roPage.As<std::uint8_t>(), &index, packet.size(), nullptr, nullptr); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        _ZN6webrtc4rtcp3AppD1Ev_nid_postfix(&validApp);
+    }
+}
+
 }
 
 int main() {
@@ -449,5 +523,6 @@ int main() {
     TestNullConstructorThrows();
     TestGuardedPointers();
     TestBuild();
+    TestHostWriteGuards();
     return 0;
 }
