@@ -1,0 +1,5 @@
+# shader
+
+## add Functional
+
+- [LDS atomic return order](../../../core/shader/recompiler/SpirvBackend/src/SpirvMemory/SpirvMemoryInstructions.cpp) (shader recompiler) - a wave's returning LDS atomics on one address apply in ascending lane order on RDNA2 gfx1031 (hardware oracle: `ds_add_rtn_u32`, `ds_wrxchg_rtn_b32`, masked add, wave32 and wave64) and RDNA 3.5 gfx1151 (12 forms, masked); the console's gfx1013 is not measured. Only MoltenVK sets `SpirvTarget::laneOrderedLdsAtomics`: used results of 32-bit add, sub, min, max, and, or and xor are aggregated per address, other forms run one lane per round, each round ending in an `OpControlBarrier` at the wave LDS scope, and the emitter throws if its uniformity check finds that barrier in per-invocation control flow. In non-compute stages, with several waves per workgroup and no one-wave scope, or on host subgroups wider than the wave, the per-lane forms keep the host order, as do unused results, GDS and flat atomics. Closes when: measured on gfx1013
