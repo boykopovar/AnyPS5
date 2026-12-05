@@ -316,6 +316,7 @@ bool TextureService::readTable(TableReadJob& job) {
     if (found == tables.end() || found->second.state != TableState::Reading || found->second.readTicket != job.ticket) return false;
     auto& tracked = found->second;
     tracked.words = std::move(shape.words);
+    tracked.surfaceEpoch = ~std::uint64_t{0};
     tracked.pageGenerations.assign(pages, generation);
     tracked.oldest = generation;
     tracked.pending = std::move(prepared);
