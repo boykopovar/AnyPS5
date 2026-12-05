@@ -7,8 +7,10 @@
 #include <elfpatcher/windows/WindowsRelocationBuilder.hpp>
 #include <elfpatcher/windows/WindowsTlsBuilder.hpp>
 #include <elfpatcher/windows/WindowsTrampolineBuilder.hpp>
+#include <domain/ImportModule.hpp>
 #include <io/BufferUtils.hpp>
 #include <filesystem>
+#include <set>
 
 
 #include <utility>
@@ -122,10 +124,18 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
         }
     }
     libraries.insert(libraries.begin(), guestPaths.begin(), guestPaths.end());
+    std::set<std::string> executableModules;
+    const std::set<std::string> loaded(libraries.begin(), libraries.end());
+    for (const auto& name : dynamicSection.ModulesOnExecutable) {
+        const auto library = Domain::NeededLibraryName(name);
+        if (loaded.contains(library))
+            throw Domain::RelinkerException("Needed module " + name + " resolved on the executable (--executable-module) is also a host library: " + library);
+        if (executableModules.insert(library).second) libraries.push_back(library);
+    }
     if (dependencyDiagnostics)
         for (const auto& import : relocations.Imports) diagnostics += import.Name + '\n';
     report(8500);
-    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports);
+    auto entry = WindowsEntryStubBuilder().Build(nextRva, image.GetEntryRva(), nativeImports, libraries, relocations.Imports, runPath, lazyBinding, dependencyDiagnostics, dynamicSection.GuestModules, dynamicSection.UnmatchedImportModules, traceImports, executableModules);
     report(9000);
     directories[3] = entry.ExceptionDirectory;
     const auto entryRva = entry.Code.Rva;
