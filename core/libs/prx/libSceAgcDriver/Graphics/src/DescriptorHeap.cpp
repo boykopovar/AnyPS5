@@ -224,6 +224,14 @@ std::uint32_t DescriptorHeap::allocate(Array array, const VkDescriptorImageInfo&
         slots.entries[slot] = entry;
     } else {
         Require(slot < slots.capacity, std::string("the descriptor heap has no free ") + ArrayNames[static_cast<std::size_t>(array)] + " slot: " + std::to_string(slots.capacity) + " are live or retiring");
+        const auto needed = slots.entries.size() + 1u;
+        const auto reserve = [&](auto& storage) {
+            if (needed <= storage.capacity()) return;
+            storage.reserve(std::min<std::size_t>(slots.capacity, std::max(needed, storage.capacity() * 2u)));
+        };
+        reserve(slots.entries);
+        reserve(slots.generations);
+        reserve(slots.live);
         slots.entries.push_back(entry);
         slots.generations.push_back(1u);
         slots.live.push_back(false);
@@ -249,8 +257,8 @@ void DescriptorHeap::Release(Array array, std::uint32_t slot, std::uint64_t reti
     const auto index = Abi::SlotIndex(slot);
     Require(index != Abi::NullSlot && index < slots.entries.size() && slots.live[index] && slots.generations[index] == Abi::SlotGeneration(slot), std::string("released a ") + ArrayNames[static_cast<std::size_t>(array)] + " slot of the descriptor heap that is not live in that generation");
     Require(slots.retired.empty() || slots.retired.back().serial <= retireSerial, "descriptor heap slots retire in submission order");
-    slots.live[index] = false;
     slots.retired.push_back({index, retireSerial});
+    slots.live[index] = false;
 }
 
 std::uint32_t DescriptorHeap::Collect(std::uint64_t completedSerial) {
@@ -260,12 +268,12 @@ std::uint32_t DescriptorHeap::Collect(std::uint64_t completedSerial) {
         auto& slots = arrays[index];
         while (!slots.retired.empty() && slots.retired.front().serial <= completedSerial) {
             const auto slot = slots.retired.front().slot;
+            slots.free.push_back(slot);
             slots.retired.pop_front();
             slots.entries[slot] = slots.entries[Abi::NullSlot];
             for (const auto& item : views) write(item, static_cast<Array>(index), slot, 1);
             slots.generations[slot] = (slots.generations[slot] + 1u) & Abi::GenerationMask;
             if (slots.generations[slot] == 0u) slots.generations[slot] = 1u;
-            slots.free.push_back(slot);
             ++freed;
         }
     }
