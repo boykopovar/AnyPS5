@@ -35,6 +35,8 @@ int main() try {
     request.context = {{"waveSize", 64}};
     request.imageViews.emplace_back().effective[0] = 17;
     request.id = PipelineRequestInputId(request);
+    RequireCodec(request.id == PipelineInputId{0xca39c5ec94edbd81ull, 0x01b8f113243bb34cull},
+                 "streamed request hashing changed the persisted request ID");
     const PipelineInputCompute compute{ComputePipelineInputId(request.id), request.id, true, {}};
     auto laterRequest = request;
     laterRequest.sourceVersion = request.sourceVersion + 1;
