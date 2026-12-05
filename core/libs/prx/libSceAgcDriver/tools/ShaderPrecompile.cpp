@@ -407,8 +407,9 @@ int Run(int argc, TChar** argv) {
         AgcDriver::StopProfileOutput_nid_no_patch();
         const double totalMs = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - totalStart).count();
         const auto failedCount = failed.load();
+        const bool ok = failedCount == 0 && cacheTotals.writeFailures == 0;
 
-        std::cout << "{\"ok\":" << (failedCount == 0 ? "true" : "false")
+        std::cout << "{\"ok\":" << (ok ? "true" : "false")
                   << ",\"device\":" << Quote(deviceName)
                   << ",\"driver\":" << Quote(driverInfo)
                   << ",\"cache_dir\":" << Quote(cacheDirectory.string())
@@ -429,6 +430,7 @@ int Run(int argc, TChar** argv) {
                   << ",\"disk_cache_hits\":" << cacheTotals.hits
                   << ",\"disk_cache_misses\":" << cacheTotals.misses
                   << ",\"disk_cache_writes\":" << cacheTotals.writes
+                  << ",\"disk_cache_write_failures\":" << cacheTotals.writeFailures
                   << ",\"disk_cache_bytes_written\":" << cacheTotals.bytesWritten
                   << ",\"scan_ms\":" << std::fixed << std::setprecision(2) << scanMs
                   << ",\"compile_ms\":" << compileMs
@@ -436,7 +438,7 @@ int Run(int argc, TChar** argv) {
         for (const auto& message : sampleErrors) {
             std::fprintf(stderr, "[shader-precompile] sample error: %s\n", message.c_str());
         }
-        return failedCount == 0 ? 0 : 1;
+        return ok ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;
