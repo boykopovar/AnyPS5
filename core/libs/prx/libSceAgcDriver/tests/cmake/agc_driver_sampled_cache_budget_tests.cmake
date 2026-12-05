@@ -9,6 +9,18 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_sampled_cache_budget_memory PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_BUDGET_DEMAND=0" SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_driver_sampled_cache_budget_memory_demand COMMAND agc_driver_sampled_cache_budget_tests memory)
     set_tests_properties(agc_driver_sampled_cache_budget_memory_demand PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_BUDGET_DEMAND=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    foreach(sampledBudgetMode IN ITEMS pressure heap)
+        add_test(NAME agc_driver_sampled_cache_budget_${sampledBudgetMode} COMMAND agc_driver_sampled_cache_budget_tests budget-${sampledBudgetMode})
+        set_tests_properties(agc_driver_sampled_cache_budget_${sampledBudgetMode} PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_TEXTURE_CACHE_MIB=;APS5_TEXTURE_BUDGET_DEMAND=1;APS5_TRACE_MEMORY_BUDGET=1;APS5_STAGING_POOL_MIB=128"
+            SKIP_RETURN_CODE 77 TIMEOUT 30)
+        if(WIN32)
+            set_tests_properties(agc_driver_sampled_cache_budget_${sampledBudgetMode} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+    set_tests_properties(agc_driver_sampled_cache_budget_pressure PROPERTIES
+        PASS_REGULAR_EXPRESSION "sampled-pressure=reclaim.*reclaimed_bytes=8388608.*host_admission_budget_bytes=2147483648"
+        FAIL_REGULAR_EXPRESSION "FAIL:|AGC graphics:|VUID-")
     add_test(NAME agc_driver_sampled_cache_budget_without_storage_image_multisample COMMAND agc_driver_sampled_cache_budget_tests without-storage-image-multisample)
     set_tests_properties(agc_driver_sampled_cache_budget_without_storage_image_multisample PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_sampled_cache_device_selection COMMAND agc_driver_sampled_cache_budget_tests device-selection-cpu)

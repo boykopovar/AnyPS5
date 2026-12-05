@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DeferredDestruction.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include <algorithm>
@@ -571,51 +572,108 @@ bool BufferPool::evictOldestImage(std::vector<BufferAllocation>& evicted) {
 
 VkDeviceSize BufferPool::ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now) {
     if (bytes == 0) return 0;
-    const auto heaps = std::min<std::uint32_t>(memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS);
-    if (std::count_if(memoryProperties.memoryHeaps, memoryProperties.memoryHeaps + heaps, [](const auto& heap) { return (heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0; }) != 1) return 0;
-    std::vector<BufferAllocation> evicted;
-    {
-        std::lock_guard lock(mutex);
-        if (!idleRead) {
-            idleRead = now;
-            idleClock = clock;
-            return 0;
-        }
-        if (now < *idleRead) return 0;
-        if (now - *idleRead >= std::chrono::seconds(1)) {
-            reclaimBefore = idleClock;
-            idleClock = clock;
-            idleRead = now;
-        }
-        if (reclaimBefore <= scannedIdleClock) return 0;
-        VkDeviceSize selected = 0;
-        while (selected < bytes) {
-            auto oldest = deviceTier.free.end();
-            for (auto it = deviceTier.free.begin(); it != deviceTier.free.end(); ++it) {
-                if (it->second.empty()) continue;
-                const auto& slot = it->second.front();
-                if (slot.allocation.buffer == VK_NULL_HANDLE || slot.allocation.slab || slot.allocation.hostPlaced || slot.lastUse > reclaimBefore) continue;
-                if (oldest == deviceTier.free.end() || slot.lastUse < oldest->second.front().lastUse) oldest = it;
-            }
-            if (oldest == deviceTier.free.end()) {
-                scannedIdleClock = reclaimBefore;
-                break;
-            }
-            if (evicted.empty()) evicted.reserve(deviceTier.slots);
-            const auto allocation = oldest->second.front().allocation;
-            evicted.push_back(allocation);
-            selected += allocation.allocationBytes;
-            deviceTier.retainedBytes -= allocation.allocationBytes;
-            oldest->second.pop_front();
-            if (oldest->second.empty()) deviceTier.free.erase(oldest);
-            --deviceTier.slots;
-            ++deviceTier.evictions;
-        }
+    std::optional<std::uint32_t> heap;
+    for (std::uint32_t index = 0; index < std::min<std::uint32_t>(memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS); ++index) {
+        if ((memoryProperties.memoryHeaps[index].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) continue;
+        if (heap) return 0;
+        heap = index;
     }
+    return heap ? reclaimIdleDevice(*heap, bytes, now, false) : 0;
+}
+
+bool BufferPool::CanReclaimIdleDeviceOnHeap(std::uint32_t heap) const {
+    return heap < std::min<std::uint32_t>(memoryProperties.memoryHeapCount, VK_MAX_MEMORY_HEAPS) &&
+        (memoryProperties.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0 &&
+        !systemMemoryHeap(memoryProperties, heap) && !IsDeferredMemoryFree(freeMemory);
+}
+
+bool BufferPool::idleDeviceAllocationOnHeap(const BufferAllocation& allocation, std::uint32_t heap) const {
+    return allocation.buffer != VK_NULL_HANDLE && !allocation.slab && !allocation.hostPlaced &&
+        allocation.memoryType < std::min<std::uint32_t>(memoryProperties.memoryTypeCount, VK_MAX_MEMORY_TYPES) &&
+        memoryProperties.memoryTypes[allocation.memoryType].heapIndex == heap;
+}
+
+VkDeviceSize BufferPool::IdleDeviceRetentionHeadroom(std::uint32_t heap) {
+    std::lock_guard lock(mutex);
+    VkDeviceSize headroom = 0;
+    for (const auto* tier : {&deviceTier, &smallDeviceTier}) {
+        auto remaining = tier->budget;
+        for (const auto& entry : tier->free) {
+            for (const auto& slot : entry.second) {
+                if (idleDeviceAllocationOnHeap(slot.allocation, heap)) remaining -= std::min(remaining, slot.allocation.allocationBytes);
+            }
+        }
+        headroom += std::min(remaining, std::numeric_limits<VkDeviceSize>::max() - headroom);
+    }
+    return headroom;
+}
+
+VkDeviceSize BufferPool::ReclaimIdleDeviceOnHeap(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now) {
+    return CanReclaimIdleDeviceOnHeap(heap) ? reclaimIdleDevice(heap, bytes, now, true) : 0;
+}
+
+VkDeviceSize BufferPool::reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall) {
+    std::unique_lock lock(mutex);
+    if (!idleRead) {
+        idleRead = now;
+        idleClock = clock;
+        return 0;
+    }
+    if (now < *idleRead) return 0;
+    if (now - *idleRead >= std::chrono::seconds(1)) {
+        reclaimBefore = idleClock;
+        idleClock = clock;
+        idleRead = now;
+    }
+    const auto cutoff = reclaimBefore;
+    auto& scanned = includeSmall ? scannedIdleClocks[heap] : scannedStorageIdleClock;
+    if (cutoff <= scanned) return 0;
+    const std::array tiers{&deviceTier, &smallDeviceTier};
     VkDeviceSize released = 0;
-    for (const auto& allocation : evicted) released += destroy(allocation);
+    constexpr VkDeviceSize maxOvershoot = 64ull << 20u;
+    const auto byteLimit = includeSmall ? bytes + std::min(maxOvershoot, std::numeric_limits<VkDeviceSize>::max() - bytes) : std::numeric_limits<VkDeviceSize>::max();
+    const auto releaseLimit = includeSmall ? std::size_t{64} : maxSlots;
+    for (std::size_t releases = 0; releases < releaseLimit && released < bytes; ++releases) {
+        Tier* selectedTier = nullptr;
+        bool skippedOversized = false;
+        decltype(deviceTier.free)::iterator selectedList;
+        std::deque<Slot>::iterator selectedSlot;
+        for (auto* tier : std::span(tiers).first(includeSmall ? tiers.size() : 1u)) {
+            for (auto list = tier->free.begin(); list != tier->free.end(); ++list) {
+                for (auto slot = list->second.begin(); slot != list->second.end() && slot->lastUse <= cutoff; ++slot) {
+                    if (selectedTier != nullptr && slot->lastUse >= selectedSlot->lastUse) break;
+                    const auto& allocation = slot->allocation;
+                    if (allocation.buffer == VK_NULL_HANDLE || allocation.slab || allocation.hostPlaced) break;
+                    if (!idleDeviceAllocationOnHeap(allocation, heap)) continue;
+                    if (allocation.allocationBytes > byteLimit - released) {
+                        skippedOversized = true;
+                        continue;
+                    }
+                    selectedTier = tier;
+                    selectedList = list;
+                    selectedSlot = slot;
+                    break;
+                }
+            }
+        }
+        if (selectedTier == nullptr) {
+            if (!skippedOversized) scanned = std::max(scanned, cutoff);
+            break;
+        }
+        const auto allocation = selectedSlot->allocation;
+        selectedTier->retainedBytes -= allocation.allocationBytes;
+        selectedList->second.erase(selectedSlot);
+        if (selectedList->second.empty()) selectedTier->free.erase(selectedList);
+        --selectedTier->slots;
+        ++selectedTier->evictions;
+        lock.unlock();
+        const auto freed = destroy(allocation);
+        released += std::min(freed, std::numeric_limits<VkDeviceSize>::max() - released);
+        lock.lock();
+    }
+    lock.unlock();
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
-    if (profile && released != 0) AgcDriver::ProfilePrint_nid_no_patch("[bufferpool] idle device reclaim: %llu bytes released for %llu bytes of storage-cache pressure\n", static_cast<unsigned long long>(released), static_cast<unsigned long long>(bytes));
+    if (profile && released != 0) AgcDriver::ProfilePrint_nid_no_patch("[bufferpool] idle device reclaim: %llu bytes released from heap %u for %llu bytes of cache pressure\n", static_cast<unsigned long long>(released), heap, static_cast<unsigned long long>(bytes));
     return released;
 }
 
