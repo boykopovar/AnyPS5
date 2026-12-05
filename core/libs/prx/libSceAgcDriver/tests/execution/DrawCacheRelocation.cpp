@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/ShaderMemory.hpp"
 #include "Optimization/SrtWalker.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -20,17 +21,22 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
 #include <initializer_list>
 #include <iostream>
 #include <memory>
+#include <random>
 #include <span>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -273,7 +279,7 @@ private:
     std::uint8_t* block = nullptr;
 };
 
-void RelocatedDrawsReuseTheirRecipe(bool libraries) {
+void RelocatedDrawsReuseTheirRecipe(bool libraries, bool retryInputs = false) {
     Registered(RecipeVertexHeader, RecipeVertexCode.data(), sizeof(RecipeVertexCode), 2);
     Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
     const auto mode = std::string(libraries ? "with" : "without") + " graphics pipeline libraries";
@@ -287,15 +293,36 @@ void RelocatedDrawsReuseTheirRecipe(bool libraries) {
     };
     alignas(16) static std::array<std::array<float, 4>, 10> moved{};
     for (auto& entry : moved) entry = {0.75f, 0.0f, 0.0f, 0.0f};
-    for (std::size_t i = 0; i < 4; ++i) draw(moved[i].data());
+    for (std::size_t i = 0; i < 4; ++i) draw(moved[retryInputs ? 0 : i].data());
+    namespace Graphics = AgcDriver::Graphics;
+    if (retryInputs) {
+        Graphics::FlushPipelineInputs();
+        const auto path = Graphics::PipelineInputsPath();
+        const auto inputs = Graphics::ReadPipelineInputs(path);
+        Require(inputs.headerValid && !inputs.graphics.empty(), "the initial draw never recorded its input recipe");
+        std::ofstream out(path, std::ios::binary | std::ios::trunc);
+        const auto write = [&](const std::vector<std::byte>& bytes) {
+            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        };
+        write(Graphics::EncodePipelineInputsHeader());
+        for (const auto& request : inputs.requests) write(Graphics::EncodePipelineInputRequest(request));
+        out.close();
+        Require(out.good(), "could not restore the stage inputs without the recipe");
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+    }
     const auto start = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     const auto recipesBefore = AgcDriver::VulkanDevice::DrawRecipeHits();
     AgcDriver::DriverDetail::DrawEntryCounters counters = start;
-    for (std::size_t i = 4; i < moved.size(); ++i) counters = draw(moved[i].data());
+    for (std::size_t i = 4; i < moved.size(); ++i) counters = draw(moved[retryInputs ? 0 : i].data());
     const auto recipeHits = AgcDriver::VulkanDevice::DrawRecipeHits() - recipesBefore;
     const auto hits = counters.hits - start.hits;
     Require(hits == moved.size() - 4, mode + ": draws whose data moved again made " + std::to_string(hits) + " draw-cache hits, expected " + std::to_string(moved.size() - 4));
     Require(recipeHits == hits, mode + ": " + std::to_string(recipeHits) + " of " + std::to_string(hits) + " draws served by a relocated entry were recorded from the cached draw's recipe, expected all");
+    if (retryInputs) {
+        Graphics::FlushPipelineInputs();
+        const auto inputs = Graphics::ReadPipelineInputs(Graphics::PipelineInputsPath());
+        Require(inputs.headerValid && !inputs.graphics.empty(), "cached draws did not restore their missing input recipe");
+    }
 }
 
 void UnrelocatedAliasesStayOut(bool libraries) {
@@ -410,7 +437,23 @@ void MovedForwardedWordReachesStageDataHit(bool libraries) {
 }
 
 int main(int argc, char** argv) {
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            if (directory.empty()) return;
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup;
     try {
+        const bool retryInputs = argc == 2 && std::string(argv[1]) == "--retry-inputs";
+        if (retryInputs) {
+            cleanup.directory = std::filesystem::temp_directory_path() / ("anyps5-recipe-inputs-" + std::to_string(std::random_device{}()));
+            Require(std::filesystem::create_directory(cleanup.directory), "could not create the draw recipe input fixture");
+            Require(setenv("ANYPS5_SHADER_CACHE_DIR", cleanup.directory.string().c_str(), 1) == 0 &&
+                    setenv("ANYPS5_NO_SHADER_CACHE", "0", 1) == 0 && setenv("APS5_NO_PIPELINE_JOURNAL", "0", 1) == 0 &&
+                    setenv("APS5_PIPELINE_INPUTS", "1", 1) == 0, "could not enable pipeline input capture");
+        }
         const bool evicted = argc == 2 && std::string(argv[1]) == "--evicted";
         const bool kept = argc == 2 && std::string(argv[1]) == "--kept";
         if (!evicted && !kept) SplitRunsNameTheirSharedWords();
@@ -421,6 +464,11 @@ int main(int argc, char** argv) {
             libraries = device->GraphicsPipelineLibraries();
         }
         if (!libraries && std::getenv("APS5_NO_GPL") == nullptr) return VulkanTestSkipped;
+        if (retryInputs) {
+            RelocatedDrawsReuseTheirRecipe(libraries, true);
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         if (evicted) {
             EvictedEntriesServeNoRelocation(libraries);
             AgcDriverShutdown_nid_postfix();
