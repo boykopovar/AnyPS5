@@ -3,6 +3,7 @@
 #include "prx/libSceContentSearch/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
 #include <cstdint>
 #include <cstddef>
 #include <limits>
@@ -24,6 +25,7 @@ constexpr int ErrorLimitTooBig = static_cast<int>(0x809D100Au);
 constexpr int ErrorLegacyServiceUnavailable = static_cast<int>(0x809D100Du);
 constexpr int ErrorServiceUnavailable = static_cast<int>(0x809D0002u);
 constexpr std::uint32_t MaxSearchLimit = 92;
+constexpr std::size_t MetadataFieldScanLimit = 256;
 constexpr std::uint32_t DirectServiceErrorSdk = 0x06500000;
 constexpr std::int64_t LibraryUpdateId = 0;
 constexpr int ErrorAvEventState = static_cast<int>(0x809D1014u);
@@ -47,6 +49,12 @@ bool IsSortColumn(std::int32_t column) {
 }
 
 bool IsConnector(std::int32_t connector) { return connector >= 0 && connector <= 2; }
+
+bool IsSpecialMetadataField(const char* field) {
+    std::string text;
+    if (CopyGuestString_nid_no_patch(field, MetadataFieldScanLimit, text) != 0) return false;
+    return text == "timestamp" || text == "timeline_tag" || text == "constant_tag";
+}
 
 template <typename T>
 bool ReadGuestElement(T& value, const T* elements, std::size_t index) {
@@ -106,7 +114,7 @@ int APS5_VABI sceContentSearchEnableAvContentCreatedEvent(void) {
     if (!g_initialized.load()) return ErrorNotInitialized;
     std::lock_guard lock(g_avEventMutex);
     if (!g_avEventConditionAdded) return ErrorAvEventState;
-    NotImplemented_nid_no_patch(__func__);
+    return ErrorServiceUnavailable;
 }
 
 int APS5_VABI sceContentSearchGetContentIdByAvContentCreatedEvent(const void* event, std::uint64_t* contentId) {
@@ -141,15 +149,23 @@ int APS5_VABI sceContentSearchCloseMetadata(std::int32_t metadataId) {
 int APS5_VABI sceContentSearchGetMetadataFieldInfo(std::int32_t metadataId, const char* field, std::int32_t* metadataType, std::int32_t* size) {
     if (!g_initialized.load()) return ErrorNotInitialized;
     if (field == nullptr || metadataType == nullptr || size == nullptr) return ErrorInvalidArgument;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (metadataId < 0 || metadataId >= 16) return ErrorInvalidArgument;
+    if (IsSpecialMetadataField(field)) {
+        NotImplemented_nid_no_patch(__func__);
+        return 0;
+    }
+    return ErrorInvalidArgument;
 }
 
 int APS5_VABI sceContentSearchGetMetadataValue(std::int32_t metadataId, const char* field, void* value) {
     if (!g_initialized.load()) return ErrorNotInitialized;
     if (field == nullptr || value == nullptr) return ErrorInvalidArgument;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    if (metadataId < 0 || metadataId >= 16) return ErrorInvalidArgument;
+    if (IsSpecialMetadataField(field)) {
+        NotImplemented_nid_no_patch(__func__);
+        return 0;
+    }
+    return ErrorInvalidArgument;
 }
 
 int APS5_VABI sceContentSearchOpenMetadata(const char* filePath, std::int32_t* metadataId) {
@@ -182,10 +198,10 @@ int APS5_VABI sceContentSearchGetContentLastUpdateId(std::int64_t* lastUpdateId)
 }
 
 int APS5_VABI sceContentSearchOpenMetadataByContentId(std::int64_t contentId, std::int32_t* metadataId) {
+    (void)contentId;
     if (!g_initialized.load()) return ErrorNotInitialized;
     if (metadataId == nullptr) return ErrorInvalidArgument;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorInvalidArgument;
 }
 
 int APS5_VABI sceContentSearchGetTotalContentSize(const ContentSearchContentColumnSet* columnSet, std::uint32_t columnSetLength, std::int64_t* size, std::int64_t* lastUpdateId) {
@@ -211,8 +227,10 @@ int APS5_VABI sceContentSearchGetNumOfContent(const ContentSearchContentColumnSe
 }
 
 int APS5_VABI sceContentSearchTerm(void) {
+    std::lock_guard lock(g_avEventMutex);
     bool expected = true;
     if (!g_initialized.compare_exchange_strong(expected, false)) return ErrorNotInitialized;
+    g_avEventConditionAdded = false;
     return 0;
 }
 
@@ -252,8 +270,7 @@ int APS5_VABI sceContentSearchGetMyApplicationIndex(std::int32_t* index) {
     if (index == nullptr) return ErrorInvalidArgument;
     const std::int32_t zero = 0;
     if (!GuestCopyOut_nid_no_patch(index, &zero, sizeof(zero))) return ErrorInvalidArgument;
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return ErrorServiceUnavailable;
 }
 int APS5_VABI sceContentSearchGetNumOfApplication(const ContentSearchContentColumnSet* columnSet, std::uint32_t columnSetLength, const ContentSearchContentOrderByCondition* orderByConditions, std::uint32_t orderByConditionsLength, std::int64_t* numOfApplication, std::int64_t* lastUpdateId) {
     if (!g_initialized.load()) return ErrorNotInitialized;
@@ -277,10 +294,8 @@ int APS5_VABI sceContentSearchSearchApplication(const void* columnSet, std::uint
     int userId = 0;
     const int userResult = sceUserServiceGetInitialUser(&userId);
     if (userResult < 0) return userResult;
-    std::int32_t sdkVersion = 0;
-    const int sdkResult = sceKernelGetCompiledSdkVersion(&sdkVersion);
-    if (sdkResult != 0) return sdkResult;
-    return static_cast<std::uint32_t>(sdkVersion) < DirectServiceErrorSdk ? ErrorLegacyServiceUnavailable : ErrorServiceUnavailable;
+    const auto sdkVersion = ApplicationCompiledSdkVersion();
+    return sdkVersion < DirectServiceErrorSdk ? ErrorLegacyServiceUnavailable : ErrorServiceUnavailable;
 }
 
 }

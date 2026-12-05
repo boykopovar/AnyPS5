@@ -785,6 +785,23 @@ class TraceDigestTests(unittest.TestCase):
         empty_events = trace_digest.Trace({"traceEvents": []})
         self.assertEqual(empty_events.presents, [])
 
+    def test_trace_tools_reject_a_run_report_as_an_event_trace(self):
+        fixture = Path(__file__).resolve().parents[2] / "docs/run-report-fixtures/stop-none.json"
+        data = fixture.read_bytes()
+        timeline = Path(trace_digest.__file__).with_name("trace_timeline.py")
+        output = Path(self.directory.name) / "timeline.html"
+        for compressed in (False, True):
+            path = output.with_name("anyps5-report.json.gz" if compressed else "anyps5-report.json")
+            path.write_bytes(gzip.compress(data) if compressed else data)
+            for tool, options in ((trace_digest.__file__, ["--json"]), (timeline, ["--output", str(output)])):
+                with self.subTest(tool=tool, compressed=compressed):
+                    result = subprocess.run([sys.executable, str(tool), str(path), *options],
+                                            capture_output=True, text=True, encoding="utf-8", timeout=20)
+                    self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                    self.assertIn("trace object must contain a traceEvents array", result.stderr)
+                    self.assertEqual(result.stdout, "")
+                    self.assertFalse(output.exists())
+
     def result(self):
         return trace_digest.digest(trace_digest.load_trace(self.trace), trace_digest.load_summary(None, self.trace),
                                    trace_digest.load_stacks(self.stacks), worst=2, top=3)
@@ -824,8 +841,17 @@ class TraceDigestTests(unittest.TestCase):
                 self.assertEqual(self.json_output(self.trace, "--stacks", str(self.stacks)), expected)
                 self.assertEqual(trace_digest.load_stacks(self.stacks), expected_stacks)
 
+    def test_unicode_line_separator_is_part_of_a_stack_frame_name(self):
+        self.stacks.write_text("root;module\u2028name+0x1 2\r\n", encoding="utf-8")
+        self.assertEqual(trace_digest.load_stacks(self.stacks), [(["root", "module\u2028name+0x1"], 2)])
+
     def test_summary_is_the_line_of_this_trace(self):
         self.assertEqual(self.result()["summary"]["trace"], "aps5-trace-abc-7.json.gz")
+
+    def test_uppercase_gzip_suffix_still_loads_a_trace(self):
+        uppercase = self.trace.with_suffix(".GZ")
+        self.trace.rename(uppercase)
+        self.assertTrue(trace_digest.load_trace(uppercase).presents)
 
     def test_decompressing_trace_preserves_the_complete_command_line_digest(self):
         uncompressed = self.trace.with_suffix("")
@@ -880,6 +906,14 @@ class TraceDigestTests(unittest.TestCase):
         self.assertEqual(result["frames"], 3)
         self.assertAlmostEqual(result["window_ms"], 40.0)
 
+    def test_frames_clip_at_a_window_end_before_the_last_present(self):
+        trace = trace_digest.Trace([])
+        trace.presents = [(0, 10), (5000, 11), (10000, 12), (15000, 13)]
+        result = trace_digest.digest(trace, {"window": {"ms": 7.5}})
+        self.assertEqual(result["frames"], 2)
+        self.assertEqual(result["window_ms"], 7.5)
+        self.assertEqual(trace.frames(5000), [(0, 0, 5000, 10)])
+
     def test_command_line_prints_non_ascii_names_on_a_legacy_console(self):
         events = [dict(event, args={"name": "メイン"}) if event["name"] == "thread_name" and event["tid"] == 1 else event for event in EVENTS]
         with gzip.open(self.trace, "wt", encoding="utf-8") as handle:
@@ -898,6 +932,24 @@ class TraceDigestTests(unittest.TestCase):
         self.assertAlmostEqual(largest[("Driver.Packet", "queue worker 0x0")], 16.0)
         self.assertAlmostEqual(largest[("Driver.Present", "presenter")], 16.0)
         self.assertAlmostEqual(largest[("Driver.Present.inflight_wait", "presenter")], 14.5)
+
+    def test_slowest_frames_clip_a_slice_across_nonadjacent_frames(self):
+        events = [
+            complete(1, "outside", 0, 1000),
+            complete(1, "crosses", 8000, 8000),
+            complete(1, "gap", 9000, 2000),
+            complete(1, "inside", 11000, 5000),
+            complete(1, "outside", 23000, 1000),
+        ]
+        events.extend({"name": "present", "ph": "i", "ts": ts, "args": {"present": number}}
+                      for number, ts in enumerate((1000, 9000, 11000, 23000)))
+        slowest = trace_digest.digest(trace_digest.Trace(events), worst=2)["slowest_frames"]
+        self.assertEqual([entry["present"] for entry in slowest], [2, 0])
+        self.assertEqual(slowest[0]["slices"], [
+            {"name": "crosses", "thread": "tid 1", "ms": 5.0},
+            {"name": "inside", "thread": "tid 1", "ms": 5.0},
+        ])
+        self.assertEqual(slowest[1]["slices"], [{"name": "crosses", "thread": "tid 1", "ms": 1.0}])
 
     def test_persistent_peaks_merge_a_plateau_into_one_stall(self):
         peaks = trace_digest.persistent_peaks([10, 10, 40, 41, 40, 10, 30, 10, 10, 25, 10])
@@ -1295,7 +1347,7 @@ class TraceDigestTests(unittest.TestCase):
 
     def test_interval_input_rejects_capture_summary(self):
         path = Path(self.directory.name) / "intervals.jsonl"
-        path.write_text("", encoding="utf-8")
+        path.write_text("invalid interval input", encoding="utf-8")
         summary = Path(self.directory.name) / "capture.jsonl"
         summary.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8")
         for output in ([], ["--json"]):

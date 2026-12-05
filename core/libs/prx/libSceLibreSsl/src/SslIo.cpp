@@ -392,6 +392,7 @@
 #include "prx/libkernel/Socket/include/SocketError.hpp"
 #include <mbedtls/x509.h>
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -444,16 +445,29 @@ LibreSslSslInternal& InternalOf(LibreSslSsl& ssl, const char* function) {
     return *ssl.internal;
 }
 
+struct RestoreErrno {
+    int saved = errno;
+    ~RestoreErrno() { errno = saved; }
+};
+
+template <typename T>
+bool CopyIn(const void* source, T& out) {
+    if (!source) return false;
+    const RestoreErrno restore;
+    return GuestCopyIn_nid_no_patch(&out, source, sizeof(out));
+}
+
 const LibreSslMethodInternal& MethodOf(const LibreSslSsl& ssl, const char* function) {
-    const auto* method = static_cast<const LibreSslMethod*>(ssl.method);
-    if (!method || !method->internal) throw std::invalid_argument(std::string(function) + ": null method");
-    return *method->internal;
+    LibreSslMethod method{};
+    if (!CopyIn(ssl.method, method) || !method.internal) throw std::invalid_argument(std::string(function) + ": null method");
+    return *method.internal;
 }
 
 void* Ssl3InternalOf(const LibreSslSsl& ssl, const char* function) {
     if (!ssl.s3) throw std::invalid_argument(std::string(function) + ": null SSL3 state");
-    void* internal = Read<void*>(ssl.s3, Ssl3InternalPointer);
-    if (!internal) throw std::invalid_argument(std::string(function) + ": null SSL3 internal state");
+    void* internal = nullptr;
+    if (!CopyIn(static_cast<const std::uint8_t*>(ssl.s3) + Ssl3InternalPointer, internal) || !internal)
+        throw std::invalid_argument(std::string(function) + ": null SSL3 internal state");
     return internal;
 }
 
@@ -938,7 +952,9 @@ int APS5_VABI SSL_shutdown_nid_postfix(LibreSslSsl* ssl) {
 
 int APS5_VABI SSL_pending_nid_postfix(const LibreSslSsl* ssl) {
     if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
-    return MethodOf(*ssl, __func__).sslPending(ssl);
+    LibreSslSsl hostSsl{};
+    if (!CopyIn(ssl, hostSsl)) throw std::invalid_argument(std::string(__func__) + ": unreadable connection");
+    return MethodOf(hostSsl, __func__).sslPending(ssl);
 }
 
 int APS5_VABI SSL_get_error_nid_postfix(const LibreSslSsl* ssl, int result) {
@@ -946,8 +962,11 @@ int APS5_VABI SSL_get_error_nid_postfix(const LibreSslSsl* ssl, int result) {
     const std::uint64_t queued = ERR_peek_error_nid_postfix();
     if (queued) return ((queued >> 24) & 0xff) == static_cast<std::uint64_t>(ErrorLibrarySys) ? SslErrorSyscall : SslErrorSsl;
     if (!ssl) throw std::invalid_argument(std::string(__func__) + ": null connection");
-    if (!ssl->internal) throw std::invalid_argument(std::string(__func__) + ": null internal state");
-    const LibreSslSslInternal& internal = *ssl->internal;
+    LibreSslSsl hostSsl{};
+    if (!CopyIn(ssl, hostSsl)) throw std::invalid_argument(std::string(__func__) + ": unreadable connection");
+    if (!hostSsl.internal) throw std::invalid_argument(std::string(__func__) + ": null internal state");
+    LibreSslSslInternal internal{};
+    if (!CopyIn(hostSsl.internal, internal)) throw std::invalid_argument(std::string(__func__) + ": unreadable internal state");
     const auto special = [](const LibreSsl::Bio& bio) {
         if (bio.retryReason == BioRetryConnect) return SslErrorWantConnect;
         if (bio.retryReason == BioRetryAccept) return SslErrorWantAccept;
@@ -955,21 +974,25 @@ int APS5_VABI SSL_get_error_nid_postfix(const LibreSslSsl* ssl, int result) {
     };
     const auto classify = [&](const void* pointer, int preferred, int other) {
         if (!pointer) throw std::invalid_argument("SSL_get_error: null BIO");
-        const auto& bio = *static_cast<const LibreSsl::Bio*>(pointer);
+        LibreSsl::Bio bio{};
+        if (!CopyIn(pointer, bio)) throw std::invalid_argument("SSL_get_error: unreadable BIO");
         if (bio.flags & preferred) return preferred == BioFlagRead ? SslErrorWantRead : SslErrorWantWrite;
         if (bio.flags & other) return other == BioFlagRead ? SslErrorWantRead : SslErrorWantWrite;
         if (bio.flags & BioFlagIoSpecial) return special(bio);
         return 0;
     };
     if (result < 0 && internal.rwstate == RwReading) {
-        if (const int error = classify(ssl->rbio, BioFlagRead, BioFlagWrite)) return error;
+        if (const int error = classify(hostSsl.rbio, BioFlagRead, BioFlagWrite)) return error;
     }
     if (result < 0 && internal.rwstate == RwWriting) {
-        if (const int error = classify(ssl->wbio, BioFlagWrite, BioFlagRead)) return error;
+        if (const int error = classify(hostSsl.wbio, BioFlagWrite, BioFlagRead)) return error;
     }
     if (result < 0 && internal.rwstate == RwX509Lookup) return SslErrorWantX509Lookup;
-    if (result == 0 && (internal.shutdown & ShutdownReceived) && Read<int>(Ssl3InternalOf(*ssl, __func__), Ssl3InternalWarnAlert) == AlertCloseNotify)
-        return SslErrorZeroReturn;
+    if (result == 0 && (internal.shutdown & ShutdownReceived)) {
+        int warnAlert = 0;
+        if (CopyIn(static_cast<const std::uint8_t*>(Ssl3InternalOf(hostSsl, __func__)) + Ssl3InternalWarnAlert, warnAlert) && warnAlert == AlertCloseNotify)
+            return SslErrorZeroReturn;
+    }
     return SslErrorSyscall;
 }
 

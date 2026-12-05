@@ -3,8 +3,11 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "prx/libSceLibcInternal/include/InventoryExports.hpp"
 #include "prx/libSceLibcInternal/include/InventoryExports6.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -454,6 +457,35 @@ void CheckWideTimePutForwarding() {
     Require(stream.accepted == u"<EY><_F>" && out.failed, "time_put<wchar_t>::put(spec, mod) returns what do_put returns");
 }
 
+void CheckTimePutGuestMemory() {
+    const auto put = Export<TimePutExport>("qkuA-unH7PU");
+    const auto widePut = Export<WideTimePutExport>("Nt6eyVKm+Z4");
+    const auto* unmapped = reinterpret_cast<const GuestLocale::Facet*>(std::uintptr_t{0x10});
+    const GuestLocale::Facet broken{reinterpret_cast<const GuestLocale::FacetVtable*>(std::uintptr_t{0x10}), 1, 0};
+    GuestLocale::IosBase ios{};
+    GuestTm time{};
+    const auto rejectsWith = [](const char* message, auto call) {
+        errno = 71;
+        try {
+            call();
+        } catch (const std::invalid_argument& error) {
+            return std::strstr(error.what(), message) != nullptr && errno == 71;
+        }
+        return false;
+    };
+    const auto rejects = [&](auto call) { return rejectsWith("unreadable facet vtable", call); };
+    const GuestLocale::TimePutVtable emptyVtable{g_testFacet, nullptr};
+    const GuestLocale::WideTimePutVtable emptyWideVtable{g_testFacet, nullptr};
+    const GuestLocale::Facet empty{&emptyVtable.facet, 1, 0};
+    const GuestLocale::Facet emptyWide{&emptyWideVtable.facet, 1, 0};
+    Require(rejectsWith("null time_put::put entry", [&] { put(&empty, GuestLocale::OutputIterator{}, &ios, ' ', &time, 'Y', '\0'); }), "time_put<char>::put rejects a null put entry without changing errno");
+    Require(rejectsWith("null time_put::put entry", [&] { widePut(&emptyWide, GuestLocale::OutputIterator{}, &ios, g_wideFill, &time, 'Y', '\0'); }), "time_put<wchar_t>::put rejects a null put entry without changing errno");
+    Require(rejects([&] { put(unmapped, GuestLocale::OutputIterator{}, &ios, ' ', &time, 'Y', '\0'); }), "time_put<char>::put rejects an unreadable facet without changing errno");
+    Require(rejects([&] { put(&broken, GuestLocale::OutputIterator{}, &ios, ' ', &time, 'Y', '\0'); }), "time_put<char>::put rejects an unreadable vtable without changing errno");
+    Require(rejects([&] { widePut(unmapped, GuestLocale::OutputIterator{}, &ios, g_wideFill, &time, 'Y', '\0'); }), "time_put<wchar_t>::put rejects an unreadable facet without changing errno");
+    Require(rejects([&] { widePut(&broken, GuestLocale::OutputIterator{}, &ios, g_wideFill, &time, 'Y', '\0'); }), "time_put<wchar_t>::put rejects an unreadable vtable without changing errno");
+}
+
 void CheckWidePatternWalk() {
     GuestLocale::Facet facet{&g_recordingWideTimePut.facet, 1, 0};
     GuestLocale::Implementation** classic = &_ZSt21_sceLibcClassicLocale_nid_postfix;
@@ -666,6 +698,24 @@ void CheckWideNumPutConstruction() {
         threwInfo = true;
     }
     Require(threwObject && threwInfo, "num_put<wchar_t> constructor rejects null object or _Locinfo");
+
+    GuestLocale::Facet complete{&g_testFacet, 9, 7};
+    libSceLibcInternalInventory_133_nid_no_patch(&complete, &info, 0x500000003);
+    Require(complete.vtable == facet.vtable && complete.references == 3 && complete.reserved == 5,
+        "num_put<wchar_t> C1 installs the C2 vtable and the whole reference count");
+    bool completeThrewObject = false;
+    try {
+        libSceLibcInternalInventory_133_nid_no_patch(nullptr, &info, 0);
+    } catch (const std::invalid_argument&) {
+        completeThrewObject = true;
+    }
+    bool completeThrewInfo = false;
+    try {
+        libSceLibcInternalInventory_133_nid_no_patch(&complete, nullptr, 0);
+    } catch (const std::invalid_argument&) {
+        completeThrewInfo = true;
+    }
+    Require(completeThrewObject && completeThrewInfo, "num_put<wchar_t> C1 rejects null object or _Locinfo as C2 does");
 }
 
 }
@@ -676,7 +726,7 @@ int main(int argc, char** argv) {
 #endif
     Require(argc == 2, "expected the libSceLibcInternal path");
 #ifdef _WIN32
-    g_library = LoadLibraryA(argv[1]);
+    g_library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
 #else
     g_library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
 #endif
@@ -701,6 +751,7 @@ int main(int argc, char** argv) {
     CheckWideStreamWrite();
     CheckWideTimePutDoPut();
     CheckWideTimePutGetcat();
+    CheckTimePutGuestMemory();
     CheckWideNumPutConstruction();
 
     std::puts("libc internal num_put and time_put put checks passed");
