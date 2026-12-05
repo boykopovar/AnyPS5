@@ -279,7 +279,7 @@ int Run(const Options& options) {
                  static_cast<unsigned long long>(totals.needed), static_cast<unsigned long long>(totals.created), static_cast<unsigned long long>(totals.resident), static_cast<unsigned long long>(totals.wouldCompile), static_cast<unsigned long long>(totals.unprobed), static_cast<unsigned long long>(totals.skipped), static_cast<unsigned long long>(totals.refused), static_cast<unsigned long long>(totals.cancelled), totals.longestMilliseconds,
                  static_cast<unsigned long long>(blobBefore), static_cast<unsigned long long>(BlobBytes(directory)), seconds, static_cast<unsigned long long>(bounds.PeakBytes() / MiB), static_cast<unsigned long long>(lowest / MiB), static_cast<unsigned long long>(cap / MiB), stopped ? "true" : "false");
     std::fflush(stdout);
-    if (stopped) return Memory;
+    if (stopped || journal.replayMemoryRefused != 0) return Memory;
     return journal.replayFailed != 0 ? Failed : Done;
 }
 
