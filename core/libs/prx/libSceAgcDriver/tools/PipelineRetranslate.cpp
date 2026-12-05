@@ -83,6 +83,16 @@ bool StoreComplete(const Graphics::PipelineInputsContents& store) {
     });
 }
 
+bool TargetStoreRecoverable(const Graphics::PipelineInputsContents& store) {
+    if (!store.present) return store.skipped.empty();
+    if (store.recordErrors || (!store.headerValid && !store.repairableHeader)) return false;
+    return std::ranges::all_of(store.skipped, [&](const auto& entry) {
+        return entry.first == "duplicate: record held twice" ||
+               (store.headerValid && entry.first == "unreadable: torn tail") ||
+               (store.repairableHeader && entry.first == "unreadable: file header missing");
+    });
+}
+
 void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations, unsigned workers,
                      const std::function<bool()>& cancelled) {
     using PreparedKey = std::pair<std::uint64_t, std::vector<std::uint64_t>>;
@@ -151,33 +161,45 @@ void CarryComputeInputs(const std::filesystem::path& path, const Graphics::Pipel
                        const std::vector<Recipe>& recipes) {
     if (recipes.empty()) return;
     std::set<PipelineInputId> storedRequests;
-    std::set<PipelineInputId> storedRecipes;
-    for (const auto& record : existing.requests) storedRequests.insert(record.id);
-    for (const auto& record : existing.compute) storedRecipes.insert(record.id);
+    std::set<std::pair<PipelineInputId, ComputeKey>> storedRecipes;
+    const auto sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    for (const auto& record : existing.requests) {
+        if (record.stage == ShaderStage::Compute && record.sourceVersion == sourceVersion) storedRequests.insert(record.id);
+    }
+    for (const auto& record : existing.compute) storedRecipes.emplace(record.id, ComputeKey{record.output, record.pushConstants});
+    if (existing.validBytes != existing.bytes) std::filesystem::resize_file(path, existing.validBytes);
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the target pipeline input store");
-    const auto write = [&](const std::vector<std::byte>& record) {
-        out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
-    };
-    if (!existing.present) write(Graphics::EncodePipelineInputsHeader());
-    for (const auto& recipe : recipes) {
-        const auto& [identity, pushConstants] = recipe.key;
-        if (storedRequests.insert(recipe.translation->input->id).second) {
-            auto request = *recipe.translation->input;
-            request.output = identity;
-            request.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion;
-            request.sourceVersion = ShaderRecompiler::ShaderDiskCache::SourceVersion();
-            write(Graphics::EncodePipelineInputRequest(request));
+    try {
+        const auto write = [&](const std::vector<std::byte>& record) {
+            out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
+            if (!out) throw std::runtime_error("could not append to the target pipeline input store");
+        };
+        if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader());
+        for (const auto& recipe : recipes) {
+            const auto& [identity, pushConstants] = recipe.key;
+            if (storedRequests.insert(recipe.translation->input->id).second) {
+                auto request = *recipe.translation->input;
+                request.output = identity;
+                request.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion;
+                request.sourceVersion = sourceVersion;
+                write(Graphics::EncodePipelineInputRequest(request));
+            }
+            if (storedRecipes.emplace(recipe.input->id, recipe.key).second) {
+                auto input = *recipe.input;
+                input.output = identity;
+                input.pushConstants = pushConstants;
+                write(Graphics::EncodePipelineInputCompute(input));
+            }
         }
-        if (storedRecipes.insert(recipe.input->id).second) {
-            auto input = *recipe.input;
-            input.output = identity;
-            input.pushConstants = pushConstants;
-            write(Graphics::EncodePipelineInputCompute(input));
-        }
+        out.close();
+        if (!out) throw std::runtime_error("could not close the target pipeline input store after appending");
+    } catch (...) {
+        if (out.is_open()) out.close();
+        if (existing.present) std::filesystem::resize_file(path, existing.validBytes);
+        else std::filesystem::remove(path);
+        throw;
     }
-    out.close();
-    if (!out) throw std::runtime_error("could not append to the target pipeline input store");
 }
 
 }
@@ -188,7 +210,7 @@ RetranslateReport RetranslateComputeInputs(const Graphics::PipelineInputsContent
     if (!device.BindPipelineJournal()) throw std::runtime_error("the target pipeline journal could not be bound");
     const auto outputPath = Graphics::PipelineInputsPath();
     const auto existing = Graphics::ReadPipelineInputs(outputPath);
-    if (existing.present && !StoreComplete(existing)) throw std::runtime_error("the target pipeline input store is incomplete or incompatible");
+    if (!TargetStoreRecoverable(existing)) throw std::runtime_error("the target pipeline input store is incomplete or incompatible");
 
     std::set<PipelineInputId> needed;
     for (const auto& recipe : source.compute) needed.insert(recipe.request);
