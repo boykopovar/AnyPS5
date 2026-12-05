@@ -4491,9 +4491,14 @@ DigestMemoMode DigestEpochMemo() {
 enum class AliasWrites { None, Pending, Unlisted };
 
 static AliasWrites aliasWritePending(std::uint64_t address, std::size_t bytes, bool (*writePendingOver)(std::uint64_t, std::size_t)) {
-    if (writePendingOver == nullptr) return AliasWrites::None;
     std::array<std::uintptr_t, 8> ranges{};
     std::size_t count = 0;
+    if (writePendingOver == nullptr) {
+#if defined(__linux__)
+        if (!GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(static_cast<std::uintptr_t>(address), bytes, ranges.data(), ranges.size() / 2, &count, nullptr) && count != 0) return AliasWrites::Unlisted;
+#endif
+        return AliasWrites::None;
+    }
     if (!GuestArena::GuestArenaAliasRanges_nid_no_patch(static_cast<std::uintptr_t>(address), bytes, ranges.data(), ranges.size() / 2, &count)) return AliasWrites::Unlisted;
     for (std::size_t index = 0; index < count; ++index) {
         const auto first = ranges[2 * index];

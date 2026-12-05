@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <array>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,9 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#endif
+#if defined(__linux__)
+#include <unistd.h>
 #endif
 
 namespace {
@@ -55,18 +59,22 @@ void WriteBackOnFlush(std::uint64_t, std::size_t) {
 
 class Fixture {
 public:
-    Fixture() {
+    explicit Fixture([[maybe_unused]] int shared = -1) {
 #ifdef _WIN32
         source = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(Bytes, 65536));
         Require(source != nullptr, "cannot reserve the memo fixture");
         GuestArena::GuestArenaCommit_nid_postfix(source, Bytes, PAGE_READWRITE, Bytes);
 #else
-        void* mapped = mmap(nullptr, Bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        const int flags = shared < 0 ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED;
+        void* mapped = mmap(nullptr, Bytes, PROT_READ | PROT_WRITE, flags, shared, 0);
         Require(mapped != MAP_FAILED, "cannot map the memo fixture");
         source = static_cast<std::byte*>(mapped);
 #endif
         { GuestAllocations::Mutation mutation; mutation.Add(source, Bytes, true, true, false); }
         for (std::size_t index = 0; index < Bytes; ++index) source[index] = static_cast<std::byte>(index * 13 >> 2);
+#ifndef _WIN32
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(source, Bytes);
+#endif
     }
 
     ~Fixture() {
@@ -75,6 +83,7 @@ public:
         GuestArena::GuestArenaReset_nid_postfix(source, Bytes);
         GuestArena::GuestArenaRelease_nid_postfix(source, Bytes);
 #else
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(source, Bytes);
         munmap(source, Bytes);
 #endif
     }
@@ -131,14 +140,16 @@ void Run(std::string_view mode) {
         std::function<void()> run;
         std::uint64_t GuestMemory::DigestMemoCounts::* reason;
     };
-    const std::vector<Invalidator> invalidators{
+    std::vector<Invalidator> invalidators{
         {"a collect epoch bump (a submission, wait, drain or reap)", [] { GuestMemory::BumpCollectEpoch(); }, &GuestMemory::DigestMemoCounts::epoch},
         {"an unranged driver store", [] { GuestMemory::BreakProofs(); }, &GuestMemory::DigestMemoCounts::storesAnywhere},
         {"a host write over the range", [&] { const GuestArena::HostWrite write(byte, 1); }, HostWriteReason},
         {"a guest signal (EOP interrupt or flip)", [] { GuestMemory::NoteGuestSignal(); }, &GuestMemory::DigestMemoCounts::signals},
         {"a mapping change", [&] { fixture.Remap(); }, &GuestMemory::DigestMemoCounts::mapping},
-        {"an unwatch", [&] { GuestMemory::Unwatch(fixture.Address(), Bytes); }, &GuestMemory::DigestMemoCounts::unwatched},
     };
+    if (RangedWrites || GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(fixture.Address(), Bytes)) {
+        invalidators.push_back({"an unwatch", [&] { GuestMemory::Unwatch(fixture.Address(), Bytes); }, &GuestMemory::DigestMemoCounts::unwatched});
+    }
     for (const auto& invalidator : invalidators) {
         Require(check(), std::string("unchanged guest memory did not match before ") + invalidator.name);
         *byte ^= std::byte{0x08};
@@ -282,6 +293,34 @@ void Run(std::string_view mode) {
     std::printf("%s", GuestMemory::DigestMemoReport().c_str());
 }
 
+#if defined(__linux__)
+void RunUnwatchedAlias(std::string_view mode) {
+    if (mode == "off" || !GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return;
+    struct Backing {
+        int fd = memfd_create("digest-alias", MFD_CLOEXEC);
+        ~Backing() { if (fd >= 0) close(fd); }
+    } backing;
+    Require(backing.fd >= 0 && ftruncate(backing.fd, Bytes) == 0, "cannot create the shared digest backing");
+    const Fixture first(backing.fd);
+    const Fixture peer(backing.fd);
+    if (!GuestWriteWatch::GuestWriteWatchAlias_nid_postfix(first.source, peer.source, Bytes)) {
+        std::puts("mapped alias digest test skipped: shared views could not be watched");
+        return;
+    }
+    std::vector<std::uint64_t> digests;
+    GuestMemory::PageDigests(first.Address(), std::span<const std::byte>(first.source, Bytes), digests);
+    GuestMemory::DigestMemo state;
+    GuestMemory::BumpCollectEpoch();
+    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(first.Address(), Bytes, digests, state, false); };
+    Require(check() && state.epoch != 0, "a complete alias listing did not permit a digest memo");
+    GuestMemory::Unwatch(peer.Address(), Bytes);
+    Require(check() && state.epoch == 0, "a digest memo was kept while a mapped peer was unwatched");
+    peer.source[17] ^= std::byte{1};
+    Require(!check(), "a write through a mapped unwatched peer was hidden by a digest memo");
+    std::puts("mapped unwatched alias digest test passed");
+}
+#endif
+
 #ifdef _WIN32
 void RunAliases(std::string_view mode) {
     const bool memo = mode != "off";
@@ -415,6 +454,8 @@ int main(int argc, char** argv) {
         Run(mode);
 #ifdef _WIN32
         RunAliases(mode);
+#elif defined(__linux__)
+        RunUnwatchedAlias(mode);
 #endif
         std::printf("digest epoch memo tests passed (%.*s)\n", static_cast<int>(mode.size()), mode.data());
         return 0;
