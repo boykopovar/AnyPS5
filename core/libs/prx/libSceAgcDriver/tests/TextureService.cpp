@@ -171,7 +171,7 @@ public:
             enabled12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
             enabled12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
             enabled12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
-            enabled12.timelineSemaphore = supported12.timelineSemaphore;
+            enabled12.timelineSemaphore = supported12.timelineSemaphore == VK_TRUE && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             enabled12.storageBuffer8BitAccess = supported12.storageBuffer8BitAccess;
             enabled12.uniformAndStorageBuffer8BitAccess = supported12.uniformAndStorageBuffer8BitAccess;
             enabled12.shaderInt8 = supported12.shaderInt8;
@@ -185,7 +185,7 @@ public:
             queue.pQueuePriorities = &priority;
             std::vector<const char*> extensionNames{VK_EXT_ROBUSTNESS_2_EXTENSION_NAME};
             if (hasExtension(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME);
-            if (enabled12.timelineSemaphore == VK_TRUE && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME)) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
+            if (enabled12.timelineSemaphore == VK_TRUE) extensionNames.push_back(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkDeviceCreateInfo device{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &enabled12};
             device.queueCreateInfoCount = 1;
             device.pQueueCreateInfos = &queue;
