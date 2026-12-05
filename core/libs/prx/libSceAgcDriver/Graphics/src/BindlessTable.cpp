@@ -130,82 +130,92 @@ void BindlessTable::Publish(Recorder& recorder) {
     }
     ++totals.publications;
     if (!assign && !rebuilt && changed.empty() && !clear) return;
-    if (discarded || discardBatch != batch) {
-        batchClearedSeen = false;
-        recorder.OnDiscard([this] {
-            std::lock_guard discardLock(mutex);
-            republish = true;
-            if (std::exchange(batchClearedSeen, false)) {
-                std::lock_guard ringLock(rings->mutex);
-                rings->clearSeen = true;
-            }
-        });
-        discardBatch = batch;
-    }
-    if (clear) batchClearedSeen = true;
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-    if (clear) {
-        context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, seen->Handle(), 0, VK_WHOLE_SIZE, 0u);
-        ++totals.seenClears;
-    }
-    const auto words = keys.Words();
-    const auto bytes = words.size() * sizeof(std::uint32_t);
-    if (grown) {
-        Require(table == nullptr || recorder.KeepWithOutstanding(table), "could not keep the previous bindless key table alive");
-        table = std::make_shared<Buffer>(context, bytes, DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        tableBuckets = keys.Buckets();
-    }
-    if (rebuilt) {
-        auto staging = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(staging->Bytes().data(), words.data(), bytes);
-        const VkBufferCopy region{0, 0, bytes};
-        context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, staging->Handle(), table->Handle(), 1, &region);
-        recorder.Keep(std::move(staging));
-        ++totals.uploads;
-    } else {
-        for (std::size_t first = 0; first < changed.size();) {
-            auto last = first;
-            while (last + 1u < changed.size() && changed[last + 1u] == changed[last] + 1u && (last + 2u - first) * Abi::BucketBytes <= UpdateBufferBytes) ++last;
-            const auto offset = static_cast<VkDeviceSize>(changed[first]) * Abi::BucketBytes;
-            context.Resolved(&DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, table->Handle(), offset, static_cast<VkDeviceSize>(last + 1u - first) * Abi::BucketBytes, words.data() + static_cast<std::size_t>(changed[first]) * Abi::BucketWords);
-            totals.bucketUpdates += last + 1u - first;
-            first = last + 1u;
-        }
-    }
-    if (assign || grown) {
-        if (assign) {
-            {
-                std::lock_guard ringLock(rings->mutex);
-                if (!rings->free.empty()) {
-                    ring = std::move(rings->free.back());
-                    rings->free.pop_back();
-                } else {
-                    ring = std::make_shared<Buffer>(context, RingWords(ringCapacity) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+    republish = true;
+    try {
+        if (discardBatch != batch) {
+            batchClearedSeen = false;
+            recorder.OnDiscard([this] {
+                std::lock_guard discardLock(mutex);
+                republish = true;
+                if (std::exchange(batchClearedSeen, false)) {
+                    std::lock_guard ringLock(rings->mutex);
+                    rings->clearSeen = true;
                 }
-            }
-            std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
-            ringBatch = batch;
-            ++totals.rings;
-            recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
-            recorder.OweHostRead();
+            });
+            discardBatch = batch;
         }
-        std::array<std::uint32_t, Abi::HeaderWords> fields{};
-        const auto tableAddress = table->DeviceAddress();
-        const auto ringAddress = ring->DeviceAddress();
-        fields[Abi::HeaderVersion] = Abi::Version;
-        fields[Abi::HeaderTableLow] = static_cast<std::uint32_t>(tableAddress);
-        fields[Abi::HeaderTableHigh] = static_cast<std::uint32_t>(tableAddress >> 32u);
-        fields[Abi::HeaderMask] = keys.Buckets() - 1u;
-        fields[Abi::HeaderRingLow] = static_cast<std::uint32_t>(ringAddress);
-        fields[Abi::HeaderRingHigh] = static_cast<std::uint32_t>(ringAddress >> 32u);
-        fields[Abi::HeaderRingCapacity] = ringCapacity;
-        const auto seenAddress = seen->DeviceAddress();
-        fields[Abi::HeaderSeenLow] = static_cast<std::uint32_t>(seenAddress);
-        fields[Abi::HeaderSeenHigh] = static_cast<std::uint32_t>(seenAddress >> 32u);
-        fields[Abi::HeaderSeenSlots] = seenSlots;
-        context.Resolved(&DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), 0, sizeof(fields), fields.data());
+        if (clear) batchClearedSeen = true;
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        if (clear) {
+            context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, seen->Handle(), 0, VK_WHOLE_SIZE, 0u);
+            ++totals.seenClears;
+        }
+        const auto words = keys.Words();
+        const auto bytes = words.size() * sizeof(std::uint32_t);
+        if (grown) {
+            Require(table == nullptr || recorder.KeepWithOutstanding(table), "could not keep the previous bindless key table alive");
+            table = std::make_shared<Buffer>(context, bytes, DeviceUsage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            tableBuckets = keys.Buckets();
+        }
+        if (rebuilt) {
+            auto staging = std::make_shared<Buffer>(context, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memcpy(staging->Bytes().data(), words.data(), bytes);
+            const VkBufferCopy region{0, 0, bytes};
+            recorder.Keep(staging);
+            context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, staging->Handle(), table->Handle(), 1, &region);
+            ++totals.uploads;
+        } else {
+            for (std::size_t first = 0; first < changed.size();) {
+                auto last = first;
+                while (last + 1u < changed.size() && changed[last + 1u] == changed[last] + 1u && (last + 2u - first) * Abi::BucketBytes <= UpdateBufferBytes) ++last;
+                const auto offset = static_cast<VkDeviceSize>(changed[first]) * Abi::BucketBytes;
+                context.Resolved(&DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, table->Handle(), offset, static_cast<VkDeviceSize>(last + 1u - first) * Abi::BucketBytes, words.data() + static_cast<std::size_t>(changed[first]) * Abi::BucketWords);
+                totals.bucketUpdates += last + 1u - first;
+                first = last + 1u;
+            }
+        }
+        if (assign || grown) {
+            if (assign) {
+                {
+                    std::lock_guard ringLock(rings->mutex);
+                    if (!rings->free.empty()) {
+                        ring = std::move(rings->free.back());
+                        rings->free.pop_back();
+                    } else {
+                        ring = std::make_shared<Buffer>(context, RingWords(ringCapacity) * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
+                    }
+                }
+                std::memset(ring->Bytes().data(), 0, Abi::RingRecordsWord * sizeof(std::uint32_t));
+                ringBatch = batch;
+                ++totals.rings;
+                recorder.OnComplete([shared = rings, held = ring] { drain(shared, held); });
+                recorder.OweHostRead();
+            }
+            std::array<std::uint32_t, Abi::HeaderWords> fields{};
+            const auto tableAddress = table->DeviceAddress();
+            const auto ringAddress = ring->DeviceAddress();
+            fields[Abi::HeaderVersion] = Abi::Version;
+            fields[Abi::HeaderTableLow] = static_cast<std::uint32_t>(tableAddress);
+            fields[Abi::HeaderTableHigh] = static_cast<std::uint32_t>(tableAddress >> 32u);
+            fields[Abi::HeaderMask] = keys.Buckets() - 1u;
+            fields[Abi::HeaderRingLow] = static_cast<std::uint32_t>(ringAddress);
+            fields[Abi::HeaderRingHigh] = static_cast<std::uint32_t>(ringAddress >> 32u);
+            fields[Abi::HeaderRingCapacity] = ringCapacity;
+            const auto seenAddress = seen->DeviceAddress();
+            fields[Abi::HeaderSeenLow] = static_cast<std::uint32_t>(seenAddress);
+            fields[Abi::HeaderSeenHigh] = static_cast<std::uint32_t>(seenAddress >> 32u);
+            fields[Abi::HeaderSeenSlots] = seenSlots;
+            context.Resolved(&DeviceFunctions::cmdUpdateBuffer, "vkCmdUpdateBuffer")(commands, header->Handle(), 0, sizeof(fields), fields.data());
+        }
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+        republish = false;
+    } catch (...) {
+        if (clear) {
+            std::lock_guard ringLock(rings->mutex);
+            rings->clearSeen = true;
+        }
+        throw;
     }
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
 }
 
 void BindlessTable::drain(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& drained) {
