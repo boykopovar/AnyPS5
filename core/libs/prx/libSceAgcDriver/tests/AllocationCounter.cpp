@@ -7,6 +7,7 @@ namespace {
 
 thread_local bool countingAllocations = false;
 thread_local std::size_t countedAllocations = 0;
+thread_local int failAfter = -1;
 
 }
 
@@ -26,7 +27,16 @@ extern "C" void AllocateForCount_nid_no_patch(std::size_t bytes) {
     ::operator delete(allocation);
 }
 
+extern "C" void SetAllocationFailureCountdown_nid_no_patch(int countdown) noexcept {
+    failAfter = countdown;
+}
+
 extern "C" void* __wrap__Znwy(std::size_t bytes) {
+    if (failAfter == 0) {
+        failAfter = -1;
+        throw std::bad_alloc();
+    }
+    if (failAfter > 0) --failAfter;
     if (countingAllocations) ++countedAllocations;
     return __real__Znwy(bytes);
 }

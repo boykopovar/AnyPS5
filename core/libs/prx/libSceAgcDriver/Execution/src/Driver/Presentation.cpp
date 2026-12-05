@@ -8,6 +8,7 @@
 #include <algorithm>
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
 #include <cstdlib>
+#include <shared_mutex>
 
 namespace AgcDriver::DriverDetail {
 
@@ -110,6 +111,11 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     std::shared_ptr<VulkanDevice> presenting;
     timing.Mark("validate");
     try {
+        std::shared_lock use(deviceReplacement);
+        if (const auto bindless = device.Load(); bindless != nullptr && bindless->TextureServiceRunning()) {
+            bindless->BindlessPresentWait();
+            timing.Mark("bindless_wait");
+        }
         bool submitted = false;
         bool presentable = false;
         bool trailing = false;
@@ -131,6 +137,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
             presentable = presenting->Presentable();
             if (buffer != nullptr) require(buffer->width == window.width && buffer->height == window.height, "display buffer extent differs from output");
         }
+        use.unlock();
 
         if (presentable && !syncFlip) {
             if (inFlight != 0) {
