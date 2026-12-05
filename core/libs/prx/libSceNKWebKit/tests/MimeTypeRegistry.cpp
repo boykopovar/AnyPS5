@@ -7,7 +7,6 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
-#include <functional>
 #include <string>
 
 namespace {
@@ -455,16 +454,6 @@ void TestLegacyLookups() {
     Require(!_ZN7WebCore16MIMETypeRegistry23isSystemPreviewMIMETypeERKN3WTF6StringE(MakeString(nullptr)));
 }
 
-void RequireThrowsNotImplemented(const std::function<void()>& fn) {
-    bool threw = false;
-    try {
-        fn();
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
-}
-
 void TestLettersComparison() {
     auto& textTrack = _ZN7WebCore16MIMETypeRegistry28isSupportedTextTrackMIMETypeERKN3WTF6StringE;
     Require(textTrack(MakeString("text\x0Fvtt")));
@@ -538,10 +527,11 @@ void TestCanShowMIMEType() {
     Require(!canShow(MakeString("text/calendar")));
     Require(!canShow(MakeString("")));
     Require(!canShow(MakeString(nullptr)));
-    RequireThrowsNotImplemented([&] { (void)canShow(MakeString("video/mp4")); });
-    RequireThrowsNotImplemented([&] { (void)canShow(MakeString("application/octet-stream")); });
-    RequireThrowsNotImplemented([&] { (void)canShow(MakeString("application/x-ftp-directory")); });
-    RequireThrowsNotImplemented([&] { (void)canShow(MakeString("application/x-mpegurl")); });
+    Require(!canShow(MakeString("video/mp4")));
+    Require(!canShow(MakeString("audio/mpeg")));
+    Require(!canShow(MakeString("application/octet-stream")));
+    Require(!canShow(MakeString("application/x-ftp-directory")));
+    Require(!canShow(MakeString("application/x-mpegurl")));
 }
 
 void TestExtensionsForMIMEType() {
@@ -616,8 +606,10 @@ void TestIsSupportedMediaMIMEType() {
     auto& isSupportedMedia = _ZN7WebCore16MIMETypeRegistry24isSupportedMediaMIMETypeERKN3WTF6StringE;
     Require(!isSupportedMedia(MakeString("")));
     Require(!isSupportedMedia(MakeString(nullptr)));
-    RequireThrowsNotImplemented([&] { (void)isSupportedMedia(MakeString("video/mp4")); });
-    RequireThrowsNotImplemented([&] { (void)isSupportedMedia(MakeString("audio/mpeg")); });
+    Require(!isSupportedMedia(MakeString("video/mp4")));
+    Require(!isSupportedMedia(MakeString("audio/mpeg")));
+    Require(!isSupportedMedia(MakeString("video/webm")));
+    Require(!isSupportedMedia(MakeString("text/html")));
 }
 
 }  // namespace
