@@ -125,6 +125,8 @@ BindlessPrepared DriverBindlessResolver::Prepare(const DeviceImageKeys::Key& key
         }
     }
     state->resource = DecodeTextureResource(state->words);
+    if (!context.imageViewMinLod && EffectiveMinLod(state->resource) != 0.0f)
+        throw BindlessKeyRefusal("a sampled image table entry has a minimum LOD clamp, which needs VK_EXT_image_view_min_lod");
     const auto shape = ShapeOf(mode.dimension);
     const auto dimension = state->resource.dimension;
     state->firstLayer = (shape == ShaderRecompiler::DescriptorImageShape::Image2D && (dimension == TextureDimension::k2DArray || (mode.depthCompare && dimension == TextureDimension::k1DArray))) || (shape == ShaderRecompiler::DescriptorImageShape::Image1D && dimension == TextureDimension::k1DArray);
