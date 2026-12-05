@@ -27,6 +27,7 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -483,7 +484,13 @@ int APS5_VABI NpWebInitialize() {
     const int userCtx = sceNpWebApi2CreateUserContext(libCtx, npUserId_nid_no_patch);
     if (userCtx < 0) return userCtx;
     npWebUserCtxId_nid_no_patch = userCtx;
-    const int asmResult = sceNpAsmClientCreateResourceContext();
+    SceNpAsmClientResourceContextParams asmParams{};
+    asmParams.httpCtxId = http;
+    asmParams.mallocFn = std::malloc;
+    asmParams.reallocFn = std::realloc;
+    asmParams.freeFn = std::free;
+    const int asmResult =
+        sceNpAsmClientCreateResourceContext(&asmParams, &npWebAsmCtxId_nid_no_patch, std::malloc);
     if (asmResult < 0) return asmResult;
     return 0;
 }
@@ -502,7 +509,7 @@ int APS5_VABI NpWebTerminate() {
         npWebLibCtxId_nid_no_patch = -1;
     }
     if (npWebAsmCtxId_nid_no_patch != -1) {
-        sceNpAsmClientDeleteResourceContext();
+        sceNpAsmClientDeleteResourceContext(npWebAsmCtxId_nid_no_patch);
         npWebAsmCtxId_nid_no_patch = -1;
     }
     if (npWebHttp2Id_nid_no_patch != -1) {
