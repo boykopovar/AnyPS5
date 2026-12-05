@@ -3285,6 +3285,7 @@ struct PixelDraw {
     bool pixelHeap = false;
     bool pixelTableBinding = false;
     std::uint32_t quadBroadcasts = 0;
+    std::uint32_t entrySwitches = 0;
 };
 
 PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV) {
@@ -3351,7 +3352,13 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     PixelDraw result;
     result.vertexHeap = vertexResult.bindlessHeap;
     result.pixelHeap = pixelResult.bindlessHeap;
-    ForEachSpirvInstruction(pixelResult.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t>) {
+    std::uint32_t entry = 0u;
+    bool inEntry = false;
+    ForEachSpirvInstruction(pixelResult.spirv.Words(), [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (opcode == spv::OpEntryPoint && instruction.size() > 2u) entry = instruction[2];
+        if (opcode == spv::OpFunction && instruction.size() > 2u) inEntry = entry == instruction[2];
+        if (opcode == spv::OpFunctionEnd) inEntry = false;
+        if (opcode == spv::OpSwitch && inEntry) ++result.entrySwitches;
         if (opcode == SpirvQuadBroadcast) ++result.quadBroadcasts;
     });
     result.pixelTableBinding = std::any_of(pixelResult.bindings.begin(), pixelResult.bindings.end(), [](const auto& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTable; });
@@ -3495,6 +3502,16 @@ void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
         RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
         Require(service.Totals().misses - before.misses <= 2u, what + ": more than its 2 T#s missed");
     }
+    alignas(256) static constexpr auto mixedQuadCode = [] {
+        auto code = PixelRuntimePointerCode;
+        code[2] = 0x2c101080u;
+        return code;
+    }();
+    const auto mixed = DrawPixelTable(device, mixedQuadCode, pointers, 0u, SamplePointSampler, 2.0f * scale, 2.0f * scale);
+    RequirePixelHeap(mixed, "runtime image address mixed quad", device);
+    Require(mixed.quadBroadcasts == 0u || mixed.entrySwitches >= 4u,
+        "runtime image address mixed quad: implicit samples share a lane-divergent mode switch");
+    RequirePixels([](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(x & 1u), 7u, 255u}; }, "runtime image address mixed quad");
     std::puts("runtime image address pixel: T#s behind a waterfall pointer are served through the miss ring");
 }
 
