@@ -1,16 +1,17 @@
 #include "PipelineWarmPolicy.hpp"
 #include "PipelineRetranslate.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderDiskCache.hpp"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
-#include <fstream>
 #include <iostream>
 #include <mutex>
 #include <string>
@@ -49,14 +50,9 @@ std::uint64_t AvailableBytes() {
     if (GlobalMemoryStatusEx(&status) == 0) throw std::runtime_error("GlobalMemoryStatusEx failed");
     return status.ullAvailPhys;
 #else
-    std::ifstream meminfo("/proc/meminfo");
-    std::string name;
-    std::uint64_t kilobytes = 0;
-    while (meminfo >> name >> kilobytes) {
-        if (name == "MemAvailable:") return kilobytes * 1024u;
-        meminfo.ignore(64, '\n');
-    }
-    throw std::runtime_error("/proc/meminfo has no MemAvailable line");
+    const auto available = AgcDriver::HostCompileHeadroom();
+    if (!available) throw std::runtime_error("available host memory could not be measured");
+    return *available;
 #endif
 }
 
@@ -87,8 +83,7 @@ public:
         if (capBytes == 0) return;
         rlimit limit{};
         if (getrlimit(RLIMIT_DATA, &limit) != 0) throw std::runtime_error("getrlimit RLIMIT_DATA failed");
-        limit.rlim_cur = static_cast<rlim_t>(capBytes);
-        if (limit.rlim_max != RLIM_INFINITY && limit.rlim_cur > limit.rlim_max) limit.rlim_cur = limit.rlim_max;
+        limit.rlim_cur = std::min({limit.rlim_cur, limit.rlim_max, static_cast<rlim_t>(capBytes)});
         if (setrlimit(RLIMIT_DATA, &limit) != 0) throw std::runtime_error("setrlimit RLIMIT_DATA failed");
 #endif
     }
@@ -149,7 +144,13 @@ class Watchdog {
 public:
     Watchdog(const Options& options, const ProcessBounds& bounds, AgcDriver::VulkanDevice& device) : options(options), bounds(bounds), device(device), thread([this] { run(); }) {}
 
-    ~Watchdog() {
+    ~Watchdog() { Finish(); }
+
+    Watchdog(const Watchdog&) = delete;
+    Watchdog& operator=(const Watchdog&) = delete;
+
+    void Finish() {
+        if (!thread.joinable()) return;
         {
             std::lock_guard lock(mutex);
             finished = true;
@@ -158,18 +159,24 @@ public:
         thread.join();
     }
 
-    Watchdog(const Watchdog&) = delete;
-    Watchdog& operator=(const Watchdog&) = delete;
-
     bool Stopped() const { return stopped.load(std::memory_order_acquire); }
     std::uint64_t LowestBytes() const { return lowest.load(std::memory_order_acquire); }
+    bool SamplingFailed() const { return samplingFailed; }
 
 private:
     void run() {
         std::unique_lock lock(mutex);
         while (!finished) {
             lock.unlock();
-            const auto available = AvailableBytes();
+            std::uint64_t available;
+            try {
+                available = AvailableBytes();
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "pipeline warm: memory sampling failed: %s\n", error.what());
+                samplingFailed = true;
+                device.CancelPipelineWarm();
+                return;
+            }
             if (available < lowest.load(std::memory_order_relaxed)) lowest.store(available, std::memory_order_release);
             switch (AgcDriver::PipelineWarm::Judge(available, options)) {
                 case AgcDriver::PipelineWarm::MemoryAction::Kill:
@@ -195,6 +202,7 @@ private:
     std::mutex mutex;
     std::condition_variable wake;
     bool finished = false;
+    bool samplingFailed = false;
     std::atomic<bool> stopped{false};
     std::atomic<std::uint64_t> lowest{UINT64_MAX};
     std::thread thread;
@@ -281,6 +289,7 @@ int Run(const Options& options) {
     std::optional<PipelineCacheSaveOutcome> publication;
     bool probing = false;
     bool stopped = false;
+    bool samplingFailed = false;
     std::uint64_t lowest = available;
     {
         AgcDriver::VulkanDevice::CompileOnly mode;
@@ -290,11 +299,13 @@ int Run(const Options& options) {
         probing = device.ProbesPipelineCompiles();
         if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
         {
-            const Watchdog watchdog(options, bounds, device);
+            Watchdog watchdog(options, bounds, device);
             if (captured) retranslated = AgcDriver::Tools::RetranslatePipelineInputs(*captured, device, options.workers, [&] { return watchdog.Stopped(); });
             else totals = device.WarmPipelineJournal();
+            watchdog.Finish();
             stopped = watchdog.Stopped();
             lowest = std::min(lowest, watchdog.LowestBytes());
+            samplingFailed = watchdog.SamplingFailed();
         }
         if (!stopped && !options.dryRun) publication = device.PublishPipelineCache();
     }
@@ -309,6 +320,7 @@ int Run(const Options& options) {
                      retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
         std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
+        if (samplingFailed) return Failed;
         if (stopped) return Memory;
         if (!published) return Uncovered;
         if (retranslated.uncovered != 0 || retranslated.graphicsUncovered != 0) return Uncovered;
@@ -326,7 +338,8 @@ int Run(const Options& options) {
                  static_cast<unsigned long long>(totals.needed), static_cast<unsigned long long>(totals.created), static_cast<unsigned long long>(totals.resident), static_cast<unsigned long long>(totals.wouldCompile), static_cast<unsigned long long>(totals.unprobed), static_cast<unsigned long long>(totals.skipped), static_cast<unsigned long long>(totals.refused), static_cast<unsigned long long>(totals.cancelled), totals.longestMilliseconds,
                  static_cast<unsigned long long>(blobBefore), static_cast<unsigned long long>(BlobBytes(directory)), seconds, static_cast<unsigned long long>(bounds.PeakBytes() / MiB), static_cast<unsigned long long>(lowest / MiB), static_cast<unsigned long long>(cap / MiB), stopped ? "true" : "false");
     std::fflush(stdout);
-    if (stopped) return Memory;
+    if (samplingFailed) return Failed;
+    if (stopped || journal.replayMemoryRefused != 0) return Memory;
     return !published || journal.replayFailed != 0 ? Failed : Done;
 }
 

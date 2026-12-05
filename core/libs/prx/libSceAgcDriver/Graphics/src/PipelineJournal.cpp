@@ -418,11 +418,6 @@ bool replaceFile(const std::filesystem::path& temporary, const std::filesystem::
 #endif
 }
 
-std::atomic<bool>& exclusiveUseHere() {
-    static std::atomic<bool> held{false};
-    return held;
-}
-
 class FileLock {
 public:
     explicit FileLock(const std::filesystem::path& path, bool exclusive = true, bool nonblocking = false) {
@@ -432,6 +427,7 @@ public:
         OVERLAPPED overlapped{};
         const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0);
         if (!LockFileEx(handle, flags, 0, 1, 0, &overlapped)) {
+            contended = GetLastError() == ERROR_LOCK_VIOLATION;
             CloseHandle(handle);
             handle = INVALID_HANDLE_VALUE;
         }
@@ -439,6 +435,7 @@ public:
         descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0);
         if (descriptor >= 0 && ::flock(descriptor, flags) != 0) {
+            contended = errno == EWOULDBLOCK;
             ::close(descriptor);
             descriptor = -1;
         }
@@ -467,7 +464,10 @@ public:
     bool Held() const { return descriptor >= 0; }
 #endif
 
+    bool Contended() const { return contended; }
+
 private:
+    bool contended = false;
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
 #else
@@ -890,12 +890,6 @@ private:
         const char* off = std::getenv("APS5_NO_PIPELINE_JOURNAL");
         if ((off != nullptr && std::strcmp(off, "0") != 0) || !ShaderRecompiler::ShaderDiskCache::Enabled()) return;
         const auto directory = PipelineJournalDirectory();
-        if (!exclusiveUseHere().load(std::memory_order_acquire)) {
-            std::error_code error;
-            std::filesystem::create_directories(directory, error);
-            use = PipelineJournalUse::TryAcquire(directory, PipelineJournalUse::Mode::Shared);
-            if (use == nullptr) std::fprintf(stderr, "[pipeline-journal] could not claim shared use of %s; the journal uses its file lock\n", directory.string().c_str());
-        }
         path = directory / "pipelines.journal";
         lockPath = directory / "pipelines.journal.lock";
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
@@ -1305,7 +1299,6 @@ private:
 
     std::filesystem::path path;
     std::filesystem::path lockPath;
-    std::unique_ptr<PipelineJournalUse> use;
     std::uint64_t maxBytes = 0;
     std::atomic<std::uint64_t> device{0};
     std::atomic<bool> bound{false};
@@ -1848,7 +1841,7 @@ void FlushPipelineJournal() {
 void ReportPipelineJournal() {
     if (!profiling() || !Journal::Instance().Enabled()) return;
     const auto totals = PipelineJournalTotals();
-    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped (store full), %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
+    AgcDriver::ProfilePrint_nid_no_patch("[pipeline-journal] loaded %llu pipelines, %llu modules (%.1f MiB, %.0f ms); replay on %u threads: %llu graphics and %llu compute built, %llu present, %llu skipped, %llu refused (host memory), %llu rejected, %llu failed in %.0f ms, holding at most %.1f MiB of modules; recorded this run: %llu graphics, %llu compute, %llu modules (%.1f MiB), %llu write failures, %llu records evicted (%.1f MiB)\n",
                                          static_cast<unsigned long long>(totals.loadedRecipes), static_cast<unsigned long long>(totals.loadedModules), static_cast<double>(totals.loadedBytes) / (1024.0 * 1024.0), totals.loadMs, totals.replayThreads,
                                          static_cast<unsigned long long>(totals.replayedGraphics), static_cast<unsigned long long>(totals.replayedCompute), static_cast<unsigned long long>(totals.replayPresent), static_cast<unsigned long long>(totals.replaySkipped), static_cast<unsigned long long>(totals.replayMemoryRefused), static_cast<unsigned long long>(totals.replayRejected), static_cast<unsigned long long>(totals.replayFailed), totals.replayMs, static_cast<double>(totals.replayHeldPeakBytes) / (1024.0 * 1024.0),
                                          static_cast<unsigned long long>(totals.recordedGraphics), static_cast<unsigned long long>(totals.recordedCompute), static_cast<unsigned long long>(totals.recordedModules), static_cast<double>(totals.writtenBytes) / (1024.0 * 1024.0), static_cast<unsigned long long>(totals.writeFailures), static_cast<unsigned long long>(totals.evictedRecords), static_cast<double>(totals.evictedBytes) / (1024.0 * 1024.0));
@@ -1869,24 +1862,22 @@ std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context&
 }
 
 struct PipelineJournalUse::Lock {
-    Lock(const std::filesystem::path& directory, Mode mode) : file(directory / "pipelines.journal.users", mode == Mode::Exclusive, true), mode(mode) {}
+    Lock(const std::filesystem::path& directory, Mode mode) : file(directory / "pipelines.journal.users", mode == Mode::Exclusive, true) {}
     FileLock file;
-    Mode mode;
 };
 
 PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::move(lock)) {}
 
-std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode) {
+std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure) {
     auto lock = std::make_unique<Lock>(directory, mode);
-    if (!lock->file.Held()) return nullptr;
-    std::unique_ptr<PipelineJournalUse> result(new PipelineJournalUse(std::move(lock)));
-    if (mode == Mode::Exclusive) exclusiveUseHere().store(true, std::memory_order_release);
-    return result;
+    if (!lock->file.Held()) {
+        if (failure != nullptr) *failure = lock->file.Contended() ? Failure::Contended : Failure::Io;
+        return nullptr;
+    }
+    return std::unique_ptr<PipelineJournalUse>(new PipelineJournalUse(std::move(lock)));
 }
 
-PipelineJournalUse::~PipelineJournalUse() {
-    if (lock->mode == Mode::Exclusive) exclusiveUseHere().store(false, std::memory_order_release);
-}
+PipelineJournalUse::~PipelineJournalUse() = default;
 
 std::filesystem::path PipelineJournalDirectory() {
     const auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
