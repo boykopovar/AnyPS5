@@ -519,6 +519,21 @@ int main(int argc, char** argv) {
             Check(saved[24 + 48] == static_cast<char>(0xa1), "a save after an external merge lost the cache's own entry");
             Check(creations == before + 1, "a cache that lacks another writer's entries saved over the file without merging it");
         }
+#ifdef _WIN32
+        {
+            _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+            PipelineCache writer(context, properties);
+            const auto payloadBytes = std::size_t{64} << 20u;
+            Grow(writer.Handle(), payloadBytes);
+            writer.SaveNow();
+            Check(std::filesystem::file_size(file) == 24 + payloadBytes, "the large external cache was not written");
+        }
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "17592186044415");
+        before = creations.load();
+        Check(cache->Publish() == PipelineCacheSaveOutcome::Failed, "publication exceeded the external cache read reserve");
+        Check(creations == before, "publication built a merge cache before checking the external file's memory reserve");
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+#endif
         cache.reset();
         Check(caches.empty(), "the external-merge test leaked Vulkan objects");
         std::puts("external-merge: a cache kept merging the file after another writer changed it, also after settling without a write");
