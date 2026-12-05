@@ -54,7 +54,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 54 * PlaneBytes;
+constexpr std::size_t BlockBytes = 60 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -362,6 +362,30 @@ void HtileOnlyReplacementCase(AgcDriver::VulkanDevice& device, const DepthFastCl
     RequireCount(DepthFastClearHarness::Draw(device, shaders, target, {}), 0, what);
 }
 
+void SharedReplacementClear(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* first, std::uint8_t* second, std::uint8_t* metadata, bool reverse) {
+    using namespace AgcDriver::Graphics;
+    const auto htile = Address(metadata);
+    std::memset(metadata, 0xff, DepthFastClearHarness::HtileBytes);
+    Fill(first, VK_FORMAT_D32_SFLOAT);
+    Fill(second, VK_FORMAT_D32_SFLOAT);
+    const auto a = Plane(first, VK_FORMAT_D32_SFLOAT, htile);
+    const auto b = Plane(second, VK_FORMAT_D32_SFLOAT, htile);
+    const DepthFastClearHarness::DrawOptions initialize{.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS};
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, a, initialize));
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, b, initialize));
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, a, {}), 0, "the first plane before replacement");
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, b, {}), 0, "the second plane before replacement");
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    RetireDepthSurfaces(context.device, Address(first), PlaneBytes);
+    RetireDepthSurfaces(context.device, Address(second), PlaneBytes);
+    NoteHtileDepthClear(htile, DepthFastClearHarness::HtileBytes);
+    if (reverse) NoteCopyDestination(htile, DepthFastClearHarness::HtileBytes);
+    static_cast<void>(RetireReplacedDepth_nid_no_patch(htile, DepthFastClearHarness::HtileBytes));
+    std::fill_n(reinterpret_cast<std::uint32_t*>(metadata), DepthFastClearHarness::HtileBytes / sizeof(std::uint32_t), 0xfffffff0u);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, reverse ? b : a, {}), Covered, "the first binding after shared HTILE replacement");
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, reverse ? a : b, {}), Covered, "the second binding after shared HTILE replacement");
+}
+
 }
 
 int main() {
@@ -401,6 +425,8 @@ int main() {
                 CreationOrderCase(*device, shaders, block.Plane(first), block.Plane(first + 1u), block.Plane(first + 2u), retiredCreatedLast, independent, std::string("a retired D32 surface with HTILE created ") + (retiredCreatedLast ? "after" : "before") + " the D32S8 surface that took its plane back, a depth clear noted on it, then " + (independent ? "an independent R32F storage image" : "a storage write through the owner") + " over the whole plane, bound again");
             }
         }
+        SharedReplacementClear(*device, shaders, block.Plane(54), block.Plane(55), block.Plane(56), false);
+        SharedReplacementClear(*device, shaders, block.Plane(57), block.Plane(58), block.Plane(59), true);
         HtileOnlyReplacementCase(*device, shaders, block.Plane(40), block.Plane(41), false, "a retired D32 surface with drawn depth whose HTILE memory alone was replaced with the same metadata, bound again");
         HtileOnlyReplacementCase(*device, shaders, block.Plane(42), block.Plane(43), true, "a retired D32 surface with drawn depth and a depth clear queued on it, whose HTILE memory alone was then replaced with metadata that is not a clear, bound again");
         for (const std::uint32_t groups : {0u, 1u, 2u}) {

@@ -1406,6 +1406,8 @@ public:
     }
 
     void ForgetMetadataClear() {
+        replacedHtile = true;
+        replacementClear = 0;
         ForgetClear(pendingClear & ((depthFill.has_value() ? 0u : VK_IMAGE_ASPECT_DEPTH_BIT) | (stencilFill.has_value() ? 0u : VK_IMAGE_ASPECT_STENCIL_BIT)));
         expanded = false;
     }
@@ -1532,6 +1534,8 @@ public:
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> hostEverWritten = std::make_shared<std::atomic<bool>>(false);
     bool retired = false;
+    bool replacedHtile = false;
+    VkImageAspectFlags replacementClear = 0;
 
     bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
         const auto end = address + bytes;
@@ -1703,6 +1707,10 @@ public:
             throw std::runtime_error(text);
         }
         return false;
+    }
+
+    void PrepareDepthUpload() {
+        if (DepthUploadImage(context)) static_cast<void>(depthUploadImage());
     }
 
     bool CopyStagingToDepth(VkCommandBuffer commands, VkBuffer staging, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch = nullptr) {
@@ -3249,6 +3257,7 @@ public:
         if (fallbackDepthFormat(base.format, hostFormat)) {
             Require(context.detiler != nullptr, "a layered depth conversion requires a texture detiler");
             Require(conversion != nullptr, "a layered depth conversion needs its staging buffers");
+            if (!toStorage) for (const auto& slice : slices) slice.surface->PrepareDepthUpload();
             const auto hostLayerBytes = hostSliceBytes();
             const auto paddedLayerBytes = paddedR16Bytes();
             const auto paddedWidth = paddedDepthRowTexels(extent.width);
@@ -4007,6 +4016,22 @@ void forgetCopiesInside(std::uint64_t address, std::size_t bytes) {
     std::erase_if(copyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
 }
 
+void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
+    std::lock_guard lock(copyDestinationsMutex());
+    auto& ranges = copyDestinations();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+    kept.reserve(ranges.size());
+    for (const auto& [first, last] : ranges) {
+        if (last <= address || end <= first) {
+            kept.emplace_back(first, last);
+            continue;
+        }
+        if (first < address) kept.emplace_back(first, address);
+        if (end < last) kept.emplace_back(end, last);
+    }
+    ranges.swap(kept);
+}
+
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
     if (target.htileAddress == 0) return 0;
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(target.extent));
@@ -4489,6 +4514,7 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
+    forgetReplacedCopies(address, end);
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
     for (const auto& surface : surfaces()) {
         const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
@@ -4673,7 +4699,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     ClaimMultisampleTargetMemory(target.address, planeBytes(target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u));
     if (target.stencilAddress != 0u) ClaimMultisampleTargetMemory(target.stencilAddress, planeBytes(1u));
     if (target.htileAddress != 0u) ClaimMultisampleTargetMemory(target.htileAddress, HtileMetadataBytes(target.extent));
-    const auto htileCleared = RoutesToNativeDepthOwner(target) ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
+    auto htileCleared = RoutesToNativeDepthOwner(target) ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
@@ -4694,6 +4720,17 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         std::erase_if(depthGuards(), [&](const auto& range) { return range.active == surface->active; });
         anyDepthGuard().store(!depthGuards().empty(), std::memory_order_release);
         surface = nullptr;
+    }
+    if (htileCleared != 0u) {
+        for (const auto& candidate : surfaces()) {
+            if (candidate.get() == surface || candidate->context.device != context.device || !candidate->replacedHtile || !candidate->retired || !candidate->active->load(std::memory_order_acquire)) continue;
+            const auto& other = candidate->target;
+            if (other.htileAddress == target.htileAddress && other.htileStencil == target.htileStencil && HtileMetadataBytes(other.extent) == HtileMetadataBytes(target.extent)) candidate->replacementClear |= htileCleared;
+        }
+    }
+    if (surface != nullptr) {
+        htileCleared |= std::exchange(surface->replacementClear, 0u);
+        surface->replacedHtile = false;
     }
     const bool created = surface == nullptr;
     if (!created) surface->ProveOverwrite();
