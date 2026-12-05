@@ -802,6 +802,34 @@ static void CheckNetMemory() {
     Require(*sceNetErrnoLoc() == 33);
 }
 
+static void CheckReceiveWaitAll() {
+    constexpr int WaitAll = 0x40;
+    const int listener = sceNetSocket("waitall-listener", 2, 1, 6);
+    const int client = sceNetSocket("waitall-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    for (const bool from : {false, true}) {
+        auto sender = std::async(std::launch::async, [client] {
+            const bool first = sceNetSend(client, "abc", 3, 0) == 3;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            return first && sceNetSend(client, "def", 3, 0) == 3;
+        });
+        char received[6]{};
+        const auto count = from ? sceNetRecvfrom(accepted, received, sizeof(received), WaitAll, nullptr, nullptr)
+                                : sceNetRecv(accepted, received, sizeof(received), WaitAll);
+        Require(sender.get() && count == 6 && std::memcmp(received, "abcdef", 6) == 0);
+    }
+    Require(sceNetSend(client, "xy", 2, 0) == 2 && sceNetShutdown(client, 1) == 0);
+    char partial[8]{};
+    Require(sceNetRecv(accepted, partial, sizeof(partial), WaitAll) == 2 && std::memcmp(partial, "xy", 2) == 0);
+    for (const int socket : {accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
+}
+
 static void CheckUnboundSocketName() {
     for (const int family : {2, 28}) {
         for (const int type : {1, 2}) {
@@ -3322,6 +3350,7 @@ int main(int argc, char** argv) {
     CheckUnboundSocketName();
     CheckUnboundDatagramReceive();
     CheckConnectedDatagramSendto();
+    CheckReceiveWaitAll();
     CheckUnboundDatagramShutdown();
     CheckUnboundDatagramLaterAddress();
     CheckUnboundDatagramTimeoutAfterAddress();
