@@ -3178,6 +3178,7 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     access.valid = Binary(state, spv::OpIEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, first, ConstantU32(state, BindlessStatusShift)), ConstantU32(state, BindlessOk));
     access.selector = BindlessExtract(state, result, 1u);
     state.tableAccess = {};
+    state.tableAccess.bindless = true;
     state.tableAccess.element = Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, BindlessImageAbi::SlotMask));
     DecorateTableNonUniform(state, state.tableAccess.element);
     state.tableAccess.dword3 = BindlessExtract(state, result, 2u);
@@ -3186,7 +3187,6 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
         DecorateTableNonUniform(state, state.tableAccess.samplerElement);
     }
     state.tableAccess.active = true;
-    state.tableAccess.bindless = true;
     return access;
 }
 
