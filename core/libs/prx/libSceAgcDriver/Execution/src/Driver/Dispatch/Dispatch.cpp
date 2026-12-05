@@ -757,7 +757,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
             const BackgroundWaitScope backgroundWait;
-            auto invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
+            const bool deferPreparation = AsyncDrawCompile();
+            const bool pauseBuild = !resolving && !deferPreparation && KernelGuestClockPauseEnabled_nid_no_patch();
+            auto invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
             timing.Mark("prepared_invocation");
 
             const auto waitedBefore = traceCapSync() ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
@@ -776,7 +778,6 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
 
             timing.Mark("capture_resources");
-            const bool pauseBuild = !resolving && !AsyncDrawCompile() && KernelGuestClockPauseEnabled_nid_no_patch();
             const auto materialize = [&] {
                 if (pauseBuild) {
                     if (auto memoized = invocation.MaterializeIfMemoized(*capture)) return memoized;
@@ -789,7 +790,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 stagedPlain = StartStagedBuild(localDevice, compiledResult, address);
                 request.target.windowSelects = false;
                 request.context.memory = memory;
-                invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
+                invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
                 shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
                 capture = [&] {
                     const SampledReadScope sampling(evidenceReads);

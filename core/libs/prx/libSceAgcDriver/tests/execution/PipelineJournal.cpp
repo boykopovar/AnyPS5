@@ -1197,10 +1197,26 @@ int main(int argc, char** argv) {
             Block output(BlockBytes);
             std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
             const auto code = ComputeCode(0);
-            const auto shader = CompileCompute(*device, code, AddressWords(output), 32);
+            const auto words = AddressWords(output);
+            const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+            AgcDriver::DriverDetail::ShaderSnapshot snapshot{address, 0, 0, {code.begin(), code.end()}, {}};
+            const std::span<const std::uint32_t> snapshotCode(snapshot.code);
+            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{address, std::as_bytes(snapshotCode)}}};
+            const ShaderRecompiler::ShaderComputeStageInfo compute{{NarrowConstantStoreFixture::Threads, 1, 1}, 0, {false, false, false}, false, 1, {}};
+            const ShaderRecompiler::RecompileRequest request{
+                {ShaderStage::Compute, address, snapshotCode, 0, {}},
+                {32, 0, words, compute, std::nullopt, std::nullopt, memory},
+                device->Target(), {0, 0, 0, 128}, std::nullopt, false,
+            };
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            const auto afterPreparation = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(afterPreparation > before, "first-use shader preparation missed its guest clock hold");
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            Require(KernelGuestClockPausedNanos_nid_no_patch() == afterPreparation, "a prepared shader hit paused guest time");
+            const auto shader = CompileCompute(*device, code, words, 32);
             device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
             device->WaitIdle();
-            Require(KernelGuestClockPausedNanos_nid_no_patch() > before, "the first queue pipeline missed its guest clock hold");
+            Require(KernelGuestClockPausedNanos_nid_no_patch() > afterPreparation, "the first queue pipeline missed its guest clock hold");
             ExpectConstantStore(output, "pipeline clock test");
             return 0;
         }
