@@ -372,6 +372,7 @@ void frameSegment(
 
         const auto codeEnd = std::min<std::size_t>(segSize, limit + 15);
         std::vector<std::uint8_t> code(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(codeEnd));
+        const auto segmentBytes = code.size();
         code.resize(code.size() + 15, 0xcc);
         std::vector<Insn> body;
         bool invalid = false;
@@ -381,6 +382,11 @@ void frameSegment(
             const auto& match = matches[m];
             const auto address = start + static_cast<std::size_t>(match.Offset);
             if (address >= limit) break;
+            if (static_cast<std::size_t>(match.Offset) + match.Length > segmentBytes) {
+                skip("instruction crosses the segment end");
+                invalid = true;
+                break;
+            }
             if (int3(match) && std::all_of(matches.begin() + static_cast<std::ptrdiff_t>(m), matches.end(), int3)) break;
             const auto info = decoder.DecodeInstruction(code.data() + match.Offset, match.Length);
             const bool crossing = address + match.Length > limit;
