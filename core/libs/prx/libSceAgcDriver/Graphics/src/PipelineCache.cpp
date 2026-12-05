@@ -304,7 +304,7 @@ PipelineCacheSaveOutcome PipelineCache::save(bool final, bool waitForPipelines, 
         const Context& context;
         VkPipelineCache& cache;
         void Reset() {
-            if (cache == VK_NULL_HANDLE) return Failed;
+            if (cache == VK_NULL_HANDLE) return;
             context.Function<PFN_vkDestroyPipelineCache>("vkDestroyPipelineCache")(context.device, cache, nullptr);
             cache = VK_NULL_HANDLE;
         }
