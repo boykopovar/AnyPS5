@@ -1523,6 +1523,8 @@ class IntervalDigestTests(unittest.TestCase):
         self.assertEqual(trace_digest.sparkline([0.0, 5.0, 10.0]), ".+@")
         self.assertEqual(trace_digest.sparkline([0.0, 0.0]), "..")
         self.assertEqual(trace_digest.sparkline([]), "")
+        self.assertEqual(trace_digest.sparkline([0.0, None, 10.0]), ".?@")
+        self.assertEqual(trace_digest.sparkline([None, 0.0]), "?.")
 
     def test_largest_phase_does_not_depend_on_json_key_order(self):
         phases = [("Driver.Completion", 1.0), ("Driver.Packet", 7.0), ("Driver.Present", 2.0)]
@@ -1929,14 +1931,14 @@ class CpuTimeDigestTests(unittest.TestCase):
         self.assertEqual(summary["process_cpu_ms_per_present"], 0)
         self.assertEqual(summary["thread_cpu_ms_per_present"], {"presenter": 0})
 
-    def test_interval_rows_carry_the_cpu_fields_and_none_without_them(self):
+    def test_interval_rows_carry_the_cpu_fields_only_when_present(self):
         with_cpu = interval_line(0.0, 30.0, 20.0, 5.0, **CPU_FIELDS)
         without = interval_line(30.0, 60.0, 20.0, 5.0)
         rows = trace_digest.digest_intervals([with_cpu, without])["intervals"]
         self.assertEqual(rows[0]["process_cpu_ms_per_present"], 12.25)
         self.assertEqual(rows[0]["thread_cpu_ms_per_present"], CPU_FIELDS["thread_cpu_ms_per_present"])
-        self.assertIsNone(rows[1]["process_cpu_ms_per_present"])
-        self.assertIsNone(rows[1]["thread_cpu_ms_per_present"])
+        self.assertNotIn("process_cpu_ms_per_present", rows[1])
+        self.assertNotIn("thread_cpu_ms_per_present", rows[1])
 
     def test_interval_table_has_a_cpu_column_thread_table_and_sparkline(self):
         first = interval_line(0.0, 30.0, 20.0, 5.0, **CPU_FIELDS)
@@ -1951,7 +1953,7 @@ class CpuTimeDigestTests(unittest.TestCase):
         table = lines.index("**Thread CPU** (ms per present)")
         self.assertEqual(lines[table + 2:table + 7], ["| # | presenter | queue worker 0x0 | shader prepare |", "|---|---|---|---|",
                                                       "| 1 | 0.5 | 3.0 | 3.0 |", "| 2 | 1.0 | 0.0 | 0.0 |", "| 3 | - | - | - |"])
-        self.assertIn(f"cpu ms  {trace_digest.sparkline([12.25, 24.5, 0.0])}  0-24.5", lines)
+        self.assertIn("cpu ms  +@?  0-24.5", lines)
 
     def test_interval_table_without_cpu_fields_is_unchanged(self):
         text = trace_digest.markdown_intervals(trace_digest.digest_intervals([interval_line(0.0, 30.0, 20.0, 5.0)]))
@@ -1970,6 +1972,14 @@ class CpuTimeDigestTests(unittest.TestCase):
         row = json.loads(result.stdout)["intervals"][0]
         self.assertEqual(row["process_cpu_ms_per_present"], 12.25)
         self.assertEqual(row["thread_cpu_ms_per_present"], CPU_FIELDS["thread_cpu_ms_per_present"])
+
+    def test_interval_cli_json_without_cpu_fields_has_no_cpu_keys(self):
+        self.write_intervals([SUMMARY, interval_line(0.0, 30.0, 20.0, 5.0)])
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.intervals), "--json"], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        row = json.loads(result.stdout)["intervals"][0]
+        self.assertNotIn("process_cpu_ms_per_present", row)
+        self.assertNotIn("thread_cpu_ms_per_present", row)
 
     def test_invalid_interval_cpu_fields_are_rejected(self):
         changes = [("process_cpu_ms_per_present", value) for value in (-1, True, "1", None, float("nan"), float("inf"))]
