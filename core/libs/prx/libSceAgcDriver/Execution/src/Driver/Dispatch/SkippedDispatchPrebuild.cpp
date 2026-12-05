@@ -35,7 +35,7 @@ constexpr std::uint32_t KeysPerProgram = 4;
 constexpr std::uint32_t AttemptsPerKey = 8;
 constexpr std::size_t TrackedKeys = 16384;
 
-enum Stage : std::uint32_t { PreparationStarted = 0, JobStarted = 1, JobMaterialized = 2 };
+enum Stage : std::uint32_t { PreparationStarted = 0, JobStarted = 1, JobMaterialized = 2, CaptureStarted = 3 };
 
 struct Counter {
     std::atomic<std::uint64_t> value{0};
@@ -58,6 +58,7 @@ struct SkippedPrebuilds {
     std::unordered_map<std::uint64_t, Identity> identities;
     std::list<std::uint64_t> ages;
     std::unordered_map<std::uint64_t, std::uint32_t> programKeys;
+    std::size_t active = 0;
     std::size_t items = 0;
     std::uint64_t bytes = 0;
     std::size_t peakItems = 0;
@@ -85,7 +86,10 @@ public:
         std::lock_guard lock(state.mutex);
         --state.items;
         state.bytes -= bytes;
-        if (const auto found = state.identities.find(gate); found != state.identities.end()) --found->second.tickets;
+        if (const auto found = state.identities.find(gate); found != state.identities.end()) {
+            auto& identity = found->second;
+            if (--identity.tickets == 0 && !identity.capturing) --state.active;
+        }
         state.idle.notify_all();
     }
     Ticket(const Ticket&) = delete;
@@ -118,6 +122,17 @@ std::shared_ptr<Ticket> Admit(std::uint64_t gate, std::uint64_t bytes, bool job)
 }
 
 enum class Admission { Admitted, Busy, Settled, ProgramLimit, Exhausted };
+
+struct CaptureSlot {
+    bool transferred = false;
+    ~CaptureSlot() {
+        if (transferred) return;
+        auto& state = Prebuilds();
+        std::lock_guard lock(state.mutex);
+        --state.active;
+        state.idle.notify_all();
+    }
+};
 
 Admission BeginAttempt(std::uint64_t gate, std::uint64_t address) {
     auto& state = Prebuilds();
@@ -171,9 +186,13 @@ void EndAttempt(std::uint64_t gate, bool settled) {
     auto& state = Prebuilds();
     std::lock_guard lock(state.mutex);
     const auto found = state.identities.find(gate);
-    if (found == state.identities.end()) return;
+    if (found == state.identities.end() || !found->second.capturing) return;
     found->second.capturing = false;
     if (settled) found->second.settled = true;
+    if (found->second.tickets == 0) {
+        --state.active;
+        state.idle.notify_all();
+    }
 }
 
 void RunPrebuild(const std::shared_ptr<Ticket>& ticket, const std::shared_ptr<VulkanDevice>& localDevice, const ShaderRecompiler::PreparedShaderInvocation& rebound, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, std::uint64_t address) {
@@ -194,12 +213,14 @@ void RunPrebuild(const std::shared_ptr<Ticket>& ticket, const std::shared_ptr<Vu
         case VulkanDevice::ComputePrebuildOutcome::Built: state.prebuilt.Add(); break;
         case VulkanDevice::ComputePrebuildOutcome::Present: state.present.Add(); break;
         case VulkanDevice::ComputePrebuildOutcome::Failed: state.failed.Add(); break;
+        case VulkanDevice::ComputePrebuildOutcome::Pending: break;
     }
-    ticket->Settle(true);
+    ticket->Settle(outcome != VulkanDevice::ComputePrebuildOutcome::Pending);
 }
 
 void CountRefusal(GuestMemory::WaitRefusal reason) {
     auto& state = Prebuilds();
+    state.refused.Add();
     switch (reason) {
         case GuestMemory::WaitRefusal::PendingWrite: state.pendingGpuWrite.Add(); break;
         case GuestMemory::WaitRefusal::Preparation: state.preparing.Add(); break;
@@ -242,30 +263,50 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         state.noDevice.Add();
         return;
     }
+    {
+        std::unique_lock lock(state.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return;
+        if (state.closed.load(std::memory_order_acquire)) {
+            state.closedSkips.Add();
+            return;
+        }
+        if (state.active >= ItemLimit) {
+            state.overBudget.Add();
+            return;
+        }
+        ++state.active;
+    }
+    CaptureSlot slot;
     const auto userCount = (readRegister(queue.shader, 0x213) >> 1u) & 0x1fu;
     std::vector<std::uint32_t> userData;
     userData.reserve(userCount);
     for (std::uint32_t i = 0; i < userCount; ++i) userData.push_back(readUserData(queue.shader, 0x240 + i));
-    std::shared_ptr<const ShaderSnapshot> registeredShader;
-    try {
-        if (submission.shaders != nullptr) registeredShader = RegisteredProgram(*submission.shaders, address, {0});
-    } catch (const std::exception&) {
-        state.failed.Add();
-        return;
-    }
     auto gate = dispatchKey(address, initiator, {}, userData, queue.shader, false);
     gate = mixDispatchKey(gate, initiator & 0x20u);
-    gate = mixDispatchKey(gate, reinterpret_cast<std::uintptr_t>(registeredShader.get()));
+    std::shared_ptr<const ShaderSnapshot> shader;
+    GuestMemory::RefuseWaits refuse;
+    try {
+        if (submission.shaders != nullptr) shader = RegisteredProgram(*submission.shaders, address, {0});
+        gate = mixDispatchKey(gate, reinterpret_cast<std::uintptr_t>(shader.get()));
+        if (!shader) {
+            shader = ReadRawShader(address);
+            for (const auto word : shader->code) gate = mixDispatchKey(gate, word);
+        }
+    } catch (const std::exception&) {
+        if (refuse.Refused() != GuestMemory::WaitRefusal::None) CountRefusal(refuse.Refused());
+        else state.failed.Add();
+        return;
+    }
     switch (BeginAttempt(gate, address)) {
-        case Admission::Admitted: break;
+        case Admission::Admitted: slot.transferred = true; break;
         case Admission::ProgramLimit: state.programKeyLimit.Add(); return;
         case Admission::Exhausted: state.retriesExhausted.Add(); return;
         case Admission::Busy:
         case Admission::Settled: return;
     }
     bool settled = false;
-    GuestMemory::RefuseWaits refuse;
     try {
+        RunHook(CaptureStarted);
         SpeculativePreparation preparation([gate](std::size_t bytes) -> std::shared_ptr<void> {
             auto ticket = Admit(gate, bytes, false);
             if (ticket == nullptr) Prebuilds().overBudget.Add();
@@ -275,8 +316,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
             RunHook(PreparationStarted);
             if (Prebuilds().closed.load(std::memory_order_acquire)) throw std::runtime_error("the skipped dispatch prebuilds are closed");
         });
-        if (!registeredShader) registeredShader = ReadRawShader(address);
-        const auto& snapshot = *registeredShader;
+        const auto& snapshot = *shader;
         require(snapshot.type == 0, "compute program refers to a non-compute shader");
         auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
         std::array<std::uint32_t, 3> threadGroup{};
@@ -360,7 +400,7 @@ void Driver::CloseSkippedPrebuilds() {
 bool Driver::AwaitSkippedPrebuilds(std::chrono::milliseconds limit) {
     auto& state = Prebuilds();
     std::unique_lock lock(state.mutex);
-    return state.idle.wait_for(lock, limit, [&] { return state.items == 0; });
+    return state.idle.wait_for(lock, limit, [&] { return state.active == 0; });
 }
 
 void Driver::SetSkippedPrebuildHook(void (*hook)(std::uint32_t stage)) {

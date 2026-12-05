@@ -74,9 +74,18 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
     static std::mutex cacheMutex;
     static auto& cache = *new std::list<std::shared_ptr<const ShaderSnapshot>>;
     static std::size_t cacheBytes = 0;
+    const auto lockCache = [&] {
+        std::unique_lock lock(cacheMutex, std::defer_lock);
+        if (GuestMemory::RefusingWaits()) {
+            if (!lock.try_lock()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+        } else {
+            lock.lock();
+        }
+        return lock;
+    };
     std::shared_ptr<const ShaderSnapshot> cached = retained != nullptr && retained->codeAddress == address && retained->header.empty() && !retained->code.empty() ? retained : nullptr;
     if (cached == nullptr) {
-        std::lock_guard lock(cacheMutex);
+        auto lock = lockCache();
         const auto found = std::find_if(cache.begin(), cache.end(), [address](const auto& entry) { return entry->codeAddress == address; });
         if (found != cache.end()) cached = *found;
     }
@@ -85,7 +94,7 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
         drain(address, code.size());
         GuestMemory::FlushGpuWrites(address, code.size());
         if (GuestMemory::CompareMapped(address, code) == GuestMemory::Compare::Equal) {
-            std::lock_guard lock(cacheMutex);
+            auto lock = lockCache();
             const auto found = std::find(cache.begin(), cache.end(), cached);
             if (found != cache.end()) cache.splice(cache.begin(), cache, found);
             return cached;
@@ -113,7 +122,7 @@ std::shared_ptr<const ShaderSnapshot> ReadRawShader(std::uint64_t address, const
             const auto& last = decoded.instructions.back();
             snapshot.code.resize(last.programCounter / sizeof(std::uint32_t) + last.wordCount);
             auto result = std::make_shared<const ShaderSnapshot>(std::move(snapshot));
-            std::lock_guard lock(cacheMutex);
+            auto lock = lockCache();
             const auto found = std::find_if(cache.begin(), cache.end(), [address](const auto& entry) { return entry->codeAddress == address; });
             if (found != cache.end()) {
                 if ((*found)->code == result->code) {

@@ -1,5 +1,6 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
@@ -130,7 +131,7 @@ void WarmUp() {
     Require(Arguments[0] == Counted[0] && Arguments[1] == Counted[1] && Arguments[2] == Counted[2], "the warm-up writer did not write the arguments");
 }
 
-void RunIndirect(const std::uint32_t* code, const std::array<std::uint32_t, 3>& counts, const std::string& what, std::uint32_t initiator = GroupCounts, std::initializer_list<std::uint32_t> extra = {}) {
+void RunIndirect(const std::uint32_t* code, const std::array<std::uint32_t, 3>& counts, const std::string& what, std::uint32_t initiator = GroupCounts, std::initializer_list<std::uint32_t> extra = {}, std::uint32_t increment = 1) {
     Arguments = {7u, 7u, 7u, 0u};
     Counter = {};
     std::vector<std::uint32_t> words;
@@ -138,7 +139,7 @@ void RunIndirect(const std::uint32_t* code, const std::array<std::uint32_t, 3>& 
     Indirect(words, code, initiator, extra);
     Submit(words, what);
     Require(Arguments[0] == counts[0] && Arguments[1] == counts[1] && Arguments[2] == counts[2], what + ": the writer before the indirect dispatch did not write its arguments");
-    const auto expected = counts[0] * counts[1] * counts[2];
+    const auto expected = counts[0] * counts[1] * counts[2] * increment;
     Require(Counter[0] == expected, what + ": the indirect dispatch ran " + std::to_string(Counter[0]) + " threads, expected " + std::to_string(expected));
 }
 
@@ -160,14 +161,35 @@ void AwaitPrebuilds(const std::string& what) {
 
 void SkipUntilPrebuilt(const std::uint32_t* code) {
     const auto before = Prebuilds();
-    RunIndirect(code, Empty, "the first empty indirect dispatch");
-    AwaitPrebuilds("the first skip");
-    const auto prepared = Prebuilds();
-    Require(prepared.preparations == before.preparations + 1 && prepared.submitted == before.submitted && prepared.waitPointsOnSkip == before.waitPointsOnSkip, "the first skip of an unprepared program did not hand its preparation to the background: " + Describe(prepared));
-    RunIndirect(code, Empty, "the second empty indirect dispatch");
-    AwaitPrebuilds("the second skip");
-    const auto built = Prebuilds();
-    Require(built.submitted == before.submitted + 1 && built.prebuilt == before.prebuilt + 1 && built.waitPointsOnSkip == before.waitPointsOnSkip, "the second skip of the prepared program did not prebuild its pipeline: " + Describe(built));
+    auto built = before;
+    for (std::uint32_t attempt = 0; attempt < before.attemptsPerKey && built.submitted == before.submitted; ++attempt) {
+        RunIndirect(code, Empty, "an empty indirect dispatch");
+        AwaitPrebuilds("the skip");
+        built = Prebuilds();
+    }
+    Require(built.preparations > before.preparations && built.submitted == before.submitted + 1 && built.prebuilt == before.prebuilt + 1 && built.failed == before.failed && built.waitPointsOnSkip == before.waitPointsOnSkip, "the skipped program did not prebuild its pipeline within its retry budget: " + Describe(built));
+}
+
+std::atomic<bool> captureInFlight{false};
+
+void RefuseCapture(std::uint32_t stage) {
+    constexpr std::uint32_t CaptureStarted = 3;
+    if (stage != CaptureStarted) return;
+    captureInFlight.store(!AgcDriverAwaitSkippedPrebuilds_nid_postfix(0));
+    AgcDriver::GuestMemory::RefuseWait(AgcDriver::GuestMemory::WaitRefusal::Flush);
+}
+
+void CheckCaptureRefusal() {
+    const auto before = Prebuilds();
+    AgcDriverSetSkippedPrebuildHook_nid_postfix(&RefuseCapture);
+    struct ResetHook {
+        ~ResetHook() { AgcDriverSetSkippedPrebuildHook_nid_postfix(nullptr); }
+    } reset;
+    RunIndirect(CounterProgram(Held), Empty, "an empty dispatch whose capture is refused");
+    AwaitPrebuilds("the refused capture");
+    const auto after = Prebuilds();
+    Require(captureInFlight.load(), "await reported idle during a synchronous capture");
+    Require(after.refused == before.refused + 1 && after.wouldWait == before.wouldWait + 1, "the capture refusal was not counted once: " + Describe(after));
 }
 
 int PrebuildBeforeUse(bool off) {
@@ -178,6 +200,7 @@ int PrebuildBeforeUse(bool off) {
         for (int run = 0; run < 3; ++run) RunIndirect(code, Empty, "an empty indirect dispatch with the prebuild off");
         Require(Prebuilds().submitted == 0 && Prebuilds().preparations == 0, "APS5_NO_SKIPPED_DISPATCH_PREBUILD=1 still prebuilt: " + Describe(Prebuilds()));
     } else {
+        CheckCaptureRefusal();
         SkipUntilPrebuilt(code);
     }
     const auto skipped = AgcDriver::VulkanDevice::ComputePipelineCounts();
@@ -185,14 +208,22 @@ int PrebuildBeforeUse(bool off) {
     if (off) {
         Require(skipped.created == before.created, "the skipped empty dispatches created " + std::to_string(skipped.created - before.created) + " compute pipelines with the prebuild off");
     } else {
-        Require(counts.prebuilt == 1 && counts.failed == 0 && counts.refused == 0, "the skipped empty dispatch was not prebuilt exactly once: " + Describe(counts));
+        Require(counts.prebuilt == 1 && counts.failed == 0, "the skipped empty dispatch was not prebuilt exactly once: " + Describe(counts));
         Require(skipped.created == before.created + 1, "the skipped empty dispatches created " + std::to_string(skipped.created - before.created) + " compute pipelines before the counted dispatch, expected 1");
         Require(skipped.ahead == before.ahead + 1, "the pipeline of the skipped empty dispatch was not built ahead on a prebuild worker");
     }
     RunIndirect(code, Counted, "the counted indirect dispatch");
     const auto counted = AgcDriver::VulkanDevice::ComputePipelineCounts();
     if (off) Require(counted.created == skipped.created + 1, "the counted dispatch created " + std::to_string(counted.created - skipped.created) + " compute pipelines with the prebuild off, expected 1");
-    else Require(counted.created == skipped.created, "the counted dispatch created " + std::to_string(counted.created - skipped.created) + " compute pipelines after its skipped empty dispatch prebuilt one");
+    else {
+        Require(counted.created == skipped.created, "the counted dispatch created " + std::to_string(counted.created - skipped.created) + " compute pipelines after its skipped empty dispatch prebuilt one");
+        Programs[Main][3] = 0x7e000282u;
+        SkipUntilPrebuilt(code);
+        const auto mutated = AgcDriver::VulkanDevice::ComputePipelineCounts();
+        Require(mutated.created == counted.created + 1, "changed code at the same address did not prebuild a new pipeline");
+        RunIndirect(code, Counted, "the counted indirect dispatch with changed code", GroupCounts, {}, 2);
+        Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == mutated.created, "the counted dispatch did not reuse the prebuilt pipeline for the changed code");
+    }
     std::cout << "skipped dispatch prebuild test passed (prebuild " << (off ? "off" : "on") << "): " << Describe(Prebuilds()) << '\n';
     return 0;
 }

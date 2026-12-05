@@ -3181,29 +3181,33 @@ VulkanDevice::ComputePrebuildOutcome VulkanDevice::PrebuildComputePipeline(const
             settle(true);
             return ComputePrebuildOutcome::Failed;
         }
-        if (HasComputePipeline(shader)) {
+        const auto existing = [&]() -> std::optional<ComputePrebuildOutcome> {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (state->computePipelines.contains(*key)) return ComputePrebuildOutcome::Present;
+            if (state->computePipelinesBuilding.contains(*key)) return ComputePrebuildOutcome::Pending;
+            return std::nullopt;
+        };
+        if (const auto outcome = existing()) {
             settle(false);
-            return ComputePrebuildOutcome::Present;
+            return *outcome;
         }
         const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
-        if (HasComputePipeline(shader)) {
+        if (const auto outcome = existing()) {
             settle(false);
-            return ComputePrebuildOutcome::Present;
+            return *outcome;
         }
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
         buildingAhead = true;
-        std::shared_ptr<ComputePipelineObjects> built;
-        bool created = false;
+        auto outcome = ComputePrebuildOutcome::Failed;
         try {
-            built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress, &created);
+            computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress, &outcome);
         } catch (...) {
             buildingAhead = false;
             throw;
         }
         buildingAhead = false;
-        settle(built == nullptr);
-        if (built == nullptr) return ComputePrebuildOutcome::Failed;
-        return created ? ComputePrebuildOutcome::Built : ComputePrebuildOutcome::Present;
+        settle(outcome == ComputePrebuildOutcome::Failed);
+        return outcome;
     } catch (...) {
         settle(true);
         throw;
@@ -6848,18 +6852,25 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     return pipeline;
 }
 
-std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, bool* created) {
+std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputePrebuildOutcome* prebuild) {
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     while (!pipelineKey.identity.Empty()) {
         State::PendingComputeBuild other;
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
-            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) {
+                if (prebuild != nullptr) *prebuild = ComputePrebuildOutcome::Present;
+                return found->second;
+            }
             const auto pending = state->computePipelinesBuilding.find(pipelineKey);
             if (pending == state->computePipelinesBuilding.end()) {
                 state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead});
                 break;
+            }
+            if (prebuild != nullptr) {
+                *prebuild = ComputePrebuildOutcome::Pending;
+                return nullptr;
             }
             other = pending->second;
         }
@@ -6904,7 +6915,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     } catch (...) {
         return finish(nullptr, std::current_exception());
     }
-    if (created != nullptr) *created = true;
+    if (prebuild != nullptr && objects != nullptr) *prebuild = ComputePrebuildOutcome::Built;
     return finish(std::move(objects), nullptr);
 }
 
