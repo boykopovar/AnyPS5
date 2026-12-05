@@ -727,6 +727,30 @@ void BadPointersFail() {
     UnmapPage(readOnly);
 }
 
+void GetLengthsAboveIntMaxFail() {
+    const int stream = socket_nid_postfix(2, Stream, 0);
+    const int datagram6 = socket_nid_postfix(28, Datagram, 0);
+    Require(stream >= 0 && datagram6 >= 0, "socket failed");
+    for (const std::uint32_t length : {0x80000000u, 0xffffffffu}) {
+        int value = 0x5a5a5a5a;
+        std::uint32_t size = length;
+        Require(GetFails(stream, SolSocket, SoType, &value, &size, ErrorInvalid), "a getsockopt length of 2 GiB or more must fail with EINVAL (22)");
+        Require(size == length && value == 0x5a5a5a5a, "a rejected length leaves the length and the value unchanged");
+        Require(GetFails(datagram6, 41, 27, &value, &size, ErrorInvalid) && size == length && value == 0x5a5a5a5a, "IPV6_V6ONLY with a length of 2 GiB or more must fail with EINVAL (22)");
+        Require(_getsockopt_nid_postfix(stream, SolSocket, SoType, &value, &size) == -1 && *__error_nid_postfix() == ErrorInvalid && size == length, "_getsockopt must reject the length as getsockopt does");
+        Require(GetFails(-1, SolSocket, SoType, &value, &size, ErrorInvalid) && size == length, "the length is checked before the descriptor");
+        Require(GetFails(stream, SolSocket, 0x7777, &value, &size, ErrorInvalid) && size == length, "the length is checked before the option");
+        Require(getsockopt_nid_postfix(stream, SolSocket, SoType, nullptr, &size) == 0 && size == 0, "without a value the length is read as 0 and getsockopt succeeds");
+    }
+    int value = 0x5a5a5a5a;
+    std::uint32_t size = 0x7fffffffu;
+    Require(getsockopt_nid_postfix(stream, SolSocket, SoType, &value, &size) == 0 && size == sizeof(int) && value == Stream, "a length of 0x7fffffff gets the value and a length of 4");
+    value = 0x5a5a5a5a;
+    size = 0x7fffffffu;
+    Require(getsockopt_nid_postfix(datagram6, 41, 27, &value, &size) == 0 && size == sizeof(int) && value == 1, "IPV6_V6ONLY with a length of 0x7fffffff gets 1 and a length of 4");
+    Require(close_nid_postfix(stream) == 0 && close_nid_postfix(datagram6) == 0, "close failed");
+}
+
 void TimestampOptionBounds() {
     const int descriptor = socket_nid_postfix(2, Datagram, 0);
     Require(descriptor >= 0, "socket failed");
@@ -786,6 +810,7 @@ int main(int argc, char** argv) {
     BuffersFollowThePs5();
     NullValues();
     BadPointersFail();
+    GetLengthsAboveIntMaxFail();
     TimestampOptionBounds();
     IpLevelFollowsThePs5();
     MulticastMembership();
