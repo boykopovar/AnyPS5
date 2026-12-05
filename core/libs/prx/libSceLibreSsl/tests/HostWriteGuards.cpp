@@ -299,7 +299,7 @@ void TestSslCtxCallbacks() {
 
 void TestSslSocketBio() {
     LibreSsl::Bio* templateBio = LibreSslNewSocketBio_nid_no_patch(-1);
-    Require(templateBio != nullptr && templateBio->method != nullptr && templateBio->method->control != nullptr);
+    Require(templateBio != nullptr && templateBio->method != nullptr && templateBio->method->control != nullptr && templateBio->method->destroy != nullptr);
     const LibreSsl::BioMethod* socketMethod = templateBio->method;
     Require(BIO_free_nid_postfix(templateBio) == 1);
 
@@ -326,6 +326,20 @@ void TestSslSocketBio() {
         Require(g_watchHits == 1);
     }
 
+    {
+        HookScope hook(roBio, sizeof(*roBio));
+        errno = 89;
+        bool threw = false;
+        try {
+            (void)socketMethod->destroy(roBio);
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        Require(threw);
+        Require(errno == 89);
+        Require(g_watchHits == 1);
+    }
+
     MappedPage rwPage(false);
     auto* rwBio = static_cast<LibreSsl::Bio*>(rwPage.ptr);
     std::memset(rwBio, 0, sizeof(*rwBio));
@@ -343,6 +357,17 @@ void TestSslSocketBio() {
         Require(rwBio->shutdown == 1);
     }
 
+    rwBio->flags = 0x15;
+    {
+        HookScope hook(rwBio, sizeof(*rwBio));
+        errno = 89;
+        Require(socketMethod->destroy(rwBio) == 1);
+        Require(errno == 89);
+        Require(g_watchHits == 1);
+        Require(rwBio->initialized == 0);
+        Require(rwBio->flags == 0);
+    }
+
 #ifndef _WIN32
     if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
         GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage.ptr, rwPage.size);
@@ -352,6 +377,15 @@ void TestSslSocketBio() {
             GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage.ptr), rwPage.size, ignore, nullptr);
             Require(socketMethod->control(rwBio, 9, 0, nullptr) == 1);
             Require(rwBio->shutdown == 0);
+
+            rwBio->shutdown = 1;
+            rwBio->initialized = 0;
+            rwBio->flags = 0x15;
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage.ptr), rwPage.size, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage.ptr), rwPage.size, ignore, nullptr);
+            Require(socketMethod->destroy(rwBio) == 1);
+            Require(rwBio->initialized == 0);
+            Require(rwBio->flags == 0);
         }
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage.ptr, rwPage.size);
     }
