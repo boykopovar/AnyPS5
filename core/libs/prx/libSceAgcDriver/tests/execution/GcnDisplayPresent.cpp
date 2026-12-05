@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/DisplayBuffer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PqToSdr.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Presentation.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
@@ -260,7 +261,18 @@ int Run(bool fileTrigger) {
     };
 
     AgcDriverSetHostDisplayHdr_nid_postfix({});
+    const auto presentUpload = static_cast<std::size_t>(AgcDriver::TransferReason::PresentUpload);
+    AgcDriver::PerformanceTrace::SetOverlayTotals(true);
+    const auto uploadedBefore = AgcDriver::PerformanceTrace::TransferredBytes()[presentUpload];
     present(srgb);
+    const auto uploaded = AgcDriver::PerformanceTrace::TransferredBytes()[presentUpload] - uploadedBefore;
+    AgcDriver::PerformanceTrace::SetOverlayTotals(false);
+#ifdef _WIN32
+    constexpr std::uint64_t expectedUpload = PixelBytes;
+#else
+    constexpr std::uint64_t expectedUpload = 0;
+#endif
+    Require(uploaded == expectedUpload, "the SDR present counted " + std::to_string(uploaded) + " bytes of present_upload, expected the display buffer's " + std::to_string(expectedUpload));
     Require(!AgcDriverPresentingHdr10_nid_postfix(), "the SDR buffer reached an HDR10 swapchain");
     present(pq);
     Require(!AgcDriverPresentingHdr10_nid_postfix(), "a PQ buffer reached an HDR10 swapchain without HDR output");
