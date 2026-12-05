@@ -347,6 +347,22 @@ void SubmitLibraryPrebuild(std::function<void()> task, std::uint64_t program = 0
 bool LibraryPrebuildsWaiting();
 void PrioritizeLibraryPrebuilds(std::span<const std::uint64_t> programs);
 void SubmitComputePrebuild(std::function<void()> task);
+bool TrySubmitComputePrebuild(std::function<void()> task);
+[[noreturn]] void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source);
+class SpeculativePreparation {
+public:
+    using Admit = std::function<std::shared_ptr<void>(std::size_t bytes)>;
+    SpeculativePreparation(Admit admit, std::function<void()> started);
+    ~SpeculativePreparation();
+    SpeculativePreparation(const SpeculativePreparation&) = delete;
+    SpeculativePreparation& operator=(const SpeculativePreparation&) = delete;
+
+private:
+    Admit admit;
+    std::function<void()> started;
+    SpeculativePreparation* previous;
+    friend void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source);
+};
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();
 unsigned RegistrationPreparationThreads();
