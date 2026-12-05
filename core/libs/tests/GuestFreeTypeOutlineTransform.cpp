@@ -146,7 +146,7 @@ static void TestTransform() {
 
 static void TestNoopEmbolden() {
     constexpr std::int64_t big = std::int64_t{1} << 40;
-    std::vector<GuestVector> points{{{big, -big}, {big + 640, -big}, {big + 640, -big + 640}, {big, -big + 640}}};
+    std::vector<GuestVector> points{{big, -big}, {big + 640, -big}, {big + 640, -big + 640}, {big, -big + 640}};
     const auto original = points;
     unsigned char tags[] = {1, 1, 1, 1};
     unsigned short end = 3;
