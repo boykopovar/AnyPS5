@@ -321,7 +321,7 @@ int Run(const Options& options) {
         std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
         if (samplingFailed) return Failed;
-        if (stopped) return Memory;
+        if (stopped || retranslated.memoryRefused) return Memory;
         if (retranslated.priorLosses != 0) {
             std::fprintf(stderr, "[pipeline-retranslate] preserved %zu prior input losses\n", retranslated.priorLosses);
         }
