@@ -194,6 +194,7 @@ private:
         std::uint64_t id = 0;
         BindlessTableRegistration registration;
         TableState state = TableState::Queued;
+        std::uint64_t readTicket = 0u;
         std::vector<std::uint32_t> words;
         std::vector<std::uint64_t> pageGenerations;
         std::uint64_t oldest = 0;
@@ -210,6 +211,13 @@ private:
         bool unmapped = false;
         std::vector<DeviceImageKeys::Key> perUse;
         std::uint64_t perUseEpoch = ~std::uint64_t{0};
+    };
+    struct TableReadJob {
+        std::uint64_t id;
+        std::uint64_t ticket;
+        std::uint64_t span;
+        std::uint64_t firstPage;
+        BindlessTableRegistration registration;
     };
     struct Entry {
         DeviceImageValue value;
@@ -230,7 +238,9 @@ private:
     using Lock = std::unique_lock<std::mutex>;
 
     void workerLoop();
-    void readTable(Tracked& table);
+    TableReadJob beginRead(Tracked& tracked);
+    bool readTable(TableReadJob& job);
+    void failRead(const TableReadJob& job);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);

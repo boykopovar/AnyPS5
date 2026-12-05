@@ -262,12 +262,29 @@ BindlessPrepared TextureService::prepare(const DeviceImageKeys::Key& key) {
     }
 }
 
-void TextureService::readTable(Tracked& tracked) {
+TextureService::TableReadJob TextureService::beginRead(Tracked& tracked) {
+    TableReadJob job{tracked.id, tracked.readTicket + 1u, tracked.span, tracked.firstPage, tracked.registration};
+    tracked.readTicket = job.ticket;
+    tracked.state = TableState::Reading;
+    return job;
+}
+
+void TextureService::failRead(const TableReadJob& job) {
+    const auto found = tables.find(job.id);
+    if (found != tables.end() && found->second.state == TableState::Reading && found->second.readTicket == job.ticket) {
+        found->second.state = TableState::Queued;
+        changed.notify_all();
+    }
+}
+
+bool TextureService::readTable(TableReadJob& job) {
     const auto started = std::chrono::steady_clock::now();
-    const auto& registration = tracked.registration;
-    const auto pages = static_cast<std::size_t>((registration.base + tracked.span - tracked.firstPage + PageBytes - 1u) / PageBytes);
+    Tracked shape;
+    shape.registration = std::move(job.registration);
+    const auto& registration = shape.registration;
+    const auto pages = static_cast<std::size_t>((registration.base + job.span - job.firstPage + PageBytes - 1u) / PageBytes);
     std::vector<std::uint32_t> words(static_cast<std::size_t>(registration.records) * Abi::DescriptorWords, 0u);
-    const auto generation = memory->Collect(registration.base, static_cast<std::size_t>(tracked.span));
+    const auto generation = memory->Collect(registration.base, static_cast<std::size_t>(job.span));
     bool mapped = registration.dwords == Abi::DescriptorWords && registration.stride == Abi::DescriptorWords * 4u && memory->Read(registration.base, words);
     if (!mapped) {
         std::fill(words.begin(), words.end(), 0u);
@@ -277,8 +294,6 @@ void TextureService::readTable(Tracked& tracked) {
             else std::fill(slot.begin(), slot.end(), 0u);
         }
     }
-    Tracked shape;
-    shape.registration = registration;
     shape.words = std::move(words);
     std::vector<DeviceImageKeys::Key> wanted;
     {
@@ -297,6 +312,9 @@ void TextureService::readTable(Tracked& tracked) {
     prepared.reserve(wanted.size());
     for (const auto& key : wanted) prepared.push_back(prepare(key));
     std::lock_guard lock(mutex);
+    const auto found = tables.find(job.id);
+    if (found == tables.end() || found->second.state != TableState::Reading || found->second.readTicket != job.ticket) return false;
+    auto& tracked = found->second;
     tracked.words = std::move(shape.words);
     tracked.pageGenerations.assign(pages, generation);
     tracked.oldest = generation;
@@ -309,6 +327,7 @@ void TextureService::readTable(Tracked& tracked) {
     totals.primedRecords += registration.records;
     totals.primedKeys += tracked.pending.size();
     changed.notify_all();
+    return true;
 }
 
 void TextureService::workerLoop() {
@@ -321,18 +340,17 @@ void TextureService::workerLoop() {
             queue.pop_front();
             auto found = tables.find(id);
             if (found == tables.end() || found->second.state != TableState::Queued) continue;
-            found->second.state = TableState::Reading;
-            lock.unlock();
+            std::optional<TableReadJob> job;
             try {
-                readTable(found->second);
-            } catch (const std::exception&) {
+                job.emplace(beginRead(found->second));
+                lock.unlock();
+                const bool published = readTable(*job);
                 lock.lock();
-                found->second.state = TableState::Queued;
-                changed.notify_all();
-                continue;
+                if (published) ++totals.workerPrepared;
+            } catch (const std::exception&) {
+                if (!lock.owns_lock()) lock.lock();
+                if (job.has_value()) failRead(*job);
             }
-            lock.lock();
-            ++totals.workerPrepared;
             continue;
         }
         takingMisses = true;
@@ -739,7 +757,6 @@ void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& loc
 }
 
 void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& lock) {
-    changed.wait(lock, [&] { return tracked.state != TableState::Reading; });
     if (tracked.state == TableState::Prepared) {
         const auto address = tracked.registration.base;
         const auto bytes = static_cast<std::size_t>(tracked.span);
@@ -758,16 +775,15 @@ void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& l
             throw;
         }
     }
-    if (tracked.state == TableState::Queued) {
+    if (tracked.state == TableState::Queued || tracked.state == TableState::Reading) {
+        auto job = beginRead(tracked);
         std::erase(queue, tracked.id);
-        tracked.state = TableState::Reading;
         lock.unlock();
         try {
-            readTable(tracked);
+            static_cast<void>(readTable(job));
         } catch (...) {
             lock.lock();
-            tracked.state = TableState::Queued;
-            changed.notify_all();
+            failRead(job);
             throw;
         }
         lock.lock();
