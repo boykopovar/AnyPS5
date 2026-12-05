@@ -302,7 +302,9 @@ static_assert(sizeof(GuestAllocationHeader) == 16);
 void RequireAllocation(const void* payload, std::size_t bytes, const char* function) {
     const auto* const at = reinterpret_cast<const unsigned char*>(payload) - sizeof(GuestAllocationHeader);
     const auto header = ReadGuestValue<GuestAllocationHeader>(at, function);
-    if (header.raw == nullptr || reinterpret_cast<std::uintptr_t>(header.raw) > reinterpret_cast<std::uintptr_t>(at) || header.size < bytes)
+    const auto raw = reinterpret_cast<std::uintptr_t>(header.raw);
+    const auto base = reinterpret_cast<std::uintptr_t>(at);
+    if (raw == 0 || raw > base || base - raw >= alignof(std::max_align_t) || header.size < bytes)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 

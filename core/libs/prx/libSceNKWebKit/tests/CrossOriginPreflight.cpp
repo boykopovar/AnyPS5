@@ -991,6 +991,16 @@ static void TestGuestPointers() {
             Cache(), &origin, &url, &externalTablePtr);
     }, kAppendSymbol));
     Require(externalTablePtr == &externalTableItem && externalEntry->refCount == 2);
+    const void* const forgedRaw = reinterpret_cast<const void*>(std::uintptr_t{1});
+    std::memcpy(unallocatedText, &forgedRaw, sizeof(forgedRaw));
+    const std::size_t forgedSize = 64;
+    std::memcpy(unallocatedText + sizeof(forgedRaw), &forgedSize, sizeof(forgedSize));
+    auto* forgedTablePtr = &externalTableItem;
+    Require(ThrowsNotImplemented([&] {
+        _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF6StringERKNS1_3URLESt10unique_ptrINS_35CrossOriginPreflightResultCacheItemESt14default_deleteIS9_EE(
+            Cache(), &origin, &url, &forgedTablePtr);
+    }, kAppendSymbol));
+    Require(forgedTablePtr == &externalTableItem && externalEntry->refCount == 2);
     _ZN8Gigacage4freeENS_4KindEPv(0, externalEntry);
 
     Require(ThrowsNotImplemented([&] {
