@@ -63,11 +63,24 @@ struct TranslatedRequest {
     const PipelineInputRequest* input = nullptr;
     std::optional<DecodedPipelineInput> decoded;
     std::optional<ShaderRecompiler::RecompileResult> shader;
+    std::optional<Graphics::DescriptorHeap::Capacities> heap;
     std::string refusal;
 };
 
+void RecordHeap(Graphics::RecordedHeap& heap, const std::optional<Graphics::DescriptorHeap::Capacities>& capacities) {
+    if (!heap.reason.empty()) return;
+    if (!capacities) {
+        heap.reason = "a request did not record bindless heap capacities";
+    } else if (heap.capacities && *heap.capacities != *capacities) {
+        heap.reason = "requests of this pipeline record different bindless heap capacities";
+    } else {
+        heap.capacities = capacities;
+    }
+}
+
 struct BuildJob {
     const ShaderRecompiler::RecompileResult* shader = nullptr;
+    Graphics::RecordedHeap heap;
     VulkanDevice::RetranslatedBuild result{BuildOutcome::Cancelled, {}};
 };
 
@@ -140,6 +153,7 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
     generated.reserve(stages.size());
     const TranslatedRequest* vertex = nullptr;
     const TranslatedRequest* fragment = nullptr;
+    Graphics::RecordedHeap heap;
     for (std::size_t index = 0; index < input.stages.size(); ++index) {
         const auto& inputStage = input.stages[index];
         const auto& stage = recipe.stages[index];
@@ -161,6 +175,7 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
             return {BuildOutcome::Refused, "the recorded graphics stage differs from its request"};
         }
         stages[index].program = &*translation.shader;
+        RecordHeap(heap, translation.heap);
         if (!vertex && stage.stage == ShaderStage::Vertex) vertex = &translation;
         if (stage.stage == ShaderStage::Fragment) fragment = &translation;
     }
@@ -173,7 +188,7 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
                                             vertex->decoded->decoded.request.target));
         stages[index].program = &generated.back();
     }
-    return device.BuildRetranslatedGraphics(recipe.state, stages, recipe.attachmentLayout);
+    return device.BuildRetranslatedGraphics(recipe.state, stages, recipe.attachmentLayout, heap);
 }
 
 bool StoreComplete(const Graphics::PipelineInputsContents& store) {
@@ -214,6 +229,9 @@ void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations,
             translation.decoded = DecodePipelineInput(*translation.input);
             const auto& decoded = *translation.decoded;
             const auto& request = decoded.decoded.request;
+            if (const auto& limits = request.target.descriptorLimits) {
+                translation.heap = Graphics::DescriptorHeap::Capacities{limits->heapSamplers, limits->heapSampledImages, limits->heapStorageImages};
+            }
             ShaderRecompiler::SetGcnGuestShaders(decoded.gcnGuestShaders);
             PreparedKey key;
             key.first = ShaderRecompiler::HashBytes(std::as_bytes(request.shader.code));
@@ -364,7 +382,8 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         const auto& shader = *translated->shader;
         const std::array<Graphics::CompiledShader, 1> stages{{{ShaderStage::Compute, &shader, 0}}};
         const ComputeKey key{Graphics::DescribedPipelineIdentity(shader), Graphics::PushConstantStages(stages) != 0};
-        builds.try_emplace(key, BuildJob{&shader});
+        auto [job, inserted] = builds.try_emplace(key, BuildJob{&shader});
+        RecordHeap(job->second.heap, translated->heap);
         recipes.push_back({&input, translated, key});
     }
 
@@ -375,7 +394,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         auto& [key, job] = *jobs[index];
         if (cancelled()) return;
         try {
-            job.result = device.BuildRetranslatedCompute(*job.shader, key.second);
+            job.result = device.BuildRetranslatedCompute(*job.shader, key.second, job.heap);
         } catch (const std::exception& error) {
             job.result = {BuildOutcome::Refused, error.what()};
         }

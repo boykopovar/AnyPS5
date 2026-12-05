@@ -92,6 +92,11 @@ private:
     std::array<Slots, static_cast<std::size_t>(Array::Count)> arrays;
 };
 
+struct RecordedHeap {
+    std::optional<DescriptorHeap::Capacities> capacities;
+    std::string reason;
+};
+
 }
 
 #endif

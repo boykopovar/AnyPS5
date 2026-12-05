@@ -3234,7 +3234,7 @@ bool NeedsLivePipelineAddress(const ShaderRecompiler::RecompileResult& shader) {
 
 }
 
-Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, bool matchingHeap) {
     using Outcome = Graphics::ComputePipelineReplayStatus;
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     const auto key = ComputePipelineKey::Of(shader, pushConstants);
@@ -3253,7 +3253,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
         report("cancelled", 0);
         return Outcome::Skipped;
     }
-    if (shader.bindlessHeap) {
+    if (shader.bindlessHeap && !matchingHeap) {
         counters.skipped.fetch_add(1, std::memory_order_relaxed);
         report("skipped-unverified-heap-capacities", 0);
         return Outcome::Skipped;
@@ -3308,25 +3308,49 @@ bool VulkanDevice::BindPipelineJournal() {
     return Graphics::BindPipelineJournal(Graphics::PipelineJournalDeviceFingerprint(state->properties));
 }
 
-VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+std::string VulkanDevice::heapRefusal(const Graphics::RecordedHeap& recorded) const {
+    const auto* heap = state->LayoutHeap();
+    if (heap == nullptr) {
+        return state->bindlessUnsupported.empty() ? "the compile-only device has no bindless heap layouts" :
+            "the compile-only device lacks " + state->bindlessUnsupported;
+    }
+    if (!recorded.capacities || !recorded.reason.empty()) {
+        return recorded.reason.empty() ? "the request did not record bindless heap capacities" : recorded.reason;
+    }
+    const auto capacities = heap->Held();
+    if (*recorded.capacities == capacities) return {};
+    const auto describe = [](const Graphics::DescriptorHeap::Capacities& value) {
+        return std::to_string(value.samplers) + " samplers, " + std::to_string(value.sampledImages) + " sampled images and " +
+            std::to_string(value.storageImages) + " storage images";
+    };
+    return "the recorded heap holds " + describe(*recorded.capacities) + " and this device holds " + describe(capacities);
+}
+
+VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants, const Graphics::RecordedHeap& heap) {
     using Outcome = RetranslatedBuild::Outcome;
     require(state->compileOnly && state->warm == CompileOnly::Warm::Build, "a re-translated pipeline needs a compile-only device that builds");
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     require(!ComputePipelineKey::Of(shader, pushConstants).identity.Empty(), "a re-translated compute result has no pipeline identity");
     if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};
+    if (shader.bindlessHeap) {
+        if (auto refusal = heapRefusal(heap); !refusal.empty()) {
+            Graphics::RecordComputePipeline(shader, pushConstants);
+            return {Outcome::Journaled, std::move(refusal)};
+        }
+    }
     if (NeedsLivePipelineAddress(shader)) {
         Graphics::RecordComputePipeline(shader, pushConstants);
         return {Outcome::Journaled, "the atomic lock table address is provided by the live device"};
     }
     const auto start = std::chrono::steady_clock::now();
-    const auto replay = warmComputePipeline(shader, pushConstants);
+    const auto replay = warmComputePipeline(shader, pushConstants, shader.bindlessHeap);
     if (replay == Graphics::ComputePipelineReplayStatus::MemoryRefused) return {Outcome::Refused, "not enough host memory to compile"};
     if (replay != Graphics::ComputePipelineReplayStatus::Built && replay != Graphics::ComputePipelineReplayStatus::Present) return {Outcome::Cancelled, {}};
     Graphics::RecordComputePipeline(shader, pushConstants);
     return {Outcome::Created, {}, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()};
 }
 
-VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Graphics::State& pipelineState, std::span<const Graphics::CompiledShader> shaders, VkImageLayout attachmentLayout) {
+VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Graphics::State& pipelineState, std::span<const Graphics::CompiledShader> shaders, VkImageLayout attachmentLayout, const Graphics::RecordedHeap& heap) {
     using Outcome = RetranslatedBuild::Outcome;
     require(state->compileOnly && state->warm == CompileOnly::Warm::Build, "a retranslated pipeline needs a compile-only device that builds");
     require(!shaders.empty() && shaders.front().stage == ShaderRecompiler::ShaderStage::Vertex, "a retranslated graphics pipeline has no vertex stage");
@@ -3358,6 +3382,12 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     }
     const auto recipe = Graphics::MakeGraphicsPipelineRecipe(masked, vertexInput, layouts.View(), shaders, attachmentLayout);
     auto encoded = Graphics::EncodeGraphicsPipelineRecipe(recipe);
+    if (std::ranges::any_of(shaders, [](const auto& shader) { return shader.program->bindlessHeap; })) {
+        if (auto refusal = heapRefusal(heap); !refusal.empty()) {
+            Graphics::RecordGraphicsPipeline(recipe, shaders);
+            return {Outcome::Journaled, std::move(refusal), 0, std::move(encoded)};
+        }
+    }
     if (std::ranges::any_of(shaders, [](const auto& shader) { return NeedsLivePipelineAddress(*shader.program); })) {
         Graphics::RecordGraphicsPipeline(recipe, shaders);
         return {Outcome::Journaled, "a shader embeds a live device address", 0, std::move(encoded)};
