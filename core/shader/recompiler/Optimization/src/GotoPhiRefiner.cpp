@@ -138,7 +138,9 @@ private:
         std::vector<bool> dead(value.ArgumentCount(), false);
         bool changed = false;
         for (std::size_t index = 0; index < value.ArgumentCount(); ++index) {
-            dead[index] = !Feasible(junction->second, value.PhiBlock(index))[use];
+            const auto* feasible = Feasible(junction->second, value.PhiBlock(index));
+            if (m_feasibilityWork == 0) return nullptr;
+            dead[index] = feasible != nullptr && !(*feasible)[use];
             const IrValue* arm = value.Argument(index)->Resolve();
             changed = changed || (dead[index] && (arm->HasImmediate() || arm->Opcode() != *undefined));
         }
@@ -152,9 +154,19 @@ private:
         return &restricted;
     }
 
-    const std::vector<bool>& Feasible(std::size_t junction, const IrBlock* entered) {
+    bool SpendFeasibilityWork(std::size_t steps) {
+        if (steps > m_feasibilityWork) {
+            m_feasibilityWork = 0;
+            return false;
+        }
+        m_feasibilityWork -= steps;
+        return true;
+    }
+
+    const std::vector<bool>* Feasible(std::size_t junction, const IrBlock* entered) {
         const auto key = std::make_pair(junction, entered);
-        if (const auto found = m_feasible.find(key); found != m_feasible.end()) return found->second;
+        if (const auto found = m_feasible.find(key); found != m_feasible.end()) return found->second.empty() ? nullptr : &found->second;
+        if (m_feasibilityWork == 0) return nullptr;
         if (m_info.empty()) {
             const auto& programOrder = m_program.BlockOrder();
             const auto& info = m_program.Metadata().blockInfo;
@@ -164,12 +176,18 @@ private:
             }
         }
         const IrBlock* start = m_order[junction];
+        if (!SpendFeasibilityWork(start->Instructions().size())) return nullptr;
         const auto constantArm = [&](const IrValue* inst) {
             if (inst->HasImmediate() || !inst->IsPhi() || inst->Type() != IrType::Bool) return false;
+            if (!SpendFeasibilityWork(inst->ArgumentCount())) return false;
             const IrValue* arm = PhiIncoming(*inst, entered);
             return arm != nullptr && arm->Resolve()->HasImmediate();
         };
-        if (std::ranges::none_of(start->Instructions(), constantArm)) return m_feasible.emplace(key, std::vector<bool>(m_order.size(), true)).first->second;
+        if (std::ranges::none_of(start->Instructions(), constantArm)) {
+            if (m_feasibilityWork != 0) m_feasible.try_emplace(key);
+            return nullptr;
+        }
+        if (!SpendFeasibilityWork(m_order.size())) return nullptr;
         std::vector<bool> executable(m_order.size(), false);
         std::set<std::pair<const IrBlock*, const IrBlock*>> edges;
         std::unordered_map<const IrValue*, Lattice> state;
@@ -240,12 +258,16 @@ private:
         };
         executable[junction] = true;
         for (bool changed = true; changed;) {
+            if (!SpendFeasibilityWork(m_order.size())) return nullptr;
             changed = false;
             for (std::size_t position = 0; position < m_order.size(); ++position) {
                 if (!executable[position]) continue;
                 const IrBlock* block = m_order[position];
+                if (!SpendFeasibilityWork(block->Successors().size())) return nullptr;
                 for (const IrValue* inst : block->Instructions()) {
+                    if (!SpendFeasibilityWork(1)) return nullptr;
                     if (inst->HasImmediate() || inst->Type() != IrType::Bool) continue;
+                    if (!SpendFeasibilityWork(inst->ArgumentCount())) return nullptr;
                     auto& current = state.try_emplace(inst, Lattice::Unknown).first->second;
                     const auto next = meet(current, evaluate(*inst));
                     if (next != current) {
@@ -270,7 +292,7 @@ private:
                 }
             }
         }
-        return m_feasible.emplace(key, std::move(executable)).first->second;
+        return &m_feasible.emplace(key, std::move(executable)).first->second;
     }
 
     static std::optional<IrOpcode> UndefinedOpcode(IrType type) {
@@ -490,6 +512,7 @@ private:
     std::map<std::pair<std::size_t, const IrValue*>, Memo> m_refined;
     std::map<std::tuple<std::size_t, const IrValue*, const IrValue*, bool>, Memo> m_restricted;
     std::map<std::pair<std::size_t, const IrBlock*>, std::vector<bool>> m_feasible;
+    std::size_t m_feasibilityWork = std::size_t{1} << 20u;
     std::map<std::pair<const IrValue*, std::vector<bool>>, IrValue*> m_restrictedPhis;
     std::unordered_map<const IrBlock*, const BlockInfo*> m_info;
     std::unordered_map<std::uint32_t, IrBlock*> m_byId;
