@@ -5348,6 +5348,19 @@ void verifyImageTableBulkKeyScan() {
 
 void verifyGuardedTableOffset() {
     using namespace ShaderRecompiler;
+    {
+        IrProgram program;
+        MemoryInfo memory;
+        memory.kind = ResourceKind::ScalarAddress;
+        program.Resources().memoryInfo.push_back(memory);
+        auto& first = program.CreateValue(IrOpcode::LoadAddressU32, IrType::U32);
+        auto& second = program.CreateValue(IrOpcode::LoadAddressU32, IrType::U32);
+        first.SetFlags(MemoryFlags{0, 0});
+        second.SetFlags(MemoryFlags{0, 0});
+        require(EquivalentValue(program.Resources(), &first, &second), "the fixture's loads must match by operands");
+        require(!EquivalentValue(program.Resources(), &first, &second, RuntimeReadComparison::SameInstruction), "carried offsets must not treat a second memory read as the first");
+        require(EquivalentValue(program.Resources(), &first, &first, RuntimeReadComparison::SameInstruction), "a shared key read must remain valid");
+    }
     static TableTexture textures[3];
     alignas(4096) static TableGuest guest;
     auto& heap = guest.heap;

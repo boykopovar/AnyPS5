@@ -1114,7 +1114,9 @@ private:
             IrValue* rightBase = SplitImmediateAddend(right->Argument(1), rightAddend);
             const MemoryInfo* leftMemory = LeafMemory(*left);
             const MemoryInfo* rightMemory = LeafMemory(*right);
-            return leftMemory != nullptr && rightMemory != nullptr && (leftBase == rightBase || EquivalentValue(m_program.Resources(), leftBase, rightBase)) && static_cast<std::uint64_t>(rightMemory->offset) + rightAddend == static_cast<std::uint64_t>(leftMemory->offset) + leftAddend + dword * sizeof(std::uint32_t);
+            constexpr auto sameRead = RuntimeReadComparison::SameInstruction;
+            if (leftMemory == nullptr || rightMemory == nullptr || !EquivalentValue(m_program.Resources(), left->Argument(0), right->Argument(0), sameRead)) return false;
+            return EquivalentValue(m_program.Resources(), leftBase, rightBase, sameRead) && static_cast<std::uint64_t>(rightMemory->offset) + rightAddend == static_cast<std::uint64_t>(leftMemory->offset) + leftAddend + dword * sizeof(std::uint32_t);
         }
         if (std::ranges::find(visited, std::pair<const IrValue*, const IrValue*>{left, right}) != visited.end()) return true;
         visited.emplace_back(left, right);

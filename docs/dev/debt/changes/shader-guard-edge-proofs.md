@@ -6,4 +6,4 @@
 
 ## add Functional
 
-- [Undefined descriptor arms](../../../core/shader/recompiler/IntermediateRepresentation/src/IrProgram.cpp) (shader recompiler) - image table planning refuses a T# assembled across loop iterations. With a carried offset, the dwords need matching Phi blocks, undefined arms in the same places and reads four bytes apart per dword. Without a carried offset, the offset must dominate each Phi in the descriptor. `ResolveInvariantPhi` skips undefined leaves when the live arms read the same value.
+- [Undefined descriptor arms](../../../core/shader/recompiler/IntermediateRepresentation/src/IrProgram.cpp) (shader recompiler) - image table planning refuses a T# assembled across loop iterations. With a carried offset, the dwords need matching Phi blocks, undefined arms in the same places and reads four bytes apart per dword. Distinct runtime reads cannot serve as one carried offset or heap base. Without a carried offset, the offset must dominate each Phi in the descriptor. `ResolveInvariantPhi` skips undefined leaves when the live arms read the same value.
