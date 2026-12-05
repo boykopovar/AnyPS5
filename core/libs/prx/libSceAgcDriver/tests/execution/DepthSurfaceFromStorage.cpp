@@ -54,7 +54,7 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 63 * PlaneBytes;
+constexpr std::size_t BlockBytes = 72 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
@@ -362,7 +362,9 @@ void HtileOnlyReplacementCase(AgcDriver::VulkanDevice& device, const DepthFastCl
     RequireCount(DepthFastClearHarness::Draw(device, shaders, target, {}), 0, what);
 }
 
-void SharedReplacementClear(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* first, std::uint8_t* second, std::uint8_t* metadata, bool reverse, bool writeBetween = false) {
+enum class ReplacementWrite { None, Storage, Cpu, PartialCpu, Fill };
+
+void SharedReplacementClear(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* first, std::uint8_t* second, std::uint8_t* metadata, bool reverse, ReplacementWrite write = ReplacementWrite::None) {
     using namespace AgcDriver::Graphics;
     const auto htile = Address(metadata);
     std::memset(metadata, 0xff, DepthFastClearHarness::HtileBytes);
@@ -383,8 +385,22 @@ void SharedReplacementClear(AgcDriver::VulkanDevice& device, const DepthFastClea
     static_cast<void>(RetireReplacedDepth_nid_no_patch(htile, DepthFastClearHarness::HtileBytes));
     std::fill_n(reinterpret_cast<std::uint32_t*>(metadata), DepthFastClearHarness::HtileBytes / sizeof(std::uint32_t), 0xfffffff0u);
     RequireCount(DepthFastClearHarness::Draw(device, shaders, reverse ? b : a, {}), Covered, "the first binding after shared HTILE replacement");
-    if (writeBetween) StoreIndependent(device, reverse ? first : second, 0.25f);
-    RequireCount(DepthFastClearHarness::Draw(device, shaders, reverse ? a : b, {}), writeBetween ? 0u : Covered, "the second binding after shared HTILE replacement");
+    auto* const plane = reverse ? first : second;
+    const auto target = reverse ? a : b;
+    if (write == ReplacementWrite::Storage) StoreIndependent(device, plane, 0.25f);
+    if (write == ReplacementWrite::Cpu || write == ReplacementWrite::PartialCpu) {
+        const auto bytes = write == ReplacementWrite::Cpu ? PlaneBytes : 4u;
+        AgcDriver::GuestMemory::StoreOwnBytes(Address(plane), bytes, [&] {
+            std::fill_n(reinterpret_cast<float*>(plane), bytes / sizeof(float), 0.375f);
+        });
+    }
+    if (write == ReplacementWrite::Fill) NoteDepthMetadataFill(Address(plane), PlaneBytes, std::bit_cast<std::uint32_t>(0.25f));
+    const bool wholeWrite = write != ReplacementWrite::None && write != ReplacementWrite::PartialCpu;
+    const auto what = write == ReplacementWrite::Cpu ? "a complete CPU store after shared HTILE replacement" :
+        write == ReplacementWrite::PartialCpu ? "a partial CPU store after shared HTILE replacement" :
+        write == ReplacementWrite::Fill ? "a plane fill after shared HTILE replacement" :
+        "the second binding after shared HTILE replacement";
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, target, {}), wholeWrite ? 0u : Covered, what);
 }
 
 }
@@ -428,7 +444,10 @@ int main() {
         }
         SharedReplacementClear(*device, shaders, block.Plane(54), block.Plane(55), block.Plane(56), false);
         SharedReplacementClear(*device, shaders, block.Plane(57), block.Plane(58), block.Plane(59), true);
-        SharedReplacementClear(*device, shaders, block.Plane(60), block.Plane(61), block.Plane(62), false, true);
+        SharedReplacementClear(*device, shaders, block.Plane(60), block.Plane(61), block.Plane(62), false, ReplacementWrite::Storage);
+        SharedReplacementClear(*device, shaders, block.Plane(63), block.Plane(64), block.Plane(65), false, ReplacementWrite::Cpu);
+        SharedReplacementClear(*device, shaders, block.Plane(66), block.Plane(67), block.Plane(68), false, ReplacementWrite::Fill);
+        SharedReplacementClear(*device, shaders, block.Plane(69), block.Plane(70), block.Plane(71), false, ReplacementWrite::PartialCpu);
         HtileOnlyReplacementCase(*device, shaders, block.Plane(40), block.Plane(41), false, "a retired D32 surface with drawn depth whose HTILE memory alone was replaced with the same metadata, bound again");
         HtileOnlyReplacementCase(*device, shaders, block.Plane(42), block.Plane(43), true, "a retired D32 surface with drawn depth and a depth clear queued on it, whose HTILE memory alone was then replaced with metadata that is not a clear, bound again");
         for (const std::uint32_t groups : {0u, 1u, 2u}) {
