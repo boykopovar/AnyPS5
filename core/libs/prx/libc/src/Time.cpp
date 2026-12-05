@@ -567,7 +567,9 @@ char** HostZoneNames() {
     _tzset();
     return _tzname;
 #else
+    const int savedErrno = errno;
     ::tzset();
+    errno = savedErrno;
     return ::tzname;
 #endif
 }
