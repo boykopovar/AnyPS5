@@ -106,14 +106,20 @@ enum class TransferReason : std::size_t {
     StorageImageWriteBack,
     DetileUpload,
     HostImportBound,
+    DrawInput,
+    DrawInputMirror,
+    ColorTargetUpload,
+    ColorTargetWriteBack,
+    PresentUpload,
 };
 
-inline constexpr std::array<std::string_view, 10> TransferReasonNames{
+inline constexpr std::array<std::string_view, 15> TransferReasonNames{
     "buffer_upload", "input_mirror", "resident_mirror", "resident_mirror_readback", "staging_copy_in",
     "staging_copy_back", "buffer_write_back", "storage_image_write_back", "detile_upload", "host_import_bound",
+    "draw_input", "draw_input_mirror", "color_target_upload", "color_target_write_back", "present_upload",
 };
 
-static_assert(TransferReasonNames.size() == static_cast<std::size_t>(TransferReason::HostImportBound) + 1);
+static_assert(TransferReasonNames.size() == static_cast<std::size_t>(TransferReason::PresentUpload) + 1);
 
 using TransferBytes = std::array<std::uint64_t, TransferReasonNames.size()>;
 
