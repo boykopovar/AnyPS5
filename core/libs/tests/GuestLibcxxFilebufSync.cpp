@@ -106,7 +106,7 @@ int APS5_VABI ConvertOut(const void* self, ConversionState* state, const char* f
     if (facet->outCalls != nullptr) ++*facet->outCalls;
     *targetNext = target;
     if (mode == OutputConversion::Noconv) {
-        *next = last;
+        *next = first;
         return 3;
     }
     if (mode == OutputConversion::NoProgress) {
@@ -287,6 +287,38 @@ void CheckConvertedUnderflow(const char* path) {
     Require(fclose_nid_postfix(fallbackFile) == 0, "close the noconv input");
 }
 
+int APS5_VABI DoubleBytes(const void*, ConversionState*, const char* first, const char* last,
+                         const char** next, char* target, char* limit, char** output) {
+    while (first != last && limit - target >= 2) {
+        *target++ = *first;
+        *target++ = *first++;
+    }
+    *next = first;
+    *output = target;
+    return first == last ? 0 : 1;
+}
+
+void CheckPendingInputAtEnd(const char* path) {
+    auto* const file = MakeInput(path, "abcdefgh");
+    char external[8]{};
+    char internal[8]{};
+    const CodecvtMethods methods{.in = DoubleBytes};
+    const Codecvt facet{.methods = &methods};
+    Filebuf input{.external = external, .externalSize = sizeof(external), .internal = internal,
+                  .internalSize = sizeof(internal), .file = file, .codecvt = &facet};
+    Require(ReadUnderflow(&input) == 'a' && ftello_nid_postfix(file) == 8 &&
+            input.externalEnd - input.externalCurrent == 4, "leave four external bytes pending at native EOF");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'e' && std::string_view(input.getCurrent, 4) == "eeff",
+            "convert the pending bytes after a zero-byte native read");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'g' && std::string_view(input.getCurrent, 4) == "gghh",
+            "drain the last pending bytes before returning EOF");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == EOF, "report EOF once all external bytes have been converted");
+    Require(fclose_nid_postfix(file) == 0, "close the pending-input fixture");
+}
+
 void CheckRawOverflow(const char* path) {
     char external[16]{};
     char input[2]{};
@@ -389,18 +421,19 @@ FILE* OpenShortOutput(ShortOutput& output) {
     return native;
 }
 
-void CheckRefusedTrigger() {
-    ShortOutput output{.firstWrite = false, .refusedWrite = 2};
+void CheckRefusedTrigger(bool full) {
+    ShortOutput output{.firstWrite = false, .refusedWrite = full ? 2 : 1};
     FileStream file(OpenShortOutput(output));
     char external[16]{};
     Filebuf buffer{.external = external, .externalSize = sizeof(external), .file = &file, .noConversion = 1};
     Require(WriteOverflow(&buffer, EOF) == 0, "initialize the refused-trigger put area");
-    constexpr std::string_view filled = "abcdefghijklmno";
+    const std::string_view filled = full ? "abcdefghijklmno" : "";
     for (const char byte : filled) *buffer.putCurrent++ = byte;
     Require(WriteOverflow(&buffer, '!') == EOF, "report a refused trigger character");
     Require(buffer.putBegin == buffer.putCurrent, "drop a trigger character that was not written");
     Require(WriteOverflow(&buffer, '!') == '!', "accept the trigger character on retry");
-    Require(std::string_view(output.bytes, output.used) == "abcdefghijklmno!", "write the trigger character once");
+    Require(std::string_view(output.bytes, output.used) == (full ? "abcdefghijklmno!" : "!"),
+            "write the trigger character once");
     Require(fclose_nid_postfix(&file) == 0, "close the refused-trigger sink");
 }
 
@@ -646,6 +679,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::string_view(argv[2]) == "--underflow") {
         CheckRawUnderflow(argv[1]);
         CheckConvertedUnderflow(argv[1]);
+        CheckPendingInputAtEnd(argv[1]);
         Require(std::remove(argv[1]) == 0, "remove the underflow temporary file");
         std::puts("PASS: libc++ filebuf input refill and conversion");
         return 0;
@@ -671,7 +705,8 @@ int main(int argc, char** argv) {
         CheckShortOutput(false);
         CheckShortOutput(true);
         CheckShortOutputFromFullArea();
-        CheckRefusedTrigger();
+        CheckRefusedTrigger(true);
+        CheckRefusedTrigger(false);
         CheckShortUnshift();
 #endif
         Require(std::remove(argv[1]) == 0, "remove the overflow temporary file");

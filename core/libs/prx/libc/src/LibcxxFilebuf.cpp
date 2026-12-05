@@ -197,7 +197,7 @@ int RefillConvertedInput(Filebuf* buffer, const Filebuf& state, BufferArea area,
     const auto count = fread_nid_postfix(append, 1, std::min(externalCapacity - bytes, capacity - putback), state.file);
     auto* const inputEnd = Advance(append, count);
     Write(&buffer->externalWindow, BufferWindow{state.external, inputEnd});
-    if (count == 0) return EOF;
+    if (bytes == 0 && count == 0) return EOF;
     if (!state.codecvt) __cxa_bad_cast_nid_postfix();
 
     auto* const outputBegin = Advance(area.begin, putback);
@@ -301,11 +301,11 @@ bool FlushPutArea(Filebuf* buffer, const Filebuf& state, BufferArea& put, bool b
         result = out(current.codecvt, &buffer->conversion, put.begin, put.current, &next,
                      current.external, outputEnd, &written);
         RequireSameFile(buffer, state.file);
+        if (result == ConversionNoconv) return FlushRawOutput(buffer, state.file, put, buffered);
         const auto consumed = static_cast<std::size_t>(ByteCount(put.begin, next));
         if (consumed == 0) return false;
         if (consumed > remaining)
             throw std::invalid_argument("libc++ filebuf: invalid conversion input cursor");
-        if (result == ConversionNoconv) return FlushRawOutput(buffer, state.file, put, buffered);
         if (result != ConversionOk && result != ConversionPartial) return false;
         if (static_cast<std::size_t>(ByteCount(current.external, written)) > current.externalSize)
             throw std::invalid_argument("libc++ filebuf: invalid conversion output cursor");
@@ -456,7 +456,7 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
         Write(&buffer->put, EmptyPutArea(state));
         return result;
     }
-    if (character == EOF || !full) return EOF;
+    if (character == EOF) return EOF;
     if (put.begin == put.current) return result;
     auto stored = Read(&buffer->put);
     stored.current = put.current - 1;
