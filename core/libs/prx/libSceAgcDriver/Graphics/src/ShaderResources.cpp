@@ -8309,7 +8309,7 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bind
         guestMemory.AddressStores(reachable);
         recorder.NotePendingReach(reachable);
     }
-    guestMemory.MarkDirectWrites();
+    guestMemory.MarkDirectWrites(recorder);
     guestMemory.NoteCarriedShadows(recorder);
     guestMemory.NotePassShadows(recorder);
     if (!BuildProfiled()) return;
