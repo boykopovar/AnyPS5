@@ -605,6 +605,9 @@ MeshTargetLimits readMeshTargetLimits(Reader& reader) {
     return limits;
 }
 
+constexpr std::uint32_t LegacyBindlessImagesRequestVersion = 68u;
+constexpr auto DescriptorLimitsRequestBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
+
 std::array<std::uint32_t*, 24> descriptorLimitFields(DescriptorTargetLimits& limits) {
     return {&limits.stageResources, &limits.stageStorageBuffers, &limits.stageSampledImages, &limits.stageStorageImages, &limits.stageSamplers, &limits.setStorageBuffers, &limits.setSampledImages, &limits.setStorageImages, &limits.setSamplers, &limits.imageTable, &limits.storageTable, &limits.samplerTable,
             &limits.heapSamplers, &limits.heapSampledImages, &limits.heapStorageImages, &limits.afterBindStageResources, &limits.afterBindStageStorageBuffers, &limits.afterBindStageSampledImages, &limits.afterBindStageStorageImages, &limits.afterBindStageSamplers, &limits.afterBindSetStorageBuffers, &limits.afterBindSetSampledImages, &limits.afterBindSetStorageImages, &limits.afterBindSetSamplers};
@@ -934,7 +937,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     Writer writer(buffer);
     const bool descriptorLimits = request.target.descriptorLimits.has_value() && PipelineSpecialization::RuntimeDescriptorFields(true);
     writer.WriteU32(0x41505335u);
-    const auto version = request.target.bindlessImages ? BindlessImagesRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : 65u;
+    const auto version = request.target.bindlessImages ? BindlessImagesRequestVersion : descriptorLimits ? DescriptorLimitsRequestVersion : ReplayOptionsRequestVersion;
     writer.WriteU32(version);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
@@ -991,7 +994,18 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.spannedAnySubgroup);
     writer.WriteU32Span(request.context.splitState);
     writer.WriteBool(request.target.windowSelects);
-    if (version >= BindlessImagesRequestVersion) writer.WriteBool(descriptorLimits);
+    writer.WriteBool(request.context.convertedSamples);
+    writer.WriteBool(request.context.layerRowSamples);
+    writer.WriteBool(request.target.robustBufferAccess2);
+    writer.WriteBool(request.target.exactRobustLoads);
+    writer.WriteBool(request.target.waveLdsMemoryBarriers);
+    writer.WriteBool(request.target.deviceScopeLdsMemoryBarriers);
+    writer.WriteBool(request.target.ldsLockFences);
+    writer.WriteBool(request.target.deviceAtomicWorkgroupMemoryBarriers);
+    writer.WriteBool(request.target.meshWindowBuffer);
+    writer.WriteBool(request.target.float16HostNans);
+    writer.WriteBool(request.target.meshInlineFunctions);
+    if (request.target.bindlessImages) writer.WriteBool(descriptorLimits);
     if (descriptorLimits) {
         auto limits = *request.target.descriptorLimits;
         for (const auto* field : descriptorLimitFields(limits)) writer.WriteU32(*field);
@@ -1015,7 +1029,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > DescriptorLimitsRequestVersion && version != BindlessImagesRequestVersion) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > BindlessImagesRequestVersion || version == 50u || (version >= 58u && version <= 61u) || version == 67u || version == 69u) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1096,8 +1110,25 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.context.splitState = result.splitState;
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
-    result.request.target.bindlessImages = version >= BindlessImagesRequestVersion;
-    const bool descriptorLimits = result.request.target.bindlessImages ? reader.ReadBool() : version == DescriptorLimitsRequestVersion;
+    const auto remaining = reader.Remaining();
+    const bool legacyDescriptorLimits = version == ReplayOptionsRequestVersion &&
+        (remaining == DescriptorLimitsRequestBytes || remaining == DescriptorLimitsRequestBytes + 1u);
+    if ((version == ReplayOptionsRequestVersion && !legacyDescriptorLimits) || version >= DescriptorLimitsRequestVersion) {
+        result.request.context.convertedSamples = reader.ReadBool();
+        result.request.context.layerRowSamples = reader.ReadBool();
+        result.request.target.robustBufferAccess2 = reader.ReadBool();
+        result.request.target.exactRobustLoads = reader.ReadBool();
+        result.request.target.waveLdsMemoryBarriers = reader.ReadBool();
+        result.request.target.deviceScopeLdsMemoryBarriers = reader.ReadBool();
+        result.request.target.ldsLockFences = reader.ReadBool();
+        result.request.target.deviceAtomicWorkgroupMemoryBarriers = reader.ReadBool();
+        result.request.target.meshWindowBuffer = reader.ReadBool();
+        result.request.target.float16HostNans = reader.ReadBool();
+        result.request.target.meshInlineFunctions = reader.ReadBool();
+    }
+    result.request.target.bindlessImages = version == LegacyBindlessImagesRequestVersion || version == BindlessImagesRequestVersion;
+    const bool descriptorLimits = legacyDescriptorLimits || version == DescriptorLimitsRequestVersion ||
+        (result.request.target.bindlessImages && reader.ReadBool());
     if (descriptorLimits) {
         DescriptorTargetLimits limits;
         for (auto* field : descriptorLimitFields(limits)) *field = reader.ReadU32();
