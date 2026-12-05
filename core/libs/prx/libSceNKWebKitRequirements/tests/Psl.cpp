@@ -1,6 +1,7 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <libpsl.h>
 
@@ -15,6 +16,23 @@
 #include <string>
 
 namespace {
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(FileStream)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
 
 void AssertTrue(bool condition, const char* message) {
     if (!condition) {
@@ -127,15 +145,31 @@ void TestStringConversionAndFileLoading() {
     AssertTrue(psl_suffix_wildcard_count_nid_postfix(loadedPsl) == 1, "loaded psl wildcard count mismatch");
     psl_free_nid_postfix(loadedPsl);
 
-    FileStream* fp = fopen_nid_postfix(datPath, "r");
-    AssertTrue(fp != nullptr, "cannot reopen the test list through the guest stdio");
-    NKWebKit::GuestPslCtx* fpPsl = psl_load_fp_nid_postfix(fp);
-    AssertTrue(feof_nid_postfix(fp) != 0, "psl_load_fp should read the guest stream to its end");
-    AssertTrue(fclose_nid_postfix(fp) == 0, "guest fclose failed");
-    AssertTrue(psl_load_fp_nid_postfix(nullptr) == nullptr, "psl_load_fp of a null stream should fail");
-    AssertTrue(fpPsl != nullptr, "psl_load_fp failed");
-    AssertTrue(psl_is_public_suffix_nid_postfix(fpPsl, "org") == 1, "fp psl 'org' failed");
-    psl_free_nid_postfix(fpPsl);
+    {
+        const ScopedHostWriteHook hostWriteHook;
+        auto* unmapped = reinterpret_cast<FileStream*>(std::uintptr_t{0x10});
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmapped);
+        g_expectedHostWriteHits = 0;
+        errno = 37;
+        AssertTrue(psl_load_fp_nid_postfix(unmapped) == nullptr, "psl_load_fp of an unmapped stream should fail");
+        AssertTrue(g_expectedHostWriteHits == 1, "unmapped psl_load_fp check should open HostWrite");
+        AssertTrue(errno == 37, "rejected psl_load_fp should preserve errno");
+
+        FileStream* fp = fopen_nid_postfix(datPath, "r");
+        AssertTrue(fp != nullptr, "cannot reopen the test list through the guest stdio");
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(fp);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        NKWebKit::GuestPslCtx* fpPsl = psl_load_fp_nid_postfix(fp);
+        AssertTrue(errno == EBUSY, "psl_load_fp should preserve host errno");
+        AssertTrue(g_expectedHostWriteHits == 1, "psl_load_fp should open HostWrite for the guest stream");
+        AssertTrue(feof_nid_postfix(fp) != 0, "psl_load_fp should read the guest stream to its end");
+        AssertTrue(fclose_nid_postfix(fp) == 0, "guest fclose failed");
+        AssertTrue(psl_load_fp_nid_postfix(nullptr) == nullptr, "psl_load_fp of a null stream should fail");
+        AssertTrue(fpPsl != nullptr, "psl_load_fp failed");
+        AssertTrue(psl_is_public_suffix_nid_postfix(fpPsl, "org") == 1, "fp psl 'org' failed");
+        psl_free_nid_postfix(fpPsl);
+    }
 
     NKWebKit::GuestPslCtx* latestPsl = psl_latest_nid_postfix(datPath);
     AssertTrue(latestPsl != nullptr, "psl_latest failed");
