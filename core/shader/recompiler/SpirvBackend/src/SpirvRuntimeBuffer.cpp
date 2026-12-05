@@ -357,7 +357,7 @@ std::uint32_t byteBuffers(SpirvEmitterState& state) {
     return variable;
 }
 
-void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t address, std::uint32_t value, std::uint32_t bits = 32u) {
+void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t address, std::uint32_t value, std::uint32_t bits = 32u, std::uint32_t enable = 0u) {
     if (context.Memory(instruction).gpuDescriptor) {
         EmitBdaWrite(context, instruction, address, value, bits);
         return;
@@ -415,15 +415,24 @@ void writeBuffer(SpirvValueEmitContext& context, const IrValue& instruction, std
         });
         return;
     }
-    EmitIfCondition(state, EmitMemoryElementInBounds(state, access, last), [&] {
+    const auto store = [&](std::uint32_t word) {
+        const auto pointer = EmitMemoryElementPointer(state, access, word);
+        if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpStore, pointer, value, access.memoryAccess);
+        else state.module.AddFunction(spv::OpStore, pointer, value);
+    };
+    const auto unalignedStore = [&] { split(index, next, Binary(state, spv::OpShiftLeftLogical, u32, misalignment, ConstantU32(state, 3u)), ConstantU32(state, 0xffffffffu), value); };
+    if (enable != 0u) {
+        const auto inBounds = both(state, enable, EmitMemoryElementInBounds(state, access, last));
         EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), [&] {
-            const auto pointer = EmitMemoryElementPointer(state, access, index);
-            if (access.memoryAccess != 0u) state.module.AddFunction(spv::OpStore, pointer, value, access.memoryAccess);
-            else state.module.AddFunction(spv::OpStore, pointer, value);
+            if (LoadsSelectable(state, access)) store(GuardedElementIndex(state, access, inBounds, index));
+            else EmitIfCondition(state, inBounds, [&] { store(index); });
         });
-        EmitIfCondition(state, unaligned, [&] {
-            split(index, next, Binary(state, spv::OpShiftLeftLogical, u32, misalignment, ConstantU32(state, 3u)), ConstantU32(state, 0xffffffffu), value);
-        });
+        EmitIfCondition(state, unaligned, [&] { EmitIfCondition(state, inBounds, unalignedStore); });
+        return;
+    }
+    EmitIfCondition(state, EmitMemoryElementInBounds(state, access, last), [&] {
+        EmitIfCondition(state, Unary(state, spv::OpLogicalNot, TypeBool(state), unaligned), [&] { store(index); });
+        EmitIfCondition(state, unaligned, unalignedStore);
     });
 }
 
@@ -1166,8 +1175,19 @@ std::uint32_t EmitRuntimeBufferLoad(SpirvValueEmitContext& context, const IrValu
 void EmitRuntimeBufferStore(SpirvValueEmitContext& context, const IrValue& instruction, std::uint32_t components) {
     auto& state = context.state;
     const auto& memory = context.Memory(instruction);
-    EmitIfCondition(state, context.Arg(instruction, instruction.ArgumentCount() - 1u), [&] {
-        const auto resource = descriptor(context, instruction, context.Arg(instruction, instruction.ArgumentCount() - 1u));
+    const auto active = context.Arg(instruction, instruction.ArgumentCount() - 1u);
+    const bool pairable = components == 2u && memory.coherent && state.storageBufferU64Variable != 0u;
+    if (!memory.gpuDescriptor && !memory.formatted && memory.dataBits == 32u && !pairable) {
+        const auto resource = descriptor(context, instruction, active);
+        const auto values = storeValues(state, storeData(context, instruction), components);
+        for (std::uint32_t component = 0; component < components; ++component) {
+            const auto access = address(context, instruction, resource, component * 4u, 4u);
+            writeBuffer(context, instruction, access.guest, values[component], 32u, both(state, active, access.inBounds));
+        }
+        return;
+    }
+    EmitIfCondition(state, active, [&] {
+        const auto resource = descriptor(context, instruction, active);
         if (memory.formatted) {
             EmitIfCondition(state, resource.valid, [&] { static_cast<void>(formattedDispatch(context, instruction, resource, components, true, storeData(context, instruction))); });
             return;
@@ -1235,6 +1255,24 @@ static std::uint32_t RuntimeBufferAtomic(SpirvValueEmitContext& context, const I
     const auto type = wide ? TypeU64(state) : TypeU32(state);
     const auto scalar = wide ? TypeScalarU64(state) : TypeU32(state);
     const auto zero = wide ? ConstantU64(state, 0u) : ConstantU32(state, 0u);
+    if (!context.Memory(instruction).gpuDescriptor && bits == 32u) {
+        const auto resource = descriptor(context, instruction, active);
+        const auto access = address(context, instruction, resource, 0u, 4u);
+        const auto storage = directAccess(context, instruction);
+        const auto index = Binary(state, spv::OpShiftRightLogical, TypeU32(state), EmitAddU32(state, access.guest, storage.byteOffset), ConstantU32(state, 2u));
+        const auto guard = both(state, active, both(state, access.inBounds, EmitMemoryElementInBounds(state, storage, index)));
+        const auto apply = [&] {
+            const auto pointer = EmitStorageBufferElementPointer(state, storage, index, TypeStorageBufferElementPointer(state));
+            if (state.requirements.bufferAtomicLocks) {
+                const auto guest = Binary(state, spv::OpIAdd, TypeScalarU64(state), resource.base, Unary(state, spv::OpUConvert, TypeScalarU64(state), access.guest));
+                return lockedAtQword(state, guest, type, zero, [&] { return operation(pointer, 0u); });
+            }
+            return operation(pointer, 0u);
+        };
+        if (instruction.HasUses()) return EmitValueOrDefaultIfCondition(state, guard, type, zero, apply);
+        EmitIfCondition(state, guard, [&] { static_cast<void>(apply()); });
+        return zero;
+    }
     return EmitValueOrDefaultIfCondition(state, active, type, zero, [&] {
         const auto resource = descriptor(context, instruction, active);
         const auto access = address(context, instruction, resource, 0u, bits / 8u);
