@@ -709,7 +709,7 @@ void serviceTests(const Device& device) {
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
     const auto id = service.Register(fixture.Registration());
     Require(service.Register(fixture.Registration()) == id, "registering the same table twice made two tables");
-    Require(service.WaitPrimed(id, 60000u), "the service worker did not prime the table off the GPU lock");
+    Require(service.WaitPrimed(id, 10000u), "the service worker did not prime the table off the GPU lock");
     const auto primed = service.Totals();
     Require(primed.primed == 1u && primed.workerPrepared == 1u && primed.workerCommitted == Fixture::Records && primed.created == Fixture::Records && primed.refused == 8u && primed.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Other)] == 8u, "the worker primer did not create every table entry off the GPU lock: created " + std::to_string(primed.created) + ", worker committed " + std::to_string(primed.workerCommitted) + ", refused " + std::to_string(primed.refused));
     Require(primed.imageSlots == DistinctImages, "the heap slots were not shared per image view: " + std::to_string(primed.imageSlots));
@@ -1464,7 +1464,7 @@ void rejectionCapTests(const Device& device) {
     }
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
     const auto id = service.Register(fixture.Registration(0u, RefusedCount));
-    Require(service.WaitPrimed(id, 60000u), "the rejection cap table was not primed");
+    Require(service.WaitPrimed(id, 10000u), "the rejection cap table was not primed");
     const auto totals = service.Totals();
     Require(totals.refused == RefusedCount, "expected " + std::to_string(RefusedCount) + " refused keys, got " + std::to_string(totals.refused));
     Require(totals.rejections == TextureService::MaxRejectionDetails + 1u, "expected " + std::to_string(TextureService::MaxRejectionDetails + 1u) + " retained rejection strings, got " + std::to_string(totals.rejections));
@@ -1524,8 +1524,8 @@ void stateConsistencyTests(const Device& device) {
         const std::array served{service.Register(fixture.Registration(0u, 1u))};
         if (worker) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
-            while (fixture.memory->Reads() == 0u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-            Require(fixture.memory->Reads() != 0u && service.WorkerRunning(), "the worker did not survive a table read failure");
+            while (service.Totals().workerPrepared == 0u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(fixture.memory->Reads() >= 2u && service.Totals().workerPrepared != 0u && service.WorkerRunning(), "the worker did not retry after a transient table read failure");
         } else {
             bool failed = false;
             try {
@@ -1642,7 +1642,7 @@ void stateConsistencyTests(const Device& device) {
         fixture.memory->Unmap(fixture.Address(0u), 8u * 32u);
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
         const auto id = service.Register(fixture.Registration(0u, 8u));
-        Require(service.WaitPrimed(id, 60000u) && !service.Find(fixture.Key(0u)).has_value(), "unmapped table did not finish initial empty read");
+        Require(service.WaitPrimed(id, 10000u) && !service.Find(fixture.Key(0u)).has_value(), "unmapped table did not finish initial empty read");
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         fixture.memory->Remap();
         service.Revalidate(recorder);

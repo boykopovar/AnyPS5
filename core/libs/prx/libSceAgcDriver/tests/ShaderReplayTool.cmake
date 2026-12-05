@@ -139,7 +139,7 @@ if(NOT code STREQUAL "0" OR NOT output MATCHES "include a capture with APS5_RUNT
     message(FATAL_ERROR "replay did not follow the recorded mode in a batch containing an unknown mode: ${code}\n${output}${errors}")
 endif()
 
-file(STRINGS "${CAPTURE}/runtime_fields.req" header LIMIT_COUNT 1)
+file(READ "${CAPTURE}/runtime_fields.req" header LIMIT 16)
 set(truncated "${CAPTURE}/truncated-runtime-fields.req")
 file(WRITE "${truncated}" "${header}\n")
 execute_process(COMMAND "${CMAKE_COMMAND}" -E env --unset=APS5_RUNTIME_DESCRIPTOR_FIELDS "${TOOL}" "${truncated}" "${CAPTURE}/inactive.req" RESULT_VARIABLE code OUTPUT_VARIABLE output ERROR_VARIABLE errors)

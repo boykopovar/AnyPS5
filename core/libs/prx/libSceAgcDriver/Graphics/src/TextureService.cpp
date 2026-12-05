@@ -635,7 +635,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         discard(fresh, recorder);
         return;
     }
-    if (refusal.empty() && fresh.view == found->second.resolution.view && fresh.sampler == found->second.resolution.sampler && fresh.owner == found->second.resolution.owner && fresh.value == found->second.resolution.value) {
+    if (refusal.empty() && fresh.view == found->second.resolution.view && fresh.layout == found->second.resolution.layout && fresh.sampler == found->second.resolution.sampler && fresh.owner == found->second.resolution.owner && fresh.value == found->second.resolution.value) {
         auto& kept = found->second.resolution;
         kept.generation = fresh.generation;
         kept.perUse = fresh.perUse;
@@ -824,7 +824,9 @@ void TextureService::redecode(Tracked& tracked, Recorder& recorder, Lock& lock) 
     totals.pagesChanged += pagesChanged;
     totals.recordsRead += recordsRead;
     std::set<DeviceImageKeys::Key> wanted;
+    const auto savedEpoch = tracked.evictionEpoch;
     if (!rewritten.empty()) {
+        tracked.evictionEpoch = ~std::uint64_t{0};
         tracked.perUseEpoch = ~std::uint64_t{0};
         tracked.surfaceEpoch = ~std::uint64_t{0};
     }
@@ -835,14 +837,13 @@ void TextureService::redecode(Tracked& tracked, Recorder& recorder, Lock& lock) 
             if (!entries.contains(key)) wanted.insert(key);
         }
     }
-    if (wanted.empty()) return;
-    const auto savedEpoch = tracked.evictionEpoch;
-    tracked.evictionEpoch = ~std::uint64_t{0};
-    std::vector<BindlessPrepared> prepared;
-    lock.unlock();
-    for (const auto& key : wanted) prepared.push_back(prepare(key));
-    lock.lock();
-    commitPrepared(prepared, recorder, lock);
+    if (!wanted.empty()) {
+        std::vector<BindlessPrepared> prepared;
+        lock.unlock();
+        for (const auto& key : wanted) prepared.push_back(prepare(key));
+        lock.lock();
+        commitPrepared(prepared, recorder, lock);
+    }
     tracked.evictionEpoch = savedEpoch;
 }
 
@@ -883,8 +884,10 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
                 if (const auto found = entries.find(key); found != entries.end()) addSurface(key, found->second);
             }
         }
-        for (const auto& [key, entry] : entries) {
-            if (std::ranges::any_of(tracked.registration.uses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) addSurface(key, entry);
+        if (options.lazy) {
+            for (const auto& [key, entry] : entries) {
+                if (std::ranges::any_of(tracked.registration.uses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) addSurface(key, entry);
+            }
         }
         std::sort(ranges.begin(), ranges.end());
         for (const auto& range : ranges) {
@@ -1286,7 +1289,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;
         for (const auto& [id, tracked] : tables) {
-            if (tracked.state == TableState::Done && tracked.lastUsed != 0u && tracked.lastUsed < idleBefore) reclaimable.emplace_back(tracked.lastUsed, id);
+            if (tracked.state == TableState::Done && tracked.lastUsed < idleBefore) reclaimable.emplace_back(tracked.lastUsed, id);
         }
         std::sort(reclaimable.begin(), reclaimable.end());
         for (const auto& [used, id] : reclaimable) {

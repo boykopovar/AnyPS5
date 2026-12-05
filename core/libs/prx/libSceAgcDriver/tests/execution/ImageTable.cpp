@@ -1397,7 +1397,7 @@ void RunSelectedRecordTests(AgcDriver::VulkanDevice& device) {
         const auto selected = Run(device, SelectedTableCode, 1, Lanes, 64);
         if (selected.bindlessHeap) {
             const auto address = reinterpret_cast<std::uintptr_t>(Table.data()) + record * Stride + 16u;
-            Require(std::ranges::any_of(selected.bindlessTables, [&](const auto& registration) { return registration.base == address && registration.records == 1u; }), "the bindless table did not prime the one selected record");
+            Require(!selected.bindlessTables.empty() && std::ranges::all_of(selected.bindlessTables, [&](const auto& registration) { return registration.base == address && registration.records == 1u; }), "the bindless table did not prime the one selected record");
         }
         Require(!Faulted(selected) && (BindlessHeap() || selected.imageTableCount == 1u), "image table selected record: record " + std::to_string(record) + " faulted or bound other entries:\n" + selected.log);
         const auto* words = Table.data() + record * (Stride / 4u);
@@ -3491,24 +3491,31 @@ void RunPixelCustomBorderTests(AgcDriver::VulkanDevice& device) {
 void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
     alignas(256) static std::array<std::uint32_t, 8> pointers{};
     FillSampleTextures();
-    const auto table = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(SampleTable.data()));
-    for (std::uint32_t copy = 0; copy < 2u; ++copy) {
-        pointers[copy * 2u] = static_cast<std::uint32_t>(table);
-        pointers[copy * 2u + 1u] = static_cast<std::uint32_t>(table >> 32u);
+    alignas(256) static std::array<std::uint32_t, SampleTextures * 8> alternateTable{};
+    for (std::uint32_t entry = 0; entry < SampleTextures; ++entry) {
+        const auto texture = 1u + (entry & 1u);
+        std::copy_n(SampleTable.begin() + texture * 8u, 8u, alternateTable.begin() + entry * 8u);
+    }
+    std::copy_n(SampleTable.begin(), 8u, SampleTable.begin() + 16u);
+    const std::array<std::uint64_t, 2> addresses{reinterpret_cast<std::uintptr_t>(SampleTable.data()), reinterpret_cast<std::uintptr_t>(alternateTable.data())};
+    for (std::size_t slot = 0; slot < addresses.size(); ++slot) {
+        pointers[slot * 2u] = static_cast<std::uint32_t>(addresses[slot]);
+        pointers[slot * 2u + 1u] = static_cast<std::uint32_t>(addresses[slot] >> 32u);
     }
     const auto scale = 1.0f / static_cast<float>(SampleSize);
     PixelRegistration registeredTable(SampleTable.data(), sizeof(SampleTable));
+    PixelRegistration registeredAlternate(alternateTable.data(), sizeof(alternateTable));
     Require(device.BindlessService() != nullptr, "runtime image address pixel: the device has no texture service");
     const auto& service = *device.BindlessService();
     for (std::uint32_t base = 0; base + 1u < SampleTextures; ++base) {
-        const auto what = "runtime image address pixel: per-pixel texture " + std::to_string(base) + " or " + std::to_string(base + 1u) + " behind a waterfall pointer";
+        const auto what = "runtime image address pixel: waterfall pointers with first entry " + std::to_string(base);
         const auto before = service.Totals();
         const auto first = DrawPixelTable(device, PixelRuntimePointerCode, pointers, base, SamplePointSampler, scale, scale);
         RequirePixelHeap(first, what, device);
         device.BindlessPresentWait();
         static_cast<void>(DrawPixelTable(device, PixelRuntimePointerCode, pointers, base, SamplePointSampler, scale, scale));
         device.BindlessPresentWait();
-        RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(base + ((x >> 2u) & 1u)), 7u, 255u}; }, what);
+        RequirePixels([&](std::uint32_t x, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(0), SampleTextureMark(((base ^ (x >> 2u)) & 1u) * 2u), 7u, 255u}; }, what);
         Require(service.Totals().misses - before.misses <= 2u, what + ": more than its 2 T#s missed");
     }
     const auto refusal = [&](auto shader, auto table, std::uint32_t key, const auto& sampler) {

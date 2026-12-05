@@ -100,6 +100,7 @@ DescriptorHeap::DescriptorHeap(const Context& context, Capacities capacities) : 
     if (poolLimit != 0u) {
         Require(perSet <= poolLimit, "the descriptor heap's capacities exceed maxUpdateAfterBindDescriptorsInAllPools");
         maxViews = static_cast<std::uint32_t>(std::clamp<std::uint64_t>(poolLimit / perSet, 1u, MaxViews));
+        views.reserve(maxViews);
     }
     const std::array<std::pair<std::uint32_t, VkDescriptorType>, static_cast<std::size_t>(Array::Count)> types{{{capacities.samplers, VK_DESCRIPTOR_TYPE_SAMPLER}, {capacities.sampledImages, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}, {capacities.storageImages, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}}};
     for (std::size_t index = 0; index < arrays.size(); ++index) {
@@ -177,7 +178,6 @@ const DescriptorHeap::View& DescriptorHeap::view(VkShaderStageFlags stages) {
         if (item.stages == stages) return item;
     }
     Require(views.size() < maxViews, "the descriptor heap has a view for every one of " + std::to_string(maxViews) + " stage combinations");
-    views.reserve(maxViews);
     std::array<std::vector<VkDescriptorImageInfo>, static_cast<std::size_t>(Array::Count)> descriptors;
     for (std::size_t index = 0; index < arrays.size(); ++index) {
         const auto& slots = arrays[index];
