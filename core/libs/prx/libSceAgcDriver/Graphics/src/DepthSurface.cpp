@@ -1697,6 +1697,7 @@ public:
             auto& plane = stencil ? stencilPlane : depthPlane;
             if (plane.storage.get() == &candidate) {
                 if (stencil || !StoreOverwrite(candidate)) copyPlane(plane, plane.storage, stencil, false);
+                replacementClear &= ~(stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
                 written = ++depthWrites;
                 NoteHostWrite();
                 return true;
@@ -1745,6 +1746,7 @@ public:
             const auto source = std::const_pointer_cast<StorageTexture>(candidate.shared_from_this());
             copyPlane(plane, source, stencil, false);
             ForgetClear(aspect);
+            replacementClear &= ~aspect;
             written = ++depthWrites;
             NoteHostWrite();
             return true;
@@ -5837,6 +5839,7 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
         const auto slices = layeredSlices(context, *entry);
         entry->Copy(slices, false);
         for (const auto& slice : slices) {
+            slice.surface->replacementClear &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
             slice.surface->written = ++depthWrites;
             slice.surface->NoteHostWrite();
         }
