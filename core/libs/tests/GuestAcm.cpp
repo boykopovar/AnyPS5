@@ -1,6 +1,8 @@
 #include "prx/libSceAcm/include/Api.hpp"
 #include "prx/libSceAcm/include/InventoryExports.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <chrono>
 #include <cstddef>
 #include <cerrno>
 #include <cmath>
@@ -8,6 +10,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <initializer_list>
 #ifdef _WIN32
 #include <windows.h>
@@ -72,6 +75,69 @@ static void TestInverseTransformExecution() {
     }
     Require(pcm[256] == -9.0f);
     Require(sceAcmContextDestroy(context) == 0);
+}
+
+struct PausedAcmWrite {
+    std::uintptr_t output;
+    unsigned writes = 0;
+    std::promise<void> entered;
+    std::future<void> resume;
+};
+
+static PausedAcmWrite* pausedWrite;
+
+static void PauseAcmWrite(std::uintptr_t address, std::size_t) {
+    if (address != pausedWrite->output || ++pausedWrite->writes != 2) return;
+    pausedWrite->entered.set_value();
+    pausedWrite->resume.wait();
+}
+
+static void TestIndependentContexts(bool useBuffers) {
+    using namespace std::chrono_literals;
+    AcmContextId submitting = 0, independent = 0;
+    Require(sceAcmContextCreate(&submitting) == 0 && sceAcmContextCreate(&independent) == 0);
+    AcmBatchId completed = 0;
+    Require(sceAcmBatchStartBuffer(independent, nullptr, 0, nullptr, &completed) == 0 && completed != 0);
+
+    alignas(128) std::byte commands[512]{};
+    alignas(128) float spectrum[512]{};
+    alignas(128) float output[257]{};
+    spectrum[0] = 512.0f;
+    output[256] = -9.0f;
+    const void* inputs[]{spectrum};
+    void* outputs[]{output};
+    AcmBatchInfo info{commands, 0, sizeof(commands)};
+    Require(sceAcm_IFFT(&info, 512, 1, 0, inputs, 0, outputs, 1) == 0);
+    const AcmBatchInfo* infos[]{&info};
+
+    std::promise<void> resume;
+    PausedAcmWrite pause{reinterpret_cast<std::uintptr_t>(output), 0, {}, resume.get_future()};
+    auto entered = pause.entered.get_future();
+    pausedWrite = &pause;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(PauseAcmWrite);
+    AcmBatchId submitted = 0;
+    auto submit = std::async(std::launch::async, [&] {
+        return useBuffers ? sceAcmBatchStartBuffers(submitting, 0, infos, nullptr, &submitted)
+                          : sceAcmBatchStartBuffer(submitting, commands, info.offset, nullptr, &submitted);
+    });
+    const auto reached = entered.wait_for(5s);
+    auto destroy = std::async(std::launch::async, [&] { return sceAcmContextDestroy(submitting); });
+    auto wait = std::async(std::launch::async, [&] { return sceAcmBatchWait(independent, completed, 0); });
+    const auto independentWait = wait.wait_for(2s);
+    const auto sameContextDestroy = destroy.wait_for(0s);
+    resume.set_value();
+    const auto submitResult = submit.get();
+    const auto destroyResult = destroy.get();
+    const auto waitResult = wait.get();
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    pausedWrite = nullptr;
+
+    Require(reached == std::future_status::ready && independentWait == std::future_status::ready && sameContextDestroy == std::future_status::timeout);
+    Require(submitResult == 0 && submitted != 0 && destroyResult == 0 && waitResult == 0);
+    for (std::size_t i = 0; i < 256; ++i) Require(output[i] == 1.0f);
+    Require(output[256] == -9.0f);
+    Require(sceAcmBatchWait(submitting, submitted, 0) == static_cast<int>(0x81940002));
+    Require(sceAcmContextDestroy(independent) == 0);
 }
 
 static std::uintptr_t AdvanceRing(std::byte* ring, std::uint32_t capacity, std::uint32_t count, std::uint32_t index, std::uint32_t& nextCount, std::uint32_t& next) {
@@ -427,6 +493,8 @@ static void TestAudio3dChainEncoders() {
 int main() {
     TestForwardTransformExecution();
     TestInverseTransformExecution();
+    TestIndependentContexts(false);
+    TestIndependentContexts(true);
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));
     auto* badBatch = reinterpret_cast<AcmBatchId*>(static_cast<std::uintptr_t>(0x10));
     auto* badError = reinterpret_cast<AcmBatchError*>(static_cast<std::uintptr_t>(0x10));
