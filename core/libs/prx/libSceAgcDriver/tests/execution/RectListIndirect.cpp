@@ -175,9 +175,10 @@ void DrawnOnTheGpu(bool indexedOnTheGpu) {
 #ifdef ANYPS5_SETTLED_RECORDS
     const auto settled = counts[static_cast<std::size_t>(AgcDriver::Graphics::IndirectDrawPath::Settled)];
     const auto gap = counts[static_cast<std::size_t>(AgcDriver::Graphics::IndirectDrawPath::FeatureGap)];
-    const std::uint64_t expectedSettled = indexedOnTheGpu ? 4u : 3u;
+    const auto skipped = AgcDriver::Graphics::EmptyIndirectDrawCount();
+    const std::uint64_t expectedSettled = indexedOnTheGpu ? 3u : 2u;
     const std::uint64_t expectedGap = indexedOnTheGpu ? 0u : 1u;
-    Require(counts[0] == 0 && settled == expectedSettled && gap == expectedGap, "the indirect rect-list draws whose records no batch writes took the GPU-side path " + std::to_string(counts[0]) + " times and read their records on the CPU as: " + cpu + ", expected " + std::to_string(expectedSettled) + " settled reads and " + std::to_string(expectedGap) + " feature gap");
+    Require(counts[0] == 0 && settled == expectedSettled && gap == expectedGap && skipped == 1, "expected the empty rect-list draw to skip setup, with " + std::to_string(expectedSettled) + " settled reads and " + std::to_string(expectedGap) + " feature gap; got " + cpu + " and " + std::to_string(skipped) + " skips");
 #else
     const std::string expectedCpu = indexedOnTheGpu ? "" : "1 " + std::string(AgcDriver::Graphics::IndirectDrawPathName(AgcDriver::Graphics::IndirectDrawPath::FeatureGap));
     Require(cpu == expectedCpu, "indirect rect-list draws read their records on the CPU: " + cpu + (expectedCpu.empty() ? std::string() : ", expected only the indexed draw (" + expectedCpu + ")"));

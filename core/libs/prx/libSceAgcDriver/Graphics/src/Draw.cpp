@@ -2852,6 +2852,7 @@ std::function<void()> indirectRecordCheck(const IndirectRecord* indirect) {
 
 std::atomic<std::uint32_t> spaceKeepFailures{0};
 std::atomic<int> stopAfterResolve{0};
+std::atomic<std::uint64_t> resolvedDrawResources{0};
 
 std::shared_ptr<std::shared_ptr<const void>> reserveSpaceKeep(Recorder& recorder, const ShaderResources& resources) {
     if (!resources.SpaceReuse()) return nullptr;
@@ -4534,6 +4535,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     bool recordable = recordDraws && recorder != nullptr && dumpLimit == 0 && std::all_of(targets.begin(), targets.end(), [](const TargetBinding& binding) { return binding.resident != nullptr || binding.multisampled; });
     auto& resolved = prepared.resolved;
     resolved = resolveDrawResources(context, state, draw, shaders, snapshots, indexBytes, recordable, plan, outcome, timer);
+    if (profile) resolvedDrawResources.fetch_add(1, std::memory_order_relaxed);
     if (stopAfterResolve.load(std::memory_order_relaxed) != 0) {
         const auto stop = stopAfterResolve.exchange(0, std::memory_order_relaxed);
         if (stop == 1) return false;
@@ -5703,6 +5705,10 @@ const char* AddressDrawReuseName(AddressDrawReuse outcome) {
 
 void SetSpaceKeepFailuresForTest(std::uint32_t count) {
     spaceKeepFailures.store(count, std::memory_order_relaxed);
+}
+
+std::uint64_t ResolvedDrawResourcesForTest() {
+    return resolvedDrawResources.load(std::memory_order_relaxed);
 }
 
 void SetDrawStopAfterResolveForTest(DrawStopForTest stop) {
