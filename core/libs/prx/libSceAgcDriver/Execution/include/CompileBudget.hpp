@@ -122,7 +122,9 @@ public:
                         return;
                     }
                 }
+                ++memory.backgroundWaiting;
                 memory.changed.wait_for(lock, memory.poll);
+                --memory.backgroundWaiting;
             }
             admitted = true;
             ++memory.background;
@@ -210,6 +212,16 @@ public:
         return background;
     }
 
+    std::uint64_t ForegroundBytes() const {
+        std::lock_guard lock(mutex);
+        return foregroundBytes;
+    }
+
+    std::uint64_t BackgroundWaiting() const {
+        std::lock_guard lock(mutex);
+        return backgroundWaiting;
+    }
+
     std::uint64_t Retries() const {
         std::lock_guard lock(mutex);
         return retries;
@@ -238,6 +250,7 @@ private:
     std::chrono::milliseconds poll;
     std::uint64_t reserve;
     std::uint64_t background = 0;
+    std::uint64_t backgroundWaiting = 0;
     std::uint64_t backgroundBytes = 0;
     std::uint64_t foreground = 0;
     std::uint64_t foregroundBytes = 0;
