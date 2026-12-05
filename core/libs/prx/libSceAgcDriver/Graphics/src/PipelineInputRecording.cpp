@@ -282,7 +282,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         const auto count = (recordedRequests == index.requestsByModule.end() ? 0u : recordedRequests->second)
             + std::ranges::count(additions, request->output, &PipelineInputRequest::output);
         if (!firstPipeline && count >= inputLimit()) {
-            return {GraphicsWriteFailed, "a translation request exceeded the module input limit"};
+            return refuse("a translation request exceeded the module input limit");
         }
         firstModule = firstModule || count == 0;
         additions.push_back(request.get());
