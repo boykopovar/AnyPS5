@@ -1652,11 +1652,13 @@ void stateConsistencyTests(const Device& device) {
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
         while (service.Totals().workerPrepared == 0u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
         Require(service.Totals().workerPrepared != 0u, "worker did not prepare the table before Serve");
+        const auto oldKey = fixture.Key(0u);
         fixture.records[0].image = 9u;
         fixture.write(0u, true);
         const std::array<std::uint64_t, 1> served{id};
         service.Serve(served, recorder);
-        Require(service.Find(fixture.Key(0u)).has_value(), "a table rewritten before its first Serve was not redecoded after completion");
+        Require(service.Find(fixture.Key(0u)).has_value(), "a table rewritten before its first Serve was not redecoded");
+        Require(!service.Find(oldKey).has_value(), "the original descriptor reached key admission after its record was rewritten");
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }

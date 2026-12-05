@@ -727,6 +727,24 @@ void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& loc
 
 void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& lock) {
     changed.wait(lock, [&] { return tracked.state != TableState::Reading; });
+    if (tracked.state == TableState::Prepared) {
+        const auto address = tracked.registration.base;
+        const auto bytes = static_cast<std::size_t>(tracked.span);
+        lock.unlock();
+        try {
+            memory->Collect(address, bytes);
+            const bool stale = !memory->Unchanged(address, bytes, tracked.oldest);
+            lock.lock();
+            if (stale) {
+                tracked.pending.clear();
+                tracked.state = TableState::Queued;
+                --preparedTables;
+            }
+        } catch (...) {
+            if (!lock.owns_lock()) lock.lock();
+            throw;
+        }
+    }
     if (tracked.state == TableState::Queued) {
         std::erase(queue, tracked.id);
         tracked.state = TableState::Reading;
