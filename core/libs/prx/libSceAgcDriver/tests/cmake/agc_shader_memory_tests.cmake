@@ -16,6 +16,7 @@ configure_windows_unwind(agc_shader_memory_tests)
 target_include_directories(agc_driver_image_table_cache_bounds_tests PRIVATE $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>)
 
 if(BUILD_TESTING)
+    add_test(NAME agc_shader_shared_runtime_image_modes COMMAND agc_shader_memory_tests --shared-runtime-image-modes)
     add_test(NAME agc_shader_bindless COMMAND agc_shader_memory_tests --bindless)
     add_test(NAME agc_shader_table_binding_growth COMMAND agc_shader_memory_tests --table-binding-growth)
     add_test(NAME agc_shader_table_resolution_growth COMMAND agc_shader_memory_tests --table-resolution-growth)
