@@ -851,6 +851,8 @@ void growthTests(const Device& device) {
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     Fixture fixture(device, Present, Grown - Present, 1u << 16u, 0u, BindlessTable::DefaultRingCapacity, Grown + 1u);
     auto& table = *fixture.table;
+    std::array<std::shared_ptr<Buffer>, 3> results;
+    for (auto& result : results) result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     Recorder recorder(fixture.context, device.Timeline());
     recorder.Activate();
     std::vector<std::uint32_t> imageOf(fixture.total, ~0u);
@@ -859,8 +861,6 @@ void growthTests(const Device& device) {
         imageOf[record] = record % DistinctImages;
         modeOf[record] = RecordMode(record);
     }
-    std::array<std::shared_ptr<Buffer>, 3> results;
-    for (auto& result : results) result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     const auto bucketsAtFirst = table.Totals().buckets;
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *results[0], 0x711u), Groups);
