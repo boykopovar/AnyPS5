@@ -6,6 +6,8 @@
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <limits>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -24,6 +26,10 @@ constexpr std::uint64_t MaxLayoutFrames = 0x2000;
 constexpr std::uint64_t PictureAlignment = 256;
 constexpr std::uint64_t HandleHeaderSize = 0x18;
 constexpr std::uint64_t MinimumDecoderSize = 0x1f;
+constexpr std::uint64_t WorkspaceHeaderSize = 0x20;
+constexpr std::uint64_t CodecAlignment = 0x20;
+constexpr std::uint64_t CodecObjectSize = 0x180;
+constexpr std::size_t ZeroChunkBytes = 4096;
 
 constexpr std::array<LevelLimits, 17> Levels{{
     {10, 396, 99}, {11, 900, 396}, {12, 2376, 396}, {13, 2376, 396}, {20, 2376, 396},
@@ -167,6 +173,183 @@ int CheckCreate(const SdecConfig2& config, const SdecRecord2& record, const Sdec
     return 0;
 }
 
+struct DecoderLayout {
+    std::uint64_t base;
+    std::uint64_t ws;
+    std::uint64_t wsData;
+    std::uint64_t codecAddr;
+    std::uint64_t codecEnd;
+    std::uint64_t wsEnd;
+};
+
+constexpr bool CheckedAdd(std::uint64_t lhs, std::uint64_t rhs, std::uint64_t* out) {
+    if (rhs > std::numeric_limits<std::uint64_t>::max() - lhs) return false;
+    *out = lhs + rhs;
+    return true;
+}
+
+constexpr bool CheckedAlignStep(std::uint64_t value, std::uint64_t alignment, std::uint64_t step, std::uint64_t* out) {
+    const std::uint64_t aligned = value & ~(alignment - 1);
+    return CheckedAdd(aligned, step, out);
+}
+
+bool ComputeDecoderLayout(std::uint64_t base, std::uint64_t size, DecoderLayout* layout) {
+    std::uint64_t ws = 0;
+    std::uint64_t wsData = 0;
+    std::uint64_t codecAddr = 0;
+    std::uint64_t codecEnd = 0;
+    std::uint64_t wsEnd = 0;
+    if (!CheckedAdd(base, HandleHeaderSize, &ws) ||
+        !CheckedAdd(ws, WorkspaceHeaderSize, &wsData) ||
+        !CheckedAlignStep(wsData, CodecAlignment, WorkspaceHeaderSize, &codecAddr) ||
+        !CheckedAdd(codecAddr, CodecObjectSize, &codecEnd) ||
+        !CheckedAdd(base, size, &wsEnd) ||
+        codecEnd > wsEnd) {
+        return false;
+    }
+    *layout = {base, ws, wsData, codecAddr, codecEnd, wsEnd};
+    return true;
+}
+
+bool RangesOverlap(std::uint64_t leftBase, std::uint64_t leftSize, std::uint64_t rightBase, std::uint64_t rightSize) {
+    if (leftSize == 0 || rightSize == 0) return false;
+    return leftBase <= rightBase
+        ? (rightBase - leftBase) < leftSize
+        : (leftBase - rightBase) < rightSize;
+}
+
+bool ZeroGuestRegion(std::uint64_t base, std::uint64_t size, int savedErrno) {
+    static constexpr std::array<std::byte, ZeroChunkBytes> zeroChunk{};
+    std::uint64_t regionEnd = 0;
+    if (!CheckedAdd(base, size, &regionEnd)) return false;
+    std::uint64_t offset = 0;
+    while (offset < size) {
+        std::uint64_t addr = 0;
+        if (!CheckedAdd(base, offset, &addr) || addr > std::numeric_limits<std::uintptr_t>::max()) return false;
+        const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(size - offset, ZeroChunkBytes));
+        const bool ok = GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(addr)), zeroChunk.data(), chunk);
+        errno = savedErrno;
+        if (!ok) return false;
+        offset += chunk;
+    }
+    return true;
+}
+
+bool InitializeDecoderWorkspace(const SdecConfig2& config, const SdecRecord2& record, const SdecMemory& memory, void** handle, int savedErrno) {
+    DecoderLayout layout{};
+    if (!ComputeDecoderLayout(memory.blocks[0].base, memory.blocks[0].size, &layout)) {
+        return false;
+    }
+
+    const auto isWritable = [&](std::uint64_t addr, std::uint64_t size) {
+        if (size == 0) return true;
+        std::uint64_t end = 0;
+        if (addr == 0 || !CheckedAdd(addr, size, &end)) return false;
+        if (addr > std::numeric_limits<std::uintptr_t>::max()) return false;
+        if (size > std::numeric_limits<std::size_t>::max()) return false;
+        const bool ok = GuestWritable_nid_no_patch(
+            reinterpret_cast<void*>(static_cast<std::uintptr_t>(addr)),
+            static_cast<std::size_t>(size));
+        errno = savedErrno;
+        return ok;
+    };
+
+    const bool handleWritable = GuestWritable_nid_no_patch(handle, sizeof(void*));
+    errno = savedErrno;
+    if (!isWritable(layout.base, HandleHeaderSize) ||
+        !isWritable(layout.ws, WorkspaceHeaderSize) ||
+        !isWritable(layout.codecAddr, CodecObjectSize) ||
+        !handleWritable) {
+        return false;
+    }
+    const bool hasBlock1 = memory.blocks[1].size != 0;
+    if (hasBlock1) {
+        if (memory.blocks[1].base == 0) {
+            return false;
+        }
+        std::uint64_t block1End = 0;
+        if (!CheckedAdd(memory.blocks[1].base, memory.blocks[1].size, &block1End)) {
+            return false;
+        }
+        if (RangesOverlap(memory.blocks[1].base, memory.blocks[1].size, layout.base, memory.blocks[0].size) ||
+            !isWritable(memory.blocks[1].base, memory.blocks[1].size)) {
+            return false;
+        }
+    }
+    const auto handleAddr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(handle));
+    if (RangesOverlap(handleAddr, sizeof(void*), layout.base, memory.blocks[0].size) ||
+        (hasBlock1 && RangesOverlap(handleAddr, sizeof(void*), memory.blocks[1].base, memory.blocks[1].size))) {
+        return false;
+    }
+
+    const auto rollback = [&](bool clearHandle, bool clearCodec, bool clearWs) {
+        if (clearHandle) ZeroGuestRegion(layout.base, HandleHeaderSize, savedErrno);
+        if (clearCodec) ZeroGuestRegion(layout.codecAddr, CodecObjectSize, savedErrno);
+        if (clearWs) ZeroGuestRegion(layout.ws, WorkspaceHeaderSize, savedErrno);
+    };
+
+    const std::array<std::uint64_t, 4> wsHeader{layout.wsData, layout.codecEnd, layout.wsEnd, 0};
+    const bool wsWritten = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(static_cast<std::uintptr_t>(layout.ws)), wsHeader.data(), sizeof(wsHeader));
+    errno = savedErrno;
+    if (!wsWritten) {
+        rollback(false, false, true);
+        return false;
+    }
+
+    std::array<std::byte, CodecObjectSize> codecBytes{};
+    const auto write32 = [&](std::size_t offset, std::uint32_t val) {
+        std::memcpy(codecBytes.data() + offset, &val, sizeof(val));
+    };
+    const auto write64 = [&](std::size_t offset, std::uint64_t val) {
+        std::memcpy(codecBytes.data() + offset, &val, sizeof(val));
+    };
+    write64(0x00, 1);
+    write64(0x10, layout.ws);
+    if (config.unknown28 > 0 && config.unknown2C > 0 && config.frameCount > 0) {
+        write32(0x30, static_cast<std::uint32_t>(config.frameCount));
+        write32(0x34, config.unknown28);
+        write32(0x38, config.unknown2C);
+    }
+    std::memcpy(codecBytes.data() + 0x78, &memory, sizeof(memory));
+    write64(0xc0, record.unknown10);
+    write32(0xc8, static_cast<std::uint32_t>(record.extraFrames));
+    write32(0xcc, 0xffffffffu);
+    write32(0xf0, 1);
+    write32(0x108, 0xffffffffu);
+    write32(0x118, record.instanceMode == 1u ? 1u : 2u);
+
+    const bool codecWritten = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(static_cast<std::uintptr_t>(layout.codecAddr)), codecBytes.data(), codecBytes.size());
+    errno = savedErrno;
+    if (!codecWritten) {
+        rollback(false, true, true);
+        return false;
+    }
+
+    const std::array<std::uint64_t, 3> handleHeader{1, layout.ws, layout.codecAddr};
+    const bool headerWritten = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(static_cast<std::uintptr_t>(layout.base)), handleHeader.data(), sizeof(handleHeader));
+    errno = savedErrno;
+    if (!headerWritten) {
+        rollback(true, true, true);
+        return false;
+    }
+
+    if (hasBlock1) {
+        if (!ZeroGuestRegion(memory.blocks[1].base, memory.blocks[1].size, savedErrno)) {
+            rollback(true, true, true);
+            return false;
+        }
+    }
+
+    void* createdHandle = reinterpret_cast<void*>(static_cast<std::uintptr_t>(layout.base));
+    const bool stored = GuestCopyOut_nid_no_patch(handle, &createdHandle, sizeof(createdHandle));
+    errno = savedErrno;
+    if (!stored) {
+        rollback(true, true, true);
+        return false;
+    }
+    return true;
+}
+
 } // namespace
 
 extern "C" {
@@ -187,12 +370,28 @@ int APS5_VABI sceSdecCreateSw2(const SdecConfig2* config, const void* attributes
     if (!readable) return SdecInvalid;
     if (localMemory.blocks[0].base == 0 || localMemory.blocks[0].size < HandleHeaderSize) return SdecInvalid;
     if (const int status = CheckCreate(localConfig, localRecord, localMemory); status != 0) return status;
-    NotImplemented_nid_no_patch("sceSdecCreateSw2 decoder setup");
+    if (localRecord.unknown20 == 0) NotImplemented_nid_no_patch("sceSdecCreateSw2 default thread affinity");
+    return InitializeDecoderWorkspace(localConfig, localRecord, localMemory, handle, savedErrno) ? 0 : SdecInvalid;
 }
 
 int APS5_VABI sceSdecDestroySw2(void* decoder) {
-    if (decoder == nullptr || DestroyedWithoutCodec(decoder)) return 0;
-    NotImplemented_nid_no_patch(__func__);
+    if (decoder == nullptr) return 0;
+    const int savedErrno = errno;
+    std::array<std::uint64_t, 3> header{};
+    const bool readable = GuestCopyIn_nid_no_patch(header.data(), decoder, sizeof(header));
+    errno = savedErrno;
+    if (!readable) return 0;
+    if (header[1] == 0 && header[2] == 0) return 0;
+    std::byte* const clearTarget = static_cast<std::byte*>(decoder) + sizeof(std::uint64_t);
+    constexpr std::size_t clearBytes = sizeof(std::uint64_t) * 2;
+    const bool writable = GuestWritable_nid_no_patch(clearTarget, clearBytes);
+    errno = savedErrno;
+    if (!writable) NotImplemented_nid_no_patch(__func__);
+    header[1] = 0;
+    header[2] = 0;
+    const bool written = GuestCopyOut_nid_no_patch(clearTarget, header.data() + 1, clearBytes);
+    errno = savedErrno;
+    if (!written) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
