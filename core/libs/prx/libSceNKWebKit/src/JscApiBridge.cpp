@@ -4,6 +4,7 @@
 #include "prx/libSceNKWebKit/src/Jsc.hpp"
 #include "prx/libSceNKWebKit/src/WtfTextAbi.hpp"
 
+#include <cstddef>
 #include <utility>
 
 namespace NKWebKit {
@@ -83,8 +84,18 @@ void* CreateWeakObjectMapBridge(const void* context, void* privateData, Jsc::Wea
         reinterpret_cast<JSWeakMapDestroyedCallback>(callback));
 }
 
+static_assert(sizeof(Jsc::WtfAbi::StringBuilder) == sizeof(WtfAbi::StringBuilder));
+static_assert(offsetof(Jsc::WtfAbi::StringBuilder, overflowed) == offsetof(WtfAbi::StringBuilder, overflowed));
+static_assert(offsetof(Jsc::WtfAbi::StringBuilder, length) == offsetof(WtfAbi::StringBuilder, length));
+static_assert(offsetof(Jsc::WtfAbi::StringBuilder, is8Bit) == offsetof(WtfAbi::StringBuilder, is8Bit));
+
+void AppendStringBuilderCharacters(Jsc::WtfAbi::StringBuilder* builder, const unsigned char* characters, unsigned length) {
+    _ZN3WTF13StringBuilder16appendCharactersEPKhj(reinterpret_cast<WtfAbi::StringBuilder*>(builder), characters, length);
+}
+
 constexpr Jsc::ApiBridge bridge{&MakeString, &HasPropertyForKey, &ResizeStringBuilder, &RemoveUrlFragmentIdentifier,
-    &WriteTextStreamIndent, &AppendNumberRespectingIntegers, &ConstructUrlFromBase, &SetPassword, &CreateWeakObjectMapBridge};
+    &WriteTextStreamIndent, &AppendNumberRespectingIntegers, &ConstructUrlFromBase, &SetPassword, &CreateWeakObjectMapBridge,
+    &AppendStringBuilderCharacters};
 const bool bridgeRegistered = (RegisterApiBridge_nid_no_patch(&bridge), true);
 
 }
