@@ -2892,18 +2892,26 @@ BindlessAddress EmitBindlessAddress(SpirvValueEmitContext& ctx, const IrValue& i
     const auto word = [&](std::uint32_t index) { return ctx.Def(heap[index]); };
     const auto offset = ctx.Def(column.offset);
     const auto dwords = BdaConstant(state, info.dwordCount);
+    const auto carried = info.foldedCarry == 0u ? ConstantBool(state, false)
+        : Binary(state, spv::OpLogicalAnd, boolean,
+                 Binary(state, spv::OpUGreaterThanEqual, boolean, offset, ConstantU32(state, info.foldedAddend)),
+                 Binary(state, spv::OpUGreaterThan, boolean, offset, ConstantU32(state, 0xffffffffu - info.foldedCarry)));
     if (info.address) {
         if (heap.size() != 2u) ctx.Fail(inst, "has a bindless pointer column without its two address dwords");
         auto address = Binary(state, spv::OpIAdd, u64, BindlessPair(state, word(0), word(1)), BindlessWide(state, Binary(state, spv::OpBitwiseAnd, u32, offset, ConstantU32(state, ~3u))));
-        address = Binary(state, spv::OpBitwiseAnd, u64, BindlessAddSigned(state, address, info.offset), BdaConstant(state, ~std::uint64_t{3u}));
-        return {address, ConstantU32(state, info.dwordCount), 0u, address};
+        address = BindlessAddSigned(state, address, info.offset);
+        const auto unaligned = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u64, address, BdaConstant(state, 3u)), BdaConstant(state, 0u));
+        const auto invalid = Binary(state, spv::OpLogicalOr, boolean, unaligned, carried);
+        const auto count = Select(state, u32, invalid, ConstantU32(state, 0u), ConstantU32(state, info.dwordCount));
+        return {address, count, invalid, address};
     }
     if (heap.size() != 4u) ctx.Fail(inst, "has a bindless buffer column without its four V# dwords");
     const auto base = Binary(state, spv::OpBitwiseAnd, u64, BindlessPair(state, word(0), word(1)), BdaConstant(state, 0xffffffffffffull));
     const auto stride = EmitBitFieldUExtract(state, word(1), ConstantU32(state, 16u), ConstantU32(state, 14u));
     const auto records = BindlessWide(state, word(2));
     const auto size = Select(state, u64, Binary(state, spv::OpIEqual, boolean, stride, ConstantU32(state, 0u)), records, Binary(state, spv::OpIMul, u64, BindlessWide(state, stride), records));
-    const auto invalid = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, word(3), ConstantU32(state, 30u)), ConstantU32(state, 0u));
+    const auto invalidDescriptor = Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpShiftRightLogical, u32, word(3), ConstantU32(state, 30u)), ConstantU32(state, 0u));
+    const auto invalid = Binary(state, spv::OpLogicalOr, boolean, invalidDescriptor, carried);
     const auto inRange = [&](std::uint32_t immediate) {
         const auto start = Binary(state, spv::OpIAdd, u64, BindlessWide(state, offset), BdaConstant(state, immediate));
         const auto aligned = Binary(state, spv::OpBitwiseAnd, u64, start, BdaConstant(state, ~std::uint64_t{3u}));
