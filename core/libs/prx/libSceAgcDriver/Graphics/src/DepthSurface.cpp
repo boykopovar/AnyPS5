@@ -378,6 +378,17 @@ bool htileProvesStencilClear(std::uint32_t word) {
     return ((word >> 8u) & 3u) == 0u;
 }
 
+bool leaseHolds(const GuestAllocations::Lease& lease, std::uint64_t address, std::uint64_t bytes) {
+    const auto end = address + bytes;
+    for (auto at = address; at < end;) {
+        const auto range = GuestAllocations::GuestAllocationsLookup_nid_postfix(at, true);
+        if (range == nullptr || range->address >= end) return true;
+        if (std::none_of(lease.begin(), lease.end(), [&](const auto& held) { return held == range; })) return false;
+        at = range->address + range->bytes;
+    }
+    return true;
+}
+
 bool htileProvesClear(std::uint32_t word, bool depthOnly, float clearDepth) {
     if ((word & 15u) == 15u) return false;
     const auto depth = depthOnly ? word : word & 0xfffff00fu;
@@ -1108,7 +1119,7 @@ public:
                     RecorderFor(context)->SyncThrough(range.address, range.bytes);
                     const auto generation = GuestMemory::CollectWritesUncached(range.address, range.bytes);
                     const auto htileLease = GuestAllocations::GuestAllocationsAcquireAll_nid_postfix();
-                    Require(GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes), "native multisample depth HTILE was unmapped under a pending GPU store");
+                    Require(leaseHolds(htileLease, range.address, range.bytes) && GuestMemory::Accessible(reinterpret_cast<const void*>(range.address), range.bytes), "native multisample depth HTILE was unmapped under a pending GPU store");
                     if (!expandedHtilePlane(range)) sampling.refusal = "external GPU writes over native multisample depth are not implemented";
                     Require(sampling.refusal.empty(), sampling.refusal);
                     sampling.initial[index].generation = generation;
