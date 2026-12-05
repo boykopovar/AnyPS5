@@ -439,7 +439,7 @@ struct Scan {
     std::uint64_t validBytes = 0;
 };
 
-Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::function<void(const ScannedRecord&)>& visit) {
+Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::function<void(const ScannedRecord&)>& visit, bool singleRecord = false) {
     Scan scan;
     std::error_code error;
 #ifdef _WIN32
@@ -499,6 +499,7 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         visit({cursor, record, payload});
         cursor = end;
         scan.validBytes = cursor;
+        if (singleRecord) break;
     }
     return scan;
 }
@@ -789,7 +790,7 @@ std::vector<std::byte> EncodePipelineInputGap(const PipelineInputGap& gap) {
 }
 
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
-    const std::function<void(const PipelineInputRequest&)>& visitRequest) {
+    const std::function<void(const PipelineInputRequest&)>& visitRequest, PipelineInputReadMode mode) {
     const auto mark = readIncompleteMark(path);
     PipelineInputsContents contents;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
@@ -832,6 +833,12 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 if (PipelineRequestInputId(request) != id) return badRecord("unreadable: input id mismatch");
                 if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
                 if (visitRequest) return visitRequest(request);
+                if (mode == PipelineInputReadMode::Metadata) {
+                    request.recordOffset = record.offset;
+                    std::string{}.swap(request.request);
+                    contents.requests.push_back(std::move(request));
+                    return;
+                }
                 if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
                     return badRecord("unreadable: decoded pipeline input requests exceed 512 MiB");
                 }
@@ -909,6 +916,28 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
         skipped(markReason(mark));
     }
     return contents;
+}
+
+std::string ReadPipelineInputRequestBody(const std::filesystem::path& path, const PipelineInputRequest& request) {
+    if (request.recordOffset == 0) return request.request;
+    std::optional<std::string> body;
+    scanFile(path, request.recordOffset, [&](const ScannedRecord& record) {
+        Fields fields;
+        PipelineInputId id{};
+        std::string decoded;
+        if (record.offset != request.recordOffset ||
+            record.header.kind != static_cast<std::uint32_t>(PipelineInputKind::Request) ||
+            !recordProblem(record.header).empty() ||
+            !parseFields(record.payload, PipelineInputKind::Request, fields).empty() ||
+            !readId(at(fields, PipelineInputField::Id), id) || id != request.id ||
+            !expandRequest(at(fields, PipelineInputField::Request), decoded) ||
+            requestIdOver(decoded, request) != request.id) {
+            throw std::runtime_error("the recorded pipeline input request no longer matches the scanned store");
+        }
+        body = std::move(decoded);
+    }, true);
+    if (!body) throw std::runtime_error("the recorded pipeline input request could not be read");
+    return std::move(*body);
 }
 
 }
