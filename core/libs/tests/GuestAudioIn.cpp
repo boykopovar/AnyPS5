@@ -23,6 +23,16 @@
 
 static void Require(bool value) { if (!value) std::abort(); }
 
+template <typename Call>
+static bool Throws(Call call) {
+    try {
+        call();
+    } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
 static void SetEnvironment(const char* name, const std::string& value) {
 #ifdef _WIN32
     _putenv_s(name, value.c_str());
@@ -278,10 +288,15 @@ void TestFirmwareSignatures() {
     Require(sceAudioInSetMicLevel(9, 0, 101, 0, 0) == invalidParam);
     Require(sceAudioInSetMicLevel(5, 0, 0, 0, 0) == invalidDevice);
     Require(sceAudioInSetMicLevel(0, 0, 0, 0, 0) == invalidDevice);
-    for (const int badMuteType : {0, 5, 8, 9, 10, 20, -1}) {
+    for (const int badMuteType : {0, 5, 8, 9, 10, 20}) {
         Require(sceAudioInSetDeviceMuteStatus(badMuteType, 0, 0) == invalidDevice);
         Require(sceAudioInSetDeviceMuteStatus(badMuteType, 0, 1) == invalidDevice);
         Require(sceAudioInSetUserMute(badMuteType, 0, 0) == invalidDevice);
+    }
+    for (const int rawDeviceId : {-2, -1}) {
+        Require(Throws([&] { sceAudioInSetDeviceMuteStatus(rawDeviceId, 0, 0); }));
+        Require(Throws([&] { sceAudioInSetDeviceMuteStatus(rawDeviceId, 0, 1); }));
+        Require(Throws([&] { sceAudioInSetUserMute(rawDeviceId, 0, 0); }));
     }
 
     Require(sceAudioInVmicCreate(user, 512, 44100, 0) == invalidSize);
