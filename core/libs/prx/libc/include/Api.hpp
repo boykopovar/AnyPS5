@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "prx/libc/include/specifics/itanium/UnwindAbi.hpp"
@@ -511,6 +512,22 @@ __complex__ double APS5_VABI ctanh_nid_postfix(__complex__ double z);
 __complex__ double APS5_VABI cpow_nid_postfix(__complex__ double x, __complex__ double y);
 float APS5_VABI cabsf_nid_postfix(__complex__ float z);
 long double APS5_VABI cabsl_nid_postfix(__complex__ long double z);
+__complex__ float APS5_VABI cacosf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI cacoshf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI casinf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI casinhf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI catanf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI catanhf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI ccosf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI ccoshf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI cexpf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI clogf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI csinf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI csinhf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI csqrtf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI ctanf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI ctanhf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI cpowf_nid_postfix(__complex__ float x, __complex__ float y);
 __complex__ long double APS5_VABI cacosl_nid_postfix(__complex__ long double z);
 __complex__ long double APS5_VABI cacoshl_nid_postfix(__complex__ long double z);
 __complex__ long double APS5_VABI casinl_nid_postfix(__complex__ long double z);
@@ -596,6 +613,7 @@ int APS5_VABI fwide_nid_postfix(FileStream* stream, int mode);
 int APS5_VABI chdir_nid_postfix(const char* path);
 char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size);
 char* APS5_VABI getwd_nid_postfix(char* buffer);
+void* APS5_VABI valloc_nid_postfix(std::size_t size);
 void APS5_VABI sceLibcInternalBacktraceForGame_nid_postfix(const char* heapName);
 void APS5_VABI sceLibcInternalHeapErrorReportForGame_nid_postfix(void* heap, void* block, std::uint32_t error);
 int APS5_VABI gethostname_nid_postfix(char* name, std::size_t length);
@@ -1309,6 +1327,12 @@ void APS5_VABI clearerr_unlocked_nid_postfix(FileStream* stream);
 int APS5_VABI fileno_unlocked_nid_postfix(FileStream* stream);
 int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, std::size_t size);
 void APS5_VABI setbuf_nid_postfix(FileStream* stream, char* buffer);
+int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(void* stream);
+void* APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(void* stream, char* buffer, std::int64_t count);
+int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* stream, int character);
+int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix(void* stream, int character);
+std::int64_t APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv_nid_postfix(void* stream);
+int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix(void* stream);
 const char* APS5_VABI setlocale_nid_postfix(int, const char* locale);
 int APS5_VABI _new_setup_nid_postfix(const void* table);
 int CrtNewSetup_nid_no_patch(const void* table);
@@ -1349,6 +1373,7 @@ char* APS5_VABI dirname_nid_postfix(const char* path);
 std::size_t APS5_VABI strnlen_nid_postfix(const char* text, std::size_t limit);
 std::size_t APS5_VABI strnlen_s_nid_postfix(const char* text, std::size_t limit);
 char* APS5_VABI strsep_nid_postfix(char** text, const char* delimiters);
+int APS5_VABI strtofflags_nid_postfix(char** stringp, std::uint64_t* setp, std::uint64_t* clrp);
 char* APS5_VABI strncat_nid_postfix(char* destination, const char* source, std::size_t limit);
 char* APS5_VABI strpbrk_nid_postfix(const char* text, const char* accept);
 std::size_t APS5_VABI strcspn_nid_postfix(const char* text, const char* reject);
