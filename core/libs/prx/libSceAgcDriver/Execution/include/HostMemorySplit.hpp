@@ -4,6 +4,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <string>
 #include <vector>
@@ -41,8 +42,8 @@ struct HostHeapUsage {
     bool process = false;
     bool runtime = false;
     HostHeapKind kind = HostHeapKind::Unknown;
-    unsigned long compatibility = 0;
-    std::uint64_t committed = 0;
+    std::optional<unsigned long> compatibility;
+    std::optional<std::uint64_t> committed;
     std::uint64_t reserved = 0;
     std::uint64_t allocated = 0;
     HostMemoryCount segments;
@@ -53,7 +54,7 @@ struct HostMemorySplit {
     std::uint64_t privateBytes = 0;
     std::uint64_t guest = 0;
     std::uint64_t heaps = 0;
-    std::uint64_t heapSummary = 0;
+    std::optional<std::uint64_t> heapSummary;
     HostMemoryCount big;
     std::uint64_t mapped = 0;
     std::uint64_t mappedGuest = 0;
@@ -66,6 +67,7 @@ struct HostMemorySplit {
     HostMemoryCount otherExecutable;
     std::array<HostMemoryReserve, 4> otherCommon{};
     std::vector<HostHeapUsage> heapList;
+    bool heapListComplete = true;
     std::array<HostMemoryResidency, static_cast<std::size_t>(HostMemoryClass::Count)> residency{};
     bool residencyQueried = true;
     double walkMs = 0;

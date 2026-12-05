@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/HostMemorySplit.hpp"
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -25,7 +26,7 @@ void Format() {
     split.privateBytes = 1000 * MiB;
     split.guest = 100 * MiB;
     split.heaps = 600 * MiB;
-    split.heapSummary = 590 * MiB;
+    split.heapSummary = 500 * MiB;
     split.big = {2, 200 * MiB};
     split.mapped = 50 * MiB;
     split.mappedGuest = 10 * MiB;
@@ -59,14 +60,12 @@ void Format() {
     process.largeBlocks = {7, 210 * MiB};
     AgcDriver::HostHeapUsage other;
     other.handle = 0x2a0000;
-    other.committed = 100 * MiB;
-    other.reserved = 100 * MiB;
     split.heapList = {process, other};
-    const std::string expected = "[hostmem-split] private 1000 MiB: guest 100, heaps 600 (2), big regions 200 (2), other private 100; mapped 50 (guest 10), image 30 (nv* 20); walk 12.3 ms (heaps 0.6 ms); HeapSummary commits 590; "
+    const std::string expected = "[hostmem-split] private 1000 MiB: guest 100, heaps 600 (2), big regions 200 (2), other private 100; mapped 50 (guest 10), image 30 (nv* 20); walk 12.3 ms (heaps 0.6 ms); process HeapSummary commits 500; "
                                  "other private by reserve: <1 MiB 5/3, 1-4 MiB 4/40, 4-16 MiB 2/7, 16-32 MiB 1/20, 32-64 MiB 1/30; "
                                  "of it with a guard page 3/6, write-combined 1/2, no-cache 0/0, executable 2/9; most common reserves: 32.00 MiB x1/30, 1.50 MiB x3/6; "
                                  "heap 0x1f0000 process crt nt lfh: committed 500, uncommitted 20, allocated 450, segments 3/300, large blocks 7/210; "
-                                 "heap 0x2a0000 ? std: committed 100, uncommitted 0, allocated 0, segments 0/0, large blocks 0/0; "
+                                 "heap 0x2a0000 ? ?: segments 0/0, large blocks 0/0; "
                                  "resident: guest 90 (locked 80, shared 0), heaps 550 (locked 0, shared 0), big regions 0 (locked 0, shared 0), other private 60 (locked 1, shared 0), of it write-combined 2 (locked 0, shared 0), "
                                  "mapped guest 0 (locked 0, shared 0), mapped other 40 (locked 0, shared 40), image 25 (locked 0, shared 20); residency walk 7.9 ms";
     const auto text = AgcDriver::FormatHostMemorySplit(split);
@@ -74,6 +73,9 @@ void Format() {
     Check(text == expected, "format");
     split.otherCommon = {};
     Check(AgcDriver::FormatHostMemorySplit(split).find("most common reserves: none; heap 0x1f0000") != std::string::npos, "format without a common reserve");
+    split.heapSummary.reset();
+    split.heapListComplete = false;
+    Check(AgcDriver::FormatHostMemorySplit(split).find("heap enumeration incomplete; process HeapSummary unavailable;") != std::string::npos, "format without a heap summary");
     split.residencyQueried = false;
     Check(AgcDriver::FormatHostMemorySplit(split).find("; resident (QueryWorkingSetEx failed for part of the walk): guest 90 (locked 80, shared 0)") != std::string::npos, "format with a failed working set query");
 }
@@ -108,7 +110,7 @@ void Attribution() {
     const auto* own = Find(after, heap);
     Check(own != nullptr, "the created heap is listed");
     if (own != nullptr) {
-        Check(!own->process && !own->runtime, "the created heap is neither the process nor the runtime heap");
+        Check(!own->process && !own->runtime && !own->committed && !own->compatibility, "the private heap is listed without live heap API counters");
         Check(own->kind == AgcDriver::HostHeapKind::Nt, "the created heap is an NT heap");
         Check(own->segments.count >= 1 && own->segments.bytes >= 64 * 1024, "the created heap's segment is found");
         Check(own->largeBlocks.count == 1 && own->largeBlocks.bytes >= 8 * MiB && own->largeBlocks.bytes < 9 * MiB, "the 8 MiB block is the created heap's large block");
@@ -154,6 +156,17 @@ std::uint64_t Sum(const std::map<std::uintptr_t, std::uint64_t>& regions) {
     return bytes;
 }
 
+void ManyHeaps() {
+    std::array<HANDLE, 260> heaps{};
+    for (auto& heap : heaps) heap = HeapCreate(0, 0, 0);
+    const auto split = AgcDriver::MeasureHostMemorySplit({}, 0);
+    Check(split.heapListComplete, "the heap list is complete");
+    Check(std::ranges::all_of(heaps, [&](HANDLE heap) { return heap != nullptr && Find(split, heap) != nullptr; }), "the heap list includes more than 256 heaps");
+    for (auto heap : heaps) {
+        if (heap != nullptr) HeapDestroy(heap);
+    }
+}
+
 void SegmentHeap() {
     const auto before = AgcDriver::MeasureHostMemorySplit({}, 0);
     HANDLE heap = CreateSegmentHeap();
@@ -181,17 +194,21 @@ void SegmentHeap() {
         (reinterpret_cast<std::uintptr_t>(block) == region.base ? large : segments)[region.base] = region.committed;
     }
     Check(large.size() >= 3 && Sum(large) >= 84 * MiB, "the blocks of 20 MiB and more each have their own allocation");
+    const bool shared = RegionOf(second).base == own.base;
+    const bool secondOwns = shared && reinterpret_cast<std::uintptr_t>(second) < reinterpret_cast<std::uintptr_t>(heap);
     const auto* usage = Find(after, heap);
     Check(usage != nullptr, "the segment heap is listed");
     if (usage != nullptr) {
         Check(usage->kind == AgcDriver::HostHeapKind::Segment, "the created heap is a segment heap");
-        Check(usage->segments.count >= segments.size() && usage->segments.bytes >= Sum(segments), "the allocation holding the segment heap and its page segments are its segments");
+        auto ownedSegments = segments;
+        if (secondOwns) ownedSegments.erase(own.base);
+        Check(usage->segments.count >= ownedSegments.size() && usage->segments.bytes >= Sum(ownedSegments), "the allocations holding the segment heap and its page segments are attributed to it");
         Check(usage->largeBlocks.count == large.size() && usage->largeBlocks.bytes == Sum(large), "the segment heap's large allocations are its large blocks");
-        Check(usage->segments.bytes + usage->largeBlocks.bytes + MiB >= usage->committed, "the segment heap's regions hold what HeapSummary commits");
     }
-    const bool shared = RegionOf(second).base == own.base;
     const auto* other = Find(after, second);
-    Check(other != nullptr && other->kind == AgcDriver::HostHeapKind::Segment && other->largeBlocks.count == 0 && (shared ? other->segments.count == 0 : other->segments.count >= 1), "an allocation that holds two segment heaps counts for the one with the lowest handle");
+    Check(other != nullptr && other->kind == AgcDriver::HostHeapKind::Segment && other->largeBlocks.count == 0, "the second segment heap has no large allocations");
+    if (other != nullptr && (!shared || secondOwns))
+        Check(other->segments.count >= 1 && other->segments.bytes >= RegionOf(second).committed, "the second heap owns the reservation containing it");
     Check(after.heaps >= before.heaps + Sum(segments) + Sum(large), "heap memory grows by the segment heap's");
     Check(OutsideHeaps(after) < OutsideHeaps(before) + MiB, "the segment heap's memory is not counted outside heaps");
     Partition(after, "the classes sum to the private bytes with a segment heap");
@@ -243,7 +260,13 @@ void Residency() {
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, 4 * MiB, nullptr);
     void* view = section != nullptr ? MapViewOfFile(section, FILE_MAP_WRITE, 0, 0, 4 * MiB) : nullptr;
     Check(region != nullptr && combined != nullptr && view != nullptr, "VirtualAlloc and MapViewOfFile of the sampled regions");
-    if (region == nullptr || combined == nullptr || view == nullptr) return;
+    if (region == nullptr || combined == nullptr || view == nullptr) {
+        if (view != nullptr) UnmapViewOfFile(view);
+        if (section != nullptr) CloseHandle(section);
+        if (combined != nullptr) VirtualFree(combined, 0, MEM_RELEASE);
+        if (region != nullptr) VirtualFree(region, 0, MEM_RELEASE);
+        return;
+    }
     Touch(region, touched);
     Touch(combined, combinedTouched);
     Touch(view, viewTouched);
@@ -259,7 +282,7 @@ void Residency() {
     Check(ResidencyOf(after, HostMemoryClass::Other).locked - ResidencyOf(before, HostMemoryClass::Other).locked == locked * PageBytes, "the locked pages are counted as locked");
     Check(grew(after, HostMemoryClass::WriteCombined) >= combinedTouched * PageBytes && grew(after, HostMemoryClass::WriteCombined) < 2 * MiB, "the touched write-combined pages are resident and the rest are not");
     Check(grew(after, HostMemoryClass::Mapped) >= viewTouched * PageBytes && grew(after, HostMemoryClass::Mapped) < 4 * MiB, "the touched pages of the view are resident and the rest are not");
-    Check(ResidencyOf(after, HostMemoryClass::Mapped).shared - ResidencyOf(before, HostMemoryClass::Mapped).shared >= viewTouched * PageBytes, "the view's resident pages are shared");
+    Check(ResidencyOf(after, HostMemoryClass::Mapped).shared >= ResidencyOf(before, HostMemoryClass::Mapped).shared + viewTouched * PageBytes, "the view's resident pages are shared");
     Check(ResidencyOf(after, HostMemoryClass::Image).resident != 0, "the image's resident pages are counted");
     std::printf("%s\n", AgcDriver::FormatHostMemorySplit(after).c_str());
     VirtualUnlock(region, locked * PageBytes);
@@ -269,8 +292,21 @@ void Residency() {
     VirtualFree(region, 0, MEM_RELEASE);
 }
 
+void ColdResidency() {
+    using AgcDriver::HostMemoryClass;
+    const auto before = AgcDriver::MeasureHostMemorySplit({}, 0);
+    void* region = VirtualAlloc(nullptr, 2 * MiB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE | PAGE_WRITECOMBINE);
+    Check(region != nullptr, "VirtualAlloc of untouched write-combined pages");
+    if (region == nullptr) return;
+    const auto after = AgcDriver::MeasureHostMemorySplit({}, 0);
+    Check(after.residencyQueried && ResidencyOf(after, HostMemoryClass::WriteCombined).resident == ResidencyOf(before, HostMemoryClass::WriteCombined).resident, "heap discovery does not count the untouched write-combined header page as resident");
+    VirtualFree(region, 0, MEM_RELEASE);
+}
+
 void GuestRange() {
     void* region = VirtualAlloc(nullptr, 2 * MiB, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Check(region != nullptr, "VirtualAlloc of the guest range");
+    if (region == nullptr) return;
     const AgcDriver::HostMemoryRange guest[] = {{reinterpret_cast<std::uintptr_t>(region), 2 * MiB}};
     Touch(region, MiB / PageBytes);
     const auto outside = AgcDriver::MeasureHostMemorySplit({}, 0);
@@ -288,8 +324,10 @@ int main() {
     Format();
     Attribution();
     SegmentHeap();
+    ManyHeaps();
     OtherPrivate();
     Residency();
+    ColdResidency();
     GuestRange();
     if (failures != 0) return EXIT_FAILURE;
     std::printf("host memory split: ok\n");

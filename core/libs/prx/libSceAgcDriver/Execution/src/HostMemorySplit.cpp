@@ -7,6 +7,7 @@
 #include <malloc.h>
 #include <map>
 #include <unordered_map>
+#include <unordered_set>
 #include <windows.h>
 #include <psapi.h>
 
@@ -19,7 +20,7 @@ constexpr std::uint64_t BigRegion = 64 * MiB;
 constexpr std::uint32_t NtSegmentSignature = 0xffeeffeeu;
 constexpr std::uint32_t SegmentHeapSignature = 0xddeeddeeu;
 constexpr std::uintptr_t HeapHeaderBytes = 0x1000;
-constexpr std::uintptr_t LargeTreeScanBytes = 0x400;
+constexpr std::uintptr_t HeapHeaderScanBytes = 0x400;
 constexpr std::size_t NoHeap = ~std::size_t{0};
 constexpr DWORD ExecutableProtect = PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY;
 
@@ -53,9 +54,9 @@ struct Committed {
     std::uint64_t bytes = 0;
     std::size_t allocation = NoHeap;
     HostMemoryClass kind = HostMemoryClass::Count;
+    bool writeCombined = false;
+    HostMemoryResidency residency;
 };
-
-constexpr std::uint8_t WriteCombinedFlag = 0x80;
 constexpr std::size_t ResidencyBatch = 65536;
 
 enum class TreeEncoding : std::uint8_t { Plain, ByNode, ByField };
@@ -70,8 +71,39 @@ bool Readable(const MEMORY_BASIC_INFORMATION& memory) {
     return memory.State == MEM_COMMIT && (memory.Protect & readable) != 0 && (memory.Protect & (PAGE_GUARD | PAGE_NOACCESS)) == 0;
 }
 
+std::vector<HANDLE> ProcessHeaps(bool& complete) {
+    std::vector<HANDLE> handles(256);
+    for (unsigned attempt = 0; attempt < 4; ++attempt) {
+        const auto count = GetProcessHeaps(static_cast<DWORD>(handles.size()), handles.data());
+        if (count == 0) break;
+        if (count <= handles.size()) {
+            handles.resize(count);
+            return handles;
+        }
+        handles.resize(count);
+    }
+    complete = false;
+    return {};
+}
+
+void QueryProcessHeap(HostHeapUsage& heap, HANDLE handle) {
+    ULONG compatibility = 0;
+    if (HeapQueryInformation(handle, HeapCompatibilityInformation, &compatibility, sizeof(compatibility), nullptr)) heap.compatibility = compatibility;
+    using HeapSummaryFn = BOOL(WINAPI*)(HANDLE, DWORD, PHEAP_SUMMARY);
+    static const auto summaryFn = reinterpret_cast<HeapSummaryFn>(reinterpret_cast<void*>(GetProcAddress(GetModuleHandleW(L"kernel32.dll"), "HeapSummary")));
+    HEAP_SUMMARY summary{};
+    summary.cb = sizeof(summary);
+    if (summaryFn != nullptr && summaryFn(handle, 0, &summary)) {
+        heap.committed = summary.cbCommitted;
+        heap.reserved = summary.cbReserved;
+        heap.allocated = summary.cbAllocated;
+    }
+}
+
+using ListEntry = std::array<std::uintptr_t, 2>;
+
 bool ListLinks(std::uintptr_t start, std::uintptr_t& next) {
-    std::uintptr_t links[2]{};
+    ListEntry links{};
     std::uintptr_t back = 0;
     std::uintptr_t forward = 0;
     if (!Read(start, links) || links[0] == 0 || links[1] == 0 || links[0] == start) return false;
@@ -79,6 +111,81 @@ bool ListLinks(std::uintptr_t start, std::uintptr_t& next) {
     if (!Read(links[1], forward) || forward != start) return false;
     next = links[0];
     return true;
+}
+
+std::size_t FindAllocation(std::span<const Allocation> allocations, std::uintptr_t address) {
+    const auto next = std::upper_bound(allocations.begin(), allocations.end(), address, [](std::uintptr_t pointer, const Allocation& allocation) { return pointer < allocation.base; });
+    if (next == allocations.begin()) return NoHeap;
+    const auto prev = next - 1;
+    return address - prev->base < prev->span ? static_cast<std::size_t>(prev - allocations.begin()) : NoHeap;
+}
+
+void AttributePageSegments(std::size_t index, std::uintptr_t heap, std::uintptr_t alignment, std::vector<Allocation>& allocations) {
+    std::array<std::uintptr_t, HeapHeaderScanBytes / sizeof(std::uintptr_t)> slots{};
+    if (!Read(heap, slots)) return;
+    const auto isSegmentAddress = [&](std::uintptr_t address) { return address != 0 && address % alignment == 0; };
+    for (std::size_t slot = 0; slot + 1 < slots.size(); ++slot) {
+        const auto head = heap + slot * sizeof(std::uintptr_t);
+        const auto first = slots[slot];
+        const auto last = slots[slot + 1];
+        if (!isSegmentAddress(first) || !isSegmentAddress(last)) continue;
+        std::unordered_set<std::uintptr_t> seen;
+        std::vector<std::size_t> members;
+        auto at = first;
+        auto previous = head;
+        while (at != head && isSegmentAddress(at) && seen.insert(at).second) {
+            const auto allocation = FindAllocation(allocations, at);
+            ListEntry links{};
+            if (allocation == NoHeap || !Read(at, links) || links[1] != previous) break;
+            members.push_back(allocation);
+            previous = at;
+            at = links[0];
+        }
+        ListEntry current{};
+        if (at != head || previous != last || !Read(head, current) || current[0] != first || current[1] != last) continue;
+        for (const auto member : members) {
+            auto& allocation = allocations[member];
+            if (allocation.heap == NoHeap) allocation.heap = index;
+        }
+    }
+}
+
+void SampleResidency(std::span<Committed> ranges, std::uint64_t pageBytes, bool& complete) {
+    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
+    std::vector<HostMemoryResidency*> destinations;
+    pages.reserve(ResidencyBatch);
+    destinations.reserve(ResidencyBatch);
+    const auto flush = [&] {
+        if (pages.empty()) return;
+        if (K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages[0]))) == 0) complete = false;
+        else
+            for (std::size_t index = 0; index < pages.size(); ++index) {
+                const auto& page = pages[index].VirtualAttributes;
+                if (!page.Valid) continue;
+                auto& residency = *destinations[index];
+                residency.resident += pageBytes;
+                if (page.Locked) residency.locked += pageBytes;
+                if (page.Shared) residency.shared += pageBytes;
+            }
+        pages.clear();
+        destinations.clear();
+    };
+    for (auto& range : ranges) {
+        for (std::uint64_t offset = 0; offset < range.bytes; offset += pageBytes) {
+            PSAPI_WORKING_SET_EX_INFORMATION page{};
+            page.VirtualAddress = reinterpret_cast<void*>(range.start + offset);
+            pages.push_back(page);
+            destinations.push_back(&range.residency);
+            if (pages.size() == ResidencyBatch) flush();
+        }
+    }
+    flush();
+}
+
+void AddResidency(HostMemoryResidency& total, const HostMemoryResidency& value) {
+    total.resident += value.resident;
+    total.locked += value.locked;
+    total.shared += value.shared;
 }
 
 std::vector<std::size_t> LargeTree(std::uintptr_t root, TreeEncoding encoding, const std::vector<Allocation>& allocations, const std::unordered_map<std::uintptr_t, std::size_t>& byBase) {
@@ -108,7 +215,7 @@ std::vector<std::size_t> LargeTree(std::uintptr_t root, TreeEncoding encoding, c
 
 std::vector<std::size_t> LargeAllocations(std::uintptr_t heap, const std::vector<Allocation>& allocations, const std::unordered_map<std::uintptr_t, std::size_t>& byBase) {
     std::vector<std::size_t> best;
-    for (std::uintptr_t slot = heap; slot < heap + LargeTreeScanBytes; slot += sizeof(std::uintptr_t)) {
+    for (std::uintptr_t slot = heap; slot < heap + HeapHeaderScanBytes; slot += sizeof(std::uintptr_t)) {
         std::uintptr_t value = 0;
         if (!Read(slot, value) || value == 0) continue;
         for (const auto encoding : {TreeEncoding::Plain, TreeEncoding::ByNode, TreeEncoding::ByField}) {
@@ -148,40 +255,6 @@ const char* KindName(HostHeapKind kind) {
 HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRanges, std::uintptr_t guestModule) {
     HostMemorySplit split;
     const auto start = std::chrono::steady_clock::now();
-    std::array<HANDLE, 256> handles{};
-    const auto heapCount = std::min<DWORD>(GetProcessHeaps(static_cast<DWORD>(handles.size()), handles.data()), static_cast<DWORD>(handles.size()));
-    const auto processHeap = reinterpret_cast<std::uintptr_t>(GetProcessHeap());
-    const auto runtimeHeap = static_cast<std::uintptr_t>(_get_heap_handle());
-    split.heapList.resize(heapCount);
-    for (DWORD index = 0; index < heapCount; ++index) {
-        auto& heap = split.heapList[index];
-        heap.handle = reinterpret_cast<std::uintptr_t>(handles[index]);
-        heap.process = heap.handle == processHeap;
-        heap.runtime = heap.handle == runtimeHeap;
-        std::uint32_t signature = 0;
-        if (Read(heap.handle + offsetof(SegmentHeader, signature), signature)) heap.kind = signature == NtSegmentSignature ? HostHeapKind::Nt : signature == SegmentHeapSignature ? HostHeapKind::Segment : HostHeapKind::Unknown;
-        ULONG compatibility = 0;
-        if (HeapQueryInformation(handles[index], HeapCompatibilityInformation, &compatibility, sizeof(compatibility), nullptr)) heap.compatibility = compatibility;
-        HEAP_SUMMARY summary{};
-        summary.cb = sizeof(summary);
-        if (HeapSummary(handles[index], 0, &summary)) {
-            heap.committed = summary.cbCommitted;
-            heap.reserved = summary.cbReserved;
-            heap.allocated = summary.cbAllocated;
-            split.heapSummary += summary.cbCommitted;
-        }
-    }
-    const auto heapDone = std::chrono::steady_clock::now();
-    const auto heapIndex = [&](std::uintptr_t handle) -> std::size_t {
-        for (std::size_t index = 0; index < split.heapList.size(); ++index)
-            if (split.heapList[index].handle == handle) return index;
-        return NoHeap;
-    };
-    const auto heapHolding = [&](std::uintptr_t address) -> std::size_t {
-        for (std::size_t index = 0; index < split.heapList.size(); ++index)
-            if (address >= split.heapList[index].handle && address - split.heapList[index].handle < HeapHeaderBytes) return index;
-        return NoHeap;
-    };
     const auto inside = [&](std::uintptr_t address, std::uintptr_t base) {
         if (guestModule != 0 && base == guestModule) return true;
         for (const auto& range : guestRanges)
@@ -215,9 +288,9 @@ HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRan
             }
             if (allocations.empty() || allocations.back().base != base) allocations.push_back({base});
             auto& allocation = allocations.back();
-            allocation.span += bytes;
+            allocation.span = cursor - base;
             if (!committed) continue;
-            committedRanges.push_back({region, bytes, allocations.size() - 1});
+            committedRanges.push_back({region, bytes, allocations.size() - 1, HostMemoryClass::Count, (memory.Protect & PAGE_WRITECOMBINE) != 0});
             allocation.committed += bytes;
             allocation.protect |= memory.Protect;
             if (allocation.first == 0 && Readable(memory)) allocation.first = region;
@@ -240,6 +313,36 @@ HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRan
             if (imageNvidia) split.nvidia += bytes;
         }
     }
+    const auto residencyStart = std::chrono::steady_clock::now();
+    SampleResidency(committedRanges, system.dwPageSize, split.residencyQueried);
+    const auto residencyDone = std::chrono::steady_clock::now();
+    const auto heapStart = std::chrono::steady_clock::now();
+    const auto handles = ProcessHeaps(split.heapListComplete);
+    const auto processHeap = GetProcessHeap();
+    const auto runtimeHeap = static_cast<std::uintptr_t>(_get_heap_handle());
+    split.heapList.resize(handles.size());
+    for (std::size_t index = 0; index < handles.size(); ++index) {
+        auto& heap = split.heapList[index];
+        heap.handle = reinterpret_cast<std::uintptr_t>(handles[index]);
+        heap.process = handles[index] == processHeap;
+        heap.runtime = heap.handle == runtimeHeap;
+        std::uint32_t signature = 0;
+        if (Read(heap.handle + offsetof(SegmentHeader, signature), signature)) heap.kind = signature == NtSegmentSignature ? HostHeapKind::Nt : signature == SegmentHeapSignature ? HostHeapKind::Segment : HostHeapKind::Unknown;
+        if (heap.process) {
+            QueryProcessHeap(heap, processHeap);
+            split.heapSummary = heap.committed;
+        }
+    }
+    const auto heapIndex = [&](std::uintptr_t handle) -> std::size_t {
+        for (std::size_t index = 0; index < split.heapList.size(); ++index)
+            if (split.heapList[index].handle == handle) return index;
+        return NoHeap;
+    };
+    const auto heapHolding = [&](std::uintptr_t address) -> std::size_t {
+        for (std::size_t index = 0; index < split.heapList.size(); ++index)
+            if (address >= split.heapList[index].handle && address - split.heapList[index].handle < HeapHeaderBytes) return index;
+        return NoHeap;
+    };
     std::unordered_map<std::uintptr_t, std::size_t> byBase;
     std::unordered_map<std::uintptr_t, std::size_t> byFirst;
     for (std::size_t index = 0; index < allocations.size(); ++index) {
@@ -294,13 +397,15 @@ HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRan
     }
     for (std::size_t index = 0; index < split.heapList.size(); ++index) {
         if (split.heapList[index].kind != HostHeapKind::Segment) continue;
+        AttributePageSegments(index, split.heapList[index].handle, system.dwPageSize, allocations);
         for (const auto found : LargeAllocations(split.heapList[index].handle, allocations, byBase)) {
             allocations[found].heap = index;
             allocations[found].large = true;
         }
     }
+    const auto heapDone = std::chrono::steady_clock::now();
     std::map<std::uint64_t, HostMemoryCount> reserves;
-    std::vector<std::uint8_t> classOf(allocations.size(), static_cast<std::uint8_t>(HostMemoryClass::Other));
+    std::vector<HostMemoryClass> classOf(allocations.size(), HostMemoryClass::Other);
     for (std::size_t index = 0; index < allocations.size(); ++index) {
         const auto& allocation = allocations[index];
         if (allocation.heap != NoHeap) {
@@ -309,7 +414,7 @@ HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRan
             ++count.count;
             count.bytes += allocation.committed;
             split.heaps += allocation.committed;
-            classOf[index] = static_cast<std::uint8_t>(HostMemoryClass::Heaps);
+            classOf[index] = HostMemoryClass::Heaps;
             continue;
         }
         const auto add = [&](HostMemoryCount& count) {
@@ -318,16 +423,13 @@ HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRan
         };
         if (allocation.span >= BigRegion) {
             add(split.big);
-            classOf[index] = static_cast<std::uint8_t>(HostMemoryClass::Big);
+            classOf[index] = HostMemoryClass::Big;
             continue;
         }
         add(split.otherBySize[BucketOf(allocation.span)]);
         add(reserves[allocation.span]);
         if ((allocation.protect & PAGE_GUARD) != 0) add(split.otherStacks);
-        if ((allocation.protect & PAGE_WRITECOMBINE) != 0) {
-            add(split.otherWriteCombined);
-            classOf[index] |= WriteCombinedFlag;
-        }
+        if ((allocation.protect & PAGE_WRITECOMBINE) != 0) add(split.otherWriteCombined);
         if ((allocation.protect & PAGE_NOCACHE) != 0) add(split.otherNoCache);
         if ((allocation.protect & ExecutableProtect) != 0) add(split.otherExecutable);
     }
@@ -336,44 +438,15 @@ HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRan
     const auto kept = std::min(common.size(), split.otherCommon.size());
     std::partial_sort(common.begin(), common.begin() + static_cast<std::ptrdiff_t>(kept), common.end(), [](const HostMemoryReserve& a, const HostMemoryReserve& b) { return a.bytes != b.bytes ? a.bytes > b.bytes : a.reserve < b.reserve; });
     std::copy_n(common.begin(), kept, split.otherCommon.begin());
-    const auto residencyStart = std::chrono::steady_clock::now();
-    std::vector<PSAPI_WORKING_SET_EX_INFORMATION> pages;
-    std::vector<std::uint8_t> kinds;
-    pages.reserve(ResidencyBatch);
-    kinds.reserve(ResidencyBatch);
-    const std::uint64_t pageBytes = system.dwPageSize;
-    const auto tally = [&](HostMemoryResidency& residency, const PSAPI_WORKING_SET_EX_BLOCK& page) {
-        residency.resident += pageBytes;
-        if (page.Locked) residency.locked += pageBytes;
-        if (page.Shared) residency.shared += pageBytes;
-    };
-    const auto flush = [&] {
-        if (pages.empty()) return;
-        if (K32QueryWorkingSetEx(GetCurrentProcess(), pages.data(), static_cast<DWORD>(pages.size() * sizeof(pages[0]))) == 0) split.residencyQueried = false;
-        else
-            for (std::size_t index = 0; index < pages.size(); ++index) {
-                const auto& page = pages[index].VirtualAttributes;
-                if (!page.Valid) continue;
-                tally(split.residency[static_cast<std::uint8_t>(kinds[index] & ~WriteCombinedFlag)], page);
-                if ((kinds[index] & WriteCombinedFlag) != 0) tally(split.residency[static_cast<std::size_t>(HostMemoryClass::WriteCombined)], page);
-            }
-        pages.clear();
-        kinds.clear();
-    };
     for (const auto& range : committedRanges) {
-        const auto kind = range.allocation != NoHeap ? classOf[range.allocation] : static_cast<std::uint8_t>(range.kind);
-        for (std::uint64_t offset = 0; offset < range.bytes; offset += pageBytes) {
-            PSAPI_WORKING_SET_EX_INFORMATION page{};
-            page.VirtualAddress = reinterpret_cast<void*>(range.start + offset);
-            pages.push_back(page);
-            kinds.push_back(kind);
-            if (pages.size() == ResidencyBatch) flush();
-        }
+        const auto kind = range.allocation != NoHeap ? classOf[range.allocation] : range.kind;
+        AddResidency(split.residency[static_cast<std::size_t>(kind)], range.residency);
+        if (kind == HostMemoryClass::Other && range.writeCombined)
+            AddResidency(split.residency[static_cast<std::size_t>(HostMemoryClass::WriteCombined)], range.residency);
     }
-    flush();
     const auto done = std::chrono::steady_clock::now();
-    split.heapMs = std::chrono::duration<double, std::milli>(heapDone - start).count();
-    split.residencyMs = std::chrono::duration<double, std::milli>(done - residencyStart).count();
+    split.heapMs = std::chrono::duration<double, std::milli>(heapDone - heapStart).count();
+    split.residencyMs = std::chrono::duration<double, std::milli>(residencyDone - residencyStart).count();
     split.walkMs = std::chrono::duration<double, std::milli>(done - start).count();
     return split;
 }
@@ -382,8 +455,13 @@ std::string FormatHostMemorySplit(const HostMemorySplit& split) {
     const auto mib = [](std::uint64_t bytes) { return static_cast<double>(bytes) / (1024.0 * 1024.0); };
     const auto other = static_cast<double>(static_cast<std::int64_t>(split.privateBytes) - static_cast<std::int64_t>(split.guest + split.big.bytes + split.heaps)) / (1024.0 * 1024.0);
     char buffer[512];
-    std::snprintf(buffer, sizeof(buffer), "[hostmem-split] private %.0f MiB: guest %.0f, heaps %.0f (%zu), big regions %.0f (%zu), other private %.0f; mapped %.0f (guest %.0f), image %.0f (nv* %.0f); walk %.1f ms (heaps %.1f ms); HeapSummary commits %.0f; ", mib(split.privateBytes), mib(split.guest), mib(split.heaps), split.heapList.size(), mib(split.big.bytes), split.big.count, other, mib(split.mapped), mib(split.mappedGuest), mib(split.image), mib(split.nvidia), split.walkMs, split.heapMs, mib(split.heapSummary));
+    std::snprintf(buffer, sizeof(buffer), "[hostmem-split] private %.0f MiB: guest %.0f, heaps %.0f (%zu), big regions %.0f (%zu), other private %.0f; mapped %.0f (guest %.0f), image %.0f (nv* %.0f); walk %.1f ms (heaps %.1f ms); ", mib(split.privateBytes), mib(split.guest), mib(split.heaps), split.heapList.size(), mib(split.big.bytes), split.big.count, other, mib(split.mapped), mib(split.mappedGuest), mib(split.image), mib(split.nvidia), split.walkMs, split.heapMs);
     std::string text = buffer;
+    if (!split.heapListComplete) text += "heap enumeration incomplete; ";
+    if (split.heapSummary) {
+        std::snprintf(buffer, sizeof(buffer), "process HeapSummary commits %.0f; ", mib(*split.heapSummary));
+        text += buffer;
+    } else text += "process HeapSummary unavailable; ";
     std::snprintf(buffer, sizeof(buffer), "other private by reserve: <1 MiB %zu/%.0f, 1-4 MiB %zu/%.0f, 4-16 MiB %zu/%.0f, 16-32 MiB %zu/%.0f, 32-64 MiB %zu/%.0f; ", split.otherBySize[0].count, mib(split.otherBySize[0].bytes), split.otherBySize[1].count, mib(split.otherBySize[1].bytes), split.otherBySize[2].count, mib(split.otherBySize[2].bytes), split.otherBySize[3].count, mib(split.otherBySize[3].bytes), split.otherBySize[4].count, mib(split.otherBySize[4].bytes));
     text += buffer;
     std::snprintf(buffer, sizeof(buffer), "of it with a guard page %zu/%.0f, write-combined %zu/%.0f, no-cache %zu/%.0f, executable %zu/%.0f; most common reserves:", split.otherStacks.count, mib(split.otherStacks.bytes), split.otherWriteCombined.count, mib(split.otherWriteCombined.bytes), split.otherNoCache.count, mib(split.otherNoCache.bytes), split.otherExecutable.count, mib(split.otherExecutable.bytes));
@@ -397,7 +475,13 @@ std::string FormatHostMemorySplit(const HostMemorySplit& split) {
     }
     if (!any) text += " none";
     for (const auto& heap : split.heapList) {
-        std::snprintf(buffer, sizeof(buffer), "; heap 0x%llx%s%s %s %s: committed %.0f, uncommitted %.0f, allocated %.0f, segments %zu/%.0f, large blocks %zu/%.0f", static_cast<unsigned long long>(heap.handle), heap.process ? " process" : "", heap.runtime ? " crt" : "", KindName(heap.kind), CompatibilityName(heap.compatibility), mib(heap.committed), mib(heap.reserved > heap.committed ? heap.reserved - heap.committed : 0), mib(heap.allocated), heap.segments.count, mib(heap.segments.bytes), heap.largeBlocks.count, mib(heap.largeBlocks.bytes));
+        std::snprintf(buffer, sizeof(buffer), "; heap 0x%llx%s%s %s %s: ", static_cast<unsigned long long>(heap.handle), heap.process ? " process" : "", heap.runtime ? " crt" : "", KindName(heap.kind), heap.compatibility ? CompatibilityName(*heap.compatibility) : "?");
+        text += buffer;
+        if (heap.committed) {
+            std::snprintf(buffer, sizeof(buffer), "committed %.0f, uncommitted %.0f, allocated %.0f, ", mib(*heap.committed), mib(heap.reserved > *heap.committed ? heap.reserved - *heap.committed : 0), mib(heap.allocated));
+            text += buffer;
+        }
+        std::snprintf(buffer, sizeof(buffer), "segments %zu/%.0f, large blocks %zu/%.0f", heap.segments.count, mib(heap.segments.bytes), heap.largeBlocks.count, mib(heap.largeBlocks.bytes));
         text += buffer;
     }
     constexpr const char* names[] = {"guest", "heaps", "big regions", "other private", "of it write-combined", "mapped guest", "mapped other", "image"};
