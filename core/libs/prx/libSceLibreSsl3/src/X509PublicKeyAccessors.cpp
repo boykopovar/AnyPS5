@@ -1,5 +1,6 @@
 #include "prx/libSceLibreSsl3/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -123,12 +124,15 @@ LibreSsl3EvpPkey* DecodeEncodedKey(LibreSsl3X509Pubkey* guestKey, const LibreSsl
         EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
         return previous;
     }
+    bool writable = false;
     {
         PreservedErrno guard;
-        if (!GuestWritable_nid_no_patch(slot, sizeof(*slot))) {
-            EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
-            NotImplemented_nid_no_patch(caller);
-        }
+        const GuestArena::HostWrite write(slot, sizeof(*slot));
+        writable = write.Open() && GuestWritable_nid_no_patch(slot, sizeof(*slot));
+    }
+    if (!writable) {
+        EVP_PKEY_free_nid_disambig1_nid_postfix(decoded);
+        NotImplemented_nid_no_patch(caller);
     }
     CopyOutPreservingErrno(slot, decoded, caller);
     return decoded;
