@@ -972,6 +972,9 @@ void ComputeInputIdentityTests() {
     const auto [identity, pushConstants] = journal->keys.front();
     Require(identity == Inputs::DescribedPipelineIdentity(result), "the journal reader changed the compute pipeline identity");
 
+    const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+    request.target = Inputs::PipelineInputTargetFields(decoded.request.target);
+    request.context = Inputs::PipelineInputContextFields(decoded.request.context);
     request.sourceVersion = journal->sourceVersion;
     request.output = identity;
     request.id = Inputs::PipelineRequestInputId(request);
