@@ -44,6 +44,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <random>
 #include <span>
@@ -884,13 +885,13 @@ void ComputeInputIdentityTests() {
     request.output = identity;
     request.id = Inputs::PipelineRequestInputId(request);
     Inputs::PipelineInputCompute recipe{Inputs::ComputePipelineInputId(request.id), request.id, pushConstants, identity};
-    const auto inputsPath = journalPath.parent_path() / "compute.inputs";
-    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false) {
+    const auto inputsPath = Inputs::PipelineInputsPath();
+    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false, std::uint64_t generation = 42u) {
         std::ofstream out(inputsPath, std::ios::binary | std::ios::trunc);
         const auto write = [&](const std::vector<std::byte>& bytes) {
             out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         };
-        write(Inputs::EncodePipelineInputsHeader());
+        write(Inputs::EncodePipelineInputsHeader(generation));
         if (includeRequest) write(Inputs::EncodePipelineInputRequest(request));
         write(Inputs::EncodePipelineInputCompute(recipe));
         if (duplicateRecipe) write(Inputs::EncodePipelineInputCompute(recipe));
@@ -903,6 +904,52 @@ void ComputeInputIdentityTests() {
     Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
+    auto marker = inputsPath;
+    marker += ".incomplete";
+    const auto writeMark = [&](const char* contents) {
+        std::ofstream out(marker, std::ios::binary | std::ios::trunc);
+        out << contents;
+        out.close();
+        Require(static_cast<bool>(out), "the input store marker fixture could not be written");
+    };
+    writeMark("shutdown timed out\ngeneration 000000000000002a\n");
+    Require(!check().readable, "a marker for this store generation was ignored");
+    writeMark("shutdown timed out\ngeneration 000000000000002b\n");
+    Require(check().matched == 1, "a stale marker hid the replacement store");
+    const auto hasIncompleteMark = [&] {
+        const auto contents = Inputs::ReadPipelineInputs(inputsPath);
+        return std::ranges::any_of(contents.skipped, [](const auto& entry) {
+            return entry.first.starts_with("incomplete: the input store's writer");
+        });
+    };
+    Require(std::filesystem::remove(inputsPath), "could not remove the input-store fixture");
+    Require(hasIncompleteMark(), "the shutdown marker was ignored when the store was absent");
+    {
+        std::ofstream partial(inputsPath, std::ios::binary);
+        const auto header = Inputs::EncodePipelineInputsHeader(43u);
+        partial.put(static_cast<char>(header.front()));
+        partial.close();
+        Require(static_cast<bool>(partial), "could not seed the partial header");
+    }
+    Require(hasIncompleteMark(), "the shutdown marker was ignored when the store header was incomplete");
+    writeStore(true);
+    writeMark("shutdown timed out\ngeneration incomplete\n");
+    Require(!check().readable, "an unreadable marker was accepted as complete");
+    Require(std::filesystem::remove(marker), "the input store marker fixture could not be removed");
+    std::promise<void> release;
+    std::promise<void> active;
+    const auto wait = release.get_future().share();
+    const bool submitted = Inputs::RunOnPipelineJournalWriter([wait, &active](const Inputs::SetPipelineInputGeneration& setTarget) {
+        setTarget(42u);
+        active.set_value();
+        wait.wait();
+    }, 1u);
+    const bool started = submitted && active.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (started) Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    release.set_value();
+    Inputs::FlushPipelineJournal();
+    Require(started && !check().readable, "a timed-out input write did not prevent verification");
+    Require(std::filesystem::remove(marker), "the shutdown marker was not retained");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
     Require(check().matched == 0, "an input with different push constants matched the journal");
@@ -924,6 +971,18 @@ void ComputeInputIdentityTests() {
         torn.put('x');
     }
     Require(!check().readable, "a torn input store was accepted as complete");
+    recipe.pushConstants = pushConstants;
+    writeStore(true);
+    Require(Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration& setTarget) {
+                setTarget(42u);
+                throw std::runtime_error("test input write refused");
+            }, 1u), "the failed-write fixture could not enqueue a write");
+    Inputs::FlushPipelineJournal();
+    writeStore(true, false, 43u);
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    Require(check().matched == 1, "shutdown marked the replacement store incomplete");
+    writeStore(true);
+    Require(!check().readable && std::filesystem::exists(marker), "shutdown treated a failed input write as complete");
 }
 
 std::uint64_t PipelineBlobBytes(const std::filesystem::path& directory) {
@@ -1163,6 +1222,10 @@ int main(int argc, char** argv) {
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
                         "the already capped module lost the first exact input of a new pipeline");
+                FlushPipelineJournalAtShutdown(std::chrono::milliseconds(100));
+                auto marker = PipelineInputsPath();
+                marker += ".incomplete";
+                Require(std::filesystem::exists(marker), "the refused draw did not produce a shutdown marker");
                 return 0;
             }
             if (graphicsInput) {

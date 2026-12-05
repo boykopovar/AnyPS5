@@ -129,6 +129,7 @@ struct PipelineInputsContents {
     bool repairableHeader = false;
     bool recordErrors = false;
     std::uint32_t format = 0;
+    std::uint64_t generation = 0;
     std::vector<PipelineInputRequest> requests;
     std::vector<PipelineInputCompute> compute;
     std::vector<PipelineInputGraphics> graphics;
@@ -144,7 +145,10 @@ struct PipelineInputsContents {
 [[nodiscard]] std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, ShaderRecompiler::SpirvTarget& target, bool& gcnGuestShaders);
 [[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
-[[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader();
+[[nodiscard]] std::uint64_t NewPipelineInputStoreGeneration();
+[[nodiscard]] bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
+                                                std::span<const std::uint64_t> lostGenerations);
+[[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader(std::uint64_t generation = 0);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute);
