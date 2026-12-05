@@ -172,6 +172,7 @@ private:
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "pipeline warm: memory sampling failed: %s\n", error.what());
                 samplingFailed = true;
+                stopped.store(true, std::memory_order_release);
                 device.CancelPipelineWarm();
                 return;
             }
