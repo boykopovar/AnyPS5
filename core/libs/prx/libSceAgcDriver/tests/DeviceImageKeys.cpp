@@ -194,6 +194,117 @@ void testConstruction() {
     Expect(refused, "a table smaller than the probe window is refused");
 }
 
+std::vector<DeviceImageKeys::Key> HomedAt(std::uint32_t buckets, std::uint32_t home, std::size_t count, std::uint32_t& seed) {
+    std::vector<DeviceImageKeys::Key> keys;
+    for (; keys.size() < count; ++seed) {
+        const auto key = MakeKey(seed);
+        if (Home(key, buckets) == home) keys.push_back(key);
+    }
+    return keys;
+}
+
+DeviceImageKeys::Key Spread(std::uint32_t index) {
+    auto key = MakeKey(index);
+    key[0] = index;
+    return key;
+}
+
+bool Reachable(const DeviceImageKeys& keys) {
+    const auto buckets = keys.Buckets();
+    const auto words = keys.Words();
+    for (std::uint32_t bucket = 0; bucket < buckets; ++bucket) {
+        const auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
+        if (at[Abi::StateWord] != Abi::LiveState) continue;
+        DeviceImageKeys::Key key{};
+        std::copy_n(at, Abi::KeyWords, key.begin());
+        const auto distance = (bucket - Home(key, buckets)) & (buckets - 1u);
+        if (distance >= Abi::ProbeSteps) return false;
+        for (std::uint32_t step = 0; step < distance; ++step) {
+            if (words[static_cast<std::size_t>((Home(key, buckets) + step) & (buckets - 1u)) * Abi::BucketWords + Abi::StateWord] != Abi::LiveState) return false;
+        }
+    }
+    return true;
+}
+
+void testDisplacement() {
+    DeviceImageKeys keys(64u, 64u);
+    const auto home = 10u;
+    std::uint32_t seed = 1u;
+    const auto first = HomedAt(64u, home, 1u, seed);
+    const auto pushed = HomedAt(64u, home + 1u, Abi::ProbeSteps - 1u, seed);
+    const auto late = HomedAt(64u, home, 1u, seed);
+    Expect(keys.Insert(first[0], {1u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "the first key of the window is inserted");
+    for (std::uint32_t index = 0; index < pushed.size(); ++index) Expect(keys.Insert(pushed[index], {index + 2u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a key homed one bucket later is inserted");
+    static_cast<void>(keys.TakeChanged());
+    Expect(keys.Insert(late[0], {99u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a key whose probe window is full at a quarter load is inserted by moving a later-homed key out of the window");
+    Expect(keys.Entries() == Abi::ProbeSteps + 1u, "the table counts every key");
+    Expect(keys.Find(late[0]) == DeviceImageValue{99u, 0u, 0u} && keys.Find(first[0]) == DeviceImageValue{1u, 0u, 0u}, "the new key and the first key are found");
+    for (std::uint32_t index = 0; index < pushed.size(); ++index) Expect(keys.Find(pushed[index]) == DeviceImageValue{index + 2u, 0u, 0u}, "every moved or kept key is found with its value");
+    const auto changed = keys.TakeChanged();
+    Expect(std::ranges::find(changed, home + Abi::ProbeSteps) != changed.end() && std::ranges::find(changed, home + 1u) != changed.end(), "the moved key's old and new buckets are reported for upload");
+    Expect(Reachable(keys), "every key stays within its probe window behind live buckets only");
+
+    DeviceImageKeys wrapped(64u, 64u);
+    std::uint32_t wrapSeed = 1u;
+    const auto wrapFirst = HomedAt(64u, 60u, 1u, wrapSeed);
+    const auto wrapPushed = HomedAt(64u, 61u, Abi::ProbeSteps - 1u, wrapSeed);
+    const auto wrapLate = HomedAt(64u, 60u, 1u, wrapSeed);
+    static_cast<void>(wrapped.Insert(wrapFirst[0], {1u, 0u, 0u}));
+    for (std::uint32_t index = 0; index < wrapPushed.size(); ++index) static_cast<void>(wrapped.Insert(wrapPushed[index], {index + 2u, 0u, 0u}));
+    Expect(wrapped.Insert(wrapLate[0], {99u, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted, "a full window that wraps past the last bucket takes a key by moving one across bucket zero");
+    bool wrapFound = wrapped.Find(wrapLate[0]) == DeviceImageValue{99u, 0u, 0u} && wrapped.Find(wrapFirst[0]) == DeviceImageValue{1u, 0u, 0u};
+    for (std::uint32_t index = 0; index < wrapPushed.size(); ++index) wrapFound = wrapFound && wrapped.Find(wrapPushed[index]) == DeviceImageValue{index + 2u, 0u, 0u};
+    Expect(wrapFound && Reachable(wrapped), "every key of the wrapped window is found and reachable");
+
+    DeviceImageKeys stalled(64u, 64u);
+    std::uint32_t stallSeed = 1u;
+    const auto stallHome = HomedAt(64u, 0u, Abi::ProbeSteps + 1u, stallSeed);
+    const auto stallLater = HomedAt(64u, Abi::ProbeSteps, 1u, stallSeed);
+    for (std::uint32_t index = 0; index < Abi::ProbeSteps; ++index) static_cast<void>(stalled.Insert(stallHome[index], {index, 0u, 0u}));
+    static_cast<void>(stalled.Insert(stallLater[0], {50u, 0u, 0u}));
+    static_cast<void>(stalled.TakeChanged());
+    const std::vector<std::uint32_t> before(stalled.Words().begin(), stalled.Words().end());
+    Expect(stalled.Insert(stallHome[Abi::ProbeSteps], {99u, 0u, 0u}) == DeviceImageKeys::Insertion::Full, "a chain that can make its first move but not its second is refused");
+    Expect(std::equal(before.begin(), before.end(), stalled.Words().begin(), stalled.Words().end()) && stalled.TakeChanged().empty(), "a refused chain leaves the table words and the changed buckets untouched");
+
+    DeviceImageKeys loaded(64u, 64u);
+    std::uint32_t loadSeed = 1u;
+    const auto loadFirst = HomedAt(64u, 10u, 1u, loadSeed);
+    const auto loadPushed = HomedAt(64u, 11u, Abi::ProbeSteps - 1u, loadSeed);
+    static_cast<void>(loaded.Insert(loadFirst[0], {1u, 0u, 0u}));
+    for (const auto& key : loadPushed) static_cast<void>(loaded.Insert(key, {2u, 0u, 0u}));
+    for (std::uint32_t spread = 1; loaded.Entries() < 32u; ++spread) {
+        const auto key = Spread(spread);
+        const auto home = Home(key, 64u);
+        if (home >= 6u && home <= 30u) continue;
+        static_cast<void>(loaded.Insert(key, {3u, 0u, 0u}));
+    }
+    static_cast<void>(loaded.TakeChanged());
+    const std::vector<std::uint32_t> half(loaded.Words().begin(), loaded.Words().end());
+    const auto loadLate = HomedAt(64u, 10u, 1u, loadSeed);
+    Expect(loaded.Insert(loadLate[0], {99u, 0u, 0u}) == DeviceImageKeys::Insertion::Full, "a table at half load that cannot grow refuses a key whose window is full");
+    Expect(std::equal(half.begin(), half.end(), loaded.Words().begin(), loaded.Words().end()) && loaded.TakeChanged().empty() && Reachable(loaded), "a key refused for the load limit moves nothing");
+
+    for (const std::uint32_t buckets : {4096u, 65536u}) {
+        DeviceImageKeys full(buckets, buckets);
+        std::uint32_t inserted = 0;
+        for (std::uint32_t spread = 1; spread <= buckets / 2u && full.Insert(Spread(spread), {spread, 0u, 0u}) == DeviceImageKeys::Insertion::Inserted; ++spread) ++inserted;
+        std::printf("spread keys at a fixed %u buckets: %u inserted before the first refusal (load %.3f)\n", buckets, inserted, static_cast<double>(inserted) / buckets);
+        Expect(inserted == buckets / 2u, "spread keys fill a table that cannot grow up to half its buckets");
+        bool found = true;
+        for (std::uint32_t spread = 1; spread <= inserted; ++spread) found = found && full.Find(Spread(spread)) == DeviceImageValue{spread, 0u, 0u};
+        Expect(found, "every spread key is found with its value");
+        Expect(Reachable(full), "every spread key stays within its probe window behind live buckets only");
+        const auto dropped = full.Retain([](const DeviceImageKeys::Key& key) { return (key[0] & 1u) == 0u; });
+        bool kept = true;
+        for (std::uint32_t spread = 1; spread <= inserted; ++spread) {
+            const auto key = Spread(spread);
+            kept = kept && full.Find(key).has_value() == ((key[0] & 1u) == 0u);
+        }
+        Expect(dropped != 0u && kept && Reachable(full), "a rebuild of a displaced table keeps exactly the kept keys reachable");
+    }
+}
+
 }
 
 void testRetain() {
@@ -281,6 +392,7 @@ int main() {
     testChanged();
     testRing();
     testConstruction();
+    testDisplacement();
     if (failures != 0) {
         std::fprintf(stderr, "%d device image key checks failed\n", failures);
         return 1;
