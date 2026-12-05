@@ -152,8 +152,12 @@ public:
 
     bool Write(std::int32_t family, const WebRtcIn6Addr& address) const noexcept {
         const ErrnoGuard guard;
-        return GuestCopyOut_nid_no_patch(familyPtr, &family, sizeof(family)) &&
-            GuestCopyOut_nid_no_patch(addressPtr, &address, sizeof(address));
+        try {
+            return GuestCopyOut_nid_no_patch(familyPtr, &family, sizeof(family)) &&
+                GuestCopyOut_nid_no_patch(addressPtr, &address, sizeof(address));
+        } catch (const std::exception&) {
+            return false;
+        }
     }
 
 private:
