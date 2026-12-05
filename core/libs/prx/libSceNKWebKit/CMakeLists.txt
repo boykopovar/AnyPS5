@@ -87,6 +87,13 @@ if(BUILD_TESTING)
                 set_tests_properties(nkwebkit_${testName}_us_zone nkwebkit_${testName}_eu_zone PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNKWebKit>")
             endif()
+            if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND
+                EXISTS "/usr/share/zoneinfo/America/New_York" AND EXISTS "/usr/share/zoneinfo/Europe/Rome")
+                add_test(NAME nkwebkit_${testName}_posix_new_york COMMAND nkwebkit_${testName}_tests America/New_York)
+                set_tests_properties(nkwebkit_${testName}_posix_new_york PROPERTIES SKIP_RETURN_CODE 77)
+                add_test(NAME nkwebkit_${testName}_posix_rome COMMAND nkwebkit_${testName}_tests Europe/Rome)
+                set_tests_properties(nkwebkit_${testName}_posix_rome PROPERTIES SKIP_RETURN_CODE 77)
+            endif()
         endif()
     endforeach()
 
