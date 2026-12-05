@@ -1465,6 +1465,7 @@ void testRewindFilledAcrossChunks(const std::filesystem::path& tool) {
 
     flip();
     check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
+    waitUntil([&] { return parkedOn(control); }, "the queue did not park at the unreleased REWIND");
     std::memcpy(jumped.firstCommands, layout.secondCommands, words * sizeof(std::uint32_t));
     for (std::size_t offset = 0; offset < BulkBytes; offset += 4096) bulk.base[offset] = std::byte{1};
     release(control);
@@ -1472,7 +1473,7 @@ void testRewindFilledAcrossChunks(const std::filesystem::path& tool) {
     flip();
     flip();
     AgcDriverWaitIdle_nid_postfix();
-    check(replayed(tool, checkCapture(0), layout.label, 4) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay resumed the REWIND before the delta restored the buffer its tail jumps to");
+    check(replayed(tool, checkCapture(1), layout.label, 4) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay resumed the REWIND before the delta restored the buffer its tail jumps to");
 }
 
 void testFenceReused(const std::filesystem::path& tool) {
@@ -1637,12 +1638,7 @@ void testRewindPageRestored(const std::filesystem::path& tool) {
 }
 
 void testRewindReleasedAfterLastCall(const std::filesystem::path& tool) {
-    constexpr std::size_t CopyBytes = 128u << 20;
     const auto layout = allocate();
-    const auto big = allocate(2 * CopyBytes);
-    auto* const source = big.base;
-    auto* const target = big.base + CopyBytes;
-    for (std::size_t offset = 0; offset < CopyBytes; offset += 4096) source[offset] = std::byte{1};
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
     auto buffer = commands(layout.firstCommands);
@@ -1654,19 +1650,22 @@ void testRewindReleasedAfterLastCall(const std::filesystem::path& tool) {
     check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
     waitUntil([&] { return parkedOn(control); }, "the queue did not park at the unreleased REWIND");
     auto chunk = commands(layout.secondCommands);
-    for (std::size_t offset = 0; offset < CopyBytes; offset += CopyBytes / 8) sceAgcDcbDmaData(&chunk, 0, DmaMemory, 0, at(target + offset), DmaMemory, 0, at(source + offset), CopyBytes / 8, 0, 1, 0);
     writeDone(chunk, layout.label);
     auto jump = commands(control + 1);
     sceAgcDcbJump(&jump, 0, 0, layout.secondCommands, static_cast<std::uint32_t>(chunk.cursor_up - layout.secondCommands));
     release(control);
-    waitUntil([&] { return !parkedOn(control); }, "the queue did not leave the released REWIND");
-    flip();
     AgcDriverWaitIdle_nid_postfix();
     check(std::atomic_ref<std::uint32_t>(*layout.label).load() == Done, "the driver did not run the chunk behind the released REWIND");
-    const char* directory = std::getenv("APS5_FRAME_CAPTURE");
-    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
-    const std::filesystem::path capture(directory);
-    if (FrameCaptureReader(capture).Header().find("stopped") == std::string::npos) throw Inconclusive("the copies behind the REWIND finished before the next memory delta, so that delta did not stop the capture");
+    flip();
+    flip();
+    AgcDriverWaitIdle_nid_postfix();
+    const auto capture = checkCapture(1);
+    const FrameCaptureReader reader(capture);
+    const auto releaseDelta = std::any_of(reader.Calls().begin(), reader.Calls().end(), [&](const auto& call) {
+        return call.kind == FrameCallKind::Memory && call.completed < call.accepted && call.values.size() >= 3 &&
+               std::find(call.values.begin() + 2, call.values.end(), at(control)) != call.values.end();
+    });
+    check(releaseDelta, "the capture did not write the memory delta before resuming the REWIND");
     check(replayed(tool, capture, layout.label, 4) == std::vector<std::byte>{std::byte{Done}, std::byte{0}, std::byte{0}, std::byte{0}}, "the replay did not run the chunk the title wrote and released behind a REWIND after its last recorded call");
 }
 
