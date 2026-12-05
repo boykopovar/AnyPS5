@@ -1218,6 +1218,65 @@ void retryTests(const Device& device) {
     std::cout << "full key table retried: " << evicted << " idle entries retired over several passes until a key of the full window was retired\n";
 }
 
+void transactionalRetirementTests(const Device& device) {
+    namespace Abi = ShaderRecompiler::DeviceImageTableAbi;
+    Fixture fixture(device, 64u, 64u);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    constexpr std::uint32_t Window = 10u;
+    std::uint32_t salt = 100000u;
+    const auto steer = [&](std::uint32_t record, std::uint32_t home) {
+        do {
+            fixture.records[record].salt = salt++;
+        } while ((Abi::Hash(fixture.Key(record)) & 63u) != home);
+        fixture.write(record, false);
+    };
+    for (std::uint32_t record = 0u; record < Abi::ProbeSteps; ++record) steer(record, 40u);
+    for (std::uint32_t record = Abi::ProbeSteps; record <= 2u * Abi::ProbeSteps; ++record) steer(record, Window);
+
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> outside{service.Register(fixture.Registration(0u, Abi::ProbeSteps))};
+    const std::array<std::uint64_t, 1> window{service.Register(fixture.Registration(Abi::ProbeSteps, Abi::ProbeSteps))};
+    const auto lateRecord = 2u * Abi::ProbeSteps;
+    const auto late = service.Register(fixture.Registration(lateRecord, 1u));
+    service.Serve(outside, recorder);
+    Advance(recorder);
+    service.Serve(window, recorder);
+    Advance(recorder);
+
+    const auto before = service.Totals();
+    const auto published = fixture.table->Totals();
+    const auto releases = fixture.table->Heap().PendingReleases();
+    const std::array<std::uint64_t, 2> served{window[0], late};
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool refused = false;
+        try {
+            service.Serve(served, recorder);
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("bindless key table is full") != std::string_view::npos;
+        }
+        Require(refused, "admission must refuse a key when every bucket in its window is protected");
+        const auto after = service.Totals();
+        const auto tableAfter = fixture.table->Totals();
+        Require(after.entries == before.entries && after.evicted == before.evicted && after.retired == before.retired &&
+            tableAfter.entries == published.entries && tableAfter.retired == published.retired &&
+            fixture.table->Heap().PendingReleases() == releases, "failed admission retired existing keys or descriptor slots");
+        for (std::uint32_t record = 0u; record < lateRecord; ++record) {
+            const auto key = fixture.Key(record);
+            Require(service.Find(key).has_value() && service.Find(key) == fixture.table->Find(key),
+                "failed admission lost or changed a resident key");
+        }
+        Require(!service.Find(fixture.Key(lateRecord)).has_value(), "a refused key entered the table");
+    }
+    const std::array<std::uint64_t, 1> retry{late};
+    service.Serve(retry, recorder);
+    Require(service.Find(fixture.Key(lateRecord)).has_value(), "admission did not retry after dropping the protection");
+    recorder.Sync();
+}
+
 void perUseTests(const Device& device) {
     Fixture fixture(device);
     Recorder recorder(fixture.context, device.Timeline());
@@ -2089,6 +2148,10 @@ int main(int argc, char** argv) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::cout << "skipped, no usable bindless Vulkan device: " << error.what() << '\n';
             return Skipped;
+        }
+        if (mode == "--transactional-retirement") {
+            transactionalRetirementTests(*device);
+            return 0;
         }
         if (mode == "--backing") {
             backingTests(*device);

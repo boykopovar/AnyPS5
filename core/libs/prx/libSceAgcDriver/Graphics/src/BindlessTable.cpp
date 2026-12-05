@@ -93,6 +93,18 @@ DeviceImageKeys::Insertion BindlessTable::Insert(const Key& key, const DeviceIma
     return keys.Insert(key, value);
 }
 
+DeviceImageKeys::Insertion BindlessTable::InsertWithValue(const Key& key, const DeviceImageKeys::MakeValue& makeValue) {
+    std::lock_guard lock(mutex);
+    return keys.InsertWithValue(key, makeValue);
+}
+
+std::uint32_t BindlessTable::InsertAfterRetiring(const Key& key, const DeviceImageKeys::MakeValue& makeValue, const std::function<bool(const Key&)>& drop) {
+    std::lock_guard lock(mutex);
+    const auto dropped = keys.InsertAfterRetiring(key, makeValue, drop);
+    noteRetired(dropped);
+    return dropped;
+}
+
 std::optional<DeviceImageValue> BindlessTable::Find(const Key& key) const {
     std::lock_guard lock(mutex);
     return keys.Find(key);
@@ -105,12 +117,15 @@ std::uint32_t BindlessTable::Retire(const std::function<bool(const Key&, const D
         Require(value.has_value(), "a live bindless key was not found in its own table");
         return !drop(key, *value);
     });
-    totals.retired += dropped;
-    if (dropped != 0u) {
-        std::lock_guard ringLock(rings->mutex);
-        rings->clearSeen = true;
-    }
+    noteRetired(dropped);
     return dropped;
+}
+
+void BindlessTable::noteRetired(std::uint32_t dropped) {
+    if (dropped == 0u) return;
+    totals.retired += dropped;
+    std::lock_guard ringLock(rings->mutex);
+    rings->clearSeen = true;
 }
 
 void BindlessTable::Publish(Recorder& recorder) {

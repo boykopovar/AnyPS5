@@ -305,6 +305,25 @@ void testDisplacement() {
     }
 }
 
+void testRetirementGrowth() {
+    DeviceImageKeys keys(64u, 128u);
+    std::uint32_t seed = 1u;
+    const auto low = HomedAt(128u, 10u, Abi::ProbeSteps / 2u + 1u, seed);
+    const auto high = HomedAt(128u, 74u, Abi::ProbeSteps / 2u, seed);
+    const auto victim = HomedAt(128u, 40u, 1u, seed).front();
+    const DeviceImageValue resident{1u, 0u, 0u};
+    const DeviceImageValue insert{2u, 0u, 0u};
+    for (std::size_t index = 0; index < high.size(); ++index) {
+        static_cast<void>(keys.Insert(low[index], resident));
+        static_cast<void>(keys.Insert(high[index], resident));
+    }
+    static_cast<void>(keys.Insert(victim, resident));
+    const auto dropped = keys.InsertAfterRetiring(low.back(), [&] { return insert; }, [&](const auto& key) { return key == victim; });
+    Expect(dropped == 1u && keys.Buckets() == 128u && !keys.Find(victim).has_value() &&
+        keys.Find(low.back()) == insert && keys.Entries() == Abi::ProbeSteps + 1u && Reachable(keys),
+        "staged retirement grows when the surviving keys block the smaller probe window");
+}
+
 }
 
 void testRetain() {
@@ -393,6 +412,7 @@ int main() {
     testRing();
     testConstruction();
     testDisplacement();
+    testRetirementGrowth();
     if (failures != 0) {
         std::fprintf(stderr, "%d device image key checks failed\n", failures);
         return 1;

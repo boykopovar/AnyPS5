@@ -267,9 +267,9 @@ private:
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     void holdBackings(const BindlessResolution& resolution);
     void discard(const BindlessResolution& resolution, Recorder& recorder);
-    void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::span<const std::uint64_t> kept = {});
-    bool evictUnserved(Recorder& recorder, std::size_t wanted);
+    void insertValue(const DeviceImageKeys::Key& key, const DeviceImageKeys::MakeValue& makeValue, Recorder& recorder);
+    void evictIdle(Recorder& recorder, std::uint64_t idleBefore, std::uint64_t targetBytes);
+    void retireEntry(const DeviceImageKeys::Key& key, Recorder& recorder);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);

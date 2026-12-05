@@ -51,6 +51,8 @@ public:
     DescriptorHeap& Heap() { return heap; }
     std::uint64_t HeaderAddress() const;
     DeviceImageKeys::Insertion Insert(const Key& key, const DeviceImageValue& value);
+    DeviceImageKeys::Insertion InsertWithValue(const Key& key, const DeviceImageKeys::MakeValue& makeValue);
+    std::uint32_t InsertAfterRetiring(const Key& key, const DeviceImageKeys::MakeValue& makeValue, const std::function<bool(const Key&)>& drop);
     std::optional<DeviceImageValue> Find(const Key& key) const;
     std::uint32_t Retire(const std::function<bool(const Key&, const DeviceImageValue&)>& drop);
     void Publish(Recorder& recorder);
@@ -88,6 +90,7 @@ private:
         std::uint32_t capacity = 0;
         bool clearSeen = true;
     };
+    void noteRetired(std::uint32_t dropped);
     static void drain(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& ring);
     static void appendMisses(Rings& rings, const std::shared_ptr<Buffer>& drained);
     static void release(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& ring);

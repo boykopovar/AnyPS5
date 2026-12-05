@@ -548,16 +548,50 @@ public:
 
 }
 
-void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder) {
-    if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceImageKeys::MakeValue& makeValue, Recorder& recorder) {
+    if (table.InsertWithValue(key, makeValue) != DeviceImageKeys::Insertion::Full) return;
     ++totals.fullEvictions;
-    const auto wanted = std::max<std::size_t>(1u, entries.size() / 4u);
-    while (evictIdle(recorder, wanted, recorder.OpenSerial(), 0u, serving)) {
-        if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+    const auto serial = recorder.OpenSerial();
+    std::set<DeviceImageKeys::Key> protectedKeys;
+    std::set<DeviceImageKeys::Key> batchKeys;
+    std::set<DeviceImageKeys::Key> unservedKeys;
+    for (const auto& [id, tracked] : tables) {
+        const bool served = std::ranges::find(serving, id) != serving.end();
+        if (!served && serving.empty() && tracked.lastUsed < serial) continue;
+        for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
+            for (const auto& candidate : recordKeys(tracked, record)) {
+                if (served) protectedKeys.insert(candidate);
+                else if (!serving.empty()) unservedKeys.insert(candidate);
+                if (tracked.lastUsed >= serial) batchKeys.insert(candidate);
+            }
+        }
     }
-    while (!serving.empty() && evictUnserved(recorder, wanted)) {
-        ++totals.servingEvictions;
-        if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+
+    using Candidate = std::pair<std::uint64_t, DeviceImageKeys::Key>;
+    std::array<std::vector<Candidate>, 2> candidates;
+    for (const auto& [candidate, entry] : entries) {
+        if (protectedKeys.contains(candidate) || retiring.contains(candidate)) continue;
+        if (entry.lastUsed < serial && !batchKeys.contains(candidate)) candidates[0].emplace_back(entry.lastUsed, candidate);
+        else if (unservedKeys.contains(candidate)) candidates[1].emplace_back(entry.lastUsed, candidate);
+    }
+
+    const auto wanted = std::max<std::size_t>(1u, entries.size() / 4u);
+    std::set<DeviceImageKeys::Key> victims;
+    for (std::size_t phase = 0; phase < candidates.size(); ++phase) {
+        auto& order = candidates[phase];
+        std::sort(order.begin(), order.end());
+        for (std::size_t offset = 0; offset < order.size(); offset += wanted) {
+            const auto end = std::min(order.size(), offset + wanted);
+            for (auto index = offset; index < end; ++index) victims.insert(order[index].second);
+            const auto dropped = table.InsertAfterRetiring(key, makeValue, [&](const auto& resident) { return victims.contains(resident); });
+            if (dropped == 0u) continue;
+            Require(dropped == victims.size(), "the texture service selected an absent bindless victim");
+            if (phase != 0u) ++totals.servingEvictions;
+            totals.evicted += dropped;
+            for (const auto& victim : victims) retireEntry(victim, recorder);
+            ++evictionEpoch;
+            return;
+        }
     }
     const auto counts = table.Totals();
     throw BindlessKeyTableFull("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and " + (serving.empty() ? std::string("every entry is used by the batch being recorded") : std::string("no entry outside the tables being served and the keys found through misses can be retired")));
@@ -572,24 +606,20 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     decltype(perUseKeys) stagedPerUse;
     if (resolution.perUse) stagedPerUse.insert(key);
     auto value = resolution.value;
-    value.slot = acquireImage(resolution.view, resolution.layout, recorder);
-    try {
-        value.samplerSlot = acquireSampler(resolution.sampler, recorder);
-    } catch (...) {
-        auto partial = resolution;
-        partial.sampler = VK_NULL_HANDLE;
-        partial.owner.reset();
-        releaseResolution(partial, recorder);
-        throw;
-    }
-    try {
-        insertValue(key, value, recorder);
-    } catch (...) {
-        auto partial = resolution;
-        partial.owner.reset();
-        releaseResolution(partial, recorder);
-        throw;
-    }
+    insertValue(key, [&] {
+        value.slot = acquireImage(resolution.view, resolution.layout, recorder);
+        try {
+            value.samplerSlot = acquireSampler(resolution.sampler, recorder);
+        } catch (...) {
+            auto partial = resolution;
+            partial.sampler = VK_NULL_HANDLE;
+            partial.owner.reset();
+            releaseResolution(partial, recorder);
+            discard(resolution, recorder);
+            throw;
+        }
+        return value;
+    }, recorder);
     for (const auto& backing : resolution.backings) {
         if (backing.allocation == nullptr || backing.bytes == 0u) continue;
         auto found = backings.find(backing.allocation);
@@ -708,7 +738,8 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         throw;
     }
     try {
-        insertValue(key, value, recorder);
+        const auto inserted = table.Insert(key, value);
+        Require(inserted == DeviceImageKeys::Insertion::Updated, "the texture service replaced an absent bindless key");
     } catch (...) {
         if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
         auto partial = fresh;
@@ -1092,10 +1123,10 @@ std::uint64_t TextureService::currentBudget() {
     return budgetBytes;
 }
 
-bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::span<const std::uint64_t> kept) {
+void TextureService::evictIdle(Recorder& recorder, std::uint64_t idleBefore, std::uint64_t targetBytes) {
     std::set<DeviceImageKeys::Key> protectedKeys;
     for (const auto& [id, tracked] : tables) {
-        if (tracked.lastUsed < idleBefore && std::find(kept.begin(), kept.end(), id) == kept.end()) continue;
+        if (tracked.lastUsed < idleBefore) continue;
         for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
             for (const auto& key : recordKeys(tracked, record)) protectedKeys.insert(key);
         }
@@ -1110,40 +1141,20 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     std::map<const void*, std::uint32_t> dropping;
     std::set<DeviceImageKeys::Key> staged;
     for (const auto& [used, key] : idle) {
-        if (targetBytes != 0 ? projected <= targetBytes : staged.size() >= wanted) break;
+        if (targetBytes == 0u || projected <= targetBytes) break;
         staged.insert(key);
         for (const auto& backing : entries.at(key).resolution.backings) {
             const auto found = backings.find(backing.allocation);
             if (found != backings.end() && ++dropping[backing.allocation] == found->second.references) projected -= found->second.bytes;
         }
     }
-    if (staged.empty()) return false;
-    commitEviction(staged, recorder);
-    return true;
+    if (!staged.empty()) commitEviction(staged, recorder);
+    else retireNow(recorder);
 }
 
-bool TextureService::evictUnserved(Recorder& recorder, std::size_t wanted) {
-    std::set<DeviceImageKeys::Key> kept;
-    std::set<DeviceImageKeys::Key> named;
-    for (const auto& [id, tracked] : tables) {
-        auto& into = std::find(serving.begin(), serving.end(), id) != serving.end() ? kept : named;
-        for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
-            for (const auto& key : recordKeys(tracked, record)) into.insert(key);
-        }
-    }
-    std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> order;
-    for (const auto& key : named) {
-        const auto found = entries.find(key);
-        if (found == entries.end() || kept.contains(key) || retiring.contains(key)) continue;
-        order.emplace_back(found->second.lastUsed, key);
-    }
-    if (order.empty()) return false;
-    std::sort(order.begin(), order.end());
-    if (order.size() > wanted) order.resize(wanted);
-    std::set<DeviceImageKeys::Key> staged;
-    for (const auto& [used, key] : order) staged.insert(key);
-    commitEviction(staged, recorder);
-    return true;
+void TextureService::retireEntry(const DeviceImageKeys::Key& key, Recorder& recorder) {
+    releaseResolution(take(key), recorder);
+    ++totals.retired;
 }
 
 void TextureService::commitEviction(std::set<DeviceImageKeys::Key>& staged, Recorder& recorder) {
@@ -1175,8 +1186,7 @@ void TextureService::retireNow(Recorder& recorder) {
     static_cast<void>(dropped);
     for (const auto& key : retiring) {
         if (!entries.contains(key)) continue;
-        releaseResolution(take(key), recorder);
-        ++totals.retired;
+        retireEntry(key, recorder);
     }
     retiring.clear();
     ++evictionEpoch;
@@ -1391,7 +1401,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     const auto idleBefore = open > options.idleSubmits ? open - options.idleSubmits : 0u;
     const auto budget = currentBudget();
     if (budget != 0 && pinnedBytes > budget) {
-        if (idleBefore != 0) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
+        if (idleBefore != 0) evictIdle(recorder, idleBefore, budget / 4u * 3u);
     }
     if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;
