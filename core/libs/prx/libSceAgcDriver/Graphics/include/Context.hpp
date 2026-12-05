@@ -25,6 +25,7 @@
 namespace AgcDriver::Graphics {
 
 
+class Buffer;
 class TextureDetiler;
 class GpuColorTransfer;
 class BufferPool;
@@ -226,6 +227,7 @@ struct Context {
     mutable std::shared_ptr<BufferPool> bufferPool;
     TextureCache* textureCache = nullptr;
     VkPipelineCache pipelineCache = VK_NULL_HANDLE;
+    bool persistPipelineJournal = true;
     bool depthClamp = false;
     VkDeviceSize hostImportAlignment = 0;
     mutable std::vector<std::pair<std::pair<VkFormat, std::uint32_t>, bool>> stencilShadowCopyProbes;
@@ -329,6 +331,7 @@ struct Context {
     bool nullDescriptors = false;
     bool bufferInt64Atomics = false;
     VkDeviceAddress atomicLockTable = 0;
+    Buffer* shaderSampleCounter = nullptr;
     const PlaceholderImages* placeholderImages = nullptr;
     bool viewportIndexLayer = false;
     bool demoteToHelperInvocation = false;
