@@ -413,6 +413,7 @@ endforeach()
 set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Unimplemented.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/CompileMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ComputePipelineCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayBuffer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayFormat.cpp
@@ -428,6 +429,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchLookup.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/DispatchTiming.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/IndirectDispatch.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/SkippedDispatchPrebuild.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Dispatch/VariantValidation.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/Draw.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Driver/Draw/DrawProgramTrace.cpp
@@ -512,6 +514,7 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineLibrary.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderRequestJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Resources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/CommandCheckpoints.cpp
@@ -1180,6 +1183,45 @@ target_include_directories(agc_compute_pipeline_replay PRIVATE
 target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
+
+add_executable(agc_shader_precompile EXCLUDE_FROM_ALL tools/ShaderPrecompile.cpp)
+target_include_directories(agc_shader_precompile PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_shader_precompile PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_shader_precompile PROPERTIES CXX_EXTENSIONS OFF)
+if(MINGW)
+    target_link_options(agc_shader_precompile PRIVATE -municode)
+    add_custom_command(TARGET agc_shader_precompile POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${replayCompilerDirectory}/libgcc_s_seh-1.dll"
+            "${replayCompilerDirectory}/libstdc++-6.dll"
+            "${replayCompilerDirectory}/libwinpthread-1.dll"
+            "$<TARGET_FILE_DIR:agc_shader_precompile>"
+            VERBATIM
+    )
+endif()
+configure_windows_unwind(agc_shader_precompile)
+
+add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL tools/PipelineWarm.cpp)
+target_include_directories(agc_pipeline_warm PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_warm PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_warm PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_warm)
+if(WIN32)
+    target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
+endif()
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "SkippedDispatchPrebuild" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    add_dependencies(agc_driver_skipped_dispatch_prebuild_tests agc_pipeline_warm)
+endif()
 
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
