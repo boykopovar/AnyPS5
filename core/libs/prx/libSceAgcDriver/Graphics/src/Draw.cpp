@@ -4251,6 +4251,13 @@ const char* targetObligation(const Context& context, const State& state, std::sp
     return repeatedDepth ? DepthTargetObligation(context, *state.depth, state.depthWrite) : nullptr;
 }
 
+void recordSelectedPipelineInput(const Context& context, const State& state, const VertexInputLayout& vertexInput,
+                                 const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
+    if (!PipelineInputsEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
+    const auto recipe = MakeGraphicsPipelineRecipe(state, vertexInput, layouts, shaders, attachmentLayout);
+    RecordGraphicsPipelineInputs(context, state, shaders, recipe);
+}
+
 bool prepareDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, PreparedDraw& prepared) {
     auto*& recipeOut = prepared.recipeOut;
     auto& stencilReferences = prepared.stencilReferences;
@@ -4750,18 +4757,19 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         const auto built = resources->SetLayouts();
         Require(described.layouts.main == built.main && described.layouts.fragment == built.fragment && described.layouts.split == built.split && std::ranges::equal(described.mainKey, built.mainKey) && std::ranges::equal(described.fragmentKey, built.fragmentKey), "set layouts described from the shaders differ from the draw's");
     }
+    const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     auto& stencilReplay = prepared.stencilReplay;
     for (const auto reference : stencilReferences) {
         auto selected = pipelineState;
         selected.stencilReplayReference = reference;
         selected.stencilFront.reference = reference;
         selected.stencilBack.reference = reference;
-        auto selectedPipeline = stencilReplay.empty() ? CachedPipeline(context, selected, inputs.VertexLayout(), *resources, shaders, lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) : stencilReplay.front().second;
+        auto selectedPipeline = stencilReplay.empty() ? CachedPipeline(context, selected, inputs.VertexLayout(), *resources, shaders, attachmentLayout) : stencilReplay.front().second;
         Require(!selectedPipeline->SplitsFaces() && !selectedPipeline->SplitsSecondChannel(), "stencil replay refuses pipeline face or channel splits");
+        if (stencilReplay.empty()) recordSelectedPipelineInput(context, selected, inputs.VertexLayout(), resources->SetLayouts(), shaders, attachmentLayout);
         stencilReplay.emplace_back(reference, std::move(selectedPipeline));
     }
     auto& pipeline = prepared.pipeline;
-    const auto attachmentLayout = lean ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
     if (!stencilReplay.empty()) {
         pipeline = stencilReplay.front().second;
     } else {
@@ -4782,10 +4790,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             }
         }
         if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);
-        if (PipelineInputsEnabled() && !PipelineJournalReplaying() && pipelineState.tessellationCapture == nullptr) {
-            const auto recipe = MakeGraphicsPipelineRecipe(pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout);
-            RecordGraphicsPipelineInputs(context, pipelineState, shaders, recipe);
-        }
+        recordSelectedPipelineInput(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout);
         if (memoized) rememberShape(context, prepared.shape, targets, repeated ? nullptr : &pipeline, storeHash, inputs.VertexLayout(), layouts, shaders, attachmentLayout, inputs.fragmentOutputs);
     }
     // Resident targets' views are stable while their storage image lives, so the framebuffer is
@@ -5377,7 +5382,9 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
                         prepared.masked->color = window.color;
                     }
                     const auto& pipelineState = prepared.masked.has_value() ? *prepared.masked : window;
-                    prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), prepared.resolved.resources->SetLayouts(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+                    const auto layouts = prepared.resolved.resources->SetLayouts();
+                    prepared.pipeline = CachedPipeline(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL);
+                    recordSelectedPipelineInput(context, pipelineState, prepared.inputs.VertexLayout(), layouts, shaders, VK_IMAGE_LAYOUT_GENERAL);
                     prepared.framebuffer = prepared.pipeline->AcquireFramebuffer(prepared.targetViews, prepared.framebufferOwners, window.renderExtent, window.renderLayers);
                     recordPreparedDraw(context, window, draw, shaders, prepared);
                     base += window.renderLayers;
