@@ -2049,6 +2049,28 @@ void AsyncOptionalArguments(int ssl) {
     Require(server.Negotiated(), "async optional h2 ALPN");
 }
 
+struct StageCounter {
+    std::atomic<int> waits{0};
+    std::atomic<int> retires{0};
+    StageCounter() {
+        GuestSceHttp2Test::SetAsyncStageHookForTests_nid_no_patch([](void* data, GuestSceHttp2Test::AsyncStage stage) {
+            auto& counter = *static_cast<StageCounter*>(data);
+            (stage == GuestSceHttp2Test::AsyncStage::Wait ? counter.waits : counter.retires).fetch_add(1, std::memory_order_acq_rel);
+        }, this);
+    }
+    ~StageCounter() { GuestSceHttp2Test::SetAsyncStageHookForTests_nid_no_patch(nullptr, nullptr); }
+    StageCounter(const StageCounter&) = delete;
+    StageCounter& operator=(const StageCounter&) = delete;
+};
+
+void AwaitCount(const std::atomic<int>& count, int target, const char* message) {
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (count.load(std::memory_order_acquire) < target) {
+        Require(std::chrono::steady_clock::now() < deadline, message);
+        std::this_thread::yield();
+    }
+}
+
 void AsyncBlockingWait(int ssl) {
     std::fprintf(stderr, "HTTP2 async blocking wait scenario\n");
     Server server(Mode::StallResponse, "/another", 302, "localhost");
@@ -2062,22 +2084,20 @@ void AsyncBlockingWait(int ssl) {
     Require(sceHttp2WaitAsync(client.request, &polled, &zeroTimeout, nullptr) == static_cast<int>(0x817B1079), "zero wait reports the pending timeout");
     Require(zeroTimeout == 0, "zero wait leaves the timeout at zero");
     Require(polled.req_id == -1, "zero wait leaves the result untouched");
-    std::thread release([&] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
-        server.Release();
-    });
     uint32_t shortTimeout = 1;
     Http2AsyncResult early{};
     const auto expired = std::chrono::steady_clock::now();
     Require(sceHttp2WaitAsync(client.request, &early, &shortTimeout, nullptr) == static_cast<int>(0x817B1079), "expired wait reports the timeout");
     Require(std::chrono::steady_clock::now() - expired < std::chrono::milliseconds(200), "expired wait returned late");
     Require(shortTimeout == 0, "expired wait clears the timeout");
-    const auto started = std::chrono::steady_clock::now();
+    StageCounter stages;
+    std::thread release([&] {
+        AwaitCount(stages.waits, 1, "null timeout wait blocked");
+        server.Release();
+    });
     Http2AsyncResult result{};
     Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "null timeout waits for the completion");
-    const auto elapsed = std::chrono::steady_clock::now() - started;
     release.join();
-    Require(elapsed >= std::chrono::milliseconds(200), "null timeout returned before the completion");
     Require(result.req_id == client.request && result.result == 0 && result.event_type == 0, "async blocking result");
     zeroTimeout = 0;
     polled = {};
@@ -2124,17 +2144,15 @@ void AsyncDelete(int ssl, bool waiter) {
     server.WaitStage(2);
     int waitResult = -1;
     Http2AsyncResult completed{};
-    std::atomic<bool> entered{false};
+    StageCounter stages;
     std::thread waiting;
     if (waiter) {
         waiting = std::thread([&] {
-            entered.store(true);
             uint32_t timeout = 4000000;
             waitResult = sceHttp2WaitAsync(client.request, &completed, &timeout, nullptr);
             Require(timeout != 0, "delete completion keeps the remaining timeout");
         });
-        while (!entered.load()) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        AwaitCount(stages.waits, 1, "delete waiter blocked");
     }
     Require(sceHttp2DeleteRequest(client.request) == 0, "delete in-flight async request");
     if (waiter) {
@@ -2162,15 +2180,13 @@ void AsyncDeleteRead(int ssl) {
     server.WaitStage(2);
     std::array<char, 64> buffer{};
     Require(sceHttp2ReadDataAsync(client.request, buffer.data(), buffer.size(), &queue.option, nullptr) == 0, "async read delete read submission");
-    std::atomic<bool> entered{false};
+    StageCounter stages;
     int waitResult = -1;
     Http2AsyncResult completed{};
     std::thread waiting([&] {
-        entered.store(true);
         waitResult = sceHttp2WaitAsync(client.request, &completed, nullptr, nullptr);
     });
-    while (!entered.load()) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    AwaitCount(stages.waits, 1, "read delete waiter blocked");
     Require(sceHttp2DeleteRequest(client.request) == 0, "delete in-flight async read");
     waiting.join();
     Require(waitResult == 0, "deleted async read wait returns a completion");
@@ -2192,12 +2208,18 @@ void AsyncReceiveDeadlineIgnoresOverall(int ssl) {
     Require(sceHttp2SetTimeOut(client.request, 500000) == 0, "shortened overall timeout option");
     Require(sceHttp2SetRecvTimeOut(client.request, 1000000) == 0, "receive timeout option");
     AsyncQueue queue(client.request);
+    std::atomic<std::chrono::steady_clock::rep> published{0};
+    GuestSceHttp2Test::SetAsyncPublishHookForTests_nid_no_patch([](void* data) {
+        static_cast<std::atomic<std::chrono::steady_clock::rep>*>(data)->store(
+            std::chrono::steady_clock::now().time_since_epoch().count(), std::memory_order_release);
+    }, &published);
+    const auto started = std::chrono::steady_clock::now();
     Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "receive deadline submission");
     server.WaitStage(2);
     Http2AsyncResult result{};
-    const auto started = std::chrono::steady_clock::now();
     Require(sceHttp2WaitAsync(client.request, &result, nullptr, nullptr) == 0, "receive deadline completion");
-    const auto elapsed = std::chrono::steady_clock::now() - started;
+    GuestSceHttp2Test::SetAsyncPublishHookForTests_nid_no_patch(nullptr, nullptr);
+    const auto elapsed = std::chrono::steady_clock::duration(published.load(std::memory_order_acquire)) - started.time_since_epoch();
     Require(elapsed >= std::chrono::milliseconds(800), "receive deadline kept the receive timeout");
     Require(result.req_id == client.request && result.result == static_cast<int>(0x817b1222) && result.event_type == 0, "receive deadline result");
     queue.ExpectEvent();
@@ -2215,18 +2237,16 @@ void AsyncTwoWaiters(int ssl) {
     Require(sceHttp2SendRequestAsync(client.request, nullptr, 0, &queue.option, nullptr) == 0, "two-waiter submission");
     server.WaitStage(2);
     std::atomic<int> successes{0};
-    std::atomic<int> entered{0};
+    StageCounter stages;
     int codes[2] = {-1, -1};
     const auto consume = [&](int index) {
         Http2AsyncResult result{};
-        entered.fetch_add(1);
         codes[index] = sceHttp2WaitAsync(client.request, &result, nullptr, nullptr);
         if (codes[index] == 0) successes.fetch_add(1);
     };
     std::thread first(consume, 0);
     std::thread second(consume, 1);
-    while (entered.load() != 2) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    AwaitCount(stages.waits, 2, "both waiters blocked");
     server.Release();
     while (successes.load() == 0) std::this_thread::yield();
     Require(sceHttp2DeleteRequest(client.request) == 0, "delete after last completion");
@@ -2260,6 +2280,15 @@ void AsyncFailure(int ssl) {
     client.Create("https://localhost/", "POST", 0);
     AsyncQueue queue(client.request);
     const char body = 'x';
+    auto* unreadable = GuestTestPages(false);
+    Require(Throws([&] { sceHttp2SendRequestAsync(client.request, &body, 1, reinterpret_cast<Http2AsyncOption*>(unreadable), nullptr); }), "unreadable async option");
+    Require(Throws([&] { sceHttp2SendRequestAsync(client.request, unreadable, 1, &queue.option, nullptr); }), "unreadable async body");
+    std::array<char, 4> readBuffer{};
+    Require(Throws([&] { sceHttp2ReadDataAsync(client.request, readBuffer.data(), readBuffer.size(), unreadable, nullptr); }), "unreadable async read option");
+    queue.ExpectNoEvent();
+    uint32_t idle = 0;
+    Http2AsyncResult idleResult{};
+    Require(sceHttp2WaitAsync(client.request, &idleResult, &idle, nullptr) == static_cast<int>(0x817B1065), "rejected submissions stay unregistered");
     Require(sceHttp2SendRequestAsync(client.request, &body, 1, &queue.option, nullptr) == 0, "async failure submission");
     queue.ExpectEvent();
     Http2AsyncResult result{};
@@ -2291,16 +2320,15 @@ void AsyncDeletePublished(int ssl, bool parent) {
         Require(std::chrono::steady_clock::now() < deadline, "async publication entered");
         std::this_thread::yield();
     }
-    std::atomic<bool> started{false};
+    StageCounter stages;
     std::atomic<bool> deleted{false};
     int deleteResult = -1;
     std::thread deleter([&] {
-        started.store(true, std::memory_order_release);
         deleteResult = parent ? sceHttp2DeleteTemplate(tmpl) : sceHttp2DeleteRequest(request);
         deleted.store(true, std::memory_order_release);
     });
-    while (!started.load(std::memory_order_acquire)) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    AwaitCount(stages.retires, 1, "deletion reached retirement");
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
     Require(!deleted.load(std::memory_order_acquire), "deletion waits for event delivery");
     gate.release.store(true, std::memory_order_release);
     deleter.join();

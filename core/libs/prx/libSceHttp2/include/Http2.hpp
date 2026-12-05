@@ -32,6 +32,9 @@ using Http2AuthInfoCallback = int (APS5_VABI*)(int request, int authType, const 
 namespace GuestSceHttp2Test {
 using AsyncPublishHook = void (*)(void*);
 void SetAsyncPublishHookForTests_nid_no_patch(AsyncPublishHook hook, void* data) noexcept;
+enum class AsyncStage { Wait, Retire };
+using AsyncStageHook = void (*)(void*, AsyncStage);
+void SetAsyncStageHookForTests_nid_no_patch(AsyncStageHook hook, void* data) noexcept;
 }
 
 extern "C" {

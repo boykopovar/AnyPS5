@@ -13,7 +13,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
-#include <deque>
+#include <list>
 #include <exception>
 #include <mutex>
 #include <memory>
@@ -48,7 +48,7 @@ struct Http2AsyncCompletion {
 struct Http2AsyncState {
     std::mutex mutex;
     std::condition_variable changed;
-    std::deque<Http2AsyncCompletion> pending;
+    std::list<Http2AsyncCompletion> pending;
     std::size_t inFlight[2] = {0, 0};
     std::size_t aborted[2] = {0, 0};
     std::size_t InFlight() const { return inFlight[0] + inFlight[1]; }
@@ -76,19 +76,28 @@ static std::mutex g_handlesMutex;
 static std::unordered_map<int, Http2Handle> g_handles;
 static std::atomic<GuestSceHttp2Test::AsyncPublishHook> g_asyncPublishHook{nullptr};
 static std::atomic<void*> g_asyncPublishHookData{nullptr};
+static std::atomic<GuestSceHttp2Test::AsyncStageHook> g_asyncStageHook{nullptr};
+static std::atomic<void*> g_asyncStageHookData{nullptr};
+
+static void ReachAsyncStage(GuestSceHttp2Test::AsyncStage stage) {
+    if (const auto hook = g_asyncStageHook.load(std::memory_order_acquire)) {
+        hook(g_asyncStageHookData.load(std::memory_order_acquire), stage);
+    }
+}
 
 static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state, const char* function, int req_id,
-    const Http2AsyncOption* option, int event_type, int result, std::exception_ptr failure) {
+    const Http2AsyncOption* option, int event_type, int result, std::exception_ptr failure,
+    std::list<Http2AsyncCompletion>& slot) {
     std::lock_guard lock(state->mutex);
     const auto index = static_cast<std::size_t>(event_type);
     if (index < 2 && state->inFlight[index] != 0) --state->inFlight[index];
     if (state->deleted || state->retired) return;
-    Http2AsyncCompletion completion{};
+    auto& completion = slot.front();
     completion.result.event_type = event_type;
     completion.result.req_id = req_id;
     completion.result.result = result;
     completion.failure = std::move(failure);
-    state->pending.push_back(std::move(completion));
+    state->pending.splice(state->pending.end(), slot);
     if (const auto hook = g_asyncPublishHook.load(std::memory_order_acquire)) {
         hook(g_asyncPublishHookData.load(std::memory_order_acquire));
     }
@@ -104,6 +113,7 @@ static void CompleteAsync(const std::shared_ptr<Http2AsyncState>& state, const c
 }
 
 static void RetireAsync(const std::shared_ptr<Http2AsyncState>& state) {
+    ReachAsyncStage(GuestSceHttp2Test::AsyncStage::Retire);
     {
         std::lock_guard lock(state->mutex);
         state->retired = true;
@@ -114,10 +124,30 @@ static void RetireAsync(const std::shared_ptr<Http2AsyncState>& state) {
 }
 
 static void DropAsync(const std::shared_ptr<Http2AsyncState>& state) {
+    ReachAsyncStage(GuestSceHttp2Test::AsyncStage::Retire);
     std::lock_guard lock(state->mutex);
     state->deleted = true;
     state->aborted[0] = state->inFlight[0];
     state->aborted[1] = state->inFlight[1];
+}
+
+static std::optional<Http2AsyncOption> CopyAsyncOption(const void* option, const char* function) {
+    if (!option) return std::nullopt;
+    Http2AsyncOption copy{};
+    if (!Http2Guest::CopyIn(&copy, option, sizeof(copy))) NotImplemented_nid_no_patch(function);
+    return copy;
+}
+
+static bool RegisterAsync(const std::shared_ptr<Http2AsyncState>& state, std::size_t kind) {
+    std::lock_guard lock(state->mutex);
+    if (state->deleted || state->retired) return false;
+    ++state->inFlight[kind];
+    return true;
+}
+
+static void UnregisterAsync(const std::shared_ptr<Http2AsyncState>& state, std::size_t kind) {
+    std::lock_guard lock(state->mutex);
+    if (state->inFlight[kind] != 0) --state->inFlight[kind];
 }
 
 static void AbortAsync(const std::shared_ptr<Http2AsyncState>& state, int req_id) {
@@ -142,6 +172,11 @@ namespace GuestSceHttp2Test {
 void SetAsyncPublishHookForTests_nid_no_patch(AsyncPublishHook hook, void* data) noexcept {
     g_asyncPublishHookData.store(data, std::memory_order_release);
     g_asyncPublishHook.store(hook, std::memory_order_release);
+}
+
+void SetAsyncStageHookForTests_nid_no_patch(AsyncStageHook hook, void* data) noexcept {
+    g_asyncStageHookData.store(data, std::memory_order_release);
+    g_asyncStageHook.store(hook, std::memory_order_release);
 }
 }
 
@@ -362,22 +397,24 @@ int APS5_VABI sceHttp2ReadDataAsync(int req_id, void* data, size_t size, void* k
     std::shared_ptr<Http2AsyncState> state;
     const auto request = Transport(req_id, false, &state);
     if (!request) return ERROR_INVALID_ID;
-    const std::optional<Http2AsyncOption> async = kqueue_option
-        ? std::optional<Http2AsyncOption>(*static_cast<const Http2AsyncOption*>(kqueue_option)) : std::nullopt;
-    {
-        std::lock_guard lock(state->mutex);
-        if (!state->deleted && !state->retired) ++state->inFlight[1];
+    const auto async = CopyAsyncOption(kqueue_option, __func__);
+    std::list<Http2AsyncCompletion> slot(1);
+    if (!RegisterAsync(state, 1)) return ERROR_INVALID_ID;
+    try {
+        std::thread([request, state, async, data, size, req_id, slot = std::move(slot)]() mutable {
+            int result = 0;
+            std::exception_ptr failure;
+            try {
+                result = request->Read(data, size);
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            CompleteAsync(state, "sceHttp2ReadDataAsync", req_id, async ? &*async : nullptr, 1, result, std::move(failure), slot);
+        }).detach();
+    } catch (...) {
+        UnregisterAsync(state, 1);
+        throw;
     }
-    std::thread([request, state, async, data, size, req_id] {
-        int result = 0;
-        std::exception_ptr failure;
-        try {
-            result = request->Read(data, size);
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        CompleteAsync(state, "sceHttp2ReadDataAsync", req_id, async ? &*async : nullptr, 1, result, std::move(failure));
-    }).detach();
     return 0;
 }
 
@@ -389,16 +426,13 @@ int APS5_VABI sceHttp2SendRequest(int req_id, const void* post_data, size_t size
 int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t size, Http2AsyncOption* kqueue_option, void* option) {
     (void)option;
     if (!post_data && size) return ERROR_NULL_POINTER;
-    const std::optional<Http2AsyncOption> async = kqueue_option
-        ? std::optional<Http2AsyncOption>(*kqueue_option) : std::nullopt;
+    const auto async = CopyAsyncOption(kqueue_option, __func__);
     std::shared_ptr<Http2AsyncState> state;
     const auto request = Transport(req_id, true, &state, true);
     if (!request) return ERROR_INVALID_ID;
+    std::list<Http2AsyncCompletion> slot(1);
     if (std::getenv("APS5_NET_DISCONNECTED") != nullptr) {
-        {
-            std::lock_guard lock(state->mutex);
-            if (!state->deleted && !state->retired) ++state->inFlight[0];
-        }
+        if (!RegisterAsync(state, 0)) return ERROR_INVALID_ID;
         int result = 0;
         std::exception_ptr failure;
         try {
@@ -406,25 +440,27 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
         } catch (...) {
             failure = std::current_exception();
         }
-        CompleteAsync(state, __func__, req_id, async ? &*async : nullptr, 0, result, std::move(failure));
+        CompleteAsync(state, __func__, req_id, async ? &*async : nullptr, 0, result, std::move(failure), slot);
         return 0;
     }
-    std::vector<std::uint8_t> body;
-    if (size) body.assign(static_cast<const std::uint8_t*>(post_data), static_cast<const std::uint8_t*>(post_data) + size);
-    {
-        std::lock_guard lock(state->mutex);
-        if (!state->deleted && !state->retired) ++state->inFlight[0];
+    std::vector<std::uint8_t> body(size);
+    if (size && !Http2Guest::CopyIn(body.data(), post_data, size)) NotImplemented_nid_no_patch(__func__);
+    if (!RegisterAsync(state, 0)) return ERROR_INVALID_ID;
+    try {
+        std::thread([request, state, async, body = std::move(body), req_id, slot = std::move(slot)]() mutable {
+            int result = 0;
+            std::exception_ptr failure;
+            try {
+                result = request->Send(body.empty() ? nullptr : body.data(), body.size());
+            } catch (...) {
+                failure = std::current_exception();
+            }
+            CompleteAsync(state, "sceHttp2SendRequestAsync", req_id, async ? &*async : nullptr, 0, result, std::move(failure), slot);
+        }).detach();
+    } catch (...) {
+        UnregisterAsync(state, 0);
+        throw;
     }
-    std::thread([request, state, async, body = std::move(body), req_id]() mutable {
-        int result = 0;
-        std::exception_ptr failure;
-        try {
-            result = request->Send(body.empty() ? nullptr : body.data(), body.size());
-        } catch (...) {
-            failure = std::current_exception();
-        }
-        CompleteAsync(state, "sceHttp2SendRequestAsync", req_id, async ? &*async : nullptr, 0, result, std::move(failure));
-    }).detach();
     return 0;
 }
 
@@ -554,7 +590,7 @@ int APS5_VABI sceHttp2WaitAsync(int req_id, Http2AsyncResult* result, uint32_t* 
     }
     std::unique_lock lock(state->mutex);
     const auto available = [&] { return state->retired || !state->pending.empty(); };
-    if (!available() && state->InFlight() == 0) return ERROR_NOT_CONNECTED;
+    if (!available() && state->InFlight() == 0 && !state->deleted) return ERROR_NOT_CONNECTED;
     std::uint32_t wait = 0;
     if (timeout && !Http2Guest::CopyIn(&wait, timeout, sizeof(wait))) return ERROR_NULL_POINTER;
     if (timeout && wait == 0) {
@@ -562,13 +598,15 @@ int APS5_VABI sceHttp2WaitAsync(int req_id, Http2AsyncResult* result, uint32_t* 
     } else if (timeout) {
         if (!state->retired && state->pending.empty()) {
             const auto deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(wait);
+            ReachAsyncStage(GuestSceHttp2Test::AsyncStage::Wait);
             const bool ready = state->changed.wait_until(lock, deadline, available);
             const auto remaining = std::chrono::duration_cast<std::chrono::microseconds>(deadline - std::chrono::steady_clock::now());
             const std::uint32_t left = remaining.count() > 0 ? static_cast<std::uint32_t>(remaining.count()) : 0;
             if (!Http2Guest::Store(timeout, left)) return ERROR_NULL_POINTER;
             if (!ready) return ERROR_TIMEOUT;
         }
-    } else {
+    } else if (!available()) {
+        ReachAsyncStage(GuestSceHttp2Test::AsyncStage::Wait);
         state->changed.wait(lock, available);
     }
     if (!state->pending.empty()) {
