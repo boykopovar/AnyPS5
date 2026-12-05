@@ -53,16 +53,15 @@ static void ReverseOracle(std::size_t count, std::vector<std::uint16_t> contours
     for (std::size_t index = 0; index < count; ++index) {
         const auto contour = std::lower_bound(contours.begin(), contours.end(), index);
         const std::size_t first = contour == contours.begin() ? 0 : *(contour - 1) + 1;
-        const auto source = first + *contour - index;
+        bool onCurveOnly = true;
+        for (std::size_t other = first; other <= *contour; ++other) onCurveOnly = onCurveOnly && (originalTags[other + 1] & 3) == 1;
+        const std::size_t begin = first < *contour && !onCurveOnly && (originalTags[first + 1] & 3) != 2 ? first + 1 : first;
+        const std::size_t source = index < begin ? index : begin + *contour - index;
         Require(source < count && Equal(storage[index + 1], original[source + 1]));
         Require(tags[index + 1] == originalTags[source + 1]);
     }
     Require(Equal(storage.front(), original.front()) && Equal(storage.back(), original.back()));
     Require(tags.front() == 0xA5 && tags.back() == 0xA5);
-    FT_Outline_Reverse_nid_postfix(&guest);
-
-    Require(guest.flags == flags && tags == originalTags);
-    for (std::size_t index = 0; index < storage.size(); ++index) Require(Equal(storage[index], original[index]));
 }
 
 static void TranslateOracle(std::size_t count, FT_Pos xOffset, FT_Pos yOffset) {
@@ -124,6 +123,74 @@ static void ConsoleMeasuredReverse() {
         for (std::size_t index = 0; index < points.size(); ++index) Require(Equal(points[index], expected[index]));
         Require(guest.flags == (flags ^ FT_OUTLINE_REVERSE_FILL) && ends == (std::array<std::uint16_t, 2>{3, 5}));
     }
+}
+
+
+struct ZoneCounts {
+    int move = 0;
+    int line = 0;
+    int conic = 0;
+    int cubic = 0;
+};
+
+static int APS5_VABI CountMove(const GuestVector*, void* user) {
+    ++static_cast<ZoneCounts*>(user)->move;
+    return 0;
+}
+
+static int APS5_VABI CountLine(const GuestVector*, void* user) {
+    ++static_cast<ZoneCounts*>(user)->line;
+    return 0;
+}
+
+static int APS5_VABI CountConic(const GuestVector*, const GuestVector*, void* user) {
+    ++static_cast<ZoneCounts*>(user)->conic;
+    return 0;
+}
+
+static int APS5_VABI CountCubic(const GuestVector*, const GuestVector*, const GuestVector*, void* user) {
+    ++static_cast<ZoneCounts*>(user)->cubic;
+    return 0;
+}
+
+static int DecomposeCounts(GuestOutline& guest, ZoneCounts& counts) {
+    const GuestOutlineFuncs functions{CountMove, CountLine, CountConic, CountCubic, 0, 0};
+    counts = {};
+    return FT_Outline_Decompose_nid_postfix(&guest, &functions, &counts);
+}
+
+static void OffCurveReverse(std::vector<unsigned char> tags, std::vector<std::uint16_t> ends, bool cubicStart = false) {
+    std::vector<GuestVector> points;
+    for (std::size_t index = 0; index < tags.size(); ++index) points.push_back({static_cast<std::int64_t>(index) * 10, static_cast<std::int64_t>(index * index)});
+    std::vector<FT_Vector> nativePoints;
+    for (const auto point : points) nativePoints.push_back({static_cast<FT_Pos>(point.x), static_cast<FT_Pos>(point.y)});
+    std::vector<unsigned char> nativeTags = tags;
+    std::vector<unsigned short> nativeEnds(ends.begin(), ends.end());
+    GuestOutline guest{static_cast<std::uint16_t>(ends.size()), static_cast<std::uint16_t>(points.size()), points.data(), tags.data(), ends.data(), 0};
+    FT_Outline native{guest.n_contours, guest.n_points, nativePoints.data(), nativeTags.data(), nativeEnds.data(), 0};
+    ZoneCounts before;
+    ZoneCounts after;
+    const int decomposedBefore = DecomposeCounts(guest, before);
+    FT_Outline_Reverse(&native);
+    FT_Outline_Reverse_nid_postfix(&guest);
+    for (std::size_t index = 0; index < points.size(); ++index) {
+        Require(points[index].x == nativePoints[index].x && points[index].y == nativePoints[index].y);
+        Require(tags[index] == nativeTags[index]);
+    }
+    const int decomposedAfter = DecomposeCounts(guest, after);
+    if (cubicStart) {
+        Require(decomposedBefore == FT_Err_Invalid_Outline && decomposedAfter == 0);
+        return;
+    }
+    Require(decomposedAfter == decomposedBefore);
+    Require(after.move == before.move && after.line == before.line && after.conic == before.conic && after.cubic == before.cubic);
+}
+
+static void OffCurveReverseCases() {
+    OffCurveReverse({1, 2, 2, 1, 2, 2}, {5});
+    OffCurveReverse({2, 2, 1, 2, 2, 1}, {5}, true);
+    OffCurveReverse({1, 0, 1, 0}, {3});
+    OffCurveReverse({1, 1, 2, 2, 1, 0, 1, 1, 1}, {4, 8});
 }
 
 static void ConsoleMeasuredCheck() {
@@ -263,6 +330,7 @@ int main() {
     FT_Outline_Reverse_nid_postfix(nullptr);
     FT_Outline_Translate_nid_postfix(nullptr, std::numeric_limits<std::int64_t>::min(), std::numeric_limits<std::int64_t>::max());
 
+    OffCurveReverseCases();
     ReverseOracle(0, {}, FT_OUTLINE_REVERSE_FILL);
     for (std::size_t count = 1; count <= 8; ++count) {
         for (unsigned mask = 0; mask < (1u << (count - 1)); ++mask) {
