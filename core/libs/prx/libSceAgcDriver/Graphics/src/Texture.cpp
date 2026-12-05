@@ -5311,7 +5311,8 @@ void StorageTexture::noteGpuWrite(std::uint32_t first, std::uint32_t count) {
     bool snapshot = starts && guestBytes <= GenerationBaselineBytes && GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes)) && !MultisampleColorTargetOverlaps(descriptor.baseAddress, guestBytes);
     for (std::uint32_t unit = 0; snapshot && unit < trackedLayers; ++unit) snapshot = unitSettled(unit);
     if (snapshot && pendingSnapshot.size() != guestBytes) pendingSnapshot.assign(static_cast<std::size_t>(guestBytes), std::byte{0});
-    const auto stamp = GuestMemory::WriteWatched() ? GuestMemory::TrackerGeneration() : 0u;
+    const auto collected = GuestMemory::WriteWatched() && first < last ? GuestMemory::CollectWrites(layerBegin(first), static_cast<std::size_t>(layerBegin(last - 1) + layerBytes(last - 1) - layerBegin(first))) : 0u;
+    const auto stamp = collected != 0 || !GuestMemory::WriteWatched() ? collected : GuestMemory::TrackerGeneration();
     for (auto layer = first; layer < last; ++layer) {
         const auto begin = layerBegin(layer);
         const auto bytes = static_cast<std::size_t>(layerBytes(layer));
