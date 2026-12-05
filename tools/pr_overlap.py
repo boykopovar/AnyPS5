@@ -434,17 +434,20 @@ def exports(diff, prefix="+"):
 def diff_file_functions(diff):
     found = {}
     path = None
+    in_hunk = False
     for line in diff.split("\n"):
         line = line.removesuffix("\r")
         if line.startswith("diff --git "):
             path = None
-        elif line.startswith(("--- ", "+++ ")):
+            in_hunk = False
+        elif line.startswith(("--- ", "+++ ")) and not in_hunk:
             candidate = unquote_path(line[4:])
             if candidate != "/dev/null":
                 path = candidate[2:] if candidate.startswith(("a/", "b/")) else candidate
         elif line.startswith("@@"):
+            in_hunk = True
             context = HUNK_CONTEXT.match(line)
-            if context is None:
+            if context is None or context.group(1).lstrip().startswith("static_assert"):
                 continue
             name = next((name for name in CALL.findall(context.group(1)) if name not in NOT_A_FUNCTION), None)
             if name is not None:

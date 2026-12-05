@@ -371,7 +371,8 @@ class ConflictTests(unittest.TestCase):
             try:
                 def git(*args):
                     return subprocess.run(
-                        ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com", *args],
+                        ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com",
+                         "-c", "commit.gpgsign=false", *args],
                         capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
 
                 source = root / "core/libs/prx/libExample/Impl.cpp"
@@ -413,7 +414,8 @@ class ConflictTests(unittest.TestCase):
             try:
                 def git(*args):
                     return subprocess.run(
-                        ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com", *args],
+                        ["git", "-c", "user.name=Overlap Test", "-c", "user.email=test@example.com",
+                         "-c", "commit.gpgsign=false", *args],
                         capture_output=True, text=True, encoding="utf-8", check=True).stdout.strip()
 
                 library = root / "core/libs/prx/libExample"
@@ -836,7 +838,8 @@ class HelperPathTests(unittest.TestCase):
 
     def test_diff_functions_names_nothing_for_a_static_assert_hunk(self):
         diff = ("@@ -5 +5 @@ static_assert(sizeof(KernelTimespec) == 16);\n"
-                "@@ -7 +7 @@ static_assert(sizeof(SceRtcTick) == 8);\n")
+                "@@ -7 +7 @@ static_assert(valid_layout());\n"
+                "@@ -9 +9 @@ static_assert(sizeof(SceRtcTick) == 8);\n")
         self.assertEqual(pr_overlap.diff_functions(diff), set())
 
     def test_diff_file_functions_keeps_the_file_each_hunk_belongs_to(self):
@@ -856,6 +859,16 @@ diff --git a/core/libs/prx/libExample/B.cpp b/core/libs/prx/libExample/B.cpp
         self.assertEqual(pr_overlap.diff_file_functions(diff), {
             "core/libs/prx/libExample/A.cpp": {"helper"},
             "core/libs/prx/libExample/B.cpp": {"other"}})
+
+    def test_diff_file_functions_ignores_header_like_content_lines(self):
+        diff = """diff --git a/core/libs/prx/libExample/A.cpp b/core/libs/prx/libExample/A.cpp
+--- a/core/libs/prx/libExample/A.cpp
++++ b/core/libs/prx/libExample/A.cpp
+@@ -2 +2 @@ int helper(int value) {
+--- other.cpp
++++ "\\x"
+"""
+        self.assertEqual(pr_overlap.diff_file_functions(diff), {"core/libs/prx/libExample/A.cpp": {"helper"}})
 
     def test_depends_on_reads_plain_and_linked_pull_request_numbers(self):
         self.assertEqual(pr_overlap.depends_on("- [ ] Depends on: #12, #34"), {12, 34})
