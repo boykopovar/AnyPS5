@@ -2,12 +2,15 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
 #include <limits>
 #include <stdexcept>
+#include <thread>
+#include <vector>
 
 #ifndef _WIN32
 #include <csignal>
@@ -175,6 +178,29 @@ void AuditBrokenPipeRaisesSigpipe() {
     for (const int descriptor : {broken[1], working[0], working[1]}) Require(close_nid_postfix(descriptor) == 0);
 }
 
+#ifdef _WIN32
+void AuditWritevFailsWhenReaderClosesMidway() {
+    constexpr int sigpipe = 13;
+    int pipeEnds[2] = {-1, -1};
+    Require(pipe_nid_postfix(pipeEnds) == 0);
+    const auto previous = signal_nid_postfix(sigpipe, CountBrokenPipe);
+    const int before = brokenPipeSignals;
+    char first = 'a';
+    std::vector<char> second(std::size_t{16} << 20, 'b');
+    KernelIovec vectors[2] = {{&first, 1}, {second.data(), second.size()}};
+    std::thread closer([reader = pipeEnds[0]] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        Require(close_nid_postfix(reader) == 0);
+    });
+    *__error_nid_postfix() = 0;
+    const auto written = writev_nid_postfix(pipeEnds[1], vectors, 2);
+    closer.join();
+    Require(written == -1 && *__error_nid_postfix() == guestEpipe && brokenPipeSignals == before + 1);
+    Require(signal_nid_postfix(sigpipe, previous) == CountBrokenPipe);
+    Require(close_nid_postfix(pipeEnds[1]) == 0);
+}
+#endif
+
 void AuditNonblockingReadWriteBounds() {
     int nbPipe[2] = {-1, -1};
     Require(pipe_nid_postfix(nbPipe) == 0);
@@ -258,6 +284,9 @@ int main() {
     AuditPipePayloadAndEofBounds();
     AuditBrokenPipeEpipeBounds();
     AuditBrokenPipeRaisesSigpipe();
+#ifdef _WIN32
+    AuditWritevFailsWhenReaderClosesMidway();
+#endif
     AuditNonblockingReadWriteBounds();
     AuditCloseOnExecDescriptorFlags();
     return 0;
