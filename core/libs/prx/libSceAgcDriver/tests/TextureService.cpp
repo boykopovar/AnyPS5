@@ -1200,6 +1200,7 @@ void pendingProducerTests(const Device& device) {
     options.worker = false;
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    fixture.resolver->dcc.insert(0u);
     const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
     service.Serve(served, recorder);
     const auto key = fixture.Key(0u);
@@ -1224,6 +1225,17 @@ void pendingProducerTests(const Device& device) {
     const auto recovered = service.Find(key);
     Require(recovered && recovered->fault == 0u && recovered->slot != initial->slot, "present did not refresh the refused key after the producer cleared");
     Require(service.Find(control) == initialControl, "an unrelated heap entry was refreshed with the producer");
+
+    fixture.resolver->producer = fixture.resolver->Surface(0u);
+    fixture.resolver->refuseWhilePending = true;
+    service.Serve({}, recorder);
+    Require(service.Find(key).value().fault != 0u, "an unenumerated per-use refresh did not refuse the producer's image");
+    fixture.resolver->producer.reset();
+    service.Revalidate(recorder);
+    const auto perUseRecovered = service.Find(key);
+    Require(perUseRecovered && perUseRecovered->fault == 0u && perUseRecovered->slot != 0u,
+            "an unenumerated per-use refresh lost the producer retry footprint");
+
     const auto laterKey = fixture.Key(2u);
     fixture.resolver->producer = fixture.resolver->Surface(2u);
     fixture.resolver->refuseWhilePending = true;

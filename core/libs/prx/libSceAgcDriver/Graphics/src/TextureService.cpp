@@ -660,7 +660,16 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         Require(recorder.KeepWithOutstanding(found->second.resolution.samplerOwner), "could not retain an outstanding bindless sampler");
     const auto lastUsed = found->second.lastUsed;
     found->second.lastUsed = recorder.OpenSerial();
-    const bool retryProducer = !refusal.empty() && (producerPending || found->second.retryProducer);
+    bool retryProducer = !refusal.empty() && producerPending;
+    if (!refusal.empty() && !permanent && !retryProducer) {
+        const auto& previous = found->second.resolution;
+        if (previous.bytes != 0u) {
+            const auto serial = resolver->ProducerSerial();
+            BindlessProducerQuery query{&previous, previous.address, previous.address + previous.bytes};
+            resolver->ScanProducers(std::span(&query, 1));
+            retryProducer = query.pending || resolver->ProducerSerial() != serial;
+        }
+    }
     if (!refusal.empty()) {
         fresh = {};
         fresh.value.fault = refuse(key, refusal, permanent && !retryProducer);
