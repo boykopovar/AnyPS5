@@ -115,6 +115,7 @@ struct Audio3dObjectPcm {
     std::vector<std::uint8_t> pcm;
     std::uint32_t format = 0;
     std::uint32_t samples = 0;
+    std::uint64_t seq = 0;
 };
 
 struct Audio3dObject {
@@ -140,6 +141,7 @@ struct Audio3dPort {
     std::uint32_t max_objects = 0;
     std::uint32_t num_beds = 0;
     std::uint32_t next_object_id = 0;
+    std::uint64_t next_pcm_seq = 0;
     float late_reverb_level = 0.0f;
     float downmix_spread_radius = 1.0f;
     std::map<std::uint32_t, Audio3dObject> objects;
@@ -667,6 +669,7 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
             if (missingValue) return AUDIO3D_ERROR_INVALID_PARAMETER;
 
             Audio3dObject updated = objIter->second;
+            std::uint64_t nextPcmSeq = g_port.next_pcm_seq;
             std::size_t pcmIndex = 0;
             for (const Audio3dAttribute& attribute : attributes) {
                 switch (attribute.attribute_id) {
@@ -680,6 +683,7 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
                         if (!copyIn(entry.pcm.data(), pcm.sample_buffer, bytes)) return AUDIO3D_ERROR_INVALID_PARAMETER;
                         entry.format = pcm.format;
                         entry.samples = pcm.num_samples;
+                        entry.seq = ++nextPcmSeq;
                         if (updated.pcm_queue.size() >= g_port.queue_depth) updated.pcm_queue.pop_front();
                         updated.pcm_queue.push_back(std::move(entry));
                     }
@@ -765,6 +769,7 @@ int APS5_VABI sceAudio3dObjectSetAttributes(uint32_t port_id, uint32_t object_id
                 }
             }
             objIter->second = std::move(updated);
+            g_port.next_pcm_seq = nextPcmSeq;
             return 0;
         } catch (const std::bad_alloc&) {
             return AUDIO3D_ERROR_OUT_OF_MEMORY;
@@ -786,6 +791,7 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
         std::vector<AssociatedFrames> associated;
         int handle = 0;
         std::uint32_t frameSamples = 0;
+        std::uint64_t flushPcmSeq = 0;
         {
             std::lock_guard lock(g_mutex);
             if (!PortIsOpen(port_id)) return AUDIO3D_ERROR_INVALID_PORT;
@@ -813,6 +819,7 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
                 mixed.splice(mixed.end(), g_port.mixed);
                 g_port.flushing_mixed = mixed.size();
             }
+            flushPcmSeq = g_port.next_pcm_seq;
         }
         const auto finish = [&](bool completed) {
             std::lock_guard lock(g_mutex);
@@ -823,7 +830,12 @@ int APS5_VABI sceAudio3dPortFlush(uint32_t port_id) {
                 output.port->flushing = 0;
             }
             if (completed) {
-                for (auto& entry : g_port.objects) entry.second.pcm_queue.clear();
+                for (auto& [objId, obj] : g_port.objects) {
+                    (void)objId;
+                    while (!obj.pcm_queue.empty() && obj.pcm_queue.front().seq <= flushPcmSeq) {
+                        obj.pcm_queue.pop_front();
+                    }
+                }
             }
         };
         int submitted = 0;

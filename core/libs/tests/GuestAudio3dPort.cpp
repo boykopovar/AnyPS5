@@ -2,6 +2,7 @@
 #include "prx/libSceAudioOut/include/AudioOut.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
@@ -885,7 +886,7 @@ void CheckPs4Process() {
     Require(sceAudio3dTerminate() == 0, "terminate in a PS4 process");
 }
 
-int RunInTestDirectory(const char* program, bool ps4Process) {
+int RunInTestDirectory(const char* program, const char* mode, bool ps4Process) {
     const auto directory = std::filesystem::temp_directory_path() / ("audio3d-port-test-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(directory);
     if (ps4Process) {
@@ -902,12 +903,13 @@ int RunInTestDirectory(const char* program, bool ps4Process) {
     static_cast<void>(program);
     std::wstring executable(32768, L'\0');
     executable.resize(GetModuleFileNameW(nullptr, executable.data(), static_cast<DWORD>(executable.size())));
+    const std::wstring wideMode(mode, mode + std::strlen(mode));
     const std::wstring command = L"\"cd /d \"" + directory.wstring() + L"\" && \"" + executable
-        + (ps4Process ? L"\" ps4-process\"" : L"\" capture-mix\"");
+        + L"\" " + wideMode + L"\"";
     const int status = _wsystem(command.c_str());
 #else
     const std::string command = "cd \"" + directory.string() + "\" && \"" + std::filesystem::absolute(program).string()
-        + (ps4Process ? "\" ps4-process" : "\" capture-mix");
+        + "\" " + mode;
     const int status = std::system(command.c_str());
 #endif
     std::filesystem::remove_all(directory);
@@ -986,6 +988,67 @@ void CheckObjectSpatializationAndFlush() {
             "the failed reset preserves the queued object PCM in the right channel");
 }
 
+void CheckFlushRetainsConcurrentObjectPcm() {
+    Require(sceAudio3dInitialize(0) == 0, "initialize for concurrent flush");
+    Audio3dOpenParameters parameters = Defaults();
+    parameters.granularity = 0x1800;
+    parameters.queue_depth = 3;
+    std::uint32_t id = 7;
+    Require(Open(parameters, &id) == 0 && id == 0, "open for concurrent flush");
+    std::uint32_t obj = 0;
+    Require(sceAudio3dObjectReserve(0, &obj) == 0 && obj == 1, "reserve object for concurrent flush");
+
+    Require(sceAudio3dPortAdvance(0) == 0, "advance warmup frame");
+    Require(sceAudio3dPortFlush(0) == 0, "flush warmup frame");
+
+    for (std::uint32_t i = 0; i < parameters.queue_depth; ++i) {
+        Require(sceAudio3dPortAdvance(0) == 0, "advance silent frame before concurrent flush");
+    }
+
+    const std::vector<float> preFlushPcm(parameters.granularity, -0.5f);
+    const Audio3dPcm preDesc{1, preFlushPcm.data(), parameters.granularity};
+    const Audio3dAttribute preAttr{1, 0, &preDesc, sizeof(preDesc)};
+    Require(sceAudio3dObjectSetAttributes(0, obj, 1, &preAttr) == 0, "queue pre-flush object pcm");
+
+    std::atomic<bool> flushStarted{false};
+    int flushResult = -1;
+    std::thread flushThread([&] {
+        flushStarted.store(true, std::memory_order_release);
+        flushResult = sceAudio3dPortFlush(0);
+    });
+    while (!flushStarted.load(std::memory_order_acquire)) {
+        std::this_thread::yield();
+    }
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+
+    const std::vector<float> postFlushPcm(parameters.granularity, 0.5f);
+    const Audio3dPcm postDesc{1, postFlushPcm.data(), parameters.granularity};
+    const Audio3dAttribute postAttr{1, 0, &postDesc, sizeof(postDesc)};
+    Require(sceAudio3dObjectSetAttributes(0, obj, 1, &postAttr) == 0, "queue object pcm during flush submission");
+
+    flushThread.join();
+    Require(flushResult == 0, "concurrent flush must succeed");
+
+    Require(sceAudio3dPortAdvance(0) == 0, "advance mixes concurrently queued object pcm");
+    Require(sceAudio3dPortFlush(0) == 0, "flush submits concurrently queued object pcm");
+
+    Require(sceAudio3dObjectUnreserve(0, obj) == 0, "unreserve object after concurrent flush");
+    Require(sceAudio3dPortClose(0) == 0, "close port after concurrent flush");
+    Require(sceAudio3dTerminate() == 0, "terminate after concurrent flush");
+
+    std::ifstream capture("audio3d-flush-race.raw", std::ios::binary);
+    Require(capture.is_open(), "the SDL disk driver captured the concurrent flush output");
+    std::vector<std::int16_t> nonzero;
+    std::int16_t sample = 0;
+    while (capture.read(reinterpret_cast<char*>(&sample), sizeof(sample))) {
+        if (sample != 0) nonzero.push_back(sample);
+    }
+    Require(nonzero.size() == static_cast<std::size_t>(parameters.granularity) * 2,
+            "the capture contains only the post-flush object frame");
+    Require(nonzero.front() > 0,
+            "flush cleared pre-flush object pcm and retained concurrently queued object pcm");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -998,6 +1061,17 @@ int main(int argc, char** argv) {
         setenv("SDL_DISKAUDIOFILE", "audio3d-mix.raw", 1);
 #endif
         CheckObjectSpatializationAndFlush();
+        return 0;
+    }
+    if (argc == 2 && std::string_view(argv[1]) == "capture-flush-race") {
+#ifdef _WIN32
+        _putenv_s("SDL_AUDIODRIVER", "disk");
+        _putenv_s("SDL_DISKAUDIOFILE", "audio3d-flush-race.raw");
+#else
+        setenv("SDL_AUDIODRIVER", "disk", 1);
+        setenv("SDL_DISKAUDIOFILE", "audio3d-flush-race.raw", 1);
+#endif
+        CheckFlushRetainsConcurrentObjectPcm();
         return 0;
     }
 #ifdef _WIN32
@@ -1026,6 +1100,7 @@ int main(int argc, char** argv) {
     CheckBedQueue();
     CheckReportHandlers();
     CheckTerminate();
-    Require(RunInTestDirectory(argv[0], true) == 0, "the PS4 process checks must pass");
-    Require(RunInTestDirectory(argv[0], false) == 0, "the object PCM capture checks must pass");
+    Require(RunInTestDirectory(argv[0], "ps4-process", true) == 0, "the PS4 process checks must pass");
+    Require(RunInTestDirectory(argv[0], "capture-mix", false) == 0, "the object PCM capture checks must pass");
+    Require(RunInTestDirectory(argv[0], "capture-flush-race", false) == 0, "the concurrent flush object PCM checks must pass");
 }
