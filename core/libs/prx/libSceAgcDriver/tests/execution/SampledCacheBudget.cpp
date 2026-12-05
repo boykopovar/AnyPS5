@@ -853,7 +853,7 @@ void digestTests(const Context& context) {
     const auto form = [](bool digests, const char* when) {
         const auto use = TextureCacheUsage();
         const std::string held = std::to_string(use.snapshotEntries) + " entries with " + std::to_string(use.snapshotBytes) + " copied bytes and " + std::to_string(use.digestEntries) + " entries with " + std::to_string(use.digestBytes) + " digest bytes";
-        if (digests) Require(use.sampledEntries == 1 && use.digestEntries == 1 && use.digestBytes == DigestBytes && use.snapshotEntries == 0 && use.snapshotBytes == 0, std::string(when) + ": the snapshot outside the write watch does not keep page digests alone, the cache holds " + held);
+        if (digests) Require(use.sampledEntries == 1 && use.digestEntries == 1 && use.digestBytes == DigestBytes && use.snapshotEntries == 0 && use.snapshotBytes == 0, std::string(when) + ": the snapshot does not keep page digests alone, the cache holds " + held);
         else Require(use.sampledEntries == 1 && use.digestEntries == 0 && use.digestBytes == 0 && use.snapshotEntries == 1 && use.snapshotBytes == SurfaceBytes, std::string(when) + ": the snapshot does not keep its guest bytes alone, the cache holds " + held);
         Require(use.spareEntries == 0 && use.spareBytes == 0, std::string(when) + ": a 256 KiB snapshot left a buffer in the spare pool");
     };
@@ -885,9 +885,8 @@ void digestTests(const Context& context) {
     {
         const WatchedSurface watched(context);
         const auto tracked = Sampled(context, watched.Address());
-        const auto use = TextureCacheUsage();
-        if (tracked->ViewsStorageImage() || AgcDriver::GuestMemory::CollectWrites(watched.Address(), SurfaceBytes) == 0) std::puts("the write-watched surface is viewed through a storage image or its collect is refused: a write-watched snapshot keeping its bytes not tested");
-        else Require(use.digestEntries == 0 && use.snapshotEntries == 1 && use.snapshotBytes == SurfaceBytes, "a write-watched 256 KiB snapshot kept " + std::to_string(use.digestEntries) + " digest entries and " + std::to_string(use.snapshotBytes) + " copied bytes, not its bytes alone");
+        if (tracked->ViewsStorageImage() || AgcDriver::GuestMemory::CollectWrites(watched.Address(), SurfaceBytes) == 0) std::puts("the write-watched surface is viewed through a storage image or its collect is refused: watched snapshot digests not tested");
+        else form(true, "write-watched snapshot");
     }
     RuntimeSwitches::Assign(RuntimeSwitch::NoSnapshotDigest, off);
     ClearCachedTextures(context.device);
