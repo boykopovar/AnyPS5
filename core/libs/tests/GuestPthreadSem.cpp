@@ -1,6 +1,7 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
 #include <cerrno>
@@ -20,6 +21,13 @@
 static constexpr int SCE_OK = 0;
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+static int g_hostWrites = 0;
+
+static void ClobberHostWrite(std::uintptr_t, std::size_t) {
+    ++g_hostWrites;
+    errno = 99;
+}
 
 static void CheckValueLimit() {
     constexpr unsigned int maximum = 0x7fffffffu;
@@ -143,15 +151,24 @@ static void CheckBadPointers() {
     auto* const readOnlySem = static_cast<PthreadSem*>(guard.Writable());
     Require(scePthreadSemInit(readOnlySem, 0, 5, nullptr) == SCE_OK);
     guard.MakeReadOnly();
+    g_hostWrites = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(ClobberHostWrite);
     errno = 42;
     *__error_nid_postfix() = 42;
     Require(scePthreadSemDestroy(readOnlySem) == SCE_KERNEL_ERROR_EFAULT);
+    Require(g_hostWrites > 0);
     Require(errno == 42 && *__error_nid_postfix() == 42);
     Require(scePthreadSemGetvalue(readOnlySem, &value) == SCE_OK && value == 5);
     Require(scePthreadSemPost(readOnlySem) == SCE_OK);
     Require(scePthreadSemGetvalue(readOnlySem, &value) == SCE_OK && value == 6);
     guard.MakeReadWrite();
+    g_hostWrites = 0;
+    errno = 42;
+    *__error_nid_postfix() = 42;
     Require(scePthreadSemDestroy(readOnlySem) == SCE_OK);
+    Require(g_hostWrites > 0);
+    Require(errno == 42 && *__error_nid_postfix() == 42);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(scePthreadSemDestroy(readOnlySem) == SCE_KERNEL_ERROR_EINVAL);
 }
 

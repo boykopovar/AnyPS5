@@ -2,9 +2,11 @@
 #include "../include/Pthread.hpp"
 #include "../include/Cancel.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <memory>
 #include <mutex>
@@ -23,6 +25,11 @@ std::unordered_map<PthreadSemPrivate*, std::shared_ptr<PthreadSemPrivate>> semRe
 PthreadSem destroyedSem() {
     return reinterpret_cast<PthreadSem>(std::uintptr_t{2});
 }
+
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
 
 std::shared_ptr<PthreadSemPrivate> resolveSem(PthreadSem* sem) {
     if (!sem)
@@ -87,14 +94,14 @@ int APS5_VABI scePthreadSemInit(PthreadSem* sem, int flag, unsigned int value, c
 int APS5_VABI scePthreadSemDestroy(PthreadSem* sem) {
     if (!sem)
         return SCE_KERNEL_ERROR_EINVAL;
-    const int savedErrno = errno;
+    const ErrnoGuard errnoGuard;
+    const GuestArena::HostWrite writeGuard(sem, sizeof(*sem));
+    if (!writeGuard.Open())
+        return SCE_KERNEL_ERROR_EFAULT;
     std::unique_lock registryLock(semRegistryMutex);
     PthreadSem current = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&current, sem, sizeof(current)) || !GuestWritable_nid_no_patch(sem, sizeof(*sem))) {
-        errno = savedErrno;
+    if (!GuestCopyIn_nid_no_patch(&current, sem, sizeof(current)) || !GuestWritable_nid_no_patch(sem, sizeof(*sem)))
         return SCE_KERNEL_ERROR_EFAULT;
-    }
-    errno = savedErrno;
     if (current == destroyedSem())
         return SCE_KERNEL_ERROR_EINVAL;
     if (!current)
@@ -104,11 +111,8 @@ int APS5_VABI scePthreadSemDestroy(PthreadSem* sem) {
         return SCE_KERNEL_ERROR_EINVAL;
     const auto owner = it->second;
     const PthreadSem tombstone = destroyedSem();
-    if (!GuestCopyOut_nid_no_patch(sem, &tombstone, sizeof(tombstone))) {
-        errno = savedErrno;
+    if (!GuestCopyOut_nid_no_patch(sem, &tombstone, sizeof(tombstone)))
         return SCE_KERNEL_ERROR_EFAULT;
-    }
-    errno = savedErrno;
     std::lock_guard semLock(owner->_mutex);
     owner->_destroyed = true;
     owner->_cv.NotifyAll();
