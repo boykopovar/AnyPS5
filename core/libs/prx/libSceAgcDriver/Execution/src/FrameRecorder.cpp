@@ -368,9 +368,12 @@ void FrameRecorder::ReportCaptureFailure(std::exception_ptr error) noexcept {
 }
 
 void FrameRecorder::stopAfterFailure(std::exception_ptr error) noexcept {
-    if (state != State::Recording) return;
     try {
-        stop(failureReason(error).c_str());
+        if (state == State::Waiting) {
+            GuestMemory::SetOwnStoreCompare(false);
+            GuestMemory::SetLeftWatchCompare(false);
+        }
+        if (writer != nullptr) stop(failureReason(error).c_str());
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "[frame-capture] %s\n", failure.what());
     } catch (...) {
