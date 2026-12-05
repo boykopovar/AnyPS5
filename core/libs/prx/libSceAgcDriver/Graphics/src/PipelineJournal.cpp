@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
+#include "Optimization/ResourceMaterializer.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -1472,6 +1473,17 @@ private:
         return result;
     }
 
+    bool servesHeap(const ShaderRecompiler::RecompileResult& result) const {
+        if (!result.bindlessHeap) return true;
+        if (context.bindlessTable == nullptr) return false;
+        for (const auto& table : result.bindlessTables) {
+            for (const auto& use : table.uses) {
+                if (ShaderRecompiler::ResourceMaterializer::FindBindlessInterface(use.interfaceId) == nullptr) return false;
+            }
+        }
+        return true;
+    }
+
     struct Held {
         explicit Held(std::uint64_t bytes) : bytes(bytes) {
             auto& counters = replayCounters();
@@ -1499,7 +1511,7 @@ private:
             }
             const Held held(module->second.moduleBytes);
             const auto result = readModule(module->first, module->second);
-            if (result == nullptr) {
+            if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -1531,7 +1543,7 @@ private:
         std::vector<CompiledShader> shaders;
         for (std::size_t index = 0; index < modules.size(); ++index) {
             auto result = readModule(modules[index]->first, modules[index]->second);
-            if (result == nullptr) {
+            if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
