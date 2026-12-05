@@ -2,6 +2,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -43,7 +44,8 @@ struct CodecvtVtable {
     GuestLocale::LibcxxFacetVtable facet;
     int (APS5_VABI* out)(const void*, ConversionState*, const char*, const char*, const char**,
                         char*, char*, char**);
-    std::uintptr_t in;
+    int (APS5_VABI* in)(const void*, ConversionState*, const char*, const char*, const char**,
+                       char*, char*, char**);
     int (APS5_VABI* unshift)(const void*, ConversionState*, char*, char*, char**);
     int (APS5_VABI* encoding)(const void*);
     std::uintptr_t alwaysNoconv;
@@ -78,6 +80,7 @@ struct Filebuf {
 
 static_assert(offsetof(FilebufVtable, overflow) == 0x68);
 static_assert(offsetof(CodecvtVtable, out) == 0x18);
+static_assert(offsetof(CodecvtVtable, in) == 0x20);
 static_assert(offsetof(CodecvtVtable, unshift) == 0x28);
 static_assert(offsetof(CodecvtVtable, encoding) == 0x30);
 static_assert(offsetof(CodecvtVtable, length) == 0x40);
@@ -161,6 +164,67 @@ char* RetainBuffer(const Filebuf& previous, char* storage, std::size_t size) {
         if (auto* internal = check(previous.internal, previous.internalSize)) retained = internal;
     }
     return retained;
+}
+
+BufferArea ReadArea(Filebuf* buffer, const Filebuf& state) {
+    if (state.currentMode & In) return state.get;
+    auto* const begin = state.alwaysNoconv ? state.external : state.internal;
+    auto* const end = Advance(begin, state.alwaysNoconv ? state.externalSize : state.internalSize);
+    const BufferArea empty{begin, end, end};
+    Write(&buffer->put, BufferArea{});
+    Write(&buffer->get, empty);
+    Write(&buffer->currentMode, In);
+    return empty;
+}
+
+int RefillConvertedInput(Filebuf* buffer, const Filebuf& state, BufferArea area,
+                         std::size_t putback, std::size_t capacity, bool unbuffered) {
+    const auto bytes = static_cast<std::size_t>(ByteCount(state.externalWindow.current, state.externalWindow.end));
+    if (putback > capacity) throw std::invalid_argument("libc++ filebuf: invalid input buffer capacity");
+    const auto externalCapacity = state.external == reinterpret_cast<const char*>(buffer->smallBuffer)
+        ? sizeof(state.smallBuffer) : state.externalSize;
+    auto* const externalEnd = Advance(state.external, externalCapacity);
+    if (bytes != 0) {
+        if (reinterpret_cast<std::uintptr_t>(state.externalWindow.current) <
+                reinterpret_cast<std::uintptr_t>(state.external) ||
+            reinterpret_cast<std::uintptr_t>(state.externalWindow.end) >
+                reinterpret_cast<std::uintptr_t>(externalEnd))
+            throw std::invalid_argument("libc++ filebuf: invalid pending input range");
+        memmove_nid_postfix(state.external, state.externalWindow.current, bytes);
+    }
+    auto* const append = Advance(state.external, bytes);
+    Write(&buffer->previousConversion, state.conversion);
+    const auto count = fread_nid_postfix(append, 1, std::min(externalCapacity - bytes, capacity - putback), state.file);
+    auto* const inputEnd = Advance(append, count);
+    Write(&buffer->externalWindow, BufferWindow{state.external, inputEnd});
+    if (count == 0) return EOF;
+    if (!state.codecvt) __cxa_bad_cast_nid_postfix();
+
+    auto* const outputBegin = Advance(area.begin, putback);
+    auto* const outputLimit = Advance(area.begin, capacity);
+    if (!GuestWritable_nid_no_patch(outputBegin, capacity - putback) ||
+        !GuestWritable_nid_no_patch(&buffer->conversion, sizeof(ConversionState)))
+        throw std::invalid_argument("libc++ filebuf: unwritable conversion buffer");
+    const auto in = Callable(Read(Read(&state.codecvt->vtable)).in);
+    const char* next = state.external;
+    char* outputEnd = outputBegin;
+    const int converted = in(state.codecvt, &buffer->conversion, state.external, inputEnd, &next,
+                             outputBegin, outputLimit, &outputEnd);
+    RequireSameFile(buffer, state.file);
+    if (ByteCount(state.external, next) > ByteCount(state.external, inputEnd))
+        throw std::invalid_argument("libc++ filebuf: invalid conversion input range");
+    Write(&buffer->externalWindow, BufferWindow{
+        Advance(state.external, static_cast<std::size_t>(ByteCount(state.external, next))), inputEnd});
+    if (converted == ConversionNoconv) {
+        Write(&buffer->get, BufferArea{state.external, state.external, inputEnd});
+        return Read(reinterpret_cast<const unsigned char*>(state.external));
+    }
+    if (ByteCount(outputBegin, outputEnd) > ByteCount(outputBegin, outputLimit))
+        throw std::invalid_argument("libc++ filebuf: invalid conversion output range");
+    if (outputBegin == outputEnd) return EOF;
+    if (!unbuffered)
+        Write(&buffer->get, BufferArea{area.begin, outputBegin, outputEnd});
+    return Read(reinterpret_cast<const unsigned char*>(outputBegin));
 }
 
 char* ConversionEnd(Filebuf* buffer, const Filebuf& state) {
@@ -333,6 +397,31 @@ int SyncInput(Filebuf* buffer, const Filebuf& state) {
     return 0;
 }
 
+}
+
+extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    const auto state = Read(buffer);
+    if (!state.file) return EOF;
+
+    auto area = ReadArea(buffer, state);
+    if (ByteCount(area.current, area.end) != 0)
+        return Read(reinterpret_cast<const unsigned char*>(area.current));
+    char temporary{};
+    const bool unbuffered = area.current == nullptr;
+    if (unbuffered) area = {&temporary, &temporary + 1, &temporary + 1};
+    const auto size = static_cast<std::size_t>(ByteCount(area.begin, area.end));
+    const auto putback = (state.currentMode & In) && !unbuffered ? std::min<std::size_t>(4, size / 2) : 0;
+    if (putback != 0)
+        memmove_nid_postfix(area.begin, Advance(area.begin, size - putback), putback);
+    if (!state.alwaysNoconv)
+        return RefillConvertedInput(buffer, state, area, putback, unbuffered ? 1 : state.internalSize, unbuffered);
+
+    auto* const next = Advance(area.begin, putback);
+    const auto count = fread_nid_postfix(next, 1, size - putback, state.file);
+    if (count == 0) return EOF;
+    if (!unbuffered) Write(&buffer->get, BufferArea{area.begin, next, Advance(next, count)});
+    return Read(reinterpret_cast<const unsigned char*>(next));
 }
 
 extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* self, int character) {
