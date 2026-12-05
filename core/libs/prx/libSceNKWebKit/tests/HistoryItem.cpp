@@ -534,16 +534,17 @@ static void TestSetDocumentState() {
     c.refCount = 10;
     HistoryItemVectorStorage shrinkSource{one, 1, 1};
     _ZN7WebCore11HistoryItem16setDocumentStateERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&item, &shrinkSource);
-    Require(item.documentState.size == 1 && item.documentState.capacity == 3 && item.documentState.buffer == firstBuffer);
+    Require(item.documentState.size == 1 && item.documentState.capacity == 3 && item.documentState.buffer != nullptr);
     stored = static_cast<const String*>(item.documentState.buffer);
     Require(stored[0].impl == &c);
     Require(a.refCount == 6 && b.refCount == 6 && c.refCount == 10);
 
     _ZN7WebCore11HistoryItem16setDocumentStateERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&item, &source);
-    Require(item.documentState.size == 3 && item.documentState.buffer == firstBuffer);
+    Require(item.documentState.size == 3 && item.documentState.capacity == 3);
     stored = static_cast<const String*>(item.documentState.buffer);
     Require(stored[0].impl == &a && stored[1].impl == &b && stored[2].impl == &c);
     Require(a.refCount == 8 && b.refCount == 8 && c.refCount == 10);
+    firstBuffer = item.documentState.buffer;
 
     _ZN7WebCore11HistoryItem16setDocumentStateERKN3WTF6VectorINS1_6StringELm0ENS1_15CrashOnOverflowELm16ENS1_10FastMallocEEE(&item, &item.documentState);
     Require(item.documentState.size == 3 && item.documentState.buffer == firstBuffer);
@@ -788,8 +789,12 @@ static void TestGuestPointers() {
     HistoryItem* badChildren[1] = {guardItem};
     item.children = {badChildren, 1, 1};
     Require(ThrowsNotImplemented([&] { static_cast<void>(_ZN7WebCore11HistoryItem19childItemWithTargetERKN3WTF6StringE(&item, &empty)); }, "_ZN7WebCore11HistoryItem19childItemWithTargetERKN3WTF6StringE"));
-    item.children = {badChildren, 1, 2};
+    HistoryItem readableChild{};
+    HistoryItem* readableChildren[2] = {&readableChild, &readableChild};
+    item.children = {readableChildren, 1, 2};
     Require(ThrowsNotImplemented([&] { static_cast<void>(_ZN7WebCore11HistoryItem19childItemWithTargetERKN3WTF6StringE(&item, &empty)); }, "_ZN7WebCore11HistoryItem19childItemWithTargetERKN3WTF6StringE"));
+    item.children = {readableChildren, 2, 2};
+    static_cast<void>(_ZN7WebCore11HistoryItem19childItemWithTargetERKN3WTF6StringE(&item, &empty));
     item.children = {};
 
     HistoryItemVectorStorage badSource{pages.Guard(), 1, 1};

@@ -105,6 +105,12 @@ HistoryItem* RequireNonNullHistoryItem(HistoryItem* self) {
     return self;
 }
 
+bool WithinOneHostPage(const void* pointer, std::size_t bytes) {
+    constexpr std::uintptr_t page = 4096u;
+    const auto first = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes != 0 && first / page == (first + bytes - 1u) / page;
+}
+
 struct WritableHistoryItem {
     HistoryItem* item{nullptr};
     GuestArena::HostWrite writeGuard;
@@ -325,53 +331,31 @@ void AssignDocumentState(HistoryItem* self, const HistoryItemVectorStorage* stat
     for (StringImpl* impl : sourceImpls) PlanRetain(impl, function, planned, stringWrites);
     for (StringImpl* impl : targetImpls) PlanRelease(impl, function, planned, stringWrites);
 
-    const bool reallocate = source.size > target.capacity;
-    if (reallocate) {
-        void* const newBuffer = _ZN3WTF10fastMallocEm(static_cast<std::size_t>(source.size) * sizeof(StringImpl*));
+    auto* const header = reinterpret_cast<unsigned char*>(self) + offsetof(HistoryItem, documentState);
+    if (!WithinOneHostPage(header, sizeof(HistoryItemVectorStorage)))
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    void* newBuffer = nullptr;
+    const unsigned newCapacity = std::max(source.size, target.capacity);
+    if (source.size > 0) {
+        newBuffer = _ZN3WTF10fastMallocEm(static_cast<std::size_t>(newCapacity) * sizeof(StringImpl*));
         if (!newBuffer) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
         std::memcpy(newBuffer, sourceImpls.data(), static_cast<std::size_t>(source.size) * sizeof(StringImpl*));
-        std::vector<std::pair<StringImpl*, unsigned>> retained;
-        try {
-            ApplyRetains(sourceImpls, planned, retained, function);
-        } catch (...) {
-            _ZN3WTF8fastFreeEPv(newBuffer);
-            throw;
-        }
-        const HistoryItemVectorStorage updated{newBuffer, source.size, source.size};
-        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(self) + offsetof(HistoryItem, documentState), &updated, sizeof(updated))) {
-            RollbackRetains(retained);
-            _ZN3WTF8fastFreeEPv(newBuffer);
-            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-        }
-        for (StringImpl* impl : targetImpls) NKWebKit::WtfAbi::Release(impl);
-        if (target.buffer) _ZN3WTF8fastFreeEPv(target.buffer);
-        return;
-    }
-
-    const std::size_t writeBytes = static_cast<std::size_t>(source.size) * sizeof(StringImpl*);
-    std::deque<GuestArena::HostWrite> bufferWrite;
-    if (writeBytes > 0) {
-        auto& guard = bufferWrite.emplace_back(target.buffer, writeBytes);
-        if (!guard.Open() || !GuestWritable_nid_no_patch(target.buffer, writeBytes))
-            NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     std::vector<std::pair<StringImpl*, unsigned>> retained;
-    ApplyRetains(sourceImpls, planned, retained, function);
-    if (writeBytes > 0 && !GuestCopyOut_nid_no_patch(target.buffer, sourceImpls.data(), writeBytes)) {
-        RollbackRetains(retained);
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    try {
+        ApplyRetains(sourceImpls, planned, retained, function);
+    } catch (...) {
+        if (newBuffer) _ZN3WTF8fastFreeEPv(newBuffer);
+        throw;
     }
-    const HistoryItemVectorStorage updated{target.buffer, target.capacity, source.size};
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<unsigned char*>(self) + offsetof(HistoryItem, documentState), &updated, sizeof(updated))) {
-        if (target.size > 0) {
-            const std::size_t restoreCount = std::min(target.size, source.size);
-            if (restoreCount > 0)
-                GuestCopyOut_nid_no_patch(target.buffer, targetImpls.data(), static_cast<std::size_t>(restoreCount) * sizeof(StringImpl*));
-        }
+    const HistoryItemVectorStorage updated = newBuffer ? HistoryItemVectorStorage{newBuffer, newCapacity, source.size} : HistoryItemVectorStorage{target.buffer, target.capacity, 0u};
+    if (!GuestCopyOut_nid_no_patch(header, &updated, sizeof(updated))) {
         RollbackRetains(retained);
+        if (newBuffer) _ZN3WTF8fastFreeEPv(newBuffer);
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
     for (StringImpl* impl : targetImpls) NKWebKit::WtfAbi::Release(impl);
+    if (newBuffer && target.buffer) _ZN3WTF8fastFreeEPv(target.buffer);
 }
 
 void AppendChild(HistoryItem* self, HistoryItem** refSlot, const char* function) {
