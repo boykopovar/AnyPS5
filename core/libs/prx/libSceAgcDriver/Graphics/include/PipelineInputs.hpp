@@ -141,6 +141,10 @@ struct PipelineInputsContents {
 };
 
 [[nodiscard]] PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request);
+[[nodiscard]] PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarget& target);
+[[nodiscard]] PipelineInputTarget PipelineInputContextFields(const ShaderRecompiler::GuestContext& context);
+[[nodiscard]] std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, ShaderRecompiler::SpirvTarget& target, bool& gcnGuestShaders);
+[[nodiscard]] std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context);
 [[nodiscard]] PipelineInputId ComputePipelineInputId(const PipelineInputId& request);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputsHeader();
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
