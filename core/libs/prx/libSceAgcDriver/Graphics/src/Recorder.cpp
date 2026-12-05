@@ -3838,7 +3838,7 @@ std::shared_ptr<DeviceBuffer> Recorder::UploadScratchBuffer(UploadScratch kind, 
     ensureOpen();
     auto& scratch = open->uploadScratch[static_cast<std::size_t>(kind)];
     if (scratch == nullptr || scratch->Size() < bytes) {
-        const VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | (kind == UploadScratch::Tiled ? VK_BUFFER_USAGE_TRANSFER_DST_BIT : VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+        constexpr VkBufferUsageFlags usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
         scratch = std::make_shared<DeviceBuffer>(context, bytes, usage);
         Keep(scratch, bytes);
     }
