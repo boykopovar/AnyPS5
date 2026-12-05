@@ -163,7 +163,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode, bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
+          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -238,6 +239,25 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
+    if (probeRecordingQueue) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        auto entered = std::make_shared<std::promise<void>>();
+        auto started = entered->get_future();
+        std::promise<void> release;
+        Require(RunOnPipelineJournalWriter([entered, released = release.get_future().share()](const SetPipelineInputGeneration&) {
+            entered->set_value();
+            released.wait();
+        }, 0), "could not pause the journal writer");
+        started.wait();
+        constexpr std::size_t queueBytes = std::size_t{64} << 20u;
+        constexpr std::size_t reserve = std::size_t{1} << 20u;
+        Require(RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, queueBytes - reserve), "could not reserve the input queue");
+        device.Draw(state, draw, shaders);
+        const bool kept = RunOnPipelineJournalWriter([](const SetPipelineInputGeneration&) {}, reserve);
+        release.set_value();
+        Require(kept, "a repeated draw queued a duplicate graphics recipe");
+    }
 }
 
 void ExpectTexel(AgcDriver::VulkanDevice& device, const Block& block, std::uint16_t texel, const char* what) {
@@ -971,6 +991,32 @@ void ComputeInputIdentityTests() {
         torn.put('x');
     }
     Require(!check().readable, "a torn input store was accepted as complete");
+
+    writeStore(true);
+    {
+        const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+        auto replay = decoded.request;
+        auto large = request;
+        {
+            const std::vector<std::byte> bytes(std::size_t{40} << 20u);
+            const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{replay.shader.codeAddress, bytes}}};
+            replay.context.memory = memory;
+            large.request = ShaderRecompiler::RequestSerializer{}.Serialize(replay);
+        }
+        large.id = Inputs::PipelineRequestInputId(large);
+        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
+        constexpr std::size_t retainedLimit = std::size_t{512} << 20u;
+        for (std::size_t index = 0; index <= retainedLimit / large.request.size(); ++index) {
+            ++large.sourceVersion;
+            const auto encoded = Inputs::EncodePipelineInputRequest(large);
+            out.write(reinterpret_cast<const char*>(encoded.data()), static_cast<std::streamsize>(encoded.size()));
+        }
+        out.close();
+        Require(static_cast<bool>(out), "the expanded input store fixture could not be written");
+    }
+    const auto streamed = check();
+    Require(streamed.readable && streamed.matched == 1, "the checker rejected a recording larger than its decoded request budget");
+
     recipe.pushConstants = pushConstants;
     writeStore(true);
     Require(Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration& setTarget) {
@@ -1230,14 +1276,34 @@ int main(int argc, char** argv) {
             }
             if (graphicsInput) {
                 using namespace AgcDriver::Graphics;
+                const ShaderRecompiler::RecompileResult synthetic{};
+                const std::array<CompiledShader, 4> barycentricStages{{
+                    {ShaderStage::Vertex, &synthetic, 0},
+                    {ShaderStage::TessellationControl, &synthetic, 0},
+                    {ShaderStage::TessellationEvaluation, &synthetic, 0},
+                    {ShaderStage::Fragment, &synthetic, 0},
+                }};
+                State barycentricState{};
+                barycentricState.stages.path = ShaderPath::Vertex;
+                const auto barycentric = MakeGraphicsPipelineRecipe(barycentricState, {}, {}, barycentricStages,
+                    VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+                Require(!barycentric.stages[0].generated && barycentric.stages[1].generated &&
+                        barycentric.stages[2].generated && !barycentric.stages[3].generated,
+                        "the graphics recipe did not distinguish generated barycentric stages from guest stages");
                 Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
                 const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
-                Draw(*device, DecodeTarget(target), Program(red), false, true);
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, true);
                 ExpectTexel(*device, target, 0x801f, "the graphics input fixture");
                 FlushPipelineInputs();
                 const auto contents = ReadPipelineInputs(PipelineInputsPath());
                 Require(contents.headerValid && contents.requests.size() == 2 && contents.graphics.size() == 1, "the input store did not record both stages and their graphics recipe");
                 const auto& graphics = contents.graphics.front();
+                {
+                    std::ifstream headerFile(PipelineJournalPath(), std::ios::binary);
+                    std::array<std::uint32_t, 2> journalHeader{};
+                    headerFile.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
+                    Require(headerFile && graphics.recipeFormat == journalHeader[1], "the graphics recipe version differs from the journal codec");
+                }
                 GraphicsPipelineRecipe recipe;
                 Require(graphics.stages.size() == 2 && DecodeGraphicsPipelineRecipe(graphics.recipe, recipe) && recipe.stages.size() == 2,
                         "the recorded graphics recipe did not decode with both stages");
