@@ -158,6 +158,13 @@ void CheckBackgroundLeavesTheReserve() {
     CompileMemory exact([] { return std::optional<std::uint64_t>{ModuleCost + reserve}; }, 1ms, reserve);
     const CompileMemory::Background admitted(exact, Module);
     Require(admitted.Admitted(), "a background compile that leaves exactly the reserve was held");
+    const auto unavailable = [] { return std::optional<std::uint64_t>{}; };
+    CompileMemory unverified(unavailable, 1ms, reserve);
+    const CompileMemory::Background refused(unverified, Module);
+    Require(!refused.Admitted(), "background compilation used an unverified reserve");
+    CompileMemory noReserve(unavailable, 1ms);
+    const CompileMemory::Background allowed(noReserve, Module);
+    Require(allowed.Admitted(), "background compilation with no reserve needed a host measurement");
     CompileMemory starved([] { return std::optional<std::uint64_t>{reserve - 1}; }, 1ms, reserve);
     const CompileMemory::Background empty(starved, 0);
     Require(!empty.Admitted(), "a background compile was admitted with less headroom than the reserve");
