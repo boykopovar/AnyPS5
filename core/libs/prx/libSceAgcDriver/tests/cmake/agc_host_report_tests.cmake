@@ -10,6 +10,9 @@ if(BUILD_TESTING)
     set_target_properties(agc_host_report_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_host_report COMMAND agc_host_report_tests)
     set_tests_properties(agc_host_report PROPERTIES TIMEOUT 20)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_tests_properties(agc_host_report PROPERTIES ENVIRONMENT "APS5_BOOT_MANIFEST_SCAN=scan=value")
+    endif()
     if(Python3_Interpreter_FOUND)
         add_test(NAME agc_boot_feature_switches_complete COMMAND ${Python3_EXECUTABLE} ${CMAKE_SOURCE_DIR}/tools/env_reference.py
                 --header ${agcTextureDetileGeneratedRoot}/prx/libSceAgcDriver/BootFeatureSwitches.hpp

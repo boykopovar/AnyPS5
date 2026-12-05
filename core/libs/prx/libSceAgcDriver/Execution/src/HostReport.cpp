@@ -4,6 +4,7 @@
 #include <cstdio>
 #include <cstddef>
 #include <exception>
+#include <fstream>
 #include <stdexcept>
 #include <string_view>
 #ifdef _WIN32
@@ -14,7 +15,9 @@
 #include <windows.h>
 #else
 #include <unistd.h>
+#ifndef __linux__
 extern char** environ;
+#endif
 #endif
 
 namespace AgcDriver {
@@ -490,14 +493,33 @@ std::string UppercaseEnvironmentName(std::string entry) {
     return entry;
 }
 
-std::vector<std::string> BootFeatureEnvironment() {
+std::vector<std::string> BootFeatureEnvironment(std::vector<std::string>* redactions) {
     std::vector<std::string> entries;
+#ifndef __linux__
+    static_cast<void>(redactions);
+#endif
 #ifdef _WIN32
     const EnvironmentBlock environment;
     if (environment.block == nullptr) return entries;
     for (const wchar_t* variable = environment.block; *variable != L'\0'; variable += std::wcslen(variable) + 1) {
         auto entry = UppercaseEnvironmentName(encodeNarrow(variable, CP_UTF8));
         if (bootFeatureName(entry)) entries.push_back(std::move(entry));
+    }
+#elif defined(__linux__)
+    std::ifstream environment("/proc/self/environ", std::ios::binary);
+    if (!environment) throw std::runtime_error("cannot open the initial process environment");
+    std::string user, login, home;
+    for (std::string entry; std::getline(environment, entry, '\0');) {
+        if (bootFeatureName(entry)) entries.push_back(std::move(entry));
+        else if (entry.starts_with("USER=")) user = entry.substr(5);
+        else if (entry.starts_with("LOGNAME=")) login = entry.substr(8);
+        else if (entry.starts_with("HOME=")) home = entry.substr(5);
+    }
+    if (!environment.eof()) throw std::runtime_error("cannot read the initial process environment");
+    if (redactions != nullptr) {
+        char host[256]{};
+        if (::gethostname(host, sizeof(host) - 1) != 0) host[0] = '\0';
+        *redactions = HostRedactionNames(user.empty() ? login : user, host, home);
     }
 #else
     for (char** variable = environ; variable != nullptr && *variable != nullptr; ++variable)
