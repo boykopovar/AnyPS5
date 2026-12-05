@@ -1207,6 +1207,24 @@ void driverTests(const Device& device) {
     const auto modes = ResourceMaterializer::RuntimeImageModes(image);
     const std::uint64_t Interface = ResourceMaterializer::RegisterBindlessInterface(image, modes);
     Require(Interface == ResourceMaterializer::BindlessInterfaceId(image, modes) && ResourceMaterializer::FindBindlessInterface(Interface) != nullptr, "the registered interface id differs from the one the emitter embeds");
+    {
+        auto noViewClamp = context;
+        noViewClamp.imageViewMinLod = false;
+        noViewClamp.shaderImageMinLod = true;
+        auto descriptor = GuestDescriptor(block.Surface(0u), GuestBlock::SurfaceSide);
+        descriptor[1] |= 128u << 8u;
+        descriptor[3] |= 1u << 16u;
+        descriptor[5] |= 1u << 4u;
+        const auto key = Heap::MakeKey(descriptor, Interface, Heap::NoSamplerClass, {});
+        AgcDriver::Graphics::DriverBindlessResolver resolver(noViewClamp);
+        bool refused = false;
+        try {
+            static_cast<void>(resolver.Prepare(key));
+        } catch (const AgcDriver::Graphics::BindlessKeyRefusal& error) {
+            refused = std::string_view(error.what()).find("minimum LOD clamp") != std::string_view::npos;
+        }
+        Require(refused, "the bindless resolver accepted a clamp that requires VK_EXT_image_view_min_lod");
+    }
     constexpr std::uint32_t Records = 20u;
     constexpr std::uint32_t Unmapped = 19u;
     std::vector<std::uint32_t> words(static_cast<std::size_t>(Records) * 8u, 0u);
