@@ -4673,6 +4673,13 @@ void Recorder::NotePendingRead(std::uint64_t address, std::size_t bytes, ReadKin
     readsNoted.Add(1);
 }
 
+void Recorder::NoteGpuCopyAliases(std::uint64_t serial) {
+    if (!ReadTrackingEnabled()) return;
+    ensureOpen();
+    if (open->gpuCopyAliasSerial == 0) open->gpuCopyAliasSerial = serial;
+    if (serial == 0 || open->gpuCopyAliasSerial != serial) open->gpuCopyWithUnknownAliases = true;
+}
+
 void Recorder::NotePendingReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, ReadKind kind) {
     if (ranges.empty() || !ReadTrackingEnabled()) return;
     ensureOpen();
@@ -4706,6 +4713,8 @@ void Recorder::NotePendingReadList(std::shared_ptr<const ReadList> ranges, ReadK
 }
 
 std::optional<Recorder::ReadKind> Recorder::readOverlap(const Batch& batch, std::uint64_t address, std::uint64_t end, std::optional<ReadKind> only) {
+    if ((!only.has_value() || *only == ReadKind::GpuCopy)
+        && (batch.gpuCopyWithUnknownAliases || (batch.gpuCopyAliasSerial != 0 && batch.gpuCopyAliasSerial != GuestAliasSerial()))) return ReadKind::GpuCopy;
     const auto listOverlaps = [&](const Batch::ReadListNote& note) {
         if (only.has_value() && note.kind != *only) return false;
         const auto& list = *note.ranges;
@@ -5048,7 +5057,7 @@ void Recorder::AfterCompletions(std::uint64_t address, std::span<const std::byte
         completionLabels.fetch_add(1, std::memory_order_acq_rel);
         ++batch.completionStoreCount;
         completionStores.fetch_add(1, std::memory_order_acq_rel);
-        GuestMemory::BreakProofs();
+        GuestMemory::BreakProofs(address, bytes.size(), GuestMemory::StoreSite::CompletionLabel);
     }
     // The table entry before the write note: the note bumps the generation a poller watches, and a
     // poller that sees the bump then finds the label without the GPU mutex.
@@ -5092,7 +5101,7 @@ void Recorder::NoteWrittenBack(std::uint64_t address, std::size_t bytes) {
             label.counted = true;
             ++batch.completionLabelCount;
             completionLabels.fetch_add(1, std::memory_order_acq_rel);
-        GuestMemory::BreakProofs();
+        GuestMemory::BreakProofs(GuestMemory::StoreSite::CompletionLabel);
             completionLabelsCountedLate.fetch_add(1, std::memory_order_relaxed);
             ++batch.completionStoreCount;
             completionStores.fetch_add(1, std::memory_order_acq_rel);

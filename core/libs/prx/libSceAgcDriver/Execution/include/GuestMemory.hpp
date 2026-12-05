@@ -44,6 +44,28 @@ bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> b
 void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests);
 bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
+struct DigestMemo {
+    std::uint64_t thread = 0;
+    std::uint64_t address = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t epoch = 0;
+    std::uint64_t writes = 0;
+    std::uint64_t unwatched = 0;
+    std::uint64_t mapping = 0;
+    std::uint64_t signals = 0;
+    bool operator==(const DigestMemo&) const = default;
+};
+enum class DigestMemoMode : std::uint8_t { Off, On, Verify };
+DigestMemoMode DigestEpochMemo();
+bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t address, std::size_t bytes) = nullptr);
+void NoteGuestSignal();
+struct DigestMemoCounts {
+    std::uint64_t hits = 0, verified = 0, mismatches = 0, unequal = 0;
+    std::uint64_t first = 0, epoch = 0, storesOver = 0, storesAnywhere = 0, unwatched = 0, mapping = 0, hostWritesOver = 0, hostWritesAnywhere = 0, signals = 0, pending = 0, noEpoch = 0, openWrites = 0, unlisted = 0;
+    std::uint64_t writeBumps = 0, hostWriteNotes = 0, hostWriteNotesAnywhere = 0, aliasedNotes = 0, signalBumps = 0;
+};
+DigestMemoCounts DigestMemoCounted();
+std::string DigestMemoReport();
 // EqualsCommittedUnsynced for a caller that treats an unmapped page as a miss (the dispatch-cache
 // validation's per-run compare): one walk of the page states, one memcmp per mapped run, no profile
 // counter and no reason string. Unmapped: some page of the range is not readable (or the address
@@ -179,7 +201,9 @@ std::uint64_t SteadyNanoseconds();
 void AdoptLatestCollectEpoch();
 std::uint64_t ProofSerial();
 std::uint64_t OwnProofBreaks();
-void BreakProofs();
+enum class StoreSite : std::uint8_t { Driver, NonDraw, CopiedWriters, CompletionLabel, WriteBack, Count };
+void BreakProofs(StoreSite site = StoreSite::Driver);
+void BreakProofs(std::uint64_t address, std::size_t bytes, StoreSite site = StoreSite::Driver);
 void MarkProofThread();
 std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
