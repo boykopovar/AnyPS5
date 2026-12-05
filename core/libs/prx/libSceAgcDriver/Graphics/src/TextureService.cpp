@@ -718,7 +718,10 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
     try {
         for (; index < prepared.size(); ++index) {
             auto& item = prepared[index];
-            if (entries.contains(item.key)) continue;
+            if (entries.contains(item.key)) {
+                if (deferFull) missPendingKeys.erase(item.key);
+                continue;
+            }
             lock.unlock();
             const auto serial = memory->MappingSerial();
             if (!item.refusal.empty() && !item.permanent && item.mappingSerial != serial) {
@@ -755,6 +758,7 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             };
             try {
                 install(item.key, std::move(resolution), recorder);
+                if (deferFull) missPendingKeys.erase(item.key);
             } catch (const BindlessKeyTableFull&) {
                 retry();
             } catch (const DescriptorHeapExhausted&) {
@@ -951,15 +955,6 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     }
 }
 
-std::vector<DeviceImageMiss> TextureService::unresolved(std::span<const DeviceImageMiss> misses) const {
-    std::vector<DeviceImageMiss> fresh;
-    fresh.reserve(misses.size());
-    for (const auto& miss : misses) {
-        if (!entries.contains(miss.key)) fresh.push_back(miss);
-    }
-    return fresh;
-}
-
 void TextureService::stageMisses(Lock& lock) {
     changed.wait(lock, [&] { return !takingMisses; });
     takingMisses = true;
@@ -970,13 +965,19 @@ void TextureService::stageMisses(Lock& lock) {
             lock.lock();
             unpreparedMisses = std::move(misses);
         }
-        const auto fresh = unresolved(unpreparedMisses);
+        decltype(missPendingKeys) keys;
+        std::vector<DeviceImageKeys::Key> fresh;
+        fresh.reserve(unpreparedMisses.size());
+        for (const auto& miss : unpreparedMisses) {
+            if (!entries.contains(miss.key) && !missPendingKeys.contains(miss.key) && keys.insert(miss.key).second) fresh.push_back(miss.key);
+        }
         lock.unlock();
         std::vector<BindlessPrepared> prepared;
         prepared.reserve(fresh.size());
-        for (const auto& miss : fresh) prepared.push_back(prepare(miss.key));
+        for (const auto& key : fresh) prepared.push_back(prepare(key));
         lock.lock();
         if (!prepared.empty()) missBatches.emplace_back(std::move(prepared));
+        missPendingKeys.merge(keys);
         totals.misses += unpreparedMisses.size();
         unpreparedMisses.clear();
     } catch (...) {

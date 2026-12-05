@@ -1135,10 +1135,17 @@ void pendingMissTests(const Device& device) {
     for (std::uint32_t record = 0u; record < Ready; ++record) {
         Require(service.Find(fixture.Key(record)).has_value(), "a pending miss displaced a key used by the served table");
     }
+    const auto alreadyPrepared = fixture.resolver->prepares.load();
+    fixture.table->ForgetReportedMisses();
+    service.Serve(served, recorder);
     fixture.Dispatch(recorder, 0x811u);
     recorder.Sync();
     Require(fixture.Check("ready table with unrelated misses", [](std::uint32_t record) { return record < Ready; }) == 0u,
             "a ready table failed to sample while an unrelated miss was deferred");
+    service.Serve(served, recorder);
+    Require(service.Totals().misses > after.misses, "the seen-table clear did not report pending misses again");
+    Require(fixture.resolver->prepares.load() == alreadyPrepared, "the service prepared a duplicate of a pending miss");
+    recorder.Sync();
 }
 
 void retryTests(const Device& device) {
