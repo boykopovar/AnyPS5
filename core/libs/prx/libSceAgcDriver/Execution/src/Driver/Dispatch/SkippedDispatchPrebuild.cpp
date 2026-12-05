@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <exception>
 #include <list>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -23,11 +24,6 @@
 namespace AgcDriver::DriverDetail {
 
 namespace {
-
-bool SkippedDispatchPrebuildEnabled() {
-    static const bool enabled = std::getenv("APS5_NO_SKIPPED_DISPATCH_PREBUILD") == nullptr;
-    return enabled;
-}
 
 constexpr std::size_t ItemLimit = 64;
 constexpr std::uint64_t ByteLimit = 256ull << 20u;
@@ -43,8 +39,10 @@ struct Counter {
     std::uint64_t Load() const { return value.load(std::memory_order_relaxed); }
 };
 
+using ProgramKey = std::pair<std::uint64_t, std::uint64_t>;
+
 struct Identity {
-    std::uint64_t address = 0;
+    ProgramKey program;
     std::uint32_t attempts = 0;
     std::uint32_t tickets = 0;
     bool capturing = false;
@@ -57,7 +55,7 @@ struct SkippedPrebuilds {
     std::condition_variable idle;
     std::unordered_map<std::uint64_t, Identity> identities;
     std::list<std::uint64_t> ages;
-    std::unordered_map<std::uint64_t, std::uint32_t> programKeys;
+    std::map<ProgramKey, std::uint32_t> programKeys;
     std::size_t active = 0;
     std::size_t items = 0;
     std::uint64_t bytes = 0;
@@ -134,13 +132,13 @@ struct CaptureSlot {
     }
 };
 
-Admission BeginAttempt(std::uint64_t gate, std::uint64_t address) {
+Admission BeginAttempt(std::uint64_t gate, ProgramKey programKey) {
     auto& state = Prebuilds();
     std::unique_lock lock(state.mutex, std::try_to_lock);
     if (!lock.owns_lock()) return Admission::Busy;
     auto found = state.identities.find(gate);
     if (found == state.identities.end()) {
-        if (const auto program = state.programKeys.find(address); program != state.programKeys.end() && program->second >= KeysPerProgram) return Admission::ProgramLimit;
+        if (const auto program = state.programKeys.find(programKey); program != state.programKeys.end() && program->second >= KeysPerProgram) return Admission::ProgramLimit;
         while (state.identities.size() >= TrackedKeys) {
             auto oldest = std::find_if(state.ages.rbegin(), state.ages.rend(), [&](std::uint64_t key) {
                 const auto& identity = state.identities.at(key);
@@ -148,11 +146,11 @@ Admission BeginAttempt(std::uint64_t gate, std::uint64_t address) {
             });
             if (oldest == state.ages.rend()) return Admission::Busy;
             const auto evicted = state.identities.find(*oldest);
-            if (const auto program = state.programKeys.find(evicted->second.address); program != state.programKeys.end() && --program->second == 0) state.programKeys.erase(program);
+            if (const auto program = state.programKeys.find(evicted->second.program); program != state.programKeys.end() && --program->second == 0) state.programKeys.erase(program);
             state.ages.erase(evicted->second.age);
             state.identities.erase(evicted);
         }
-        const auto [program, newProgram] = state.programKeys.try_emplace(address, 0);
+        const auto [program, newProgram] = state.programKeys.try_emplace(programKey, 0);
         try {
             state.ages.push_front(gate);
         } catch (...) {
@@ -160,7 +158,7 @@ Admission BeginAttempt(std::uint64_t gate, std::uint64_t address) {
             throw;
         }
         try {
-            found = state.identities.emplace(gate, Identity{address, 0, 0, false, false, state.ages.begin()}).first;
+            found = state.identities.emplace(gate, Identity{programKey, 0, 0, false, false, state.ages.begin()}).first;
         } catch (...) {
             state.ages.pop_front();
             if (newProgram) state.programKeys.erase(program);
@@ -254,7 +252,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         return;
     }
     const auto address = (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20c)) << 8u) | (static_cast<std::uint64_t>(readRegister(queue.shader, 0x20d) & 0xffu) << 40u);
-    if (SkippedShader(address) || RefusedDispatch(address)) {
+    if ((initiator & 0x20u) != 0 || SkippedShader(address) || RefusedDispatch(address)) {
         state.noPipeline.Add();
         return;
     }
@@ -282,7 +280,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
     userData.reserve(userCount);
     for (std::uint32_t i = 0; i < userCount; ++i) userData.push_back(readUserData(queue.shader, 0x240 + i));
     auto gate = dispatchKey(address, initiator, {}, userData, queue.shader, false);
-    gate = mixDispatchKey(gate, initiator & 0x20u);
+    gate = mixDispatchKey(gate, localDevice->Serial());
     std::shared_ptr<const ShaderSnapshot> shader;
     GuestMemory::RefuseWaits refuse;
     try {
@@ -297,7 +295,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         else state.failed.Add();
         return;
     }
-    switch (BeginAttempt(gate, address)) {
+    switch (BeginAttempt(gate, {address, localDevice->Serial()})) {
         case Admission::Admitted: slot.transferred = true; break;
         case Admission::ProgramLimit: state.programKeyLimit.Add(); return;
         case Admission::Exhausted: state.retriesExhausted.Add(); return;
@@ -318,12 +316,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
         });
         const auto& snapshot = *shader;
         require(snapshot.type == 0, "compute program refers to a non-compute shader");
-        auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
-        std::array<std::uint32_t, 3> threadGroup{};
-        if ((initiator & 0x20u) != 0) {
-            for (std::uint32_t axis = 0; axis < 3; ++axis) threadGroup[axis] = std::max(readRegister(queue.shader, 0x207 + axis) & 0xffffu, 1u);
-            compute.partialThreads = {~0u, ~0u, ~0u};
-        }
+        const auto compute = Graphics::DecodeComputeStageInfo(queue.shader, snapshot.header);
         const auto codeOffset = static_cast<std::size_t>((address - snapshot.codeAddress) / sizeof(std::uint32_t));
         const auto code = std::span(snapshot.code).subspan(codeOffset);
         if (matchesFillKernel(code, userData, compute)) {
@@ -337,7 +330,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
             {ShaderRecompiler::ShaderStage::Compute, address, code, snapshot.headerAddress, snapshot.header},
             {(initiator & 0x8000u) != 0 ? 32u : 64u, 0, userData, compute, std::nullopt, std::nullopt, memory, DispatchFloatMode(snapshot, queue.shader)},
             localDevice->ComputeTarget((initiator & 0x8000u) != 0 ? 32u : 64u),
-            {0, 0, 0, threadGroup != std::array<std::uint32_t, 3>{} ? 0u : 128u}
+            {0, 0, 0, 128u}
         };
         if (const auto rsrc1 = queue.shader.find(0x212); rsrc1 != queue.shader.end()) {
             const auto vectorGranule = request.context.waveSize == 32u ? 8u : 4u;
