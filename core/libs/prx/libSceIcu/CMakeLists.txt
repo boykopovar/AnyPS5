@@ -560,7 +560,7 @@ endif()
 if(BUILD_TESTING)
     add_test_executable(guest_icu_character_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Character.cpp)
     target_include_directories(guest_icu_character_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_icu_character_tests PRIVATE libSceIcu)
+    target_link_libraries(guest_icu_character_tests PRIVATE libSceIcu libc)
     configure_windows_unwind(guest_icu_character_tests)
     add_test(NAME guest_icu_character COMMAND guest_icu_character_tests)
     set_tests_properties(guest_icu_character PROPERTIES TIMEOUT 30)
@@ -889,6 +889,7 @@ set(ICU_RECOVERED_SOURCES
     FormattedValue.cpp
     Idna.cpp
     ListFormatter.cpp
+    ListFormatterBackend.cpp
     LocaleDisplayNames.cpp
     NumberFormat.cpp
     NumberFormatter.cpp

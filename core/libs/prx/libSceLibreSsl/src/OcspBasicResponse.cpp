@@ -9,6 +9,7 @@
 #include "prx/libSceLibreSsl/include/OcspResponse.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -120,7 +121,11 @@ int APS5_VABI OCSP_basic_add1_cert_nid_postfix(LibreSslOcspBasicResponse* respon
     if (references) {
         Load(references, __func__);
         const int savedErrno = errno;
-        const bool writable = GuestWritable_nid_no_patch(references, sizeof(*references));
+        bool writable = false;
+        {
+            const GuestArena::HostWrite write(references, sizeof(*references));
+            writable = write.Open() && GuestWritable_nid_no_patch(references, sizeof(*references));
+        }
         errno = savedErrno;
         if (!writable) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
@@ -132,7 +137,17 @@ int APS5_VABI OCSP_basic_add1_cert_nid_postfix(LibreSslOcspBasicResponse* respon
     }
     if (!PushCertificate(value.certs, certificate, __func__)) return 0;
     if (!references) throw std::invalid_argument("OCSP_basic_add1_cert: null certificate");
-    std::atomic_ref<std::int32_t>(*references).fetch_add(1);
+    {
+        const int savedErrno = errno;
+        bool open = false;
+        {
+            const GuestArena::HostWrite write(references, sizeof(*references));
+            open = write.Open();
+            if (open) std::atomic_ref<std::int32_t>(*references).fetch_add(1);
+        }
+        errno = savedErrno;
+        if (!open) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     return 1;
 }
 
