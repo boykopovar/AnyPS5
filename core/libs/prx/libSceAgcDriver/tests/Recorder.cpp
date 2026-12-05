@@ -5228,29 +5228,34 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 recorder.Sync();
                 kept.clear();
             }
-            {
-                AgcDriver::GuestMemory::BumpCollectEpoch();
-                use(recorder);
-                recorder.Sync();
-                kept.clear();
-                recorder.OpenBatch();
-                const int owner = 0;
-                const std::array<const void*, 1> owners{&owner};
-                const std::array<Recorder::RunAccess, 1> written{Recorder::RunAccess{viewAddress + 8192, viewAddress + 12288, Recorder::RunAccessWritten}};
-                recorder.DeferDispatchBarrier(1, owners, written);
-                Require(recorder.RunOpen(), "the test dispatch run did not open");
-                Recorder::SetDispatchOrder(1, true);
-                auto& staged = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
-                staged.AllowDeviceStaging();
-                staged.AddWritable(element, elementBytes, false, true);
-                staged.Upload(false);
-                Recorder::SetDispatchOrder(0, false);
-                Require(!recorder.RunOpen(), "a staging copy-in joined an unordered dispatch run that wrote another guest view of its range");
-                staged.RecordCopyBacks(recorder);
-                recorder.NotePendingWrites(staged.Writes());
-                staged.MarkDirectWrites();
-                recorder.Sync();
-                kept.clear();
+            if (Recorder::DispatchOverlapEnabled()) {
+                for (const bool aliases : {false, true}) {
+                    AgcDriver::GuestMemory::BumpCollectEpoch();
+                    use(recorder);
+                    recorder.Sync();
+                    kept.clear();
+                    recorder.OpenBatch();
+                    const int owner = 0;
+                    const std::array<const void*, 1> owners{&owner};
+                    const auto writeBegin = aliases ? viewAddress + 8192u : element + elementBytes;
+                    const std::array<Recorder::RunAccess, 1> written{Recorder::RunAccess{writeBegin, writeBegin + 4096u, Recorder::RunAccessWritten}};
+                    recorder.DeferDispatchBarrier(1, owners, written);
+                    Require(recorder.RunOpen(), "the test dispatch run did not open");
+                    Recorder::SetDispatchOrder(1, true);
+                    auto& staged = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
+                    staged.AllowDeviceStaging();
+                    staged.AddWritable(element, elementBytes, false, true);
+                    staged.Upload(false);
+                    Recorder::SetDispatchOrder(0, false);
+                    Require(recorder.RunOpen() != aliases, aliases ? "a staging copy-in joined an unordered dispatch run that wrote an alias" : "a disjoint write closed the unordered dispatch run");
+                    staged.RecordCopyBacks(recorder);
+                    recorder.NotePendingWrites(staged.Writes());
+                    staged.MarkDirectWrites();
+                    recorder.Sync();
+                    kept.clear();
+                }
+            } else {
+                std::cout << "dispatch run conflict not tested: overlap is disabled\n";
             }
             {
                 const auto readAt = element + 4;
@@ -5285,6 +5290,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 behind.AddReadable(readAt, 64);
                 behind.Upload(false);
                 Require(recorder.PendingReadOverlaps(viewAddress + 4, 64), "a copy-in behind a pending writer at its own range did not note its import read over another guest view of its range");
+                Require(recorder.PendingReadOverlaps(viewAddress + 64, 4), "a copy-in behind a pending writer did not note the final DWORD of its import read through an alias");
                 recorder.Sync();
                 kept.clear();
             }
