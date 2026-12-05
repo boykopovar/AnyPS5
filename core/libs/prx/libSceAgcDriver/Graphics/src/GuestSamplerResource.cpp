@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "RdnaDecoder/RdnaDescriptorFormat.hpp"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -58,8 +59,7 @@ float toSignedLodBias(std::uint32_t raw) {
 
 std::optional<std::uint32_t> BorderColorTableIndex(std::span<const std::uint32_t> words) {
     Require(words.size() == 4, "guest sampler descriptor must contain 4 dwords");
-    if (((words[3] >> 30u) & 0x3u) != 3u) return std::nullopt;
-    if (!readsBorderColor(words[0] & 0x7u) && !readsBorderColor((words[0] >> 3u) & 0x7u) && !readsBorderColor((words[0] >> 6u) & 0x7u)) return std::nullopt;
+    if (!ShaderRecompiler::SamplerUsesBorderColorTable(words[0], words[3])) return std::nullopt;
     return words[3] & 0xfffu;
 }
 
