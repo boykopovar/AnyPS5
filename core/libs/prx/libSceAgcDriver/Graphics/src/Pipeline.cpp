@@ -463,7 +463,9 @@ void ValidateSampleMask(const Context& context, const State& state, std::span<co
     if (!SampleMaskAfterEarlyTests(context, state, shaders)) return;
     const auto full = (1u << state.samples) - 1u;
     Require(std::ranges::all_of(state.quadSampleMask, [&](std::uint16_t mask) { return (mask & full) == 0u || (mask & full) == full; }), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported when it removes some but not all samples of a pixel: the early tests would run the program for a pixel whose kept samples all fail them");
-    Require(!DepthStencilWrites(state), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported for this draw that writes depth or stencil: the early tests would write them for the masked pixels");
+    if (!DepthStencilWrites(state)) return;
+    const auto refusal = MaskedDepthRestoreRefusal(context, state);
+    Require(refusal.empty(), "a sample mask applied in the pixel shader, from a pixel program with early depth or stencil tests that writes memory, is unsupported for this draw that writes depth or stencil: the early tests write them for the masked pixels, and " + refusal);
 }
 
 void ValidateLeadingSamples(const State& state, std::span<const CompiledShader> shaders) {
@@ -2086,6 +2088,10 @@ bool DefersPipelineBuild(std::span<const CompiledShader> shaders) {
         words += shader.program->spirv.size();
     }
     return words >= threshold;
+}
+
+bool DefersDrawPipelineBuild(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    return DefersPipelineBuild(shaders) && !(DepthStencilWrites(state) && SampleMaskAfterEarlyTests(context, state, shaders));
 }
 
 std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout, std::uint64_t* storeHash) {
