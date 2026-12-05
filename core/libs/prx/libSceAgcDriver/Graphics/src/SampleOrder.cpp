@@ -218,7 +218,7 @@ public:
         kept.push_back(copy);
         std::array<std::uint32_t, 4> map{};
         map.fill(KeptSampleOrder | 0x88888888u);
-        drawDepth(recording, expand.source, map, expand.region, expand.sourcePass, copy->depthView, stencil ? copy->stencilView : copy->depthView, kept);
+        drawDepth(recording, expand.source, map, expand.region, expand.sourcePass, copy->depthView, copy->stencilView, kept, true);
     }
 
     void Import(CommandState& recording, const SampleOrderTarget& target, VkImageView samples, std::vector<std::shared_ptr<void>>& kept) {
@@ -263,13 +263,13 @@ private:
         return copy;
     }
 
-    void drawDepth(CommandState& recording, const SampleOrderTarget& target, const std::array<std::uint32_t, 4>& map, VkExtent2D region, const SampleOrderPass& order, VkImageView depthSource, VkImageView stencilSource, std::vector<std::shared_ptr<void>>& kept) {
+    void drawDepth(CommandState& recording, const SampleOrderTarget& target, const std::array<std::uint32_t, 4>& map, VkExtent2D region, const SampleOrderPass& order, VkImageView depthSource, VkImageView stencilSource, std::vector<std::shared_ptr<void>>& kept, bool keepDepth = false) {
         const auto commands = recording.Commands();
         const bool stencil = target.method != SampleOrderMethod::Depth;
         const auto& locations = order.locations;
         const bool located = order.located;
         const VkSampleLocationsInfoEXT info{VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT, nullptr, static_cast<VkSampleCountFlagBits>(target.samples), {1, 1}, target.samples, locations.data()};
-        const auto& pass = depthPass(target.format, target.samples, target.method, located, locations);
+        const auto& pass = depthPass(target.format, target.samples, target.method, located, locations, keepDepth);
         const auto set = allocate(sampledSetLayout, {{VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, setsPerPool * 2u}});
         std::array<VkDescriptorImageInfo, 2> images{{{VK_NULL_HANDLE, depthSource, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, stencilSource, VK_IMAGE_LAYOUT_GENERAL}}};
         std::array<VkWriteDescriptorSet, 2> writes{};
@@ -332,7 +332,7 @@ private:
         VkPipeline stencilBits = VK_NULL_HANDLE;
     };
 
-    using DepthKey = std::tuple<VkFormat, std::uint32_t, SampleOrderMethod, bool, std::array<std::uint32_t, 16>>;
+    using DepthKey = std::tuple<VkFormat, std::uint32_t, SampleOrderMethod, bool, std::array<std::uint32_t, 16>, bool>;
     using CopyKey = std::tuple<VkFormat, std::uint32_t, std::uint32_t, std::uint32_t, bool>;
 
     VkShaderModule module(const std::uint32_t* code, std::size_t bytes) {
@@ -392,7 +392,7 @@ private:
         return storagePipelines[index];
     }
 
-    const DepthPass& depthPass(VkFormat format, std::uint32_t samples, SampleOrderMethod method, bool located, const std::array<VkSampleLocationEXT, 32>& locations) {
+    const DepthPass& depthPass(VkFormat format, std::uint32_t samples, SampleOrderMethod method, bool located, const std::array<VkSampleLocationEXT, 32>& locations, bool keepDepth) {
         std::array<std::uint32_t, 16> standIn{};
         if (located) {
             for (std::uint32_t sample = 0; sample < samples && sample < 8u; ++sample) {
@@ -400,7 +400,7 @@ private:
                 standIn[sample * 2u + 1u] = std::bit_cast<std::uint32_t>(locations[sample].y);
             }
         }
-        const DepthKey key{format, samples, method, located, standIn};
+        const DepthKey key{format, samples, method, located, standIn, keepDepth};
         if (const auto found = depthPasses.find(key); found != depthPasses.end()) return found->second;
         if (sampledSetLayout == VK_NULL_HANDLE) sampledSetLayout = setLayout(VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 2, VK_SHADER_STAGE_FRAGMENT_BIT);
         if (sampledPipelineLayout == VK_NULL_HANDLE) sampledPipelineLayout = pipelineLayout(sampledSetLayout, VK_SHADER_STAGE_FRAGMENT_BIT, sizeof(DepthPush));
@@ -495,8 +495,8 @@ private:
                 Check(created, "vkCreateGraphicsPipelines sample order");
                 return pipeline;
             };
-            if (method == SampleOrderMethod::DepthStencilExport) pass.depth = create(SAMPLE_ORDER_STENCILEXPORT_SPV, sizeof(SAMPLE_ORDER_STENCILEXPORT_SPV), true);
-            else pass.depth = create(SAMPLE_ORDER_DEPTH_SPV, sizeof(SAMPLE_ORDER_DEPTH_SPV), true);
+            if (method == SampleOrderMethod::DepthStencilExport) pass.depth = create(SAMPLE_ORDER_STENCILEXPORT_SPV, sizeof(SAMPLE_ORDER_STENCILEXPORT_SPV), !keepDepth);
+            else pass.depth = create(SAMPLE_ORDER_DEPTH_SPV, sizeof(SAMPLE_ORDER_DEPTH_SPV), !keepDepth);
             if (method == SampleOrderMethod::DepthStencilBits) pass.stencilBits = create(SAMPLE_ORDER_STENCILBITS_SPV, sizeof(SAMPLE_ORDER_STENCILBITS_SPV), false);
         } catch (...) {
             destroyPass(pass);
@@ -751,6 +751,7 @@ void RecordDepthAnchorExpand(const Context& context, CommandState& recording, co
 
 void RecordDepthAnchorCollapse(const Context& context, CommandState& recording, const DepthAnchorExpand& expand, std::vector<std::shared_ptr<void>>& kept) {
     Require(expand.collapse && expand.source.image != VK_NULL_HANDLE && expand.source.view != VK_NULL_HANDLE && expand.twin.image != VK_NULL_HANDLE && expand.source.format == expand.twin.format && expand.source.method == expand.twin.method && expand.source.samples > 1u && expand.source.samples < expand.twin.samples, "a depth collapse needs a depth attachment and a stored depth target with fewer samples of the same format");
+    Require(expand.source.method != SampleOrderMethod::Depth, "a depth collapse writes only stencil, and the stored depth target has none");
     if (expand.region.width == 0 || expand.region.height == 0) return;
     const auto commands = recording.Commands();
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, reorderStages, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT);
