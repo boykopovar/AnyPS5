@@ -197,6 +197,13 @@ bool RawGraphicsDrawnIn(std::uint64_t begin, std::uint64_t end) {
 
 namespace {
 
+std::unique_lock<std::mutex> LockPreparation(std::mutex& mutex) {
+    std::unique_lock lock(mutex, std::defer_lock);
+    if (!GuestMemory::RefusingWaits()) lock.lock();
+    else if (!lock.try_lock()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    return lock;
+}
+
 void AwaitRegisteredPreparation(PreparedShaders& prepared, std::unique_lock<std::mutex>& lock) {
     if (prepared.pending && GuestMemory::RefusingWaits()) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     if (prepared.pending) GuestMemory::NoteWaitPoint();
@@ -1197,7 +1204,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
     auto& prepared = *snapshot.prepared;
     std::vector<PreparedShaderState::UserDataLink> candidates;
     {
-        std::lock_guard lock(prepared.mutex);
+        auto lock = LockPreparation(prepared.mutex);
         std::copy_if(prepared.userDataLinks.begin(), prepared.userDataLinks.end(), std::back_inserter(candidates), sameProgram);
     }
     std::shared_ptr<const UserDataCallSites> sites;
@@ -1230,7 +1237,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
     const auto& tableCalls = sites->tableCalls;
     PreparedShaderState::UserDataLink link{codeOffset, swappc.userDataBaseRegister, swappc.userDataCount, swappc.waveSize, sites, {}, {}, nullptr};
     const auto remember = [&](const PreparedShaderState::UserDataLink& retained) {
-        std::lock_guard lock(prepared.mutex);
+        auto lock = LockPreparation(prepared.mutex);
         auto& links = prepared.userDataLinks;
         if (retained.linked == nullptr && std::any_of(links.begin(), links.end(), sameProgram)) return;
         if (std::count_if(links.begin(), links.end(), sameProgram) >= static_cast<std::ptrdiff_t>(UserDataLinksPerProgram)) links.erase(std::find_if(links.begin(), links.end(), sameProgram));
@@ -1337,7 +1344,7 @@ bool PreparedShaderState::UserDataLink::Overlaps(std::uint64_t address, std::siz
 
 bool StageLinksUserDataCallees(const ShaderSnapshot& snapshot, std::size_t codeOffset) {
     if (!snapshot.prepared) return false;
-    std::lock_guard lock(snapshot.prepared->mutex);
+    auto lock = LockPreparation(snapshot.prepared->mutex);
     return std::any_of(snapshot.prepared->userDataLinks.begin(), snapshot.prepared->userDataLinks.end(), [&](const auto& link) {
         return link.codeOffset == codeOffset && ((link.linked != nullptr && !link.linked->code.empty()) || !link.callees.empty() || (link.sites != nullptr && (!link.sites->calls.empty() || !link.sites->tableCalls.empty())));
     });
@@ -1819,7 +1826,7 @@ ShaderRecompiler::PreparedShaderInvocation InvocationFor(const ShaderSnapshot& s
 
 std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(ShaderMemory& memory, const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& request, ShaderRecompiler::PreparedShaderInvocation& invocation, std::shared_ptr<const PreparedShaderState::UserDataLink>* linking) {
     const auto record = [&](std::vector<std::size_t>& offsets) {
-        std::lock_guard lock(snapshot.prepared->mutex);
+        auto lock = LockPreparation(snapshot.prepared->mutex);
         if (std::ranges::find(offsets, codeOffset) == offsets.end()) offsets.push_back(codeOffset);
     };
     ShaderRecompiler::NanSpeculationRetryScope retry(request.shader.codeAddress, static_cast<std::uint32_t>(request.shader.stage));
