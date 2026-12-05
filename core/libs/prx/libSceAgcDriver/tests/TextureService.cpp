@@ -465,6 +465,7 @@ class HostMemory final : public BindlessMemory {
 public:
     bool Read(std::uint64_t address, std::span<std::uint32_t> words) override {
         std::lock_guard lock(mutex);
+        if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
         reads += words.size();
         if (!mappedLocked(address, words.size() * 4u)) return false;
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
@@ -510,6 +511,10 @@ public:
         holes.clear();
         ++mapping;
     }
+    void FailNextRead() {
+        std::lock_guard lock(mutex);
+        failRead = true;
+    }
     std::uint64_t Reads() {
         std::lock_guard lock(mutex);
         return reads;
@@ -526,6 +531,7 @@ private:
     std::uint64_t generation = 1;
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
+    bool failRead = false;
 };
 
 class TestResolver final : public BindlessResolver {
@@ -1523,6 +1529,28 @@ void rejectionCapTests(const Device& device) {
 }
 
 void stateConsistencyTests(const Device& device) {
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        fixture.memory->FailNextRead();
+        bool failed = false;
+        try {
+            service.Serve(served, recorder);
+        } catch (const std::runtime_error& error) {
+            failed = std::string_view(error.what()) == "injected texture table read failure";
+        }
+        Require(failed, "the table read failure did not propagate to Serve");
+        service.Serve(served, recorder);
+        const auto resolved = service.Find(fixture.Key(0u));
+        Require(resolved && resolved->fault == 0u, "Serve could not retry the failed table read");
+        recorder.Sync();
+    }
     {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
