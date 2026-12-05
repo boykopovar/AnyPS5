@@ -116,7 +116,7 @@ std::optional<std::array<std::uint32_t, 8>> R128ResidentLevelWords(std::span<con
     const auto lastLevel = (words[3] >> 16u) & 0xfu;
     const auto typeRaw = (words[3] >> 28u) & 0xfu;
     if (baseLevel == 0u || baseLevel > lastLevel || (typeRaw != 8u && typeRaw != 9u)) return std::nullopt;
-    const std::array<std::uint32_t, 8> chainWords{words[0], words[1], words[2], words[3], 0u, lastLevel << 4u, 0u, 0u};
+    const std::array<std::uint32_t, 8> chainWords{words[0], words[1], words[2], words[3], 0u, lastLevel << 4u, 0u, ShaderRecompiler::GcnGuestShaders() ? words[7] : 0u};
     const auto width = (((words[1] >> 30u) & 0x3u) | ((words[2] & 0xfffu) << 2u)) + 1u;
     const auto height = ((words[2] >> 14u) & 0x3fffu) + 1u;
     const auto minLod = (words[1] >> 8u) & 0xfffu;
@@ -165,7 +165,7 @@ std::optional<std::uint64_t> TextureResourceAllocationAddress(std::span<const st
 
 std::array<std::uint32_t, 8> R128TextureWords(std::span<const std::uint32_t> words) {
     Require(words.size() == 8, "guest texture descriptor must contain 8 dwords");
-    const std::array<std::uint32_t, 8> chain{words[0], words[1], words[2], words[3], 0u, ((words[3] >> 16u) & 0xfu) << 4u, 0u, 0u};
+    const std::array<std::uint32_t, 8> chain{words[0], words[1], words[2], words[3], 0u, ((words[3] >> 16u) & 0xfu) << 4u, 0u, ShaderRecompiler::GcnGuestShaders() ? words[7] : 0u};
     if (IsNullTextureResource(chain)) return chain;
     if (const auto resident = R128ResidentLevelWords(words)) return *resident;
     return chain;
