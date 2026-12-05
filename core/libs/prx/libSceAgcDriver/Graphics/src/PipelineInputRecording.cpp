@@ -182,12 +182,13 @@ InputStoreStamp inputStoreStamp(const std::filesystem::path& path) {
     return {std::filesystem::last_write_time(path), std::filesystem::file_size(path)};
 }
 
-std::uint64_t observeInputStore(const InputStoreStamp& stamp, bool externalChange) {
+std::uint64_t observeInputStore(const std::filesystem::path& path, const InputStoreStamp& stamp, bool externalChange) {
     auto& registered = registeredInputs();
     std::lock_guard lock(registered.mutex);
-    if (externalChange && registered.observedStore != stamp) ++registered.storeGeneration;
-    registered.observedStore = stamp;
-    return registered.storeGeneration;
+    const auto current = inputStoreStamp(path);
+    if ((externalChange || current != stamp) && registered.observedStore != current) ++registered.storeGeneration;
+    registered.observedStore = current;
+    return current == stamp ? registered.storeGeneration : GraphicsWriteFailed;
 }
 
 struct InputWriteResult {
@@ -221,7 +222,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     const auto size = disk.size;
     const auto stamp = disk.modified;
     if (index.size != size || index.stamp != stamp) {
-        observeInputStore(disk, true);
+        observeInputStore(path, disk, true);
         Index current;
         const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
             current.requests.insert(requestKey(entry));
@@ -248,7 +249,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     }
 
     const auto refuse = [&](const char* reason) {
-        return InputWriteResult{observeInputStore(disk, false), reason};
+        return InputWriteResult{observeInputStore(path, disk, false), reason};
     };
     const auto duplicate = [&] {
         if (index.size != index.validBytes) {
@@ -256,7 +257,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
             index.size = index.validBytes;
             index.stamp = std::filesystem::last_write_time(path);
         }
-        return InputWriteResult{observeInputStore({index.stamp, index.size}, false)};
+        return InputWriteResult{observeInputStore(path, {index.stamp, index.size}, false)};
     };
     const auto computeKey = compute ? ComputeKey{compute->id, compute->output, compute->pushConstants} : ComputeKey{};
     if (compute && index.compute.contains(computeKey)) return duplicate();
@@ -326,7 +327,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         index.graphics.insert(graphics->id);
         ++index.graphicsByRecipe[recipe];
     }
-    return {observeInputStore({index.stamp, index.size}, false)};
+    return {observeInputStore(path, {index.stamp, index.size}, false)};
 }
 
 PipelineInputRequest materializedInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
