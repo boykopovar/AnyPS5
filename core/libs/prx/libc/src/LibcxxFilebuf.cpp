@@ -302,17 +302,18 @@ bool FlushPutArea(Filebuf* buffer, const Filebuf& state, BufferArea& put, bool b
                      current.external, outputEnd, &written);
         RequireSameFile(buffer, state.file);
         if (result == ConversionNoconv) return FlushRawOutput(buffer, state.file, put, buffered);
+        if (result != ConversionOk && result != ConversionPartial) return false;
         const auto consumed = static_cast<std::size_t>(ByteCount(put.begin, next));
-        if (consumed == 0) return false;
         if (consumed > remaining)
             throw std::invalid_argument("libc++ filebuf: invalid conversion input cursor");
-        if (result != ConversionOk && result != ConversionPartial) return false;
-        if (static_cast<std::size_t>(ByteCount(current.external, written)) > current.externalSize)
+        const auto produced = static_cast<std::size_t>(ByteCount(current.external, written));
+        if (produced > current.externalSize)
             throw std::invalid_argument("libc++ filebuf: invalid conversion output cursor");
+        if (consumed == 0 && produced == 0) return false;
         put.begin = const_cast<char*>(next);
         put.end = put.current;
         if (buffered) Write(&buffer->put, put);
-        if (current.external != written) {
+        if (produced != 0) {
             const BufferWindow pending{current.external, written};
             Write(&buffer->externalWindow, pending);
             if (!DrainConvertedOutput(buffer, current, pending)) return false;
@@ -510,7 +511,7 @@ extern "C" void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbu
             throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
         buffer->get = {};
         buffer->put = {};
-        if (previous.currentMode & Out) buffer->externalWindow = {};
+        buffer->externalWindow = {};
         buffer->external = external;
         buffer->externalSize = capacity;
         buffer->internal = internal;

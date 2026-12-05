@@ -41,7 +41,7 @@ struct CodecvtMethods {
     int (APS5_VABI* length)(const void*, ConversionState*, const char*, const char*, std::size_t){};
 };
 
-enum class OutputConversion { Partial, Noconv, NoProgress, PartialError };
+enum class OutputConversion { Partial, Noconv, Prefix, NoProgress, PartialError };
 
 struct Codecvt {
     const CodecvtMethods* methods{};
@@ -116,8 +116,9 @@ int APS5_VABI ConvertOut(const void* self, ConversionState* state, const char* f
     Require(first != last, "output conversion must receive pending bytes");
     if (state->front() == std::byte{}) {
         Require(target != limit, "output conversion must receive an external buffer");
-        *target = static_cast<char>(*first - 'a' + 'A');
-        *next = first + 1;
+        const bool prefix = mode == OutputConversion::Prefix;
+        *target = prefix ? '^' : static_cast<char>(*first - 'a' + 'A');
+        *next = prefix ? first : first + 1;
         *targetNext = target + 1;
         state->front() = std::byte{1};
         return 1;
@@ -489,14 +490,15 @@ void CheckConvertedOverflow(const char* path, OutputConversion mode, std::string
     Require(WriteOverflow(&buffer, EOF) == 0 && buffer.putBegin == internal && buffer.putEnd == internal + 15,
             "set up the internal put area without converting an empty buffer");
     buffer.putCurrent = internal + 2;
-    const bool success = mode == OutputConversion::Partial || mode == OutputConversion::Noconv;
+    const bool success = mode == OutputConversion::Partial || mode == OutputConversion::Noconv ||
+                         mode == OutputConversion::Prefix;
     Require(WriteOverflow(&buffer, 'c') == (success ? 'c' : EOF), "honor output conversion result");
     if (success) {
         Require(buffer.putBegin == internal && buffer.putCurrent == internal && buffer.putEnd == internal + 15,
                 "restore the internal put area after all output is written");
     } else {
         const bool partial = mode == OutputConversion::PartialError;
-        Require(buffer.putBegin == internal + (partial ? 1 : 0) && buffer.putCurrent == internal + 3 &&
+        Require(buffer.putBegin == internal + (partial ? 1 : 0) && buffer.putCurrent == internal + 2 &&
                 buffer.putEnd == internal + (partial ? 3 : 15), "retain the remaining put area after conversion fails");
     }
     RequireBytes(file, expected);
@@ -698,6 +700,7 @@ int main(int argc, char** argv) {
         CheckRawOverflow(argv[1]);
         CheckConvertedOverflow(argv[1], OutputConversion::Partial, "ABC");
         CheckConvertedOverflow(argv[1], OutputConversion::Noconv, "abc");
+        CheckConvertedOverflow(argv[1], OutputConversion::Prefix, "^ABC");
         CheckConvertedOverflow(argv[1], OutputConversion::NoProgress, "");
         CheckConvertedOverflow(argv[1], OutputConversion::PartialError, "A");
         CheckSyncWithOverflow(argv[1]);
