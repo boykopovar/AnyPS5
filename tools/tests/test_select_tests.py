@@ -715,6 +715,22 @@ class BuildErrorTests(unittest.TestCase):
                     self.assertIn(str(selected), stderr.getvalue())
                     run.assert_not_called()
 
+    def test_missing_ctest_is_reported_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            (build / "CMakeCache.txt").write_text(f"CMAKE_CTEST_COMMAND:INTERNAL={build / 'gone' / 'ctest'}\n",
+                                                  encoding="utf-8")
+            for selection in (None, '{"1": "unit"}\n'):
+                with self.subTest(selection=selection):
+                    if selection:
+                        (build / "select.tests").write_text(selection, encoding="utf-8")
+                    result = subprocess.run([sys.executable, "-I", str(TOOL), "ctest", directory],
+                                            env={**os.environ, "PATH": ""}, capture_output=True, encoding="utf-8",
+                                            timeout=60)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+                    self.assertIn("ctest not found", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+
     def test_cache_without_the_build_locations_is_reported_without_a_traceback(self):
         with tempfile.TemporaryDirectory() as directory:
             (Path(directory) / "CMakeCache.txt").write_text("# empty\n", encoding="utf-8")

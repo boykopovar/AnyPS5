@@ -471,9 +471,13 @@ def main(argv=None):
         try:
             selection = read_test_selection(selected)
         except FileNotFoundError:
-            return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
+            selection = None
         except (OSError, ValueError, RecursionError) as error:
             parser.error(f"{selected}: {error}. Run select again to regenerate the test selection")
+        if not shutil.which(command[0]):
+            parser.error(f"ctest not found: {command[0]}")
+        if selection is None:
+            return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
         if selection:
             command.append("--no-tests=error")
