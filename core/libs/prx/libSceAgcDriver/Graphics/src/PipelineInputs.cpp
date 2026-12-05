@@ -42,6 +42,7 @@ std::filesystem::path incompletePath(const std::filesystem::path& store) {
 struct IncompleteMark {
     bool present = false;
     bool readable = false;
+    bool unknownGeneration = false;
     std::string detail;
     std::vector<std::uint64_t> generations;
 };
@@ -64,6 +65,10 @@ IncompleteMark readIncompleteMark(const std::filesystem::path& store) {
     while (std::getline(in, line)) {
         trim(line);
         if (line.empty()) continue;
+        if (line == "unknown generation") {
+            mark.unknownGeneration = true;
+            continue;
+        }
         constexpr std::string_view Prefix = "generation ";
         if (!line.starts_with(Prefix)) return mark;
         std::uint64_t generation = 0;
@@ -79,8 +84,8 @@ IncompleteMark readIncompleteMark(const std::filesystem::path& store) {
 }
 
 bool markBinds(const IncompleteMark& mark, std::optional<std::uint64_t> generation) {
-    if (!mark.readable || mark.generations.empty()) return true;
-    return generation && std::ranges::find(mark.generations, *generation) != mark.generations.end();
+    if (!generation || !mark.readable || (mark.generations.empty() && !mark.unknownGeneration)) return true;
+    return std::ranges::find(mark.generations, *generation) != mark.generations.end();
 }
 
 std::string markReason(const IncompleteMark& mark) {
@@ -545,29 +550,20 @@ PipelineInputId requestIdOver(std::string_view text, const PipelineInputRequest&
 }
 
 std::uint64_t NewPipelineInputStoreGeneration() {
-    static const auto nonce = [] {
-        std::random_device random;
-        const auto clock = static_cast<std::uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
-        const auto value = ((static_cast<std::uint64_t>(random()) << 32u) | random()) ^ clock;
-        return value == 0 ? 1u : value;
-    }();
-    return nonce;
+    std::random_device random;
+    const auto clock = static_cast<std::uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+    const auto value = ((static_cast<std::uint64_t>(random()) << 32u) | random()) ^ clock;
+    return value == 0 ? 1u : value;
 }
 
-bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs) {
+bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
+                                  std::span<const std::uint64_t> lostGenerations) {
     const auto previous = readIncompleteMark(path);
-    if (previous.present && (!previous.readable || previous.generations.empty())) return true;
+    if (previous.present && (!previous.readable || (previous.generations.empty() && !previous.unknownGeneration))) return true;
     std::set<std::uint64_t> generations(previous.generations.begin(), previous.generations.end());
-    generations.insert(NewPipelineInputStoreGeneration());
-    {
-        std::ifstream in(path, std::ios::binary);
-        FileHeader header{};
-        if (in.read(reinterpret_cast<char*>(&header), sizeof(header)) &&
-            header.magic == PipelineInputsMagic && header.format == PipelineInputsFormat) {
-            generations.insert(header.generation);
-        }
-    }
+    generations.insert(lostGenerations.begin(), lostGenerations.end());
     auto text = std::to_string(pendingJobs) + " input writes failed or remained pending at shutdown\n";
+    if (generations.empty()) text += "unknown generation\n";
     for (const auto generation : generations) {
         std::array<char, 16> digits{};
         const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), generation, 16);
@@ -759,6 +755,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     contents.headerValid = scan.headerValid;
     contents.repairableHeader = scan.repairableHeader;
     contents.format = scan.format;
+    contents.generation = scan.generation;
     contents.validBytes = scan.validBytes;
     contents.bytes = scan.size;
     if (scan.present && !scan.headerValid) skipped(scan.size < sizeof(FileHeader) ? std::string("unreadable: file header missing") : "incompatible: file format " + std::to_string(scan.format) + ", this build reads " + std::to_string(PipelineInputsFormat));

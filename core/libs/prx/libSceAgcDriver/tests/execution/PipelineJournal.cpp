@@ -870,12 +870,12 @@ void ComputeInputIdentityTests() {
     request.id = Inputs::PipelineRequestInputId(request);
     Inputs::PipelineInputCompute recipe{Inputs::ComputePipelineInputId(request.id), request.id, pushConstants, identity};
     const auto inputsPath = Inputs::PipelineInputsPath();
-    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false) {
+    const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false, std::uint64_t generation = 42u) {
         std::ofstream out(inputsPath, std::ios::binary | std::ios::trunc);
         const auto write = [&](const std::vector<std::byte>& bytes) {
             out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
         };
-        write(Inputs::EncodePipelineInputsHeader(42u));
+        write(Inputs::EncodePipelineInputsHeader(generation));
         if (includeRequest) write(Inputs::EncodePipelineInputRequest(request));
         write(Inputs::EncodePipelineInputCompute(recipe));
         if (duplicateRecipe) write(Inputs::EncodePipelineInputCompute(recipe));
@@ -911,7 +911,9 @@ void ComputeInputIdentityTests() {
     {
         std::ofstream partial(inputsPath, std::ios::binary);
         const auto header = Inputs::EncodePipelineInputsHeader(43u);
-        Require(static_cast<bool>(partial.put(static_cast<char>(header.front()))), "could not seed the partial header");
+        partial.put(static_cast<char>(header.front()));
+        partial.close();
+        Require(static_cast<bool>(partial), "could not seed the partial header");
     }
     Require(hasIncompleteMark(), "the shutdown marker was ignored when the store header was incomplete");
     writeStore(true);
@@ -919,12 +921,18 @@ void ComputeInputIdentityTests() {
     Require(!check().readable, "an unreadable marker was accepted as complete");
     Require(std::filesystem::remove(marker), "the input store marker fixture could not be removed");
     std::promise<void> release;
+    std::promise<void> active;
     const auto wait = release.get_future().share();
-    const bool submitted = Inputs::RunOnPipelineJournalWriter([wait] { wait.wait(); }, 1u);
-    if (submitted) Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(25));
+    const bool submitted = Inputs::RunOnPipelineJournalWriter([wait, &active](const Inputs::SetPipelineInputGeneration& setTarget) {
+        setTarget(42u);
+        active.set_value();
+        wait.wait();
+    }, 1u);
+    const bool started = submitted && active.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (started) Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
     release.set_value();
     Inputs::FlushPipelineJournal();
-    Require(submitted && !check().readable, "a timed-out input write did not prevent verification");
+    Require(started && !check().readable, "a timed-out input write did not prevent verification");
     Require(std::filesystem::remove(marker), "the shutdown marker was not retained");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
@@ -949,9 +957,15 @@ void ComputeInputIdentityTests() {
     Require(!check().readable, "a torn input store was accepted as complete");
     recipe.pushConstants = pushConstants;
     writeStore(true);
-    Require(Inputs::RunOnPipelineJournalWriter([] { throw std::runtime_error("test input write refused"); }, 1u),
-            "the failed-write fixture could not enqueue a write");
-    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(25));
+    Require(Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration& setTarget) {
+                setTarget(42u);
+                throw std::runtime_error("test input write refused");
+            }, 1u), "the failed-write fixture could not enqueue a write");
+    Inputs::FlushPipelineJournal();
+    writeStore(true, false, 43u);
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    Require(check().matched == 1, "shutdown marked the replacement store incomplete");
+    writeStore(true);
     Require(!check().readable && std::filesystem::exists(marker), "shutdown treated a failed input write as complete");
 }
 

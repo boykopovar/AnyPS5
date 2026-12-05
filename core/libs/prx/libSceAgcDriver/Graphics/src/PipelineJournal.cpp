@@ -17,9 +17,11 @@
 #include <cstring>
 #include <deque>
 #include <fstream>
+#include <future>
 #include <limits>
 #include <map>
 #include <mutex>
+#include <new>
 #include <set>
 #include <span>
 #include <system_error>
@@ -858,7 +860,7 @@ public:
         enqueue(std::move(pending));
     }
 
-    bool Run(std::function<void()> work, std::size_t bytes) {
+    bool Run(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes) {
         if (!Enabled()) return false;
         {
             std::lock_guard lock(mutex);
@@ -867,6 +869,7 @@ public:
             Pending pending;
             pending.input = std::move(work);
             pending.inputBytes = bytes;
+            pending.inputGeneration = inputGeneration;
             queue.push_back(std::move(pending));
             queuedInputBytes += bytes;
             ++pendingInputJobs;
@@ -881,19 +884,44 @@ public:
     }
 
     void FlushAtShutdown(std::chrono::milliseconds timeout) {
+        const auto deadline = std::chrono::steady_clock::now() + timeout;
+        const auto markerBudget = std::min(timeout / 2, std::chrono::milliseconds(250));
         std::unique_lock lock(mutex);
-        idle.wait_for(lock, timeout, [&] { return queue.empty() && !writing; });
+        const auto idleWriter = [&] { return queue.empty() && !writing; };
+        idle.wait_until(lock, deadline - markerBudget, idleWriter);
+        if (pendingInputJobs == 0 && failedInputJobs == 0) idle.wait_until(lock, deadline, idleWriter);
         const auto inputJobs = pendingInputJobs + failedInputJobs;
         const auto journalJobs = queue.size() + static_cast<std::size_t>(writing) - pendingInputJobs;
-        lock.unlock();
-        if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
-        if (inputJobs == 0) return;
         try {
-            const auto inputs = PipelineInputsPath();
-            const bool marked = MarkPipelineInputsIncomplete(inputs, inputJobs);
+            std::set<std::uint64_t> generations;
+            if (inputJobs != 0) {
+                generations = failedInputGenerations;
+                if (activeInputGeneration) generations.insert(*activeInputGeneration);
+                for (const auto& pending : queue) {
+                    if (pending.inputGeneration) generations.insert(*pending.inputGeneration);
+                }
+            }
+            lock.unlock();
+            if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
+            if (inputJobs == 0) return;
+            std::packaged_task<bool()> publish([inputs = PipelineInputsPath(), inputJobs,
+                                                targets = std::vector(generations.begin(), generations.end())] {
+                std::filesystem::create_directories(inputs.parent_path());
+                auto markerLockPath = inputs;
+                markerLockPath += ".incomplete.lock";
+                FileLock markerLock(markerLockPath);
+                return markerLock.Held() && MarkPipelineInputsIncomplete(inputs, inputJobs, targets);
+            });
+            auto result = publish.get_future();
+            Libc::StartHostThread(std::move(publish)).detach();
+            if (result.wait_until(deadline) != std::future_status::ready) {
+                std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; shutdown marker publication timed out\n", inputJobs);
+                return;
+            }
             std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; %s shutdown marker\n",
-                         inputJobs, marked ? "saved" : "could not save");
+                         inputJobs, result.get() ? "saved" : "could not save");
         } catch (const std::exception& error) {
+            if (lock.owns_lock()) lock.unlock();
             std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; cannot save shutdown marker: %s\n",
                          inputJobs, error.what());
         }
@@ -933,8 +961,9 @@ private:
         std::uint32_t kind = 0;
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
-        std::function<void()> input;
+        std::function<void(const SetPipelineInputGeneration&)> input;
         std::size_t inputBytes = 0;
+        std::optional<std::uint64_t> inputGeneration;
     };
 
     static std::atomic<Journal*>& created() {
@@ -1122,6 +1151,7 @@ private:
                 wake.wait(lock, [&] { return !queue.empty(); });
                 pending = std::move(queue.front());
                 queue.pop_front();
+                activeInputGeneration = pending.inputGeneration;
                 writing = true;
             }
             bool failed = false;
@@ -1130,7 +1160,11 @@ private:
                     std::filesystem::create_directories(path.parent_path());
                     FileLock lock(lockPath);
                     if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
-                    pending.input();
+                    pending.input([this](std::uint64_t generation) {
+                        std::lock_guard lock(mutex);
+                        activeInputGeneration = generation;
+                        inputGeneration = generation;
+                    });
                 } else {
                     write(pending);
                 }
@@ -1144,8 +1178,17 @@ private:
                 std::lock_guard lock(mutex);
                 if (pending.input) {
                     --pendingInputJobs;
-                    if (failed) ++failedInputJobs;
+                    if (failed) {
+                        ++failedInputJobs;
+                        if (activeInputGeneration) {
+                            try {
+                                failedInputGenerations.insert(*activeInputGeneration);
+                            } catch (const std::bad_alloc&) {
+                            }
+                        }
+                    }
                 }
+                activeInputGeneration.reset();
                 pending.input = {};
                 queuedInputBytes -= pending.inputBytes;
                 writing = false;
@@ -1289,24 +1332,24 @@ private:
             counters.writeFailures.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
-        bool fresh = false;
-        bool overCap = false;
+        bool fresh;
+        std::uint64_t indexedBytes;
         {
             std::lock_guard lock(mutex);
             fresh = !headerValid;
-            if (!fresh) {
-                const auto size = std::filesystem::file_size(path, error);
-                if (error) fresh = true;
-                else if (size > validBytes) {
-                    const auto tail = validTail(path, validBytes, size);
-                    if (tail < size) std::filesystem::resize_file(path, tail, error);
-                    if (error) fresh = true;
-                    else validBytes = tail;
-                }
-            }
-            overCap = !fresh && validBytes + batchSize > maxBytes;
+            indexedBytes = validBytes;
         }
-        if (overCap) {
+        if (!fresh) {
+            const auto size = std::filesystem::file_size(path, error);
+            if (error) fresh = true;
+            else if (size > indexedBytes) {
+                const auto tail = validTail(path, indexedBytes, size);
+                if (tail < size) std::filesystem::resize_file(path, tail, error);
+                if (error) fresh = true;
+                else indexedBytes = tail;
+            }
+        }
+        if (!fresh && (indexedBytes > maxBytes || batchSize > maxBytes - indexedBytes)) {
             std::uint64_t needed = batchSize;
             std::vector<ShaderRecompiler::PipelineIdentity> held;
             for (const auto& module : pending.modules) {
@@ -1341,7 +1384,7 @@ private:
         appendRecord(pending.kind, pending.payload);
         if (!fresh) {
             const auto size = std::filesystem::file_size(path, error);
-            if (!error && size < validBytes) {
+            if (!error && size < indexedBytes) {
                 if (!indexLocked()) throw std::runtime_error("the journal could not be read");
                 return false;
             }
@@ -1361,7 +1404,7 @@ private:
         if (file.fail()) throw std::runtime_error("the journal write failed");
         std::lock_guard lock(mutex);
         headerValid = true;
-        validBytes = (fresh ? padded(sizeof(FileHeader)) : validBytes) + batch.size();
+        validBytes = (fresh ? padded(sizeof(FileHeader)) : indexedBytes) + batch.size();
         for (const auto& identity : missing) writtenModules.insert(identity);
         writtenRecords.insert(recordHash);
         counters.recordedModules.fetch_add(missing.size(), std::memory_order_relaxed);
@@ -1384,6 +1427,9 @@ private:
     std::size_t queuedInputBytes = 0;
     std::size_t pendingInputJobs = 0;
     std::size_t failedInputJobs = 0;
+    std::optional<std::uint64_t> inputGeneration;
+    std::optional<std::uint64_t> activeInputGeneration;
+    std::set<std::uint64_t> failedInputGenerations;
     bool writing = false;
     bool indexed = false;
     bool headerValid = false;
@@ -1882,7 +1928,7 @@ void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool
     Journal::Instance().RecordCompute(shader, pushConstants);
 }
 
-bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes) {
+bool RunOnPipelineJournalWriter(std::function<void(const SetPipelineInputGeneration&)> work, std::size_t bytes) {
     return Journal::Instance().Run(std::move(work), bytes);
 }
 
