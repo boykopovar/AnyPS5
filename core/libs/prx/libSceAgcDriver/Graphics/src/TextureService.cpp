@@ -321,7 +321,14 @@ void TextureService::workerLoop() {
             if (found == tables.end() || found->second.state != TableState::Queued) continue;
             found->second.state = TableState::Reading;
             lock.unlock();
-            readTable(found->second);
+            try {
+                readTable(found->second);
+            } catch (const std::exception&) {
+                lock.lock();
+                found->second.state = TableState::Queued;
+                changed.notify_all();
+                continue;
+            }
             lock.lock();
             ++totals.workerPrepared;
             continue;
@@ -710,14 +717,21 @@ void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& loc
 }
 
 void TextureService::completeTable(Tracked& tracked, Recorder& recorder, Lock& lock) {
+    changed.wait(lock, [&] { return tracked.state != TableState::Reading; });
     if (tracked.state == TableState::Queued) {
         std::erase(queue, tracked.id);
         tracked.state = TableState::Reading;
         lock.unlock();
-        readTable(tracked);
+        try {
+            readTable(tracked);
+        } catch (...) {
+            lock.lock();
+            tracked.state = TableState::Queued;
+            changed.notify_all();
+            throw;
+        }
         lock.lock();
     }
-    changed.wait(lock, [&] { return tracked.state != TableState::Reading; });
     if (tracked.state == TableState::Prepared) commitTable(tracked, recorder, lock, tracked.pending.size());
 }
 
