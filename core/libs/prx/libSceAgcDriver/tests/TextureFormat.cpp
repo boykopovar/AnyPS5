@@ -9,6 +9,8 @@
 #include <limits>
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -332,6 +334,55 @@ void packedFloatDccClearTests() {
     }
 }
 
+void color1555DccClearTests() {
+    for (std::uint32_t swap = 0; swap < 4; ++swap) Require(DccAlphaOnMsb(VK_FORMAT_A1R5G5B5_UNORM_PACK16, swap) == (swap < 2u), "a 1_5_5_5 target with component swap " + std::to_string(swap) + " did not keep its DCC alpha in the field that holds the export alpha");
+    struct Case {
+        DccKeys keys;
+        bool alphaOnMsb;
+        std::uint16_t texel;
+        std::array<float, 4> clear;
+    };
+    for (const auto& test : {Case{DccKeys::Clear0000, true, 0x0000u, {0, 0, 0, 0}}, Case{DccKeys::Clear0001, true, 0x8000u, {0, 0, 0, 1}}, Case{DccKeys::Clear1110, true, 0x7fffu, {1, 1, 1, 0}}, Case{DccKeys::Clear1111, true, 0xffffu, {1, 1, 1, 1}},
+                             Case{DccKeys::Clear0000, false, 0x0000u, {0, 0, 0, 0}}, Case{DccKeys::Clear0001, false, 0x001fu, {0, 0, 1, 0}}, Case{DccKeys::Clear1110, false, 0xffe0u, {1, 1, 0, 1}}, Case{DccKeys::Clear1111, false, 0xffffu, {1, 1, 1, 1}}}) {
+        const std::string what = std::string("the ") + DccKeysName(test.keys) + " DCC clear of an A1R5G5B5 target with its DCC alpha " + (test.alphaOnMsb ? "in bit 15" : "in bits 0-4");
+        std::array<std::uint16_t, 8> texels{};
+        texels.fill(0x5a5au);
+        Require(FillDccClear(VK_FORMAT_A1R5G5B5_UNORM_PACK16, test.keys, test.alphaOnMsb, std::as_writable_bytes(std::span(texels))), what + " was not encoded");
+        for (const auto texel : texels) Require(texel == test.texel, what + " stored the wrong halfword");
+        std::array<std::uint32_t, 4> pattern{};
+        std::memcpy(pattern.data(), texels.data(), sizeof(pattern));
+        VkClearColorValue clear{};
+        Require(ClearColorForTexel(VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, pattern, clear), what + " has no host clear value");
+        for (std::uint32_t component = 0; component < 4; ++component) Require(clear.float32[component] == test.clear[component], what + " cleared the wrong A1R5G5B5 components");
+    }
+}
+
+void dccClearChannelTests() {
+    std::array<std::byte, 16> texels{};
+    alignas(64) std::array<std::uint8_t, 16> keys{};
+    GuestTextureResource resource{};
+    resource.dccAddress = reinterpret_cast<std::uint64_t>(keys.data());
+    const auto read = [&](std::uint32_t format, std::uint8_t key) {
+        keys.fill(key);
+        resource.format = format;
+        return TextureClearKeys(resource, keys.size() * 256u);
+    };
+    for (const std::uint32_t format : {1u, 2u, 5u, 6u, 7u, 8u, 11u, 12u, 13u}) {
+        const auto name = "guest format " + std::to_string(format);
+        Require(read(format, 0x00) == DccKeys::Clear0000 && read(format, 0x40) == DccKeys::Clear0001 && read(format, 0x80) == DccKeys::Clear1110 && read(format, 0xc0) == DccKeys::Clear1111, name + " must keep its 0000, 0001, 1110 and 1111 DCC clear codes");
+    }
+    for (const auto format : {VK_FORMAT_R8_UNORM, VK_FORMAT_R8_SNORM, VK_FORMAT_R8_SINT, VK_FORMAT_R16_SFLOAT, VK_FORMAT_R32_SFLOAT}) {
+        for (const bool alphaOnMsb : {false, true}) {
+            for (const auto keys : {DccKeys::Clear0001, DccKeys::Clear1110, DccKeys::Clear1111}) Require(FillDccClear(format, keys, alphaOnMsb, texels), std::string("a one-channel ") + DccKeysName(keys) + " DCC clear was not encoded");
+        }
+    }
+    for (const bool alphaOnMsb : {false, true}) {
+        std::array<std::uint8_t, 16> pairs{};
+        Require(FillDccClear(VK_FORMAT_R8G8_UNORM, DccKeys::Clear0001, alphaOnMsb, std::as_writable_bytes(std::span(pairs))), "a two-channel 0001 DCC clear was not encoded");
+        for (std::size_t index = 0; index < pairs.size(); ++index) Require(pairs[index] == ((index % 2u == 1u) == alphaOnMsb ? 0xffu : 0u), "a two-channel 0001 DCC clear did not set the channel gfx8_get_dcc_clear_parameters takes as alpha");
+    }
+}
+
 void fillContractTests() {
     std::array<std::uint32_t, 4> texels;
     texels.fill(0xdeadbeefu);
@@ -461,6 +512,8 @@ void RunTextureFormatTests() {
     convertedDccClearTests();
     singleDccKeysTests();
     packedFloatDccClearTests();
+    color1555DccClearTests();
+    dccClearChannelTests();
     fillContractTests();
     gcnBufferFormatTests();
     guestFormatLookupTests();
