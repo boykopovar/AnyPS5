@@ -308,6 +308,7 @@ void TextureService::readTable(Tracked& tracked) {
     for (const auto& key : wanted) prepared.push_back(prepare(key));
     std::lock_guard lock(mutex);
     tracked.words = std::move(shape.words);
+    tracked.surfaceEpoch = ~std::uint64_t{0};
     tracked.pageGenerations.assign(pages, generation);
     tracked.oldest = generation;
     tracked.pending = std::move(prepared);
