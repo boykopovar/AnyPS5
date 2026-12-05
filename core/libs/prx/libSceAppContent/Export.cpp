@@ -6,6 +6,8 @@
 #include "prx/libc/include/RemoveTree.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/KernelStatfs.hpp"
 #include "prx/libSceNpEntitlementAccess/EntitlementsIni.hpp"
 #include <algorithm>
 #include <cerrno>
@@ -162,8 +164,22 @@ int APS5_VABI sceAppContentCheckBundleLicenseOnDisc(uint32_t serviceLabel, const
 
 int APS5_VABI sceAppContentDownloadDataGetBlockSize(const AppContentMountPoint* mountPoint, size_t* blockSize) {
     if (!initialized.load()) return SCE_APP_CONTENT_ERROR_NOT_INITIALIZED;
-    if (!mountPoint || !blockSize) return SCE_APP_CONTENT_ERROR_PARAMETER;
-    NotImplemented_nid_no_patch(__func__);
+    if (!blockSize) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    const auto mount = CopyMountPoint(mountPoint);
+    if (!mount) return SCE_APP_CONTENT_ERROR_PARAMETER;
+    if (!IsDownloadMountPoint(*mount)) return SCE_APP_CONTENT_ERROR_NOT_MOUNTED;
+
+    const int savedErrno = errno;
+    const auto directory = ResolvePath_nid_no_patch(mount->data);
+    if (std::filesystem::create_directories(directory)) RecordWrittenPath_nid_no_patch(directory);
+    KernelStatfs filesystem{};
+    const int status = PosixStatfs_nid_no_patch(mount->data, &filesystem);
+    errno = savedErrno;
+    if (status != 0 || filesystem.f_bsize == 0 || filesystem.f_bsize > std::numeric_limits<size_t>::max()) {
+        throw std::runtime_error("sceAppContentDownloadDataGetBlockSize: no usable block size for " + directory.string());
+    }
+    const auto size = static_cast<size_t>(filesystem.f_bsize);
+    return GuestCopyOut_nid_no_patch(blockSize, &size, sizeof(size)) ? 0 : SCE_APP_CONTENT_ERROR_PARAMETER;
 }
 
 int APS5_VABI sceAppContentGetGameTrialsFlag(uint32_t* gameTrialsFlag) {
