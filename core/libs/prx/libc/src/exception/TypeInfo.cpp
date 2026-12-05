@@ -23,23 +23,6 @@ bool APS5_VABI CatchTypeInfo(const std::type_info* self, const std::type_info* t
     return Match(self, thrown, *object);
 }
 
-bool APS5_VABI UpcastTypeInfo(const std::type_info* self, const ClassTypeInfo* base, void** object) {
-    if (!self || !base || !object) throw std::invalid_argument("invalid RTTI upcast arguments");
-    Search search {base};
-    Bases(self, *object, search);
-    if (search.count != 1) return false;
-    *object = search.found;
-    return true;
-}
-
-bool APS5_VABI UpcastTypeInfoResult(const ClassTypeInfo*, const ClassTypeInfo*, const void*, ClassTypeInfo::__upcast_result&) {
-    throw std::runtime_error("RTTI __upcast_result is not supported");
-}
-
-bool APS5_VABI DynamicCastTypeInfo(const ClassTypeInfo*, std::ptrdiff_t, ClassTypeInfo::__sub_kind, const ClassTypeInfo*, const void*, const ClassTypeInfo*, const void*, ClassTypeInfo::__dyncast_result&) {
-    throw std::runtime_error("RTTI __dyncast_result is not supported");
-}
-
 ClassTypeInfo::__sub_kind APS5_VABI FindPublicTypeInfo(const ClassTypeInfo* self, std::ptrdiff_t src2dst,
                                                        const void* object, const ClassTypeInfo* sourceType,
                                                        const void* source) {
@@ -184,9 +167,19 @@ LibcException::TypeInfoVtable _ZTVN10__cxxabiv129__pointer_to_member_type_infoE_
 
 namespace {
 struct FundamentalTypeRecord { const void* vtable; const char* name; };
+struct ClassTypeRecord { const void* vtable; const char* name; };
+constinit const ClassTypeRecord SharedCountType {
+    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy,
+    "NSt3__114__shared_countE",
+};
 }
 
 extern "C" {
+constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
+    &_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix.destroy,
+    "NSt3__119__shared_weak_countE",
+    0, 1, &SharedCountType, 0,
+};
 FundamentalTypeRecord _ZTIv_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "v"};
 FundamentalTypeRecord _ZTIw_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "w"};
 FundamentalTypeRecord _ZTIb_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "b"};

@@ -85,6 +85,7 @@ bool LaneSource(const IrProgram& program, const IrValue& value) {
     case IrOpcode::DataAppend:
     case IrOpcode::DataConsume:
     case IrOpcode::LoadVectorWindow:
+    case IrOpcode::LoadSplitState:
     case IrOpcode::DataOrderedCount:
     case IrOpcode::DataOrderedSwap:
         return true;
@@ -525,6 +526,7 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
             case IrOpcode::ReadLane: {
                 requirements.subgroupBallot = true;
                 requirements.subgroupShuffle = true;
+                requirements.readFirstLane = requirements.readFirstLane || inst->Opcode() == IrOpcode::ReadFirstLane;
                 if (inst->Opcode() == IrOpcode::DppMoveU32) {
                     requirements.subgroupLocalInvocationId = true;
                 }
