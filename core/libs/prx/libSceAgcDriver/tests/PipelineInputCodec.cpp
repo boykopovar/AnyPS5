@@ -105,6 +105,17 @@ int main() try {
     const auto graphicsFile = root / "graphics-inputs";
     GraphicsPipelineRecipe recipe{};
     recipe.stages.push_back({ShaderRecompiler::ShaderStage::Vertex, {17u, 19u}, 0, false});
+    auto clamped = recipe;
+    clamped.state.depth.emplace();
+    clamped.state.depthBias = true;
+    clamped.state.depthBiasClamp = 1.0f;
+    const auto clampKey = PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped));
+    clamped.state.depthBiasClamp = 2.0f;
+    RequireCodec(clampKey == PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped)),
+                 "equivalent nonzero depth bias clamps consumed separate input caps");
+    clamped.state.depthBiasClamp = 0.0f;
+    RequireCodec(clampKey != PipelineInputRecipeId(EncodeGraphicsPipelineRecipe(clamped)),
+                 "clamped and unclamped pipelines shared an input cap");
     PipelineInputGraphics graphics;
     graphics.recipeFormat = PipelineInputsRecipeVersion;
     graphics.recipe = EncodeGraphicsPipelineRecipe(recipe);

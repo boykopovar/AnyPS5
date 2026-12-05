@@ -164,7 +164,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 }
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
-          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false) {
+          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
+          bool retryStageInputs = false, bool expectDeferredInputs = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -180,6 +181,17 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     };
     vertex.useCache = false;
     auto vertexResult = std::make_shared<const ShaderRecompiler::RecompileResult>(ShaderRecompiler::Recompile(vertex));
+    if (retryStageInputs) {
+        using namespace AgcDriver::Graphics;
+        const auto path = PipelineInputsPath();
+        std::filesystem::create_directories(path.parent_path());
+        auto header = EncodePipelineInputsHeader();
+        header.front() ^= std::byte{1};
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        out.close();
+        Require(static_cast<bool>(out), "could not seed an incompatible input store");
+    }
     if (recordInputs) vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, vertexResult, nullptr);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult->pushConstants.size());
 
@@ -233,12 +245,31 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     const auto capture = invocation.Capture(runtime);
     auto pixelResult = invocation.Materialize(*capture);
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
+    if (expectDeferredInputs) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        Require(!ReadPipelineInputs(PipelineInputsPath()).present, "a stage-only write used space before its graphics recipe");
+        std::vector<std::byte> pressure(std::size_t{9} << 20u);
+        const std::array<ShaderRecompiler::MemoryRegion, 2> extraMemory{{
+            vertexMemory.front(), {reinterpret_cast<std::uintptr_t>(pressure.data()), pressure}
+        }};
+        for (const auto marker : {std::byte{1}, std::byte{2}}) {
+            pressure.front() = marker;
+            static_cast<void>(RecordGraphicsPipelineStageInput(vertex, extraMemory, vertexResult, nullptr));
+        }
+    }
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, vertexResult.get(), 0},
         {ShaderStage::Fragment, pixelResult.get(), PixelPushOffset(vertexPush, target)}
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
+    if (retryStageInputs) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the incompatible input store");
+        device.Draw(state, draw, shaders);
+    }
     if (probeRecordingQueue) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
@@ -559,6 +590,7 @@ struct JournalRecordHeader {
 static_assert(sizeof(JournalRecordHeader) == 24);
 
 constexpr std::uint32_t JournalModuleRecord = 1u;
+constexpr std::uint32_t JournalGraphicsRecord = 2u;
 constexpr std::uint32_t JournalComputeRecord = 3u;
 constexpr std::uint32_t JournalHeaderBytes = 32u;
 
@@ -1143,7 +1175,8 @@ int main(int argc, char** argv) {
     try {
         const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
         const bool computeInput = recoverInputHeader || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input");
-        const bool graphicsInput = argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--graphics-input";
+        const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
+        const bool graphicsInput = stageRetry || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--graphics-input");
         const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
         const bool verifyGraphics = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-graphics";
         const bool externalDirectory = argc == 3 && (computeInput || graphicsInput || verifyRetranslation || verifyGraphics);
@@ -1196,7 +1229,7 @@ int main(int argc, char** argv) {
                 const auto code = Program(red);
                 const auto color = DecodeTarget(target);
                 for (std::uint32_t input = 0; input < 3; ++input) {
-                    Draw(*device, color, code, false, true, input);
+                    Draw(*device, color, code, false, true, input, false, false, input == 0);
                     FlushPipelineInputs();
                 }
                 const auto limited = ReadPipelineInputs(PipelineInputsPath());
@@ -1229,7 +1262,7 @@ int main(int argc, char** argv) {
                         "the graphics recipe did not distinguish generated barycentric stages from guest stages");
                 Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
                 const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
-                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, true);
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, !stageRetry, stageRetry);
                 ExpectTexel(*device, target, 0x801f, "the graphics input fixture");
                 FlushPipelineInputs();
                 const auto contents = ReadPipelineInputs(PipelineInputsPath());
@@ -1257,6 +1290,52 @@ int main(int argc, char** argv) {
                 const auto strict = check();
                 Require(strict.readable && strict.graphics == 1 && strict.graphicsMatched == 1 && strict.graphicsSubstituted == 0,
                         "the recorded graphics pipeline was not verified");
+                {
+                    auto legacyRecipe = recipe;
+                    legacyRecipe.state.depth.emplace();
+                    legacyRecipe.state.depthBias = true;
+                    legacyRecipe.state.depthBiasClamp = 2.0f;
+                    auto barycentric = graphics;
+                    const std::array<ShaderStage, 2> generated{ShaderStage::TessellationControl, ShaderStage::TessellationEvaluation};
+                    for (std::size_t index = 0; index < generated.size(); ++index) {
+                        PipelineInputStage stage;
+                        stage.stage = generated[index];
+                        stage.output = {17u + index, 21u + index};
+                        stage.generator = PipelineInputGenerator::BarycentricTessellation;
+                        stage.parameters.resize(static_cast<std::size_t>(PipelineInputGeneratorParameter::Count));
+                        barycentric.stages.insert(barycentric.stages.begin() + 1 + index, stage);
+                        legacyRecipe.stages.insert(legacyRecipe.stages.begin() + 1 + index, {stage.stage, stage.output, 0, false});
+                    }
+                    const auto previous = directory / "legacy-pipelines.journal";
+                    std::vector<std::byte> file(JournalHeaderBytes);
+                    std::ifstream source(journal, std::ios::binary);
+                    source.read(reinterpret_cast<char*>(file.data()), file.size());
+                    Require(static_cast<bool>(source), "could not read the journal header for the coverage fixture");
+                    source.close();
+                    AppendJournalRecord(file, JournalGraphicsRecord, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                    std::ofstream out(previous, std::ios::binary);
+                    out.write(reinterpret_cast<const char*>(file.data()), file.size());
+                    out.close();
+                    Require(out.good(), "could not write the legacy barycentric journal");
+                    for (std::size_t index = 1; index <= generated.size(); ++index) legacyRecipe.stages[index].generated = true;
+                    legacyRecipe.state.depthBiasClamp = 1.0f;
+                    barycentric.recipe = EncodeGraphicsPipelineRecipe(legacyRecipe);
+                    for (auto& stage : legacyRecipe.stages) stage.identity = {};
+                    barycentric.id = GraphicsPipelineInputId(barycentric.stages, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                    const auto capture = directory / "barycentric.inputs";
+                    std::ofstream store(capture, std::ios::binary);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        store.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(barycentric));
+                    store.close();
+                    Require(store.good(), "could not write the barycentric coverage fixture");
+                    const auto checked = AgcDriver::Tools::CheckPipelineInputs({capture, previous});
+                    Require(checked.readable && checked.graphics == 1 && checked.graphicsMatched == 1,
+                            "format-20 coverage missed equivalent depth clamps or a legacy barycentric pair");
+                }
                 auto substituted = graphics;
                 substituted.stages.front().substitution = PipelineInputSubstitution::StandIn;
                 for (auto& stage : recipe.stages) stage.identity = {};
