@@ -13,11 +13,50 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 namespace {
 
 constexpr std::uint32_t Untouched = 0xdeadbeefu;
 constexpr std::int32_t SupportNeoMode = 0x00800000;
+
+class StraddlingBuffer {
+public:
+    static constexpr std::size_t Half = 0x10000;
+    StraddlingBuffer() {
+#ifdef _WIN32
+        base_ = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, Half * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        DWORD previous = 0;
+        if (!base_ || !VirtualProtect(base_ + Half, Half, PAGE_NOACCESS, &previous)) throw std::runtime_error("could not map a straddling buffer");
+#else
+        void* mapped = mmap(nullptr, Half * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped == MAP_FAILED) throw std::runtime_error("could not map a straddling buffer");
+        base_ = static_cast<std::uint8_t*>(mapped);
+        if (mprotect(base_ + Half, Half, PROT_NONE) != 0) throw std::runtime_error("could not protect a straddling buffer");
+#endif
+    }
+    ~StraddlingBuffer() {
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, Half * 2);
+#endif
+    }
+    StraddlingBuffer(const StraddlingBuffer&) = delete;
+    StraddlingBuffer& operator=(const StraddlingBuffer&) = delete;
+    std::uint32_t* Words(std::size_t writable) {
+        auto* words = reinterpret_cast<std::uint32_t*>(base_ + Half) - writable;
+        std::fill(words, words + writable, Untouched);
+        return words;
+    }
+
+private:
+    std::uint8_t* base_ = nullptr;
+};
 
 constexpr std::array<std::uint32_t, 12> ClearState{
     0xc0012800u, 0x80000000u, 0x80000000u, 0xc0001200u, 0, 0xc0055800u, 0x2ec47fc0u, 0xffffffffu, 0, 0, 0, 10,
@@ -73,6 +112,12 @@ void CheckState(const std::array<std::uint32_t, Words>& state, const std::string
     words.fill(Untouched);
     Require(sceGnmDrawInitDefaultHardwareState200_nid_disambig1(words.data() + 1, 0x101) == 0x100, mode + ": a longer buffer did not get 256 dwords");
     Require(words.back() == Untouched, mode + ": a longer buffer was written past 256 dwords");
+    Require(sceGnmDrawInitDefaultHardwareState200_nid_disambig1(nullptr, 0x100) == static_cast<std::uint32_t>(-1), mode + ": a null buffer was accepted");
+    Require(sceGnmDrawInitDefaultHardwareState200_nid_disambig1(reinterpret_cast<std::uint32_t*>(std::uintptr_t{0x10}), 0x100) == static_cast<std::uint32_t>(-1), mode + ": an unwritable buffer was accepted");
+    StraddlingBuffer straddling;
+    auto* partial = straddling.Words(0x40);
+    Require(sceGnmDrawInitDefaultHardwareState200_nid_disambig1(partial, 0x100) == static_cast<std::uint32_t>(-1), mode + ": a partly unwritable buffer was accepted");
+    Require(std::all_of(partial, partial + 0x40, [](std::uint32_t word) { return word == Untouched; }), mode + ": a partly unwritable buffer was written");
 }
 
 void Put32(std::vector<std::uint8_t>& bytes, std::size_t offset, std::uint32_t value) {
