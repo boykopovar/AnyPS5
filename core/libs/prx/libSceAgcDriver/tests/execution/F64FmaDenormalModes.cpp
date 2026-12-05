@@ -259,7 +259,7 @@ std::uint32_t Check(const Case& item, const Mode& mode, bool keepsDenormals, boo
         if (actual == expected) continue;
         const std::string message = std::string(item.name) + " " + mode.name + " of " + Hex(item.rows[tid][0]) + ", " + Hex(item.rows[tid][1]) + " and " + Hex(item.rows[tid][2]) + " is " + Hex(actual) + ", expected " + Hex(expected);
         const bool denormal = IsF64Denormal(item.rows[tid][0]) || IsF64Denormal(item.rows[tid][1]) || IsF64Denormal(item.rows[tid][2]) || IsF64Denormal(expected);
-        Require((DeviceFlushed(item, mode, tid, actual) && !keepsDenormals) || (flushed && denormal), message);
+        Require((DeviceFlushed(item, mode, tid, actual) && !keepsDenormals) || (flushed && denormal && !IsF64Nan(expected)), message);
         std::printf("skipped %s, the device flushes f64 denormals without DenormPreserve support\n", message.c_str());
         ++skipped;
     }

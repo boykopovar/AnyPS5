@@ -35,6 +35,10 @@ inline bool IsF64Denormal(std::uint64_t bits) {
     return (bits & 0x7ff0000000000000ull) == 0u && (bits & 0x000fffffffffffffull) != 0u;
 }
 
+inline bool IsF64Nan(std::uint64_t bits) {
+    return (bits & 0x7ff0000000000000ull) == 0x7ff0000000000000ull && (bits & 0x000fffffffffffffull) != 0u;
+}
+
 inline F64DenormalFlush MeasureF64DenormalFlush(AgcDriver::VulkanDevice& device) {
     constexpr std::uint32_t threads = 2;
     constexpr std::uint32_t words = 4;

@@ -178,13 +178,13 @@ std::uint32_t Run(AgcDriver::VulkanDevice& device, std::uint32_t denorm, bool fl
     std::uint32_t skipped = 0;
     for (std::uint32_t tid = 0; tid < Threads; ++tid) {
         const auto pack = [&](const std::uint32_t* words) { return words[0] | (static_cast<std::uint64_t>(words[1]) << 32u); };
-        const bool denormal = IsF64Denormal(pack(Rows[tid])) || IsF64Denormal(pack(&Expected[denorm][tid][0])) || IsF64Denormal(pack(&Expected[denorm][tid][2]));
         for (std::uint32_t word = 0; word < Results; ++word) {
             const auto actual = Output[tid * Results + word];
             const auto expected = Expected[denorm][tid][word];
             if (actual == expected) continue;
             const std::string message = "v_trig_preop_f64 f64 denormal mode " + std::to_string(denorm) + ": lane " + std::to_string(tid) + " word " + std::to_string(word) + " is " + Hex(actual) + ", expected " + Hex(expected);
-            Require(flushed && denormal, message);
+            const std::uint64_t wanted = pack(&Expected[denorm][tid][word & ~1u]);
+            Require(flushed && (IsF64Denormal(pack(Rows[tid])) || IsF64Denormal(wanted)) && !IsF64Nan(wanted), message);
             std::printf("skipped %s, the device flushes f64 denormals without DenormPreserve support\n", message.c_str());
             ++skipped;
         }

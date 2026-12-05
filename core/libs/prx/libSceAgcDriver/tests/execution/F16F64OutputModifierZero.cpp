@@ -534,7 +534,7 @@ std::uint32_t Check(bool f64, std::uint32_t mode, std::uint32_t omod, bool flush
                 continue;
             }
             if (actual == expected) continue;
-            Require(flushed && denormal, where + ", expected " + Hex(expected));
+            Require(flushed && denormal && !IsF64Nan(pack(ExpectedF64[variant][tid])), where + ", expected " + Hex(expected));
             std::printf("skipped %s, expected %s, the device flushes f64 denormals without DenormPreserve support\n", where.c_str(), Hex(expected).c_str());
             ++skipped;
         }

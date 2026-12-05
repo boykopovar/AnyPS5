@@ -275,7 +275,7 @@ std::uint32_t Check(const std::uint32_t (&expected)[Threads][Results], const std
             const std::string message = "f64 arithmetic nan: " + mode + " lane " + std::to_string(tid) + " " + Names[index / 2u] + " of " +
                 Hex(Rows[tid][1], Rows[tid][0]) + " and " + Hex(Rows[tid][3], Rows[tid][2]) + " is " + Hex(actual[1], actual[0]) + ", expected " + Hex(wanted[1], wanted[0]);
             const bool denormal = IsF64Denormal(Pack(Rows[tid][0], Rows[tid][1])) || IsF64Denormal(Pack(Rows[tid][2], Rows[tid][3])) || IsF64Denormal(Pack(wanted[0], wanted[1]));
-            Require(flushed && denormal, message);
+            Require(flushed && denormal && !IsF64Nan(Pack(wanted[0], wanted[1])), message);
             std::printf("skipped %s, the device flushes f64 denormals without DenormPreserve support\n", message.c_str());
             ++skipped;
         }
