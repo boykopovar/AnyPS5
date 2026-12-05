@@ -227,6 +227,7 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         Require(!SingleLevelSamplerWords(state->sampler, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
         std::shared_ptr<Sampler> sampler = context.samplerCache != nullptr ? context.samplerCache->Get(context, state->sampler, state->depthCompare, false, !table, integerBorder) : std::make_shared<Sampler>(context, descriptor);
         const std::array<std::shared_ptr<Sampler>, 1> paired{sampler};
+        RequireDisablesDegammaOn(state->resource.format, 1u, paired);
         const bool forcedSrgb = ForcesDegammaOn(state->resource.format, 1u, paired);
         if (forcedSrgb) {
             if (!texture->HasSrgbView()) throw BindlessKeyRefusal("a direct bindless sampler that forces sRGB decoding needs an sRGB texture view");
