@@ -739,18 +739,20 @@ void discardTests(const Device& device) {
     ++modeOf[updated];
     Require(table.Insert(RecordKey(updated), DeviceImageValue{fixture.slots[updated], modeOf[updated], 0u, 0u}) == DeviceImageKeys::Insertion::Updated,
             "the discard fixture did not update a published key");
-    auto discarded = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
-    table.Publish(recorder);
-    fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *discarded, 0x777u), Groups);
-    Recorder::FailNextSubmitsForTest(1u);
-    bool failed = false;
-    try {
-        recorder.Submit();
-    } catch (const std::exception&) {
-        failed = true;
+    for (std::uint32_t attempt = 0; attempt < 2u; ++attempt) {
+        auto discarded = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
+        table.Publish(recorder);
+        fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *discarded, 0x777u), Groups);
+        Recorder::FailNextSubmitsForTest(1u);
+        bool failed = false;
+        try {
+            recorder.Submit();
+        } catch (const std::exception&) {
+            failed = true;
+        }
+        Recorder::FailNextSubmitsForTest(0u);
+        Require(failed, "the injected submit failure did not fail the batch");
     }
-    Recorder::FailNextSubmitsForTest(0u);
-    Require(failed, "the injected submit failure did not fail the batch");
     auto result = std::make_shared<Buffer>(fixture.context, Threads * 4u, AddressUsage);
     table.Publish(recorder);
     fixture.pipeline->Record(recorder.Commands(), table.Heap(), fixture.MakePush(2u, Iterations, *result, 0x778u), Groups);
