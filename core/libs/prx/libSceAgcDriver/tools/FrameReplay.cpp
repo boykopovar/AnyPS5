@@ -310,18 +310,29 @@ struct SharedRange {
 std::mutex sharedRangesLock;
 std::map<std::uint64_t, SharedRange> sharedRanges;
 
-bool sharedRangeOf(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset) {
-    if (bytes == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
-    const std::lock_guard lock(sharedRangesLock);
+decltype(sharedRanges)::const_iterator findSharedRange(std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 0) return sharedRanges.cend();
     const auto next = sharedRanges.upper_bound(address);
-    if (next == sharedRanges.begin()) return false;
+    if (next == sharedRanges.begin()) return sharedRanges.cend();
     const auto range = std::prev(next);
-    if (address + bytes > range->second.end) return false;
+    if (address >= range->second.end || bytes > range->second.end - address) return sharedRanges.cend();
+    return range;
+}
+
+bool sharedRangeOf(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* offset) {
+    const std::lock_guard lock(sharedRangesLock);
+    const auto range = findSharedRange(address, bytes);
+    if (range == sharedRanges.cend()) return false;
     const int duplicate = fcntl(range->second.file, F_DUPFD_CLOEXEC, 0);
     if (duplicate < 0) throw std::system_error(errno, std::generic_category(), "frame replay: duplicate a shared range backing");
     *file = duplicate;
     *offset = address - range->first;
     return true;
+}
+
+bool sharedRangeAllowsHostFallback(std::uintptr_t address, std::size_t bytes) {
+    const std::lock_guard lock(sharedRangesLock);
+    return findSharedRange(address, bytes) != sharedRanges.cend();
 }
 
 bool sharedRangeRuns(std::uintptr_t address, std::size_t bytes, int* file, GuestArena::SharedBackingRun* runs, std::size_t capacity, std::size_t* count) {
@@ -387,6 +398,7 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
 #ifdef __linux__
     GuestArena::GuestArenaSetSharedBacking_nid_postfix(&sharedRangeOf);
     GuestArena::GuestArenaSetSharedBackingRuns_nid_postfix(&sharedRangeRuns);
+    GuestArena::GuestArenaSetSharedBackingHostFallback_nid_no_patch(&sharedRangeAllowsHostFallback);
     std::vector<const FrameMemoryChunk*> newlyWatched;
 #endif
     std::vector<bool> owned;

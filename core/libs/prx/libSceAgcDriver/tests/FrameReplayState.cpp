@@ -179,6 +179,10 @@ void testAdjacentSharedBacking(const std::filesystem::path& directory) {
     check(count == 1 && run.offset == 0 && run.bytes == 2 * Page, "the run resolver did not return one continuous file range");
     close(file);
     check(!GuestArena::GuestArenaSharedBacking_nid_postfix(address(bytes + Page), 3 * Page, &file, &offset), "the backing covers a gap between captured ranges");
+    check(GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address(bytes + Page / 2), Page), "a failed import of joined replay backing cannot retry with a host pointer");
+    check(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address(bytes + Page), 3 * Page), "a range crossing a gap can retry as replay backing");
+    check(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address(bytes + 2 * Page), Page), "an unbacked range can retry as replay backing");
+    check(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(address(bytes), 0), "an empty range can retry as replay backing");
 #else
     static_cast<void>(directory);
 #endif
