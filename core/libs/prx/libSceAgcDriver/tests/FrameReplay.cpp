@@ -1645,13 +1645,10 @@ void testRewindReleasedAfterLastCall(const std::filesystem::path& tool) {
     for (std::size_t offset = 0; offset < CopyBytes; offset += 4096) source[offset] = std::byte{1};
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
-    const auto build = [&](const std::uint32_t* chunk, std::uint32_t words) {
-        auto buffer = commands(layout.firstCommands);
-        auto* const control = sceAgcDcbRewind(&buffer, 0) + 1;
-        sceAgcDcbJump(&buffer, 0, 0, chunk, words);
-        return std::pair{control, Packet{layout.firstCommands, static_cast<std::uint32_t>(buffer.cursor_up - layout.firstCommands), 0, {}}};
-    };
-    auto [control, packet] = build(nullptr, 0);
+    auto buffer = commands(layout.firstCommands);
+    auto* const control = sceAgcDcbRewind(&buffer, 0) + 1;
+    sceAgcDcbJump(&buffer, 0, 0, nullptr, 0);
+    Packet packet{layout.firstCommands, static_cast<std::uint32_t>(buffer.cursor_up - layout.firstCommands), 0, {}};
 
     flip();
     check(sceAgcDriverSubmitDcb(&packet) == 0, "submission failed");
@@ -1659,7 +1656,8 @@ void testRewindReleasedAfterLastCall(const std::filesystem::path& tool) {
     auto chunk = commands(layout.secondCommands);
     for (std::size_t offset = 0; offset < CopyBytes; offset += CopyBytes / 8) sceAgcDcbDmaData(&chunk, 0, DmaMemory, 0, at(target + offset), DmaMemory, 0, at(source + offset), CopyBytes / 8, 0, 1, 0);
     writeDone(chunk, layout.label);
-    build(layout.secondCommands, static_cast<std::uint32_t>(chunk.cursor_up - layout.secondCommands));
+    auto jump = commands(control + 1);
+    sceAgcDcbJump(&jump, 0, 0, layout.secondCommands, static_cast<std::uint32_t>(chunk.cursor_up - layout.secondCommands));
     release(control);
     waitUntil([&] { return !parkedOn(control); }, "the queue did not leave the released REWIND");
     flip();
