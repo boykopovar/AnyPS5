@@ -1,9 +1,5 @@
 # libSceAgcDriver
 
-## change [1_5_5_5 color targets]
-
-- [1_5_5_5 color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) render into A1R5G5B5: X bits 0-4, Y 5-9, Z 10-14, W 15 ([fpPS4](https://github.com/red-prig/fpPS4) `kSurfaceFormat1_5_5_5`; packed 16-bit textures entry). STD, ALT, STD_REV, ALT_REV fill XYZW with RGBA, BGRA, ABGR, ARGB ([Mesa 26.2.2](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-26.2.2/src/amd/common/ac_formats.c) `ac_translate_colorswap`); shadPS4 and KytyPS5 (which names it 5_5_5_1) swap red and blue. GPU tests check texels, DCC clears and blending on the host; the export direction and which field each blend constant reaches are not measured on a PS5. UNORM only. Throw: blending other than a copy and alpha-to-coverage with STD_REV or ALT_REV, which keep alpha in X; unclamped blending, whose merge would read the R16_UINT view as float; resolves between swaps. PPSA06699 renders into it.
-
 ## change [5_6_5 color targets]
 
 - [5_6_5 color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/State.cpp) (libSceAgcDriver) render into R5G6B5: X bits 0-4, Y 5-10, Z 11-15. `SWAP_STD_REV` (2) writes the exports as they are and `SWAP_STD` (0) with X and Z exchanged, following `ac_translate_colorswap` in [Mesa 26.2.2 ac_formats.c](https://gitlab.freedesktop.org/mesa/mesa/-/blob/mesa-26.2.2/src/amd/common/ac_formats.c). Format, mapping and write mask are tested, and an execution test compares the texels drawn in both orders on the host device. The export direction, which field each blend constant reaches, and destination alpha reading 1 (as Vulkan defines it) are not measured on a PS5. Throw: other swaps and number types; a CB DCC decompress or eliminate of clear codes other than 0000 and a multisampled fast clear, which have no R5G6B5 encoding; unclamped blending, whose merge would read the R16_UINT view as float. PPSA27305 renders into it with `SWAP_STD_REV` (discussion #6434).
