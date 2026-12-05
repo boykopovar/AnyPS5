@@ -40,7 +40,7 @@ void Check(std::uint32_t stride, std::uint32_t records, bool scalar, bool dynami
     memory.kind = scalar ? ResourceKind::ScalarBuffer : ResourceKind::Buffer;
     program.Resources().memoryInfo.push_back(memory);
     auto& load = scalar ? emit(IrOpcode::ReadConstBuffer, IrType::U32, {&descriptor, &constant(0u)})
-                        : emit(IrOpcode::LoadBufferU32, IrType::U32, {&descriptor, &constant(0u), &constant(0u), &constant(0u), &constant(1u)});
+                        : emit(IrOpcode::LoadBufferU32, IrType::U32, {&descriptor, &constant(0u), &constant(0u), &constant(0u), &constant(0u), &constant(1u)});
     load.SetFlags(MemoryFlags{0u, 0u});
     emit(IrOpcode::ReferenceU32, IrType::Void, {&load});
     ResourceTracker{}.Track(program);
