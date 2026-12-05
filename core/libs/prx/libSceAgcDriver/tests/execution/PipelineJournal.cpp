@@ -224,12 +224,15 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto capture = invocation.Capture(runtime);
     auto pixelResult = invocation.Materialize(*capture);
+    if (pixelResult->bindlessHeap != heap) {
+        auto adjusted = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
+        adjusted->bindlessHeap = heap;
+        pixelResult = std::move(adjusted);
+    }
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
-    auto drawnPixel = *pixelResult;
-    drawnPixel.bindlessHeap = heap;
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, vertexResult.get(), 0},
-        {ShaderStage::Fragment, &drawnPixel, PixelPushOffset(vertexPush, target)}
+        {ShaderStage::Fragment, pixelResult.get(), PixelPushOffset(vertexPush, target)}
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
