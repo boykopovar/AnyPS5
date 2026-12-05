@@ -166,6 +166,7 @@ bool KeepsQueueState(std::span<const std::uint32_t> commands) {
         if ((header >> 30u) != 3u || Pm4::Predicated(header) || Pm4::PacketWords(header) > commands.size() - cursor) return false;
         const auto opcode = (header >> 8u) & 0xffu;
         const bool plainNop = opcode == 0x10u && ((header >> 2u) & 0x3fu) == 0;
+        if (opcode == 0x37u && (Pm4::PacketWords(header) < 2u || (commands[cursor + 1] & 0xf00u) == 0)) return false;
         if (!plainNop && !Pm4::IsTagMarker(commands.subspan(cursor, Pm4::PacketWords(header))) && opcode != 0x37u && opcode != 0x3cu && opcode != 0x93u && opcode != 0x42u && opcode != 0x49u && opcode != 0x50u && opcode != 0x58u) return false;
         cursor += Pm4::PacketWords(header);
     }
@@ -699,6 +700,7 @@ Driver::ParkResume Driver::resumeAt(const Submission& submission, std::optional<
     if (submission.suspend || submission.source == nullptr) return refuse(ParkWithoutGuestCommands);
     if (submission.directWords != std::numeric_limits<std::size_t>::max()) return refuse(ParkInsideIndirect);
     if (submission.registerLists.size() != 0) return refuse(ParkWithRegisterLists);
+    if (submission.heldAtSubmit.lower_bound(cursor) != submission.heldAtSubmit.end()) return refuse(ParkWithAcceptedWait);
     if (parked && (!KeepsQueueState(std::span(submission.commands).first(cursor)) || !RewindPrefixesKeepQueueState(submission.rewindParent))) return refuse(ParkAfterQueueState);
     for (auto flip = submission.flips.lower_bound(cursor); flip != submission.flips.end(); ++flip) {
         if (EopRelease(std::span(submission.commands).subspan(flip->first))) return refuse(ParkBeforeReservedFlip);
@@ -722,6 +724,7 @@ const char* Driver::describeParkRefusal(std::uint64_t reason) {
     if (reason == ParkWithoutGuestCommands) return "with no command buffer in guest memory (a suspend point, a CPU flip or an empty submission)";
     if (reason == ParkAfterQueueState) return "after packets of its submission that set queue state or are not known to leave it unchanged, which a submit resumed at the wait would not run";
     if (reason == ParkWordsChanged) return "on command words that guest memory no longer holds as the driver read them";
+    if (reason == ParkWithAcceptedWait) return "with a wait already satisfied when the submission was accepted";
     return "at a wait landed before a guest read";
 }
 
