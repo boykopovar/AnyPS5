@@ -1536,6 +1536,7 @@ public:
     bool retired = false;
     bool replacedHtile = false;
     VkImageAspectFlags replacementClear = 0;
+    std::uint64_t replacementDepthGeneration = 0;
 
     bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
         const auto end = address + bytes;
@@ -4727,11 +4728,19 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         for (const auto& candidate : surfaces()) {
             if (candidate.get() == surface || candidate->context.device != context.device || !candidate->replacedHtile || !candidate->retired || !candidate->active->load(std::memory_order_acquire)) continue;
             const auto& other = candidate->target;
-            if (other.htileAddress == target.htileAddress && other.htileStencil == target.htileStencil && HtileMetadataBytes(other.extent) == HtileMetadataBytes(target.extent)) candidate->replacementClear |= htileCleared;
+            if (other.htileAddress == target.htileAddress && other.htileStencil == target.htileStencil && HtileMetadataBytes(other.extent) == HtileMetadataBytes(target.extent)) {
+                candidate->replacementClear |= htileCleared;
+                if ((htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && mirrorable(other)) candidate->replacementDepthGeneration = GuestMemory::TrackerGeneration();
+            }
         }
     }
     if (surface != nullptr) {
-        htileCleared |= std::exchange(surface->replacementClear, 0u);
+        auto savedClear = std::exchange(surface->replacementClear, 0u);
+        if ((savedClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && surface->replacementDepthGeneration != 0u &&
+            GuestMemory::StoredAllSince_nid_no_patch(surface->target.address, static_cast<std::size_t>(surface->MirrorBytes()), surface->replacementDepthGeneration)) {
+            savedClear &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        htileCleared |= savedClear;
         surface->replacedHtile = false;
     }
     const bool created = surface == nullptr;
