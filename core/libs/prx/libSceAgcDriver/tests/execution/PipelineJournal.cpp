@@ -1087,6 +1087,35 @@ int main(int argc, char** argv) {
                     Require(request != contents.requests.end() && request->stage == stage.stage && request->output == stage.output && stage.output == recipe.stages[index].identity,
                             "the graphics recipe lost its recorded stage input identity");
                 }
+                const auto journal = PipelineJournalPath();
+                const auto inputs = PipelineInputsPath();
+                const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputs, journal}); };
+                const auto strict = check();
+                Require(strict.readable && strict.graphics == 1 && strict.graphicsMatched == 1 && strict.graphicsSubstituted == 0,
+                        "the recorded graphics pipeline was not verified");
+                auto substituted = graphics;
+                substituted.stages.front().substitution = PipelineInputSubstitution::StandIn;
+                for (auto& stage : recipe.stages) stage.identity = {};
+                substituted.id = GraphicsPipelineInputId(substituted.stages, EncodeGraphicsPipelineRecipe(recipe));
+                const auto writeStore = [&](std::size_t requests) {
+                    std::ofstream out(inputs, std::ios::binary | std::ios::trunc);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (std::size_t index = 0; index < requests; ++index) write(EncodePipelineInputRequest(contents.requests[index]));
+                    write(EncodePipelineInputGraphics(substituted));
+                    out.close();
+                    Require(out.good(), "the graphics input fixture could not write the input store");
+                };
+                writeStore(contents.requests.size());
+                const auto standIn = check();
+                Require(standIn.readable && standIn.graphics == 1 && standIn.graphicsMatched == 0 && standIn.graphicsSubstituted == 1,
+                        "a substituted graphics input was mistaken for a matching capture");
+                writeStore(0);
+                const auto missing = check();
+                Require(missing.readable && missing.graphics == 1 && missing.graphicsMatched == 0 && missing.graphicsSubstituted == 0,
+                        "the checker accepted graphics stages with missing requests");
                 return 0;
             }
             if (computeInput) {

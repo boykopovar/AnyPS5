@@ -13,6 +13,7 @@
 #include <functional>
 #include <memory>
 #include <optional>
+#include <set>
 #include <span>
 #include <utility>
 #include <vector>
@@ -84,12 +85,13 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 [[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
 void FlushPipelineJournal();
-struct JournalComputeRecipes {
+struct JournalPipelineRecipes {
     std::uint64_t sourceVersion = 0;
     std::vector<std::pair<ShaderRecompiler::PipelineIdentity, bool>> keys;
+    std::set<std::vector<std::byte>> graphics;
 };
 
-[[nodiscard]] std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesystem::path& path);
+[[nodiscard]] std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::filesystem::path& path);
 
 struct JournalComputePipeline {
     ShaderRecompiler::PipelineIdentity identity;
