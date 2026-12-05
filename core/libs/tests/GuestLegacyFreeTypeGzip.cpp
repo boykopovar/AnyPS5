@@ -1,5 +1,9 @@
 #include "prx/libfreetype/libfreetype.hpp"
 #include "prx/libfreetype/include/GuestStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include <algorithm>
@@ -68,6 +72,17 @@ struct Counter {
 
 void Require(bool value) {
     if (!value) std::abort();
+}
+
+std::uintptr_t g_streamAddr = 0;
+std::uintptr_t g_sourceAddr = 0;
+std::size_t g_streamHits = 0;
+std::size_t g_sourceHits = 0;
+
+void StreamHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_streamAddr && bytes == sizeof(LegacyFreeType::GuestStreamRec)) ++g_streamHits;
+    if (address == g_sourceAddr && bytes == sizeof(LegacyFreeType::GuestStreamRec)) ++g_sourceHits;
+    errno = EIO;
 }
 
 template <class F>
@@ -565,5 +580,58 @@ int main() {
     length = output.size();
     Require(Rejects([&] { FT_Gzip_Uncompress_nid_postfix(&memory, readOnlyOutput.As<std::uint8_t>(), &length, Gzip.data(), Gzip.size()); }));
     Require(length == output.size() && counter.allocations == counter.frees);
+
+    {
+#ifdef _WIN32
+        const std::size_t pageSize = 4096;
+        void* mapping = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(mapping != nullptr);
+#else
+        const long configuredPageSize = sysconf(_SC_PAGESIZE);
+        const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+        void* mapping = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+#endif
+        auto* base = static_cast<char*>(mapping);
+        auto* mappedStream = reinterpret_cast<LegacyFreeType::GuestStreamRec*>(base);
+        auto* mappedSource = reinterpret_cast<LegacyFreeType::GuestStreamRec*>(base + 256);
+        *mappedStream = {};
+        *mappedSource = {};
+        mappedSource->base = const_cast<std::uint8_t*>(Plain.data());
+        mappedSource->size = Plain.size();
+        mappedSource->memory = &memory;
+        g_streamAddr = reinterpret_cast<std::uintptr_t>(mappedStream);
+        g_sourceAddr = reinterpret_cast<std::uintptr_t>(mappedSource);
+        g_streamHits = 0;
+        g_sourceHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&StreamHostWriteHook);
+        errno = 71;
+        Require(FT_Stream_OpenGzip_nid_postfix(mappedStream, mappedSource) == InvalidFileFormat);
+        const int savedErrno = errno;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(savedErrno == 71);
+        Require(g_streamHits == 1 && g_sourceHits == 1);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapping, pageSize);
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize)) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                *mappedStream = {};
+                *mappedSource = {};
+                mappedSource->base = const_cast<std::uint8_t*>(Gzip.data());
+                mappedSource->size = Gzip.size();
+                mappedSource->memory = &memory;
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(mapping), pageSize, ignore, nullptr);
+                Require(FT_Stream_OpenGzip_nid_postfix(mappedStream, mappedSource) == 0);
+                if (mappedStream->close) mappedStream->close(mappedStream);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(mapping, pageSize);
+        }
+        munmap(mapping, pageSize);
+#else
+        VirtualFree(mapping, 0, MEM_RELEASE);
+#endif
+    }
     return 0;
 }
