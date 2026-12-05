@@ -195,6 +195,7 @@ private:
         SetAllocation allocation;
     };
     std::list<Recycled> recycleOrder;
+    std::list<Recycled> spareRecycleEntries;
     std::map<RecycleKey, std::deque<std::list<Recycled>::iterator>> recycled;
     std::list<Recycled> recycledDedicated;
     std::vector<SetAllocation> kept;

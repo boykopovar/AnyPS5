@@ -6061,7 +6061,7 @@ bool DescriptorCache::TakeRewritten(VkDescriptorSetLayout layout, std::optional<
     taken = std::move(entry->allocation);
     found->second.pop_back();
     if (found->second.empty()) recycled.erase(found);
-    recycleOrder.erase(entry);
+    spareRecycleEntries.splice(spareRecycleEntries.begin(), recycleOrder, entry);
     return true;
 }
 
@@ -6097,7 +6097,13 @@ void DescriptorCache::Recycle(VkDescriptorSetLayout layout, const SetAllocation&
         return;
     }
     try {
-        recycleOrder.push_back({key, allocation});
+        if (spareRecycleEntries.empty()) {
+            recycleOrder.push_back({key, allocation});
+        } else {
+            const auto entry = spareRecycleEntries.begin();
+            *entry = {key, allocation};
+            recycleOrder.splice(recycleOrder.end(), spareRecycleEntries, entry);
+        }
     } catch (...) {
         release(allocation, {});
         return;
