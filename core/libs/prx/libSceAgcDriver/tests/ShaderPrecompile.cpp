@@ -408,6 +408,19 @@ int main(int argc, char** argv) {
             Require(okRun.stdoutText.find("\"variants_prepared\":2") != std::string::npos, ("expected variants_prepared:2 in success JSON: " + okRun.stdoutText).c_str());
             Require(okRun.stdoutText.find("\"journal_dropped_records\":0") != std::string::npos, ("expected journal_dropped_records:0 in success JSON: " + okRun.stdoutText).c_str());
 
+            const auto cacheHit = RunPrecompileTool(toolPath, cliCache, okInput, cacheRoot.path / "hit.json", cacheRoot.path / "hit.log");
+            Require(cacheHit.exitCode == 0 && cacheHit.stdoutText.find("\"disk_cache_writes\":0") != std::string::npos, "cache hit should succeed without writes");
+
+            const auto blockedCache = cacheRoot.path / "blocked-cache";
+            WriteBytes(blockedCache, okBlob);
+            const auto writeFailure = RunPrecompileTool(toolPath, blockedCache, okInput, cacheRoot.path / "write-failure.json", cacheRoot.path / "write-failure.log");
+            Require(writeFailure.exitCode == 1, "cache persistence failure should return 1");
+            Require(writeFailure.stdoutText.find("\"ok\":false") != std::string::npos &&
+                    writeFailure.stdoutText.find("\"failed\":0") != std::string::npos &&
+                    writeFailure.stdoutText.find("\"disk_cache_write_failures\":") != std::string::npos &&
+                    writeFailure.stdoutText.find("\"disk_cache_write_failures\":0") == std::string::npos,
+                    ("expected a persistence failure after successful preparation: " + writeFailure.stdoutText).c_str());
+
             std::vector<std::byte> secondOkBlob;
             secondOkBlob.insert(secondOkBlob.end(), validHeaderWave64.begin(), validHeaderWave64.end());
             secondOkBlob.insert(secondOkBlob.end(), codeBytes.begin(), codeBytes.end());
