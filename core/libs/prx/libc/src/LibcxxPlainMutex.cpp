@@ -41,11 +41,8 @@ Fn RequireForward(const std::atomic<Fn>& slot, const char* function) {
 }
 
 PthreadMutex* CheckedMutex(PthreadMutex* self, const char* function) {
-    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0)
-        throw std::invalid_argument(std::string(function) + ": invalid mutex address");
-    PreservedErrno savedErrno;
-    const GuestArena::HostWrite write(self, sizeof(PthreadMutex));
-    if (!write.Open() || !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0 ||
+        !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
         throw std::invalid_argument(std::string(function) + ": invalid mutex address");
     return self;
 }
@@ -79,7 +76,14 @@ bool APS5_VABI _ZNSt3__15mutex8try_lockEv_nid_postfix(PthreadMutex* self) {
 }
 
 void APS5_VABI _ZNSt3__15mutexD1Ev_nid_postfix(PthreadMutex* self) {
-    static_cast<void>(RequireForward(registeredDestroy, __func__)(CheckedMutex(self, __func__)));
+    const DestroyFn destroy = RequireForward(registeredDestroy, __func__);
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0)
+        throw std::invalid_argument(std::string(__func__) + ": invalid mutex address");
+    PreservedErrno savedErrno;
+    const GuestArena::HostWrite write(self, sizeof(PthreadMutex));
+    if (!write.Open() || !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
+        throw std::invalid_argument(std::string(__func__) + ": invalid mutex address");
+    static_cast<void>(destroy(self));
 }
 
 }

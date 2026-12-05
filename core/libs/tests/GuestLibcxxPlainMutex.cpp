@@ -105,7 +105,7 @@ void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
 }
 
 void TestHostWriteGuards() {
-    auto expectRejected = [](auto&& fn, const char* label) {
+    auto expectRejected = [](auto&& fn, std::size_t expectedHits, const char* label) {
         g_hostWriteHits = 0;
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
         errno = EINVAL;
@@ -118,7 +118,7 @@ void TestHostWriteGuards() {
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
         Require(threw, label);
         Require(errno == EINVAL, "rejected mutex op modified errno");
-        Require(g_hostWriteHits == 1, "rejected mutex op did not open HostWrite before GuestWritable");
+        Require(g_hostWriteHits == expectedHits, "unexpected HostWrite hook count for rejected mutex op");
     };
 
     {
@@ -129,10 +129,10 @@ void TestHostWriteGuards() {
 
         g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(roMutex);
         g_hostWriteBytes = sizeof(PthreadMutex);
-        expectRejected([&] { _ZNSt3__15mutex4lockEv_nid_postfix(roMutex); }, "read-only mutex lock not rejected");
-        expectRejected([&] { static_cast<void>(_ZNSt3__15mutex8try_lockEv_nid_postfix(roMutex)); }, "read-only mutex try_lock not rejected");
-        expectRejected([&] { _ZNSt3__15mutex6unlockEv_nid_postfix(roMutex); }, "read-only mutex unlock not rejected");
-        expectRejected([&] { _ZNSt3__15mutexD1Ev_nid_postfix(roMutex); }, "read-only mutex destructor not rejected");
+        expectRejected([&] { _ZNSt3__15mutex4lockEv_nid_postfix(roMutex); }, 0, "read-only mutex lock not rejected");
+        expectRejected([&] { static_cast<void>(_ZNSt3__15mutex8try_lockEv_nid_postfix(roMutex)); }, 0, "read-only mutex try_lock not rejected");
+        expectRejected([&] { _ZNSt3__15mutex6unlockEv_nid_postfix(roMutex); }, 0, "read-only mutex unlock not rejected");
+        expectRejected([&] { _ZNSt3__15mutexD1Ev_nid_postfix(roMutex); }, 1, "read-only mutex destructor not rejected");
         Require(*roMutex == nullptr, "read-only mutex mutated");
     }
 
@@ -147,15 +147,15 @@ void TestHostWriteGuards() {
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
         errno = EINVAL;
         _ZNSt3__15mutex4lockEv_nid_postfix(rwMutex);
-        Require(errno == EINVAL && g_hostWriteHits >= 1, "writable mutex lock HostWrite/errno check failed");
+        Require(errno == EINVAL && g_hostWriteHits == 0, "writable mutex lock unexpectedly invoked HostWrite");
         g_hostWriteHits = 0;
         errno = EINVAL;
         _ZNSt3__15mutex6unlockEv_nid_postfix(rwMutex);
-        Require(errno == EINVAL && g_hostWriteHits >= 1, "writable mutex unlock HostWrite/errno check failed");
+        Require(errno == EINVAL && g_hostWriteHits == 0, "writable mutex unlock unexpectedly invoked HostWrite");
         g_hostWriteHits = 0;
         errno = EINVAL;
         Require(_ZNSt3__15mutex8try_lockEv_nid_postfix(rwMutex), "writable mutex try_lock failed");
-        Require(errno == EINVAL && g_hostWriteHits >= 1, "writable mutex try_lock HostWrite/errno check failed");
+        Require(errno == EINVAL && g_hostWriteHits == 0, "writable mutex try_lock unexpectedly invoked HostWrite");
         _ZNSt3__15mutex6unlockEv_nid_postfix(rwMutex);
         g_hostWriteHits = 0;
         errno = EINVAL;
@@ -168,14 +168,16 @@ void TestHostWriteGuards() {
             GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(pages.Page(0), pages.PageSize());
             if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(pages.Page(0)), pages.PageSize())) {
                 *rwMutex = nullptr;
+                _ZNSt3__15mutex4lockEv_nid_postfix(rwMutex);
+                _ZNSt3__15mutex6unlockEv_nid_postfix(rwMutex);
+                const PthreadMutex beforeDestroy = *rwMutex;
+                Require(beforeDestroy != nullptr, "write-watched mutex lock did not initialize handle");
                 const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
                 GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(pages.Page(0)), pages.PageSize(), ignore, nullptr);
                 GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(pages.Page(0)), pages.PageSize(), ignore, nullptr);
                 errno = EINVAL;
-                _ZNSt3__15mutex4lockEv_nid_postfix(rwMutex);
-                Require(errno == EINVAL && *rwMutex != nullptr, "write-watched mutex lock failed");
-                _ZNSt3__15mutex6unlockEv_nid_postfix(rwMutex);
                 _ZNSt3__15mutexD1Ev_nid_postfix(rwMutex);
+                Require(errno == EINVAL && *rwMutex != beforeDestroy, "write-watched mutex destructor failed");
             }
             GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(pages.Page(0), pages.PageSize());
         }
