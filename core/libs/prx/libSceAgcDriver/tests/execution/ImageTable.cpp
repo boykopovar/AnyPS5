@@ -670,6 +670,7 @@ struct Outcome {
     std::uint64_t variantId = 0;
     std::uint64_t artifactId = 0;
     std::uint32_t imageTableCount = 0;
+    std::uint32_t runtimeImageCount = 0;
     bool imageTableBinding = false;
     bool sampledTableBinding = false;
     bool storageTableBound = false;
@@ -709,6 +710,7 @@ Outcome Execute(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> 
     outcome.variantId = result.PipelineVariantId();
     outcome.artifactId = result.variantId;
     outcome.imageTableFaults = result.imageTableFaults;
+    outcome.runtimeImageCount = result.runtimeImageCount;
     outcome.poisonedSrtReads = result.poisonedSrtReads;
     outcome.cacheable = AgcDriver::DriverDetail::CacheableResult(result);
     outcome.imageTableReadRanges = result.imageTableReadRanges;
@@ -3867,6 +3869,13 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--direct-runtime-fields") == 0) {
+            Fill();
+            const auto outcome = RunDirect(*device, PointClamp, Image(FloatTexels.data(), Format32Float));
+            Require(outcome.runtimeImageCount != 0u && !Faulted(outcome), "direct sampled image did not lower to runtime descriptor fields");
+            RequireRed(outcome, 0u, Lanes, [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); }, "direct sampled image with runtime descriptor fields");
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-address") == 0) {

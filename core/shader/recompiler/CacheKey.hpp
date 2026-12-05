@@ -415,7 +415,7 @@ private:
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
-        if (PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        if (value.bindlessImages || PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
     }
 };
 

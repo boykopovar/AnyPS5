@@ -61,6 +61,22 @@ void Run(AgcDriver::VulkanDevice& device, bool heap) {
         RecompileRequest request{{ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0u, {}}, {32u, 0u, userData, compute, std::nullopt, std::nullopt, regions}, device.Target(), {0u, 0u, 0u, 128u}};
         const auto shader = Recompile(request);
         Require(shader.bindlessHeap == heap, "materialization fixture did not select the requested image table ABI");
+        if (heap && iteration == 0u) {
+            Require(shader.runtimeImageCount == 0u, "the heap-limit fixture uses a direct runtime image");
+            Require(request.target.descriptorLimits.has_value(), "the heap-limit fixture has no device descriptor limits");
+            const auto limited = [&] {
+                auto copy = request;
+                copy.target.descriptorLimits->afterBindStageResources = copy.target.descriptorLimits->heapSampledImages;
+                return copy;
+            }();
+            bool refused = false;
+            try {
+                static_cast<void>(Recompile(limited));
+            } catch (const std::runtime_error& error) {
+                refused = std::string_view(error.what()).find("the bindless heap layout exceeds a descriptor limit") != std::string_view::npos;
+            }
+            Require(refused, "the over-limit bindless-only layout was not refused at recompile time");
+        }
         if (artifact.variantId == 0u) artifact = shader;
         else Require(shader.cacheHit && shader.variantId == artifact.variantId, "bindless table changed the compiled artifact");
         if (iteration == 1u && !heap) {

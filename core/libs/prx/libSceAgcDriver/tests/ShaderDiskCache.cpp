@@ -3376,6 +3376,7 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--runtime-descriptor-fields") {
+            require(PipelineSpecialization::RuntimeDescriptorFields(true), "the runtime descriptor fields test requires APS5_RUNTIME_DESCRIPTOR_FIELDS");
             verifyRuntimeDescriptorFields();
             std::cout << "runtime descriptor fields tests passed\n";
             return 0;

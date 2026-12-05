@@ -17,6 +17,16 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pointer_vsharp_fixed_table COMMAND agc_driver_image_table_tests --pointer-vsharp-fixed)
     add_test(NAME agc_driver_pointer_vsharp_fixed_offset_table COMMAND agc_driver_image_table_tests --pointer-vsharp-fixed-offset)
     add_test(NAME agc_driver_nested_image_table_shared_scan COMMAND agc_driver_image_table_tests --nested-shared-scan)
+    add_test(NAME agc_driver_nested_image_table_runtime_fields COMMAND agc_driver_image_table_tests --nested)
+    add_test(NAME agc_driver_direct_image_runtime_fields COMMAND agc_driver_image_table_tests --direct-runtime-fields)
+    set_tests_properties(agc_driver_nested_image_table_runtime_fields agc_driver_direct_image_runtime_fields PROPERTIES
+            ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1;APS5_RUNTIME_DESCRIPTOR_FIELDS=1"
+            ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:"
+            SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+    if(WIN32)
+        set_property(TEST agc_driver_nested_image_table_runtime_fields agc_driver_direct_image_runtime_fields APPEND PROPERTY
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     set(perDrawCliTests agc_driver_nested_image_table agc_driver_nested_image_table_large agc_driver_nested_image_table_budget agc_driver_nested_sampler_table agc_driver_pointer_phi_sampler_table agc_driver_pointer_phi_ballot_table agc_driver_pointer_phi_copies_table agc_driver_pointer_phi_lane_and_table agc_driver_pointer_phi_high_table agc_driver_pointer_phi_high_second_lane_table agc_driver_pointer_phi_lane_not_table agc_driver_pointer_vsharp_select_table agc_driver_pointer_hop_table agc_driver_pointer_vsharp_fixed_table agc_driver_pointer_vsharp_fixed_offset_table agc_driver_nested_image_table_shared_scan)
     set_tests_properties(${perDrawCliTests} PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PIPELINE_JOURNAL=1" SKIP_RETURN_CODE 77 TIMEOUT 30 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
