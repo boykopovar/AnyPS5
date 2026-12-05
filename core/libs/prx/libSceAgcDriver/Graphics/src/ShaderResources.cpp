@@ -2719,6 +2719,9 @@ struct ReusedTable {
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
     std::vector<std::uint64_t> imageSamplers;
     std::vector<std::uint32_t> samplers;
+    // The numeric class each sampler table entry was paired with (0: float, 1: integer, 2: none),
+    // replayed as-is because a replay resolves no entries.
+    std::vector<std::uint32_t> borderClasses;
     std::vector<std::string> bound;
     bool replayable = false;
     std::vector<std::uint32_t> representatives;
@@ -3309,6 +3312,7 @@ void ShaderResources::buildComplete() {
             source.pinnedLod.reset();
             source.opaqueBlackPairings.clear();
             source.borderMapping.reset();
+            source.borderClass.reset();
         }
         for (const auto& deferred : deferredImages) resolveImageBinding(*deferred.binding, bindings[deferred.index], std::span<const std::shared_ptr<Sampler>>(samplers).subspan(deferred.firstSampler, deferred.samplerCount));
         previousSampled = {};
@@ -6579,6 +6583,32 @@ std::shared_ptr<Texture> ShaderResources::fastTexture(ImageRecord& record) {
     return std::move(record.texture);
 }
 
+namespace {
+
+bool GuestSamplerClampsToBorder(std::span<const std::uint32_t> words) {
+    const auto resource = DecodeSamplerResource(words);
+    return resource.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || resource.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || resource.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+}
+
+}
+
+void ShaderResources::pairSamplerBorderClass(std::size_t index, bool integerImage) {
+    auto& source = samplerSources.at(index);
+    if (!source.tableEntry || !GuestSamplerClampsToBorder(source.words)) return;
+    if (!source.borderClass.has_value()) source.borderClass = integerImage;
+    Require(*source.borderClass == integerImage, "a sampler table entry is paired with sampled images of both numeric classes, which one border color cannot encode");
+    if (source.integerBorder == integerImage) return;
+    source.integerBorder = integerImage;
+    const auto pinned = source.pinnedLod.has_value() ? PinnedLodSamplerWords(source.words, *source.pinnedLod) : source.words;
+    const std::span<const std::uint32_t> words = pinned;
+    if (context.samplerCache != nullptr && !SamplerCacheDisabled()) samplers[index] = context.samplerCache->Get(context, words, source.compareEnable, false, false, integerImage);
+    else {
+        auto resource = DecodeSamplerResource(words, false, false, integerImage);
+        resource.compareEnable = source.compareEnable;
+        samplers[index] = std::make_shared<Sampler>(context, resource);
+    }
+}
+
 void ShaderResources::applySamplerVariants() {
     for (std::size_t index = 0; index < samplerSources.size(); ++index) {
         auto& source = samplerSources[index];
@@ -6624,6 +6654,16 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
                     if (((binding.imageSamplers[element] >> sampler) & 1u) == 0 || !HoldsLodAtZero(source.words)) continue;
                     Require(!source.pinnedLod.has_value() || *source.pinnedLod == minLod, "an S# that holds the LOD at 0 is paired with images of different minimum LODs");
                     source.pinnedLod = minLod;
+                }
+            }
+            if (!shaderSamplers.empty()) {
+                const auto firstSampler = static_cast<std::size_t>(shaderSamplers.data() - samplers.data());
+                const bool integerImage = ShaderRecompiler::DepthBitsTextureWidth(words[1], words[3]) == 0u && [&] {
+                    const auto numeric = ShaderRecompiler::SampledTextureNumericClass(static_cast<ShaderRecompiler::IrBufferFormat>(resource.format));
+                    return numeric == ShaderRecompiler::IrTextureNumericClass::Uint || numeric == ShaderRecompiler::IrTextureNumericClass::Sint;
+                }();
+                for (std::uint32_t sampler = 0; sampler < shaderSamplers.size() && sampler < 32u; ++sampler) {
+                    if (((binding.imageSamplers[element] >> sampler) & 1u) != 0) pairSamplerBorderClass(firstSampler + sampler, integerImage);
                 }
             }
             const bool forcedSrgb = ForcesDegammaOn(resource.format, binding.imageSamplers[element], shaderSamplers);
@@ -6892,7 +6932,6 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                 Sampler::Validate(context, resource);
                 Require(!Sampler::ShaderAppliesLodBias(resource), "a sampler table entry with a LOD bias beyond the sampler limit needs a per-entry shader bias, which is not implemented");
                 Require(!Sampler::ReadsOpaqueBlackBorder(resource), "a sampler table entry with an opaque black border needs dynamic texture BC-swizzle pairing, which is not implemented");
-                Require(resource.addressModeU != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && resource.addressModeV != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER && resource.addressModeW != VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER, "a sampler table entry with a border needs dynamic texture numeric-class pairing, which is not implemented");
                 Require(!resource.nonSeamlessCube || context.nonSeamlessCubeMap, "a sampler table entry that disables seamless cube filtering needs VK_EXT_non_seamless_cube_map because dynamic texture/sampler pairing is not implemented");
                 Require(!SingleLevelSamplerWords(elementWords, true, false).has_value(), "a sampler table entry with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
             } catch (const std::runtime_error& error) {
@@ -6920,6 +6959,7 @@ void ShaderResources::addSamplerTable(const ShaderRecompiler::DescriptorBinding&
                 samplers.push_back(std::make_shared<Sampler>(context, resource));
             }
             samplerSources.push_back({{elementWords[0], elementWords[1], elementWords[2], elementWords[3]}, compareEnable, false});
+            samplerSources.back().tableEntry = true;
             item.imageAllocations.push_back(samplers.size() - 1u);
         }
     }
@@ -7129,10 +7169,13 @@ void ShaderResources::resolveImageTables() {
                 for (auto mask = binding.imageSamplers.at(element); mask != 0u; mask &= mask - 1u) {
                     const auto sampler = static_cast<std::uint32_t>(std::countr_zero(mask));
                     if (sampler >= stageSamplers.size()) break;
-                    const auto& source = samplerSources.at(table.firstSampler + sampler);
-                    const auto descriptor = DecodeSamplerResource(source.words, source.unnormalized, true, source.integerBorder, source.tableColor.has_value() ? &*source.tableColor : nullptr);
-                    const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
-                    Require(!border || source.integerBorder == integerImage, "an image table entry's sampler border color numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
+                    auto& source = samplerSources.at(table.firstSampler + sampler);
+                    if (source.tableEntry) pairSamplerBorderClass(table.firstSampler + sampler, integerImage);
+                    else {
+                        const auto descriptor = DecodeSamplerResource(source.words, source.unnormalized, true, source.integerBorder, source.tableColor.has_value() ? &*source.tableColor : nullptr);
+                        const bool border = descriptor.addressModeU == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeV == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER || descriptor.addressModeW == VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER;
+                        Require(!border || source.integerBorder == integerImage, "an image table entry's sampler border color numeric class disagrees with its sampled image class, which needs dynamic pairing and is not implemented");
+                    }
                     Require(!SingleLevelSamplerWords(source.words, true, false).has_value(), "an image table entry paired with anisotropic ANISO_OVERRIDE needs dynamic texture mip-level pairing, which is not implemented");
                 }
             } catch (const std::runtime_error& error) {
@@ -7266,6 +7309,12 @@ void ShaderResources::resolveImageTables() {
             table.representatives = reused->representatives;
             const bool replay = TableReplay() && reused->replayable && reused->imageSamplers == binding.imageSamplers && reused->samplers == samplerKey;
             if (!replay) reused->bound.assign(binding.count, {});
+            else if (reused->borderClasses.size() == table.samplerCount) {
+                for (std::uint32_t sampler = 0; sampler < table.samplerCount; ++sampler) {
+                    const auto stored = reused->borderClasses[sampler];
+                    if (stored != 2u) pairSamplerBorderClass(table.firstSampler + sampler, stored != 0u);
+                }
+            }
             flushTableKeys([&](std::uint32_t element) { return reused->elements[element].live; });
             auto next = cached.begin();
             for (std::uint32_t position = 0; position < binding.count; ++position) {
@@ -7325,6 +7374,11 @@ void ShaderResources::resolveImageTables() {
             if (!replay) {
                 reused->imageSamplers = binding.imageSamplers;
                 reused->samplers = samplerKey;
+                reused->borderClasses.clear();
+                for (std::uint32_t sampler = 0; sampler < table.samplerCount; ++sampler) {
+                    const auto& source = samplerSources.at(table.firstSampler + sampler);
+                    reused->borderClasses.push_back(source.borderClass.has_value() ? (*source.borderClass ? 1u : 0u) : 2u);
+                }
                 reused->replayable = static_cast<std::uint64_t>(table.elementBase) + binding.count <= context.imageTableCapacity;
             }
             (replay ? counters.tablesReplayed : counters.tablesReused).fetch_add(1, std::memory_order_relaxed);
@@ -7515,6 +7569,10 @@ void ShaderResources::resolveImageTables() {
                 fresh.state = state;
                 fresh.pendingSerial = serial;
                 fresh.imageSamplers = binding.imageSamplers;
+                for (std::uint32_t sampler = 0; sampler < table.samplerCount; ++sampler) {
+                    const auto& source = samplerSources.at(table.firstSampler + sampler);
+                    fresh.borderClasses.push_back(source.borderClass.has_value() ? (*source.borderClass ? 1u : 0u) : 2u);
+                }
                 fresh.samplers = std::move(samplerKey);
                 fresh.replayable = static_cast<std::uint64_t>(table.elementBase) + binding.count <= context.imageTableCapacity;
                 fresh.representatives = table.representatives;

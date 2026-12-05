@@ -628,6 +628,9 @@ private:
     // lock and the cache still holds it; null sends the element to cachedTexture.
     std::shared_ptr<Texture> fastTexture(ImageRecord& record);
     void resolveImageBinding(const ShaderRecompiler::DescriptorBinding& binding, Binding& item, std::span<const std::shared_ptr<Sampler>> shaderSamplers);
+    // The border color variant of a sampler table entry follows the numeric class of the images it
+    // is paired with; the first pairing assigns the class and a disagreeing one throws.
+    void pairSamplerBorderClass(std::size_t index, bool integerImage);
     void applySamplerVariants();
     void forgetDeferredInputs();
     void release() noexcept;
@@ -821,6 +824,8 @@ private:
         std::vector<OpaqueBlackPairing> opaqueBlackPairings;
         std::optional<BorderComponentMapping> borderMapping;
         std::optional<BorderColor> tableColor;
+        bool tableEntry = false;
+        std::optional<bool> borderClass;
     };
     std::vector<SamplerSource> samplerSources;
     bool readsBorderColorTable = false;
