@@ -190,7 +190,7 @@ std::uint64_t TextureService::Register(const BindlessTableRegistration& registra
     tracked.registration = registration;
     tracked.span = static_cast<std::uint64_t>(registration.records - 1u) * registration.stride + registration.dwords * 4u;
     tracked.firstPage = registration.base & ~(PageBytes - 1u);
-    tracked.registeredAt = static_cast<std::uint64_t>(std::chrono::steady_clock::now().time_since_epoch().count());
+    tracked.registeredFrame = frame;
     tracked.evictionEpoch = evictionEpoch;
     ids.emplace(registration, id);
     ++totals.registered;
@@ -1165,8 +1165,10 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         for (const auto id : served) tables.at(id).lastUsed = recorder.OpenSerial();
         ++totals.serves;
     }
+    const auto publishing = std::chrono::steady_clock::now();
     table.Publish(recorder, !options.lazy);
     std::lock_guard lock(mutex);
+    totals.publishNanoseconds += Elapsed(publishing);
     totals.serveNanoseconds += Elapsed(started);
 }
 
@@ -1180,8 +1182,10 @@ void TextureService::Publish(Recorder& recorder) {
         retireNow(recorder);
         ++totals.serves;
     }
+    const auto publishing = std::chrono::steady_clock::now();
     table.Publish(recorder, !options.lazy);
     std::lock_guard lock(mutex);
+    totals.publishNanoseconds += Elapsed(publishing);
     totals.serveNanoseconds += Elapsed(started);
 }
 
@@ -1285,10 +1289,12 @@ void TextureService::Revalidate(Recorder& recorder) {
     if (budget != 0 && pinnedBytes > budget) {
         if (idleBefore != 0) evictIdle(recorder, 0u, idleBefore, budget / 4u * 3u);
     }
-    if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables && idleBefore != 0) {
+    if (options.maxIdleTables != 0u && tables.size() > options.maxIdleTables) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> reclaimable;
         for (const auto& [id, tracked] : tables) {
-            if (tracked.state == TableState::Done && tracked.lastUsed < idleBefore) reclaimable.emplace_back(tracked.lastUsed, id);
+            if (tracked.state != TableState::Done) continue;
+            const bool aged = tracked.lastUsed == 0u ? frame - tracked.registeredFrame > options.idleSubmits : tracked.lastUsed < idleBefore;
+            if (aged) reclaimable.emplace_back(tracked.lastUsed, id);
         }
         std::sort(reclaimable.begin(), reclaimable.end());
         for (const auto& [used, id] : reclaimable) {
@@ -1314,10 +1320,10 @@ void TextureService::AfterPresentWait(Recorder& recorder, std::uint64_t waitedNa
     }
     Revalidate(recorder);
     table.ForgetReportedMisses();
-    const auto started = std::chrono::steady_clock::now();
-    Publish(recorder);
-    std::lock_guard lock(mutex);
-    totals.publishNanoseconds += Elapsed(started);
+    Lock lock(mutex);
+    resolveMisses(recorder, lock);
+    retireNow(recorder);
+    table.Heap().Collect(recorder.CompletedThrough());
 }
 
 std::optional<DeviceImageValue> TextureService::Find(const DeviceImageKeys::Key& key) const {

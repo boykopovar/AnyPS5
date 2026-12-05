@@ -206,7 +206,7 @@ private:
         std::uint64_t surfaceEpoch = ~std::uint64_t{0};
         std::vector<DeviceImageKeys::Key> surfaceKeys;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> surfaces;
-        std::uint64_t registeredAt = 0;
+        std::uint64_t registeredFrame = 0;
         std::uint64_t primerNanoseconds = 0;
         bool unmapped = false;
         std::vector<DeviceImageKeys::Key> perUse;

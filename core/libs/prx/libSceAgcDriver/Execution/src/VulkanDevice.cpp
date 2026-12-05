@@ -5402,38 +5402,58 @@ std::pair<VkBuffer, std::uint64_t> VulkanDevice::scratchPoolHeader(const ShaderR
 
 namespace {
 
-struct DescriptorLimitClamp {
-    std::uint32_t stageStorageBuffers = 0;
-    std::uint32_t stageResources = 0;
-    std::uint32_t setStorageBuffers = 0;
-};
-
-DescriptorLimitClamp& descriptorLimitClamp() {
-    static DescriptorLimitClamp clamp;
+VulkanDevice::DescriptorLimitsForTest& descriptorLimitClamp() {
+    static VulkanDevice::DescriptorLimitsForTest clamp;
     return clamp;
 }
 
+std::mutex& descriptorLimitClampMutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+std::atomic<bool> descriptorLimitsClamped{false};
+
 void clampDescriptorLimits(Graphics::Context& context) {
-    const auto& clamp = descriptorLimitClamp();
+    if (!descriptorLimitsClamped.load(std::memory_order_acquire)) return;
+    VulkanDevice::DescriptorLimitsForTest clamp;
+    {
+        std::lock_guard lock(descriptorLimitClampMutex());
+        clamp = descriptorLimitClamp();
+    }
     const auto apply = [](std::uint32_t value, auto&... limits) {
         if (value == 0u) return;
         ((limits = std::min<std::uint32_t>(limits, value)), ...);
     };
     auto& indexed = context.descriptorIndexingLimits;
-    apply(clamp.stageStorageBuffers, context.limits.maxPerStageDescriptorStorageBuffers, indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
-    apply(clamp.stageResources, context.limits.maxPerStageResources, indexed.maxPerStageUpdateAfterBindResources);
+    apply(clamp.stageStorageBuffers, context.limits.maxPerStageDescriptorStorageBuffers);
+    apply(clamp.updateAfterBindStageStorageBuffers != 0u ? clamp.updateAfterBindStageStorageBuffers : clamp.stageStorageBuffers, indexed.maxPerStageDescriptorUpdateAfterBindStorageBuffers);
+    apply(clamp.stageResources, context.limits.maxPerStageResources);
+    apply(clamp.updateAfterBindStageResources != 0u ? clamp.updateAfterBindStageResources : clamp.stageResources, indexed.maxPerStageUpdateAfterBindResources);
     apply(clamp.setStorageBuffers, context.limits.maxDescriptorSetStorageBuffers, indexed.maxDescriptorSetUpdateAfterBindStorageBuffers);
+    if (!clamp.storageBufferUpdateAfterBind) context.storageBufferUpdateAfterBind = false;
 }
 
 }
 
 void VulkanDevice::ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers) {
-    descriptorLimitClamp() = {stageStorageBuffers, stageResources, setStorageBuffers};
+    ClampDescriptorLimitsForTest({stageStorageBuffers, stageResources, setStorageBuffers});
+}
+
+void VulkanDevice::ClampDescriptorLimitsForTest(const DescriptorLimitsForTest& limits) {
+    std::lock_guard lock(descriptorLimitClampMutex());
+    descriptorLimitClamp() = limits;
+    descriptorLimitsClamped.store(true, std::memory_order_release);
 }
 
 Graphics::Context VulkanDevice::graphicsContext() const {
     static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
-    if (state->contextReady && !noCache) return state->context;
+    if (state->contextReady && !noCache) {
+        if (!descriptorLimitsClamped.load(std::memory_order_acquire)) return state->context;
+        auto context = state->context;
+        clampDescriptorLimits(context);
+        return context;
+    }
     return buildContext();
 }
 
@@ -5603,7 +5623,9 @@ std::optional<std::string> VulkanDevice::KnownDrawRejection(const Graphics::Stat
 }
 
 bool VulkanDevice::DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const {
-    return Graphics::DrawDescriptorsFit(graphicsContext(), shaders, static_cast<std::uint32_t>(graphics.colors.size()));
+    static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
+    if (state->contextReady && !noCache && !descriptorLimitsClamped.load(std::memory_order_acquire)) return Graphics::DrawDescriptorsFit(state->context, graphics, shaders);
+    return Graphics::DrawDescriptorsFit(graphicsContext(), graphics, shaders);
 }
 
 void VulkanDevice::ColorMetadataPass(const Graphics::ColorMetadataPass& pass) {

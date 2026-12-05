@@ -4947,8 +4947,13 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     std::shared_ptr<void> heldRing;
     if (heap) {
         Require(recorder != nullptr, "a bindless image draw needs the recorder");
+        std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
+        if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
         static_cast<void>(serveBindlessTables(context, *recorder, shaders));
-        if (!recorded) heldRing = context.bindlessTable->HoldRing();
+        if (!recorded) {
+            heldRing = context.bindlessTable->HoldRing();
+            recorder->Sync();
+        }
     }
     const bool gpuIndirect = args != nullptr && indirect.path == IndirectDrawPath::Gpu;
     const auto touches = [&](std::uint64_t begin, std::uint64_t end) {
@@ -5274,12 +5279,9 @@ void drawTessellationGeometry(const Context& context, const State& state, const 
     if (draw.indexCount == 0 || draw.instanceCount == 0) return;
     const auto& tessellation = *state.stages.tessellation;
     const auto& geometry = *state.stages.tessellationGeometry;
-    std::vector<CompiledShader> first;
-    std::vector<CompiledShader> second;
-    for (const auto& shader : shaders) {
-        if (shader.stage != Stage::Mesh && shader.stage != Stage::Fragment) first.push_back(shader);
-        if (shader.stage == Stage::Mesh || shader.stage == Stage::Fragment) second.push_back(shader);
-    }
+    const auto passes = TessellationGeometryPasses(shaders);
+    const auto& first = passes[0];
+    const auto& second = passes[1];
     Require(second.size() == 2u && second.front().stage == Stage::Mesh && std::ranges::count_if(first, [](const CompiledShader& shader) { return shader.stage == Stage::Geometry; }) == 1, "tessellation followed by a geometry stage needs its capture and mesh stages");
     const auto patches = static_cast<std::uint64_t>(draw.indexCount / tessellation.inputControlPoints);
     const auto level = static_cast<std::uint64_t>(std::ceil(std::clamp(state.stages.maxTessellationLevel, 1.0f, 64.0f))) + 1u;

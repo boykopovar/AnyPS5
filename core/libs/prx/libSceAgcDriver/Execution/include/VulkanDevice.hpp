@@ -405,7 +405,16 @@ public:
     bool DrawInputsInPlace() const;
     std::optional<std::string> KnownDrawRejection(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
     bool DrawDescriptorsFit(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) const;
+    struct DescriptorLimitsForTest {
+        std::uint32_t stageStorageBuffers = 0;
+        std::uint32_t stageResources = 0;
+        std::uint32_t setStorageBuffers = 0;
+        std::uint32_t updateAfterBindStageStorageBuffers = 0;
+        std::uint32_t updateAfterBindStageResources = 0;
+        bool storageBufferUpdateAfterBind = true;
+    };
     static void ClampDescriptorLimitsForTest(std::uint32_t stageStorageBuffers, std::uint32_t stageResources, std::uint32_t setStorageBuffers);
+    static void ClampDescriptorLimitsForTest(const DescriptorLimitsForTest& limits);
     void ColorMetadataPass(const Graphics::ColorMetadataPass& pass);
     void DepthExpandPass(const Graphics::DepthExpandPass& pass);
     // A draw-cache hit recorded from its recipe (Graphics::DrawWithRecipe), under the mutex after

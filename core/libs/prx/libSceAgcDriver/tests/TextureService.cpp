@@ -1528,6 +1528,29 @@ void stateConsistencyTests(const Device& device) {
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService::Options options;
+        options.lazy = true;
+        options.worker = false;
+        options.idleSubmits = 1u;
+        options.maxIdleTables = 2u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::array<std::uint64_t, 4> ids{};
+        for (std::uint32_t index = 0u; index < ids.size(); ++index) ids[index] = service.Register(fixture.Registration(index, 1u));
+        service.AfterPresentWait(recorder, 0u);
+        Require(service.Registrations().size() == ids.size(), "a recent registration was reclaimed before its grace period");
+        service.AfterPresentWait(recorder, 0u);
+        Require(fixture.table->Totals().rings == 0u && service.PresentSerial(recorder) == 0u, "an idle present published a miss ring");
+        Require(service.Registrations().size() == options.maxIdleTables && !service.Primed(ids[0]) && service.Primed(ids.back()), "aged registrations that never reached Serve were retained");
+        service.Serve(std::span<const std::uint64_t>(ids).last(1), recorder);
+        Require(fixture.table->Totals().rings == 1u, "the first heap user after an idle present did not publish its miss ring");
+        recorder.Sync();
+    }
+
     for (const bool worker : {false, true}) {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
