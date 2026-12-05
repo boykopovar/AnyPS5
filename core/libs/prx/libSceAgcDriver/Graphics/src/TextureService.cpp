@@ -366,7 +366,7 @@ void TextureService::workerLoop() {
             std::fprintf(stderr, "[bindless] texture service miss preparation: %s\n", error.what());
             continue;
         }
-        const bool work = !missPending.empty() || preparedTables != 0;
+        const bool work = !missBatches.empty() || preparedTables != 0;
         lock.unlock();
         if (!work) continue;
         auto& gpu = GuestMemory::GpuMutex();
@@ -390,21 +390,7 @@ void TextureService::workerLoop() {
                     committed = true;
                     break;
                 }
-                if (!committed && !missPending.empty()) {
-                    auto prepared = std::exchange(missPending, {});
-                    const auto before = prepared.size();
-                    try {
-                        commitPrepared(prepared, *recorder, lock);
-                    } catch (...) {
-                        const auto done = before - prepared.size();
-                        totals.missesResolved += done;
-                        totals.workerCommitted += done;
-                        missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
-                        throw;
-                    }
-                    totals.missesResolved += before;
-                    totals.workerCommitted += before;
-                }
+                if (!committed) commitMisses(*recorder, lock, true);
                 lock.unlock();
             }
         } catch (const std::exception& error) {
@@ -969,7 +955,7 @@ void TextureService::stageMisses(Lock& lock) {
         prepared.reserve(fresh.size());
         for (const auto& miss : fresh) prepared.push_back(prepare(miss.key));
         lock.lock();
-        missPending.insert(missPending.end(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
+        if (!prepared.empty()) missBatches.emplace_back(std::move(prepared));
         totals.misses += unpreparedMisses.size();
         unpreparedMisses.clear();
     } catch (...) {
@@ -984,16 +970,29 @@ void TextureService::stageMisses(Lock& lock) {
 
 void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
     stageMisses(lock);
-    auto prepared = std::exchange(missPending, {});
-    const auto before = prepared.size();
-    try {
-        commitPrepared(prepared, recorder, lock);
-    } catch (...) {
-        totals.missesResolved += before - prepared.size();
-        missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
-        throw;
+    commitMisses(recorder, lock, false);
+}
+
+void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool background) {
+    const auto count = missBatches.size();
+    auto batch = missBatches.begin();
+    for (std::size_t index = 0; index < count; ++index) {
+        const auto before = batch->size();
+        const auto account = [&] {
+            const auto done = before - batch->size();
+            totals.missesResolved += done;
+            if (background) totals.workerCommitted += done;
+        };
+        try {
+            commitPrepared(*batch, recorder, lock);
+        } catch (...) {
+            account();
+            throw;
+        }
+        account();
+        if (batch->empty()) batch = missBatches.erase(batch);
+        else ++batch;
     }
-    totals.missesResolved += before;
 }
 
 void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock) {
@@ -1356,7 +1355,8 @@ std::optional<std::string> TextureService::Rejection(std::uint32_t fault) const 
 }
 
 std::size_t TextureService::queueDepth() const {
-    std::size_t depth = queue.size() + missPending.size();
+    std::size_t depth = queue.size();
+    for (const auto& batch : missBatches) depth += batch.size();
     for (const auto& [id, tracked] : tables) depth += tracked.pending.size() + (tracked.state == TableState::Reading ? 1u : 0u);
     return depth;
 }
