@@ -255,7 +255,8 @@ int APS5_VABI __sanitizer_verify_double_ended_contiguous_container(const void* s
 int APS5_VABI __ubsan_current_error_report();
 int APS5_VABI __ubsan_current_error_report_size();
 const char* APS5_VABI __ubsan_default_options();
-int APS5_VABI __ubsan_get_current_report_data();
+void APS5_VABI __ubsan_get_current_report_data(const char** issueKind, const char** message, const char** filename, unsigned* line, unsigned* column,
+                                               char** memoryAddress);
 void APS5_VABI __ubsan_handle_add_overflow(const void* data, std::uintptr_t lhs, std::uintptr_t rhs);
 void APS5_VABI __ubsan_handle_add_overflow_abort(const void* data, std::uintptr_t lhs, std::uintptr_t rhs);
 void APS5_VABI __ubsan_handle_alignment_assumption(const void* data, std::uintptr_t pointer, std::uintptr_t alignment, std::uintptr_t offset);

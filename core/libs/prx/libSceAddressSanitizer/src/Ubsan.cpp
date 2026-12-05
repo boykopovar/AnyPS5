@@ -228,6 +228,24 @@ std::string RenderLocation(const Location& location) {
     return rendered;
 }
 
+struct CurrentReport {
+    bool present = false;
+    const char* issueKind = "";
+    std::string message;
+    Location location;
+};
+
+std::mutex currentReportMutex;
+CurrentReport currentReport;
+
+void RecordCurrentReport(const char* issueKind, const Location& location, const std::string& message) {
+    std::lock_guard lock(currentReportMutex);
+    currentReport.present = true;
+    currentReport.issueKind = issueKind;
+    currentReport.message = message;
+    currentReport.location = location;
+}
+
 class Report {
 public:
     explicit Report(const Location& summary) : exceptions(std::uncaught_exceptions()) {
@@ -236,8 +254,9 @@ public:
         tail += "\n";
     }
 
-    void Error(const Location& location, const std::string& message) {
+    void Error(const char* issueKind, const Location& location, const std::string& message) {
         text += RenderLocation(location) + ": runtime error: " + message + "\n";
+        RecordCurrentReport(issueKind, location, message);
     }
 
     void Note(const Location& location, const std::string& message) {
@@ -284,6 +303,21 @@ const char* const TypeCheckKinds[] = {
 
 constexpr std::size_t LegacyTypeCheckKinds = 10;
 
+bool IsBoolType(const TypeDescriptor& type) {
+    return type.name == "'bool'" || type.name.starts_with("'BOOL'");
+}
+
+const char* ImplicitConversionIssueKind(std::uint8_t kind, const TypeDescriptor& from, const TypeDescriptor& to) {
+    switch (kind) {
+    case 0: return !from.IsSignedInteger() && !to.IsSignedInteger() ? "implicit-unsigned-integer-truncation" : "implicit-signed-integer-truncation";
+    case 1: return "implicit-unsigned-integer-truncation";
+    case 2: return "implicit-signed-integer-truncation";
+    case 3: return "implicit-integer-sign-change";
+    case 4: return "implicit-signed-integer-truncation-or-sign-change";
+    default: return "undefined-behavior";
+    }
+}
+
 void TypeMismatch(const void* data, std::uintptr_t pointer, bool unrecoverable, std::uintptr_t pc) {
     const SourceLocation at = AcquireLocation(Field(data, 0));
     const TypeDescriptor type = ReadTypeAt(Field(data, 16));
@@ -296,12 +330,12 @@ void TypeMismatch(const void* data, std::uintptr_t pointer, bool unrecoverable, 
     const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
     Report report(location);
     if (pointer == 0)
-        report.Error(location, std::string(TypeCheckKinds[kind]) + " null pointer of type " + RenderType(type));
+        report.Error("null-pointer-use", location, std::string(TypeCheckKinds[kind]) + " null pointer of type " + RenderType(type));
     else if ((pointer & (alignment - 1)) != 0)
-        report.Error(location, std::string(TypeCheckKinds[kind]) + " misaligned address " + RenderPointer(pointer) + " for type " +
+        report.Error("misaligned-pointer-use", location, std::string(TypeCheckKinds[kind]) + " misaligned address " + RenderPointer(pointer) + " for type " +
                                    RenderType(type) + ", which requires " + RenderUnsigned(alignment) + " byte alignment");
     else
-        report.Error(location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) +
+        report.Error("insufficient-object-size", location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) +
                                    " with insufficient space for an object of type " + RenderType(type));
     if (pointer != 0) report.Note(pointer, "pointer points here");
 }
@@ -314,7 +348,7 @@ void DynamicTypeCacheMiss(const void* data, std::uintptr_t pointer, bool unrecov
     if (Ignore(at, unrecoverable)) return;
     const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
     Report report(location);
-    report.Error(location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) + " which does not point to an object of type " +
+    report.Error("dynamic-type-mismatch", location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) + " which does not point to an object of type " +
                                RenderType(type));
     report.Note(pointer, "pointer points here");
 }
@@ -326,7 +360,7 @@ void FunctionTypeMismatch(const void* data, std::uintptr_t function, bool rttiMi
     if (Ignore(at, unrecoverable)) return;
     const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
     Report report(location);
-    report.Error(location, "call to function " + RenderPointer(function) + " through pointer to incorrect function type " + RenderType(type));
+    report.Error("function-type-mismatch", location, "call to function " + RenderPointer(function) + " through pointer to incorrect function type " + RenderType(type));
     report.Note(function, "function defined here");
 }
 
@@ -340,12 +374,12 @@ void LegacyTypeMismatch(const void* data, std::uintptr_t pointer, bool unrecover
     const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
     Report report(location);
     if (pointer == 0)
-        report.Error(location, std::string(TypeCheckKinds[kind]) + " null pointer of type " + RenderType(type));
+        report.Error("null-pointer-use", location, std::string(TypeCheckKinds[kind]) + " null pointer of type " + RenderType(type));
     else if (alignment != 0 && (pointer & (alignment - 1)) != 0)
-        report.Error(location, std::string(TypeCheckKinds[kind]) + " misaligned address " + RenderPointer(pointer) + " for type " + RenderType(type) +
+        report.Error("misaligned-pointer-use", location, std::string(TypeCheckKinds[kind]) + " misaligned address " + RenderPointer(pointer) + " for type " + RenderType(type) +
                                    ", which requires " + RenderUnsigned(alignment) + " byte alignment");
     else
-        report.Error(location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) +
+        report.Error("insufficient-object-size", location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) +
                                    " with insufficient space for an object of type " + RenderType(type));
     if (pointer != 0) report.Note(pointer, "pointer points here");
 }
@@ -356,7 +390,7 @@ void LegacyNonNullReturn(const void* data, bool unrecoverable, std::uintptr_t pc
     if (Ignore(at, unrecoverable)) return;
     const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
     Report report(location);
-    report.Error(location, "null pointer returned from function declared to never return null");
+    report.Error("invalid-null-return", location, "null pointer returned from function declared to never return null");
     if (!attributeAt.IsInvalid()) report.Note(AtSource(attributeAt), "returns_nonnull attribute specified here");
 }
 
@@ -371,9 +405,9 @@ void AlignmentAssumption(const void* data, std::uintptr_t pointer, std::uintptr_
     const std::uintptr_t actual = real == 0 ? 0 : std::uintptr_t(1) << std::countr_zero(real);
     const std::uintptr_t misalignment = real & (alignment - 1);
     if (offset == 0)
-        report.Error(location, "assumption of " + RenderUnsigned(alignment) + " byte alignment for pointer of type " + RenderType(type) + " failed");
+        report.Error("alignment-assumption", location, "assumption of " + RenderUnsigned(alignment) + " byte alignment for pointer of type " + RenderType(type) + " failed");
     else
-        report.Error(location, "assumption of " + RenderUnsigned(alignment) + " byte alignment (with offset of " + RenderUnsigned(offset) +
+        report.Error("alignment-assumption", location, "assumption of " + RenderUnsigned(alignment) + " byte alignment (with offset of " + RenderUnsigned(offset) +
                                    " byte) for pointer of type " + RenderType(type) + " failed");
     if (!assumption.IsInvalid()) report.Note(AtSource(assumption), "alignment assumption was specified here");
     report.Note(real, std::string(offset != 0 ? "offset " : "") + "address is " + RenderUnsigned(actual) + " aligned, misalignment offset is " +
@@ -387,7 +421,7 @@ void IntegerOverflow(const void* data, std::uintptr_t lhs, const char* op, std::
     if (Ignore(at, unrecoverable)) return;
     const Location location = AtSource(at);
     Report report(location);
-    report.Error(location, std::string(isSigned ? "signed" : "unsigned") + " integer overflow: " + RenderValue({type, lhs}) + " " + op + " " +
+    report.Error(isSigned ? "signed-integer-overflow" : "unsigned-integer-overflow", location, std::string(isSigned ? "signed" : "unsigned") + " integer overflow: " + RenderValue({type, lhs}) + " " + op + " " +
                                RenderValue({type, rhs}) + " cannot be represented in type " + RenderType(type));
 }
 
@@ -399,7 +433,7 @@ void NegateOverflow(const void* data, std::uintptr_t old, bool unrecoverable) {
     Report report(location);
     std::string message = "negation of " + RenderValue({type, old}) + " cannot be represented in type " + RenderType(type);
     if (type.IsSignedInteger()) message += "; cast to an unsigned type to negate this value to itself";
-    report.Error(location, message);
+    report.Error(type.IsSignedInteger() ? "signed-integer-overflow" : "unsigned-integer-overflow", location, message);
 }
 
 void DivremOverflow(const void* data, std::uintptr_t lhs, std::uintptr_t rhs, bool unrecoverable) {
@@ -412,9 +446,9 @@ void DivremOverflow(const void* data, std::uintptr_t lhs, std::uintptr_t rhs, bo
     const Location location = AtSource(at);
     Report report(location);
     if (minusOne)
-        report.Error(location, "division of " + RenderValue(left) + " by -1 cannot be represented in type " + RenderType(type));
+        report.Error("signed-integer-overflow", location, "division of " + RenderValue(left) + " by -1 cannot be represented in type " + RenderType(type));
     else
-        report.Error(location, "division by zero");
+        report.Error(type.IsInteger() ? "integer-divide-by-zero" : "float-divide-by-zero", location, "division by zero");
 }
 
 void ShiftOutOfBounds(const void* data, std::uintptr_t lhs, std::uintptr_t rhs, bool unrecoverable) {
@@ -429,14 +463,14 @@ void ShiftOutOfBounds(const void* data, std::uintptr_t lhs, std::uintptr_t rhs, 
     Report report(location);
     if (badExponent) {
         if (right.IsNegative())
-            report.Error(location, "shift exponent " + RenderValue(right) + " is negative");
+            report.Error("invalid-shift-exponent", location, "shift exponent " + RenderValue(right) + " is negative");
         else
-            report.Error(location, "shift exponent " + RenderValue(right) + " is too large for " + RenderUnsigned(lhsType.IntegerBitWidth()) +
+            report.Error("invalid-shift-exponent", location, "shift exponent " + RenderValue(right) + " is too large for " + RenderUnsigned(lhsType.IntegerBitWidth()) +
                                        "-bit type " + RenderType(lhsType));
     } else if (left.IsNegative()) {
-        report.Error(location, "left shift of negative value " + RenderValue(left));
+        report.Error("invalid-shift-base", location, "left shift of negative value " + RenderValue(left));
     } else {
-        report.Error(location, "left shift of " + RenderValue(left) + " by " + RenderValue(right) + " places cannot be represented in type " +
+        report.Error("invalid-shift-base", location, "left shift of " + RenderValue(left) + " by " + RenderValue(right) + " places cannot be represented in type " +
                                    RenderType(lhsType));
     }
 }
@@ -448,13 +482,13 @@ void OutOfBounds(const void* data, std::uintptr_t index, bool unrecoverable) {
     if (Ignore(at, unrecoverable)) return;
     const Location location = AtSource(at);
     Report report(location);
-    report.Error(location, "index " + RenderValue({indexType, index}) + " out of bounds for type " + RenderType(arrayType));
+    report.Error("out-of-bounds-index", location, "index " + RenderValue({indexType, index}) + " out of bounds for type " + RenderType(arrayType));
 }
 
-void Unreachable(const void* data, const char* message) {
+void Unreachable(const void* data, const char* issueKind, const char* message) {
     const Location location = AtSource(ReadLocation(Field(data, 0)));
     Report report(location);
-    report.Error(location, message);
+    report.Error(issueKind, location, message);
 }
 
 void VlaBoundNotPositive(const void* data, std::uintptr_t bound, bool unrecoverable) {
@@ -463,7 +497,7 @@ void VlaBoundNotPositive(const void* data, std::uintptr_t bound, bool unrecovera
     if (Ignore(at, unrecoverable)) return;
     const Location location = AtSource(at);
     Report report(location);
-    report.Error(location, "variable length array bound evaluates to non-positive value " + RenderValue({type, bound}));
+    report.Error("non-positive-vla-index", location, "variable length array bound evaluates to non-positive value " + RenderValue({type, bound}));
 }
 
 bool LooksLikeFloatCastOverflowDataV1(const void* data) {
@@ -489,7 +523,7 @@ void FloatCastOverflow(const void* data, std::uintptr_t from, bool unrecoverable
         location = AtSource(at);
     }
     Report report(location);
-    report.Error(location, RenderValue({fromType, from}) + " is outside the range of representable values of type " + RenderType(toType));
+    report.Error("float-cast-overflow", location, RenderValue({fromType, from}) + " is outside the range of representable values of type " + RenderType(toType));
 }
 
 void LoadInvalidValue(const void* data, std::uintptr_t value, bool unrecoverable) {
@@ -498,17 +532,18 @@ void LoadInvalidValue(const void* data, std::uintptr_t value, bool unrecoverable
     if (Ignore(at, unrecoverable)) return;
     const Location location = AtSource(at);
     Report report(location);
-    report.Error(location, "load of value " + RenderValue({type, value}) + ", which is not a valid value for type " + RenderType(type));
+    report.Error(IsBoolType(type) ? "invalid-bool-load" : "invalid-enum-load", location, "load of value " + RenderValue({type, value}) + ", which is not a valid value for type " + RenderType(type));
 }
 
 void ImplicitConversion(const void* data, std::uintptr_t source, std::uintptr_t destination, bool unrecoverable) {
     const SourceLocation at = AcquireLocation(Field(data, 0));
     const TypeDescriptor fromType = ReadTypeAt(Field(data, 16));
     const TypeDescriptor toType = ReadTypeAt(Field(data, 24));
+    const auto conversionKind = ReadGuest<std::uint8_t>(Field(data, 32));
     if (Ignore(at, unrecoverable)) return;
     const Location location = AtSource(at);
     Report report(location);
-    report.Error(location, "implicit conversion from type " + RenderType(fromType) + " of value " + RenderValue({fromType, source}) + " (" +
+    report.Error(ImplicitConversionIssueKind(conversionKind, fromType, toType), location, "implicit conversion from type " + RenderType(fromType) + " of value " + RenderValue({fromType, source}) + " (" +
                                RenderUnsigned(fromType.IntegerBitWidth()) + "-bit, " + (fromType.IsSignedInteger() ? "" : "un") + "signed) to type " +
                                RenderType(toType) + " changed the value to " + RenderValue({toType, destination}) + " (" +
                                RenderUnsigned(toType.IntegerBitWidth()) + "-bit, " + (toType.IsSignedInteger() ? "" : "un") + "signed)");
@@ -519,7 +554,7 @@ void InvalidBuiltin(const void* data) {
     const auto kind = ReadGuest<std::uint8_t>(Field(data, 16));
     const Location location = AtSource(at);
     Report report(location);
-    report.Error(location, std::string("passing zero to ") + (kind == 0 ? "ctz()" : "clz()") + ", which is not a valid argument");
+    report.Error("invalid-builtin-use", location, std::string("passing zero to ") + (kind == 0 ? "ctz()" : "clz()") + ", which is not a valid argument");
 }
 
 void NonNullReturn(const void* data, const void* site, bool unrecoverable, bool attribute) {
@@ -529,7 +564,7 @@ void NonNullReturn(const void* data, const void* site, bool unrecoverable, bool 
     if (Ignore(at, unrecoverable)) return;
     const Location location = AtSource(at);
     Report report(location);
-    report.Error(location, "null pointer returned from function declared to never return null");
+    report.Error("invalid-null-return", location, "null pointer returned from function declared to never return null");
     if (!attributeAt.IsInvalid())
         report.Note(AtSource(attributeAt), std::string(attribute ? "returns_nonnull attribute" : "_Nonnull return type annotation") + " specified here");
 }
@@ -541,7 +576,7 @@ void NonNullArg(const void* data, bool unrecoverable, bool attribute) {
     if (Ignore(at, unrecoverable)) return;
     const Location location = AtSource(at);
     Report report(location);
-    report.Error(location, "null pointer passed as argument " + RenderSigned(index) + ", which is declared to never be null");
+    report.Error("invalid-null-argument", location, "null pointer passed as argument " + RenderSigned(index) + ", which is declared to never be null");
     if (!attributeAt.IsInvalid())
         report.Note(AtSource(attributeAt), std::string(attribute ? "nonnull attribute" : "_Nonnull type annotation") + " specified here");
 }
@@ -552,16 +587,16 @@ void PointerOverflow(const void* data, std::uintptr_t base, std::uintptr_t resul
     const Location location = AtSource(at);
     Report report(location);
     if (base == 0 && result == 0)
-        report.Error(location, "applying zero offset to null pointer");
+        report.Error("nullptr-with-offset", location, "applying zero offset to null pointer");
     else if (base == 0)
-        report.Error(location, "applying non-zero offset " + RenderUnsigned(result) + " to null pointer");
+        report.Error("nullptr-with-nonzero-offset", location, "applying non-zero offset " + RenderUnsigned(result) + " to null pointer");
     else if (result == 0)
-        report.Error(location, "applying non-zero offset to non-null pointer " + RenderPointer(base) + " produced null pointer");
+        report.Error("nullptr-after-nonzero-offset", location, "applying non-zero offset to non-null pointer " + RenderPointer(base) + " produced null pointer");
     else if ((static_cast<std::intptr_t>(base) >= 0) == (static_cast<std::intptr_t>(result) >= 0))
-        report.Error(location, std::string(base > result ? "addition of unsigned offset to " : "subtraction of unsigned offset from ") +
+        report.Error("pointer-overflow", location, std::string(base > result ? "addition of unsigned offset to " : "subtraction of unsigned offset from ") +
                                    RenderPointer(base) + " overflowed to " + RenderPointer(result));
     else
-        report.Error(location, "pointer index expression with base " + RenderPointer(base) + " overflowed to " + RenderPointer(result));
+        report.Error("pointer-overflow", location, "pointer index expression with base " + RenderPointer(base) + " overflowed to " + RenderPointer(result));
 }
 
 template <class T>
@@ -714,12 +749,12 @@ void APS5_VABI __ubsan_handle_out_of_bounds_abort(const void* data, std::uintptr
 }
 
 void APS5_VABI __ubsan_handle_builtin_unreachable(const void* data) {
-    Unreachable(data, "execution reached an unreachable program point");
+    Unreachable(data, "unreachable-call", "execution reached an unreachable program point");
     Die();
 }
 
 void APS5_VABI __ubsan_handle_missing_return(const void* data) {
-    Unreachable(data, "execution reached the end of a value-returning function without returning a value");
+    Unreachable(data, "missing-return", "execution reached the end of a value-returning function without returning a value");
     Die();
 }
 
@@ -815,6 +850,31 @@ void APS5_VABI __ubsan_handle_pointer_overflow_abort(const void* data, std::uint
 
 const char* APS5_VABI __ubsan_default_options() {
     return "";
+}
+
+void APS5_VABI __ubsan_get_current_report_data(const char** issueKind, const char** message, const char** filename, unsigned* line, unsigned* column,
+                                               char** memoryAddress) {
+    if (issueKind == nullptr || message == nullptr || filename == nullptr || line == nullptr || column == nullptr || memoryAddress == nullptr)
+        throw std::invalid_argument("ubsan: invalid arguments passed to __ubsan_get_current_report_data");
+    std::lock_guard lock(currentReportMutex);
+    if (!currentReport.present) throw std::logic_error("ubsan: no report is available");
+    std::string& text = currentReport.message;
+    if (!text.empty() && text[0] >= 'a' && text[0] <= 'z') text[0] = static_cast<char>(text[0] - 'a' + 'A');
+    const char* kind = currentReport.issueKind;
+    const char* rendered = text.c_str();
+    const char* file = "<unknown>";
+    unsigned fileLine = 0;
+    unsigned fileColumn = 0;
+    if (currentReport.location.source) {
+        file = reinterpret_cast<const char*>(currentReport.location.at.filename);
+        fileLine = currentReport.location.at.line;
+        fileColumn = currentReport.location.at.column;
+    }
+    char* const address = nullptr;
+    if (!GuestCopyOut_nid_no_patch(issueKind, &kind, sizeof(kind)) || !GuestCopyOut_nid_no_patch(message, &rendered, sizeof(rendered)) ||
+        !GuestCopyOut_nid_no_patch(filename, &file, sizeof(file)) || !GuestCopyOut_nid_no_patch(line, &fileLine, sizeof(fileLine)) ||
+        !GuestCopyOut_nid_no_patch(column, &fileColumn, sizeof(fileColumn)) || !GuestCopyOut_nid_no_patch(memoryAddress, &address, sizeof(address)))
+        throw std::invalid_argument("ubsan: report data output is not writable");
 }
 
 [[gnu::noinline]] std::uint16_t APS5_VABI __sanitizer_unaligned_load16(const void* pointer) {

@@ -570,6 +570,131 @@ void LegacyTypes() {
             "legacy nonnull abort exits 1");
 }
 
+struct ReportData {
+    const char* kind = nullptr;
+    const char* message = nullptr;
+    const char* file = nullptr;
+    unsigned line = 1;
+    unsigned column = 1;
+    char* address = reinterpret_cast<char*>(1);
+};
+
+ReportData CurrentReport() {
+    ReportData data;
+    __ubsan_get_current_report_data(&data.kind, &data.message, &data.file, &data.line, &data.column, &data.address);
+    return data;
+}
+
+void ExpectReport(const char* kind, const char* message, const char* file, unsigned line, unsigned column, const char* what) {
+    const ReportData data = CurrentReport();
+    if (std::strcmp(data.kind, kind) == 0 && std::strcmp(data.message, message) == 0 && data.file == file && data.line == line && data.column == column &&
+        data.address == nullptr)
+        return;
+    std::fprintf(stdout, "%s: kind %s, message %s, line %u, column %u\n", what, data.kind, data.message, data.line, data.column);
+    std::fflush(stdout);
+    std::abort();
+}
+
+void CurrentReportData() {
+    const Outcome outcome = Run([] {
+        ReportData data;
+        try {
+            __ubsan_get_current_report_data(nullptr, &data.message, &data.file, &data.line, &data.column, &data.address);
+            Require(false, "null output throws");
+        } catch (const std::invalid_argument&) {
+        }
+        try {
+            CurrentReport();
+            Require(false, "no report throws");
+        } catch (const std::logic_error&) {
+        }
+
+        static const char overflowFile[] = "o.c";
+        OverflowData add{{overflowFile, 3, 5}, &Int};
+        __ubsan_handle_add_overflow(&add, 0x7fffffff, 1);
+        ExpectReport("signed-integer-overflow", "Signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'", overflowFile, 3, 5,
+                     "signed overflow");
+        ExpectReport("signed-integer-overflow", "Signed integer overflow: 2147483647 + 1 cannot be represented in type 'int'", overflowFile, 3, 5,
+                     "a second read returns the same report");
+        OverflowData sub{{overflowFile, 4, 6}, &UInt};
+        __ubsan_handle_sub_overflow(&sub, 0, 1);
+        ExpectReport("unsigned-integer-overflow", "Unsigned integer overflow: 0 - 1 cannot be represented in type 'unsigned int'", overflowFile, 4, 6,
+                     "unsigned overflow");
+
+        static const char divideFile[] = "d.c";
+        OverflowData divide{{divideFile, 1, 1}, &Double};
+        __ubsan_handle_divrem_overflow(&divide, 0, 0);
+        ExpectReport("float-divide-by-zero", "Division by zero", divideFile, 1, 1, "float division by zero");
+        OverflowData integerDivide{{divideFile, 2, 1}, &Int};
+        __ubsan_handle_divrem_overflow(&integerDivide, 7, 0);
+        ExpectReport("integer-divide-by-zero", "Division by zero", divideFile, 2, 1, "integer division by zero");
+
+        static const char valueFile[] = "v.c";
+        TwoTypeData shift{{valueFile, 1, 1}, &Int, &Int};
+        __ubsan_handle_shift_out_of_bounds(&shift, 1, 40);
+        ExpectReport("invalid-shift-exponent", "Shift exponent 40 is too large for 32-bit type 'int'", valueFile, 1, 1, "shift exponent");
+        OverflowData boolean{{valueFile, 2, 1}, &Bool};
+        __ubsan_handle_load_invalid_value(&boolean, 2);
+        ExpectReport("invalid-bool-load", "Load of value 2, which is not a valid value for type 'bool'", valueFile, 2, 1, "invalid bool");
+        OverflowData enumeration{{valueFile, 3, 1}, &UChar};
+        __ubsan_handle_load_invalid_value(&enumeration, 9);
+        ExpectReport("invalid-enum-load", "Load of value 9, which is not a valid value for type 'unsigned char'", valueFile, 3, 1, "invalid enum");
+
+        static const char conversionFile[] = "i.c";
+        ImplicitConversionData legacy{{conversionFile, 1, 1}, &UInt, &UChar, 0};
+        __ubsan_handle_implicit_conversion(&legacy, 300, 44);
+        ExpectReport("implicit-unsigned-integer-truncation",
+                     "Implicit conversion from type 'unsigned int' of value 300 (32-bit, unsigned) to type 'unsigned char' changed the value to 44 (8-bit, "
+                     "unsigned)",
+                     conversionFile, 1, 1, "legacy unsigned truncation");
+        ImplicitConversionData legacySigned{{conversionFile, 2, 1}, &Int, &UChar, 0};
+        __ubsan_handle_implicit_conversion(&legacySigned, 300, 44);
+        ExpectReport("implicit-signed-integer-truncation",
+                     "Implicit conversion from type 'int' of value 300 (32-bit, signed) to type 'unsigned char' changed the value to 44 (8-bit, unsigned)",
+                     conversionFile, 2, 1, "legacy signed truncation");
+        ImplicitConversionData both{{conversionFile, 3, 1}, &Int, &UChar, 4};
+        __ubsan_handle_implicit_conversion(&both, 300, 44);
+        ExpectReport("implicit-signed-integer-truncation-or-sign-change",
+                     "Implicit conversion from type 'int' of value 300 (32-bit, signed) to type 'unsigned char' changed the value to 44 (8-bit, unsigned)",
+                     conversionFile, 3, 1, "truncation or sign change");
+        ImplicitConversionData unknownKind{{conversionFile, 4, 1}, &Int, &UChar, 9};
+        __ubsan_handle_implicit_conversion(&unknownKind, 300, 44);
+        ExpectReport("undefined-behavior",
+                     "Implicit conversion from type 'int' of value 300 (32-bit, signed) to type 'unsigned char' changed the value to 44 (8-bit, unsigned)",
+                     conversionFile, 4, 1, "unknown conversion kind");
+
+        static const char pointerFile[] = "p.c";
+        TypeMismatchData assign{{pointerFile, 1, 1}, &Int, 2, 10};
+        __ubsan_handle_type_mismatch_v1(&assign, 0);
+        ExpectReport("null-pointer-use", "_Nonnull binding to null pointer of type 'int'", pointerFile, 1, 1, "nonnull assign");
+        TypeMismatchData load{{pointerFile, 2, 1}, &Int, 2, 0};
+        __ubsan_handle_type_mismatch_v1(&load, 0);
+        ExpectReport("null-pointer-use", "Load of null pointer of type 'int'", pointerFile, 2, 1, "null load");
+        TypeMismatchData misaligned{{pointerFile, 3, 1}, &Long, 3, 1};
+        __ubsan_handle_type_mismatch_v1(&misaligned, 0x1004);
+        ExpectReport("misaligned-pointer-use", "Store to misaligned address 0x000000001004 for type 'long', which requires 8 byte alignment", pointerFile, 3, 1,
+                     "misaligned store");
+        NonNullArgData argument{{pointerFile, 4, 1}, {nullptr, 0, 0}, 1};
+        __ubsan_handle_nullability_arg(&argument);
+        ExpectReport("invalid-null-argument", "Null pointer passed as argument 1, which is declared to never be null", pointerFile, 4, 1, "nullability arg");
+        OverflowData pointer{{pointerFile, 5, 1}, nullptr};
+        __ubsan_handle_pointer_overflow(&pointer, 0, 0);
+        ExpectReport("nullptr-with-offset", "Applying zero offset to null pointer", pointerFile, 5, 1, "null pointer offset");
+
+        TypeMismatchData nowhere{{nullptr, 0, 0}, &Int, 2, 0};
+        __ubsan_handle_type_mismatch_v1(&nowhere, 0);
+        static const char unknown[] = "<unknown>";
+        const ReportData caller = CurrentReport();
+        Require(std::strcmp(caller.kind, "null-pointer-use") == 0 && std::strcmp(caller.file, unknown) == 0 && caller.line == 0 && caller.column == 0 &&
+                    caller.address == nullptr,
+                "a caller location reports an unknown file");
+    });
+    if (ExitedWith(outcome, 0)) return;
+    std::fprintf(stdout, "current report data: status %d, output:\n%s---\n", outcome.status, outcome.output.c_str());
+    std::fflush(stdout);
+    std::abort();
+}
+
 void ReportFd() {
 
     int channel[2] = {-1, -1};
@@ -607,6 +732,7 @@ int main() {
     DynamicTypes();
     FunctionTypes();
     LegacyTypes();
+    CurrentReportData();
     ReportFd();
     std::puts("guest_ubsan_handlers passed");
     return 0;

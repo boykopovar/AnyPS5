@@ -41,9 +41,4 @@ int APS5_VABI __ubsan_current_error_report_size() {
     return 0;
 }
 
-int APS5_VABI __ubsan_get_current_report_data() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 }
