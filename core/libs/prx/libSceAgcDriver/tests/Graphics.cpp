@@ -10241,6 +10241,13 @@ void sampleOrderTests() {
         Require(AgcDriver::Graphics::MaskedDepthRestoreRefusal(context, masked).empty(), "a single-sampled 32-bit float depth target cannot have its masked pixels put back: " + AgcDriver::Graphics::MaskedDepthRestoreRefusal(context, masked));
         ValidateSampleMask(context, masked, writing);
         ValidateSampleMask(context, masked, notWriting);
+        auto custom = masked;
+        custom.customSampleLocations = true;
+        custom.sampleLocations[0] = 1u;
+        expectFailure([&] { ValidateSampleMask(context, custom, writing); }, "putting back the masked pixels of a depth target with custom sample locations is not implemented");
+        ValidateSampleMask(context, custom, notWriting);
+        custom.depthWrite = false;
+        ValidateSampleMask(context, custom, writing);
         auto layered = masked;
         layered.renderLayers = 2;
         expectFailure([&] { ValidateSampleMask(context, layered, writing); }, "for this draw that writes depth or stencil: the early tests write them for the masked pixels, and putting back the masked pixels of a layered depth target is not implemented");
