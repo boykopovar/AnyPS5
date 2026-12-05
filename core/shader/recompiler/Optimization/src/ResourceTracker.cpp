@@ -16,6 +16,7 @@
 #include <limits>
 #include <map>
 #include <numeric>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -228,9 +229,10 @@ public:
             }
         }
         std::vector<const IrValue*> referenced;
+        std::unordered_map<const IrValue*, IrValue*> mirrors;
         for (const auto& plan : m_tableColumns) {
             const auto& column = *m_sources[plan.source].tableColumn;
-            IrValue* offset = column.selected ? &m_builder.Constant(column.addend) : plan.offset;
+            IrValue* offset = column.selected ? &m_builder.Constant(column.addend) : plan.carried != nullptr ? CarriedOffset(*plan.carried, mirrors) : plan.offset;
             for (std::uint32_t argument = 0; argument < plan.handle->ArgumentCount(); argument++) {
                 const auto value = plan.parentPointer != nullptr && (argument == 1u || argument == 2u) ? plan.parentPointer->Argument(argument - 1u) : offset;
                 plan.handle->ReplaceArgument(argument, value);
@@ -272,6 +274,7 @@ private:
         IrValue* handle = nullptr;
         std::uint32_t source = 0;
         IrValue* offset = nullptr;
+        IrValue* carried = nullptr;
         IrValue* parentPointer = nullptr;
         std::vector<std::uint32_t> memory;
         std::vector<const IrValue*> reads;
@@ -838,8 +841,8 @@ private:
         return true;
     }
 
-    bool SameFirstLaneOffset(const FirstLaneOffset& left, const FirstLaneOffset& right) const {
-        return left.shift == right.shift && EquivalentValue(m_program.Resources(), left.mask, right.mask) && EquivalentValue(m_program.Resources(), left.lane, right.lane);
+    bool SameFirstLaneOffset(const FirstLaneOffset& left, const FirstLaneOffset& right, RuntimeReadComparison reads = RuntimeReadComparison::ByOperands) const {
+        return left.shift == right.shift && EquivalentValue(m_program.Resources(), left.mask, right.mask, reads) && EquivalentValue(m_program.Resources(), left.lane, right.lane, reads);
     }
 
     bool TryMakeTableColumn(IrValue& handle, bool sampler, bool r128, TableColumnPlan& plan, bool buffer = false) {
@@ -913,8 +916,35 @@ private:
             } else if (!sameBase) {
                 return false;
             }
-            plan.memory.push_back(memoryIndex);
-            plan.reads.push_back(read);
+            std::vector<IrValue*> leaves;
+            std::vector<IrValue*> phis;
+            DwordLeaves(*handle.Argument(dword), leaves, phis);
+            for (IrValue* leaf : leaves) {
+                std::uint32_t leafIndex = 0;
+                const MemoryInfo* leafMemory = ScalarReadMemory(*leaf, leafIndex);
+                const bool leafAddress = leafMemory == nullptr && (leafMemory = ScalarAddressMemory(*leaf, leafIndex)) != nullptr;
+                if (leafMemory == nullptr || leafAddress != addressRead || leafMemory->offset != memory->offset || !MemoryIndexBelongsTo(leafIndex, *leaf)) {
+                    return false;
+                }
+                IrValue* leafHandle = leaf->Argument(0)->Resolve();
+                if (leafHandle != heapHandle && !EquivalentValue(m_program.Resources(), heapHandle, leafHandle)) {
+                    return false;
+                }
+                plan.memory.push_back(leafIndex);
+                plan.reads.push_back(leaf);
+            }
+        }
+        IrValue* descriptor = handle.Argument(0)->Resolve();
+        std::vector<const IrValue*> web;
+        const bool carried = !AvailableAt(offset, handle.Parent()) || !SharedOffset(*descriptor, *offset, web);
+        if (carried && (address || !descriptor->IsPhi())) {
+            return false;
+        }
+        for (std::uint32_t dword = 1; dword < words; dword++) {
+            std::vector<std::pair<const IrValue*, const IrValue*>> pairs;
+            if (carried ? !CongruentDword(*descriptor, *handle.Argument(dword), dword, pairs) : !ReadAtHandle(*handle.Argument(dword))) {
+                return false;
+            }
         }
         if (address) {
             DescriptorSource direct;
@@ -949,7 +979,7 @@ private:
         if (MakeRuntimeSource(*heapHandle, address ? IrOpcode::GetAddressResource : IrOpcode::GetBufferResource, address ? 2u : 4u, heapIndex, heapSource)) {
             if (fixed) return false;
         } else {
-            if (address || buffer || heapHandle->Opcode() != IrOpcode::GetBufferResource || !std::ranges::all_of(heapHandle->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); })) return false;
+            if (address || buffer || carried || heapHandle->Opcode() != IrOpcode::GetBufferResource || !std::ranges::all_of(heapHandle->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); })) return false;
             const auto sameHandle = [&](const IrValue* user) {
                 if (user->Opcode() != handle.Opcode() || user->ArgumentCount() != handle.ArgumentCount()) return false;
                 for (std::uint32_t argument = 0; argument < handle.ArgumentCount(); argument++) {
@@ -1010,7 +1040,116 @@ private:
             shared.keyDomains.push_back(*domain);
         }
         plan.offset = offset;
+        plan.carried = carried ? descriptor : nullptr;
         return true;
+    }
+
+    static bool UndefinedDword(const IrValue& value) {
+        return !value.HasImmediate() && value.Opcode() == IrOpcode::UndefU32;
+    }
+
+    bool SharedOffset(IrValue& value, IrValue& offset, std::vector<const IrValue*>& visited) const {
+        if (!value.IsPhi()) {
+            std::uint32_t own = 0;
+            std::uint32_t shared = 0;
+            IrValue* argument = UndefinedDword(value) ? nullptr : value.Argument(1)->Resolve();
+            return argument == nullptr || argument == offset.Resolve() || (immediateU32(argument, own) && immediateU32(&offset, shared) && own == shared);
+        }
+        if (std::ranges::find(visited, &value) != visited.end()) {
+            return true;
+        }
+        visited.push_back(&value);
+        if (value.Parent() == nullptr || (offset.Parent() != nullptr && (value.Parent() == offset.Parent() || !AvailableAt(&offset, value.Parent())))) {
+            return false;
+        }
+        for (std::size_t index = 0; index < value.ArgumentCount(); index++) {
+            if (!SharedOffset(*value.Argument(index)->Resolve(), offset, visited)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    static void DwordLeaves(IrValue& value, std::vector<IrValue*>& leaves, std::vector<IrValue*>& phis) {
+        IrValue* current = value.Resolve();
+        if (!current->IsPhi()) {
+            if (!UndefinedDword(*current) && std::ranges::find(leaves, current) == leaves.end()) leaves.push_back(current);
+            return;
+        }
+        if (std::ranges::find(phis, current) != phis.end()) return;
+        phis.push_back(current);
+        for (std::size_t index = 0; index < current->ArgumentCount(); index++) {
+            DwordLeaves(*current->Argument(index), leaves, phis);
+        }
+    }
+
+    bool ReadAtHandle(IrValue& value) const {
+        std::vector<IrValue*> leaves;
+        std::vector<IrValue*> phis;
+        DwordLeaves(value, leaves, phis);
+        for (const IrValue* phi : phis) {
+            for (const IrValue* leaf : leaves) {
+                IrValue* at = leaf->Argument(1)->Resolve();
+                if (phi->Parent() == nullptr || (at->Parent() != nullptr && (at->Parent() == phi->Parent() || !AvailableAt(at, phi->Parent())))) return false;
+            }
+        }
+        return true;
+    }
+
+    const MemoryInfo* LeafMemory(const IrValue& leaf) const {
+        std::uint32_t index = 0;
+        const MemoryInfo* memory = ScalarReadMemory(leaf, index);
+        return memory != nullptr ? memory : ScalarAddressMemory(leaf, index);
+    }
+
+    bool CongruentDword(IrValue& first, IrValue& other, std::uint32_t dword, std::vector<std::pair<const IrValue*, const IrValue*>>& visited) const {
+        IrValue* left = first.Resolve();
+        IrValue* right = other.Resolve();
+        if (left->IsPhi() != right->IsPhi() || UndefinedDword(*left) != UndefinedDword(*right)) return false;
+        if (UndefinedDword(*left)) return true;
+        if (!left->IsPhi()) {
+            std::uint32_t leftAddend = 0;
+            std::uint32_t rightAddend = 0;
+            IrValue* leftBase = SplitImmediateAddend(left->Argument(1), leftAddend);
+            IrValue* rightBase = SplitImmediateAddend(right->Argument(1), rightAddend);
+            const MemoryInfo* leftMemory = LeafMemory(*left);
+            const MemoryInfo* rightMemory = LeafMemory(*right);
+            constexpr auto sameRead = RuntimeReadComparison::SameInstruction;
+            if (leftMemory == nullptr || rightMemory == nullptr || !EquivalentValue(m_program.Resources(), left->Argument(0), right->Argument(0), sameRead)) return false;
+            if (!EquivalentValue(m_program.Resources(), leftBase, rightBase, sameRead)) {
+                FirstLaneOffset leftLane;
+                FirstLaneOffset rightLane;
+                if (!ParseFirstLaneOffset(left->Argument(1)->Resolve(), nullptr, leftLane, phiSearchDepth) ||
+                    !ParseFirstLaneOffset(right->Argument(1)->Resolve(), nullptr, rightLane, phiSearchDepth) ||
+                    !SameFirstLaneOffset(leftLane, rightLane, sameRead)) return false;
+                leftAddend = leftLane.addend;
+                rightAddend = rightLane.addend;
+            }
+            return static_cast<std::uint64_t>(rightMemory->offset) + rightAddend == static_cast<std::uint64_t>(leftMemory->offset) + leftAddend + dword * sizeof(std::uint32_t);
+        }
+        if (std::ranges::find(visited, std::pair<const IrValue*, const IrValue*>{left, right}) != visited.end()) return true;
+        visited.emplace_back(left, right);
+        if (left->Parent() == nullptr || left->Parent() != right->Parent() || left->ArgumentCount() != right->ArgumentCount() || left->PhiBlockCount() != left->ArgumentCount() || right->PhiBlockCount() != right->ArgumentCount()) return false;
+        for (std::size_t index = 0; index < left->ArgumentCount(); index++) {
+            std::size_t match = 0;
+            while (match < right->ArgumentCount() && right->PhiBlock(match) != left->PhiBlock(index)) match++;
+            if (match == right->ArgumentCount() || !CongruentDword(*left->Argument(index), *right->Argument(match), dword, visited)) return false;
+        }
+        return true;
+    }
+
+    IrValue* CarriedOffset(IrValue& phi, std::unordered_map<const IrValue*, IrValue*>& mirrors) {
+        if (const auto found = mirrors.find(&phi); found != mirrors.end()) {
+            return found->second;
+        }
+        IrValue& mirror = m_program.CreateValue(IrOpcode::Phi, IrType::U32);
+        mirrors.emplace(&phi, &mirror);
+        for (std::size_t index = 0; index < phi.ArgumentCount(); index++) {
+            IrValue* arm = phi.Argument(index)->Resolve();
+            mirror.AddPhiOperand(phi.PhiBlock(index), arm->IsPhi() ? CarriedOffset(*arm, mirrors) : UndefinedDword(*arm) ? arm : arm->Argument(1)->Resolve());
+        }
+        phi.Parent()->InsertInstructionBefore(nullptr, &mirror);
+        return &mirror;
     }
 
     static bool LaneMaskWord(const IrValue& value) {
@@ -2418,10 +2557,8 @@ private:
         for (const auto& plan : m_tableColumns) {
             for (std::size_t index = 0; index < plan.reads.size(); index++) {
                 const IrValue* read = plan.reads[index];
-                const bool planned = std::ranges::all_of(read->Uses(), [&](const IrValue* user) {
-                    return FindTableColumn(*user) != nullptr;
-                });
-                if (planned && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
+                std::vector<const IrValue*> visited;
+                if (FeedsOnlyTables(*read, visited) && std::ranges::find(m_tablePlanningReads, read) == m_tablePlanningReads.end()) {
                     m_tablePlanningReads.push_back(read);
                     m_tablePlanningMemory.push_back(plan.memory[index]);
                 }
@@ -2452,6 +2589,16 @@ private:
         m_memoryUsers.clear();
     }
 
+    bool FeedsOnlyTables(const IrValue& value, std::vector<const IrValue*>& visited) const {
+        return std::ranges::all_of(value.Uses(), [&](const IrValue* user) {
+            if (FindTableColumn(*user) != nullptr) return true;
+            if (!user->IsPhi()) return false;
+            if (std::ranges::find(visited, user) != visited.end()) return true;
+            visited.push_back(user);
+            return FeedsOnlyTables(*user, visited);
+        });
+    }
+
     void KeepSourceAlive(IrValue& position, const DescriptorSource& source, std::vector<const IrValue*>& referenced) {
         for (std::uint32_t dword = 0; dword < source.dwordCount; dword++) {
             IrValue* value = source.dwords[dword]->Resolve();
@@ -2460,7 +2607,17 @@ private:
             }
             referenced.push_back(value);
             const std::array<IrValue*, 1> arguments{value};
-            EmitBefore(position, IrOpcode::ReferenceU32, IrType::Void, arguments);
+            if (value->Parent() == nullptr || AvailableBefore(*value, position)) {
+                EmitBefore(position, IrOpcode::ReferenceU32, IrType::Void, arguments);
+                continue;
+            }
+            auto& instructions = value->Parent()->Instructions();
+            auto after = std::next(std::ranges::find(instructions, value));
+            while (after != instructions.end() && (*after)->IsPhi()) ++after;
+            IrValue& reference = m_program.CreateValue(IrOpcode::ReferenceU32, IrType::Void);
+            reference.AddArgument(value);
+            if (after == instructions.end()) value->Parent()->AppendInstruction(&reference);
+            else value->Parent()->InsertInstructionBefore(*after, &reference);
         }
     }
 

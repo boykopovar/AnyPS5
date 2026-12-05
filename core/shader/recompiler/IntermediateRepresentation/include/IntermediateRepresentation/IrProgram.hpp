@@ -140,7 +140,9 @@ private:
 std::string ProgramToString(const IrProgram& program);
 void ValidateProgram(const IrProgram& program, bool requireSsa);
 void ResolveControlFlowIdentities(IrProgram& program);
-bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right);
+enum class RuntimeReadComparison { ByOperands, SameInstruction };
+
+bool EquivalentValue(const IrResourcePlan& program, const IrValue* left, const IrValue* right, RuntimeReadComparison reads = RuntimeReadComparison::ByOperands);
 IrValue* ResolveInvariantPhi(const IrResourcePlan& program, IrValue* value);
 bool IsAddressResourceKind(ResourceKind kind);
 PositionExportComponent DecodePositionExportComponent(std::uint32_t control, std::uint32_t positionIndex, std::uint32_t component);

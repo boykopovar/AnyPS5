@@ -5346,6 +5346,137 @@ void verifyImageTableBulkKeyScan() {
     require(snapshot.keys == 4u && snapshot.codes[0] == snapshot.codes[3] && snapshot.codes[0] != snapshot.codes[1] && snapshot.codes[2] == outside, "image table bulk key scan: the narrowed codes are wrong");
 }
 
+void verifyGuardedTableOffset() {
+    using namespace ShaderRecompiler;
+    {
+        IrProgram program;
+        MemoryInfo memory;
+        memory.kind = ResourceKind::ScalarAddress;
+        program.Resources().memoryInfo.push_back(memory);
+        auto& first = program.CreateValue(IrOpcode::LoadAddressU32, IrType::U32);
+        auto& second = program.CreateValue(IrOpcode::LoadAddressU32, IrType::U32);
+        first.SetFlags(MemoryFlags{0, 0});
+        second.SetFlags(MemoryFlags{0, 0});
+        require(EquivalentValue(program.Resources(), &first, &second), "the fixture's loads must match by operands");
+        require(!EquivalentValue(program.Resources(), &first, &second, RuntimeReadComparison::SameInstruction), "carried offsets must not treat a second memory read as the first");
+        require(EquivalentValue(program.Resources(), &first, &first, RuntimeReadComparison::SameInstruction), "a shared key read must remain valid");
+    }
+    static TableTexture textures[3];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = TableT(textures[2].bytes.data(), TableFormat16UNorm, TableType2D);
+    guest.materials = {};
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+    const auto program = [](std::initializer_list<std::uint32_t> body) {
+        std::vector<std::uint32_t> code{0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080300u, 0xfa000020u, 0xf4080700u, 0xfa000030u};
+        code.insert(code.end(), body);
+        return code;
+    };
+    const auto loop = [&](std::uint32_t entryCompare) {
+        return program({0xbe910380u, 0xf42c0502u, 0xfa000040u, entryCompare, 0x9310a011u, 0xbf840005u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xf42c0502u, 0x20000000u, 0x80118111u, 0xbf0a8211u, 0xbf85fff4u, 0xbf810000u});
+    };
+    const auto siblings = program({0x7e220500u, 0xbf06800cu, 0xbf850004u, 0x9310a011u, 0xf42c0502u, 0x20000000u, 0xbf820003u, 0x9310a011u, 0xf42c0502u, 0x20000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u});
+    const auto sampledOffset = [](IrProgram& prepared) -> const IrValue* {
+        const IrValue* offset = nullptr;
+        for (const auto& block : prepared.Blocks()) {
+            for (const IrValue* inst : block->Instructions()) {
+                if (inst->HasImmediate() || inst->Opcode() != IrOpcode::GetImageResource || inst->ArgumentCount() == 0u) continue;
+                require(offset == nullptr, "guarded table offset: the program has more than one image handle");
+                offset = inst->Argument(0)->Resolve();
+            }
+        }
+        require(offset != nullptr, "guarded table offset: the program has no image handle");
+        return offset;
+    };
+    const auto scaled = [](const IrValue* value) {
+        return value != nullptr && !value->HasImmediate() && value->Opcode() == IrOpcode::IMul32;
+    };
+    const auto compiles = [](const RecompileRequest& request, const char* message) {
+        const auto compiled = CompileTable(request);
+        require(compiled.capture->snapshot.tables.tables.size() == 1u && TableBinding(*compiled.result, DescriptorRole::ImageTable) != nullptr && !compiled.result->spirv.empty(), message);
+#if ANYPS5_ENABLE_SPIRV_TOOLS
+        static_cast<void>(ValidateAndOptimizeSpirv(compiled.result->spirv, request.target.vulkanVersion, request.target.spirvVersion));
+#endif
+    };
+    std::string failures;
+    const auto check = [&](bool condition, const std::string& message) {
+        if (!condition) failures += std::string(failures.empty() ? "" : "; ") + message;
+    };
+    const auto attempt = [&](const char* step, auto&& body) {
+        try {
+            body();
+        } catch (const std::exception& error) {
+            check(false, std::string("guarded table offset: ") + step + ": " + error.what());
+        }
+    };
+    const auto baseline = GetResourcePlan(TableRequest(TableWholeCode, userData));
+
+    const auto loopCode = loop(0xbf068180u);
+    const auto loopRequest = TableRequest(loopCode, userData);
+    const auto loopPlan = GetResourcePlan(loopRequest);
+    check(loopPlan->info.images.size() == 1u && loopPlan->descriptorSources.at(loopPlan->info.images[0].source).tableColumn.has_value(), "guarded table offset: the T# read on the previous loop iteration was not planned as a table");
+    check(loopPlan->info.buffers.size() == baseline->info.buffers.size(), "guarded table offset: the T# reads behind the guarded loop Phi were registered as buffer reads");
+    attempt("the loop program", [&] {
+        auto loopProgram = PrepareResourceProgram(loopRequest);
+        const IrValue* carried = sampledOffset(loopProgram);
+        check(!scaled(carried), "guarded table offset: the loop looks up the table at this iteration's offset, not at the offset its T# was read with");
+        check(carried->IsPhi() && carried->ArgumentCount() == 2u, "guarded table offset: the loop's table offset is not carried by a Phi beside the descriptor Phi");
+        std::uint32_t undefinedArms = 0;
+        for (std::size_t index = 0; index < 2u; index++) {
+            const IrValue* arm = carried->Argument(index)->Resolve();
+            if (!arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32) {
+                ++undefinedArms;
+            } else {
+                check(scaled(arm), "guarded table offset: the loop's back edge does not carry the offset the T# was read with");
+            }
+        }
+        check(undefinedArms == 1u, "guarded table offset: the loop entry arm, where no T# was read, is not undefined");
+    });
+    attempt("the loop compile", [&] { compiles(loopRequest, "guarded table offset: the guarded loop table did not compile"); });
+
+    attempt("the runtime guard", [&] {
+        bool staleKept = false;
+        try {
+            const auto runtimePlan = GetResourcePlan(TableRequest(loop(0xbf06800cu), userData));
+            staleKept = runtimePlan->info.images.size() != 1u || !runtimePlan->descriptorSources.at(runtimePlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            staleKept = std::string_view(error.what()).find("GetImageResource dword 0 is not a valid runtime value") != std::string_view::npos;
+        }
+        check(staleKept, "guarded table offset: a stale T# behind a runtime loop guard was dropped for the table read on the back edge");
+    });
+
+    const auto siblingRequest = TableRequest(siblings, userData);
+    attempt("the sibling reads", [&] {
+        const auto siblingPlan = GetResourcePlan(siblingRequest);
+        check(siblingPlan->info.images.size() == 1u && siblingPlan->descriptorSources.at(siblingPlan->info.images[0].source).tableColumn.has_value(), "guarded table offset: T# reads in both branches were not planned as one table");
+        auto siblingProgram = PrepareResourceProgram(siblingRequest);
+        const IrValue* joined = sampledOffset(siblingProgram);
+        check(joined->IsPhi() && joined->ArgumentCount() == 2u && scaled(joined->Argument(0)->Resolve()) && scaled(joined->Argument(1)->Resolve()) && joined->Argument(0)->Resolve() != joined->Argument(1)->Resolve(), "guarded table offset: the join does not merge the offsets each branch read its T# with");
+        check(siblingPlan->info.buffers.size() == baseline->info.buffers.size(), "guarded table offset: the T# read in the branch whose read was not the Phi's representative was registered as a buffer read");
+        compiles(siblingRequest, "guarded table offset: the sibling-read table did not compile");
+    });
+
+    heap[1] = heap[0];
+    heap[1][5] = (heap[1][5] & ~0x1fffu) | 1u;
+    const auto pipelined = program({0xbe910380u, 0xf42c0502u, 0xfa000040u, 0xbf068180u, 0x9310a011u, 0xf4280502u, 0x20000000u, 0xbf840005u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xf4280602u, 0x20000010u, 0x80118111u, 0xbf0a8211u, 0xbf85fff2u, 0xbf810000u});
+    attempt("the pipelined record", [&] {
+        bool refused = false;
+        try {
+            const auto pipelinedPlan = GetResourcePlan(TableRequest(pipelined, userData));
+            refused = pipelinedPlan->info.images.size() != 1u || !pipelinedPlan->descriptorSources.at(pipelinedPlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
+            check(refused, std::string("guarded table offset: the pipelined record failed with an unexpected error: ") + error.what());
+        }
+        check(refused, "guarded table offset: a T# whose dwords 0-3 are read this iteration and dwords 4-7 on the previous one was looked up as one table record at this iteration's offset");
+    });
+    require(failures.empty(), failures.c_str());
+}
+
 void verifyImageTables() {
     using namespace ShaderRecompiler;
     namespace Abi = ImageTableAbi;
@@ -13963,6 +14094,11 @@ int main(int argc, char** argv) {
             std::cout << "Both push-constant layouts of a pixel shader compile from one program unchanged\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--guarded-table-offset") {
+            verifyGuardedTableOffset();
+            std::cout << "A table T# read behind a loop or branch guard is looked up at the offset it was read with\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--entry-lane-proof-budget") {
             verifyEntryLaneProofBudget();
             std::cout << "The wave64 pixel entry-lane proof handles loop-carried saved EXEC masks on a 32-lane host\n";
@@ -14103,6 +14239,7 @@ int main(int argc, char** argv) {
         verifyTargetFeatureKey();
         verifyImageTableKeys();
         verifyImageTables();
+        verifyGuardedTableOffset();
         verifyImageTableKeyBounds();
         verifySpecializedModuleRelease();
         verifyLayerSpecializationRelease();
