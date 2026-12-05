@@ -602,7 +602,7 @@ void TextureService::install(const DeviceImageKeys::Key& key, BindlessResolution
     ++totals.created;
 }
 
-void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early) {
+void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early, bool producerPending) {
     lock.unlock();
     const auto started = std::chrono::steady_clock::now();
     BindlessPrepared prepared;
@@ -645,6 +645,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         kept.generation = fresh.generation;
         kept.perUse = fresh.perUse;
         kept.dcc = fresh.dcc;
+        found->second.producerSerial.reset();
         if (!kept.perUse && perUseKeys.erase(key) != 0u) ++perUseEpoch;
         else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
         return;
@@ -659,9 +660,14 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         Require(recorder.KeepWithOutstanding(found->second.resolution.samplerOwner), "could not retain an outstanding bindless sampler");
     const auto lastUsed = found->second.lastUsed;
     found->second.lastUsed = recorder.OpenSerial();
+    const bool retryProducer = !refusal.empty() && (producerPending || found->second.retryProducer);
     if (!refusal.empty()) {
         fresh = {};
-        fresh.value.fault = refuse(key, refusal, permanent);
+        fresh.value.fault = refuse(key, refusal, permanent && !retryProducer);
+        if (retryProducer) {
+            fresh.address = found->second.resolution.address;
+            fresh.bytes = found->second.resolution.bytes;
+        }
     }
     auto value = fresh.value;
     try {
@@ -702,7 +708,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
-    found->second = Entry{value, std::move(fresh), lastUsed};
+    found->second = Entry{value, std::move(fresh), lastUsed, retryProducer};
     ++surfaceEpoch;
     if (perUse) {
         if (perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
@@ -911,6 +917,28 @@ void TextureService::reverify(Tracked& tracked, Recorder& recorder, Lock& lock) 
     tracked.evictionEpoch = targetEpoch;
 }
 
+void TextureService::scanProducers(std::span<const DeviceImageKeys::Key> keys) {
+    const auto serial = resolver->ProducerSerial();
+    std::vector<BindlessProducerQuery> queries;
+    std::vector<Entry*> selected;
+    for (const auto& key : keys) {
+        const auto found = entries.find(key);
+        if (found == entries.end()) continue;
+        auto& entry = found->second;
+        const auto& resolution = entry.resolution;
+        if (resolution.bytes == 0u || (serial && entry.producerSerial == serial)) continue;
+        queries.push_back({&resolution, resolution.address, resolution.address + resolution.bytes});
+        selected.push_back(&entry);
+    }
+    if (queries.empty()) return;
+    resolver->ScanProducers(queries);
+    const auto settledSerial = resolver->ProducerSerial();
+    for (std::size_t index = 0; index < selected.size(); ++index) {
+        selected[index]->producerPending = queries[index].pending;
+        selected[index]->producerSerial = settledSerial == serial ? serial : std::nullopt;
+    }
+}
+
 void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock& lock) {
     if (tracked.surfaceEpoch != surfaceEpoch) {
         tracked.surfaceKeys.clear();
@@ -921,7 +949,7 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
             for (const auto& key : recordKeys(tracked, record)) {
                 if (!seen.insert(key).second) continue;
                 const auto found = entries.find(key);
-                if (found == entries.end() || found->second.resolution.owner == nullptr || found->second.resolution.bytes == 0u) continue;
+                if (found == entries.end() || (found->second.resolution.owner == nullptr && !found->second.retryProducer) || found->second.resolution.bytes == 0u) continue;
                 tracked.surfaceKeys.push_back(key);
                 ranges.emplace_back(found->second.resolution.address, found->second.resolution.address + found->second.resolution.bytes);
             }
@@ -939,19 +967,26 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     lock.unlock();
     for (const auto& [begin, end] : surfaces) memory->Collect(begin, static_cast<std::size_t>(end - begin));
     lock.lock();
-    std::vector<DeviceImageKeys::Key> stale;
+    scanProducers(keys);
+    std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
     for (const auto& key : keys) {
         const auto found = entries.find(key);
-        if (found == entries.end() || found->second.resolution.owner == nullptr) continue;
-        const auto& resolution = found->second.resolution;
+        if (found == entries.end()) continue;
+        const auto& entry = found->second;
+        const auto& resolution = entry.resolution;
+        if (entry.retryProducer) {
+            if (!entry.producerPending) stale.emplace_back(key, false);
+            continue;
+        }
+        if (resolution.owner == nullptr || resolution.bytes == 0u) continue;
         ++totals.servedChecked;
-        if (resolution.bytes == 0u || (memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution))) continue;
-        stale.push_back(key);
+        if (!entry.producerPending && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution)) continue;
+        stale.emplace_back(key, entry.producerPending);
     }
-    for (const auto& key : stale) {
+    for (const auto& [key, pending] : stale) {
         if (!entries.contains(key)) continue;
         ++totals.servedStale;
-        replace(key, recorder, lock);
+        replace(key, recorder, lock, nullptr, pending);
     }
 }
 
@@ -1341,26 +1376,36 @@ void TextureService::Revalidate(Recorder& recorder) {
     lock.lock();
     totals.revalidateCollectNanoseconds += collectNanoseconds;
     const auto checkStarted = std::chrono::steady_clock::now();
-    std::vector<DeviceImageKeys::Key> stale;
+    std::vector<DeviceImageKeys::Key> keys;
+    keys.reserve(entries.size());
     for (const auto& [key, entry] : entries) {
-        if (entry.resolution.owner == nullptr) continue;
+        if (entry.resolution.owner != nullptr || entry.retryProducer) keys.push_back(key);
+    }
+    scanProducers(keys);
+    std::vector<std::pair<DeviceImageKeys::Key, bool>> stale;
+    for (const auto& key : keys) {
+        const auto& entry = entries.at(key);
+        if (entry.retryProducer) {
+            if (!entry.producerPending) stale.emplace_back(key, false);
+            continue;
+        }
         ++totals.revalidated;
         const bool unchanged = entry.resolution.bytes == 0 || memory->Unchanged(entry.resolution.address, static_cast<std::size_t>(entry.resolution.bytes), entry.resolution.generation);
-        if (unchanged && resolver->Current(entry.resolution)) continue;
-        stale.push_back(key);
+        if (!entry.producerPending && unchanged && resolver->Current(entry.resolution)) continue;
+        stale.emplace_back(key, entry.producerPending);
     }
     totals.revalidateCheckNanoseconds += Elapsed(checkStarted);
-    for (const auto& key : stale) {
+    for (const auto& [key, pending] : stale) {
         if (!entries.contains(key)) continue;
         ++totals.stale;
         const auto found = prepared.find(key);
         if (found == prepared.end()) {
-            replace(key, recorder, lock);
+            replace(key, recorder, lock, nullptr, pending);
             continue;
         }
         const auto item = std::move(found->second);
         prepared.erase(found);
-        replace(key, recorder, lock, &item);
+        replace(key, recorder, lock, pending ? nullptr : &item, pending);
     }
     totals.earlyDropped += prepared.size();
     const auto open = recorder.OpenSerial();

@@ -1,5 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/BindlessResolvers.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Sampler.hpp"
@@ -224,6 +226,50 @@ bool DriverBindlessResolver::RefreshGeneration(BindlessPrepared& prepared) {
     if (prepared.state == nullptr || prepared.bytes == 0u) return false;
     prepared.generation = GuestMemory::CollectWrites(prepared.address, static_cast<std::size_t>(prepared.bytes));
     return true;
+}
+
+void DriverBindlessResolver::ScanProducers(std::span<BindlessProducerQuery> queries) {
+    if (queries.empty()) return;
+    std::vector<StorageTexture::PendingQuery> pending;
+    std::vector<DepthResultsQuery> depth;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    pending.reserve(queries.size());
+    depth.reserve(queries.size());
+    ranges.reserve(queries.size());
+    for (const auto& query : queries) {
+        const auto* texture = static_cast<const Texture*>(query.resolution->owner.get());
+        pending.push_back({query.begin, query.end, texture != nullptr ? texture->StorageSource() : nullptr, nullptr, false});
+        depth.push_back({query.begin, query.end, texture, false});
+        ranges.emplace_back(query.begin, query.end);
+    }
+    static_cast<void>(StorageTexture::ScanPending(pending));
+    std::vector<std::size_t> sourced;
+    std::vector<std::shared_ptr<StorageTexture>> sources;
+    std::vector<StorageTexture::PendingQuery> foreign;
+    for (std::size_t index = 0; index < queries.size(); ++index) {
+        if (queries[index].resolution->owner != nullptr || !pending[index].overlaps || pending[index].found == nullptr) continue;
+        auto source = StorageTexture::FindPending(queries[index].begin, queries[index].end - queries[index].begin);
+        if (source == nullptr) continue;
+        sourced.push_back(index);
+        foreign.push_back({queries[index].begin, queries[index].end, source.get(), nullptr, false});
+        sources.push_back(std::move(source));
+    }
+    if (!foreign.empty()) {
+        static_cast<void>(StorageTexture::ScanPending(foreign));
+        for (std::size_t index = 0; index < sourced.size(); ++index) pending[sourced[index]].overlaps = foreign[index].overlaps;
+    }
+    DepthSurfacesPendingResultsOverlap(depth);
+    const auto guards = std::make_unique<bool[]>(queries.size());
+    const auto samples = std::make_unique<bool[]>(queries.size());
+    HostWrittenDepthGuardsOverlap(ranges, std::span<bool>(guards.get(), queries.size()));
+    MultisampleTargetsHoldSamples(ranges, std::span<bool>(samples.get(), queries.size()));
+    for (std::size_t index = 0; index < queries.size(); ++index) {
+        queries[index].pending = pending[index].overlaps || depth[index].over || guards[index] || samples[index];
+    }
+}
+
+std::optional<std::uint64_t> DriverBindlessResolver::ProducerSerial() {
+    return StorageTexture::PendingSerial() + DepthProducerSerial() + MultisampleGuardSerial();
 }
 
 bool DriverBindlessResolver::Current(const BindlessResolution& resolution) {

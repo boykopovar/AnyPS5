@@ -138,6 +138,8 @@ void UpdateResidentImageUnmapObserver_nid_no_patch();
 void RetireResidentImagesOver_nid_no_patch(std::uintptr_t address, std::size_t bytes);
 void ClaimMultisampleTargetMemory(std::uint64_t address, std::uint64_t bytes);
 bool MultisampleColorTargetOverlaps(std::uint64_t address, std::uint64_t bytes);
+void MultisampleTargetsHoldSamples(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, std::span<bool> over);
+std::uint64_t MultisampleGuardSerial();
 void ClaimMultisampleTargetStore(std::uint64_t address, std::uint64_t bytes);
 void GuardOneFragmentFmask(const Context& context, const ColorTarget& target);
 bool HoldsMultisampleTargetsLock();
