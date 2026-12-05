@@ -1308,6 +1308,22 @@ static void TestGuestPointers() {
     Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase12isolatedCopyEv(&req); }));
     req.httpBody = nullptr;
 
+    auto previousRef = _ZN7WebCore8FormData6createEPKvm("abc", 3);
+    FormData* previousBody = std::exchange(previousRef.m_ptr, nullptr);
+    auto& readOnlyFile = Push(previousBody);
+    std::memset(&readOnlyFile, 0, sizeof(readOnlyFile));
+    readOnlyFile.storage.file.filename = reinterpret_cast<StringImpl*>(pages.ReadOnly());
+    readOnlyFile.index = 1;
+    auto replacementRef = _ZN7WebCore8FormData6createEPKvm("def", 3);
+    FormData* replacementBody = std::exchange(replacementRef.m_ptr, nullptr);
+    legacy.httpBody = previousBody;
+    Require(ThrowsNotImplemented([&] { _ZN7WebCore19ResourceRequestBase11setHTTPBodyEON3WTF6RefPtrINS_8FormDataENS1_13DumbPtrTraitsIS3_EEEE(&legacy, &replacementBody); }));
+    Require(legacy.httpBody == previousBody && previousBody->refCount == 1 && replacementBody != nullptr);
+    --previousBody->elements.size;
+    previousBody->deref();
+    replacementBody->deref();
+    legacy.httpBody = nullptr;
+
     req.httpBody = reinterpret_cast<void*>(pages.Guard());
     Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase9hasUploadEv(&req); }));
     req.httpBody = nullptr;
