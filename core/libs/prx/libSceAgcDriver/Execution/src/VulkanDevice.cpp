@@ -1574,6 +1574,12 @@ VulkanDevice::VulkanDevice(CompileOnly options) : VulkanDevice(nullptr, true, op
 VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, CompileOnly options) : state(std::make_unique<State>()), serial([] { static std::atomic<std::uint64_t> serials{0}; return serials.fetch_add(1, std::memory_order_relaxed) + 1; }()) {
     state->compileOnly = compileOnly;
     state->warm = options.warm;
+    if (!compileOnly && ShaderRecompiler::ShaderDiskCache::Enabled()) {
+        const auto directory = Graphics::PipelineJournalDirectory();
+        std::filesystem::create_directories(directory);
+        state->pipelineCacheUse = Graphics::PipelineJournalUse::TryAcquire(directory, Graphics::PipelineJournalUse::Mode::Shared);
+        if (state->pipelineCacheUse == nullptr) throw std::runtime_error("could not claim the shared pipeline cache at " + directory.string());
+    }
     const bool hostReport = !compileOnly && ParseHostReportSetting(std::getenv("ANYPS5_HOST_REPORT"));
     APS5_LOG_OUT("VulkanDevice constructor window=%p", static_cast<const void*>(window));
 #ifdef _WIN32
@@ -2929,13 +2935,6 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         const auto words = state->atomicLockTable->Bytes();
         std::memset(words.data(), 0, words.size());
-    }
-    if (ShaderRecompiler::ShaderDiskCache::Enabled()) {
-        const auto directory = Graphics::PipelineJournalDirectory();
-        std::error_code error;
-        std::filesystem::create_directories(directory, error);
-        if (!error) state->pipelineCacheUse = Graphics::PipelineJournalUse::TryAcquire(directory, Graphics::PipelineJournalUse::Mode::Shared);
-        if (state->pipelineCacheUse == nullptr) std::fprintf(stderr, "[pipeline-cache] could not claim shared cache use\n");
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
     state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);
