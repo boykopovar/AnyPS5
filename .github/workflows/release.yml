@@ -40,7 +40,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           submodules: recursive
@@ -55,7 +55,7 @@ jobs:
           echo "::error::No CA bundle found in Git for Windows"; exit 1
       - id: toolchain
         if: matrix.platform == 'windows'
-        uses: actions/cache@v6
+        uses: actions/cache@v6.1.0
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -106,7 +106,7 @@ jobs:
         run: cmake --build build --target libs
       - name: Package release files
         run: python tools/package_release.py --platform "${{ matrix.platform }}" --build build --output dist --version "$RELEASE_TAG"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-${{ matrix.platform }}
           path: dist/*
@@ -118,7 +118,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
       - name: Build web converter
@@ -135,7 +135,7 @@ jobs:
       - name: Package web converter
         shell: bash
         run: python3 tools/package_release.py --platform web --build build-wasm --output dist --version "$RELEASE_TAG" --revision "$(git rev-parse HEAD)"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@v7.0.2
         with:
           name: release-web
           path: dist/*
@@ -153,11 +153,11 @@ jobs:
       GH_REPO: ${{ github.repository }}
       RELEASE_MARKER: '<!-- anyps5-release-workflow:${{ github.sha }} -->'
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8.0.2
         with:
           pattern: release-*
           merge-multiple: true

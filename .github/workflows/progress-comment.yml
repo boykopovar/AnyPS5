@@ -18,7 +18,7 @@ jobs:
       cancel-in-progress: true
     timeout-minutes: 15
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@v8.0.2
         with:
           name: progress-report
           run-id: ${{ github.event.workflow_run.id }}

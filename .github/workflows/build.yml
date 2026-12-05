@@ -62,7 +62,7 @@ jobs:
       full: ${{ steps.gate.outputs.full }}
       relinker-hosts: ${{ steps.gate.outputs.relinker-hosts }}
     steps:
-      - uses: actions/github-script@v9
+      - uses: actions/github-script@v9.0.0
         id: gate
         env:
           PR_NUMBER: ${{ inputs.pr }}
@@ -307,7 +307,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false
@@ -339,7 +339,7 @@ jobs:
           done
       - if: runner.os == 'Windows'
         id: toolchain
-        uses: actions/cache@v6
+        uses: actions/cache@v6.1.0
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -385,7 +385,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false
@@ -440,7 +440,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.architectures == 'x86_64' && 15 || 5 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false
@@ -490,7 +490,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: ${{ matrix.architectures == 'x86_64' && 15 || 5 }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false
@@ -542,7 +542,7 @@ jobs:
         shell: bash
         run: if [ -d .git ]; then find .git -name '*.lock' -type f -print -delete; fi
       - id: checkout
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         continue-on-error: true
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
@@ -584,7 +584,7 @@ jobs:
         run: find "${GITHUB_WORKSPACE:?}" -mindepth 1 -maxdepth 1 -exec rm -rf {} +
       - name: Check out again after a failed checkout
         if: ${{ steps.checkout.outcome == 'failure' }}
-        uses: actions/checkout@v7
+        uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false
@@ -739,7 +739,7 @@ jobs:
         run: python3 tools/check_test_registration.py build
       - if: ${{ inputs.select }}
         id: test-graph-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         with:
           path: test-graph.json
           key: test-graph-${{ runner.os }}-${{ needs.eligibility.outputs.sha }}
@@ -782,7 +782,7 @@ jobs:
         run: python3 tools/select_tests.py dump build test-graph.json
       - if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('test-graph.json') != '' }}
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@v6.1.0
         with:
           path: test-graph.json
           key: test-graph-${{ runner.os }}-${{ github.sha }}
@@ -823,7 +823,7 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false
@@ -859,7 +859,7 @@ jobs:
           echo "key=$(git ls-files -s | awk '$1 == "160000" { print $2, $4 }' | cat - .gitmodules | sha256sum | cut -c1-16)" >> "$GITHUB_OUTPUT"
           echo "ffmpeg=$(git rev-parse HEAD:3rdparty/ffmpeg-core)" >> "$GITHUB_OUTPUT"
       - id: submodule-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/submodule-gitdirs.tar
           key: submodule-gitdirs-${{ runner.os }}-${{ steps.submodules.outputs.key }}
@@ -870,7 +870,7 @@ jobs:
       - if: steps.submodule-cache.outputs.cache-hit != 'true'
         run: tar --force-local -cf "$RUNNER_TEMP/submodule-gitdirs.tar" .git/modules
       - if: steps.submodule-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@v6.1.0
         continue-on-error: true
         with:
           path: ${{ runner.temp }}/submodule-gitdirs.tar
@@ -896,7 +896,7 @@ jobs:
           fi
           echo "lavapipe json: $json"
       - id: toolchain
-        uses: actions/cache@v6
+        uses: actions/cache@v6.1.0
         with:
           path: C:\winlibs
           key: ${{ env.WINLIBS_ZIP }}
@@ -933,12 +933,12 @@ jobs:
           save: ${{ github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch') }}
           evict-old-files: job
       - id: ffmpeg-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         with:
           path: build/externals
           key: ffmpeg-${{ runner.os }}-winlibs-${{ env.WINLIBS_ZIP }}-${{ steps.submodules.outputs.ffmpeg }}
       - id: seed-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         with:
           path: configure-seed.cmake
           key: configure-seed-${{ env.WINLIBS_ZIP }}-${{ steps.submodules.outputs.key }}-${{ hashFiles('CMakeLists.txt', 'cmake/**', 'core/libs/CMakeLists.txt', 'tools/configure_seed.py', '.github/workflows/build.yml') }}
@@ -951,13 +951,13 @@ jobs:
         shell: cmd
         run: python tools/configure_seed.py build/CMakeCache.txt configure-seed.cmake
       - if: steps.seed-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@v6.1.0
         continue-on-error: true
         with:
           path: configure-seed.cmake
           key: ${{ steps.seed-cache.outputs.cache-primary-key }}
       - if: steps.ffmpeg-cache.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@v6.1.0
         continue-on-error: true
         with:
           path: build/externals
@@ -967,7 +967,7 @@ jobs:
         run: python tools/check_test_registration.py build
       - if: ${{ inputs.select }}
         id: test-graph-cache
-        uses: actions/cache/restore@v6
+        uses: actions/cache/restore@v6.1.0
         with:
           path: test-graph.json
           key: test-graph-${{ runner.os }}-${{ needs.eligibility.outputs.sha }}
@@ -1026,7 +1026,7 @@ jobs:
         run: python tools/check_skips.py build/video_out.xml --job windows --require-tests
       - name: Upload the video output test report
         if: ${{ !cancelled() && github.event_name != 'pull_request' }}
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@v7.0.2
         with:
           name: video-out-report
           path: |
@@ -1050,7 +1050,7 @@ jobs:
         run: python tools/select_tests.py dump build test-graph.json
       - if: ${{ !cancelled() && github.event_name == 'push' && hashFiles('test-graph.json') != '' }}
         continue-on-error: true
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@v6.1.0
         with:
           path: test-graph.json
           key: test-graph-${{ runner.os }}-${{ github.sha }}
@@ -1089,7 +1089,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false
@@ -1133,7 +1133,7 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           ref: ${{ needs.eligibility.outputs.sha }}
           persist-credentials: false

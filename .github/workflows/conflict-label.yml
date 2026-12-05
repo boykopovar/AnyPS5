@@ -18,7 +18,7 @@ jobs:
     permissions:
       pull-requests: write
     steps:
-      - uses: eps1lon/actions-label-merge-conflict@v3
+      - uses: eps1lon/actions-label-merge-conflict@v3.1.0
         with:
           dirtyLabel: needs rebase
           repoToken: ${{ secrets.GITHUB_TOKEN }}

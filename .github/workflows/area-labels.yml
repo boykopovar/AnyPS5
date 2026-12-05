@@ -19,7 +19,7 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/area-state.json
           key: area-labels-${{ github.run_id }}
@@ -55,11 +55,11 @@ jobs:
             echo EOF
           } >> "$GITHUB_OUTPUT"
       - if: steps.prs.outputs.numbers != ''
-        uses: actions/labeler@v7
+        uses: actions/labeler@v7.0.0
         with:
           pr-number: ${{ steps.prs.outputs.numbers }}
       - run: mv "$RUNNER_TEMP/area-next.json" "$RUNNER_TEMP/area-state.json"
-      - uses: actions/cache/save@v6
+      - uses: actions/cache/save@v6.1.0
         with:
           path: ${{ runner.temp }}/area-state.json
           key: area-labels-${{ github.run_id }}

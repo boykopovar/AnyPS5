@@ -20,11 +20,11 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@v7.0.1
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: actions/cache/restore@v6
+      - uses: actions/cache/restore@v6.1.0
         with:
           path: ${{ runner.temp }}/overlap-state.json
           key: pr-overlap-${{ github.run_id }}
@@ -77,7 +77,7 @@ jobs:
           reports=$(for file in "$out"/*.md; do basename "$file" .md; done | jq -R . | jq -sc .)
           jq -c --argjson keep "$reports" 'with_entries(select(.key | IN($keep[])))' "$state" > "$state.new" && mv "$state.new" "$state"
       - if: always()
-        uses: actions/cache/save@v6
+        uses: actions/cache/save@v6.1.0
         with:
           path: ${{ runner.temp }}/overlap-state.json
           key: pr-overlap-${{ github.run_id }}

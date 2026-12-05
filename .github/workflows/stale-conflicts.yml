@@ -24,7 +24,7 @@ jobs:
             while read -r number; do
               gh api -X DELETE "repos/$GITHUB_REPOSITORY/issues/$number/labels/stale" --silent
             done
-      - uses: actions/stale@v11
+      - uses: actions/stale@v11.0.0
         with:
           only-pr-labels: needs rebase
           days-before-issue-stale: -1
