@@ -3,6 +3,7 @@
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 
 
@@ -73,7 +74,14 @@ void CopyOut(T* destination, const T& value, const char* function) {
 }
 
 void RequireWritable(void* destination, std::size_t size, const char* function) {
-    if (!GuestWritable_nid_no_patch(destination, size)) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(destination, size);
+        writable = write.Open() && GuestWritable_nid_no_patch(destination, size);
+    }
+    errno = savedErrno;
+    if (!writable) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
 } // namespace
@@ -106,8 +114,16 @@ void APS5_VABI EVP_MD_CTX_free_nid_postfix(DigestContext* context) {
     const DigestMethod digest = current.digest ? CopyIn(current.digest, __func__) : DigestMethod{};
     if (current.digest && digest.contextSize && current.data && !(current.flags & Reuse)) {
         if (digest.contextSize < 0) NotImplemented_nid_no_patch(__func__);
-        RequireWritable(current.data, static_cast<std::size_t>(digest.contextSize), __func__);
-        Clear(current.data, static_cast<std::size_t>(digest.contextSize));
+        const auto dataSize = static_cast<std::size_t>(digest.contextSize);
+        const int savedErrno = errno;
+        bool writable = false;
+        {
+            const GuestArena::HostWrite write(current.data, dataSize);
+            writable = write.Open() && GuestWritable_nid_no_patch(current.data, dataSize);
+            if (writable) Clear(current.data, dataSize);
+        }
+        errno = savedErrno;
+        if (!writable) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         free_nid_postfix(current.data);
     }
     if (current.keyContext && !(current.flags & KeepKeyContext)) {
