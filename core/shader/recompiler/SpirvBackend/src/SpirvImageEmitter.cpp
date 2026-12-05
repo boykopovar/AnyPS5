@@ -3221,7 +3221,7 @@ std::uint32_t BindlessQuadSelector(SpirvEmitterState& state, const BindlessAcces
         state.module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, laneActive, ConstantU32(state, spv::ScopeSubgroup), ballot, sourceLane);
         const auto neighbour = broadcast(access.selector, lane);
         const auto neighbourElement = broadcast(state.tableAccess.element, lane);
-        const auto chosen = Binary(state, spv::OpLogicalAnd, boolean, laneActive, Binary(state, spv::OpINotEqual, boolean, neighbour, invalid));
+        const auto chosen = Select(state, boolean, laneActive, Binary(state, spv::OpINotEqual, boolean, neighbour, invalid), ConstantBool(state, false));
         fallback = Select(state, u32, chosen, neighbour, fallback);
         fallbackElement = Select(state, u32, chosen, neighbourElement, fallbackElement);
         if (sampler) fallbackSampler = Select(state, u32, chosen, broadcast(state.tableAccess.samplerElement, lane), fallbackSampler);
