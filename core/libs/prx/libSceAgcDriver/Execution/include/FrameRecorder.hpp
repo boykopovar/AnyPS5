@@ -57,6 +57,7 @@ private:
         std::uint32_t protection = 0;
         std::uint32_t access = 0;
         bool readable = false;
+        bool trapped = false;
         std::uint64_t since = 0;
     };
 
@@ -79,6 +80,7 @@ private:
     void start();
     void finish();
     void snapshot(const Range& range);
+    static void settleTrapped(Range& range);
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();
     bool abandonIfDiskLow();
