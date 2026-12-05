@@ -1266,6 +1266,12 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string(argv[1]) == "--packed16") {
             const auto format = static_cast<std::uint32_t>(std::stoul(argv[2]));
             Require(format == 133u || format == 134u || format == 135u || format == 136u, "unsupported packed storage test format");
+            const auto context = device->graphicsContext();
+            const auto native = AgcDriver::Graphics::ResolveTextureFormat(format);
+            if (!context.imageViewFormatReinterpretation && AgcDriver::Graphics::HostStorageFormat(context, native) == native) {
+                std::puts("native packed storage case skipped: needs imageViewFormatReinterpretation");
+                return VulkanTestSkipped;
+            }
             CheckPacked16(*device, texels, format);
             CheckPacked16Clear(*device, format);
             std::cout << "Packed 16-bit storage image tests passed\n";

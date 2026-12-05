@@ -6,4 +6,6 @@
 
 ## add Functional
 
+- [Raw depth storage backing](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp) (libSceAgcDriver) - if the driver refuses both the typed backing with its required views and the raw R16_UINT retry, the operation reports both formats and usage masks as not implemented.
+
 - [Packed 16-bit texture measurements](../../../core/libs/prx/libSceAgcDriver/Graphics/src/TextureFormat.cpp) (libSceAgcDriver) - PS5 hardware, wave64, other descriptor types and filtered sampling are unmeasured. On RDNA2 (gfx1035), `image_load` and `image_sample_lz` read X, Y, Z and W of `1_5_5_5` and `4_4_4_4` from the low to high fields. `5_6_5` returns X, Y and Z in the same order and the low five bits (X) for W. On RDNA2 (gfx1036, AMD Windows driver 31.0.22044.1, wave32, 2D T#), both instructions read X and Y from the low and high nibbles of `4_4` for all 256 bytes. `image_store` to `5_6_5`, `1_5_5_5` and `4_4_4_4` maps NaN to zero, clamps to [0, 1], and rounds the exact product with the field maximum to nearest. A 0.5 tie rounds up in every field, including the 1-bit W of `1_5_5_5`. A `4_4` store left the 1,536-byte texel window unchanged and raised no fault.
