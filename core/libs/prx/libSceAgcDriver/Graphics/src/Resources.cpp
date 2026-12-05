@@ -14,6 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <exception>
+#include <optional>
 #ifdef __APPLE__
 #include <cstring>
 #endif
@@ -58,6 +59,27 @@ VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsage
     return buffer;
 }
 
+std::optional<BufferAllocation> TakeDeviceBuffer(BufferPool& cache, const Context& context, std::size_t size, std::size_t capacity, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, const char* category, bool allowHostFallback) {
+    auto pooled = cache.Take(size, usage, properties, category);
+    if (!pooled && allowHostFallback) {
+        pooled = cache.Take(size, usage, properties, category, true);
+        if (pooled && context.DeviceLocalFits(~0u, capacity)) {
+            cache.Put(*pooled);
+            pooled.reset();
+        }
+    }
+    return pooled;
+}
+
+VkDeviceMemory AllocateDeviceBufferMemory(BufferPool& cache, const Context& context, VkMemoryAllocateInfo& allocation, const VkMemoryRequirements& requirements, VkMemoryPropertyFlags properties, const char* what, const char* operation, bool& hostPlaced) {
+    allocation.memoryTypeIndex = context.DeviceMemoryType(requirements.memoryTypeBits, allocation.allocationSize, what);
+    const auto deviceType = context.MemoryType(requirements.memoryTypeBits, properties);
+    std::uint32_t allocatedType = allocation.memoryTypeIndex;
+    const auto memory = cache.AllocateMemory(allocation, operation, context.RefusedDeviceMemoryFallback(requirements.memoryTypeBits, allocation.memoryTypeIndex), &allocatedType);
+    hostPlaced = allocatedType != deviceType;
+    return memory;
+}
+
 }
 
 Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) : Buffer(context, size, usage, properties, false) {}
@@ -71,8 +93,10 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
     Require(size != 0, "zero-sized GPU buffer");
     const bool addressable = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
     Require(!addressable || context.bufferDeviceAddress, "buffer device address is not enabled");
+    const bool deviceFallback = !headroom && properties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
     cache = GetBufferPool(context);
-    if (const auto allocation = cache->Take(size, this->usage, properties, "vkAllocateMemory buffer")) {
+    if (const auto allocation = TakeDeviceBuffer(*cache, context, size, capacity, this->usage, properties, "vkAllocateMemory buffer", deviceFallback)) {
+        hostPlaced = allocation->hostPlaced;
         buffer = allocation->buffer;
         memory = allocation->memory;
         mapping = allocation->mapping;
@@ -115,28 +139,32 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         // The CPU reads most of these buffers back (write-back, diffs), which is very slow from
         // write-combined memory, so the default host properties prefer cached host memory.
         const bool useSlab = (properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0 && BufferPool::SlabEligible(capacity, requirements.alignment, requirements.size, context.limits.nonCoherentAtomSize);
-        allocation.memoryTypeIndex = context.BufferMemoryType(requirements.memoryTypeBits, properties, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize);
-        if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize)) {
-            context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
-            buffer = VK_NULL_HANDLE;
-            return;
-        }
-        if (useSlab) {
-            const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable);
-            memory = slot.memory;
-            offset = slot.offset;
-            slab = true;
-            allocationBytes = capacity;
-            Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory slab");
-            initializeAddress(usage);
-            mapping = slot.mapping;
+        if (deviceFallback) {
+            memory = AllocateDeviceBufferMemory(*cache, context, allocation, requirements, properties, "buffer", "vkAllocateMemory buffer", hostPlaced);
+        } else {
+            allocation.memoryTypeIndex = context.BufferMemoryType(requirements.memoryTypeBits, properties, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize);
+            if (headroom && !context.DeviceLocalHeadroom(allocation.memoryTypeIndex, useSlab ? BufferPool::SlabBlockBytes(capacity) : allocation.allocationSize)) {
+                context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, buffer, nullptr);
+                buffer = VK_NULL_HANDLE;
+                return;
+            }
+            if (useSlab) {
+                const auto slot = cache->TakeSlot(context, allocation.memoryTypeIndex, capacity, addressable);
+                memory = slot.memory;
+                offset = slot.offset;
+                slab = true;
+                allocationBytes = capacity;
+                Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory slab");
+                initializeAddress(usage);
+                mapping = slot.mapping;
 #ifdef __APPLE__
-            ClearPooledTail(mapping, size, capacity, properties);
+                ClearPooledTail(mapping, size, capacity, properties);
 #endif
-            ready = true;
-            return;
+                ready = true;
+                return;
+            }
+            memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer");
         }
-        memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer");
         Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, 0), "vkBindBufferMemory");
         initializeAddress(usage);
         if ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) Check(context.Resolved(&DeviceFunctions::mapMemory, "vkMapMemory")(context.device, memory, 0, VK_WHOLE_SIZE, 0, &mapping), "vkMapMemory");
@@ -153,7 +181,9 @@ Buffer::~Buffer() {
 
 void Buffer::release() noexcept {
     if (ready && cache) {
-        cache->Put({buffer, memory, mapping, deviceAddress, allocationBytes, capacity, usage, properties, offset, slab, size});
+        BufferAllocation allocation{buffer, memory, mapping, deviceAddress, allocationBytes, capacity, usage, properties, offset, slab, size};
+        allocation.hostPlaced = hostPlaced;
+        cache->Put(allocation);
         return;
     }
     if (slab) {
@@ -187,15 +217,7 @@ void Buffer::Invalidate() {
 DeviceBuffer::DeviceBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
     Require(size != 0, "zero-sized device buffer");
     cache = GetBufferPool(context);
-    auto pooled = cache->Take(size, this->usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "vkAllocateMemory device buffer");
-    if (!pooled) {
-        pooled = cache->Take(size, this->usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "vkAllocateMemory device buffer", true);
-        if (pooled && context.DeviceLocalFits(~0u, capacity)) {
-            cache->Put(*pooled);
-            pooled.reset();
-        }
-    }
-    if (pooled) {
+    if (const auto pooled = TakeDeviceBuffer(*cache, context, size, capacity, this->usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "vkAllocateMemory device buffer", true)) {
         hostPlaced = pooled->hostPlaced;
         buffer = pooled->buffer;
         memory = pooled->memory;
@@ -227,11 +249,7 @@ DeviceBuffer::DeviceBuffer(const Context& context, std::size_t size, VkBufferUsa
         VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
         allocation.allocationSize = ClassAllocationBytes(requirements, capacity);
         allocationBytes = allocation.allocationSize;
-        allocation.memoryTypeIndex = context.DeviceMemoryType(requirements.memoryTypeBits, allocation.allocationSize, "device buffer");
-        const auto deviceType = context.MemoryType(requirements.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        std::uint32_t allocatedType = allocation.memoryTypeIndex;
-        memory = cache->AllocateMemory(allocation, "vkAllocateMemory device buffer", context.RefusedDeviceMemoryFallback(requirements.memoryTypeBits, allocation.memoryTypeIndex), &allocatedType);
-        hostPlaced = allocatedType != deviceType;
+        memory = AllocateDeviceBufferMemory(*cache, context, allocation, requirements, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, "device buffer", "vkAllocateMemory device buffer", hostPlaced);
         Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, 0), "vkBindBufferMemory device");
         ready = true;
     } catch (...) {
