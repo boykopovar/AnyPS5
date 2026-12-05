@@ -228,6 +228,7 @@ bool TextureService::WaitPrimed(std::uint64_t id, std::uint32_t milliseconds) {
 std::vector<DeviceImageKeys::Key> TextureService::recordKeys(const Tracked& tracked, std::uint32_t record) const {
     if (tracked.words.size() < (static_cast<std::size_t>(record) + 1u) * Abi::DescriptorWords) return {};
     const auto words = std::span<const std::uint32_t>(tracked.words).subspan(static_cast<std::size_t>(record) * Abi::DescriptorWords, Abi::DescriptorWords);
+    if (std::ranges::all_of(words, [](std::uint32_t word) { return word == 0xffffffffu; })) return {};
     std::vector<DeviceImageKeys::Key> keys;
     keys.reserve(tracked.registration.uses.size());
     const auto descriptor = std::span<const std::uint32_t, Abi::DescriptorWords>(words.data(), Abi::DescriptorWords);

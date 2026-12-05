@@ -1432,6 +1432,12 @@ void RunSelectedRecordTests(AgcDriver::VulkanDevice& device) {
     const auto beyond = Run(device, SelectedTableCode, 1, Lanes, 64);
     Require(!Faulted(beyond) && Zeros(beyond), "image table selected record: a key past the table faulted or did not sample zeros:\n" + beyond.log);
 
+    constexpr std::uint32_t UnboundRecord = 6u;
+    std::fill_n(Table.data() + UnboundRecord * (Stride / 4u) + 4u, 8u, 0xffffffffu);
+    Keys[3] = UnboundRecord;
+    const auto unbound = Run(device, SelectedTableCode, 1, Lanes, 64);
+    Require(!Faulted(unbound) && Zeros(unbound), "image table selected record: the fully unbound slot did not sample zeros without a fault:\n" + unbound.log);
+
     Keys[3] = 7u;
     const auto cut = Run(device, SelectedTableCutCode, 1, Lanes, 64);
     Require(!Faulted(cut), "image table selected record: an invalid record selected with EXEC clear faulted:\n" + cut.log);
