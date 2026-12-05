@@ -936,16 +936,40 @@ void TextureService::revalidateServed(Tracked& tracked, Recorder& recorder, Lock
     if (tracked.surfaceKeys.empty()) return;
     const auto surfaces = tracked.surfaces;
     const auto keys = tracked.surfaceKeys;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> uncollected;
     lock.unlock();
-    for (const auto& [begin, end] : surfaces) memory->Collect(begin, static_cast<std::size_t>(end - begin));
+    for (const auto& [begin, end] : surfaces) {
+        if (memory->Collect(begin, static_cast<std::size_t>(end - begin)) == 0u) uncollected.emplace_back(begin, end);
+    }
     lock.lock();
+    if (!uncollected.empty()) {
+        std::set<std::pair<std::uint64_t, std::uint64_t>> exact;
+        for (const auto& key : keys) {
+            const auto found = entries.find(key);
+            if (found == entries.end()) continue;
+            const auto& resolution = found->second.resolution;
+            const auto begin = resolution.address;
+            const auto end = begin + resolution.bytes;
+            if (begin == end) continue;
+            if (std::ranges::any_of(uncollected, [&](const auto& range) { return begin < range.second && range.first < end; }))
+                exact.emplace(begin, end);
+        }
+        uncollected.clear();
+        lock.unlock();
+        for (const auto& [begin, end] : exact) {
+            if (memory->Collect(begin, static_cast<std::size_t>(end - begin)) == 0u) uncollected.emplace_back(begin, end);
+        }
+        lock.lock();
+    }
     std::vector<DeviceImageKeys::Key> stale;
     for (const auto& key : keys) {
         const auto found = entries.find(key);
         if (found == entries.end() || found->second.resolution.owner == nullptr) continue;
         const auto& resolution = found->second.resolution;
         ++totals.servedChecked;
-        if (resolution.bytes == 0u || (memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution))) continue;
+        const auto range = std::pair{resolution.address, resolution.address + resolution.bytes};
+        const bool collected = !std::ranges::binary_search(uncollected, range);
+        if (resolution.bytes == 0u || (collected && memory->Unchanged(resolution.address, static_cast<std::size_t>(resolution.bytes), resolution.generation) && resolver->Current(resolution))) continue;
         stale.push_back(key);
     }
     for (const auto& key : stale) {

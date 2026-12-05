@@ -479,10 +479,20 @@ public:
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
         return true;
     }
-    std::uint64_t Collect(std::uint64_t, std::size_t) override {
+    std::uint64_t Collect(std::uint64_t address, std::size_t bytes) override {
         std::lock_guard lock(mutex);
+        if (delayedSurface != 0u && address <= delayedSurface && delayedSurface - address < bytes) {
+            if (bytes > TextureService::PageBytes) {
+                rejectedServedCollection = true;
+                return 0u;
+            }
+            stamps[delayedSurface / TextureService::PageBytes] = ++generation;
+            delayedSurface = 0u;
+        }
         return generation;
     }
+    std::uint64_t delayedSurface = 0u;
+    bool rejectedServedCollection = false;
     bool CollectForPresent(std::uint64_t address, std::size_t bytes) override {
         if (rejectedPresentSpan != 0u && bytes > rejectedPresentSpan) {
             ++rejectedPresentCollections;
@@ -1898,11 +1908,13 @@ void stateConsistencyTests(const Device& device) {
         fixture.records[0] = fixture.records[8];
         fixture.write(0u, true);
         const auto targetImage = fixture.records[8].image;
-        fixture.memory->Touch(fixture.resolver->Surface(targetImage), TextureService::PageBytes);
+        fixture.memory->delayedSurface = fixture.resolver->Surface(targetImage);
         fixture.resolver->reused.insert(targetImage);
         const auto before = service.Totals();
         service.Serve(first, recorder);
         const auto after = service.Totals();
+        Require(fixture.memory->rejectedServedCollection && fixture.memory->delayedSurface == 0u,
+                "Serve did not retry the sampled range after merged collection failed");
         Require(after.servedStale - before.servedStale == 1u, "rewriting a record to an already-resident key did not revalidate its surface on Serve");
         recorder.Sync();
         recorder.FlushDeferredReleases();
