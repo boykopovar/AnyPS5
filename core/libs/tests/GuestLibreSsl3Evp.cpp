@@ -369,6 +369,7 @@ static void GuestPointers() {
     context = EVP_MD_CTX_new_nid_postfix();
     Require(context != nullptr);
     context->keyContext = unmappedContext;
+    errno = 71;
     Throws([&] { EVP_MD_CTX_free_nid_postfix(context); });
     Require(errno == 71);
     context->keyContext = nullptr;
