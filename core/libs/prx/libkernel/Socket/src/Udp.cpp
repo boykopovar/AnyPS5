@@ -3088,38 +3088,44 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
     if (passing) return SendPassing(*passing, header, buffer, flags);
     return SendToWithoutSignal(descriptor, buffer.data(), buffer.size(), flags, header.name ? name : nullptr, header.name ? header.nameLength : 0u);
 }
+static std::shared_ptr<Socket> SignallingSocket(int descriptor, int flags) {
 #ifdef _WIN32
-static std::int64_t SignalBrokenPipe(int descriptor, int flags, std::int64_t result) {
-    if (result >= 0 || (flags & GuestNoSignal) != 0 || *__error_nid_postfix() != 32) return result;
-    std::shared_ptr<Socket> socket;
-    {
-        std::lock_guard lock(socketsMutex);
-        const auto found = sockets.find(descriptor);
-        if (found == sockets.end()) return result;
-        socket = found->second;
-    }
+    if ((flags & GuestNoSignal) != 0) return {};
+    std::lock_guard lock(socketsMutex);
+    const auto found = sockets.find(descriptor);
+    return found == sockets.end() ? nullptr : found->second;
+#else
+    static_cast<void>(descriptor);
+    static_cast<void>(flags);
+    return {};
+#endif
+}
+static std::int64_t SignalBrokenPipe(const std::shared_ptr<Socket>& socket, std::int64_t result) {
+#ifdef _WIN32
+    if (!socket || result >= 0 || *__error_nid_postfix() != 32) return result;
     {
         std::lock_guard lock(socket->modeMutex);
         if (socket->options.noSignal) return result;
     }
     RaiseBrokenPipeSignal_nid_no_patch();
     *__error_nid_postfix() = 32;
-    return result;
-}
 #else
-static std::int64_t SignalBrokenPipe(int, int, std::int64_t result) {
+    static_cast<void>(socket);
+#endif
     return result;
 }
-#endif
 std::int64_t APS5_VABI send_nid_postfix(int descriptor, const void* buffer, std::uint64_t length, int flags) {
-    return SignalBrokenPipe(descriptor, flags, SendWithoutSignal(descriptor, buffer, length, flags));
+    const auto socket = SignallingSocket(descriptor, flags);
+    return SignalBrokenPipe(socket, SendWithoutSignal(descriptor, buffer, length, flags));
 }
 std::int64_t APS5_VABI sendto_nid_postfix(int descriptor, const void* buffer, std::uint64_t length,
     int flags, const void* address, std::uint32_t addressLength) {
-    return SignalBrokenPipe(descriptor, flags, SendToWithoutSignal(descriptor, buffer, length, flags, address, addressLength));
+    const auto socket = SignallingSocket(descriptor, flags);
+    return SignalBrokenPipe(socket, SendToWithoutSignal(descriptor, buffer, length, flags, address, addressLength));
 }
 std::int64_t APS5_VABI sendmsg_nid_postfix(int descriptor, const GuestMsghdr* message, int flags) {
-    return SignalBrokenPipe(descriptor, flags, SendMessageWithoutSignal(descriptor, message, flags));
+    const auto socket = SignallingSocket(descriptor, flags);
+    return SignalBrokenPipe(socket, SendMessageWithoutSignal(descriptor, message, flags));
 }
 #ifdef _WIN32
 static bool GuestPagesAllow(std::uintptr_t start, std::size_t bytes, DWORD allowed) {
