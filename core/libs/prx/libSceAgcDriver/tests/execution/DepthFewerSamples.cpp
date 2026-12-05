@@ -14,6 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstring>
 #include <exception>
 #include <functional>
 #include <initializer_list>
@@ -46,6 +47,8 @@ alignas(256) std::array<std::uint32_t, 4> StoreTarget{};
 constexpr std::size_t CopyPitch = 256;
 alignas(256) std::array<std::uint8_t, CopyPitch * Height> CopyTarget{};
 alignas(256) std::array<std::uint8_t, Width * Height * 4> Unused{};
+alignas(256) std::array<float, Width * Height> DepthCopyTarget{};
+alignas(256) constexpr std::array<std::uint32_t, 4> EmptyRecord{0, 1, 0, 0};
 constexpr std::size_t PlaneBytes = 65536;
 std::array<std::byte, PlaneBytes * 3> PlaneStorage{};
 std::byte* const DepthMemory = reinterpret_cast<std::byte*>((reinterpret_cast<std::uintptr_t>(PlaneStorage.data()) + PlaneBytes - 1) & ~(PlaneBytes - 1));
@@ -86,6 +89,7 @@ void Append(std::vector<std::uint32_t>& commands, std::uint32_t opcode, std::ini
 constexpr std::uint32_t StencilEnable = 1u;
 constexpr std::uint32_t Always = 7u << 8u;
 constexpr std::uint32_t ReplaceWithTest = 0x30u;
+constexpr std::uint32_t DepthWriteAlways = 0x76u;
 constexpr std::uint32_t Rgba8Unorm = 0x28028u;
 constexpr std::uint32_t R8Uint = 0x8404u;
 constexpr std::uint32_t TwoSamples = 0x00100001u;
@@ -110,6 +114,8 @@ struct DrawOptions {
     const std::uint32_t* pixel = WhitePixelCode.data();
     std::uint32_t shaderControl = 0x800;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> extra{};
+    float depth = 0.0f;
+    std::uintptr_t records = 0;
 };
 
 void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options) {
@@ -135,7 +141,7 @@ void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options
         {0x94, 0x80000000}, {0x95, (Height << 16u) | Width},
         {0x10f, std::bit_cast<std::uint32_t>(options.coverAll ? static_cast<float>(Width) : Width / 2.0f)}, {0x110, std::bit_cast<std::uint32_t>((options.coverAll ? static_cast<float>(Width) : Width / 2.0f) + options.shiftX)},
         {0x111, std::bit_cast<std::uint32_t>(options.coverAll ? -64.0f : -(Height / 2.0f))}, {0x112, std::bit_cast<std::uint32_t>(options.coverAll ? Height - 64.0f : Height / 2.0f)},
-        {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, 0},
+        {0x113, std::bit_cast<std::uint32_t>(1.0f)}, {0x114, std::bit_cast<std::uint32_t>(options.depth)},
         {0xb4, 0}, {0xb5, std::bit_cast<std::uint32_t>(1.0f)},
         {0x2fe, options.locations}, {0x302, options.locations}, {0x306, options.locations}, {0x30a, options.locations},
         {0x318, static_cast<std::uint32_t>(options.color >> 8u)}, {0x390, static_cast<std::uint32_t>(options.color >> 40u)}, {0x292, multisampled ? 3u : 2u},
@@ -156,7 +162,12 @@ void AppendDraw(std::vector<std::uint32_t>& commands, const DrawOptions& options
     for (const auto& [offset, value] : context) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : options.extra) Append(commands, 0x69, {offset, value});
     for (const auto& [offset, value] : shader) Append(commands, 0x76, {offset, value});
-    Append(commands, 0x2d, {3, 2});
+    if (options.records == 0) {
+        Append(commands, 0x2d, {3, 2});
+        return;
+    }
+    Append(commands, 0x11, {1, static_cast<std::uint32_t>(options.records), static_cast<std::uint32_t>(options.records >> 32u)});
+    Append(commands, 0x24, {0, 0x8c, 0, 2});
 }
 
 std::array<int, 2> Location(std::uint32_t locations, std::uint32_t sample) {
@@ -438,6 +449,40 @@ void RequireGuestStencil(const StoredStencil& expected, const std::string& label
     }
 }
 
+using StoredDepth = std::array<std::array<float, Width * Height>, 2>;
+
+std::vector<std::byte> GuestDepth() {
+    static const AgcDriver::Graphics::MultisampleTextureLayout layout(AgcDriver::Graphics::TextureTileMode::kZ64KBX, 4u, 2u, Width, Height, 1u, 0u);
+    std::vector<std::byte> plane(static_cast<std::size_t>(layout.Bytes()));
+    AgcDriver::GuestMemory::Read(reinterpret_cast<std::uintptr_t>(DepthMemory), plane);
+    return plane;
+}
+
+StoredDepth CopiedDepth(const std::string& label) {
+    StoredDepth copied{};
+    for (std::uint32_t sample = 0; sample < 2; ++sample) {
+        DepthCopyTarget.fill(-1.0f);
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(DepthCopyTarget.data()), .colorInfo = 0x8710u, .targetMask = 1, .renderControl = 0x04u | (sample << 8u), .coverAll = true, .aaConfig = TwoSamples, .msaaEnable = false});
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the DB depth copy of sample " + std::to_string(sample) + " was not submitted");
+        AgcDriverWaitIdle_nid_postfix();
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(DepthCopyTarget.data()), sizeof(DepthCopyTarget));
+        copied[sample] = DepthCopyTarget;
+    }
+    return copied;
+}
+
+void RequireDepthKept(const StoredDepth& before, const std::vector<std::byte>& guestBefore, const std::string& label) {
+    const auto after = CopiedDepth(label);
+    for (std::uint32_t sample = 0; sample < 2; ++sample) {
+        for (std::size_t index = 0; index < Width * Height; ++index) Require(after[sample][index] == before[sample][index], label + ": the DB depth copy of stored sample " + std::to_string(sample) + " holds " + std::to_string(after[sample][index]) + " at texel " + std::to_string(index) + ", the depth drawn before it was " + std::to_string(before[sample][index]));
+    }
+    const auto guest = GuestDepth();
+    const auto changed = std::ranges::mismatch(guest, guestBefore).in1;
+    Require(changed == guest.end(), label + ": the guest depth plane changed at byte " + std::to_string(changed - guest.begin()));
+}
+
 void StencilWritingColorCollapses(std::uint32_t locations, const std::string& what) {
     std::array<std::uint32_t, 4> anchors{};
     for (std::uint32_t sample = 0; sample < 4; ++sample) anchors[sample] = Anchor(locations, sample);
@@ -474,24 +519,37 @@ void StencilWritingColorCollapses(std::uint32_t locations, const std::string& wh
             const auto registers = TargetRegisters(target);
             {
                 std::vector<std::uint32_t> commands;
-                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = BaseStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations});
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always | DepthWriteAlways, .stencilOperations = ReplaceWithTest, .stencilRefMask = BaseStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations, .depth = 0.75f});
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = DepthWriteAlways, .shiftX = TestShift, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations, .extra = {{0x30e, 0x00020002u}, {0x30f, 0x00020002u}}, .depth = 0.625f});
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = DepthWriteAlways, .shiftX = WritingShift, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations, .extra = {{0x30e, 0x00010001u}, {0x30f, 0x00010001u}}, .depth = 0.375f});
                 AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = PriorStencil | 0xff00u | 0xff0000u, .shiftX = TestShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations});
                 AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .pixel = ConstantCode[Black].data(), .extra = registers});
                 Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
-                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the stencil fill, the earlier stencil draw and the black fill were not submitted");
+                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the stencil and depth fill, the two one-sample depth draws, the earlier stencil draw and the black fill were not submitted");
                 AgcDriverWaitIdle_nid_postfix();
             }
             RequireGuestStencil(before, label + ", before the stencil-writing color draw");
+            const auto depthBefore = CopiedDepth(label + ", before the stencil-writing color draw");
+            const auto guestDepthBefore = GuestDepth();
+            std::array<std::size_t, 3> depthKinds{};
+            for (std::size_t index = 0; index < Width * Height; ++index) {
+                depthKinds[0] += depthBefore[0][index] != depthBefore[1][index];
+                depthKinds[1] += depthBefore[0][index] != depthBefore[0][0];
+                depthKinds[2] += depthBefore[1][index] != depthBefore[1][0];
+            }
+            Require(std::ranges::all_of(depthKinds, [](std::size_t count) { return count != 0; }) && std::ranges::none_of(depthBefore, [](const auto& plane) { return std::ranges::any_of(plane, [](float value) { return value == -1.0f; }); }), label + ": the depth draws did not leave stored depth that differs between the stored samples and between texels of each");
             {
                 std::vector<std::uint32_t> commands;
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = write.depthControl, .stencilOperations = write.operations, .stencilRefMask = write.refMask, .shiftX = WritingShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[White].data(), .extra = registers, .records = reinterpret_cast<std::uintptr_t>(EmptyRecord.data())});
                 AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = write.depthControl, .stencilOperations = write.operations, .stencilRefMask = write.refMask, .shiftX = WritingShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[White].data(), .extra = registers});
                 AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .targetMask = 0xff, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .extra = ResolveRegisters(target)});
                 std::fill(Resolved, Resolved + ColorBlockBytes, std::byte{Untouched});
                 Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
-                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the stencil-writing color draw and the CB resolve were not submitted");
+                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the indirect stencil-writing color draw with an empty record, the stencil-writing color draw and the CB resolve were not submitted");
                 AgcDriverWaitIdle_nid_postfix();
             }
             RequireGuestStencil(after, label + ", after the stencil-writing color draw");
+            RequireDepthKept(depthBefore, guestDepthBefore, label + ", after the stencil-writing color draw");
             RequireResolve(label + ", the stencil-writing color draw", [&](std::size_t index, std::uint32_t sample) { return written[index][sample] && write.passes(before[index][anchors[sample]]); });
             for (std::uint32_t sample = 0; sample < 2; ++sample) {
                 const auto copied = CopiedStencil(sample, label);
@@ -588,7 +646,7 @@ int main(int argc, char** argv) {
             StencilWritingColorCollapses(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
             StencilWritingColorCollapses(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317)");
             AgcDriverShutdown_nid_postfix();
-            std::puts("color draws that write the stencil of a two-sample target under a four-sample rasterizer wrote stored sample i from coverage sample i, and a later stencil-EQUAL color draw read the written stencil back");
+            std::puts("color draws that write the stencil of a two-sample target under a four-sample rasterizer wrote stored sample i from coverage sample i and left the stored depth as drawn, an indirect one with an empty record kept the stored sample locations, and a later stencil-EQUAL color draw read the written stencil back");
             return 0;
         }
         CoverFollowsAnchoredStencil(0x622ae6aeu, "the standard four-sample locations");
