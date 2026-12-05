@@ -2259,8 +2259,9 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
         return 0;
     }
+    const std::uint32_t nameCapacity = socket.family == NET_AF_INET ? 16u : 28u;
     const std::uint32_t nameBytes = datagram && header.name ?
-        std::min<std::uint32_t>(header.name_length, socket.family == NET_AF_INET ? 16u : 28u) : 0u;
+        std::min<std::uint32_t>(header.name_length, nameCapacity) : 0u;
     std::vector<char> buffer;
     try {
         buffer.resize(static_cast<std::size_t>(total) + (datagram ? 1u : 0u));
@@ -2327,8 +2328,12 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     }
     if (header.name) {
         std::array<std::uint8_t, 28> bytes{};
-        if (!native_to_guest_address(peer, bytes.data(), &header.name_length)) header.name_length = 0;
-        else if (!GuestCopyOut_nid_no_patch(header.name, bytes.data(), header.name_length)) return fail(NET_EFAULT);
+        std::uint32_t nameLength = std::min<std::uint32_t>(header.name_length, nameCapacity);
+        if (!native_to_guest_address(peer, bytes.data(), &nameLength)) header.name_length = 0;
+        else {
+            header.name_length = nameLength;
+            if (!GuestCopyOut_nid_no_patch(header.name, bytes.data(), nameLength)) return fail(NET_EFAULT);
+        }
     }
     header.control_length = 0;
     if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
