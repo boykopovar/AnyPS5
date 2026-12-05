@@ -347,6 +347,7 @@ int _readFile(const Apr::ReadFileCommand& command) {
         }
         if (read != command.size) {
             if (command.offset + read < file.node.Size) return failed(SCE_KERNEL_ERROR_EIO, "the archive read came back short before the end of the entry");
+            if (trace) std::fprintf(stderr, "[apr] read of file %u SHORT: 0x%llx of 0x%llx at offset 0x%llx (rest zero-filled)\n", command.fileId, static_cast<unsigned long long>(read), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.offset));
             std::memset(reinterpret_cast<char*>(command.destination) + read, 0, static_cast<std::size_t>(command.size - read));
         }
         return 0;
@@ -375,6 +376,7 @@ int _readFile(const Apr::ReadFileCommand& command) {
         std::error_code sizeError;
         const auto fileSize = std::filesystem::file_size(hostPath, sizeError);
         if (!stream.eof() || sizeError || command.offset + read < fileSize) return failed(SCE_KERNEL_ERROR_EIO, "the read came back short before the end of the file");
+        if (trace) std::fprintf(stderr, "[apr] read of file %u SHORT: 0x%llx of 0x%llx at offset 0x%llx (rest zero-filled)\n", command.fileId, static_cast<unsigned long long>(read), static_cast<unsigned long long>(command.size), static_cast<unsigned long long>(command.offset));
         std::memset(reinterpret_cast<char*>(command.destination) + read, 0, static_cast<std::size_t>(command.size - read));
     }
     return 0;
@@ -387,9 +389,15 @@ std::string _addressText(std::uint64_t address) {
 }
 
 void _storeGuestAddress(std::uint64_t address, std::uint64_t value) {
-    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(address), &value, sizeof(value)))
-        throw std::runtime_error("APR: the write address " + _addressText(address) + " is not writable guest memory");
-    std::atomic_ref<std::uint64_t>(*reinterpret_cast<std::uint64_t*>(address)).store(value, std::memory_order_release);
+    auto* target = reinterpret_cast<std::uint64_t*>(address);
+    if (target != nullptr && address % std::atomic_ref<std::uint64_t>::required_alignment == 0) {
+        const GuestArena::HostWrite writeAccess(target, sizeof(value));
+        if (writeAccess.Open() && GuestWritable_nid_no_patch(target, sizeof(value))) {
+            std::atomic_ref<std::uint64_t>(*target).store(value, std::memory_order_release);
+            return;
+        }
+    }
+    throw std::runtime_error("APR: the write address " + _addressText(address) + " is not writable guest memory");
 }
 
 std::uint64_t _loadGuestAddress(std::uint64_t address) {
@@ -808,6 +816,17 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             const auto offset = (static_cast<std::uint64_t>(words[5]) << 32u) | (words[4] & 0xfffc0000u) | (first >> 12u);
             _readResolved(Apr::Opcode::ReadFile, Apr::ReadFileCommand{{}, words[2], 0, destination, size, offset}, read, status);
             cursor += bytes;
+            continue;
+        }
+        if ((first & 0xfffu) == 0x205u) {
+            constexpr std::uint32_t writeBytes = 12u;
+            if (writeBytes > buffer.offset - cursor) throw std::runtime_error("APR: truncated compact write-address command");
+            std::array<std::uint32_t, 3> words{};
+            std::memcpy(words.data(), buffer.base + cursor, writeBytes);
+            const auto address = (static_cast<std::uint64_t>((words[0] >> 16) & 0xffu) << 32u) | words[1];
+            const auto value = static_cast<std::uint64_t>((words[0] >> 12u) & 0xfu);
+            _writeAddress(Apr::WriteAddressCommand{{}, address, value, 0, 0});
+            cursor += writeBytes;
             continue;
         }
         if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) throw std::runtime_error("APR: truncated command buffer");

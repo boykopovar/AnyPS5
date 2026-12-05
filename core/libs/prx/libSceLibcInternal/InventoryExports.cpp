@@ -244,26 +244,6 @@ int APS5_VABI libSceLibcInternalInventory_066_nid_no_patch() {
 }
 APS5_EXPORT("zOPA5qnbW2U", libSceLibcInternalInventory_066_nid_no_patch);
 
-int APS5_VABI libSceLibcInternalInventory_067_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("U54NBtdj6UY", libSceLibcInternalInventory_067_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_068_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("7OCTkL2oWyg", libSceLibcInternalInventory_068_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_069_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("log6zy2C9iQ", libSceLibcInternalInventory_069_nid_no_patch);
-
-int APS5_VABI libSceLibcInternalInventory_070_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("j7e7EQBD6ZA", libSceLibcInternalInventory_070_nid_no_patch);
-
 void APS5_VABI libSceLibcInternalInventory_071_nid_no_patch(void*) {
     CountStandardStreamInit(wideStreamInitCount);
 }
@@ -660,8 +640,8 @@ int APS5_VABI libSceLibcInternalInventory_166_nid_no_patch() {
 }
 APS5_EXPORT("1eVdDzPtzD4", libSceLibcInternalInventory_166_nid_no_patch);
 
-int APS5_VABI libSceLibcInternalInventory_167_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI libSceLibcInternalInventory_167_nid_no_patch(GuestLocale::NumpunctFacet* self) {
+    NumpunctDestroy_nid_no_patch(self);
 }
 APS5_EXPORT("qEob3o53s2M", libSceLibcInternalInventory_167_nid_no_patch);
 
