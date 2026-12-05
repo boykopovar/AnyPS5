@@ -184,11 +184,12 @@ static Outcome PausedSleepHoldsAStallBeforeItsGuestDeadline(std::function<void()
     const auto heldBefore = HeldGuestSleepsForTesting();
     pausedSleepEntered.store(false);
     KernelSetGuestSleepObserverForTests_nid_no_patch(&ObservePausedSleep);
+    const auto earliestDeadline = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch()) + length;
     Sleeper sleeper(std::move(sleep));
     const bool entered = WaitFor(pausedSleepEntered, milliseconds(5000));
     KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
     if (!entered) return Outcome::StartedLate;
-    const auto deadline = std::chrono::nanoseconds(pausedSleepEntryNanos) + length;
+    const auto latestDeadline = std::chrono::nanoseconds(pausedSleepEntryNanos) + length;
     std::this_thread::sleep_for(milliseconds(100));
     KernelPauseGuestClock_nid_no_patch();
     std::this_thread::sleep_for(milliseconds(650));
@@ -201,7 +202,7 @@ static Outcome PausedSleepHoldsAStallBeforeItsGuestDeadline(std::function<void()
     const auto guestEnded = std::chrono::nanoseconds(KernelGuestClockNanos_nid_no_patch());
     KernelEndHostStall_nid_no_patch(stall);
     Require(WaitFor(sleeper.done, milliseconds(5000)));
-    if (deadline <= opened + milliseconds(80) || guestEnded <= deadline) return Outcome::StartedLate;
+    if (earliestDeadline <= opened + milliseconds(80) || guestEnded <= latestDeadline) return Outcome::StartedLate;
     return HeldGuestSleepsForTesting() > heldBefore && sleeper.ended >= ended ? Outcome::Held : Outcome::Released;
 }
 
