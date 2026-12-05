@@ -122,6 +122,8 @@
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 
@@ -132,8 +134,14 @@ using LibreSsl::BioMethod;
 
 Bio ReadWritableSocketBio(Bio* bio, const char* caller) {
     Bio guestBio{};
-    if (!GuestCopyIn_nid_no_patch(&guestBio, bio, sizeof(guestBio)) || !GuestWritable_nid_no_patch(bio, sizeof(*bio)))
-        NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    const int savedErrno = errno;
+    bool ok = false;
+    if (GuestCopyIn_nid_no_patch(&guestBio, bio, sizeof(guestBio))) {
+        const GuestArena::HostWrite write(bio, sizeof(*bio));
+        ok = write.Open() && GuestWritable_nid_no_patch(bio, sizeof(*bio));
+    }
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
     return guestBio;
 }
 
