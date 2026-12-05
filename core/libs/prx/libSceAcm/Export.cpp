@@ -49,18 +49,110 @@ std::uint64_t Address(const void* pointer) {
 
 template <typename T>
 bool loadGuest(T& value, const void* address) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(const_cast<void*>(static_cast<const void*>(&value)), address, sizeof(T));
-    errno = savedErrno;
-    return copied;
+    return GuestCopyIn_nid_no_patch(const_cast<void*>(static_cast<const void*>(&value)), address, sizeof(T));
 }
 
 template <typename T>
 bool storeGuest(void* address, const T& value) {
+    return GuestCopyOut_nid_no_patch(address, &value, sizeof(T));
+}
+
+template <typename T>
+bool loadGuestAt(T& value, const void* base, std::size_t offset) {
+    if (offset > std::numeric_limits<std::size_t>::max() - sizeof(T)) return false;
+    const auto address = Address(base);
+    const std::uint64_t endOffset = static_cast<std::uint64_t>(offset) + sizeof(T);
+    if (address > std::numeric_limits<std::uint64_t>::max() - endOffset) return false;
+    return loadGuest(value, reinterpret_cast<const void*>(address + offset));
+}
+
+template <std::size_t Size>
+bool probeGuestWritable(void* address) {
+    std::array<std::byte, Size> snapshot{};
     const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(address, &value, sizeof(T));
+    const bool ok = GuestCopyIn_nid_no_patch(snapshot.data(), address, snapshot.size()) &&
+        GuestCopyOut_nid_no_patch(address, snapshot.data(), snapshot.size());
     errno = savedErrno;
-    return copied;
+    return ok;
+}
+
+bool hasBatchRoom(const AcmBatchInfo& batch, std::size_t bytes) {
+    return batch.offset <= batch.buffer_size && batch.buffer_size - batch.offset >= bytes;
+}
+
+template <std::size_t N>
+int CommitBatchWords(AcmBatchInfo* batch, const AcmBatchInfo& localBatch, const std::array<std::uint64_t, N>& words) {
+    constexpr std::size_t bytes = sizeof(words);
+    if (!hasBatchRoom(localBatch, bytes)) return SCE_ACM_ERROR_BATCH_FULL;
+    if (!localBatch.buffer) return SCE_ACM_ERROR_BAD_POINTER;
+    const auto baseAddress = Address(localBatch.buffer);
+    const std::size_t nextOffset = localBatch.offset + bytes;
+    if (baseAddress > std::numeric_limits<std::uint64_t>::max() - nextOffset) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!storeGuest(&batch->offset, localBatch.offset)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!storeGuest(reinterpret_cast<void*>(baseAddress + localBatch.offset), words)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    if (!storeGuest(&batch->offset, nextOffset)) return SCE_ACM_ERROR_BAD_POINTER;
+    return 0;
+}
+
+int EncodeAudio3dChainCommand2(AcmBatchInfo* batch, std::uint32_t mode, const void* chain, std::size_t chainOffset, bool clearOp) {
+    if (mode > 1 || !batch || !chain) return SCE_ACM_ERROR_BAD_POINTER;
+    AcmBatchInfo localBatch{};
+    if (!loadGuest(localBatch, batch)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!hasBatchRoom(localBatch, 8)) return SCE_ACM_ERROR_BATCH_FULL;
+    std::uint8_t channelByte = 0;
+    if (!loadGuestAt(channelByte, chain, chainOffset + (mode == 1 ? 1u : 0u))) return SCE_ACM_ERROR_BAD_POINTER;
+    const std::uint64_t shifted = static_cast<std::uint64_t>(channelByte) << 8;
+    const std::array<std::uint64_t, 2> words = clearOp
+        ? std::array<std::uint64_t, 2>{0x0AULL | shifted, 0x0100000AULL | shifted}
+        : std::array<std::uint64_t, 2>{0x300ULL, 0x0FULL | shifted};
+    return CommitBatchWords(batch, localBatch, words);
+}
+
+int EncodeAudio3dPO1Object(
+    AcmBatchInfo* batch,
+    const void* input,
+    void* state,
+    float gain,
+    std::uint32_t flags,
+    std::uint32_t stateFirstWord,
+    bool writeChain30,
+    std::uint64_t chain30,
+    std::uint32_t word68,
+    std::uint8_t tailByte) {
+    AcmBatchInfo localBatch{};
+    if (!loadGuest(localBatch, batch)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!hasBatchRoom(localBatch, 24)) return SCE_ACM_ERROR_BATCH_FULL;
+    if (!localBatch.buffer) return SCE_ACM_ERROR_BAD_POINTER;
+    const auto bufferAddress = Address(localBatch.buffer);
+    if (bufferAddress > std::numeric_limits<std::uint64_t>::max() - (localBatch.offset + 24)) return SCE_ACM_ERROR_BAD_POINTER;
+    auto* const writePos = reinterpret_cast<void*>(bufferAddress + localBatch.offset);
+    if (!storeGuest(&batch->offset, localBatch.offset) || !probeGuestWritable<24>(writePos)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    std::array<std::byte, 0x6c> stateBuf{};
+    if (!loadGuest(stateBuf, state)) return SCE_ACM_ERROR_BAD_POINTER;
+    float prevGain = 0.0f;
+    if ((flags & 1u) == 0) std::memcpy(&prevGain, stateBuf.data() + 0x28, sizeof(prevGain));
+    const float deltaGain = (flags & 1u) == 0 ? (gain - prevGain) * 0.00390625f : 0.0f;
+    const std::uint64_t inputAddress = Address(input);
+    const auto putState = [&stateBuf](std::size_t offset, auto value) {
+        std::memcpy(stateBuf.data() + offset, &value, sizeof(value));
+    };
+    putState(0x00, stateFirstWord);
+    putState(0x24, deltaGain);
+    putState(0x28, gain);
+    putState(0x50, inputAddress);
+    if (writeChain30) putState(0x60, chain30);
+    putState(0x68, word68);
+    if (!storeGuest(state, stateBuf)) return SCE_ACM_ERROR_BAD_POINTER;
+    const std::array<std::uint64_t, 3> words{
+        0x0000000100000006ULL,
+        Address(state),
+        0x0AULL | (static_cast<std::uint64_t>(tailByte) << 8),
+    };
+    return CommitBatchWords(batch, localBatch, words);
 }
 
 int AppendReverbJob(AcmBatchInfo& batch, std::uint32_t blockSize, const ReverbEntry& input, const ReverbEntry* entries, std::uint32_t count) {
@@ -100,9 +192,8 @@ int AppendReverbJob(AcmBatchInfo& batch, std::uint32_t blockSize, const ReverbEn
     put(0x17C, count + 1);
     auto* buffer = static_cast<std::byte*>(batch.buffer);
     const auto descriptorOffset = capacity - ReverbDescriptorSize;
-    std::memcpy(buffer + descriptorOffset, descriptor.data(), descriptor.size());
     const std::array<std::uint64_t, 5> words{0x028000000000000D, Address(buffer + descriptorOffset), blockSize == 1024 || hasMetadata ? 0x1000Au : 0x1030Au, 0x10A, 0x20A};
-    std::memcpy(buffer + offset, words.data(), sizeof(words));
+    if (!storeGuest(buffer + descriptorOffset, descriptor) || !storeGuest(buffer + offset, words)) return SCE_ACM_ERROR_BAD_POINTER;
     batch.offset = offset + sizeof(words);
     batch.buffer_size = descriptorOffset;
     return 0;
@@ -142,47 +233,57 @@ int EncodeTransforms(AcmBatchInfo* batch, bool inverse, std::int32_t transformSi
         header = (inverse ? 0 : std::uint64_t{1} << 16) | (static_cast<std::uint64_t>(flags & 6) << 20) | (real ? std::uint64_t{1} << (inverse ? 23 : 24) : 0) | (std::uint64_t{1} << (inputFormat == 1 ? 25 : 27)) | (std::uint64_t{1} << (outputFormat == 1 ? 26 : 28)) | (std::uint64_t{1} << (17 + sizeIndex)) | (static_cast<std::uint64_t>(encodedCount) << 29);
     }
     header |= static_cast<std::uint64_t>(7 + sizeIndex) << 8;
-    auto* buffer = static_cast<std::byte*>(batch->buffer);
-    auto offset = batch->offset;
-    const auto capacity = batch->buffer_size;
+    AcmBatchInfo localBatch{};
+    if (!loadGuest(localBatch, batch)) return SCE_ACM_ERROR_BAD_POINTER;
+    auto* buffer = static_cast<std::byte*>(localBatch.buffer);
+    auto offset = localBatch.offset;
+    const auto capacity = localBatch.buffer_size;
     const auto hasRoom = [&](std::uint64_t bytes) { return offset <= capacity && capacity - offset >= bytes; };
     const auto appendWord = [&](std::uint64_t value) {
-        std::memcpy(buffer + offset, &value, sizeof(value));
+        if (!storeGuest(buffer + offset, value)) return false;
         offset += sizeof(value);
+        return true;
+    };
+    const auto loadEntry = [&](const void* const* slot, std::uintptr_t& value) {
+        const void* pointer = nullptr;
+        if (!loadGuest(pointer, slot)) return false;
+        value = reinterpret_cast<std::uintptr_t>(pointer);
+        return true;
     };
     constexpr int noSpace = static_cast<int>(0x81940009);
     constexpr int badAlignment = static_cast<int>(0x8194000A);
     if (!hasRoom(16)) return noSpace;
-    appendWord(header);
-    appendWord(10 | ((wide ? 8u : 0xDu) << 8));
+    if (!appendWord(header) || !appendWord(10 | ((wide ? 8u : 0xDu) << 8))) return SCE_ACM_ERROR_BAD_POINTER;
     const bool pairedInputs = (flags & 2) != 0;
     const bool pairedOutputs = (flags & 4) != 0;
     const bool realOutput = inverse && real;
     for (std::uint32_t index = 0; index < transformCount; ++index) {
         const auto inputIndex = static_cast<std::size_t>(index) * (pairedInputs ? 2 : 1);
-        const auto input = reinterpret_cast<std::uintptr_t>(inputs[inputIndex]);
-        const auto secondInput = pairedInputs ? reinterpret_cast<std::uintptr_t>(inputs[inputIndex + 1]) : 0;
+        std::uintptr_t input = 0;
+        std::uintptr_t secondInput = 0;
+        if (!loadEntry(inputs + inputIndex, input) || (pairedInputs && !loadEntry(inputs + inputIndex + 1, secondInput))) return SCE_ACM_ERROR_BAD_POINTER;
         if (!pairedInputs && !input) return SCE_ACM_ERROR_BAD_POINTER;
         if ((input | secondInput) & 127) return badAlignment;
         if (!hasRoom((pairedInputs ? 24 : 16) + 24)) return noSpace;
-        appendWord((pairedInputs ? 7 : 6) | (inputBlocks << 32) | (pairedInputs ? static_cast<std::uint64_t>(inputBytes / 2) << 48 : 0));
-        appendWord(input);
-        if (pairedInputs) appendWord(secondInput);
-        appendWord(10 | (inputCommand << 8));
-        appendWord(10 | (transformCommand << 8));
-        appendWord(10 | (outputCommand << 8));
+        if (!appendWord((pairedInputs ? 7 : 6) | (inputBlocks << 32) | (pairedInputs ? static_cast<std::uint64_t>(inputBytes / 2) << 48 : 0)) ||
+            !appendWord(input) ||
+            (pairedInputs && !appendWord(secondInput)) ||
+            !appendWord(10 | (inputCommand << 8)) ||
+            !appendWord(10 | (transformCommand << 8)) ||
+            !appendWord(10 | (outputCommand << 8))) return SCE_ACM_ERROR_BAD_POINTER;
         const auto outputIndex = static_cast<std::size_t>(index) * (pairedOutputs ? 2 : 1);
-        const auto output = reinterpret_cast<std::uintptr_t>(outputs[outputIndex]);
-        const auto secondOutput = pairedOutputs ? reinterpret_cast<std::uintptr_t>(outputs[outputIndex + 1]) : 0;
+        std::uintptr_t output = 0;
+        std::uintptr_t secondOutput = 0;
+        if (!loadEntry(outputs + outputIndex, output) || (pairedOutputs && !loadEntry(outputs + outputIndex + 1, secondOutput))) return SCE_ACM_ERROR_BAD_POINTER;
         if ((output | secondOutput) & 127) return badAlignment;
         const bool longRecord = pairedOutputs || realOutput;
         if (!hasRoom(longRecord ? 24 : 16)) return noSpace;
-        appendWord((longRecord ? 9 : 8) | (outputBlocks << 32) | (longRecord ? static_cast<std::uint64_t>(outputBytes / 2) << 48 : 0));
-        if (realOutput) appendWord(0);
-        appendWord(output);
-        if (pairedOutputs) appendWord(secondOutput);
+        if (!appendWord((longRecord ? 9 : 8) | (outputBlocks << 32) | (longRecord ? static_cast<std::uint64_t>(outputBytes / 2) << 48 : 0)) ||
+            (realOutput && !appendWord(0)) ||
+            !appendWord(output) ||
+            (pairedOutputs && !appendWord(secondOutput))) return SCE_ACM_ERROR_BAD_POINTER;
     }
-    batch->offset = offset;
+    if (!storeGuest(&batch->offset, offset)) return SCE_ACM_ERROR_BAD_POINTER;
     return 0;
 }
 
@@ -190,40 +291,221 @@ int EncodeTransforms(AcmBatchInfo* batch, bool inverse, std::int32_t transformSi
 
 extern "C" {
 
-int APS5_VABI sceAcmChain_Audio3dPO1_Clear() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceAcmChain_Audio3dPO1_Clear(AcmBatchInfo* batch, std::uint32_t mode, const void* chain) {
+    return EncodeAudio3dChainCommand2(batch, mode, chain, 0x41, true);
 }
 
 int APS5_VABI sceAcmChain_Audio3dPO1_RenderObject() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceAcmChain_Audio3dPO1_Activate() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceAcmChain_Audio3dPO1_Activate(AcmBatchInfo* batch, std::uint32_t mode, const void* chain) {
+    if (mode > 1 || !batch || !chain) return SCE_ACM_ERROR_BAD_POINTER;
+    AcmBatchInfo localBatch{};
+    if (!loadGuest(localBatch, batch)) return SCE_ACM_ERROR_BAD_POINTER;
+    std::uint16_t size16 = 0;
+    if (mode != 1 && !loadGuestAt(size16, chain, 0x50)) return SCE_ACM_ERROR_BAD_POINTER;
+    std::uint8_t field4c = 0;
+    std::uint8_t field48 = 0;
+    std::uint64_t ptr = 0;
+    if (!loadGuestAt(field4c, chain, 0x4c) ||
+        !loadGuestAt(field48, chain, 0x48 + (mode == 1 ? 1u : 0u)) ||
+        !loadGuestAt(ptr, chain, 0x20)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    const std::uint64_t word0 = 0x200ULL;
+    const std::uint64_t word1 = 0x0FULL | (static_cast<std::uint64_t>(field48) << 8);
+    if (size16 == 0) {
+        if (!hasBatchRoom(localBatch, 24)) return SCE_ACM_ERROR_BATCH_FULL;
+        const std::array<std::uint64_t, 3> words{word0, word1, 0x80AULL};
+        return CommitBatchWords(batch, localBatch, words);
+    }
+    if (ptr == 0) return SCE_ACM_ERROR_BAD_POINTER;
+    if (ptr & 0x7f) return SCE_ACM_ERROR_ALIGNMENT;
+    if (ptr > std::numeric_limits<std::uint64_t>::max() - size16) return SCE_ACM_ERROR_BAD_POINTER;
+    const std::uint64_t ptr2 = ptr + size16;
+    if (size16 & 0x7f) return SCE_ACM_ERROR_ALIGNMENT;
+    if (!hasBatchRoom(localBatch, 56)) return SCE_ACM_ERROR_BATCH_FULL;
+    const std::array<std::uint64_t, 7> words{
+        word0,
+        word1,
+        0x10002ULL | (static_cast<std::uint64_t>(field4c) << 32),
+        ptr,
+        0x1010002ULL | (static_cast<std::uint64_t>(field4c) << 32),
+        ptr2,
+        0x80AULL,
+    };
+    return CommitBatchWords(batch, localBatch, words);
 }
 
-int APS5_VABI sceAcmChain_Audio3dPO1_Output() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceAcmChain_Audio3dPO1_Output(AcmBatchInfo* batch, void* outputBuffer, std::uint32_t mode, const void* chain) {
+    if (mode > 1 || !batch || !outputBuffer || !chain) return SCE_ACM_ERROR_BAD_POINTER;
+    const auto outputAddress = Address(outputBuffer);
+    if (outputAddress & 0x7f) return SCE_ACM_ERROR_ALIGNMENT;
+    if (outputAddress > std::numeric_limits<std::uint64_t>::max() - 0x1000) return SCE_ACM_ERROR_BAD_POINTER;
+    AcmBatchInfo localBatch{};
+    if (!loadGuest(localBatch, batch)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!hasBatchRoom(localBatch, 16)) return SCE_ACM_ERROR_BATCH_FULL;
+    std::uint8_t channelByte = 0;
+    if (!loadGuestAt(channelByte, chain, 0x4a + (mode == 1 ? 1u : 0u))) return SCE_ACM_ERROR_BAD_POINTER;
+    const std::uint64_t shifted = static_cast<std::uint64_t>(channelByte) << 32;
+    const std::array<std::uint64_t, 4> words{
+        0x4ULL | shifted,
+        outputAddress,
+        0x1000004ULL | shifted,
+        outputAddress + 0x1000,
+    };
+    return CommitBatchWords(batch, localBatch, words);
 }
 
 int APS5_VABI sceAcm_ConvReverb_SharedIr_2() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(
+    AcmBatchInfo* batch,
+    std::uint32_t sourceMode,
+    std::uint32_t outputMode,
+    std::int32_t channelIndex,
+    const void* input,
+    void* state,
+    float gain,
+    std::uint32_t flags,
+    const void* chain) {
+    if (channelIndex < 0 || !batch || !input || !state || !chain) return SCE_ACM_ERROR_BAD_POINTER;
+    std::int32_t maxChannels = 0;
+    if (!loadGuestAt(maxChannels, chain, 0x8) || channelIndex >= maxChannels) return SCE_ACM_ERROR_BAD_POINTER;
+    if ((Address(input) | Address(state)) & 0x7f) return SCE_ACM_ERROR_ALIGNMENT;
+    if (sourceMode >= 2 || outputMode >= 3 || (sourceMode == 1 && outputMode == 0) || flags >= 0x40) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    std::uint16_t stride = 0;
+    std::uint64_t chain30 = 0;
+    std::uint32_t chain0c = 0;
+    std::uint8_t chain45 = 0;
+    if (!loadGuestAt(stride, chain, 0x58) ||
+        !loadGuestAt(chain30, chain, 0x30) ||
+        !loadGuestAt(chain0c, chain, 0x0c) ||
+        !loadGuestAt(chain45, chain, 0x45)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    const auto stateWord0 = static_cast<std::uint32_t>(channelIndex) * static_cast<std::uint32_t>(stride) * 2u;
+    const std::uint32_t word68 = (flags << 16) | chain0c;
+    return EncodeAudio3dPO1Object(batch, input, state, gain, flags, stateWord0, true, chain30, word68, chain45);
 }
 
-int APS5_VABI sceAcmChain_Audio3dPO2_Activate() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceAcmChain_Audio3dPO2_Activate(AcmBatchInfo* batch, std::uint32_t mode, const void* chain) {
+    return EncodeAudio3dChainCommand2(batch, mode, chain, 0x46, false);
 }
 
-int APS5_VABI sceAcmChain_Audio3dPO1_RenderPassthroughObject() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceAcmChain_Audio3dPO1_RenderPassthroughObject(
+    AcmBatchInfo* batch,
+    std::uint32_t sourceMode,
+    std::uint32_t outputMode,
+    std::uint32_t passthroughIndex,
+    const void* input,
+    void* state,
+    float gain,
+    std::uint32_t flags,
+    const void* chain) {
+    if (passthroughIndex > 1 || !batch || !input || !state || !chain) return SCE_ACM_ERROR_BAD_POINTER;
+    if ((Address(input) | Address(state)) & 0x7f) return SCE_ACM_ERROR_ALIGNMENT;
+    if (sourceMode >= 2 || outputMode >= 3 || (sourceMode == 1 && outputMode == 0)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    if (flags > 0x3f) return SCE_ACM_ERROR_BAD_POINTER;
+    std::uint8_t enabled = 0;
+    if (!loadGuestAt(enabled, chain, 0x40) || enabled == 0) return SCE_ACM_ERROR_BAD_POINTER;
+    std::uint32_t chain5c = 0;
+    std::uint32_t chain0c = 0;
+    std::uint8_t chain44 = 0;
+    if (!loadGuestAt(chain5c, chain, 0x5c) ||
+        !loadGuestAt(chain0c, chain, 0x0c) ||
+        !loadGuestAt(chain44, chain, 0x44)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    const std::uint32_t word68 = (sourceMode == 1 ? (1u << 31) : 0u) | (flags << 16) | (chain5c ^ chain0c);
+    return EncodeAudio3dPO1Object(batch, input, state, gain, flags, passthroughIndex, false, 0, word68, chain44);
 }
 
-int APS5_VABI sceAcmChain_Audio3dPO2_RenderDelay() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceAcmChain_Audio3dPO2_RenderDelay(
+    AcmBatchInfo* batch,
+    std::uint32_t sourceMode,
+    std::uint32_t outputMode,
+    const void* input,
+    void* output,
+    const void* const* delayBuffers,
+    std::uint32_t delayMode,
+    std::uint32_t flags,
+    const void* chain) {
+    if (!batch || !input || !output || !delayBuffers || !chain) return SCE_ACM_ERROR_BAD_POINTER;
+    const void* delayBuf0 = nullptr;
+    const void* delayBuf1 = nullptr;
+    if (!loadGuestAt(delayBuf0, delayBuffers, 0) || !loadGuestAt(delayBuf1, delayBuffers, 8) || !delayBuf0 || !delayBuf1) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    if ((Address(input) | Address(output) | Address(delayBuf0) | Address(delayBuf1)) & 0x7f) {
+        return SCE_ACM_ERROR_ALIGNMENT;
+    }
+    const auto inputAddress = Address(input);
+    if (inputAddress > std::numeric_limits<std::uint64_t>::max() - 0x1800) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    if (sourceMode >= 2 || outputMode >= 3 || (sourceMode == 1 && outputMode == 0) || delayMode >= 2 || flags > 0x7f) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    AcmBatchInfo localBatch{};
+    if (!loadGuest(localBatch, batch)) return SCE_ACM_ERROR_BAD_POINTER;
+    if (localBatch.buffer_size < 0x80) return SCE_ACM_ERROR_BATCH_FULL;
+    const std::size_t descriptorOffset = localBatch.buffer_size - 0x80;
+    if (localBatch.offset > descriptorOffset || descriptorOffset - localBatch.offset < 0x18) {
+        return SCE_ACM_ERROR_BATCH_FULL;
+    }
+    std::uint32_t chain5c = 0;
+    std::uint32_t chain0c = 0;
+    if (!loadGuestAt(chain5c, chain, 0x5c + static_cast<std::size_t>(delayMode) * 4u) ||
+        !loadGuestAt(chain0c, chain, 0x0c)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    if (!localBatch.buffer) return SCE_ACM_ERROR_BAD_POINTER;
+    const auto bufferAddress = Address(localBatch.buffer);
+    if (bufferAddress > std::numeric_limits<std::uint64_t>::max() - localBatch.buffer_size) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    auto* const cmdPos = reinterpret_cast<void*>(bufferAddress + localBatch.offset);
+    const auto descAddress = bufferAddress + descriptorOffset;
+    auto* const descPos = reinterpret_cast<void*>(descAddress);
+    if (!probeGuestWritable<sizeof(AcmBatchInfo)>(batch) ||
+        !probeGuestWritable<24>(cmdPos) ||
+        !probeGuestWritable<0x80>(descPos)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    std::array<std::byte, 0x80> descriptor{};
+    const auto putDesc = [&descriptor](std::size_t position, auto value) {
+        std::memcpy(descriptor.data() + position, &value, sizeof(value));
+    };
+    const std::uint32_t descMode = delayMode == 0 ? (sourceMode == 1 ? 0x60u : 0u) : (outputMode == 0 ? 0x80u : 0u);
+    const std::uint32_t descWord2c = (flags << 16) | (chain5c ^ chain0c);
+    putDesc(0x00, Address(output));
+    putDesc(0x08, inputAddress);
+    putDesc(0x10, Address(delayBuf0));
+    putDesc(0x18, Address(delayBuf1));
+    putDesc(0x20, inputAddress + 0x1800);
+    putDesc(0x28, descMode);
+    putDesc(0x2c, descWord2c);
+    const std::array<std::uint64_t, 3> command{
+        0x008000000000000DULL,
+        descAddress,
+        0x0AULL,
+    };
+    if (!storeGuest(descPos, descriptor) ||
+        !storeGuest(cmdPos, command)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    localBatch.offset += sizeof(command);
+    localBatch.buffer_size = descriptorOffset;
+    if (!storeGuest(batch, localBatch)) return SCE_ACM_ERROR_BAD_POINTER;
+    return 0;
 }
 
 int APS5_VABI sceAcmGetTelemetry() {
@@ -243,25 +525,20 @@ int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batch_com
     if (!g_contexts.contains(context)) return SCE_ACM_ERROR_BAD_CONTEXT;
     AcmBatchId id = g_nextId.fetch_add(1, std::memory_order_relaxed);
     while (id == 0) id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(batch, &id, sizeof(id));
-    errno = savedErrno;
     if (!copied) return SCE_ACM_ERROR_BAD_POINTER;
     return 0;
 }
 
 int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t batch_info_count, const AcmBatchInfo* const batch_info[], AcmBatchError* batch_error, AcmBatchId* batch) {
     (void)batch_info_count;
-    (void)batch_info;
-    if (!batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
+    if (!batch_info || !batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
     if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard<std::mutex> lock(g_mutex);
     if (!g_contexts.contains(context)) return SCE_ACM_ERROR_BAD_CONTEXT;
     AcmBatchId id = g_nextId.fetch_add(1, std::memory_order_relaxed);
     while (id == 0) id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(batch, &id, sizeof(id));
-    errno = savedErrno;
     if (!copied) return SCE_ACM_ERROR_BAD_POINTER;
     return 0;
 }
@@ -283,9 +560,7 @@ int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_contexts.insert(id);
     }
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(context, &id, sizeof(id));
-    errno = savedErrno;
     if (!copied) {
         std::lock_guard<std::mutex> lock(g_mutex);
         g_contexts.erase(id);
@@ -341,9 +616,7 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput(AcmBatchInfo* batch, std::uint32_t m
         destinations[position] = static_cast<std::byte*>(history.samples) + current * slotBytes;
     }
     AcmBatchInfo work{};
-    const int readErrno = errno;
     const bool read = GuestCopyIn_nid_no_patch(&work, batch, sizeof(work));
-    errno = readErrno;
     if (!read) return SCE_ACM_ERROR_BAD_POINTER;
     if (const auto result = sceAcm_FFT(&work, static_cast<std::int32_t>(2 * blockSize), channelCount, 0, sources.data(), wideSamples ? 0 : 1, destinations.data(), 9)) return result;
     if (outputCount == 0 || !outputs) return SCE_ACM_ERROR_BAD_POINTER;
@@ -403,10 +676,8 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput(AcmBatchInfo* batch, std::uint32_t m
     }
     flags |= (std::uint64_t{std::min(outputCount - 1, 15u)} << 29) | (std::uint64_t{1} << ((64 - std::countl_zero(channelCount)) & 63)) | (std::uint64_t{std::min(smallestBlockCount, 7u)} << 45);
     const std::uint64_t header = ((flags & 0xFFFF) ? std::uint64_t{1} << 63 : flags) | ((0x0B + static_cast<std::uint64_t>(std::countr_zero(blockSize >> 7))) << 8);
-    std::memcpy(static_cast<std::byte*>(work.buffer) + headerOffset, &header, sizeof(header));
-    const int savedErrno = errno;
+    if (!storeGuest(static_cast<std::byte*>(work.buffer) + headerOffset, header)) return SCE_ACM_ERROR_BAD_POINTER;
     const bool copied = GuestCopyOut_nid_no_patch(batch, &work, sizeof(work));
-    errno = savedErrno;
     return copied ? 0 : SCE_ACM_ERROR_BAD_POINTER;
 }
 
@@ -468,25 +739,17 @@ int APS5_VABI sceAcm_Panner(AcmBatchInfo* batch, std::uint32_t sourceCount, cons
 int APS5_VABI sceAcmBatchJobPriority(AcmBatchInfo* batch, std::uint32_t priority) {
     if (!batch || priority >= 4) return SCE_ACM_ERROR_BAD_POINTER;
     AcmBatchInfo localBatch{};
-    const int savedErrno = errno;
     const bool copiedIn = GuestCopyIn_nid_no_patch(&localBatch, batch, sizeof(localBatch));
-    errno = savedErrno;
     if (!copiedIn) return SCE_ACM_ERROR_BAD_POINTER;
     const auto offset = localBatch.offset;
     if (offset > localBatch.buffer_size || localBatch.buffer_size - offset < 8) return static_cast<int>(0x81940009);
-    const int savedErrnoProbe = errno;
     const bool batchWritable = GuestCopyOut_nid_no_patch(&batch->offset, &localBatch.offset, sizeof(localBatch.offset));
-    errno = savedErrnoProbe;
     if (!batchWritable) return SCE_ACM_ERROR_BAD_POINTER;
     const std::uint64_t job = 0x10 | (static_cast<std::uint64_t>(priority) << 8);
-    const int savedErrno2 = errno;
     const bool copiedBuf = GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, &job, sizeof(job));
-    errno = savedErrno2;
     if (!copiedBuf) return SCE_ACM_ERROR_BAD_POINTER;
     const auto newOffset = offset + sizeof(job);
-    const int savedErrno3 = errno;
     const bool copiedBack = GuestCopyOut_nid_no_patch(&batch->offset, &newOffset, sizeof(newOffset));
-    errno = savedErrno3;
     if (!copiedBack) return SCE_ACM_ERROR_BAD_POINTER;
     return 0;
 }
@@ -503,36 +766,24 @@ int APS5_VABI sceAcmBatchJobNotification(AcmBatchInfo* batch, std::uint32_t valu
     if (value == 0 || !batch || !notification) return SCE_ACM_ERROR_BAD_POINTER;
     if (reinterpret_cast<std::uintptr_t>(notification) & 0x7f) return SCE_ACM_ERROR_ALIGNMENT;
     AcmBatchInfo localBatch{};
-    const int savedErrno = errno;
     const bool copiedIn = GuestCopyIn_nid_no_patch(&localBatch, batch, sizeof(localBatch));
-    errno = savedErrno;
     if (!copiedIn) return SCE_ACM_ERROR_BAD_POINTER;
     const std::uint64_t offset = localBatch.offset;
     if (offset > localBatch.buffer_size || localBatch.buffer_size - offset < 0x10) return SCE_ACM_ERROR_BATCH_FULL;
-    const int savedErrnoProbe = errno;
     const bool batchWritable = GuestCopyOut_nid_no_patch(&batch->offset, &localBatch.offset, sizeof(localBatch.offset));
-    errno = savedErrnoProbe;
     if (!batchWritable) return SCE_ACM_ERROR_BAD_POINTER;
     std::byte existingWords[0x10]{};
-    const int savedErrnoBufProbe = errno;
     const bool bufWritable = GuestCopyIn_nid_no_patch(existingWords, static_cast<const std::byte*>(localBatch.buffer) + offset, sizeof(existingWords)) &&
         GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, existingWords, sizeof(existingWords));
-    errno = savedErrnoBufProbe;
     if (!bufWritable) return SCE_ACM_ERROR_BAD_POINTER;
     const std::byte zeroNotification[0x80]{};
-    const int savedErrnoNotif = errno;
     const bool copiedNotif = GuestCopyOut_nid_no_patch(notification, zeroNotification, sizeof(zeroNotification));
-    errno = savedErrnoNotif;
     if (!copiedNotif) return SCE_ACM_ERROR_BAD_POINTER;
     const std::uint64_t words[2] = {0xeu | (static_cast<std::uint64_t>(static_cast<std::uint8_t>(value)) << 24), reinterpret_cast<std::uintptr_t>(notification)};
-    const int savedErrnoBuf = errno;
     const bool copiedBuf = GuestCopyOut_nid_no_patch(static_cast<std::byte*>(localBatch.buffer) + offset, words, sizeof(words));
-    errno = savedErrnoBuf;
     if (!copiedBuf) return SCE_ACM_ERROR_BAD_POINTER;
     const std::uint64_t end = offset + sizeof(words);
-    const int savedErrnoBack = errno;
     const bool copiedBack = GuestCopyOut_nid_no_patch(&batch->offset, &end, sizeof(end));
-    errno = savedErrnoBack;
     if (!copiedBack) return SCE_ACM_ERROR_BAD_POINTER;
     return 0;
 }

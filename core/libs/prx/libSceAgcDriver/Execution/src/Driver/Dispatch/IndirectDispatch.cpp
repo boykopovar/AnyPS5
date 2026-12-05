@@ -1,9 +1,11 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/IndirectDispatch.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include <cstdio>
 #include <cstdlib>
 
@@ -43,7 +45,7 @@ void Driver::countIndirect(int path, double readMs) {
     lastReport = now;
     std::uint64_t cpu = 0;
     for (int i = 1; i < IndirectPaths; ++i) cpu += counts[i];
-    std::fprintf(stderr, "[indirect] (cumulative): gpu-side %llu, cpu-side %llu (thread dimensions %llu, fill kernel %llu, pending image results %llu, pending label or copied write %llu, not imported %llu, misaligned %llu, disabled %llu, device memory LDS %llu); CPU argument reads took %.1f s\n", static_cast<unsigned long long>(counts[IndirectGpu]), static_cast<unsigned long long>(cpu), static_cast<unsigned long long>(counts[IndirectThreadDimensions]), static_cast<unsigned long long>(counts[IndirectFillKernel]), static_cast<unsigned long long>(counts[IndirectPendingImage]), static_cast<unsigned long long>(counts[IndirectCopiedWrite]), static_cast<unsigned long long>(counts[IndirectNotImported]), static_cast<unsigned long long>(counts[IndirectMisaligned]), static_cast<unsigned long long>(counts[IndirectDisabled]), static_cast<unsigned long long>(counts[IndirectWorkgroupMemory]), readWaitedMs / 1000);
+    AgcDriver::ProfilePrint_nid_no_patch("[indirect] (cumulative): gpu-side %llu, cpu-side %llu (thread dimensions %llu, fill kernel %llu, pending image results %llu, pending label or copied write %llu, not imported %llu, misaligned %llu, disabled %llu, device memory LDS %llu); CPU argument reads took %.1f s\n", static_cast<unsigned long long>(counts[IndirectGpu]), static_cast<unsigned long long>(cpu), static_cast<unsigned long long>(counts[IndirectThreadDimensions]), static_cast<unsigned long long>(counts[IndirectFillKernel]), static_cast<unsigned long long>(counts[IndirectPendingImage]), static_cast<unsigned long long>(counts[IndirectCopiedWrite]), static_cast<unsigned long long>(counts[IndirectNotImported]), static_cast<unsigned long long>(counts[IndirectMisaligned]), static_cast<unsigned long long>(counts[IndirectDisabled]), static_cast<unsigned long long>(counts[IndirectWorkgroupMemory]), readWaitedMs / 1000);
 }
 
 int Driver::indirectArgumentsPath(std::span<const std::uint32_t> packet, std::uint64_t arguments) {
@@ -79,7 +81,7 @@ std::array<std::uint32_t, 5> Driver::readDispatchArguments(std::uint32_t queue, 
     return Pm4::ReadDispatchArguments(arguments, initiator);
 }
 
-void Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission) {
+Driver::IndirectDispatchResult Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> packet, const Submission& submission) {
     const auto arguments = Pm4::DispatchArgumentAddress(packet, queue);
     const auto initiator = packet.back();
     const int path = indirectArgumentsPath(packet, arguments);
@@ -93,9 +95,16 @@ void Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> 
         const auto readStart = std::chrono::steady_clock::now();
         const auto direct = readDispatchArguments(submission.queue, arguments, initiator);
         countIndirect(path, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
+        const bool empty = direct[1] == 0 || direct[2] == 0 || direct[3] == 0;
         if (!resolvingAhead()) {
+            const auto offset = currentPacketOffset();
             auto& resolved = resolvedAhead();
-            if (const auto found = resolved.find(currentPacketOffset()); found != resolved.end() && found->second.indirectArguments == 0 && found->second.packet[0] == 0xc0031500u) {
+            const auto found = resolved.find(offset);
+            if (!empty && found == resolved.end() && offset < skippedEmptyIndirectEnd()) {
+                clearResolvedAhead();
+                ++groupCaptureStats().argumentMismatches;
+                scope.source.ahead = AheadArguments::Differed;
+            } else if (found != resolved.end() && found->second.indirectArguments == 0 && found->second.packet[0] == 0xc0031500u) {
                 if (found->second.packet == direct) {
                     scope.source.ahead = AheadArguments::Matched;
                 } else {
@@ -104,13 +113,19 @@ void Driver::dispatchIndirect(QueueState& queue, std::span<const std::uint32_t> 
                     scope.source.ahead = AheadArguments::Differed;
                 }
             }
+            if (empty) {
+                resolved.erase(offset);
+                if (resolved.empty() && offset + packet.size() >= skippedEmptyIndirectEnd()) gateOpened() = true;
+            }
         }
+        if (empty) return IndirectDispatchResult::SkippedEmpty;
         dispatch(queue, direct, submission);
-        return;
+        return IndirectDispatchResult::DispatchPath;
     }
 
     const std::array<std::uint32_t, 5> unresolved{0xc0031500u, 0, 0, 0, initiator};
     dispatch(queue, unresolved, submission, arguments);
+    return IndirectDispatchResult::DispatchPath;
 }
 
 }

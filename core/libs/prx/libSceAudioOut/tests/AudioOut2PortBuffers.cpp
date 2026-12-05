@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -14,6 +15,7 @@
 #include <functional>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <random>
 #include <string>
 #include <thread>
@@ -343,6 +345,74 @@ void TestBufferReusedAcrossPortsKeepsEachPortsGrain(bool advanced) {
     RequirePlayed(played, {&voice});
 }
 
+void TestNonFiniteContributionsDoNotPoisonStereoMix() {
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    const float infinity = std::numeric_limits<float>::infinity();
+    const auto voice = Grain(0.01f);
+    auto effects = Grain(0.02f);
+    effects[0] = nan;
+    effects[3] = infinity;
+    effects[4] = -infinity;
+    auto expected = voice;
+    for (std::size_t sample = 0; sample < effects.size(); ++sample) {
+        if (std::isfinite(effects[sample])) expected[sample] += effects[sample];
+    }
+
+    for (const bool invalidGain : {false, true}) {
+        if (invalidGain) expected = voice;
+        const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+            AudioOut2PortParam params{};
+            params.port_type = portTypeMain;
+            params.data_format = formatStereoFloat;
+            params.sampling_freq = frequency;
+            AudioOut2PortHandle other = 0;
+            Require(sceAudioOut2PortCreate(context, &params, &other) == 0);
+            if (invalidGain) {
+                const std::array<float, 2> volume{nan, infinity};
+                const AudioOut2Attribute attribute{1, 0, volume.data(), sizeof(volume)};
+                Require(sceAudioOut2PortSetAttributes(other, &attribute, 1) == 0);
+            }
+            SetData(port, voice.data());
+            SetData(other, effects.data());
+            Require(sceAudioOut2ContextAdvance(context) == 0);
+            Require(sceAudioOut2ContextPush(context, 1) == 0);
+            Require(sceAudioOut2PortDestroy(other) == 0);
+        }, true);
+        RequirePlayed(played, {&expected});
+    }
+}
+
+void TestSetAttributesRejectsUnreadablePointers() {
+    constexpr int errorInvalidArgument = static_cast<int>(0x80260502);
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0);
+    params.num_grains = grain;
+    params.queue_depth = 1;
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0);
+    AudioOut2PortParam portParams{};
+    portParams.port_type = portTypeMain;
+    portParams.data_format = formatStereoFloat;
+    portParams.sampling_freq = frequency;
+    AudioOut2PortHandle port = 0;
+    Require(sceAudioOut2PortCreate(context, &portParams, &port) == 0);
+
+    errno = 71;
+    Require(sceAudioOut2PortSetAttributes(port, reinterpret_cast<const AudioOut2Attribute*>(std::uintptr_t{0x10}), 1) == errorInvalidArgument);
+    Require(errno == 71);
+    const AudioOut2Attribute badData{attributeData, 0, reinterpret_cast<const void*>(std::uintptr_t{0x10}), sizeof(void*)};
+    errno = 71;
+    Require(sceAudioOut2PortSetAttributes(port, &badData, 1) == errorInvalidArgument);
+    Require(errno == 71);
+    const AudioOut2Attribute badVolume{1, 0, reinterpret_cast<const void*>(std::uintptr_t{0x10}), channels * sizeof(float)};
+    errno = 71;
+    Require(sceAudioOut2PortSetAttributes(port, &badVolume, 1) == errorInvalidArgument);
+    Require(errno == 71);
+
+    Require(sceAudioOut2PortDestroy(port) == 0);
+    Require(sceAudioOut2ContextDestroy(context) == 0);
+}
+
 }
 
 int main() {
@@ -361,5 +431,7 @@ int main() {
     TestRenderingSizedByLevelStaysWithinQueueDepth();
     TestBufferReusedAcrossPortsKeepsEachPortsGrain(false);
     TestBufferReusedAcrossPortsKeepsEachPortsGrain(true);
+    TestNonFiniteContributionsDoNotPoisonStereoMix();
+    TestSetAttributesRejectsUnreadablePointers();
     return 0;
 }
