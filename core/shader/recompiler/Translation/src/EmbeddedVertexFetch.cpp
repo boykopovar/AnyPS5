@@ -547,7 +547,11 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
             }
             break;
         default:
-            if (isScalarLoad(inst.op)) {
+            if (inst.family == RdnaInstructionFamily::SMEM && IsScalarMemoryAtomicOpcode(inst.op)) {
+                if (inst.glc && isScalarOperand(inst.destination)) {
+                    clearScalarRange(sgprs, inst.destination, ScalarMemoryAtomicReturnDwords(inst.op));
+                }
+            } else if (isScalarLoad(inst.op)) {
                 if (isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && sgprs[scalarSlot(inst.source0)].kind == SgprValueKind::AttributeTable) {
                     std::uint32_t rawOffset = 0u;
                     if (trySmemOffset(sgprs, inst, rawOffset)) {

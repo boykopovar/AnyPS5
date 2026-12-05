@@ -73,6 +73,9 @@ MemoryInfo TranslationContext::scalarWriteMemoryInfo(const RdnaInstruction& inst
     if (inst.source0.kind != RdnaOperandKind::ScalarRegister && !(raw && inst.source0.kind == RdnaOperandKind::VccLo)) {
         throw std::runtime_error("scalar memory base must be a scalar register");
     }
+    if (program.Resources().stage == IrShaderStage::TessellationControl) {
+        throw std::runtime_error("scalar memory writes in a hull shader cannot elect one invocation per guest wave");
+    }
     program.Metadata().scalarMemoryWrites = true;
     MemoryInfo memory;
     memory.kind = raw ? ResourceKind::Global : ResourceKind::Buffer;
