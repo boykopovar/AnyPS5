@@ -160,7 +160,7 @@ void BindlessTable::Publish(Recorder& recorder) {
         std::memcpy(staging->Bytes().data(), words.data(), bytes);
         const VkBufferCopy region{0, 0, bytes};
         context.Resolved(&DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, staging->Handle(), table->Handle(), 1, &region);
-        recorder.Keep(std::move(staging));
+        recorder.Keep(std::move(staging), bytes);
         ++totals.uploads;
     } else {
         for (std::size_t first = 0; first < changed.size();) {
