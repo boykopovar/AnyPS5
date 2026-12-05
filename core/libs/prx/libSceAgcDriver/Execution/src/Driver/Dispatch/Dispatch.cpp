@@ -766,7 +766,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             forgetAtCapture = GuestMemory::ForgetSerial();
             capture = [&] {
                 const SampledReadScope sampling(evidenceReads);
-                return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
+                return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking, pauseBuild);
             }();
             captured = shaderMemory->Regions();
             request.context.memory = captured;
@@ -794,7 +794,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
                 shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
                 capture = [&] {
                     const SampledReadScope sampling(evidenceReads);
-                    return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
+                    return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking, pauseBuild);
                 }();
                 captured = shaderMemory->Regions();
                 request.context.memory = captured;

@@ -1213,10 +1213,14 @@ int main(int argc, char** argv) {
             Require(afterPreparation > before, "first-use shader preparation missed its guest clock hold");
             AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
             Require(KernelGuestClockPausedNanos_nid_no_patch() == afterPreparation, "a prepared shader hit paused guest time");
+            snapshot.prepared->deferredAbis.emplace_back();
+            AgcDriver::DriverDetail::InvocationFor(snapshot, 0, request, false, nullptr, true);
+            const auto afterDeferred = KernelGuestClockPausedNanos_nid_no_patch();
+            Require(snapshot.prepared->deferredAbis.empty() && afterDeferred > afterPreparation, "deferred ABI processing missed its guest clock hold");
             const auto shader = CompileCompute(*device, code, words, 32);
             device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
             device->WaitIdle();
-            Require(KernelGuestClockPausedNanos_nid_no_patch() > afterPreparation, "the first queue pipeline missed its guest clock hold");
+            Require(KernelGuestClockPausedNanos_nid_no_patch() > afterDeferred, "the first queue pipeline missed its guest clock hold");
             ExpectConstantStore(output, "pipeline clock test");
             return 0;
         }
