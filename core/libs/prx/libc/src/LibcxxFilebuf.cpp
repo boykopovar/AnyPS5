@@ -407,6 +407,7 @@ extern "C" void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbu
             throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
         buffer->get = {};
         buffer->put = {};
+        if (previous.currentMode & Out) buffer->externalWindow = {};
         buffer->external = external;
         buffer->externalSize = capacity;
         buffer->internal = internal;

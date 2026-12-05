@@ -362,6 +362,11 @@ void CheckSetbuf() {
     Require(buffer.openMode == (In | Out) && buffer.currentMode == In &&
             buffer.externalCurrent == caller + 2 && buffer.externalEnd == caller + 3,
             "retain mode and conversion cursors while setting buffer storage");
+    Filebuf writing{.externalCurrent = caller + 2, .externalEnd = caller + 3, .openMode = Out, .currentMode = Out,
+                    .noConversion = 1};
+    Require(Setbuf(&writing, caller, 8) == &writing && writing.externalCurrent == nullptr &&
+                writing.externalEnd == nullptr && writing.currentMode == Out,
+            "drop pending converted output that pointed into the replaced write buffer");
     Require(buffer.external == small && buffer.externalSize == 8 && !buffer.ownsExternal &&
             buffer.internal == nullptr && buffer.internalSize == 0 && !buffer.ownsInternal,
             "use embedded storage for small nonconverting buffers");
