@@ -279,6 +279,9 @@ int APS5_VABI scePthreadMutexLock(PthreadMutex* mutex) {
 int APS5_VABI scePthreadMutexUnlock(PthreadMutex* mutex) {
     if (!mutex)
         throw std::invalid_argument("Mutex pointer is null");
+    PthreadMutex probe = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&probe, mutex, sizeof(probe)))
+        return SCE_KERNEL_ERROR_EFAULT;
     auto* current = std::atomic_ref<PthreadMutex>(*mutex).load(std::memory_order_acquire);
     if (current == destroyedMutex())
         return SCE_KERNEL_ERROR_EINVAL;
