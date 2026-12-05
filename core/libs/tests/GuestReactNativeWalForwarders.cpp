@@ -1,6 +1,9 @@
 #include "prx/libReactNative.Modules.Vsh.WebAppLauncher/include/InventoryExports.hpp"
+#include <array>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include "ProcessParametersFixture.hpp"
 
 namespace {
 
@@ -51,10 +54,46 @@ void AccountBasics() {
     Require(GetAuthorizationCode("x", nullptr, code, &issuer) != 0);
 }
 
+void DialogBasics() {
+    Require(ErrorDialogInit() == 0);
+    Require(CommerceDialogInit() == static_cast<int>(0x80B80002u));
+    Require(CommerceDialogBrowsePsPlus() == 1);
+    Require(ErrorDialogOpen(0) == 0);
+    int out = 0x5A5A5A5A;
+    Require(SystemDialogOpen(0, &out) == 0);
+    Require(out == 0);
+}
+
+void SystemEvents() {
+    RegisterSystemEventCallback(nullptr, nullptr);
+    CheckSystemEvents();
+    Require(IsDebuggingSupported() == 1);
+}
+
+void NpWebCycle() {
+    Require(NpWebTerminate() == 0);
+    Require(NpWebInitialize() == static_cast<int>(0x8055A282u));
+    Require(NpWebTerminate() == 0);
+    Require(NpWebTerminate() == 0);
+    std::int64_t request = 0x5A5A5A5A5A5A5A5ALL;
+    Require(NpWebCreateRequest("g", "p", "m", nullptr, 0, &request) != 0);
+    std::int32_t status = -1;
+    char error[64] = {};
+    Require(NpWebSendRequest(0, nullptr, 0, &status, error) != 0);
+    Require(status == 0);
+}
+
 }
 
 int main() {
+    static std::array<std::byte, 64> process{};
+    Require(ProcessParametersFixture::Install(process.data(), process.size()));
+    const std::uint32_t sdkVersion = 0x03200000;
+    std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     ProcessTime();
     WalShare();
     AccountBasics();
+    DialogBasics();
+    SystemEvents();
+    NpWebCycle();
 }

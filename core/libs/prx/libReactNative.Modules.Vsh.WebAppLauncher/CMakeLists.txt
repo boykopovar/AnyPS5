@@ -1,7 +1,7 @@
 add_library(libReactNative.Modules.Vsh.WebAppLauncher SHARED EXCLUDE_FROM_ALL Export.cpp)
 target_include_directories(libReactNative.Modules.Vsh.WebAppLauncher PRIVATE ${LIBS_INCLUDE_DIR})
 configure_windows_unwind(libReactNative.Modules.Vsh.WebAppLauncher)
-target_link_libraries(libReactNative.Modules.Vsh.WebAppLauncher PRIVATE libSceErrorDialog libSceNpAuth libSceNpCommerce libSceNpManager libSceNpWebApi2 libSceShare libSceSysmodule libSceSystemService libSceTextToSpeech2 libSceUserService)
+target_link_libraries(libReactNative.Modules.Vsh.WebAppLauncher PRIVATE libSceCommonDialog libSceErrorDialog libSceHttp libSceHttp2 libSceMsgDialog libSceNet libSceNetCtl libSceNpAuth libSceNpCommerce libSceNpManager libSceNpWebApi2 libSceShare libSceSsl libSceSysmodule libSceSystemService libSceTextToSpeech2 libSceUserService)
 
 if(BUILD_TESTING)
     add_test_executable(guest_react_native_wal_forwarders_tests ${LIBS_INCLUDE_DIR}/tests/GuestReactNativeWalForwarders.cpp)
