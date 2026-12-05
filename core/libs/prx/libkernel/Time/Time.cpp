@@ -145,6 +145,9 @@ struct HostStall {
     std::uint64_t next = 1;
     std::map<std::uint64_t, std::uint64_t> open;
     std::uint64_t held = 0;
+#ifdef APS5_SLEEP_HOLD_TESTING
+    std::uint64_t waitEntries = 0;
+#endif
 };
 
 HostStall& Stall() {
@@ -445,6 +448,9 @@ void HoldForHostStall(std::uint64_t deadline, bool cancellable) {
     std::unique_lock lock(stall.mutex);
     bool waited = false;
     while (!stall.open.empty() && stall.open.begin()->second <= deadline) {
+#ifdef APS5_SLEEP_HOLD_TESTING
+        if (!waited) ++stall.waitEntries;
+#endif
         waited = true;
         if (!cancellable) {
             stall.ended.Wait(lock);
@@ -741,6 +747,12 @@ std::uint64_t HeldGuestSleepsForTesting() {
     auto& stall = Stall();
     std::lock_guard lock(stall.mutex);
     return stall.held;
+}
+
+std::uint64_t GuestSleepHoldEntriesForTesting() {
+    auto& stall = Stall();
+    std::lock_guard lock(stall.mutex);
+    return stall.waitEntries;
 }
 #endif
 

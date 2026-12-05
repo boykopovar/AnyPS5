@@ -96,18 +96,24 @@ static Outcome NestedStallsHoldUntilTheLastEnds() {
     return sleeper.ended >= end ? Outcome::Held : Outcome::Released;
 }
 
+static void WaitForHoldEntry(std::uint64_t previousEntries) {
+    const auto start = Clock::now();
+    while (GuestSleepHoldEntriesForTesting() == previousEntries) {
+        Require(Since(start) < milliseconds(5000));
+        std::this_thread::sleep_for(milliseconds(5));
+    }
+}
+
 static Outcome SleepEndsWithTheStallOpenAtItsDeadline() {
-    const auto heldBefore = HeldGuestSleepsForTesting();
+    const auto entries = GuestSleepHoldEntriesForTesting();
     const auto first = KernelBeginHostStall_nid_no_patch();
     Sleeper sleeper(Usleep500);
-    std::this_thread::sleep_for(milliseconds(2000));
+    WaitForHoldEntry(entries);
     std::atomic<bool> laterOpen{false};
     std::atomic<bool> endLater{false};
     std::atomic<bool> releasedInTime{false};
-    Clock::time_point opened{};
     std::thread owner([&] {
         const auto later = KernelBeginHostStall_nid_no_patch();
-        opened = Clock::now();
         laterOpen.store(true);
         releasedInTime.store(WaitFor(endLater, milliseconds(10000)));
         KernelEndHostStall_nid_no_patch(later);
@@ -120,19 +126,16 @@ static Outcome SleepEndsWithTheStallOpenAtItsDeadline() {
     endLater.store(true);
     owner.join();
     Require(WaitFor(sleeper.done, milliseconds(5000)));
-    if (HeldGuestSleepsForTesting() == heldBefore || !sleeper.DeadlineBefore(opened, milliseconds(500))) return Outcome::StartedLate;
     return woke && releasedInTime.load() && sleeper.ended >= end ? Outcome::Held : Outcome::Released;
 }
 
 static Outcome SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
-    const auto heldBefore = HeldGuestSleepsForTesting();
+    const auto entries = GuestSleepHoldEntriesForTesting();
     const auto first = KernelBeginHostStall_nid_no_patch();
     Sleeper sleeper(Usleep500);
-    std::this_thread::sleep_for(milliseconds(2000));
-    Clock::time_point opened{};
+    WaitForHoldEntry(entries);
     std::thread owner([&] {
         const auto later = KernelBeginHostStall_nid_no_patch();
-        opened = Clock::now();
         KernelEndHostStall_nid_no_patch(later);
     });
     owner.join();
@@ -140,7 +143,6 @@ static Outcome SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
     const auto end = Clock::now();
     KernelEndHostStall_nid_no_patch(first);
     Require(WaitFor(sleeper.done, milliseconds(5000)));
-    if (HeldGuestSleepsForTesting() == heldBefore || !sleeper.DeadlineBefore(opened, milliseconds(500))) return Outcome::StartedLate;
     return sleeper.ended >= end ? Outcome::Held : Outcome::Released;
 }
 
