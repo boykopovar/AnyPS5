@@ -2129,6 +2129,7 @@ int APS5_VABI getsockopt_nid_postfix(int descriptor, int level, int option,
                                     void* value, std::uint32_t* length) {
     std::uint32_t declared = 0;
     if (value && !GuestCopyIn_nid_no_patch(&declared, length, sizeof(declared))) return Fail(14);
+    if (static_cast<std::int32_t>(declared) < 0) return Fail(22);
     if (value && !GuestCopyOut_nid_no_patch(length, &declared, sizeof(declared))) return Fail(14);
     int netError = 0;
     if (!GuestSockets::IsOpen(descriptor) && KernelGetSocketOption_nid_no_patch(descriptor, level, option, value, &declared, &netError)) {
@@ -2678,6 +2679,10 @@ int APS5_VABI getpeername_nid_postfix(int descriptor, void* address, std::uint32
     if (::getpeername(nativeSocket, reinterpret_cast<sockaddr*>(&native), &size)) return Fail(NativeError());
     return CopyAddressOut(native, false, address, length, capacity);
 }
+static bool AnsweredBeforeInterfaceCheck(int family, std::uint32_t command) {
+    if (command == 0x40047307 || command == 0x80047308 || command == 0x40047309) return true;
+    return family == 28 && (command == 0xc050756a || command == 0xc028756b || command == 0x8048756c || command == 0x8048756d);
+}
 int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* argument) {
     if (!GuestSockets::IsOpen(descriptor)) {
         const auto command = static_cast<std::uint32_t>(request);
@@ -2706,8 +2711,9 @@ int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* arg
     }
     if (request != 0x8004667e && request != 0x4004667f) {
         const char group = static_cast<char>((request >> 8) & 0xff);
-        const bool internet = socket->family == 2 || socket->family == 28;
-        return Fail(internet && group != 'i' && group != 'r' && group != 'f' ? 49 : 25);
+        if (group == 'i' || group == 'r' || group == 'f') return Fail(25);
+        if (AnsweredBeforeInterfaceCheck(socket->family, command)) return Fail(socket->family == 2 || socket->family == 28 ? 49 : 25);
+        return Fail(socket->family == 2 ? 49 : 45);
     }
     std::lock_guard lock(socket->modeMutex);
     if (request == 0x4004667f && socket->receiveShut) {
