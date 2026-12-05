@@ -367,12 +367,16 @@ int main() {
         const auto split = device->ComputeTarget(32);
 
         VerifySpirvContracts(native, base + InputOffset, base + OutputOffset);
-        for (const bool bda : {false, true}) {
-            const std::string kind = bda ? "bda" : "buffer";
-            RunExecution(*device, guest, bda, 32u, native, kind + " wave32");
-            RunExecution(*device, guest, bda, 64u, native, kind + " wave64");
-            if (split.subgroupSize != native.subgroupSize) {
-                RunExecution(*device, guest, bda, 64u, split, kind + " wave64 split");
+        if (native.subgroupSize < 32u) {
+            std::printf("execution skipped, subgroup size %u cannot hold a wave32\n", native.subgroupSize);
+        } else {
+            for (const bool bda : {false, true}) {
+                const std::string kind = bda ? "bda" : "buffer";
+                RunExecution(*device, guest, bda, 32u, native, kind + " wave32");
+                RunExecution(*device, guest, bda, 64u, native, kind + " wave64");
+                if (split.subgroupSize != native.subgroupSize) {
+                    RunExecution(*device, guest, bda, 64u, split, kind + " wave64 split");
+                }
             }
         }
         std::puts("scalar cache control tests passed");
