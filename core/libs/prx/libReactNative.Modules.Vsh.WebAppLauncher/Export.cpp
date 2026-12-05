@@ -2,6 +2,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libReactNative.Modules.Vsh.WebAppLauncher/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libSceAudioOut/include/AudioOut2.hpp"
 #include "prx/libSceCommonDialog/CommonDialog.hpp"
 #include "prx/libSceCommonDialog/include/Api.hpp"
 #include "prx/libSceErrorDialog/include/Api.hpp"
@@ -9,6 +10,7 @@
 #include "prx/libSceHttp2/include/Http2.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #include "prx/libSceNetCtl/include/NetCtl.hpp"
+#include "prx/libSceNgs2/include/Api.hpp"
 #include "prx/libSceNpAuth/include/Api.hpp"
 #include "prx/libSceNpCommerce/include/Api.hpp"
 #include "prx/libSceNpCommon/include/Api.hpp"
@@ -21,6 +23,10 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "prx/libSceTextToSpeech2/include/Api.hpp"
 #include "prx/libSceUserService/UserService.hpp"
+#include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/FileFlags.hpp"
+#include "prx/libkernel/Pthread/include/Rwlock.hpp"
+#include "prx/libkernel/Pthread/include/ThreadLifecycle.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -29,6 +35,8 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <map>
+#include <string>
 #include <vector>
 
 namespace {
@@ -611,22 +619,527 @@ int APS5_VABI libReactNativeWebAppLauncherShareTerminate_nid_no_patch() {
 }
 APS5_EXPORT("9PxZzPbFSAo", libReactNativeWebAppLauncherShareTerminate_nid_no_patch);
 
+namespace {
+
+struct SoundWaveEntry {
+    void* image;
+    void* samples;
+    std::uint64_t imageSize;
+    std::uint64_t dataSize;
+    std::uint8_t unitByte;
+    std::uint8_t pad[7];
+    Ngs2WaveformInfo info;
+};
+
+struct SoundPlayerState {
+    std::uint64_t unused;
+    PthreadRwlock lock;
+    std::int16_t* buffer;
+    std::uint32_t capacity;
+    std::uint32_t readPos;
+    std::uint32_t writePos;
+};
+
+bool soundInit_nid_no_patch = false;
+AudioOut2UserHandle soundUser_nid_no_patch = static_cast<AudioOut2UserHandle>(-1);
+AudioOut2PortHandle soundPort_nid_no_patch = static_cast<AudioOut2PortHandle>(-1);
+AudioOut2ContextHandle soundCtx_nid_no_patch = static_cast<AudioOut2ContextHandle>(-1);
+void* soundCtxMem_nid_no_patch = nullptr;
+std::uint8_t soundResample_nid_no_patch = 0x02;
+std::map<std::string, SoundWaveEntry> soundRegistry_nid_no_patch;
+bool soundRun_nid_no_patch = false;
+Pthread soundThread_nid_no_patch = nullptr;
+SoundPlayerState soundPlayer_nid_no_patch{};
+
+bool SoundStagePath_nid_no_patch(std::string& staged, const char* guest) {
+    staged.clear();
+    if (guest == nullptr) return false;
+    for (std::size_t i = 0; i < 0x1000; ++i) {
+        char c = 0;
+        if (!GuestCopyIn_nid_no_patch(&c, guest + i, 1)) return false;
+        if (c == '\0') return true;
+        staged.push_back(c);
+    }
+    return false;
+}
+
+std::int16_t SoundSaturate_nid_no_patch(std::int32_t sum) {
+    if (sum > 0x7FFF) return 0x7FFF;
+    if (sum < -0x8000) return static_cast<std::int16_t>(0x8000);
+    return static_cast<std::int16_t>(sum);
+}
+
+int SoundReadWholeFile_nid_no_patch(const char* path, void** outBuf, std::uint64_t* outSize) {
+    const int fd = sceKernelOpen(path, SCE_KERNEL_O_RDONLY, 0);
+    if (fd < 0) return fd;
+    FileStat sb{};
+    const int sized = sceKernelFstat(fd, &sb);
+    if (sized < 0) {
+        sceKernelClose(fd);
+        return sized;
+    }
+    void* const buf = std::malloc(static_cast<std::size_t>(sb.st_size));
+    if (buf == nullptr) {
+        sceKernelClose(fd);
+        return -2;
+    }
+    const std::int32_t got = static_cast<std::int32_t>(sceKernelRead(fd, buf, static_cast<std::size_t>(sb.st_size)));
+    sceKernelClose(fd);
+    if (got < 0) {
+        std::free(buf);
+        return got;
+    }
+    *outBuf = buf;
+    *outSize = static_cast<std::uint64_t>(sb.st_size);
+    return 0;
+}
+
+int SoundIsDirectory_nid_no_patch(const char* path) {
+    if (path == nullptr) return -1;
+    FileStat sb{};
+    if (stat_nid_postfix(path, &sb) != 0) return 0;
+    return ((sb.st_mode & 0xF000u) == 0x4000u) ? 1 : 0;
+}
+
+int SoundEnumerate_nid_no_patch(const char* path, std::vector<std::string>& out) {
+    const int fd = sceKernelOpen(path, SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+    if (fd < 0) return fd;
+    FileStat sb{};
+    const int sized = sceKernelFstat(fd, &sb);
+    if (sized < 0) {
+        sceKernelClose(fd);
+        return sized;
+    }
+    const std::uint64_t bounded = static_cast<std::uint64_t>(sb.st_size) < 0x10000u ? static_cast<std::uint64_t>(sb.st_size) : 0x10000u;
+    const std::uint64_t block = sb.st_blksize;
+    std::uint64_t bufSize = ((block + bounded - 1) / block) * block;
+    if (bufSize == 0) bufSize = block;
+    char* const buf = static_cast<char*>(std::malloc(static_cast<std::size_t>(bufSize)));
+    if (buf == nullptr) {
+        sceKernelClose(fd);
+        return -2;
+    }
+    const int got = sceKernelGetdents(fd, buf, static_cast<int>(bufSize));
+    if (got < 0) {
+        std::free(buf);
+        sceKernelClose(fd);
+        return got;
+    }
+    std::uint32_t offset = 0;
+    while (offset < static_cast<std::uint32_t>(got)) {
+        const char* const entry = buf + offset;
+        std::uint32_t number = 0;
+        std::uint16_t reclen = 0;
+        std::memcpy(&number, entry, sizeof(number));
+        std::memcpy(&reclen, entry + 4, sizeof(reclen));
+        if (number != 0 && entry[6] == 8) {
+            std::string full = path;
+            if (!full.empty() && full.back() != '/') full += '/';
+            full += entry + 8;
+            out.push_back(full);
+        }
+        offset += reclen;
+    }
+    std::free(buf);
+    sceKernelClose(fd);
+    return 0;
+}
+
+int SoundFormat_nid_no_patch(const SoundWaveEntry* entry) {
+    const std::uint32_t type = entry->info.format.waveform_type;
+    const std::uint32_t channels = entry->info.format.num_channels;
+    if (type == 0x18) {
+        if (channels == 1) return 0x100;
+        if (channels == 8) return 0x880;
+        if (channels == 2) return 0x200;
+        return -1;
+    }
+    if (type == 0x12) {
+        if (channels == 1) return 0x101;
+        if (channels == 8) return 0x881;
+        if (channels == 2) return 0x201;
+        return -1;
+    }
+    return 0;
+}
+
+int SoundTruncate_nid_no_patch(float value) {
+    if (!(value > -2147483649.0f) || !(value < 2147483648.0f)) return INT32_MIN;
+    return static_cast<int>(value);
+}
+
+int SoundShapePcm_nid_no_patch(SoundWaveEntry* entry, int mode) {
+    const void* samples = entry->samples;
+    if (samples == nullptr) return 0;
+    const std::uint32_t channels = entry->info.format.num_channels;
+    if (channels == 0) return 0;
+    if (mode != 2) return 0;
+    if (entry->unitByte / channels != 2) return 0;
+    if (channels - 1u > 7u) return 0;
+    if (channels == 2) return 1;
+    if (channels != 1 && channels != 6 && channels != 8) return 0;
+    const std::uint32_t count = entry->info.num_samples;
+    const std::uint64_t bytes = static_cast<std::uint64_t>(count) * 4u;
+    void* const fresh = std::malloc(static_cast<std::size_t>(bytes));
+    if (fresh == nullptr) return 0;
+    const auto* in = static_cast<const std::int16_t*>(samples);
+    auto* out = static_cast<std::int16_t*>(fresh);
+    if (channels == 1) {
+        const std::uintptr_t srcBegin = reinterpret_cast<std::uintptr_t>(in);
+        const std::uintptr_t dstBegin = reinterpret_cast<std::uintptr_t>(out);
+        bool overlap = false;
+        if (count > 3) {
+            const std::uintptr_t srcEnd = srcBegin + static_cast<std::uintptr_t>(count) * 2u;
+            const std::uintptr_t dstEnd = dstBegin + static_cast<std::uintptr_t>(count) * 4u;
+            overlap = dstBegin < srcEnd && srcBegin < dstEnd;
+        }
+        if (overlap) {
+            std::vector<std::int16_t> staged(in, in + count);
+            for (std::uint32_t i = 0; i < count; ++i) {
+                out[i * 2] = staged[i];
+                out[i * 2 + 1] = staged[i];
+            }
+        } else {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                out[i * 2] = in[i];
+                out[i * 2 + 1] = in[i];
+            }
+        }
+    } else {
+        std::uint32_t mixBits = 0x3F34FDF4u;
+        float mix = 0.0f;
+        std::memcpy(&mix, &mixBits, sizeof(mix));
+        const std::uint32_t stride = channels == 6 ? 6u : 8u;
+        const std::uint32_t rear = channels == 6 ? 4u : 6u;
+        for (std::uint32_t i = 0; i < count; ++i) {
+            const std::int16_t* frame = in + i * stride;
+            const float left =
+                (static_cast<float>(frame[0]) + static_cast<float>(frame[2]) * mix) + static_cast<float>(frame[rear]) * mix;
+            const float right =
+                (static_cast<float>(frame[1]) + static_cast<float>(frame[2]) * mix) + static_cast<float>(frame[rear + 1]) * mix;
+            out[i * 2] = SoundSaturate_nid_no_patch(SoundTruncate_nid_no_patch(left));
+            out[i * 2 + 1] = SoundSaturate_nid_no_patch(SoundTruncate_nid_no_patch(right));
+        }
+    }
+    std::free(entry->image);
+    entry->image = fresh;
+    entry->imageSize = bytes;
+    entry->samples = fresh;
+    entry->dataSize = bytes;
+    entry->info.format.num_channels = 2;
+    return 1;
+}
+
+int SoundProduce_nid_no_patch(SoundPlayerState* player, const std::int16_t* src, std::uint32_t count) {
+    std::uint32_t done = 0;
+    if (src == nullptr || player->buffer == nullptr || count == 0) return 0;
+    for (;;) {
+        const std::uint32_t size = player->capacity;
+        const std::uint32_t read = player->readPos;
+        const std::uint32_t write = player->writePos;
+        const std::int32_t space = static_cast<std::int32_t>(~write + read + size) % static_cast<std::int32_t>(size);
+        if (space <= 0) {
+            scePthreadRwlockUnlock(&player->lock);
+            sceKernelUsleep_nid_postfix(0x2710);
+            scePthreadRwlockWrlock(&player->lock);
+            continue;
+        }
+        std::uint32_t span = count - done;
+        if (span > static_cast<std::uint32_t>(space)) span = static_cast<std::uint32_t>(space);
+        std::uint32_t head = size - write;
+        if (span < head) head = span;
+        if (head != 0) std::memmove(player->buffer + write, src + done, head * sizeof(std::int16_t));
+        player->writePos = write + head;
+        const std::uint32_t tail = span - head;
+        if (tail != 0) {
+            std::memmove(player->buffer, src + done + head, tail * sizeof(std::int16_t));
+            player->writePos = tail;
+        }
+        done += span;
+        if (done >= count) return static_cast<int>(done);
+    }
+}
+
+int SoundMix_nid_no_patch(SoundPlayerState* player, const std::int16_t* src, std::uint32_t count) {
+    if (src == nullptr) return 0;
+    scePthreadRwlockWrlock(&player->lock);
+    std::int16_t* const buffer = player->buffer;
+    if (buffer == nullptr) {
+        scePthreadRwlockUnlock(&player->lock);
+        return 0;
+    }
+    const std::int32_t size = static_cast<std::int32_t>(player->capacity);
+    const std::int32_t read = static_cast<std::int32_t>(player->readPos);
+    const std::uint32_t write = player->writePos;
+    std::int32_t chunk = static_cast<std::int32_t>(write + static_cast<std::uint32_t>(size) - static_cast<std::uint32_t>(read)) % size;
+    if (chunk > static_cast<std::int32_t>(count)) chunk = static_cast<std::int32_t>(count);
+    std::int32_t first = static_cast<std::int32_t>(static_cast<std::uint32_t>(size) - static_cast<std::uint32_t>(read));
+    if (chunk < first) first = chunk;
+    if (chunk != 0) {
+        const std::int16_t* mixed = src;
+        if (first > 0) {
+            for (std::int32_t i = 0; i < first; ++i) buffer[read + i] = SoundSaturate_nid_no_patch(buffer[read + i] + mixed[i]);
+            mixed += first;
+        }
+        const std::int32_t rest = chunk - first;
+        if (rest > 0) {
+            for (std::int32_t i = 0; i < rest; ++i) buffer[i] = SoundSaturate_nid_no_patch(buffer[i] + mixed[i]);
+            mixed += rest;
+        }
+        const std::int32_t tail = static_cast<std::int32_t>(count) - chunk;
+        if (tail > 0) SoundProduce_nid_no_patch(player, mixed, static_cast<std::uint32_t>(tail));
+    } else if (count != 0) {
+        SoundProduce_nid_no_patch(player, src, count);
+    }
+    scePthreadRwlockUnlock(&player->lock);
+    return static_cast<int>(count);
+}
+
+void* APS5_VABI SoundThreadEntry_nid_no_patch(void* arg) {
+    std::int16_t local[0x800];
+    for (;;) {
+        if (soundRegistry_nid_no_patch.empty()) return arg;
+        std::uint32_t channels = soundRegistry_nid_no_patch.begin()->second.info.format.num_channels;
+        if (channels == 0) channels = 1;
+        if (channels > 8) return arg;
+        if (!soundRun_nid_no_patch) {
+            scePthreadExit(nullptr);
+            return arg;
+        }
+        const std::uint32_t frames = channels << 8;
+        std::memset(local, 0, sizeof(local));
+        SoundPlayerState* const player = &soundPlayer_nid_no_patch;
+        scePthreadRwlockRdlock(&player->lock);
+        bool ready = player->buffer != nullptr;
+        std::uint32_t size = 0;
+        std::uint32_t write = 0;
+        std::uint32_t read = 0;
+        std::uint32_t take = 0;
+        if (ready) {
+            size = player->capacity;
+            write = player->writePos;
+            read = player->readPos;
+            const std::int32_t avail = static_cast<std::int32_t>(write + size - read) % static_cast<std::int32_t>(size);
+            scePthreadRwlockUnlock(&player->lock);
+            if (avail <= 0) {
+                ready = false;
+            } else {
+                scePthreadRwlockRdlock(&player->lock);
+                take = static_cast<std::uint32_t>(avail);
+                if (take > frames) take = frames;
+                if (player->buffer == nullptr) {
+                    scePthreadRwlockUnlock(&player->lock);
+                    ready = false;
+                } else {
+                    size = player->capacity;
+                    write = player->writePos;
+                    read = player->readPos;
+                    const std::int32_t again = static_cast<std::int32_t>(write + size - read) % static_cast<std::int32_t>(size);
+                    if (again < static_cast<std::int32_t>(take)) {
+                        scePthreadRwlockUnlock(&player->lock);
+                        ready = false;
+                    }
+                }
+            }
+        } else {
+            scePthreadRwlockUnlock(&player->lock);
+        }
+        if (ready) {
+            std::uint32_t head = size - read;
+            if (take < head) head = take;
+            if (head > 0) {
+                std::memmove(local, player->buffer + read, head * sizeof(std::int16_t));
+                player->readPos = read + head;
+            }
+            const std::uint32_t tail = take - head;
+            if (static_cast<std::int32_t>(tail) > 0) {
+                std::memmove(local + head, player->buffer, tail * sizeof(std::int16_t));
+                player->readPos = tail;
+            }
+            scePthreadRwlockUnlock(&player->lock);
+        }
+        sceAudioOut2ContextAdvance(soundCtx_nid_no_patch);
+        sceAudioOut2ContextPush(soundCtx_nid_no_patch, 1);
+        if (soundRun_nid_no_patch) continue;
+        scePthreadExit(nullptr);
+        return arg;
+    }
+}
+
+void SoundCleanupAll_nid_no_patch() {
+    for (const auto& entry : soundRegistry_nid_no_patch) std::free(entry.second.image);
+    soundRegistry_nid_no_patch.clear();
+    if (soundPort_nid_no_patch != static_cast<AudioOut2PortHandle>(-1)) {
+        sceAudioOut2PortDestroy(soundPort_nid_no_patch);
+        soundPort_nid_no_patch = static_cast<AudioOut2PortHandle>(-1);
+    }
+    if (soundUser_nid_no_patch != static_cast<AudioOut2UserHandle>(-1)) {
+        sceAudioOut2UserDestroy(soundUser_nid_no_patch);
+        soundUser_nid_no_patch = static_cast<AudioOut2UserHandle>(-1);
+    }
+    if (soundCtx_nid_no_patch != static_cast<AudioOut2ContextHandle>(-1)) {
+        sceAudioOut2ContextDestroy(soundCtx_nid_no_patch);
+        soundCtx_nid_no_patch = static_cast<AudioOut2ContextHandle>(-1);
+    }
+    if (soundCtxMem_nid_no_patch != nullptr) {
+        std::free(soundCtxMem_nid_no_patch);
+        soundCtxMem_nid_no_patch = nullptr;
+    }
+    SoundPlayerState* const player = &soundPlayer_nid_no_patch;
+    scePthreadRwlockWrlock(&player->lock);
+    delete[] player->buffer;
+    player->buffer = nullptr;
+    player->capacity = 0;
+    player->readPos = 0;
+    player->writePos = 0;
+    scePthreadRwlockUnlock(&player->lock);
+    soundRun_nid_no_patch = false;
+}
+
+int SoundLoadSingle_nid_no_patch(const char* path) {
+    if (path == nullptr) return -1;
+    const std::string key = path;
+    if (soundRegistry_nid_no_patch.find(key) != soundRegistry_nid_no_patch.end()) return 0;
+    void* image = nullptr;
+    std::uint64_t imageSize = 0;
+    const int read = SoundReadWholeFile_nid_no_patch(path, &image, &imageSize);
+    if (read < 0) {
+        std::free(image);
+        return read;
+    }
+    Ngs2WaveformInfo info{};
+    const int parsed = sceNgs2ParseWaveformData(image, static_cast<std::size_t>(imageSize), &info);
+    if (parsed < 0) {
+        std::free(image);
+        return parsed;
+    }
+    if (info.num_samples == 0 || info.format.num_channels == 0) {
+        std::free(image);
+        return SCE_NGS2_ERROR_INVALID_WAVEFORM_DATA;
+    }
+    const std::uint32_t unit =
+        static_cast<std::uint32_t>(info.data_size) / info.num_samples;
+    soundResample_nid_no_patch = static_cast<std::uint8_t>(unit / info.format.num_channels);
+    SoundWaveEntry entry{};
+    entry.image = image;
+    entry.imageSize = imageSize;
+    entry.samples = static_cast<std::uint8_t*>(image) + info.data_offset;
+    entry.dataSize = imageSize - info.data_offset;
+    entry.unitByte = static_cast<std::uint8_t>(unit);
+    entry.info = info;
+    SoundShapePcm_nid_no_patch(&entry, 2);
+    soundRegistry_nid_no_patch.emplace(key, entry);
+    if (!soundRun_nid_no_patch) {
+        AudioOut2PortParam portParam{};
+        portParam.port_type = 0;
+        portParam.data_format = static_cast<std::uint32_t>(SoundFormat_nid_no_patch(&entry));
+        portParam.sampling_freq = 0xBB80;
+        portParam.flags = 0;
+        portParam.user_handle = soundUser_nid_no_patch;
+        const int ported = sceAudioOut2PortCreate(soundCtx_nid_no_patch, &portParam, &soundPort_nid_no_patch);
+        if (ported < 0) return ported;
+        PthreadAttr attr = nullptr;
+        scePthreadAttrInit(&attr);
+        scePthreadAttrSetstacksize(&attr, 0x20000);
+        scePthreadAttrSetinheritsched(&attr, 0);
+        const KernelSchedParam sched{0x100};
+        scePthreadAttrSetschedparam(&attr, &sched);
+        soundRun_nid_no_patch = true;
+        const int started = scePthreadCreate(&soundThread_nid_no_patch, &attr, SoundThreadEntry_nid_no_patch, nullptr, "WAL-SoundEffects");
+        if (started < 0) {
+            soundRun_nid_no_patch = false;
+            return started;
+        }
+        return started;
+    }
+    return 0;
+}
+
+}
+
 int APS5_VABI SoundInitialize() {
-    NotImplemented_nid_no_patch(__func__);
+    if (soundInit_nid_no_patch) return 0;
+    int status = sceSysmoduleLoadModuleInternal(0x80000001);
+    if (status != 0) return status;
+    status = sceSysmoduleLoadModule(0x0B);
+    if (status != 0) return status;
+    status = sceAudioOut2Initialize();
+    if (status < 0 && status != static_cast<int>(0x80268004)) return status;
+    AudioOut2ContextParam params{};
+    sceAudioOut2ContextResetParam(&params);
+    params.max_ports = 8;
+    params.queue_depth = 1;
+    params.num_grains = 256;
+    params.flags = 1;
+    std::size_t memSize = 0;
+    status = sceAudioOut2ContextQueryMemory(&params, &memSize);
+    if (status < 0) {
+        SoundCleanupAll_nid_no_patch();
+        return 0;
+    }
+    soundCtxMem_nid_no_patch = std::malloc(memSize);
+    if (soundCtxMem_nid_no_patch == nullptr) {
+        SoundCleanupAll_nid_no_patch();
+        return 0;
+    }
+    status = sceAudioOut2ContextCreate(&params, soundCtxMem_nid_no_patch, memSize, &soundCtx_nid_no_patch);
+    if (status < 0) {
+        SoundCleanupAll_nid_no_patch();
+        return status;
+    }
+    status = sceAudioOut2UserCreate(0xFF, &soundUser_nid_no_patch);
+    if (status < 0) {
+        SoundCleanupAll_nid_no_patch();
+        return status;
+    }
+    SoundPlayerState* const player = &soundPlayer_nid_no_patch;
+    if (player->lock == nullptr) scePthreadRwlockInit(&player->lock, nullptr, nullptr);
+    scePthreadRwlockWrlock(&player->lock);
+    delete[] player->buffer;
+    player->buffer = nullptr;
+    const std::uint32_t samples = 0x200000u / soundResample_nid_no_patch;
+    player->buffer = new std::int16_t[samples * 2];
+    player->capacity = samples;
+    scePthreadRwlockUnlock(&player->lock);
+    soundInit_nid_no_patch = true;
+    return 0;
 }
 
 int APS5_VABI SoundLoad(const char* path) {
-    (void)path;
-    NotImplemented_nid_no_patch(__func__);
+    std::string staged;
+    if (!SoundStagePath_nid_no_patch(staged, path)) return -1;
+    if (!soundInit_nid_no_patch) {
+        const int inited = SoundInitialize();
+        if (inited != 0) return inited;
+    }
+    if (SoundIsDirectory_nid_no_patch(staged.c_str()) == 0) return SoundLoadSingle_nid_no_patch(staged.c_str());
+    std::vector<std::string> entries;
+    const int listed = SoundEnumerate_nid_no_patch(staged.c_str(), entries);
+    if (listed < 0) return listed;
+    int loaded = 0;
+    for (const auto& entry : entries) {
+        if (SoundLoadSingle_nid_no_patch(entry.c_str()) == 0) ++loaded;
+    }
+    return loaded == 0 ? -4 : 0;
 }
 
 int APS5_VABI SoundPlay(const char* path) {
-    (void)path;
-    NotImplemented_nid_no_patch(__func__);
+    std::string staged;
+    if (!SoundStagePath_nid_no_patch(staged, path)) return -1;
+    const auto found = soundRegistry_nid_no_patch.find(staged);
+    if (found == soundRegistry_nid_no_patch.end()) return -3;
+    const SoundWaveEntry& entry = found->second;
+    SoundMix_nid_no_patch(&soundPlayer_nid_no_patch, static_cast<const std::int16_t*>(entry.samples), entry.info.format.num_channels * entry.info.num_samples);
+    return 0;
 }
 
 void APS5_VABI SoundTerminate() {
-    NotImplemented_nid_no_patch(__func__);
+    soundRun_nid_no_patch = false;
+    scePthreadJoin(soundThread_nid_no_patch, nullptr);
+    SoundCleanupAll_nid_no_patch();
+    sceSysmoduleUnloadModule(0x0B);
+    sceSysmoduleUnloadModuleInternal(0x80000001);
+    soundInit_nid_no_patch = false;
 }
 
 int APS5_VABI SpeechCancel() {

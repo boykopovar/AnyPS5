@@ -40,10 +40,139 @@
 - [NpWebInitialize, NpWebTerminate, NpWebCreateRequest, NpWebSendRequest](../../../core/libs/prx/libReactNative.Modules.Vsh.WebAppLauncher/Export.cpp) (libReactNative.Modules.Vsh.WebAppLauncher) - replicate the 3.20 sprx net stack: pool `WebAppLauncher` `0x4000`, SSL `0x60000`, HTTP/2 `0x80000` flag 1, HTTP `0x80000`, no unwind on failure; `IntInitialize` with pool size 0 as `SceWebAppLauncher`; lazy user fetch shared with the account wrappers; terminate tears down user, library, asm, HTTP/2, HTTP, SSL, pool in order, always 0. `CreateRequest` builds a `{length, pointer}` blob; `SendRequest` uses a zeroed `0x400` error buffer and always writes back `http_status`. Asm create/delete go through the evidenced NpManager signatures; the slot stays `-1` on host until the Asm backend exists. Guest out-pointers are best-effort on host. Closes when: measured on a console.
 - [CheckSystemEvents, IsDebuggingSupported](../../../core/libs/prx/libReactNative.Modules.Vsh.WebAppLauncher/Export.cpp) (libReactNative.Modules.Vsh.WebAppLauncher) - replicate the 3.20 sprx: `CheckSystemEvents` takes no arguments and returns nothing; it drains `sceSystemServiceReceiveEvent` while `event_num > 0`, dispatching `AppResume` (`0x10000000`) and `AppLaunch` (`0x10000007`, data at event + 8) to the registered callback, then edge-triggered `SystemUI` / `Background` / `Foreground` notifications with per-flag notified bytes; a null callback still advances the edge state. `IsDebuggingSupported` returns whether dipsw index 6 or 7 is nonzero via `/dev/dipsw` ioctls `0x40048806`/`0x40048807`, fail-open to 1 with the sprx log format. Host status/event structs are zero-initialized rather than left uninitialized as on failure paths in the sprx. Closes when: measured on a console.
 - [GetVideoOutputStatus, GetVideoOutputStatusInt](../../../core/libs/prx/libReactNative.Modules.Vsh.WebAppLauncher/Export.cpp) (libReactNative.Modules.Vsh.WebAppLauncher) - signatures take five out-pointers (four `int32_t`, one `uint64_t`) and return `int`, read from the 3.20 sprx register use; bodies still throw: the non-`Int` variant opens `sceVideoOutOpen(255, 0, 0, NULL)` with cached-handle reuse on `RESOURCE_BUSY`, gates on a port-active helper and closes the handle on teardown, but both variants call three libSceVideoOut exports whose NIDs are unnamed in every database (`d7eh3psk1J8`, `v9gmbZSAovI`, `ys239q8VgXY`, present in-tree only as `libSceVideoOutUnknown_*` throwing stubs). Closes when: the three NIDs are named and measured on a console.
-- [SoundInitialize, SoundLoad, SoundPlay, SoundTerminate](../../../core/libs/prx/libReactNative.Modules.Vsh.WebAppLauncher/Export.cpp) (libReactNative.Modules.Vsh.WebAppLauncher) - signatures take no arguments except `SoundLoad`/`SoundPlay`, which take a path (`strlen`-checked, null returns -1), read from the 3.20 sprx register use; bodies still throw. The sprx runs an AudioOut2 + NGS2-waveform sound engine (sysmodules `0x80000001`/`0xb`, 8-port context, `0xff` user, `0x200000`-byte s16 ring, `WAL-SoundEffects` mixer thread, registry map with miss returning -3), but the PCM post-process, port-format mapping inputs and mixer iteration details are unverified from disassembly alone. Closes when: the engine is measured on a console.
+- [SoundInitialize, SoundLoad, SoundPlay, SoundTerminate](../../../core/libs/prx/libReactNative.Modules.Vsh.WebAppLauncher/Export.cpp) (libReactNative.Modules.Vsh.WebAppLauncher) - replicate the 3.20 sprx sound engine: sysmodules `0x80000001` internal + `0xb`, AudioOut2 init tolerating `0x80268004`, context `{8, 0, 0, 1, 256, 1}` (QueryMemory failure returns 0 without setting init), 0x200000-byte s16 ring, registry map (miss -3), dir scan (-4 when nothing loads), format map and port `{type 0, 48000 Hz, user, mapped format}`, `WAL-SoundEffects` mixer thread, terminate with no init check. The PCM transform replicates the `0x81c4` jump table (1ch duplicate with overlap guard, 2ch no-op, 6/8ch downmix with `0x3F34FDF4` coefficient and sprx-identical saturation; old image freed, buffer installed). The PortSetAttributes call is omitted (its `0x81a0` value bytes are unread). Host guards: bad paths return -1, a zero-size directory enumerates one block. Closes when: measured on a console.
 
 # libSceNpManager
 
 ## add Unknown function info
 
 - [sceNpAsmClientCreateResourceContext, sceNpAsmClientDeleteResourceContext](../../../core/libs/prx/libSceNpManager/Export.cpp) (libSceNpManager) - signatures read from the 3.20 libReactNative.Modules.Vsh.WebAppLauncher.sprx call sites: create takes `(params, outCtxId, mallocFn)` where params is `{httpCtxId, malloc, realloc, free, reserved}` (40 bytes), delete takes the context id by value; the third create argument duplicates the struct's malloc entry, its role beyond that is unverified. Bodies are unchanged (NOT_INITIALIZED without an initialized client, otherwise throw); the resource-context backend itself is unimplemented. Closes when: the ASM create/delete exchange is measured on a console.
+
+# libAacs
+
+## remove +0gHTNd4xs4
+## remove +3dyyKZMTyw
+## remove -lknLNU2NAU
+## remove 12CP5PHvlgs
+## remove 1CNq2v6hoig
+## remove 1aMnfYcnn1I
+## remove 1bzdduTshZ4
+## remove 23BaEjHuFUA
+## remove 3LFB-Ey4DUk
+## remove 3OYBQUy9yVI
+## remove 3ZqZuNL3qrM
+## remove 4zU8rDPa4r4
+## remove 54hkTYBIxqs
+## remove 6KcHbwBESLA
+## remove 6T773MR5QPI
+## remove 6XcWJGADJeU
+## remove 753FlqNkJlM
+## remove 7KCIejRxaB0
+## remove 7TaiaYkvLFo
+## remove AVRC3P8reF0
+## remove B10mYlgLwMM
+## remove BFdZY3ocsJo
+## remove BO+NBS2KrZc
+## remove CJOLmTNwg6g
+## remove DWJK8GjbNHo
+## remove DdD8hWNsUSc
+## remove ESDneLy+ExU
+## remove ETDNd-CDbkc
+## remove FHWdAzU-rRI
+## remove G4zfSFYC1f8
+## remove GWA91aXeU1Y
+## remove GXLnqJJ85dM
+## remove HmdBrUh2Xz4
+## remove HuTXuHqMrVE
+## remove Iofb1lKwTNA
+## remove JXvlGrRcNlg
+## remove KG5C7s3p+mM
+## remove KLxEGrIPbbo
+## remove MCPkB4DYvAM
+## remove NOWYNS5AnRg
+## remove NSph9LkyLmI
+## remove OI1om0rmEYk
+## remove OiQkT8AUD5k
+## remove Ozlqilsf3Tw
+## remove PUDoXp1l-Po
+## remove Q3vOGHtSk9Y
+## remove RkkCme3dsyo
+## remove SJ9GmthhZDk
+## remove TK5prfVU4b0
+## remove TuTNDTTOXHo
+## remove V1THGaJc23o
+## remove XUL7r8v2Q3Y
+## remove Xokc3inTVbM
+## remove YDl9jLvW+SM
+## remove Yqt0NzhE-eU
+## remove ZCRVIAxld6o
+## remove ZEdbi75pkX0
+## remove ZUEIg4QZJ+k
+## remove a3D2-Eh-DW8
+## remove bHqBriHrgXA
+## remove c04ksdAcncM
+## remove c5xyR+kt8mo
+## remove cnGJD38STwQ
+## remove dSZ7mcs3MNk
+## remove e-yS+nlBtlE
+## remove e0UQuzSUkI8
+## remove eRXHQokealY
+## remove flzhCbf4xnw
+## remove gAV79zVGfzI
+## remove gPhz2sY+lHM
+## remove hct40EnKHyM
+## remove i0ZMaUuKzkE
+## remove igIuBDqdlZo
+## remove j0quzCtmBr4
+## remove jdd4KuD7bOg
+## remove jpKit8Qv76g
+## remove kDxzgCcMty0
+## remove kX1hCR9FDo0
+## remove kYQis7lBy+U
+## remove lq8QnjYyTGQ
+## remove mExJcLz6QWE
+## remove mR3leJVBYbw
+## remove mnf5OTi-urc
+## remove moU18PvmqEU
+## remove n8SlmGnoGtI
+## remove oJobSSDssQw
+## remove ptrqNcGG0eM
+## remove qKmr8FI7Too
+## remove qPi2nzCUYiQ
+## remove rMR6nG8LdyQ
+## remove raaoezfuSqY
+## remove sjNkMwi80Os
+## remove sv8IiSJQ0Mo
+## remove tPYLJSOXQ8k
+## remove uG7mSoxfjL0
+## remove uvJDUwXFtw0
+## remove uvLxjEqwYKk
+## remove vM2spx6P6RU
+## remove vcFZSn+m4-o
+## remove y5OsRUqNoX4
+## remove yFNWXXeNxF0
+## remove yUEiOjyQK2w
+## remove yZjYlfcfEFE
+## remove yaNpz6jnOzE
+## remove yrqEHk366AM
+## remove z0b7NKDfWpo
+
+## change [Callable exports]
+
+- [Callable exports](../../../core/libs/prx/libAacs/Export.cpp) - 104 entries now follow the 3.20 sprx (libAacs.sprx, firmware 3.20): the 13 named AACS calls, the module lifecycle, both singletons, the CAacsAuthMgr/CAacsLoadMgr special members and 81 anonymous NIDs. Argument validation, state flags, mutexes, shared-memory registration and command blocks match the disassembly; secure-world calls dispatch through the AnyPS5 TEEC imports. The remaining 160 callable entries still throw through `NotImplemented_nid_no_patch`. Data exports still need layout analysis.
+
+## add Callable exports
+
+- [AacsDecrypt, AacsBusDecrypt, AacsSelectKeyFrom, AacsPermissionSet, AacsPermissionCheck, AacsPermissionGetNonce](../../../core/libs/prx/libAacs/Export.cpp) (libAacs) - guest buffers are staged through `GuestCopyIn`/`GuestCopyOut`, returning -1 on an unreadable or unwritable pointer where the sprx faults; console behavior there is unmeasured. Closes when: measured on a console.
+- [TA-bound commands](../../../core/libs/prx/libAacs/Export.cpp) (libAacs) - `TEEC_InitializeContext`, `TEEC_OpenSession`, `TEEC_RegisterSharedMemory`, `TEEC_InvokeCommand`, `TEEC_CloseSession` and `TEEC_FinalizeContext` still throw, so every command that reaches the secure trusted application throws at that boundary; the TA UUID `ffe4029e-89e4-5445-9e95-56659b8f55fa`, the `/dev/idata` ioctl `0xC0205364` path and the big-endian field packing for 1, 2 and 4 byte fields were read from the 3.20 sprx. Wider packings and the TA command semantics are unverified. Closes when: measured on a console.
+- [Unresolved data exports](../../../core/libs/prx/libAacs/Export.cpp) (libAacs) - the 8 data NIDs stay undeclared: 7 vtable tables (2, 2, 46, 46, 90, 90 and 91 entries at file offsets `0x18000`, `0x18300`, `0x18180`, `0x188c0`, `0x185e0` and `0x18a40` plus prefix), one 4 byte constant `0x04000020` and one 8192 byte buffer. No title import of them is established; host-side equivalents stay internal. Closes when: a title import or ownership analysis settles them.
+
+# libSceTEEClient
+
+## change [libSceTEEClient pending exports]
+
+- [libSceTEEClient pending exports](../../../core/libs/prx/libSceTEEClient/Export.cpp) - 10 named callable exports are listed in the [PS5 3.20 export table](https://github.com/DNNDHH/PS5-3.20_Libs/blob/b2a77c09cd71c01f34c790cfbe98c751a13262ad/libSceTEEClient.c) and were cross-checked against the same module in PS5 firmware 13.60. Four now carry their GlobalPlatform TEE Client API signatures, argument counts verified against the call sites in libAacs.sprx firmware 3.20 (`TEEC_CloseSession`, `TEEC_InvokeCommand`, `TEEC_OpenSession`, `TEEC_ReleaseSharedMemory`); the other six keep the no-parameter convention and all still throw through `NotImplemented_nid_no_patch`.
+
+## add Unknown function info
+
+- [libSceTEEClient TEEC context and memory calls](../../../core/libs/prx/libSceTEEClient/include/InventoryExports.hpp) (libSceTEEClient) - `d-OLk3nvFIA` takes `(name, context)`, `Xn5kfzvPht4` takes `(context, sharedMemory)` and `VaBqpbmaWpc` takes `(context)`, matching the `TEEC_InitializeContext`, `TEEC_RegisterSharedMemory` and `TEEC_FinalizeContext` call shapes in libAacs.sprx firmware 3.20 (context setup before `TEEC_OpenSession`, per-buffer registration, single teardown); the NIDs are absent from the public database so the GP names stay unattributed and every call still throws. Closes when: the NIDs resolve in a symbol source or the calls are measured on a console.

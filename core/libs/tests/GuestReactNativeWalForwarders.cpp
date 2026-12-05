@@ -3,6 +3,10 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <vector>
 #include "ProcessParametersFixture.hpp"
 
 namespace {
@@ -83,6 +87,107 @@ void NpWebCycle() {
     Require(status == 0);
 }
 
+void SoundEngine() {
+    Require(SoundLoad(nullptr) == -1);
+    Require(SoundPlay(nullptr) == -1);
+    const auto root = std::filesystem::temp_directory_path() / "anyps5_wal_sound";
+    std::filesystem::remove_all(root);
+    Require(std::filesystem::create_directories(root));
+    const auto missing = (root / "missing.wav").string();
+    const auto wave = (root / "sfx.wav").string();
+    const auto emptyDir = (root / "empty").string();
+    const auto fileDir = (root / "files").string();
+    Require(std::filesystem::create_directories(emptyDir));
+    Require(std::filesystem::create_directories(fileDir));
+    {
+        std::ofstream junk(fileDir + "/notes.txt", std::ios::binary);
+        Require(static_cast<bool>(junk));
+        junk << "not a waveform";
+    }
+    Require(SoundPlay(missing.c_str()) == -3);
+    Require(SoundLoad(missing.c_str()) < 0);
+    const auto mono = (root / "mono.wav").string();
+    const auto surround = (root / "surround.wav").string();
+    const auto putWave = [&](const std::string& path, std::uint32_t tag, std::uint32_t channels, std::uint32_t bits,
+                             const std::vector<std::int16_t>& frames) {
+        std::vector<std::uint8_t> out;
+        const auto o16 = [&](std::uint32_t value) {
+            out.push_back(static_cast<std::uint8_t>(value));
+            out.push_back(static_cast<std::uint8_t>(value >> 8));
+        };
+        const auto o32 = [&](std::uint32_t value) {
+            o16(value & 0xFFFFu);
+            o16(value >> 16);
+        };
+        const auto oTag = [&](const char* tag) { out.insert(out.end(), tag, tag + 4); };
+        oTag("RIFF");
+        o32(20 + 16 + static_cast<std::uint32_t>(frames.size() * 2u));
+        oTag("WAVE");
+        oTag("fmt ");
+        o32(16);
+        o16(tag);
+        o16(channels);
+        o32(48000);
+        o32(48000 * channels * bits / 8u);
+        o16(static_cast<std::uint32_t>(channels * bits / 8u));
+        o16(bits);
+        oTag("data");
+        o32(static_cast<std::uint32_t>(frames.size() * 2u));
+        for (const auto sample : frames) o16(static_cast<std::uint16_t>(sample));
+        std::ofstream file(path, std::ios::binary);
+        Require(static_cast<bool>(file));
+        file.write(reinterpret_cast<const char*>(out.data()), static_cast<std::streamsize>(out.size()));
+    };
+    std::vector<std::uint8_t> bytes;
+    const auto put16 = [&](std::uint32_t value) {
+        bytes.push_back(static_cast<std::uint8_t>(value));
+        bytes.push_back(static_cast<std::uint8_t>(value >> 8));
+    };
+    const auto put32 = [&](std::uint32_t value) {
+        put16(value & 0xFFFFu);
+        put16(value >> 16);
+    };
+    const auto putTag = [&](const char* tag) { bytes.insert(bytes.end(), tag, tag + 4); };
+    putTag("RIFF");
+    put32(20 + 16 + 800);
+    putTag("WAVE");
+    putTag("fmt ");
+    put32(16);
+    put16(3);
+    put16(2);
+    put32(48000);
+    put32(48000 * 8);
+    put16(8);
+    put16(32);
+    putTag("data");
+    put32(800);
+    bytes.resize(bytes.size() + 800, 0);
+    {
+        std::ofstream file(wave, std::ios::binary);
+        Require(static_cast<bool>(file));
+        file.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    }
+    Require(SoundLoad(wave.c_str()) == 0);
+    Require(SoundLoad(wave.c_str()) == 0);
+    Require(SoundPlay(wave.c_str()) == 0);
+    Require(SoundPlay(missing.c_str()) == -3);
+    std::vector<std::int16_t> monoFrames(100, 1000);
+    putWave(mono, 1, 1, 16, monoFrames);
+    Require(SoundLoad(mono.c_str()) == 0);
+    Require(SoundPlay(mono.c_str()) == 0);
+    std::vector<std::int16_t> surroundFrames(6 * 50, 2000);
+    putWave(surround, 1, 6, 16, surroundFrames);
+    Require(SoundLoad(surround.c_str()) == 0);
+    Require(SoundPlay(surround.c_str()) == 0);
+    Require(SoundLoad(emptyDir.c_str()) < 0);
+    Require(SoundLoad(fileDir.c_str()) == -4);
+    Require(SoundLoad(root.string().c_str()) == 0);
+    SoundTerminate();
+    Require(SoundPlay(wave.c_str()) == -3);
+    SoundTerminate();
+    std::filesystem::remove_all(root);
+}
+
 }
 
 int main() {
@@ -96,4 +201,5 @@ int main() {
     DialogBasics();
     SystemEvents();
     NpWebCycle();
+    SoundEngine();
 }
