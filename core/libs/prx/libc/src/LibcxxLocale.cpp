@@ -295,18 +295,19 @@ void* APS5_VABI _ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsI
     const auto end = reinterpret_cast<std::uintptr_t>(last);
     if (cursor > end) APS5_INVALID_ARG_EX;
     while (cursor < end) {
-        const char literal = Read(reinterpret_cast<const char*>(cursor++));
-        if (narrow(literal) != '%' || cursor == end) {
-            output = Emit(output, literal);
+        const auto* literal = reinterpret_cast<const char*>(cursor++);
+        if (narrow(Read(literal)) != '%' || cursor == end) {
+            output = Emit(output, Read(literal));
             continue;
         }
 
-        const char next = Read(reinterpret_cast<const char*>(cursor++));
-        char conversion = narrow(next);
+        const auto* next = reinterpret_cast<const char*>(cursor++);
+        char conversion = narrow(Read(next));
         char modifier = 0;
         if (conversion == 'E' || conversion == 'O') {
             if (cursor == end) {
-                output = Emit(Emit(output, literal), next);
+                output = Emit(output, Read(literal));
+                output = Emit(output, Read(next));
                 break;
             }
             modifier = conversion;

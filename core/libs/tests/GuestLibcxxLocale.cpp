@@ -239,6 +239,14 @@ void CheckTimePut() {
     output.end = text + sizeof(text);
     REQUIRE(format("@m", &output) == &output);
     REQUIRE((std::string_view{text, output.current} == "04"));
+
+    for (const char modifier : {'E', 'O'}) {
+        char overlapping[]{'[', '%', modifier, '-', ']'};
+        output.current = overlapping + 2;
+        output.end = overlapping + 4;
+        REQUIRE(format(std::string_view{overlapping + 1, 2}, &output) == &output);
+        REQUIRE((std::string_view{overlapping, sizeof(overlapping)} == "[%%%]"));
+    }
     _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(stream);
 }
 
