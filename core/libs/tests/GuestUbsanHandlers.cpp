@@ -140,6 +140,18 @@ struct FunctionTypeMismatchData {
     const void* type;
 };
 
+struct OldTypeMismatchData {
+    Location loc;
+    const void* type;
+    std::uintptr_t alignment;
+    unsigned char kind;
+};
+
+struct OldNonNullReturnData {
+    Location loc;
+    Location attribute;
+};
+
 struct FloatCastV1 {
     const void* from;
     const void* to;
@@ -153,6 +165,8 @@ static_assert(offsetof(InvalidBuiltinData, kind) == 16);
 static_assert(offsetof(NonNullArgData, index) == 32);
 static_assert(offsetof(DynamicTypeCacheMissData, kind) == 32);
 static_assert(offsetof(FunctionTypeMismatchData, type) == 16);
+static_assert(offsetof(OldTypeMismatchData, alignment) == 24 && offsetof(OldTypeMismatchData, kind) == 32);
+static_assert(offsetof(OldNonNullReturnData, attribute) == 16 && sizeof(OldNonNullReturnData) == 32);
 
 constexpr auto Int = Integer(5, true, "'int'");
 constexpr auto UInt = Integer(5, false, "'unsigned int'");
@@ -503,7 +517,61 @@ void FunctionTypes() {
             "function mismatch abort exits 1");
 }
 
+void LegacyTypes() {
+    OldTypeMismatchData null{{"m.c", 4, 1}, &Int, 4, 0};
+    Expect(Run([&] { __ubsan_handle_type_mismatch(&null, 0); }), 0,
+           "m.c:4:1: runtime error: load of null pointer of type 'int'\n" + Summary("m.c:4:1"), "legacy null load");
+    OldTypeMismatchData misaligned{{"m.c", 5, 1}, &Long, 8, 1};
+    Expect(Run([&] { __ubsan_handle_type_mismatch(&misaligned, 0x1004); }), 0,
+           "m.c:5:1: runtime error: store to misaligned address 0x000000001004 for type 'long', which requires 8 byte alignment\n"
+           "0x000000001004: note: pointer points here\n" + Summary("m.c:5:1"),
+           "legacy misaligned store");
+    OldTypeMismatchData small{{"m.c", 6, 1}, &Int, 0, 4};
+    Expect(Run([&] { __ubsan_handle_type_mismatch(&small, 0x2000); }), 0,
+           "m.c:6:1: runtime error: member call on address 0x000000002000 with insufficient space for an object of type 'int'\n"
+           "0x000000002000: note: pointer points here\n" + Summary("m.c:6:1"),
+           "legacy zero alignment");
+    OldTypeMismatchData fatal{{"m.c", 7, 1}, &Int, 4, 0};
+    Expect(Run([&] {
+                __ubsan_handle_type_mismatch_abort(&fatal, 0);
+                std::fputs("returned\n", stderr);
+            }),
+            1, "m.c:7:1: runtime error: load of null pointer of type 'int'\n" + Summary("m.c:7:1"),
+            "legacy mismatch abort exits 1");
+
+    FunctionTypeMismatchData call{{"c.c", 5, 3}, &Int};
+    Expect(Run([&] { __ubsan_handle_function_type_mismatch(&call, 0x4000); }), 0,
+           "c.c:5:3: runtime error: call to function 0x000000004000 through pointer to incorrect function type 'int'\n"
+           "0x000000004000: note: function defined here\n" + Summary("c.c:5:3"),
+           "legacy function type mismatch");
+    FunctionTypeMismatchData fatalCall{{"c.c", 6, 3}, &Int};
+    Expect(Run([&] {
+                __ubsan_handle_function_type_mismatch_abort(&fatalCall, 0x4000);
+                std::fputs("returned\n", stderr);
+            }),
+            1,
+            "c.c:6:3: runtime error: call to function 0x000000004000 through pointer to incorrect function type 'int'\n"
+            "0x000000004000: note: function defined here\n" + Summary("c.c:6:3"),
+            "legacy function mismatch abort exits 1");
+
+    OldNonNullReturnData nonnull{{"r.c", 7, 3}, {"h.h", 1, 2}};
+    Expect(Run([&] { __ubsan_handle_nonnull_return(&nonnull); }), 0,
+           "r.c:7:3: runtime error: null pointer returned from function declared to never return null\n"
+           "h.h:1:2: note: returns_nonnull attribute specified here\n" + Summary("r.c:7:3"),
+           "legacy nonnull return");
+    OldNonNullReturnData fatalReturn{{"r.c", 8, 3}, {"h.h", 1, 2}};
+    Expect(Run([&] {
+                __ubsan_handle_nonnull_return_abort(&fatalReturn);
+                std::fputs("returned\n", stderr);
+            }),
+            1,
+            "r.c:8:3: runtime error: null pointer returned from function declared to never return null\n"
+            "h.h:1:2: note: returns_nonnull attribute specified here\n" + Summary("r.c:8:3"),
+            "legacy nonnull abort exits 1");
+}
+
 void ReportFd() {
+
     int channel[2] = {-1, -1};
     Require(::pipe(channel) == 0, "pipe");
     __sanitizer_set_report_fd(reinterpret_cast<void*>(static_cast<std::uintptr_t>(channel[1])));
@@ -538,6 +606,7 @@ int main() {
     Unaligned();
     DynamicTypes();
     FunctionTypes();
+    LegacyTypes();
     ReportFd();
     std::puts("guest_ubsan_handlers passed");
     return 0;

@@ -267,8 +267,8 @@ void APS5_VABI __ubsan_handle_dynamic_type_cache_miss(const void* data, std::uin
 void APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort(const void* data, std::uintptr_t pointer, std::uintptr_t hash);
 void APS5_VABI __ubsan_handle_float_cast_overflow(const void* data, std::uintptr_t from);
 void APS5_VABI __ubsan_handle_float_cast_overflow_abort(const void* data, std::uintptr_t from);
-int APS5_VABI __ubsan_handle_function_type_mismatch();
-int APS5_VABI __ubsan_handle_function_type_mismatch_abort();
+void APS5_VABI __ubsan_handle_function_type_mismatch(const void* data, std::uintptr_t function);
+void APS5_VABI __ubsan_handle_function_type_mismatch_abort(const void* data, std::uintptr_t function);
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti);
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1_abort(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti);
 void APS5_VABI __ubsan_handle_implicit_conversion(const void* data, std::uintptr_t source, std::uintptr_t destination);
@@ -284,8 +284,8 @@ void APS5_VABI __ubsan_handle_negate_overflow(const void* data, std::uintptr_t o
 void APS5_VABI __ubsan_handle_negate_overflow_abort(const void* data, std::uintptr_t old);
 void APS5_VABI __ubsan_handle_nonnull_arg(const void* data);
 void APS5_VABI __ubsan_handle_nonnull_arg_abort(const void* data);
-int APS5_VABI __ubsan_handle_nonnull_return();
-int APS5_VABI __ubsan_handle_nonnull_return_abort();
+void APS5_VABI __ubsan_handle_nonnull_return(const void* data);
+void APS5_VABI __ubsan_handle_nonnull_return_abort(const void* data);
 void APS5_VABI __ubsan_handle_nonnull_return_v1(const void* data, const void* site);
 void APS5_VABI __ubsan_handle_nonnull_return_v1_abort(const void* data, const void* site);
 void APS5_VABI __ubsan_handle_nullability_arg(const void* data);
@@ -300,8 +300,8 @@ void APS5_VABI __ubsan_handle_shift_out_of_bounds(const void* data, std::uintptr
 void APS5_VABI __ubsan_handle_shift_out_of_bounds_abort(const void* data, std::uintptr_t lhs, std::uintptr_t rhs);
 void APS5_VABI __ubsan_handle_sub_overflow(const void* data, std::uintptr_t lhs, std::uintptr_t rhs);
 void APS5_VABI __ubsan_handle_sub_overflow_abort(const void* data, std::uintptr_t lhs, std::uintptr_t rhs);
-int APS5_VABI __ubsan_handle_type_mismatch();
-int APS5_VABI __ubsan_handle_type_mismatch_abort();
+void APS5_VABI __ubsan_handle_type_mismatch(const void* data, std::uintptr_t pointer);
+void APS5_VABI __ubsan_handle_type_mismatch_abort(const void* data, std::uintptr_t pointer);
 void APS5_VABI __ubsan_handle_type_mismatch_v1(const void* data, std::uintptr_t pointer);
 void APS5_VABI __ubsan_handle_type_mismatch_v1_abort(const void* data, std::uintptr_t pointer);
 void APS5_VABI __ubsan_handle_vla_bound_not_positive(const void* data, std::uintptr_t bound);

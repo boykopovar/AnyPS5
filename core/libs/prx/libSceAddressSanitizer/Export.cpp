@@ -51,36 +51,6 @@ int APS5_VABI __ubsan_get_current_report_data() {
     return 0;
 }
 
-int APS5_VABI __ubsan_handle_function_type_mismatch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_handle_function_type_mismatch_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_handle_nonnull_return() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_handle_nonnull_return_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_handle_type_mismatch() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_handle_type_mismatch_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI __ubsan_vptr_type_cache() {
     NotImplemented_nid_no_patch(__func__);
     return 0;

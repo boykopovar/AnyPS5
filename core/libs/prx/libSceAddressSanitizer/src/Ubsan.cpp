@@ -282,6 +282,8 @@ const char* const TypeCheckKinds[] = {
     "upcast of", "cast to virtual base of", "_Nonnull binding to",
     "dynamic operation on"};
 
+constexpr std::size_t LegacyTypeCheckKinds = 10;
+
 void TypeMismatch(const void* data, std::uintptr_t pointer, bool unrecoverable, std::uintptr_t pc) {
     const SourceLocation at = AcquireLocation(Field(data, 0));
     const TypeDescriptor type = ReadTypeAt(Field(data, 16));
@@ -317,9 +319,8 @@ void DynamicTypeCacheMiss(const void* data, std::uintptr_t pointer, bool unrecov
     report.Note(pointer, "pointer points here");
 }
 
-void FunctionTypeMismatch(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti, bool unrecoverable,
-                          std::uintptr_t pc) {
-    if (calleeRtti == fnRtti) return;
+void FunctionTypeMismatch(const void* data, std::uintptr_t function, bool rttiMismatch, bool unrecoverable, std::uintptr_t pc) {
+    if (!rttiMismatch) return;
     const SourceLocation at = AcquireLocation(Field(data, 0));
     const TypeDescriptor type = ReadTypeAt(Field(data, 16));
     if (Ignore(at, unrecoverable)) return;
@@ -327,6 +328,36 @@ void FunctionTypeMismatch(const void* data, std::uintptr_t function, std::uintpt
     Report report(location);
     report.Error(location, "call to function " + RenderPointer(function) + " through pointer to incorrect function type " + RenderType(type));
     report.Note(function, "function defined here");
+}
+
+void LegacyTypeMismatch(const void* data, std::uintptr_t pointer, bool unrecoverable, std::uintptr_t pc) {
+    const SourceLocation at = AcquireLocation(Field(data, 0));
+    const TypeDescriptor type = ReadTypeAt(Field(data, 16));
+    const auto alignment = ReadGuest<std::uintptr_t>(Field(data, 24));
+    const auto kind = ReadGuest<std::uint8_t>(Field(data, 32));
+    if (kind >= LegacyTypeCheckKinds) throw std::invalid_argument("ubsan: unknown type check kind");
+    if (Ignore(at, unrecoverable)) return;
+    const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
+    Report report(location);
+    if (pointer == 0)
+        report.Error(location, std::string(TypeCheckKinds[kind]) + " null pointer of type " + RenderType(type));
+    else if (alignment != 0 && (pointer & (alignment - 1)) != 0)
+        report.Error(location, std::string(TypeCheckKinds[kind]) + " misaligned address " + RenderPointer(pointer) + " for type " + RenderType(type) +
+                                   ", which requires " + RenderUnsigned(alignment) + " byte alignment");
+    else
+        report.Error(location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) +
+                                   " with insufficient space for an object of type " + RenderType(type));
+    if (pointer != 0) report.Note(pointer, "pointer points here");
+}
+
+void LegacyNonNullReturn(const void* data, bool unrecoverable, std::uintptr_t pc) {
+    const SourceLocation at = AcquireLocation(Field(data, 0));
+    const SourceLocation attributeAt = ReadLocation(Field(data, 16));
+    if (Ignore(at, unrecoverable)) return;
+    const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
+    Report report(location);
+    report.Error(location, "null pointer returned from function declared to never return null");
+    if (!attributeAt.IsInvalid()) report.Note(AtSource(attributeAt), "returns_nonnull attribute specified here");
 }
 
 void AlignmentAssumption(const void* data, std::uintptr_t pointer, std::uintptr_t alignment, std::uintptr_t offset, bool unrecoverable) {
@@ -567,17 +598,44 @@ void APS5_VABI __ubsan_handle_dynamic_type_cache_miss(const void* data, std::uin
 }
 
 void APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort(const void* data, std::uintptr_t pointer, std::uintptr_t) {
-    DynamicTypeCacheMiss(data, pointer, false, APS5_CALLER_PC);
+    DynamicTypeCacheMiss(data, pointer, true, APS5_CALLER_PC);
     Die();
 }
 
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti) {
-    FunctionTypeMismatch(data, function, calleeRtti, fnRtti, false, APS5_CALLER_PC);
+    FunctionTypeMismatch(data, function, calleeRtti != fnRtti, false, APS5_CALLER_PC);
 }
 
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1_abort(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti,
                                                               std::uintptr_t fnRtti) {
-    FunctionTypeMismatch(data, function, calleeRtti, fnRtti, false, APS5_CALLER_PC);
+    FunctionTypeMismatch(data, function, calleeRtti != fnRtti, true, APS5_CALLER_PC);
+    Die();
+}
+
+void APS5_VABI __ubsan_handle_type_mismatch(const void* data, std::uintptr_t pointer) {
+    LegacyTypeMismatch(data, pointer, false, APS5_CALLER_PC);
+}
+
+void APS5_VABI __ubsan_handle_type_mismatch_abort(const void* data, std::uintptr_t pointer) {
+    LegacyTypeMismatch(data, pointer, true, APS5_CALLER_PC);
+    Die();
+}
+
+void APS5_VABI __ubsan_handle_function_type_mismatch(const void* data, std::uintptr_t function) {
+    FunctionTypeMismatch(data, function, true, false, APS5_CALLER_PC);
+}
+
+void APS5_VABI __ubsan_handle_function_type_mismatch_abort(const void* data, std::uintptr_t function) {
+    FunctionTypeMismatch(data, function, true, true, APS5_CALLER_PC);
+    Die();
+}
+
+void APS5_VABI __ubsan_handle_nonnull_return(const void* data) {
+    LegacyNonNullReturn(data, false, APS5_CALLER_PC);
+}
+
+void APS5_VABI __ubsan_handle_nonnull_return_abort(const void* data) {
+    LegacyNonNullReturn(data, true, APS5_CALLER_PC);
     Die();
 }
 
