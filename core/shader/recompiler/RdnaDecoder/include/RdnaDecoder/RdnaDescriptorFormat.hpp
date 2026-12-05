@@ -9,6 +9,11 @@
 
 namespace ShaderRecompiler {
 
+constexpr bool SamplerUsesBorderColorTable(std::uint32_t word0, std::uint32_t word3) {
+    constexpr std::uint32_t borderClampMask = (4u << 0u) | (4u << 3u) | (4u << 6u);
+    return (word3 >> 30u) == 3u && (word0 & borderClampMask) != 0u;
+}
+
 enum class ImageType : std::uint32_t {
     Color1D = 8,
     Color2D = 9,

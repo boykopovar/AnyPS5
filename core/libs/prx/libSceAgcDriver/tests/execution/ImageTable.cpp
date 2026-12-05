@@ -1,3 +1,5 @@
+#include "Optimization/ResourceProgram.hpp"
+#include "Optimization/RequestMemoryView.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Dispatch/DispatchCache.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -3234,7 +3236,7 @@ struct PixelDraw {
     std::uint32_t quadBroadcasts = 0;
 };
 
-PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, bool quadAvailable = true) {
+PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::span<const std::uint32_t> table, std::uint32_t key, const std::array<std::uint32_t, 4>& sampler, float scaleU, float scaleV, bool quadAvailable = true, std::optional<std::uint64_t> borderTable = std::nullopt, bool prepared = false) {
     auto target = device.Target();
     std::vector<std::uint32_t> capabilities;
     if (!quadAvailable) {
@@ -3276,7 +3278,16 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
         target,
         PixelPushLayout(vertexPush, target)
     };
-    const auto pixelResult = ShaderRecompiler::Recompile(fragment);
+    const auto pixelResult = [&]() -> ShaderRecompiler::RecompileResult {
+        if (!prepared) return ShaderRecompiler::Recompile(fragment);
+        ShaderRecompiler::RequestMemoryView view(fragment.context.memory);
+        const auto runtime = view.MakeRuntime(fragment.context.userData, fragment.shader.codeAddress);
+        const auto handle = ShaderRecompiler::PrepareShader(fragment);
+        const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(fragment, handle);
+        Require(invocation.has_value(), "prepared pixel shader did not match the draw");
+        const auto capture = invocation->Capture(runtime);
+        return *invocation->Materialize(*capture);
+    }();
     static std::set<const std::uint32_t*> reported;
     if (reported.insert(pixelCode.data()).second) std::printf("image table pixel shader of %zu code words: %zu SPIR-V words (%s)\n", pixelCode.size(), pixelResult.spirv.size(), pixelResult.bindlessHeap ? "bindless heap" : "old table path");
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
@@ -3299,7 +3310,7 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     state.blends = {state.blend};
     state.blendConstants = {};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
-    device.Draw(state, draw, shaders);
+    device.Draw(state, draw, shaders, {}, nullptr, nullptr, 0u, nullptr, borderTable);
     device.WaitIdle();
     PixelDraw result;
     result.vertexHeap = vertexResult.bindlessHeap;
@@ -3433,6 +3444,26 @@ void RunPixelSampleTests(AgcDriver::VulkanDevice& device) {
     Require(!specialized.pixelHeap && specialized.quadBroadcasts == 0u, "an implicit-LOD fragment shader used the descriptor heap without quad support");
     RequirePixels([&](std::uint32_t, std::uint32_t) { return std::array<std::uint32_t, 4>{SampleLevelMark(1u), SampleTextureMark(0u), 7u, 255u}; }, "image table pixel sampling: specialized fallback without quad support");
     std::puts("image table pixel sampling: implicit LOD and per-pixel textures passed");
+}
+
+void RunPixelCustomBorderTests(AgcDriver::VulkanDevice& device) {
+    struct alignas(256) BorderTable {
+        std::array<float, 4> color;
+    };
+    static std::array<BorderTable, 2> colors{{{{1.0f, 0.0f, 0.0f, 1.0f}}, {{0.0f, 1.0f, 0.0f, 1.0f}}}};
+    PixelRegistration registeredColors(colors.data(), sizeof(colors));
+    auto sampler = SamplePointSampler;
+    sampler[0] |= 4u;
+    sampler[3] = 3u << 30u;
+    for (std::size_t index = 0u; index < colors.size(); ++index) {
+        const auto base = reinterpret_cast<std::uintptr_t>(colors[index].color.data());
+        const auto sampled = DrawPixelTable(device, PixelSampleTableCode, SampleTable, 0u, sampler, 2.0f, 2.0f, true, base, index != 0u);
+        Require(!sampled.pixelHeap, "a direct custom-border sampler reached the bindless heap");
+        RequirePixels([&](std::uint32_t, std::uint32_t) {
+            return std::array<std::uint32_t, 4>{index == 0u ? 255u : 0u, index == 0u ? 0u : 255u, 0u, 255u};
+        }, "direct sampler uses the current draw's custom border");
+    }
+    std::puts("direct custom-border sampler fallback passed");
 }
 
 void RunPixelRuntimeAddressTests(AgcDriver::VulkanDevice& device) {
@@ -3644,6 +3675,14 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
 void RunGraphicsTests(AgcDriver::VulkanDevice& device) {
     RunBindlessTableSamplerTests(device);
     RunPixelSampleTests(device);
+    if (BindlessHeap()) {
+        try {
+            RunPixelCustomBorderTests(device);
+        } catch (const std::runtime_error& error) {
+            if (std::string_view(error.what()).find("VK_EXT_custom_border_color") == std::string_view::npos) throw;
+            std::puts("custom-border fixture needs VK_EXT_custom_border_color");
+        }
+    }
     if (BindlessHeap()) RunPixelRefusalTests(device);
     const auto floatImage = Image(FloatTexels.data(), Format32Float);
     const auto uintImage = Image(UintTexels.data(), Format32UInt);
