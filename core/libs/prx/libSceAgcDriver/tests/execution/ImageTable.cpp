@@ -1432,14 +1432,6 @@ void RunSelectedRecordTests(AgcDriver::VulkanDevice& device) {
     const auto beyond = Run(device, SelectedTableCode, 1, Lanes, 64);
     Require(!Faulted(beyond) && Zeros(beyond), "image table selected record: a key past the table faulted or did not sample zeros:\n" + beyond.log);
 
-    constexpr std::uint32_t UnboundRecord = 6u;
-    std::fill_n(Table.data() + UnboundRecord * (Stride / 4u) + 4u, 8u, 0xffffffffu);
-    Keys[3] = UnboundRecord;
-    alignas(256) auto fullDescriptorCode = SelectedTableCode;
-    fullDescriptorCode[20] &= ~0x8000u;
-    const auto unbound = Run(device, fullDescriptorCode, 1, Lanes, 64);
-    Require(!Faulted(unbound) && Zeros(unbound), "image table selected record: the fully unbound slot did not sample zeros without a fault:\n" + unbound.log);
-
     Keys[3] = 7u;
     const auto cut = Run(device, SelectedTableCutCode, 1, Lanes, 64);
     Require(!Faulted(cut), "image table selected record: an invalid record selected with EXEC clear faulted:\n" + cut.log);
@@ -1506,6 +1498,11 @@ void RunModeTests(AgcDriver::VulkanDevice& device) {
     SetWideRecord(1, {plain[0], plain[1], plain[2], plain[3]});
     RequireModeEntry(device, ReadTable256Code, ReadDirect256Code, 0, volume, "image table mode: a 3D T# read by a 2D image_load");
     RequireModeEntry(device, ReadTable256Code, ReadDirect256Code, 1, plain, "image table mode: an r256 2D T#");
+    std::fill_n(Table.data() + 2u * (Stride / 4u), 8u, 0xffffffffu);
+    Keys = {};
+    Keys[0] = 2u;
+    const auto unbound = Run(device, ReadTable256Code, 1u, Lanes, 64u);
+    Require(!Faulted(unbound) && Zeros(unbound), "image table mode: the fully unbound slot did not read as zero without a fault:\n" + unbound.log);
     SetClassRecords();
 }
 
