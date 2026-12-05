@@ -2727,7 +2727,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         deviceInfo.ppEnabledExtensionNames = deviceExtensions.data();
     }
     if (Graphics::BindlessImagesRequested()) {
-        const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, state->properties.limits.maxBoundDescriptorSets};
+        const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, enabled.shaderSampledImageArrayDynamicIndexing == VK_TRUE, state->properties.limits.maxBoundDescriptorSets};
         Graphics::Context limits{};
         limits.limits = state->properties.limits;
         limits.descriptorIndexing = state->descriptorIndexing;
