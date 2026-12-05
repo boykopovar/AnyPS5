@@ -665,16 +665,6 @@ float APS5_VABI _FErfc_nid_postfix(float x) {
     return ErfcTail(x, erfcf_nid_postfix, __func__);
 }
 
-int APS5_VABI _FQuad_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _FQuadph_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 float APS5_VABI _FXp_getw_nid_postfix(const float* parts, int count) {
     if (count == 0) return 0.0f;
     const float first = ExtendedPrecisionWords::ReadWord(parts, 0, "_FXp_getw");
@@ -1078,16 +1068,6 @@ long double APS5_VABI _LErfc_nid_postfix(long double x) {
     return ErfcTail(x, erfcl_nid_postfix, __func__);
 }
 
-int APS5_VABI _LQuad_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _LQuadph_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI _Ldtob_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1158,16 +1138,6 @@ int APS5_VABI _Putstr_nid_postfix() {
 }
 
 int APS5_VABI _Puttxt_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Quad_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI _Quadph_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
