@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <exception>
 #include <fstream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <set>
@@ -182,9 +183,14 @@ void CarryComputeInputs(const std::filesystem::path& path, const Graphics::Pipel
     std::ofstream out(path, std::ios::binary | std::ios::app);
     if (!out) throw std::runtime_error("could not open the target pipeline input store");
     try {
+        const auto limit = std::min(Graphics::PipelineSwitch("APS5_PIPELINE_INPUTS_MAX_MIB", 1024u),
+                                    std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
+        auto bytes = existing.validBytes;
         const auto write = [&](const std::vector<std::byte>& record) {
+            if (bytes > limit || record.size() > limit - bytes) throw std::runtime_error("the target pipeline input store reached its size limit");
             out.write(reinterpret_cast<const char*>(record.data()), static_cast<std::streamsize>(record.size()));
             if (!out) throw std::runtime_error("could not append to the target pipeline input store");
+            bytes += record.size();
         };
         if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader());
         for (const auto& recipe : recipes) {
