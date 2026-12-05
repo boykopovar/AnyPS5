@@ -80,6 +80,26 @@ int main() try {
     Require(decoded.id == request.id && decoded.request == request.request && decoded.switches == request.switches &&
             decoded.target == request.target && decoded.context == request.context && decoded.imageViews == request.imageViews,
             "request metadata changed during encoding");
+    const auto corrupted = root / "corrupted-inputs";
+    const auto header = EncodePipelineInputsHeader();
+    const auto invalid = [&] {
+        auto bytes = EncodePipelineInputCompute(compute);
+        bytes[2 * sizeof(std::uint32_t) + sizeof(std::uint64_t)] ^= std::byte{1};
+        return bytes;
+    }();
+    const auto intact = EncodePipelineInputCompute(withoutPushConstants);
+    {
+        std::ofstream out(corrupted, std::ios::binary);
+        for (const auto* bytes : {&header, &invalid, &intact}) {
+            out.write(reinterpret_cast<const char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
+        }
+        out.close();
+        Require(static_cast<bool>(out), "could not write the checksum fixture");
+    }
+    const auto checked = ReadPipelineInputs(corrupted);
+    Require(checked.headerValid && checked.validBytes == header.size() && checked.recordErrors &&
+            checked.skipped.contains("unreadable: record checksum mismatch") &&
+            !checked.skipped.contains("unreadable: torn tail"), "the reader treated a corrupt complete record as a repairable tail");
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
