@@ -4,7 +4,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
-#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ShaderCacheSourceVersion.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -24,32 +23,6 @@ namespace AgcDriver::Graphics {
 
 namespace {
 
-struct TargetFlag {
-    const char* name;
-    bool ShaderRecompiler::SpirvTarget::*member;
-};
-
-constexpr std::array<TargetFlag, 14> targetFlags{{
-    {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
-    {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
-    {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
-    {"waveLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::waveLdsMemoryBarriers},
-    {"deviceScopeLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceScopeLdsMemoryBarriers},
-    {"ldsLockFences", &ShaderRecompiler::SpirvTarget::ldsLockFences},
-    {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
-    {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
-    {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
-    {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
-    {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
-    {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
-    {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
-    {"twoLaneSpanReadInline", &ShaderRecompiler::SpirvTarget::twoLaneSpanReadInline},
-}};
-
-constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
-constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
-constexpr const char* ConvertedSamplesName = "convertedSamples";
-constexpr const char* LayerRowSamplesName = "layerRowSamples";
 constexpr const char* SpirvOptimizerSwitch = "APS5_SPIRV_OPT";
 constexpr const char* RuntimeDescriptorFieldsSwitch = "APS5_RUNTIME_DESCRIPTOR_FIELDS";
 
@@ -209,11 +182,8 @@ bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
         PipelineInputRequest input;
         input.stage = request.shader.stage;
         input.switches = translationSwitches();
-        for (const auto& flag : targetFlags) input.target.emplace_back(flag.name, request.target.*flag.member ? 1u : 0u);
-        input.target.emplace_back("bindlessImages", request.target.bindlessImages ? 1u : 0u);
-        for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) input.target.emplace_back(storageReadFormatNames[index], request.target.storageReadFormats[index]);
-        input.target.emplace_back(GcnGuestShadersName, ShaderRecompiler::GcnGuestShaders() ? 1u : 0u);
-        input.context = {{ConvertedSamplesName, request.context.convertedSamples ? 1u : 0u}, {LayerRowSamplesName, request.context.layerRowSamples ? 1u : 0u}};
+        input.target = PipelineInputTargetFields(request.target);
+        input.context = PipelineInputContextFields(request.context);
         if (capture) {
             for (const auto& view : capture->snapshot.registeredImages) {
                 const PipelineInputImageView observed{view.provenance.dwords, view.effective.dwords};

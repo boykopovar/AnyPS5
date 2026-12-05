@@ -1,13 +1,66 @@
 #include "PipelineInputsCheck.hpp"
-#include "ControlFlow/RequestSerializer.hpp"
+#include "Optimization/RequestMemoryView.hpp"
+#include "Optimization/ResourceProgram.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include <algorithm>
 #include <exception>
 #include <map>
 #include <set>
+#include <stdexcept>
 
 namespace AgcDriver::Tools {
+
+namespace {
+
+class ReplayMemory : public ShaderRecompiler::RequestMemoryView {
+public:
+    ReplayMemory(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<const Graphics::PipelineInputImageView> views) : RequestMemoryView(regions), views(views) {}
+
+    static bool Normalize(void* context, std::uint32_t, std::array<std::uint32_t, 8>& descriptor, ShaderRecompiler::SrtImageViewIdentity&) {
+        const auto* self = static_cast<const ReplayMemory*>(static_cast<const ShaderRecompiler::RequestMemoryView*>(context));
+        const auto found = std::ranges::find_if(self->views, [&](const Graphics::PipelineInputImageView& view) { return view.provenance == descriptor; });
+        if (found == self->views.end()) return false;
+        descriptor = found->effective;
+        return true;
+    }
+
+private:
+    std::span<const Graphics::PipelineInputImageView> views;
+};
+
+}
+
+DecodedPipelineInput DecodePipelineInput(const Graphics::PipelineInputRequest& input) {
+    auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(input.request);
+    if (decoded.request.shader.stage != input.stage) throw std::invalid_argument("the recorded shader stage differs from the serialized request");
+    bool gcnGuestShaders = false;
+    if (auto error = Graphics::ApplyPipelineInputTarget(input.target, decoded.request.target, gcnGuestShaders); !error.empty()) {
+        throw std::invalid_argument(std::move(error));
+    }
+    if (auto error = Graphics::ApplyPipelineInputContext(input.context, decoded.request.context); !error.empty()) {
+        throw std::invalid_argument(std::move(error));
+    }
+    decoded.request.useCache = false;
+    return {std::move(decoded), gcnGuestShaders};
+}
+
+ShaderRecompiler::RecompileResult RetranslatePrepared(const ShaderRecompiler::RecompileRequest& request, std::span<const Graphics::PipelineInputImageView> views) {
+    for (bool retried = false;; retried = true) {
+        try {
+            const auto handle = ShaderRecompiler::PrepareShader(request);
+            const auto invocation = ShaderRecompiler::PreparedShaderInvocation::TryCreate(request, handle);
+            if (!invocation.has_value()) throw std::runtime_error("the request does not match its prepared shader");
+            ReplayMemory memory(request.context.memory, views);
+            auto runtime = memory.MakeRuntime(request.context.userData, request.shader.codeAddress);
+            runtime.normalizeImageView = &ReplayMemory::Normalize;
+            const auto capture = invocation->Capture(runtime);
+            return *invocation->Materialize(*capture);
+        } catch (const ShaderRecompiler::NanSpeculationRetry&) {
+            if (retried) throw;
+        }
+    }
+}
 
 PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& options) {
     const auto journal = Graphics::ReadJournalComputeRecipes(options.journal);

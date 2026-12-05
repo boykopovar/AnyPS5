@@ -1336,6 +1336,12 @@ int main(int argc, char** argv) {
                         "the compute pipeline lost its recorded input identity");
                 Require(decoded.request.context.memory.size() == 1 && std::ranges::equal(decoded.request.context.memory.front().bytes, std::as_bytes(std::span(code))),
                         "the recorded request omitted the materialized memory");
+                const auto restored = AgcDriver::Tools::DecodePipelineInput(input);
+                Require(PipelineInputTargetFields(restored.decoded.request.target) == input.target &&
+                        PipelineInputContextFields(restored.decoded.request.context) == input.context && !restored.decoded.request.useCache,
+                        "retranslation did not restore the request fields or disable the shader disk cache");
+                const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
+                Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
                 const auto path = PipelineInputsPath();
                 {
                     std::ofstream torn(path, std::ios::binary | std::ios::app);
