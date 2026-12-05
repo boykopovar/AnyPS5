@@ -41,8 +41,12 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
     const auto store = Graphics::ReadPipelineInputs(options.inputs, [&](const Graphics::PipelineInputRequest& request) {
         if (request.sourceVersion != journal->sourceVersion || request.output.Empty()) return;
         try {
-            const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
-            if (decoded.request.shader.stage == request.stage) requests.emplace(request.id, request.stage, request.output);
+            auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+            bool gcnGuestShaders = false;
+            if (decoded.request.shader.stage != request.stage ||
+                !Graphics::ApplyPipelineInputTarget(request.target, decoded.request.target, gcnGuestShaders).empty() ||
+                !Graphics::ApplyPipelineInputContext(request.context, decoded.request.context).empty()) return;
+            requests.emplace(request.id, request.stage, request.output);
         } catch (const std::exception&) {
         }
     });

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "RdnaDecoder/RdnaInstructionDecoder.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -93,6 +94,33 @@ std::string markReason(const IncompleteMark& mark) {
     const auto unresolved = mark.unknownGeneration ? ", unresolved store generation" : "";
     return std::string(ShutdownIncomplete) + " (" + mark.detail + unresolved + ")";
 }
+
+struct TargetFlag {
+    const char* name;
+    bool ShaderRecompiler::SpirvTarget::*member;
+};
+
+constexpr std::array<TargetFlag, 13> targetFlags{{
+    {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
+    {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
+    {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
+    {"waveLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::waveLdsMemoryBarriers},
+    {"deviceScopeLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceScopeLdsMemoryBarriers},
+    {"ldsLockFences", &ShaderRecompiler::SpirvTarget::ldsLockFences},
+    {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
+    {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
+    {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
+    {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
+    {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
+    {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
+    {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
+}};
+
+constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
+constexpr const char* BindlessImagesName = "bindlessImages";
+constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
+constexpr const char* ConvertedSamplesName = "convertedSamples";
+constexpr const char* LayerRowSamplesName = "layerRowSamples";
 
 struct FileHeader {
     std::uint32_t magic;
@@ -409,6 +437,8 @@ struct Scan {
     std::uint64_t validBytes = 0;
 };
 
+constexpr std::uint64_t MaxEncodedRecordBytes = std::uint64_t{128} << 20u;
+
 Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::function<void(const ScannedRecord&)>& visit) {
     Scan scan;
     std::error_code error;
@@ -451,6 +481,7 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         RecordHeader record{};
         in.read(reinterpret_cast<char*>(&record), sizeof(record));
         if (in.gcount() != sizeof(record)) throw std::runtime_error("cannot read a pipeline input record header");
+        if (record.payloadBytes > MaxEncodedRecordBytes) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (record.payloadBytes > scan.size - payloadOffset ||
             record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -584,6 +615,60 @@ PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request) {
     return requestIdOver(request.request, request);
 }
 
+PipelineInputTarget PipelineInputTargetFields(const ShaderRecompiler::SpirvTarget& target) {
+    PipelineInputTarget fields;
+    for (const auto& flag : targetFlags) fields.emplace_back(flag.name, target.*flag.member ? 1u : 0u);
+    fields.emplace_back(BindlessImagesName, 0u);
+    for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) fields.emplace_back(storageReadFormatNames[index], target.storageReadFormats[index]);
+    fields.emplace_back(GcnGuestShadersName, ShaderRecompiler::GcnGuestShaders() ? 1u : 0u);
+    return fields;
+}
+
+PipelineInputTarget PipelineInputContextFields(const ShaderRecompiler::GuestContext& context) {
+    return {{ConvertedSamplesName, context.convertedSamples ? 1u : 0u}, {LayerRowSamplesName, context.layerRowSamples ? 1u : 0u}};
+}
+
+std::string ApplyPipelineInputTarget(const PipelineInputTarget& recorded, ShaderRecompiler::SpirvTarget& target, bool& gcnGuestShaders) {
+    const auto value = [&](const char* name) -> std::optional<std::uint64_t> {
+        const auto found = std::ranges::find_if(recorded, [&](const auto& entry) { return entry.first == name; });
+        return found == recorded.end() ? std::nullopt : std::optional(found->second);
+    };
+    for (const auto& [name, ignored] : recorded) {
+        const bool known = std::ranges::any_of(targetFlags, [&](const TargetFlag& flag) { return name == flag.name; }) || std::ranges::find(storageReadFormatNames, name) != storageReadFormatNames.end() || name == GcnGuestShadersName || name == BindlessImagesName;
+        if (!known) return "incompatible: unknown target field " + name;
+    }
+    if (const auto heap = value(BindlessImagesName); heap && *heap != 0u) return "incompatible: a request needs bindless images";
+    for (const auto& flag : targetFlags) {
+        const auto recordedValue = value(flag.name);
+        if (!recordedValue) return std::string("incompatible: input missing: target ") + flag.name;
+        if (*recordedValue > 1u) return std::string("unreadable: malformed target ") + flag.name;
+        target.*flag.member = *recordedValue == 1u;
+    }
+    for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) {
+        const auto recordedValue = value(storageReadFormatNames[index]);
+        if (!recordedValue) return std::string("incompatible: input missing: target ") + storageReadFormatNames[index];
+        target.storageReadFormats[index] = *recordedValue;
+    }
+    const auto gcn = value(GcnGuestShadersName);
+    if (!gcn) return std::string("incompatible: input missing: target ") + GcnGuestShadersName;
+    if (*gcn > 1u) return std::string("unreadable: malformed target ") + GcnGuestShadersName;
+    gcnGuestShaders = *gcn == 1u;
+    return {};
+}
+
+std::string ApplyPipelineInputContext(const PipelineInputTarget& recorded, ShaderRecompiler::GuestContext& context) {
+    for (const auto& [name, ignored] : recorded) {
+        if (name != ConvertedSamplesName && name != LayerRowSamplesName) return "incompatible: unknown context field " + name;
+    }
+    for (const auto& [name, member] : {std::pair{ConvertedSamplesName, &ShaderRecompiler::GuestContext::convertedSamples}, std::pair{LayerRowSamplesName, &ShaderRecompiler::GuestContext::layerRowSamples}}) {
+        const auto found = std::ranges::find_if(recorded, [&](const auto& entry) { return entry.first == name; });
+        if (found == recorded.end()) return std::string("incompatible: input missing: context ") + name;
+        if (found->second > 1u) return std::string("unreadable: malformed context ") + name;
+        context.*member = found->second == 1u;
+    }
+    return {};
+}
+
 PipelineInputId ComputePipelineInputId(const PipelineInputId& request) {
     Bytes bytes;
     bytes.Id(request);
@@ -600,6 +685,7 @@ std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::ui
     std::vector<std::byte> payload;
     for (const auto& [tag, bytes] : fields) {
         const auto encoded = field(static_cast<PipelineInputField>(tag), bytes);
+        if (encoded.size() > MaxEncodedRecordBytes - payload.size()) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
         payload.insert(payload.end(), encoded.begin(), encoded.end());
     }
     Bytes record;
