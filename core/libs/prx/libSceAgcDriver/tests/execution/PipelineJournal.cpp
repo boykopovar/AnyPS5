@@ -163,7 +163,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode, bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
+          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -238,6 +239,25 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
+    if (probeRecordingQueue) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        auto entered = std::make_shared<std::promise<void>>();
+        auto started = entered->get_future();
+        std::promise<void> release;
+        Require(RunOnPipelineJournalWriter([entered, released = release.get_future().share()] {
+            entered->set_value();
+            released.wait();
+        }, 0), "could not pause the journal writer");
+        started.wait();
+        constexpr std::size_t queueBytes = std::size_t{64} << 20u;
+        constexpr std::size_t reserve = std::size_t{1} << 20u;
+        Require(RunOnPipelineJournalWriter([] {}, queueBytes - reserve), "could not reserve the input queue");
+        device.Draw(state, draw, shaders);
+        const bool kept = RunOnPipelineJournalWriter([] {}, reserve);
+        release.set_value();
+        Require(kept, "a repeated draw queued a duplicate graphics recipe");
+    }
 }
 
 void ExpectTexel(AgcDriver::VulkanDevice& device, const Block& block, std::uint16_t texel, const char* what) {
@@ -1149,12 +1169,18 @@ int main(int argc, char** argv) {
                         "the graphics recipe did not distinguish generated barycentric stages from guest stages");
                 Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
                 const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
-                Draw(*device, DecodeTarget(target), Program(red), false, true);
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, true);
                 ExpectTexel(*device, target, 0x801f, "the graphics input fixture");
                 FlushPipelineInputs();
                 const auto contents = ReadPipelineInputs(PipelineInputsPath());
                 Require(contents.headerValid && contents.requests.size() == 2 && contents.graphics.size() == 1, "the input store did not record both stages and their graphics recipe");
                 const auto& graphics = contents.graphics.front();
+                {
+                    std::ifstream headerFile(PipelineJournalPath(), std::ios::binary);
+                    std::array<std::uint32_t, 2> journalHeader{};
+                    headerFile.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
+                    Require(headerFile && graphics.recipeFormat == journalHeader[1], "the graphics recipe version differs from the journal codec");
+                }
                 GraphicsPipelineRecipe recipe;
                 Require(graphics.stages.size() == 2 && DecodeGraphicsPipelineRecipe(graphics.recipe, recipe) && recipe.stages.size() == 2,
                         "the recorded graphics recipe did not decode with both stages");

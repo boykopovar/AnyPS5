@@ -111,6 +111,8 @@ int main() try {
     graphics.stages.emplace_back().output = recipe.stages.front().identity;
     recipe.stages.front().identity = {};
     graphics.id = GraphicsPipelineInputId(graphics.stages, EncodeGraphicsPipelineRecipe(recipe));
+    auto wrongVersion = graphics;
+    wrongVersion.recipeFormat = 1u;
     auto truncated = graphics;
     truncated.recipe.resize(1);
     auto invalidStage = graphics;
@@ -126,12 +128,14 @@ int main() try {
         append(EncodePipelineInputGraphics(truncated));
         append(EncodePipelineInputGraphics(invalidStage));
         append(EncodePipelineInputGraphics(wrongId));
+        append(EncodePipelineInputGraphics(wrongVersion));
         append(EncodePipelineInputGraphics(graphics));
         out.close();
         RequireCodec(static_cast<bool>(out), "could not write the graphics input fixture");
     }
     const auto graphicsContents = ReadPipelineInputs(graphicsFile);
-    if (!graphicsContents.recordErrors || graphicsContents.graphics.size() != 1 ||
+    if (!graphicsContents.recordErrors || !graphicsContents.skipped.contains("incompatible: graphics recipe format") ||
+        graphicsContents.graphics.size() != 1 ||
         graphicsContents.graphics.front().id != graphics.id || graphicsContents.graphics.front().recipe != graphics.recipe) {
         for (const auto& [reason, count] : graphicsContents.skipped) {
             std::fprintf(stderr, "%s (%llu)\n", reason.c_str(), static_cast<unsigned long long>(count));
