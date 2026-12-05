@@ -422,7 +422,7 @@ int RunClosingWindow() {
     double gpuNs = 0;
     std::chrono::steady_clock::time_point cpu;
     if (device == nullptr || !device->CalibrateClock(gpuNs, cpu)) {
-        std::cout << "submit causes: no device with calibrated timestamps, so a closing window cannot be held; skipped\n";
+        if (device != nullptr) std::cout << "submit causes: skipped, the device does not report calibrated timestamps, so a closing window cannot be held\n";
         std::filesystem::remove_all(directory);
         return VulkanTestSkipped;
     }
@@ -677,10 +677,7 @@ int RunFlip(const std::string& mode) {
 int main(int argc, char** argv) {
     const std::string mode = argc > 1 ? argv[1] : "direct";
     try {
-        if (!Counted && mode != "window" && mode != "interval") {
-            std::cout << "submit causes: the submit and wait counters are Windows only; skipped\n";
-            return VulkanTestSkipped;
-        }
+        if (!Counted && mode != "window" && mode != "interval") throw std::runtime_error("submit causes: mode " + mode + " is registered on Windows only");
         if (mode == "direct") return RunDirect();
         if (mode == "guest") return RunGuest();
         if (mode == "graphics") return RunGraphics();
