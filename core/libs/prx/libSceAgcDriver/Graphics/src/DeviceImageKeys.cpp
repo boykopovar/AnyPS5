@@ -111,12 +111,12 @@ bool DeviceImageKeys::grow() {
 
 DeviceImageKeys::Insertion DeviceImageKeys::Insert(const Key& key, const DeviceImageValue& value) {
     const auto store = [&](std::uint32_t bucket) {
+        changed.push_back(bucket);
         auto* at = words.data() + static_cast<std::size_t>(bucket) * Abi::BucketWords;
         at[Abi::SlotWord] = value.slot;
         at[Abi::ModeWord] = value.mode;
         at[Abi::FaultWord] = value.fault;
         at[Abi::SamplerSlotWord] = value.samplerSlot;
-        changed.push_back(bucket);
     };
     bool found = false;
     if (const auto bucket = place(words, key, found); bucket.has_value() && found) {
@@ -126,11 +126,11 @@ DeviceImageKeys::Insertion DeviceImageKeys::Insert(const Key& key, const DeviceI
     if ((entries + 1u) * 2u > Buckets() && !grow()) return Insertion::Full;
     for (;;) {
         if (const auto bucket = place(words, key, found); bucket.has_value()) {
+            store(*bucket);
             auto* at = words.data() + static_cast<std::size_t>(*bucket) * Abi::BucketWords;
             std::copy(key.begin(), key.end(), at);
             at[Abi::StateWord] = Abi::LiveState;
             ++entries;
-            store(*bucket);
             return Insertion::Inserted;
         }
         if (!grow()) return Insertion::Full;

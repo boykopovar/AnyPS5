@@ -827,21 +827,25 @@ void TextureService::redecode(Tracked& tracked, Recorder& recorder, Lock& lock) 
     tracked.oldest = *std::min_element(tracked.pageGenerations.begin(), tracked.pageGenerations.end());
     totals.pagesChanged += pagesChanged;
     totals.recordsRead += recordsRead;
-    std::set<DeviceImageKeys::Key> wanted;
-    if (!rewritten.empty()) {
-        tracked.perUseEpoch = ~std::uint64_t{0};
-        tracked.surfaceEpoch = ~std::uint64_t{0};
-    }
-    for (auto& [record, words] : rewritten) {
+    if (rewritten.empty()) return;
+    const auto savedEpoch = tracked.evictionEpoch;
+    tracked.perUseEpoch = ~std::uint64_t{0};
+    tracked.surfaceEpoch = ~std::uint64_t{0};
+    tracked.evictionEpoch = ~std::uint64_t{0};
+    for (const auto& [record, words] : rewritten) {
         std::copy(words.begin(), words.end(), tracked.words.begin() + static_cast<std::ptrdiff_t>(record) * Abi::DescriptorWords);
         ++totals.recordsChanged;
+    }
+    std::set<DeviceImageKeys::Key> wanted;
+    for (const auto& [record, words] : rewritten) {
         for (const auto& key : recordKeys(tracked, record)) {
             if (!entries.contains(key)) wanted.insert(key);
         }
     }
-    if (wanted.empty()) return;
-    const auto savedEpoch = tracked.evictionEpoch;
-    tracked.evictionEpoch = ~std::uint64_t{0};
+    if (wanted.empty()) {
+        tracked.evictionEpoch = savedEpoch;
+        return;
+    }
     std::vector<BindlessPrepared> prepared;
     lock.unlock();
     for (const auto& key : wanted) prepared.push_back(prepare(key));
