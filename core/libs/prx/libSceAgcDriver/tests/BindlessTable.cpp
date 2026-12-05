@@ -8,6 +8,7 @@
 #include <SDL_loadso.h>
 #include <algorithm>
 #include <array>
+#include <charconv>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -913,6 +914,8 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
     constexpr std::uint32_t Threads = Groups * 64u;
     constexpr std::uint32_t Iterations = 16u;
     constexpr std::uint32_t Repeats = 7u;
+    Require(records > 0u && records <= DeviceImageKeys::MaxBuckets / 2u,
+            "benchmark record count must be between 1 and the key table's maximum live entries");
     Fixture fixture(device, records, 0u, 1u << 20u, workingSet);
     const auto& context = fixture.context;
     Require(device.TimestampBits() != 0u, "the compute queue has no timestamps");
@@ -1064,8 +1067,16 @@ int main(int argc, char** argv) {
             return Skipped;
         }
         if (mode == "--benchmark") {
-            const auto records = argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 33000u;
-            const auto workingSet = argc >= 4 ? static_cast<std::uint32_t>(std::strtoul(argv[3], nullptr, 10)) : 0u;
+            const auto parse = [](std::string_view text) {
+                std::uint32_t value{};
+                Require(!text.empty(), "empty bindless benchmark argument");
+                const auto end = text.data() + text.size();
+                const auto [next, error] = std::from_chars(text.data(), end, value);
+                Require(error == std::errc{} && next == end, "invalid bindless benchmark argument: " + std::string(text));
+                return value;
+            };
+            const auto records = argc >= 3 ? parse(argv[2]) : 33000u;
+            const auto workingSet = argc >= 4 ? parse(argv[3]) : 0u;
             const auto extra = Benchmark(*device, records, workingSet);
             std::printf("lookup overhead over a direct binding: %.4f ns/sample\n", extra);
             return 0;
