@@ -7281,6 +7281,7 @@ std::uint64_t VulkanDevice::JournalDeviceFingerprint() const {
 
 ComputePipelineCapture VulkanDevice::DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
     require(state->compileOnly, "describing a compute pipeline requires a compile-only device");
+    require(!shader.bindlessHeap, "the compute capture format cannot represent a bindless heap layout");
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto layouts = Graphics::DescribeSetLayouts(graphicsContext(), shaders);
@@ -7330,7 +7331,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable);
     const auto subgroupSize = computeSubgroupSize(shader);
     const auto stageFlags = computeStageFlags(shader);
-    if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !state->probingFloatControls && state->warm == CompileOnly::Warm::None && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
+    if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !shader.bindlessHeap && !state->probingFloatControls && state->warm == CompileOnly::Warm::None && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
         const auto path = computePipelineCapture(shader, layoutKey, {}, pushStages).WriteOptional(directory);
         if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
     }
