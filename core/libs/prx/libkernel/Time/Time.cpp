@@ -40,6 +40,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sys/resource.h>
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
@@ -687,7 +688,7 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
     }
 #endif
     if (nativeId == CLOCK_MONOTONIC) {
-        const std::uint64_t nanos = PausedRawMonotonicNanos();
+        const std::uint64_t nanos = GetMonotonicNanos();
         tp->tv_sec = static_cast<std::int64_t>(nanos / 1000000000ULL);
         tp->tv_nsec = static_cast<std::int64_t>(nanos % 1000000000ULL);
         return 0;
@@ -798,25 +799,47 @@ int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
 }
 
 int APS5_VABI clock_settime_nid_postfix(int clockId, const KernelTimespec* tp) {
+    if (tp == nullptr) {
+        *__error_nid_postfix() = GUEST_EINVAL;
+        return -1;
+    }
     KernelTimespec time{};
-    if (tp == nullptr || !ReadGuestTime(&time, tp, sizeof(time))) {
+    if (!ReadGuestTime(&time, tp, sizeof(time))) {
         *__error_nid_postfix() = GUEST_EFAULT;
         return -1;
     }
-    static_cast<void>(clockId);
+    if (time.tv_sec < 0 || time.tv_nsec < 0 || time.tv_nsec >= 1000000000LL) {
+        *__error_nid_postfix() = GUEST_EINVAL;
+        return -1;
+    }
+    if (clockId == 16 || clockId == 17) return 0;
+    if (clockId != 0) {
+        *__error_nid_postfix() = GUEST_EINVAL;
+        return -1;
+    }
     *__error_nid_postfix() = GUEST_EPERM;
     return -1;
 }
 
 int SetTimeOfDay_nid_no_patch(const KernelTimeval* tv, const KernelTimezone* tz) {
+    if (tv == nullptr && tz == nullptr) return 0;
     KernelTimeval time{};
-    KernelTimezone zone{};
     if (tv != nullptr && !ReadGuestTime(&time, tv, sizeof(time))) {
         *__error_nid_postfix() = GUEST_EFAULT;
         return -1;
     }
-    if (tz != nullptr && !ReadGuestTime(&zone, tz, sizeof(zone))) {
-        *__error_nid_postfix() = GUEST_EFAULT;
+    if (tz != nullptr) {
+        KernelTimezone zone{};
+        if (!ReadGuestTime(&zone, tz, sizeof(zone))) {
+            *__error_nid_postfix() = GUEST_EFAULT;
+            return -1;
+        }
+        static_cast<void>(zone);
+        *__error_nid_postfix() = GUEST_EPERM;
+        return -1;
+    }
+    if (time.tv_sec < 0 || time.tv_usec < 0 || time.tv_usec >= 1000000LL) {
+        *__error_nid_postfix() = GUEST_EINVAL;
         return -1;
     }
     *__error_nid_postfix() = GUEST_EPERM;

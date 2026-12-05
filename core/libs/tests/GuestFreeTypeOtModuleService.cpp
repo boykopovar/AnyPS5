@@ -2,16 +2,20 @@
 
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <limits>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -68,9 +72,11 @@ void* Lookup(GuestServiceModuleRec* module, const char* id) {
 
 template <typename TCall>
 void RequireThrows(TCall call) {
+    errno = 73;
     try {
         call();
     } catch (const std::exception&) {
+        Require(errno == 73, "rejected lookup changed errno");
         return;
     }
     Require(false, "inaccessible or malformed record was accepted");
@@ -181,6 +187,56 @@ void InvalidRecords() {
     RequireThrows([&] { Lookup(&own.record, nullptr); });
     library.numModules = 33;
     RequireThrows([&] { Lookup(&own.record, nullptr); });
+
+    const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 7;
+    RequireThrows([&] { Lookup(reinterpret_cast<GuestServiceModuleRec*>(nearMax), nullptr); });
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
+    auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(region != nullptr, "cannot allocate test pages");
+    DWORD previous = 0;
+    Require(VirtualProtect(region, page, PAGE_READONLY, &previous) != 0, "cannot mark readonly page");
+    Require(VirtualProtect(region + page, page, PAGE_NOACCESS, &previous) != 0, "cannot mark guard page");
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* region = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(region != MAP_FAILED, "cannot allocate test pages");
+    Require(mprotect(region, page, PROT_READ) == 0, "cannot mark readonly page");
+    Require(mprotect(region + page, page, PROT_NONE) == 0, "cannot mark guard page");
+#endif
+    auto* guard = region + page;
+    RequireThrows([&] { Lookup(reinterpret_cast<GuestServiceModuleRec*>(guard), "local"); });
+    RequireThrows([&] { Lookup(reinterpret_cast<GuestServiceModuleRec*>(guard - 8), "local"); });
+
+    own.record.clazz = reinterpret_cast<GuestModuleClass*>(guard);
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+    own.record.clazz = &own.clazz;
+    own.clazz.get_interface = region;
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+    own.clazz.get_interface = nullptr;
+    own.record.library = reinterpret_cast<GuestServiceLibraryRec*>(guard);
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+    Module badCandidate;
+    badCandidate.clazz.get_interface = region;
+    own.record.library = &library;
+    library.numModules = 1;
+    library.modules[0] = &badCandidate.record;
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+    library.modules[0] = reinterpret_cast<GuestServiceModuleRec*>(guard);
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+#ifdef _WIN32
+    Require(VirtualFree(region, 0, MEM_RELEASE) != 0, "cannot release test pages");
+#else
+    Require(munmap(region, page * 2) == 0, "cannot release test pages");
+#endif
 }
 
 }

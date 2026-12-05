@@ -288,8 +288,8 @@ std::string_view UnsupportedReason(std::uint32_t header) {
     switch (opcode) {
         case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x20: case 0x22: case 0x26: case 0x27:
         case 0x2a: case 0x2d: case 0x2f: case 0x35: case 0x37: case 0x40: case 0x42: case 0x45: case 0x46: case 0x50:
-        case 0x58: case 0x63: case 0x64: case 0x69: case 0x76: case 0x79: case 0x7a:
-        case 0x51: case 0x81: case 0x83: case 0x91: case 0x9f: case 0x28: return {};
+        case 0x58: case 0x5d: case 0x63: case 0x64: case 0x69: case 0x76: case 0x79: case 0x7a:
+        case 0x51: case 0x81: case 0x83: case 0x91: case 0x9f: case 0x28: case 0x8e: return {};
         case 0x24: case 0x25: case 0x2c: case 0x38:
             if (IndirectDrawsDisabled()) return "graphics draw, shader stages and guest render-target materialization are not implemented";
             return {};
@@ -306,7 +306,6 @@ std::string_view UnsupportedReason(std::uint32_t header) {
         case 0x49: return {};
         case 0x43: case 0x47: case 0x48:
             return "guest cache actions, GPU events and interrupt delivery are not implemented";
-        case 0x8e: return "GPU LOD statistics are not implemented; synthetic results are forbidden";
         case 0x41: case 0x68: case 0x78:
             return "opcode is named but has no handler in the reference dispatch table";
         default: return "opcode is not known in the reference";
@@ -314,10 +313,45 @@ std::string_view UnsupportedReason(std::uint32_t header) {
 }
 
 constexpr std::uint32_t ConditionCachePolicy = 3u << 25u;
+constexpr std::uint32_t ContextStateShadowControl = 0x80018001u;
 constexpr std::uint32_t ConditionalWordsMask = 0x3fffu;
 constexpr std::uint32_t DmaSourceCachePolicy = 3u << 13u;
 constexpr std::uint32_t DmaDestinationCachePolicy = 3u << 25u;
 constexpr std::uint32_t WriteDataCachePolicy = 3u << 25u;
+constexpr std::uint32_t PredicatedHeaderFlag = 1u;
+constexpr std::uint32_t RegisterWriteHeaderFlags = 6u;
+
+namespace {
+
+const std::array<std::uint64_t, 4> OpcodesWithoutReason = [] {
+    std::array<std::uint64_t, 4> bits{};
+    for (std::uint32_t opcode = 0; opcode < 0x100u; ++opcode) {
+        if (opcode == 0x10u || opcode == 0x24u || opcode == 0x25u || opcode == 0x2cu || opcode == 0x38u) continue;
+        if (UnsupportedReason(opcode << 8u).empty()) bits[opcode >> 6u] |= 1ull << (opcode & 63u);
+    }
+    return bits;
+}();
+
+bool WithoutReason(std::uint32_t opcode) {
+    return ((OpcodesWithoutReason[opcode >> 6u] >> (opcode & 63u)) & 1u) != 0;
+}
+
+bool RegisterWriteOpcode(std::uint32_t opcode) {
+    return opcode - 0x69u < 0x12u && ((0x32001u >> (opcode - 0x69u)) & 1u) != 0;
+}
+
+void ValidateRegisterWrite(std::span<const std::uint32_t> packet, std::uint32_t opcode, std::uint32_t queue) {
+    if (IsTagMarker(packet)) return;
+    if (opcode != 0x76) require(queue == 0, "graphics packet in compute queue");
+    require(packet.size() >= 3, "register packet has no values");
+    if (opcode == 0x7a) require((packet[1] & 0xf0000000u) == 0 || (packet.size() == 3 && (packet[1] == 0x20000243u || packet[1] == 0x10000242u)), "indexed register bank selection is not implemented");
+    const auto offset = registerOffset(packet[1]);
+    if (offset.has_value()) require(packet.size() - 2 <= 0x10000u - *offset, "register range overflow");
+}
+
+[[gnu::noinline]] void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue, std::uint32_t header, std::uint32_t opcode);
+
+}
 
 void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
     require(!packet.empty(), "truncated PM4 header");
@@ -330,9 +364,20 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
     require((header & 0xc0000000u) == 0xc0000000u, "unsupported PM4 packet type");
     require(packet.size() == ((header >> 16u) & 0x3fffu) + 2u, "invalid PM4 packet size");
     const auto opcode = (header >> 8u) & 0xffu;
+    if (RegisterWriteOpcode(opcode) && (header & 0xffu & ~(RegisterWriteHeaderFlags | PredicatedHeaderFlag)) == 0) {
+        ValidateRegisterWrite(packet, opcode, queue);
+        return;
+    }
+    if (opcode == 0x10 && (header & 0xffu) == 0 && (packet[1] & 0xffff0000u) != 0x68750000u) return;
+    ValidateGeneral(packet, queue, header, opcode);
+}
+
+namespace {
+
+void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue, std::uint32_t header, std::uint32_t opcode) {
     const auto size = [&](std::size_t count) { require(packet.size() == count, "invalid packet size"); };
     const auto graphics = [&] { require(queue == 0, "graphics packet in compute queue"); };
-    const auto reason = UnsupportedReason(header);
+    const auto reason = WithoutReason(opcode) ? std::string_view{} : UnsupportedReason(header);
     if (!reason.empty() && !(opcode == 0x3f && Predicated(header))) throw std::runtime_error(std::string(reason));
     if (opcode == 0x10) {
         require((header & 3u) == 0, "unsupported NOP header flags");
@@ -366,8 +411,8 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
     // neither changes what the packet writes.
     const auto flags = header & 0xffu;
     const bool registerWrite = opcode == 0x69 || opcode == 0x76 || opcode == 0x79 || opcode == 0x7a || (opcode == 0x37 && ((packet[1] >> 8u) & 0xfu) == 0);
-    auto allowedFlags = opcode == 0x11 || opcode == 0x15 || opcode == 0x16 ? 2u : registerWrite ? 6u : opcode == 0x3c || opcode == 0x93 ? 2u : 0u;
-    if (opcode != 0x20 && opcode != 0x22) allowedFlags |= 1u;
+    auto allowedFlags = opcode == 0x11 || opcode == 0x15 || opcode == 0x16 ? 2u : registerWrite ? RegisterWriteHeaderFlags : opcode == 0x3c || opcode == 0x93 ? 2u : 0u;
+    if (opcode != 0x20 && opcode != 0x22) allowedFlags |= PredicatedHeaderFlag;
     if (queue != 0 && ShaderRecompiler::GcnGuestShaders()) allowedFlags |= 2u;
     if ((flags & ~allowedFlags) != 0) throw std::runtime_error("PM4 header flags 0x" + ToHex(flags) + " are not implemented");
     switch (opcode) {
@@ -381,7 +426,7 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
             size(4);
             require((packet[1] & 0xffff0000u) == 0, "CONTEXT_REG_RMW reserved offset bits are not implemented");
             break;
-        case 0x12: graphics(); size(2); require((packet[1] & ~0xfu) == 0, "unsupported CLEAR_STATE payload bits"); break;
+        case 0x12: graphics(); size(2); require(packet[1] <= 3, "CLEAR_STATE commands above 3 are not implemented"); break;
         case 0x20: {
             graphics();
             size(4);
@@ -458,10 +503,11 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
             require((packet[4] & ~ConditionalWordsMask) == 0, "COND_EXEC reserved count bits are not implemented");
             break;
         case 0x42: size(2); require(packet[1] == 0, "unsupported PFP_SYNC_ME payload"); break;
+        case 0x8e: size(5); require((packet[2] & 0x3fu) == 0 && (packet[4] & ~0x300ffffcu) == 0, "unsupported LOD statistics address alignment or control bits"); break;
         case 0x28:
             graphics();
             size(3);
-            require((packet[1] & 0x7fffffffu) == 0 && (packet[2] & 0x7fffffffu) == 0, "CONTEXT_CONTROL register loading and shadowing are not implemented");
+            require((packet[1] & 0x7fffffffu) == 0 && ((packet[2] & 0x7fffffffu) == 0 || packet[2] == ContextStateShadowControl), "CONTEXT_CONTROL register loading and shadowing are not implemented");
             break;
         case 0x46: {
             const auto eventType = packet[1] & 0x3fu;
@@ -512,6 +558,14 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
             }
             break;
         }
+        case 0x5d:
+            size(5);
+            require((header & 0xffu) == 0, "unsupported PRIME_UTCL2 header flags");
+            require((packet[1] & ~0x4000000fu) == 0, "unsupported PRIME_UTCL2 control flags");
+            require(queue == 0 || (packet[1] & 0x40000000u) == 0, "graphics PRIME_UTCL2 engine in compute queue");
+            require((packet[2] & 0x3fffu) == 0, "unaligned PRIME_UTCL2 address");
+            require(packet[4] <= 0x3fffu, "unsupported PRIME_UTCL2 page count");
+            break;
         case 0x58: {
             require(packet.size() == 7 || packet.size() == 8, "invalid ACQUIRE_MEM packet size");
             const auto controlMask = packet.size() == 8 ? 0x86287fc3u : 0xfeecfffbu | (ShaderRecompiler::GcnGuestShaders() ? GcnVolatileTextureCacheAction : 0u);
@@ -533,15 +587,9 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
             size(5);
             require((packet[1] & 3u) == 0 && packet[4] <= 0x3fffu && (packet[3] == 0x80000000u || ((packet[3] & ~0xffffu) == 0 && packet[4] <= 0x10000u - packet[3])), "unsupported indirect-register address or control fields");
             break;
-        case 0x69: case 0x76: case 0x79: case 0x7a: {
-            if (IsTagMarker(packet)) break;
-            if (opcode != 0x76) graphics();
-            require(packet.size() >= 3, "register packet has no values");
-            if (opcode == 0x7a) require((packet[1] & 0xf0000000u) == 0 || (packet.size() == 3 && (packet[1] == 0x20000243u || packet[1] == 0x10000242u)), "indexed register bank selection is not implemented");
-            const auto offset = registerOffset(packet[1]);
-            if (offset.has_value()) require(packet.size() - 2 <= 0x10000u - *offset, "register range overflow");
+        case 0x69: case 0x76: case 0x79: case 0x7a:
+            ValidateRegisterWrite(packet, opcode, queue);
             break;
-        }
         case 0x59:
             size(2);
             require((packet[1] & ~(RewindValid | RewindOffloadEnable)) == 0, "unsupported REWIND payload bits");
@@ -641,6 +689,8 @@ void Validate(std::span<const std::uint32_t> packet, std::uint32_t queue) {
             break;
         default: throw std::runtime_error("known packet has no validator");
     }
+}
+
 }
 
 bool IsTagMarker(std::span<const std::uint32_t> packet) {
@@ -1042,6 +1092,14 @@ std::uint32_t ReadDrawCount(const DrawParameters::IndirectDraw& indirect) {
     return count;
 }
 
+std::uint32_t ReadDrawCountUnsynced(const DrawParameters::IndirectDraw& indirect) {
+    require(indirect.countIndirect && indirect.countAddress != 0, "indirect draw has no count address");
+    std::uint32_t count = 0;
+    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::IndirectArguments);
+    GuestMemory::ReadCommittedUnsynced(indirect.countAddress, std::as_writable_bytes(std::span(&count, 1)));
+    return count;
+}
+
 DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
     Validate(packet, 0);
     if (IndirectDrawOpcode((packet[0] >> 8u) & 0xffu)) return resolveIndirectDraw(packet, queue);
@@ -1163,6 +1221,21 @@ void executeIndexAttributes(const IndexAttributes& attributes, QueueState& queue
     queue.indexType = attributes.words[3];
 }
 
+void ApplyContextState(std::uint32_t operation, QueueState& queue) {
+    switch (operation) {
+        case 0: queue.ClearContext(); break;
+        case 1: case 3:
+            require(!queue.savedContext.has_value(), "context state is already pushed");
+            queue.PushContext();
+            if (operation == 3) queue.ClearContext();
+            break;
+        case 2:
+            require(queue.savedContext.has_value(), "context state has not been pushed");
+            queue.PopContext();
+            break;
+    }
+}
+
 }
 
 void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
@@ -1179,18 +1252,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 case 0x1a:
                     if (TraceContextState()) std::fprintf(stderr, "[context] op %u: %zu registers, saved %d, cb0 %x info %x mask %x\n", packet[1], queue.context.size(), queue.savedContext.has_value() ? 1 : 0, queue.context.contains(0x318) ? queue.context.at(0x318) : 0u, queue.context.contains(0x31c) ? queue.context.at(0x31c) : 0u, queue.context.contains(0x8e) ? queue.context.at(0x8e) : 0u);
                     APS5_LOG_OUT_DEBUG("CONTEXT_STATE operation=%u targetMaskBefore=0x%x shaderMaskBefore=0x%x", packet[1], queue.context.contains(0x8e) ? queue.context.at(0x8e) : 0u, queue.context.contains(0x8f) ? queue.context.at(0x8f) : 0u);
-                    switch (packet[1]) {
-                        case 0: queue.ClearContext(); break;
-                        case 1: case 3:
-                            require(!queue.savedContext.has_value(), "context state is already pushed");
-                            queue.PushContext();
-                            if (packet[1] == 3) queue.ClearContext();
-                            break;
-                        case 2:
-                            require(queue.savedContext.has_value(), "context state has not been pushed");
-                            queue.PopContext();
-                            break;
-                    }
+                    ApplyContextState(packet[1], queue);
                     APS5_LOG_OUT_DEBUG("CONTEXT_STATE done operation=%u targetMaskAfter=0x%x shaderMaskAfter=0x%x", packet[1], queue.context.contains(0x8e) ? queue.context.at(0x8e) : 0u, queue.context.contains(0x8f) ? queue.context.at(0x8f) : 0u);
                     return;
                 default: throw std::runtime_error("custom packet requires driver execution");
@@ -1200,7 +1262,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             return;
         case 0x12:
             APS5_LOG_OUT_DEBUG("CLEAR_STATE targetMaskBefore=0x%x shaderMaskBefore=0x%x", queue.context.contains(0x8e) ? queue.context.at(0x8e) : 0u, queue.context.contains(0x8f) ? queue.context.at(0x8f) : 0u);
-            queue.ClearContext(); return;
+            ApplyContextState(packet[1], queue); return;
         case 0x13: queue.indexBufferSize = packet[1]; return;
         case 0x20: {
             const auto operation = (packet[1] >> 16u) & 7u;
@@ -1355,7 +1417,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             GuestMemory::Write(destination, data);
             return;
         }
-        case 0x28: return;
+        case 0x28: case 0x5d: case 0x8e: return;
         case 0x50: {
             const std::size_t bytes = DmaBytes(packet);
             if (bytes == 0 || dmaDestination(packet) == DmaDestinationNowhere) return;

@@ -56,7 +56,7 @@ static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "Tessel
 constexpr std::uint32_t FileMagic = 0x4c4a5041u;
 // Bumped when the recipe codec, CanonicalPipelineState or the store key change in a way the
 // layout guards above do not catch (a field renumbered or reinterpreted at the same size).
-constexpr std::uint32_t FileFormat = 19u;
+constexpr std::uint32_t FileFormat = 20u;
 constexpr std::uint32_t ModuleRecord = 1u;
 constexpr std::uint32_t GraphicsRecord = 2u;
 constexpr std::uint32_t ComputeRecord = 3u;
@@ -241,6 +241,7 @@ void encodeState(Writer& writer, const State& state) {
     writer.Bool(state.mergedCoverage);
     writer.Bool(state.truncatedCoverage);
     for (const auto mask : state.quadSampleMask) writer.Raw(mask);
+    writer.Bool(state.pixelEarlyZ);
     writer.U32(state.depthRemap.mode);
     writer.Bool(state.vertexPoints);
     writer.Raw(state.pointSize);
@@ -317,6 +318,7 @@ void decodeState(Reader& reader, State& state) {
     state.mergedCoverage = reader.Bool();
     state.truncatedCoverage = reader.Bool();
     for (auto& mask : state.quadSampleMask) mask = reader.Raw<std::uint16_t>();
+    state.pixelEarlyZ = reader.Bool();
     state.depthRemap.mode = reader.U32();
     state.vertexPoints = reader.Bool();
     state.pointSize = reader.Raw<float>();
@@ -1622,6 +1624,7 @@ State CanonicalPipelineState(const State& state) {
     canonical.mergedCoverage = state.mergedCoverage;
     canonical.truncatedCoverage = state.truncatedCoverage;
     canonical.quadSampleMask = state.quadSampleMask;
+    canonical.pixelEarlyZ = state.pixelEarlyZ;
     canonical.depthRemap.mode = state.depthRemap.mode;
     canonical.vertexPoints = state.vertexPoints;
     canonical.pointSize = state.pointSize;
