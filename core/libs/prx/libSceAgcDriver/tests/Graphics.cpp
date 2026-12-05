@@ -8607,6 +8607,30 @@ void descriptorCacheTests() {
     Require(mock.live == 0, "the lavapipe descriptor cache leaked a pool or layout");
 }
 
+void descriptorKeptLimitTest() {
+    using AgcDriver::Graphics::DescriptorCache;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.limits.maxDescriptorSetStorageBuffers = 16;
+    context.storageBufferUpdateAfterBind = true;
+    context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxPerStageUpdateAfterBindResources = 16384;
+    {
+        DescriptorCache cache(context);
+        const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorBindingFlags update = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+        const std::array<std::uint32_t, 4> key{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT};
+        const auto layout = cache.Layout(key, std::span(&binding, 1), true, std::span(&update, 1));
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097};
+        std::vector<DescriptorCache::SetAllocation> sets;
+        for (std::size_t i = 0; i != 65537u; ++i) sets.push_back(cache.AllocateRewritten(layout, std::span(&size, 1), true));
+        for (const auto& allocation : sets) cache.Recycle(layout, allocation);
+        Require(cache.Counters().recycledDedicatedSets == 65536u, "the environment setting exceeded the kept descriptor limit");
+    }
+    Require(mock.live == 0, "the retained descriptor limit test leaked a pool or layout");
+}
+
 void descriptorRecycleTests() {
     using AgcDriver::Graphics::DescriptorCache;
     using AgcDriver::Graphics::Recorder;
@@ -16360,6 +16384,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-cache") {
             descriptorCacheTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--descriptor-kept-limit") {
+            descriptorKeptLimitTest();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-recycle") {
