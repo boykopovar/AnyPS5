@@ -95,6 +95,8 @@ std::optional<std::uint64_t> CgroupHeadroom(const std::string& root, std::string
 }
 
 std::optional<std::uint64_t> MountedCgroupHeadroom(std::istream& mounts, const std::string& leaf, const std::function<std::optional<std::uint64_t>(const std::string&)>& readNumber) {
+    bool matchedMount = false;
+    bool inheritedMount = false;
     std::optional<std::uint64_t> headroom;
     std::string line;
     while (std::getline(mounts, line)) {
@@ -103,12 +105,17 @@ std::optional<std::uint64_t> MountedCgroupHeadroom(std::istream& mounts, const s
         std::string ignored, root, mount;
         if (!(fields >> ignored >> ignored >> ignored >> root >> mount)) continue;
         root = mountPath(root);
+        const bool inherited = root == "/.." || root.starts_with("/../");
+        inheritedMount |= inherited;
         std::string relative;
         if (root == "/") relative = leaf;
         else if (leaf.starts_with(root + '/')) relative = leaf.substr(root.size());
-        else if (leaf != root && leaf != "/") continue;
+        else if (leaf != root && (inherited || leaf != "/")) continue;
+        if (relative.ends_with("/..") || relative.find("/../") != std::string::npos) continue;
+        matchedMount = true;
         if (const auto room = CgroupHeadroom(mountPath(mount), std::move(relative), readNumber)) headroom = headroom ? std::min(*headroom, *room) : *room;
     }
+    if (inheritedMount && !matchedMount) return 0;
     return headroom;
 }
 

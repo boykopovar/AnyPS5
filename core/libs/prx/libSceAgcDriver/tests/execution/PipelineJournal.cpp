@@ -1223,6 +1223,20 @@ void CompileOnlyReplayTests() {
         AgcDriver::Graphics::FlushPipelineJournal();
     }
     Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
+    std::promise<void> releaseInput;
+    const auto release = releaseInput.get_future().share();
+    std::promise<void> inputEntered;
+    const auto entered = inputEntered.get_future();
+    Require(AgcDriver::Graphics::RunOnPipelineJournalWriter([&inputEntered, release] {
+        inputEntered.set_value();
+        release.wait();
+    }, 1), "the journal rejected a test input");
+    const bool running = entered.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    const bool refusedWhileWriting = Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr;
+    releaseInput.set_value();
+    AgcDriver::Graphics::FlushPipelineJournal();
+    Require(running && refusedWhileWriting, "an exclusive cache claim overlapped an accepted input write");
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "an idle input writer retained the cache-use lock");
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
         if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
@@ -1236,6 +1250,12 @@ void CompileOnlyReplayTests() {
         const auto after = Snapshot();
         Require(after.journal.replaySkipped == before.journal.replaySkipped + 1 && after.journal.replayFailed == before.journal.replayFailed && after.journal.replayRejected == before.journal.replayRejected, "compile-only replay did not skip exactly the graphics record");
         Require(warm.ComputePipelinesCreated() == 1, "the compile-only device did not count its compute pipeline");
+        const auto code = ComputeCode(0);
+        const auto shader = CompileCompute(warm, code, AddressWords(compute), 32);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+        const bool push = AgcDriver::Graphics::PushConstantStages(stages) != 0;
+        Require(warm.ReplayComputePipeline(shader, push) == AgcDriver::Graphics::ComputePipelineReplayStatus::Built &&
+                warm.HasComputePipeline(shader), "compile-only replay did not retain the compute pipeline for teardown");
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);

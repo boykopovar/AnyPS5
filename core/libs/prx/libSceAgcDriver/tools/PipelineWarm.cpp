@@ -25,6 +25,9 @@
 #include <psapi.h>
 #else
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #endif
 
 namespace {
@@ -49,6 +52,20 @@ std::uint64_t AvailableBytes() {
     status.dwLength = sizeof(status);
     if (GlobalMemoryStatusEx(&status) == 0) throw std::runtime_error("GlobalMemoryStatusEx failed");
     return status.ullAvailPhys;
+#elif defined(__APPLE__)
+    const auto host = mach_host_self();
+    struct ReleaseHost {
+        mach_port_t port;
+        ~ReleaseHost() { mach_port_deallocate(mach_task_self(), port); }
+    } release{host};
+    vm_size_t pageBytes = 0;
+    vm_statistics64_data_t memory{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(host, &pageBytes) != KERN_SUCCESS ||
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&memory), &count) != KERN_SUCCESS) {
+        throw std::runtime_error("available host memory could not be measured");
+    }
+    return (static_cast<std::uint64_t>(memory.free_count) + memory.inactive_count) * pageBytes;
 #else
     const auto available = AgcDriver::HostCompileHeadroom();
     if (!available) throw std::runtime_error("available host memory could not be measured");
@@ -174,6 +191,7 @@ private:
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "pipeline warm: memory sampling failed: %s\n", error.what());
                 samplingFailed = true;
+                stopped.store(true, std::memory_order_release);
                 device.CancelPipelineWarm();
                 return;
             }

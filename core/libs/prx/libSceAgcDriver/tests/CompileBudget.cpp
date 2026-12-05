@@ -158,6 +158,13 @@ void CheckBackgroundLeavesTheReserve() {
     CompileMemory exact([] { return std::optional<std::uint64_t>{ModuleCost + reserve}; }, 1ms, reserve);
     const CompileMemory::Background admitted(exact, Module);
     Require(admitted.Admitted(), "a background compile that leaves exactly the reserve was held");
+    const auto unavailable = [] { return std::optional<std::uint64_t>{}; };
+    CompileMemory unknown(unavailable, 1ms, reserve);
+    const CompileMemory::Background admittedWithoutMeasurement(unknown, Module);
+    Require(admittedWithoutMeasurement.Admitted(), "background compilation with a reserve needed a host measurement");
+    CompileMemory noReserve(unavailable, 1ms);
+    const CompileMemory::Background allowed(noReserve, Module);
+    Require(allowed.Admitted(), "background compilation with no reserve needed a host measurement");
     CompileMemory starved([] { return std::optional<std::uint64_t>{reserve - 1}; }, 1ms, reserve);
     const CompileMemory::Background empty(starved, 0);
     Require(!empty.Admitted(), "a background compile was admitted with less headroom than the reserve");
@@ -350,12 +357,19 @@ void CheckMountedCgroupHeadroom() {
         {"/unrelated/memory.max", 100},
         {"/unrelated/memory.current", 100},
     };
-    const auto headroom = AgcDriver::MountedCgroupHeadroom(mounts, "/container/work", [&](const std::string& path) -> std::optional<std::uint64_t> {
+    const auto readNumber = [&](const std::string& path) -> std::optional<std::uint64_t> {
         const auto found = files.find(path);
         if (found == files.end()) return std::nullopt;
         return found->second;
-    });
-    Require(headroom == 50u, "the cgroup subtree mount hid the tighter leaf allowance");
+    };
+    Require(AgcDriver::MountedCgroupHeadroom(mounts, "/container/work", readNumber) == 50u, "the cgroup subtree mount hid the tighter leaf allowance");
+    const std::string inherited = "36 25 0:32 /.. /cgroup\\040mount rw - cgroup2 cgroup rw\n";
+    std::istringstream mapped(inherited);
+    Require(AgcDriver::MountedCgroupHeadroom(mapped, "/../work", readNumber) == 50u, "the inherited mount hid the matching leaf allowance");
+    std::istringstream unresolved(inherited);
+    Require(AgcDriver::MountedCgroupHeadroom(unresolved, "/work", readNumber) == 0u, "an unresolved inherited mount allowed a background compile");
+    std::istringstream remounted(inherited + "37 25 0:32 / /cgroup\\040mount rw - cgroup2 cgroup rw\n");
+    Require(AgcDriver::MountedCgroupHeadroom(remounted, "/work", readNumber) == 50u, "an inherited mount hid a matching namespace mount");
 }
 
 void CheckJobLimitDoesNotConsumeTheHostReserve() {

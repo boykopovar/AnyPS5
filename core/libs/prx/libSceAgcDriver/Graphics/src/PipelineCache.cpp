@@ -76,6 +76,58 @@ std::uint64_t saveReserveBytes(const HostMemory& memory) {
 }
 
 #ifdef _WIN32
+class CacheReadHandle {
+public:
+    explicit CacheReadHandle(const std::filesystem::path& path) {
+        std::error_code error;
+        const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+        if (error) return;
+        handle = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                             nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle == INVALID_HANDLE_VALUE) {
+            const auto code = GetLastError();
+            missing = code == ERROR_FILE_NOT_FOUND || code == ERROR_PATH_NOT_FOUND;
+        }
+    }
+
+    ~CacheReadHandle() {
+        if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle);
+    }
+
+    CacheReadHandle(const CacheReadHandle&) = delete;
+    CacheReadHandle& operator=(const CacheReadHandle&) = delete;
+
+    bool Missing() const { return missing; }
+
+    std::int64_t Size() const {
+        LARGE_INTEGER size{};
+        return handle != INVALID_HANDLE_VALUE && GetFileSizeEx(handle, &size) ? size.QuadPart : -1;
+    }
+
+    bool Seek(std::int64_t offset) const {
+        LARGE_INTEGER position{};
+        position.QuadPart = offset;
+        return SetFilePointerEx(handle, position, nullptr, FILE_BEGIN) != 0;
+    }
+
+    bool Read(void* output, std::size_t bytes) const {
+        if (handle == INVALID_HANDLE_VALUE) return false;
+        auto* destination = static_cast<std::byte*>(output);
+        while (bytes != 0) {
+            const auto chunk = static_cast<DWORD>(std::min<std::size_t>(bytes, MAXDWORD));
+            DWORD count = 0;
+            if (!ReadFile(handle, destination, chunk, &count, nullptr) || count == 0) return false;
+            bytes -= count;
+            destination += count;
+        }
+        return true;
+    }
+
+private:
+    HANDLE handle = INVALID_HANDLE_VALUE;
+    bool missing = false;
+};
+
 std::optional<std::size_t> mappedSaveFromBytes() {
     const char* text = std::getenv("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB");
     if (text != nullptr && std::strcmp(text, "off") == 0) return std::nullopt;
@@ -163,23 +215,27 @@ std::span<const std::byte> PipelineCache::File::Payload() const {
 PipelineCache::File PipelineCache::readFile(bool verifyUnchanged) const try {
     File file;
     if (path.empty()) return file;
-    std::error_code error;
 #ifdef _WIN32
-    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-    if (error) {
-        file.state = FileState::Unreadable;
-        return file;
-    }
+    const CacheReadHandle input(path);
+    if (input.Missing()) return file;
+    const auto length = input.Size();
+    const auto seek = [&](std::size_t offset) { return input.Seek(offset); };
+    const auto read = [&](void* output, std::size_t bytes) { return input.Read(output, bytes); };
 #else
-    const auto& native = path;
-#endif
-    std::ifstream input(native, std::ios::binary | std::ios::ate);
+    std::ifstream input(path, std::ios::binary | std::ios::ate);
     if (!input) {
-        const bool exists = std::filesystem::exists(native, error);
+        std::error_code error;
+        const bool exists = std::filesystem::exists(path, error);
         file.state = exists || error ? FileState::Unreadable : FileState::Missing;
         return file;
     }
     const auto length = input.tellg();
+    const auto seek = [&](std::size_t offset) { return static_cast<bool>(input.seekg(offset)); };
+    const auto read = [&](void* output, std::size_t bytes) {
+        return bytes <= static_cast<std::size_t>(std::numeric_limits<std::streamsize>::max()) &&
+               static_cast<bool>(input.read(static_cast<char*>(output), static_cast<std::streamsize>(bytes)));
+    };
+#endif
     if (length < 0 || static_cast<std::uint64_t>(length) > std::numeric_limits<std::size_t>::max()) {
         file.state = FileState::Unreadable;
         return file;
@@ -190,8 +246,7 @@ PipelineCache::File PipelineCache::readFile(bool verifyUnchanged) const try {
         file.invalidReason = "truncated";
         return file;
     }
-    input.seekg(0);
-    if (!input.read(reinterpret_cast<char*>(&file.header), sizeof(file.header))) {
+    if (!seek(0) || !read(&file.header, sizeof(file.header))) {
         file.state = FileState::Unreadable;
         return file;
     }
@@ -215,7 +270,7 @@ PipelineCache::File PipelineCache::readFile(bool verifyUnchanged) const try {
         file.invalidReason = "no Vulkan header";
         return file;
     }
-    if (!input.read(reinterpret_cast<char*>(&vulkan), sizeof(vulkan))) {
+    if (!read(&vulkan, sizeof(vulkan))) {
         file.state = FileState::Unreadable;
         return file;
     }
@@ -223,14 +278,17 @@ PipelineCache::File PipelineCache::readFile(bool verifyUnchanged) const try {
         file.invalidReason = "made for another device or driver";
         return file;
     }
-    input.seekg(sizeof(FileHeader));
+    if (!seek(sizeof(FileHeader))) {
+        file.state = FileState::Unreadable;
+        return file;
+    }
     std::uint64_t checksum = 0;
     if (verifyUnchanged && holdsFile && settledFile == file.header) {
         PayloadHash hash(file.header.dataBytes);
         std::array<std::byte, 64u * 1024u> chunk{};
         for (auto remaining = file.header.dataBytes; remaining != 0;) {
             const auto part = static_cast<std::size_t>(std::min<std::uint64_t>(remaining, chunk.size()));
-            if (!input.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(part))) {
+            if (!read(chunk.data(), part)) {
                 file.state = FileState::Unreadable;
                 return file;
             }
@@ -248,7 +306,7 @@ PipelineCache::File PipelineCache::readFile(bool verifyUnchanged) const try {
         }
         file.contents.resize(bytes);
         std::memcpy(file.contents.data(), &file.header, sizeof(FileHeader));
-        if (!input.read(reinterpret_cast<char*>(file.contents.data() + sizeof(FileHeader)), static_cast<std::streamsize>(file.header.dataBytes))) {
+        if (!read(file.contents.data() + sizeof(FileHeader), bytes - sizeof(FileHeader))) {
             file.state = FileState::Unreadable;
             return file;
         }
@@ -268,20 +326,11 @@ PipelineCache::File PipelineCache::readFile(bool verifyUnchanged) const try {
 
 std::optional<PipelineCache::FileHeader> PipelineCache::readHeader() const {
     if (path.empty()) return std::nullopt;
-#ifdef _WIN32
-    std::error_code error;
-    const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-    if (error) return std::nullopt;
-    const auto file = CreateFileW(native.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                  nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return std::nullopt;
-    struct Close { HANDLE file; ~Close() { CloseHandle(file); } } close{file};
     FileHeader header{};
-    DWORD readBytes = 0;
-    if (!ReadFile(file, &header, sizeof(header), &readBytes, nullptr) || readBytes != sizeof(header)) return std::nullopt;
+#ifdef _WIN32
+    if (!CacheReadHandle(path).Read(&header, sizeof(header))) return std::nullopt;
 #else
     std::ifstream file(path, std::ios::binary);
-    FileHeader header{};
     if (!file.read(reinterpret_cast<char*>(&header), sizeof(header))) return std::nullopt;
 #endif
     if (header.magic != FileMagic || header.format != FileFormat) return std::nullopt;
