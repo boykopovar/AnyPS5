@@ -960,6 +960,15 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             Require(false, what + ": faulted output word " + std::to_string(unexpected - outcome.words.begin()) + " is " + Hex(*unexpected) + ", expected zero or untouched 0xdeadbeef");
         }
     };
+    for (const auto clamp : {4u, 5u, 7u}) {
+        auto sampler = PointClamp;
+        sampler[0] = (sampler[0] & ~7u) | clamp;
+        SetRecord(0, sampler, floatImage);
+        Keys[0] = 0;
+        Keys[1] = 0;
+        const auto tested = RunDirectCode(device, TableCode, PointClamp, floatImage);
+        requireFault(tested, "half-border or mirrored-border addressing", "unsupported table clamp " + std::to_string(clamp));
+    }
     for (const auto bcSwizzle : {0u, 4u}) {
         auto image = floatImage;
         image[3] |= bcSwizzle << 25u;
