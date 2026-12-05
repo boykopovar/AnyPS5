@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "TestEnvironment.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
