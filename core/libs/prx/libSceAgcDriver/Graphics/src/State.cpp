@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
@@ -23,6 +24,7 @@
 #include <array>
 #include <sstream>
 #include <string_view>
+#include <spirv/unified1/spirv.hpp>
 
 namespace AgcDriver::Graphics {
 
@@ -1209,8 +1211,8 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if ((swap != 0 && swap != 2) || number != unorm) return fail();
             return {VK_FORMAT_R5G6B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(swap == 2 ? 0xe4u : 0xc6u)};
         case 17:
-            if (swap != 0 || number != unorm) return fail();
-            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, 0xc6u};
+            if (swap > 1 || number != unorm) return fail();
+            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(alternate ? 0xe4u : 0xc6u)};
         case 19:
             if (swap != 2 || number != unorm) return fail();
             return {VK_FORMAT_R16_UINT, 2, 0x1bu, ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4};
@@ -1435,7 +1437,7 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         validate(outputType == 2 || (outputType == 1 && (!vertexWorkgroup || inputPrimitive == 2)) || (outputType == 0 && !vertexWorkgroup), "VGT_GS_OUT_PRIM_TYPE other than a triangle strip, a line strip from a geometry program or a line list, or a point list from a geometry program, is unsupported");
         const auto outputSize = outputType == 0 ? 1u : outputType == 1 ? 2u : 3u;
         const auto verticesPerPrimitive = vertexWorkgroup ? outputSize : read(queue.context, 0x2ce);
-        validate((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6) && verticesPerPrimitive >= outputSize, "unsupported geometry input or output assembly");
+        validate((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6 || inputPrimitive == 7) && verticesPerPrimitive >= outputSize, "unsupported geometry input or output assembly");
         const auto inputSize = inputPrimitive == 1 ? 1u : inputPrimitive == 2 ? 2u : 3u;
         validate(vertices >= inputSize && maxVertices != 0 && (!vertexWorkgroup || maxVertices >= inputSize) && maxVertices <= 256 && verticesPerPrimitive <= 256, "invalid geometry subgroup output");
         const auto inputStep = inputPrimitive == 5 || inputPrimitive == 6 ? 1u : inputSize;
@@ -1795,6 +1797,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         case 3: result.topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
         case 7:
         case 17:
+            if (result.stages.mesh.has_value()) {
+                result.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                break;
+            }
             Require(result.stages.path == ShaderPath::Vertex, "rect-list requires vertex routing");
             result.rectList = true;
             result.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
@@ -2023,6 +2029,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         APS5_LOG_OUT_DEBUG("No color target, screen BR register=0x%x", screenBottomRight);
         result.renderExtent = {std::max(screenBottomRight & 0xffffu, 1u), std::max(screenBottomRight >> 16u, 1u)};
         APS5_LOG_OUT_DEBUG("Render extent from screen=%ux%u", result.renderExtent.width, result.renderExtent.height);
+    }
+    if (const auto& split = queue.splitRenderExtent) {
+        Require((result.hasColorTarget || result.depth) && (*split)[0] <= result.renderExtent.width && (*split)[1] <= result.renderExtent.height, "a pass of a late-test merge split whose targets do not cover the unsplit draw's render extent");
+        result.renderExtent = {(*split)[0], (*split)[1]};
     }
     result.quadSampleMask = decodeQuadSampleMask(cx, result.samples);
     result.pixelEarlyZ = !PixelProgramSkipped(queue) && PixelEarlyZ(read(cx, 0x203));
@@ -2351,10 +2361,33 @@ GuestTextureResource TargetMergeSurface(const ColorTarget& color) {
     return surface;
 }
 
+namespace {
+
+bool stencilWrites(const State& state) {
+    const auto writes = [](const VkStencilOpState& face) { return (face.writeMask & 0xffu) != 0 && (face.failOp != VK_STENCIL_OP_KEEP || face.passOp != VK_STENCIL_OP_KEEP || face.depthFailOp != VK_STENCIL_OP_KEEP); };
+    return state.stencilTest && (writes(state.stencilFront) || writes(state.stencilBack));
+}
+
+}
+
 bool DepthStencilWrites(const State& state) {
     if (!state.depth) return false;
-    const auto writes = [](const VkStencilOpState& face) { return (face.writeMask & 0xffu) != 0 && (face.failOp != VK_STENCIL_OP_KEEP || face.passOp != VK_STENCIL_OP_KEEP || face.depthFailOp != VK_STENCIL_OP_KEEP); };
-    return state.depthWrite || (state.stencilTest && (writes(state.stencilFront) || writes(state.stencilBack)));
+    return state.depthWrite || stencilWrites(state);
+}
+
+std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities) {
+    if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityFragmentShaderPixelInterlockEXT)) == capabilities.end() || std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) == capabilities.end()) return 0;
+    if (const auto renderControl = find(context, 0x000); renderControl != context.end() && (renderControl->second & 1u) != 0) return 0;
+    if (!state.pixelKill || state.pixelEarlyZ || !state.depth || !state.depthWrite || stencilWrites(state) || (state.depthCompare != VK_COMPARE_OP_EQUAL && state.depthCompare != VK_COMPARE_OP_LESS_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_GREATER_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_ALWAYS) || state.depthBoundsTest || state.alphaToCoverage) return 0;
+    if (pixel.depthExportEnable || pixel.stencilRefExportEnable || pixel.sampleMaskExportEnable || pixel.quadPixelMask != 0xfu || std::ranges::any_of(pixel.quadSampleMask, [](std::uint16_t mask) { return mask != 0xffffu; })) return 0;
+    std::uint32_t targets = 0;
+    for (const auto& color : state.colors) {
+        if (color.partialWriteMask == 0) continue;
+        if (targets != 0 || color.samples != 1u || color.slot >= 8u) return 0;
+        targets = 0xfu << (color.slot * 4u);
+    }
+    const auto* recorder = Recorder::Active();
+    return recorder != nullptr && recorder->CountingSamples() ? 0u : targets;
 }
 
 bool DepthStencilTests(const State& state) {
@@ -2959,7 +2992,6 @@ std::optional<DepthExpandPass> DecodeDepthExpandPass(const QueueState& queue) {
     if (((zInfo >> 4u) & 0x1fu) != 24u) reject("of a depth surface in a swizzle mode other than SW_64KB_Z_X");
     if ((zInfo & 0x000f1000u) != 0) reject("of a partially resident or mipmapped depth surface");
     if ((view & 0x3c000000u) != 0) reject("of a depth view with a mip level");
-    if ((value(0x207) & LayerExports) != 0) reject("with layer exports");
     if (((source | destination | (planes.stencil ? base(0x013, 0x01b) | base(0x015, 0x01d) : 0u)) & 0xffffu) != 0) reject("between bases that are not 64 KiB aligned");
     zero(cx, 0x80, ~0u, "window offset");
     if (const auto viewportControl = read(cx, 0x206); viewportControl != 0x43fu) throw std::runtime_error(vteMessage(viewportControl));

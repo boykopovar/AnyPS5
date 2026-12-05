@@ -163,7 +163,7 @@ int APS5_VABI sceMoveIsReproductionModel(int32_t handle) {
     std::lock_guard lock(stateMutex);
     if (!initialized) return MOVE_ERROR_NOT_INIT;
     if (handle <= 0 || !openHandles.contains(handle)) return MOVE_ERROR_INVALID_PORT;
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceMoveIsValidHandle(int32_t handle) {
