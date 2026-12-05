@@ -176,6 +176,7 @@ SceSaveDataTitleId TitleId(const char* name) {
 }
 
 int BackUp(const char* name) {
+    std::filesystem::create_directories(std::filesystem::path("_sd") / name);
     const auto dirName = DirName(name);
     const auto titleId = TitleId("PPSA00000");
     SaveDataBackup backup{};
@@ -266,8 +267,6 @@ void CheckBackupDelivery(int* firstTag) {
 }
 
 void CheckUmountWithBackupDelivery(int* firstTag) {
-    std::filesystem::create_directories("app0/sce_sys");
-    WriteText("app0/sce_sys/param.json", "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}");
     auto dirName = DirName("mounted");
     SaveDataMount3 mount{};
     mount.user_id = User;
@@ -280,6 +279,21 @@ void CheckUmountWithBackupDelivery(int* firstTag) {
     Check(WaitForCalls(before + 1), "umountWithBackup's completion reaches the callback within 5 s");
     Check(CallCount() == before + 1, "umountWithBackup is delivered once");
     if (CallCount() >= before + 1) CheckDelivered(before, 1, firstTag, 1, "mounted", "the umountWithBackup event");
+}
+
+void CheckUmount2WithBackupDelivery(int* firstTag) {
+    auto dirName = DirName("mounted2");
+    SaveDataMount3 mount{};
+    mount.user_id = User;
+    mount.dir_name = &dirName;
+    mount.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult mounted{};
+    Check(sceSaveDataMount3(&mount, &mounted) == 0, "the umount2 save mounts");
+    const auto before = CallCount();
+    Check(sceSaveDataUmount2(0x10000u, &mounted.mount_point) == 0, "umount2(0x10000) succeeds");
+    Check(WaitForCalls(before + 1), "umount2(0x10000)'s completion reaches the callback within 5 s");
+    Check(CallCount() == before + 1, "umount2(0x10000) is delivered once");
+    if (CallCount() >= before + 1) CheckDelivered(before, 1, firstTag, 1, "mounted2", "the umount2 backup event");
 }
 
 void CheckUnregister(int* firstTag, int* secondTag) {
@@ -453,6 +467,8 @@ int main() {
     std::filesystem::create_directories(root);
     const auto previous = std::filesystem::current_path();
     std::filesystem::current_path(root);
+    std::filesystem::create_directories("app0/sce_sys");
+    WriteText("app0/sce_sys/param.json", "{\"titleId\":\"PPSA00000\",\"localizedParameters\":{\"en-US\":{\"titleName\":\"Example\"}}}");
     int firstTag = 0;
     int secondTag = 0;
     CheckSessionsWithoutRegistration();
@@ -462,6 +478,7 @@ int main() {
     CheckRegistration();
     CheckBackupDelivery(&firstTag);
     CheckUmountWithBackupDelivery(&firstTag);
+    CheckUmount2WithBackupDelivery(&firstTag);
     CheckUnregister(&firstTag, &secondTag);
     CheckTerminateFromCallback();
     CheckIdleTerminateAndRestart(&firstTag);

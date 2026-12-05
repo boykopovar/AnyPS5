@@ -27,17 +27,10 @@ constexpr std::uint8_t FrameSigned = 1;
     throw std::invalid_argument(std::string(function) + ": " + what);
 }
 
-bool CopyInPreservingErrno(void* destination, const void* source, std::size_t bytes) {
-    const int saved = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = saved;
-    return ok;
-}
-
 template <class T>
 T Load(const T* source, const char* function) {
     T value{};
-    if (!CopyInPreservingErrno(&value, source, sizeof(value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     return value;
 }
 
@@ -148,7 +141,16 @@ int EnterFrame(GuestStreamRec* stream, std::uint64_t count, const char* function
         if (count > record.size) return InvalidStreamOperation;
         record.base = QAlloc(memory, static_cast<std::int64_t>(count), error, function);
         if (error) return error;
-        const std::uint64_t readBytes = record.read(stream, record.pos, record.base, count);
+        std::uint64_t readBytes;
+        try {
+            readBytes = record.read(stream, record.pos, record.base, count);
+        } catch (...) {
+            Free(memory, record.base, function);
+            record.base = nullptr;
+            record.cursor = nullptr;
+            record.limit = nullptr;
+            throw;
+        }
         if (readBytes < count) {
             Free(memory, record.base, function);
             record.base = nullptr;
@@ -199,7 +201,7 @@ std::uint64_t Read(GuestStreamRec* stream, int* error, const char* function) {
     auto& record = Stream(stream, function);
     if (!error) Unsupported(function, "null error");
     *error = 0;
-    if (record.pos + (Bytes - 1) >= record.size) {
+    if (record.pos > record.size || record.size - record.pos < Bytes) {
         *error = InvalidStreamOperation;
         return 0;
     }
@@ -444,7 +446,7 @@ int APS5_VABI FT_Stream_ReadFields_nid_postfix(GuestStreamRec* stream, const Gue
         Unsupported(function, what);
     };
     const auto copyIn = [&](void* destination, const void* source, std::size_t bytes) {
-        if (CopyInPreservingErrno(destination, source, bytes)) return;
+        if (GuestCopyIn_nid_no_patch(destination, source, bytes)) return;
         if (frameAccessed) ExitFrame(stream, function);
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     };
@@ -526,7 +528,12 @@ void APS5_VABI FT_Stream_Free_nid_postfix(GuestStreamRec* stream, std::int32_t e
     if (!stream) return;
     auto* memory = Load(stream, __func__).memory;
     if (!external && (!memory || !Load(memory, __func__).free)) Unsupported(__func__, "null memory release");
-    FT_Stream_Close_nid_postfix(stream);
+    try {
+        FT_Stream_Close_nid_postfix(stream);
+    } catch (...) {
+        if (!external) Free(memory, stream, __func__);
+        throw;
+    }
     if (!external) Free(memory, stream, __func__);
 }
 

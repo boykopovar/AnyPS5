@@ -178,6 +178,32 @@ static void CheckUriParseAsMeasured() {
     }
 }
 
+static void CheckUriParseSmallPoolAsMeasured() {
+    constexpr int outOfMemory = static_cast<int>(0x80431022);
+    constexpr unsigned char fill = 0xA5;
+    struct SmallPoolCase {
+        std::size_t prepare;
+        int written;
+    };
+    constexpr SmallPoolCase cases[] = {{16, 16}, {8, 5}, {1, 0}, {0, 0}};
+    for (const bool withRequire : {true, false}) {
+        for (const auto& row : cases) {
+            unsigned char area[512];
+            std::memset(area, fill, sizeof(area));
+            unsigned char* const pool = area + 64;
+            SceHttpUriElement element{};
+            std::size_t required = 0xAAAA;
+            Require(sceHttpUriParse(&element, "http://user@host:81/p?q#f", pool, withRequire ? &required : nullptr, row.prepare) == outOfMemory);
+            Require(!withRequire || required == 0xAAAA);
+            int changed = 0;
+            for (std::size_t i = 0; i < row.prepare; ++i) changed += pool[i] != fill;
+            Require(changed == row.written);
+            for (std::size_t i = 0; i < 64; ++i) Require(area[i] == fill);
+            for (std::size_t i = 64 + row.prepare; i < sizeof(area); ++i) Require(area[i] == fill);
+        }
+    }
+}
+
 struct UriMergeCase {
     const char* base;
     const char* relative;
@@ -562,6 +588,7 @@ int main(int argc, char** argv) {
     Require(sceHttpUriParse(nullptr, "http://[::1/", nullptr, &required, 0) == invalidUrl);
     Require(sceHttpUriParse(nullptr, "http://host:80?q", nullptr, &required, 0) == invalidUrl);
     CheckUriParseAsMeasured();
+    CheckUriParseSmallPoolAsMeasured();
     Require(sceHttpUriBuild(built, nullptr, sizeof(built), nullptr, buildAll) == invalidUrl);
     Require(sceHttpUriBuild(nullptr, nullptr, 0, &element, buildAll) == invalidValue);
 
@@ -616,6 +643,11 @@ int main(int argc, char** argv) {
         Require(sceHttpUriUnescape(escaped, nullptr, size, row[0]) == 0);
         Require(Equal(escaped, row[1]) && escaped[size] == 'Z');
     }
+    std::memset(escaped, 'Z', sizeof(escaped));
+    required = 55;
+    Require(sceHttpUriUnescape(escaped, &required, sizeof(escaped), reinterpret_cast<const char*>(0x10)) == invalidValue && required == 55 && escaped[0] == 'Z');
+    Require(sceHttpUriUnescape(reinterpret_cast<char*>(0x10), &required, sizeof(escaped), "a%20b") == invalidValue && required == 55);
+    Require(sceHttpUriUnescape(escaped, reinterpret_cast<std::size_t*>(0x10), sizeof(escaped), "a%20b") == invalidValue && Equal(escaped, "a b"));
     for (const char* malformed : {"%", "%1", "%1g", "%gg", "%+1", "%-1", "% 1", "abc%", "%%41", "%4%41"}) {
         std::memset(escaped, 'Z', sizeof(escaped));
         required = 77;
@@ -958,6 +990,11 @@ int main(int argc, char** argv) {
     errno = 71;
     Require(sceHttpUriSweepPath(reinterpret_cast<char*>(0x10), "/foo", 5) == invalidValue && errno == 71);
     Require(sceHttpUriSweepPath(sweptPath, reinterpret_cast<const char*>(0x10), 5) == invalidValue && errno == 71);
+    Require(sceHttpUriSweepPath(sweptPath, reinterpret_cast<const char*>(0x10), std::size_t{1} << 40) == invalidValue && errno == 71);
+    std::string longPath(70000, 'a');
+    longPath[0] = '/';
+    std::string longSwept(longPath.size() + 1, 'x');
+    Require(sceHttpUriSweepPath(longSwept.data(), longPath.c_str(), longPath.size() + 1) == 0 && std::strcmp(longSwept.c_str(), longPath.c_str()) == 0);
     Require(sweep("foo/../bar", "foo/../bar"));
     Require(sweep("/foo/../bar", "/bar"));
     Require(sweep("/foo/./bar", "/foo/bar"));
