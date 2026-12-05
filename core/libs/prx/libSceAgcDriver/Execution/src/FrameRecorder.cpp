@@ -341,6 +341,15 @@ void FrameRecorder::RewindTailFlips(std::uint64_t flips) {
     }
 }
 
+void FrameRecorder::RewindReleased(std::uint32_t queue) {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        releasesLeftToNextCall.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (state == State::Recording) emitDelta(queue);
+}
+
 bool FrameRecorder::triggered() {
     if (!trigger.empty()) {
         std::error_code error;
@@ -353,7 +362,7 @@ bool FrameRecorder::triggered() {
     return boundaries >= std::max<std::uint64_t>(atBoundary, 1);
 }
 
-void FrameRecorder::emitDelta() {
+void FrameRecorder::emitDelta(std::optional<std::uint32_t> releasing) {
     std::vector<Span> spans;
     std::vector<std::size_t> owners;
     for (std::size_t index = 0; index < ranges.size(); ++index) {
@@ -363,7 +372,7 @@ void FrameRecorder::emitDelta() {
         owners.push_back(index);
     }
     const auto added = newRanges();
-    writeDelta(spans, {}, added);
+    writeDelta(spans, {}, added, releasing);
     for (std::size_t index = 0; index < owners.size(); ++index) ranges[owners[index]].since = spans[index].since;
 }
 
@@ -451,7 +460,12 @@ std::uint64_t FrameRecorder::blockSince(std::uint64_t block) const {
     return covered == FrameCaptureWriter::BlockBytes ? std::max(mark, since) : mark;
 }
 
-void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added) {
+std::chrono::milliseconds FrameRecorder::settleLimit() {
+    static const auto limit = std::chrono::milliseconds(readNumber(std::getenv("APS5_FRAME_CAPTURE_SETTLE_MS"), DefaultSettleMilliseconds));
+    return limit;
+}
+
+void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added, std::optional<std::uint32_t> releasing) {
     if (abandonIfDiskLow()) return;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> blocks;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
@@ -474,9 +488,10 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         ~Hold() { driver.ReleaseSettled(); }
     } hold{driver};
     auto [accepted, completed] = driver.SerialProgress();
-    if (completed < accepted && (!added.empty() || !blocks.empty())) {
-        if (!driver.WaitSettledFor(std::chrono::seconds(10))) {
-            stop("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within 10 s");
+    if (completed < accepted && (!added.empty() || !blocks.empty() || releasing)) {
+        if (!(releasing ? driver.WaitSettledAtReleasedRewindFor(*releasing, settleLimit()) : driver.WaitSettledFor(settleLimit()))) {
+            const auto reason = std::string("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within ") + std::to_string(settleLimit().count()) + " ms" + (releasing ? " of a REWIND release" : "");
+            stop(reason.c_str());
             return;
         }
         std::tie(accepted, completed) = driver.SerialProgress();
@@ -608,6 +623,7 @@ void FrameRecorder::start() {
     GuestMemory::SetOwnStoreCompare(true);
     GuestMemory::SetLeftWatchCompare(true);
     startedAt = std::chrono::steady_clock::now();
+    releasesLeftToNextCall.store(0, std::memory_order_relaxed);
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     ranges = committedRanges();
@@ -702,6 +718,10 @@ std::string FrameRecorder::header() const {
     first = true;
     for (const auto& warning : warnings) {
         text += (first ? "" : ",") + jsonString(warning);
+        first = false;
+    }
+    if (const auto left = releasesLeftToNextCall.load(std::memory_order_relaxed); left != 0) {
+        text += (first ? "" : ",") + jsonString(std::to_string(left) + " REWIND releases came while the recorder was in use and their stores were deferred");
         first = false;
     }
     if (hostOnlySampleBytes != 0) text += (first ? "" : ",") + jsonString(std::to_string(hostOnlySampleBytes) + " bytes under multisampled targets whose samples are only on the host are zero in the capture, so replay starts those targets without their earlier contents");
