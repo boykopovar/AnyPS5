@@ -443,7 +443,7 @@ const std::uint64_t ModuleCost = CompileMemory::EstimateHostBytes(Module);
 
 void CheckUnknownHeadroomUsesWorkerLimit() {
     CompileBudget budget(std::nullopt, 1);
-    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms, ModuleCost);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms);
     std::thread second;
     bool secondAdmitted = false;
     bool secondWaited = false;
@@ -750,7 +750,7 @@ void CheckJobLimitDoesNotConsumeTheHostReserve() {
 
 void CheckUnknownHostHeadroomStillHonorsTheJobLimit() {
     auto jobRoom = ModuleCost * 2 - 1;
-    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms, ModuleCost * 3, [&] { return std::optional<std::uint64_t>{jobRoom}; });
+    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms, 0, [&] { return std::optional<std::uint64_t>{jobRoom}; });
     {
         const CompileMemory::Background admission(memory, Module);
         Require(!admission.Admitted(), "unknown host headroom bypassed a measured job allowance");
