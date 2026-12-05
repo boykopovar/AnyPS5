@@ -2041,6 +2041,49 @@ void UnclampedNormalizedColorTests() {
     queue.context[0x1e0] = blending;
     state = DecodeState(queue);
     Require(state.colors.at(0).partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && AgcDriver::Graphics::ExportTargetMerges(state).at(0).blend.snorm, "an unclamped SNORM target that blends was not routed to the pixel shader as signed");
+    auto keyed = target(0x1000000cu);
+    keyed.context[0x325] = 0x1234;
+    keyed.context[0x1e0] = blending;
+    state = DecodeState(keyed);
+    const auto keyedSurface = AgcDriver::Graphics::DecodeTextureResource(AgcDriver::Graphics::ExportTargetMerges(state).at(0).descriptor);
+    const auto keyedTarget = AgcDriver::Graphics::SurfaceForTarget(state.colors.at(0));
+    Require(state.colors.at(0).partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && state.colors.at(0).dccAddress == 0x123400u && keyedSurface.dccAddress == 0x123400u && keyedSurface.dccAlphaOnMsb == state.colors.at(0).dccAlphaOnMsb && keyedSurface.dccPipeAligned == state.colors.at(0).dccPipeAligned && keyedSurface.baseAddress == keyedTarget.baseAddress && keyedSurface.format == keyedTarget.format && keyedSurface.mipCount == 1u, "an unclamped blend into a DCC 8_8 UNORM target (CB_COLOR_INFO 0x1000000c) did not merge through a descriptor that carries the target's keys");
+    {
+        constexpr std::uint32_t mipSide = 128;
+        constexpr std::size_t mipBlockAlignment = 65536;
+        constexpr std::size_t mipKeysOffset = std::size_t{1} << 19u;
+        std::vector<std::byte> mipBlock(mipBlockAlignment + 2 * mipKeysOffset);
+        const auto mipAddress = (reinterpret_cast<std::uintptr_t>(mipBlock.data()) + mipBlockAlignment - 1) / mipBlockAlignment * mipBlockAlignment;
+        const auto mipKeys = mipAddress + mipKeysOffset;
+        auto chain = target(0x1000000cu);
+        chain.context[0x318] = static_cast<std::uint32_t>(mipAddress >> 8u);
+        chain.context[0x390] = static_cast<std::uint32_t>(mipAddress >> 40u);
+        chain.context[0x325] = static_cast<std::uint32_t>(mipKeys >> 8u);
+        chain.context[0x3a8] = static_cast<std::uint32_t>(mipKeys >> 40u);
+        chain.context[0x3b0] = (3u << 28u) | ((mipSide - 1u) << 14u) | (mipSide - 1u);
+        chain.context[0x3b8] |= (static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::RenderTarget) << 14u) | (1u << 30u);
+        chain.context[0x31b] = 1u << 26u;
+        chain.context[0x1e0] = blending;
+        state = DecodeState(chain);
+        const auto& viewed = state.colors.at(0);
+        const auto mipSurface = AgcDriver::Graphics::DecodeTextureResource(AgcDriver::Graphics::ExportTargetMerges(state).at(0).descriptor);
+        Require(viewed.partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && viewed.mip == 1u && viewed.mipCount == 4u && viewed.chainDccAddress == mipKeys && mipSurface.dccAddress == mipKeys && mipSurface.baseAddress == mipAddress && mipSurface.mipCount == 4u && mipSurface.baseLevel == 1u && mipSurface.lastLevel == 1u && mipSurface.dccPipeAligned, "an unclamped blend into mip 1 of a mipmapped DCC 8_8 UNORM target did not merge through a descriptor of that mip that carries the chain's keys");
+        for (const std::uint32_t slice : {0u, 1u}) {
+            auto layered = target(0x1000000cu);
+            layered.context[0x318] = static_cast<std::uint32_t>(mipAddress >> 8u);
+            layered.context[0x390] = static_cast<std::uint32_t>(mipAddress >> 40u);
+            layered.context[0x325] = static_cast<std::uint32_t>(mipKeys >> 8u);
+            layered.context[0x3a8] = static_cast<std::uint32_t>(mipKeys >> 40u);
+            layered.context[0x3b0] = ((mipSide - 1u) << 14u) | (mipSide - 1u);
+            layered.context[0x3b8] |= (static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::RenderTarget) << 14u) | (1u << 30u) | 3u;
+            layered.context[0x31b] = slice | (slice << 13u);
+            layered.context[0x1e0] = blending;
+            const auto arrayState = DecodeState(layered);
+            const auto& layer = arrayState.colors.at(0);
+            Require(layer.partialWriteMask == AgcDriver::Graphics::UnclampedBlendMask && layer.arrayLastSlice == 3u && layer.arraySlice == slice && layer.dccAddress >= mipKeys, "an unclamped blend into slice " + std::to_string(slice) + " of a four-slice DCC 8_8 UNORM array did not decode with its keys");
+            expectFailure([&] { static_cast<void>(AgcDriver::Graphics::ExportTargetMerges(arrayState)); }, "a merge into a 2D array color target with DCC keys is not implemented");
+        }
+    }
     auto unsignedMasked = target(0x0000000cu);
     unsignedMasked.context[0x1e0] = blending;
     unsignedMasked.context[0x8e] = 0x1u;
@@ -4005,6 +4048,34 @@ void metadataPassTests() {
             std::array<std::uint32_t, 4> copied{};
             copied.fill(0x5a5a5a5au);
             Require(AgcDriver::Graphics::FillDccClear(tenBitPass->targets[0].format, clear.keys, tenBitPass->targets[0].dccAlphaOnMsb, std::as_writable_bytes(std::span(copied))) && std::ranges::all_of(copied, [&](std::uint32_t word) { return word == clear.texel; }), "a copied " + name + " target under " + clear.code + " keys was not filled with its 10/10/10/2 texel");
+        }
+    }
+    for (const std::uint32_t swap : {0u, 1u, 2u, 3u}) {
+        auto nibbles = queue;
+        nibbles.context[0x31c] = (nibbles.context[0x31c] & ~0x187cu) | (19u << 2u) | (swap << 11u);
+        nibbles.context[0x323] = 0x7c3a;
+        const auto nibblePass = DecodeColorMetadataPass(nibbles);
+        const bool alphaOnMsb = swap < 2u;
+        Require(nibblePass.has_value() && nibblePass->targets.size() == 1 && nibblePass->targets[0].format == VK_FORMAT_R16_UINT && nibblePass->targets[0].packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && nibblePass->targets[0].dccAddress == keysAddress && nibblePass->targets[0].dccAlphaOnMsb == alphaOnMsb, "the metadata pass target of a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " changed");
+        const auto nibbleBytes = static_cast<std::size_t>(nibblePass->targets[0].bytes);
+        Require(nibbleBytes != 0 && nibbleBytes <= colorMemory.size() && nibbleBytes % 256u == 0 && nibbleBytes / 256u <= dccKeys.size(), "the 4_4_4_4 unorm metadata pass target does not fit the test surface");
+        const auto alphaWord = static_cast<std::uint16_t>(alphaOnMsb ? 0xf000u : 0x000fu);
+        struct NibbleClear {
+            std::uint8_t key;
+            std::uint16_t word;
+            const char* code;
+        };
+        for (const auto& clear : {NibbleClear{0x00, 0x0000u, "0000"}, NibbleClear{0x40, alphaWord, "0001"}, NibbleClear{0x80, static_cast<std::uint16_t>(~alphaWord), "1110"}, NibbleClear{0xc0, 0xffffu, "1111"}, NibbleClear{0x20, 0x7c3au, "register"}, NibbleClear{0xff, 0x5a5au, "uncompressed"}}) {
+            std::memset(colorMemory.data(), 0x5a, colorMemory.size());
+            dccKeys.fill(clear.key);
+            AgcDriver::Graphics::RunColorMetadataPass(context, *nibblePass);
+            bool filled = true;
+            for (std::size_t offset = 0; offset < nibbleBytes; offset += 2) {
+                std::uint16_t word = 0;
+                std::memcpy(&word, colorMemory.data() + offset, 2);
+                filled = filled && word == clear.word;
+            }
+            Require(filled && std::all_of(dccKeys.begin(), dccKeys.begin() + static_cast<std::ptrdiff_t>(nibbleBytes / 256u), [](std::uint8_t key) { return key == 0xff; }), std::string("a ") + clear.code + " fast clear of a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " was not eliminated into its four nibbles");
         }
     }
 
@@ -13106,6 +13177,75 @@ void unorm4_4_4_4TargetTests() {
     const auto packings = AgcDriver::Graphics::ExportPackings(state);
     Require(packings[0] == ColorExportPacking::Unorm4_4_4_4 && std::all_of(packings.begin() + 1, packings.end(), [](ColorExportPacking packing) { return packing == ColorExportPacking::None; }), "export 0 did not carry the 4_4_4_4 unorm packing");
     Require(state.color.partialWriteMask == 0u && state.blends[0].colorWriteMask == 0xfu && AgcDriver::Graphics::ExportTargetMerges(state).empty(), "a full write of a 4_4_4_4 unorm target merged into the target");
+
+    {
+        auto blending = queue;
+        blending.context[0x31c] = (blending.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (1u << 11u);
+        blending.context[0x8e] = 0xfu;
+        blending.context[0x1e0] = 0x61010001u;
+        const auto both = AgcDriver::Graphics::DecodeState(blending);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(both).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        const auto add = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+        Require(!both.blend.blendEnable && both.blend.colorWriteMask == 0u && merge.mask == 0xffffu && !merge.blend.enabled &&
+            merge.packing == ColorExportPacking::Unorm4_4_4_4 && merge.blendControl == Packing::Encode(0xc6u, replace, add),
+            "a full 4_4_4_4 blend did not use its own packed target and separate alpha equation");
+
+        blending.context[0x8e] = 7u;
+        const auto rgbOnly = AgcDriver::Graphics::DecodeState(blending);
+        Require(!rgbOnly.blend.blendEnable && rgbOnly.color.partialWriteMask == 0x0fffu, "a 4_4_4_4 write that excludes alpha must replace RGB and preserve the alpha nibble");
+
+        blending.context[0x8e] = 0xfu;
+        blending.context[0x1e0] = 0x60010001u;
+        Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation must disable blending");
+
+        blending.context[0x31d] = 0x20000u;
+        blending.context[0x1e0] = 0x67060001u;
+        Require(!AgcDriver::Graphics::DecodeState(blending).blend.blendEnable, "a 4_4_4_4 replacement equation with an opaque destination must disable blending");
+    }
+
+    {
+        auto alphaOnly = queue;
+        alphaOnly.context[0x31c] &= ~((3u << 11u) | 0x10000u);
+        alphaOnly.context[0x8e] = 8u;
+        alphaOnly.context[0x1e0] = 0x60010504u;
+        const auto result = AgcDriver::Graphics::DecodeState(alphaOnly);
+        Require(!result.blend.blendEnable && result.color.partialWriteMask == 0xf000u, "an alpha-only 4_4_4_4 replacement must ignore the RGB blend equation");
+
+        alphaOnly.context[0x8e] = 0xfu;
+        const auto all = AgcDriver::Graphics::DecodeState(alphaOnly);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(all).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto over = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        Require(merge.mask == 0xffffu && merge.blendControl == Packing::Encode(0xe4u, over, replace), "4_4_4_4 RGB blend lost its separate alpha replacement");
+
+        alphaOnly.context[0x31c] &= ~0x8000u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "blending unclamped color into a 4_4_4_4 unorm target");
+        alphaOnly.context[0x31c] |= 0x8000u;
+        alphaOnly.context[0x1e0] = 0x4000050du;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(alphaOnly); }, "with a constant or dual-source factor");
+    }
+
+    {
+        auto replacement = queue;
+        replacement.context[0x1e0] = 0x40000001u;
+        for (const auto& [swap, mapping] : {std::pair{2u, 0x1bu}, std::pair{3u, 0x93u}}) {
+            replacement.context[0x31c] = (replacement.context.at(0x31c) & ~((3u << 11u) | 0x10000u)) | (swap << 11u);
+            const auto result = AgcDriver::Graphics::DecodeState(replacement);
+            Require(!result.blend.blendEnable && result.color.componentMapping == mapping, "a reversed 4_4_4_4 replacement must keep its component order and bypass blending");
+        }
+        replacement.context[0x1e0] = 0x61010001u;
+        const auto blended = AgcDriver::Graphics::DecodeState(replacement);
+        const auto merge = AgcDriver::Graphics::ExportTargetMerges(blended).at(0);
+        namespace Packing = ShaderRecompiler::Packed4444Blend;
+        const auto replace = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ZERO, VK_BLEND_OP_ADD);
+        const auto add = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+        Require(merge.blendControl == Packing::Encode(0x93u, replace, add) && !blended.dualSourceBlend,
+            "the reversed packed blend lost its component order or used the two-source attachment path");
+    }
+
     auto changed = queue;
     for (const auto& [targetMask, wordMask] : {std::pair{1u, 0xf000u}, std::pair{7u, 0xfff0u}, std::pair{8u, 0x000fu}, std::pair{0xau, 0x0f0fu}}) {
         changed.context[0x8e] = targetMask;
@@ -13441,15 +13581,72 @@ void unorm4_4_4_4TargetTests() {
         unmergedCounting.context.pixel->targetMerges = {};
         static_cast<void>(ShaderRecompiler::Recompile(unmergedCounting));
     }
-    for (const auto& [number, swap] : {std::pair{1u, 2u}, std::pair{4u, 2u}, std::pair{0u, 0u}, std::pair{0u, 1u}, std::pair{0u, 3u}}) {
+    for (const auto& [swap, redMask] : {std::pair{0u, 0x000fu}, std::pair{1u, 0x0f00u}, std::pair{2u, 0xf000u}, std::pair{3u, 0x00f0u}}) {
         changed = queue;
-        changed.context[0x31c] = (changed.context[0x31c] & ~((7u << 8u) | (3u << 11u))) | (number << 8u) | (swap << 11u);
-        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap " + std::to_string(swap));
+        changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u);
+        changed.context[0x8e] = 1u;
+        const auto partial = AgcDriver::Graphics::DecodeState(changed);
+        Require(partial.color.partialWriteMask == redMask, "a red-only 4_4_4_4 write selected the wrong nibble for component swap " + std::to_string(swap));
+    }
+    for (const auto number : {1u, 4u}) {
+        changed = queue;
+        changed.context[0x31c] |= number << 8u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "unsupported color format 19 number type " + std::to_string(number) + " component swap 2");
+    }
+    for (const auto& [swap, alphaOnMsb] : {std::pair{0u, true}, std::pair{1u, true}, std::pair{2u, false}, std::pair{3u, false}}) {
+        changed = queue;
+        changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u) | 0x10000000u;
+        changed.context[0x325] = 0x1234;
+        const auto keyed = AgcDriver::Graphics::DecodeState(changed);
+        Require(keyed.color.format == VK_FORMAT_R16_UINT && keyed.color.packing == ColorExportPacking::Unorm4_4_4_4 && keyed.color.dccAddress == 0x123400u && keyed.color.dccAlphaOnMsb == alphaOnMsb, "a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost its keys or the side its alpha nibble is on");
+        Require(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color) == VK_FORMAT_R4G4B4A4_UNORM_PACK16 && AgcDriver::Graphics::SurfaceForTarget(keyed.color).dccAddress == 0x123400u, "a DCC 4_4_4_4 unorm target does not expand its clear codes over four nibbles, or its resident surface lost the keys");
+        struct NibbleClear {
+            AgcDriver::Graphics::DccKeys keys;
+            std::uint16_t word;
+        };
+        const auto alphaWord = static_cast<std::uint16_t>(alphaOnMsb ? 0xf000u : 0x000fu);
+        for (const auto& clear : {NibbleClear{AgcDriver::Graphics::DccKeys::Clear0000, 0x0000u}, NibbleClear{AgcDriver::Graphics::DccKeys::Clear0001, alphaWord}, NibbleClear{AgcDriver::Graphics::DccKeys::Clear1110, static_cast<std::uint16_t>(~alphaWord)}, NibbleClear{AgcDriver::Graphics::DccKeys::Clear1111, 0xffffu}}) {
+            std::array<std::uint16_t, 8> words{};
+            words.fill(0x5a5au);
+            Require(AgcDriver::Graphics::FillDccClear(AgcDriver::Graphics::ColorTargetDccClearFormat(keyed.color), clear.keys, keyed.color.dccAlphaOnMsb, std::as_writable_bytes(std::span(words))) && std::ranges::all_of(words, [&](std::uint16_t word) { return word == clear.word; }), std::string("a ") + AgcDriver::Graphics::DccKeysName(clear.keys) + " clear of a 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not fill its nibbles");
+        }
+        auto blended = changed;
+        blended.context[0x8e] = 0xfu;
+        blended.context[0x1e0] = 0x40000504u;
+        const auto blendedState = AgcDriver::Graphics::DecodeState(blended);
+        const auto blendedMerges = AgcDriver::Graphics::ExportTargetMerges(blendedState);
+        Require(blendedMerges.size() == 1u && blendedState.color.mergeBlend != 0u && blendedMerges[0].mask == 0xffffu && blendedMerges[0].blendControl == blendedState.color.mergeBlend, "a source-over blend into a DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " did not merge in the pixel shader");
+        const auto blendedSurface = AgcDriver::Graphics::DecodeTextureResource(blendedMerges[0].descriptor);
+        const auto expectedSurface = AgcDriver::Graphics::TargetMergeSurface(blendedState.color);
+        Require(blendedSurface.dccAddress == 0x123400u && blendedSurface.dccAlphaOnMsb == alphaOnMsb && blendedSurface.dccPipeAligned == expectedSurface.dccPipeAligned && blendedSurface.baseAddress == expectedSurface.baseAddress && blendedSurface.format == expectedSurface.format && blendedSurface.tileMode == expectedSurface.tileMode && blendedSurface.width == expectedSurface.width && blendedSurface.height == expectedSurface.height, "the merge descriptor of a blended DCC 4_4_4_4 unorm target with component swap " + std::to_string(swap) + " lost the target's DCC keys");
+    }
+    {
+        constexpr std::uint32_t mipSide = 128;
+        constexpr std::size_t mipBlockAlignment = 65536;
+        constexpr std::size_t mipKeysOffset = std::size_t{1} << 19u;
+        std::vector<std::byte> mipBlock(mipBlockAlignment + 2 * mipKeysOffset);
+        const auto mipAddress = (reinterpret_cast<std::uintptr_t>(mipBlock.data()) + mipBlockAlignment - 1) / mipBlockAlignment * mipBlockAlignment;
+        const auto mipKeys = mipAddress + mipKeysOffset;
+        for (const std::uint32_t swap : {0u, 1u, 2u, 3u}) {
+            changed = queue;
+            changed.context[0x31c] = (changed.context[0x31c] & ~(3u << 11u)) | (swap << 11u) | 0x10000000u;
+            changed.context[0x318] = static_cast<std::uint32_t>(mipAddress >> 8u);
+            changed.context[0x390] = static_cast<std::uint32_t>(mipAddress >> 40u);
+            changed.context[0x325] = static_cast<std::uint32_t>(mipKeys >> 8u);
+            changed.context[0x3a8] = static_cast<std::uint32_t>(mipKeys >> 40u);
+            changed.context[0x3b0] = (3u << 28u) | ((mipSide - 1u) << 14u) | (mipSide - 1u);
+            changed.context[0x3b8] |= (static_cast<std::uint32_t>(AgcDriver::Graphics::ColorTileMode::RenderTarget) << 14u) | (1u << 30u);
+            expectFailure([&] { static_cast<void>(AgcDriver::Graphics::DecodeColorBuffer(changed.context, 0)); }, "DCC-compressed mipmapped 4_4_4_4 unorm color targets");
+            changed.context[0x31c] &= ~0x10000000u;
+            const auto plain = AgcDriver::Graphics::DecodeColorBuffer(changed.context, 0);
+            Require(plain.format == VK_FORMAT_R16_UINT && plain.mipCount == 4u && plain.dccAddress == 0 && plain.chainDccAddress == 0, "a mipmapped 4_4_4_4 unorm target without DCC with component swap " + std::to_string(swap) + " was refused or kept keys");
+        }
     }
     changed = queue;
     changed.context[0x31c] |= 0x10000000u;
     changed.context[0x325] = 0x1234;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed 4_4_4_4 unorm color targets");
+    changed.context[0x31d] = (changed.context.at(0x31d) & ~0x3f000u) | (1u << 12u) | (1u << 15u);
+    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "DCC-compressed multisampled 4_4_4_4 unorm color targets");
     changed = queue;
     changed.context[0x31c] |= 0x40000u;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "truncating (ROUND_MODE) 4_4_4_4 unorm color targets");

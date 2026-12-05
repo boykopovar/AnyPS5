@@ -21,6 +21,7 @@
 #else
 #include <sys/mman.h>
 #endif
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -29,10 +30,12 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <map>
 #include <mutex>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -46,7 +49,7 @@ constexpr std::uint32_t Width = 256;
 constexpr std::uint32_t Height = 128;
 constexpr std::uint32_t ScissorWidth = 128;
 constexpr std::size_t BlockBytes = 65536;
-constexpr std::uint32_t Unorm4_4_4_4Info = 0x8000u | (19u << 2u) | (2u << 11u);
+constexpr std::uint32_t Unorm4_4_4_4Info = 0x8000u | (19u << 2u);
 constexpr std::uint32_t TiledAttrib3 = 0x4dc6c000u;
 constexpr std::uint32_t Float32Export = 9;
 constexpr std::uint32_t Float16Export = 4;
@@ -54,8 +57,11 @@ constexpr std::uint32_t PositionInputs = 0x300u;
 constexpr std::uint32_t DepthInput = 0x400u;
 constexpr std::uint32_t LateKill = 0x40u;
 constexpr std::array<std::uint32_t, 5> CheckerboardKill{0x7e040f00u, 0x7e060f01u, 0x3a040702u, 0x36040481u, 0x7da40480u};
+constexpr std::array<std::uint32_t, 3> StripeKill{0x7e040f00u, 0x36040482u, 0x7da40480u};
+constexpr std::uint64_t SampleReady = 1ull << 63u;
+constexpr std::size_t SampleDumpStride = 256;
 
-enum class Kill { None, BeforeExport, AfterExport };
+enum class Kill { None, BeforeExport, AfterExport, Stripes, MaskExport };
 
 alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
     0xe0382000, 0x80000005, 0xbf8c3f70, 0xf80008cf, 0x03020100, 0xbf810000,
@@ -90,8 +96,11 @@ std::span<const std::uint32_t> Program(const std::array<std::uint32_t, 4>& vgprs
     Require(programCount < Programs.size(), "too many test programs");
     auto& code = Programs[programCount++];
     std::size_t at = 0;
-    if (kill == Kill::BeforeExport) {
+    if (kill == Kill::BeforeExport || kill == Kill::MaskExport) {
         for (const auto word : CheckerboardKill) code[at++] = word;
+    }
+    if (kill == Kill::Stripes) {
+        for (const auto word : StripeKill) code[at++] = word;
     }
     for (std::uint32_t vgpr = 0; vgpr < (compressed ? 2u : 4u); ++vgpr) {
         code[at++] = 0x7e0002ffu | ((4u + vgpr) << 17u);
@@ -104,6 +113,10 @@ std::span<const std::uint32_t> Program(const std::array<std::uint32_t, 4>& vgprs
         code[at++] = 0xf8001890u;
         code[at++] = 0u;
     } else {
+        if (kill == Kill::MaskExport) {
+            code[at++] = 0xf8000084u;
+            code[at++] = 0x07060504u;
+        }
         code[at++] = compressed ? 0xf8001c0fu : 0xf800180fu;
         code[at++] = compressed ? 0x00000504u : 0x07060504u;
     }
@@ -145,6 +158,8 @@ struct DrawSetup {
     std::span<const std::array<float, 4>> vertices = Triangle;
     std::uint64_t depth = 0;
     bool depthWrite = false;
+    VkCompareOp depthCompare = VK_COMPARE_OP_LESS;
+    std::uint32_t samples = 1u;
 };
 
 struct Block {
@@ -205,17 +220,17 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, std::uint32_t swap) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(block.Address() >> 8u);
     cx[0x31b] = 0;
-    cx[0x31c] = Unorm4_4_4_4Info;
+    cx[0x31c] = Unorm4_4_4_4Info | (swap << 11u);
     cx[0x31d] = 0;
     cx[0x3b0] = ((Width - 1u) << 14u) | (Height - 1u);
     cx[0x3b8] = TiledAttrib3;
     cx[0x390] = static_cast<std::uint32_t>(block.Address() >> 40u);
     auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
-    Require(color.format == VK_FORMAT_R16_UINT && color.componentMapping == 0x1bu && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
+    Require(color.format == VK_FORMAT_R16_UINT && color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 && color.tileMode == ColorTileMode::RenderTarget && color.bytes == block.bytes, "the tiled 4_4_4_4 unorm target did not decode as a packed R16_UINT target");
     return color;
 }
 
@@ -237,8 +252,8 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     const auto vertexResult = ShaderRecompiler::Recompile(vertex);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult.pushConstants.size());
 
-    const bool partial = exportedMask != 0xfu;
-    color.partialWriteMask = partial ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
+    const bool mergeTarget = exportedMask != 0xfu || color.mergeBlend != 0u;
+    color.partialWriteMask = mergeTarget ? AgcDriver::Graphics::PackedWriteMask(color.componentMapping, exportedMask) : 0u;
     AgcDriver::Graphics::State state{};
     state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, waveSize, waveSize, std::nullopt, std::nullopt};
     state.colors = {color};
@@ -252,16 +267,17 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     state.cullMode = VK_CULL_MODE_NONE;
     state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
     VkPipelineColorBlendAttachmentState blend{};
-    blend.colorWriteMask = partial ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    blend.colorWriteMask = mergeTarget ? 0u : VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
     state.blends = {blend};
     state.blend = blend;
     state.blendConstants = {};
+    state.samples = setup.samples;
     state.pixelKill = (setup.shaderControl & LateKill) != 0u;
     if (setup.depth != 0) {
         state.depth = AgcDriver::Graphics::DepthTarget{setup.depth, 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
         state.depthTest = true;
         state.depthWrite = setup.depthWrite;
-        state.depthCompare = VK_COMPARE_OP_LESS;
+        state.depthCompare = setup.depthCompare;
     }
 
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
@@ -281,15 +297,19 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
     fragment.context.pixel->targetMerges = AgcDriver::Graphics::ExportTargetMerges(state);
     Require(fragment.context.pixel->pixelKillEnable == ((setup.shaderControl & LateKill) != 0u) && !fragment.context.pixel->earlyZ && std::ranges::all_of(fragment.context.pixel->targetMerges, [&](const ShaderRecompiler::TargetMerge& merge) { return merge.depthStencilWrites == (setup.depth != 0 && setup.depthWrite); }), "the draw's pixel kill under late tests or its depth and stencil writes did not decode");
-    Require(fragment.context.pixel->targetMerges.size() == (partial ? 1u : 0u) && (!partial || fragment.context.pixel->targetMerges.front().mask == color.partialWriteMask), "the draw's target merge disagrees with its write mask");
+    Require(fragment.context.pixel->targetMerges.size() == (mergeTarget ? 1u : 0u) &&
+        (!mergeTarget || (fragment.context.pixel->targetMerges.front().mask == color.partialWriteMask &&
+            fragment.context.pixel->targetMerges.front().blendControl == color.mergeBlend)), "the draw's target merge disagrees with its write mask or blend");
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
     const bool registered = pixelResult->variantId == ShaderRecompiler::GetPreparedArtifact(*handle).variantId;
-    Require(registered != partial, partial ? "the merging draw reused the registered pixel shader" : "the full write did not use the registered pixel shader");
+    Require(registered != mergeTarget, mergeTarget ? "the merging draw reused the registered pixel shader" : "the full write did not use the registered pixel shader");
+    const bool counts = std::ranges::any_of(pixelResult->specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsSampleCounter(constant.id); });
+    Require(counts == (mergeTarget && (setup.shaderControl & LateKill) != 0u), counts ? "a pixel shader that does not merge and kill under late tests counts its samples" : "the pixel shader of a merge that kills under late tests does not count its samples");
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, &vertexResult, 0},
-        {ShaderStage::Fragment, pixelResult.get(), PixelPushOffset(vertexPush, target)}
+        {ShaderStage::Fragment, pixelResult.get(), PixelPushOffset(vertexPush, target), nullptr, codeAddress}
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(setup.vertices.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
@@ -324,6 +344,27 @@ std::vector<std::uint16_t> Fill(Block& block, std::uint32_t seed) {
     for (std::size_t index = 0; index < words.size(); ++index) words[index] = static_cast<std::uint16_t>(((index + seed) * 0x9e3779b9u) >> 11u);
     std::memcpy(block.data, words.data(), block.bytes);
     return words;
+}
+
+void BlendedWrites(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout) {
+    namespace Packing = ShaderRecompiler::Packed4444Blend;
+    const auto rgb = Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD);
+    const auto alphaAdd = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD);
+    const auto alphaSubtract = Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_REVERSE_SUBTRACT);
+    const auto pixelCode = Float32Program({1.25f, 0.8f, std::numeric_limits<float>::quiet_NaN(), 0.4f});
+    auto color = DecodeTarget(block, 1u);
+    color.mergeBlend = Packing::Encode(color.componentMapping, rgb, alphaAdd);
+    std::vector<std::uint16_t> before(block.bytes / 2u, 0xc369u);
+    std::memcpy(block.data, before.data(), block.bytes);
+    Require(Draw(device, color, 0xfu, Float32Export, pixelCode) == 0xffffu, "a fully blended target must merge its entire packed word");
+    ExpectSurface(device, block, layout, before, 0xf885u, 0xffffu, "source-over RGB and additive alpha in the alternate component order");
+
+    color = DecodeTarget(block, 3u);
+    color.mergeBlend = Packing::Encode(color.componentMapping, rgb, alphaSubtract);
+    std::fill(before.begin(), before.end(), 0x963cu);
+    std::memcpy(block.data, before.data(), block.bytes);
+    Require(Draw(device, color, 0x9u, Float32Export, pixelCode) == 0x00ffu, "the reversed packed blend must write only its red and alpha fields");
+    ExpectSurface(device, block, layout, before, 0x0086u, 0x00ffu, "a reversed-order partial blend with independent alpha subtraction");
 }
 
 struct Case {
@@ -424,26 +465,6 @@ void DepthRejection(AgcDriver::VulkanDevice& device, Block& block, const ColorTa
     ExpectWords(device, block, layout, expected, before, "an X merge at z 0.25 in front of every stored depth");
 }
 
-void CountedKill(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
-    {
-        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-        auto* recorder = AgcDriver::Graphics::Recorder::Active();
-        Require(recorder != nullptr, "the test device has no command recorder to count samples");
-        recorder->CountSamples();
-    }
-    const auto before = Fill(block, 501u);
-    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
-    std::string refusal;
-    try {
-        DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
-    } catch (const std::exception& error) {
-        refusal = error.what();
-    }
-    Require(refusal.find("while occlusion queries count samples") != std::string::npos, "a merge that kills under late tests drew while occlusion queries count samples" + (refusal.empty() ? std::string() : ": " + refusal));
-    DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba));
-    ExpectSurface(device, block, layout, before, Packed(rgba), 0xf000u, "a merged X write that kills nothing while occlusion queries count samples");
-}
-
 void ExpectKilled(AgcDriver::VulkanDevice& device, const Block& block, const ColorTargetLayout& layout, const std::vector<std::uint16_t>& before, std::uint32_t word, std::uint32_t wordMask, const std::string& what) {
     const auto stored = ReadBack(device, block);
     for (std::uint32_t y = 0; y < Height; ++y) {
@@ -465,10 +486,307 @@ std::string Describe(std::uint32_t mask, std::array<float, 4> rgba) {
     return text;
 }
 
+AgcDriver::Graphics::Recorder& TestRecorder() {
+    auto* recorder = AgcDriver::Graphics::Recorder::Active();
+    Require(recorder != nullptr, "the test device has no command recorder to count samples");
+    return *recorder;
 }
 
-int main() {
+class SampleMarks {
+public:
+    SampleMarks(AgcDriver::VulkanDevice& device, bool gpu) : device(device), gpu(gpu) {}
+
+    bool Mark() {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        if (gpu) {
+            Require(SampleDumpStride * (marks + 1u) <= dumps.bytes, "too many occlusion counter dumps for the dump block");
+            if (!device.DumpSamplesOnGpu(dumps.Address() + SampleDumpStride * marks, 1u)) return false;
+        } else {
+            auto& recorder = TestRecorder();
+            recorder.CountSamples();
+            totals.push_back(recorder.SamplesTotal());
+        }
+        ++marks;
+        return true;
+    }
+
+    std::vector<std::uint64_t> Counts() {
+        if (!gpu) return totals;
+        AgcDriver::Graphics::StorageTexture::FlushPending(dumps.Address(), dumps.bytes, nullptr, "test occlusion dump read-back");
+        device.WaitIdle();
+        std::vector<std::uint64_t> words(dumps.bytes / sizeof(std::uint64_t));
+        AgcDriver::GuestMemory::Read(dumps.Address(), std::as_writable_bytes(std::span(words)), 8);
+        std::vector<std::uint64_t> counts;
+        for (std::size_t mark = 0; mark < marks; ++mark) {
+            const auto word = words[mark * SampleDumpStride / sizeof(std::uint64_t)];
+            Require((word & SampleReady) != 0, "occlusion counter dump " + std::to_string(mark) + " has no ready bit");
+            counts.push_back(word & ~SampleReady);
+        }
+        return counts;
+    }
+
+private:
+    AgcDriver::VulkanDevice& device;
+    bool gpu;
+    Block dumps{BlockBytes};
+    std::size_t marks = 0;
+    std::vector<std::uint64_t> totals;
+};
+
+struct CountedInterval {
+    const char* what;
+    std::uint64_t hardware;
+    std::uint64_t shader;
+};
+
+void ExpectCounts(SampleMarks& marks, std::span<const CountedInterval> intervals, bool precise, const char* path, bool fresh) {
+    const auto counts = marks.Counts();
+    Require(counts.size() == intervals.size() + 1u, "the occlusion counter was not read around every counted draw");
+    Require(!fresh || counts.front() == 0u, std::string("the first read through ") + path + " counted " + std::to_string(counts.front()) + " samples, so the killing merges drawn before counting started were not dropped");
+    for (std::size_t index = 0; index < intervals.size(); ++index) {
+        const auto& interval = intervals[index];
+        Require(counts[index + 1u] >= counts[index], std::string("the occlusion counter went backwards over ") + interval.what);
+        const auto counted = counts[index + 1u] - counts[index];
+        if (interval.hardware == 0u || precise) {
+            if (counted == interval.hardware + interval.shader) continue;
+        } else if (counted > interval.shader) {
+            continue;
+        }
+        char detail[480];
+        std::snprintf(detail, sizeof(detail), "%s counted %llu samples through %s, expected %llu (%llu by the occlusion queries, %llu by the merging pixel shader)", interval.what, static_cast<unsigned long long>(counted), path, static_cast<unsigned long long>(interval.hardware + interval.shader), static_cast<unsigned long long>(interval.hardware), static_cast<unsigned long long>(interval.shader));
+        throw std::runtime_error(detail);
+    }
+}
+
+std::size_t CountedKill(AgcDriver::VulkanDevice& device, Block& block, Block& depth, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color, bool gpu) {
+    const std::array<float, 4> nearer{0.6f, 0.2f, 0.8f, 0.4f};
+    const std::array<float, 4> behind{0.0f, 1.0f, 1.0f, 1.0f};
+    const std::array<float, 4> front{1.0f, 2.0f / 15.0f, 13.0f / 15.0f, 0.0f};
+    const std::array<float, 4> last{0.0f, 0.0f, 0.0f, 7.0f / 15.0f};
+    const std::array<float, 4> probe{1.0f, 0.0f, 0.0f, 1.0f / 15.0f};
+    DrawCase(device, color, 0xfu, 0xffffu, Float32Export, Float32Program(behind), {0u, 0u, TriangleAt(1.0f), depth.Address(), true, VK_COMPARE_OP_ALWAYS});
+    static_cast<void>(ReadBack(device, block));
+    SampleMarks marks(device, gpu);
+    const char* path = gpu ? "occlusion counter dumps on the GPU" : "the CPU sample total";
+    if (!marks.Mark()) {
+        std::printf("skipped %s: the device refused the dump block\n", path);
+        return 0;
+    }
+    const bool precise = device.graphicsContext().occlusionQueryPrecise;
+    const auto before = Fill(block, gpu ? 701u : 702u);
+    auto expected = before;
+    const auto inside = [](std::uint32_t x) { return x < ScissorWidth; };
+    const auto checker = [&](std::uint32_t x, std::uint32_t y) { return inside(x) && ((x ^ y) & 1u) == 0u; };
+    const auto stripes = [&](std::uint32_t x, std::uint32_t y) { return inside(x) && !checker(x, y) && (x & 2u) == 0u; };
+    const auto expect = [&](const auto& select, std::uint32_t word, std::uint32_t wordMask) {
+        std::uint64_t pixels = 0;
+        for (std::uint32_t y = 0; y < Height; ++y) {
+            for (std::uint32_t x = 0; x < Width; ++x) {
+                if (!select(x, y)) continue;
+                auto& stored = expected[layout.Offset(x, y) / 2u];
+                stored = static_cast<std::uint16_t>((stored & ~wordMask) | (word & wordMask));
+                ++pixels;
+            }
+        }
+        return pixels;
+    };
+    std::vector<CountedInterval> intervals;
+    DrawCase(device, color, 0xfu, 0xffffu, Float32Export, Float32Program(nearer, Kill::BeforeExport), {PositionInputs, LateKill, TriangleAt(0.5f), depth.Address(), true});
+    intervals.push_back({"a full write at z 0.5 that kills a checkerboard and writes depth", expect(checker, Packed(nearer), 0xffffu), 0u});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(behind, Kill::Stripes), {PositionInputs, LateKill, TriangleAt(0.75f), depth.Address(), false});
+    intervals.push_back({"an X merge at z 0.75 behind the checkerboard's depth that kills every other column pair", 0u, expect(stripes, Packed(behind), 0xf000u)});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    DrawCase(device, color, 0x6u, 0x0ff0u, Float32Export, Float32Program(front, Kill::BeforeExport), {PositionInputs, LateKill, TriangleAt(0.25f), depth.Address(), false});
+    const auto killing = expect(checker, Packed(front), 0x0ff0u);
+    DrawCase(device, color, 0x8u, 0x000fu, Float32Export, Float32Program(last), {0u, 0u, TriangleAt(0.25f), depth.Address(), false});
+    intervals.push_back({"a Y and Z merge at z 0.25 that kills a checkerboard, then a W merge that kills nothing", expect([&](std::uint32_t x, std::uint32_t) { return inside(x); }, Packed(last), 0x000fu), killing});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(probe), {0u, 0u, TriangleAt(0.75f), depth.Address(), false});
+    intervals.push_back({"an X merge at z 0.75 that only the pixels the first draw killed pass", expect([&](std::uint32_t x, std::uint32_t y) { return inside(x) && !checker(x, y); }, Packed(probe), 0xf000u), 0u});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    ExpectWords(device, block, layout, expected, before, std::string("killing merges with depth tests counted through ") + path);
+
+    namespace Packing = ShaderRecompiler::Packed4444Blend;
+    auto blended = DecodeTarget(block, 1u);
+    blended.mergeBlend = Packing::Encode(blended.componentMapping, Packing::EncodeEquation(VK_BLEND_FACTOR_SRC_ALPHA, VK_BLEND_FACTOR_ONE_MINUS_SRC_ALPHA, VK_BLEND_OP_ADD), Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_ADD));
+    const std::vector<std::uint16_t> uniform(block.bytes / 2u, 0xc369u);
+    std::memcpy(block.data, uniform.data(), block.bytes);
+    Require(Draw(device, blended, 0xfu, Float32Export, Float32Program({1.25f, 0.8f, std::numeric_limits<float>::quiet_NaN(), 0.4f}, Kill::BeforeExport), {PositionInputs, LateKill}) == 0xffffu, "a blend that kills under late tests did not merge the whole packed word");
+    intervals.push_back({"a blend of the whole packed word without depth or stencil tests that kills a checkerboard", 0u, static_cast<std::uint64_t>(ScissorWidth) * Height / 2u});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    ExpectKilled(device, block, layout, uniform, 0xf885u, 0xffffu, std::string("a killing blend counted through ") + path);
+
+    const std::array<float, 4> under{4.0f / 15.0f, 9.0f / 15.0f, 2.0f / 15.0f, 12.0f / 15.0f};
+    const std::array<float, 4> larger{10.0f / 15.0f, 3.0f / 15.0f, 6.0f / 15.0f, 5.0f / 15.0f};
+    const std::array<float, 4> over{1.0f / 15.0f, 14.0f / 15.0f, 8.0f / 15.0f, 3.0f / 15.0f};
+    const auto mixed = Fill(block, gpu ? 703u : 704u);
+    expected = mixed;
+    const auto maximum = [&](const auto& select, std::uint32_t word) {
+        std::uint64_t pixels = 0;
+        for (std::uint32_t y = 0; y < Height; ++y) {
+            for (std::uint32_t x = 0; x < Width; ++x) {
+                if (!select(x, y)) continue;
+                auto& stored = expected[layout.Offset(x, y) / 2u];
+                std::uint32_t merged = 0;
+                for (std::uint32_t shift = 0; shift < 16u; shift += 4u) merged |= std::max((static_cast<std::uint32_t>(stored) >> shift) & 0xfu, (word >> shift) & 0xfu) << shift;
+                stored = static_cast<std::uint16_t>(merged);
+                ++pixels;
+            }
+        }
+        return pixels;
+    };
+    DrawCase(device, color, 0xfu, 0xffffu, Float32Export, Float32Program(under));
+    const auto ordinary = expect([&](std::uint32_t x, std::uint32_t) { return inside(x); }, Packed(under), 0xffffu);
+    auto maximal = color;
+    maximal.mergeBlend = Packing::Encode(maximal.componentMapping, Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX), Packing::EncodeEquation(VK_BLEND_FACTOR_ONE, VK_BLEND_FACTOR_ONE, VK_BLEND_OP_MAX));
+    Require(Draw(device, maximal, 0xfu, Float32Export, Float32Program(larger, Kill::BeforeExport), {PositionInputs, LateKill}) == 0xffffu, "a MAX blend that kills under late tests did not merge the whole packed word");
+    const auto survivors = maximum(checker, Packed(larger));
+    DrawCase(device, color, 0xfu, 0xffffu, Float32Export, Float32Program(over, Kill::Stripes), {PositionInputs, LateKill, TriangleAt(0.75f), depth.Address(), false});
+    const auto behindDepth = expect(stripes, Packed(over), 0xffffu);
+    intervals.push_back({"a full write, a MAX blend of the whole packed word without depth or stencil tests that kills a checkerboard, then a full write at z 0.75 that kills every other column pair", ordinary + behindDepth, survivors});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    ExpectWords(device, block, layout, expected, mixed, std::string("a killing MAX blend between two full writes counted through ") + path);
+
+    constexpr std::uint64_t seed = 0xfffff000u;
+    std::memcpy(block.data, uniform.data(), block.bytes);
+    device.WaitIdle();
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        auto* counter = device.graphicsContext().shaderSampleCounter;
+        Require(counter != nullptr, "the device has no shader sample counter to seed");
+        const auto words = counter->Bytes().first(sizeof(std::uint64_t));
+        std::uint64_t current = 1;
+        std::memcpy(&current, words.data(), sizeof(current));
+        Require(current == 0u, std::string("the shader sample counter held ") + std::to_string(current) + " after a read through " + path + ", which should have zeroed it");
+        std::memcpy(words.data(), &seed, sizeof(seed));
+    }
+    Require(Draw(device, blended, 0xfu, Float32Export, Float32Program({1.25f, 0.8f, std::numeric_limits<float>::quiet_NaN(), 0.4f}, Kill::BeforeExport), {PositionInputs, LateKill}) == 0xffffu, "a blend that kills under late tests did not merge the whole packed word");
+    intervals.push_back({"the killing blend again after the shader counter's low word was set to 0xfffff000, so its count carries into the high word", 0u, seed + static_cast<std::uint64_t>(ScissorWidth) * Height / 2u});
+    Require(marks.Mark(), std::string("the occlusion counter could not be read again through ") + path);
+    ExpectKilled(device, block, layout, uniform, 0xf885u, 0xffffu, std::string("a killing blend over a seeded shader counter counted through ") + path);
+    ExpectCounts(marks, intervals, precise, path, gpu);
+    return intervals.size();
+}
+
+void WithoutGpuCounter(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    const auto before = Fill(block, 801u);
+    const auto mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a killing merge drawn before counting on a device without the GPU occlusion counter");
+    SampleMarks marks(device, false);
+    Require(marks.Mark(), "the CPU sample total could not be read without the GPU occlusion counter");
+    const auto counts = marks.Counts();
+    Require(counts.size() == 1u && counts.front() == 0u, "the CPU sample total counted " + std::to_string(counts.front()) + " samples of a killing merge drawn before counting started, on a device without the GPU occlusion counter");
+    bool refused = false;
     try {
+        DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    } catch (const std::exception& error) {
+        refused = std::string(error.what()).find("needs the device's shader sample counter and the GPU occlusion counter") != std::string::npos;
+    }
+    Require(refused, "a killing merge was not refused while counting on a device without the GPU occlusion counter");
+    Require(marks.Mark(), "the CPU sample total could not be read after the refusal");
+    const auto after = marks.Counts();
+    Require(after.size() == 2u && after.back() == 0u, "the CPU sample total counted " + std::to_string(after.back()) + " samples after a refused draw, on a device without the GPU occlusion counter");
+}
+
+void MultisampledKillWhileCounting(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    SampleMarks marks(device, false);
+    Require(marks.Mark(), "the CPU sample total could not be read before a multisampled killing merge");
+    bool refused = false;
+    try {
+        DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill, Triangle, 0u, false, VK_COMPARE_OP_LESS, 4u});
+    } catch (const std::exception& error) {
+        refused = std::string(error.what()).find("cannot be drawn to a multisampled target while occlusion queries count samples") != std::string::npos;
+    }
+    Require(refused, "a killing merge to a multisampled target was not refused while counting");
+    const auto before = Fill(block, 1001u);
+    const auto mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    Require(marks.Mark(), "the CPU sample total could not be read after the single-sample killing merge");
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a single-sample killing merge drawn after a refused multisampled one");
+    const auto counts = marks.Counts();
+    const std::uint64_t expected = static_cast<std::uint64_t>(ScissorWidth) * Height / 2u;
+    Require(counts.size() == 2u && counts.back() - counts.front() == expected, "the CPU sample total counted " + std::to_string(counts.back() - counts.front()) + " samples around a refused multisampled killing merge and a single-sample one, expected " + std::to_string(expected));
+}
+
+void RefusedWhileCounting(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color, const AgcDriver::Graphics::ColorTarget& refused, std::span<const std::uint32_t> refusedProgram, std::uint32_t refusedControl, const char* needle, const std::string& what) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    SampleMarks marks(device, false);
+    Require(marks.Mark(), "the CPU sample total could not be read before " + what);
+    bool thrown = false;
+    std::string message = "no exception";
+    try {
+        DrawCase(device, refused, 0x1u, 0xf000u, Float32Export, refusedProgram, {PositionInputs, refusedControl});
+    } catch (const std::exception& error) {
+        message = error.what();
+        thrown = message.find(needle) != std::string::npos;
+    }
+    Require(thrown, what + " was not refused while counting: " + message.substr(0, 300));
+    const auto before = Fill(block, 1101u);
+    const auto mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    Require(marks.Mark(), "the CPU sample total could not be read after the plain killing merge");
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a plain killing merge drawn after " + what);
+    const auto counts = marks.Counts();
+    const std::uint64_t expected = static_cast<std::uint64_t>(ScissorWidth) * Height / 2u;
+    Require(counts.size() == 2u && counts.back() - counts.front() == expected, "the CPU sample total counted " + std::to_string(counts.back() - counts.front()) + " samples around " + what + " and a plain killing merge, expected " + std::to_string(expected));
+}
+
+void CoverageSamplesKillWhileCounting(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    auto eqaa = color;
+    eqaa.coverageSamples = 2u;
+    RefusedWhileCounting(device, block, layout, color, eqaa, Float32Program(rgba, Kill::BeforeExport), LateKill, "a color target with several coverage samples", "a killing merge to a one-fragment target with several coverage samples");
+}
+
+void SampleMaskKillWhileCounting(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    RefusedWhileCounting(device, block, layout, color, color, Float32Program(rgba, Kill::MaskExport), LateKill | 0x100u, "exports depth, stencil or coverage", "a killing merge whose pixel shader exports a sample mask");
+}
+
+void DiscardedCountStart(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
+    const std::array<float, 4> rgba{0.6f, 0.2f, 0.8f, 0.4f};
+    auto before = Fill(block, 901u);
+    auto mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a killing merge drawn before counting started");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        auto& recorder = TestRecorder();
+        recorder.CountSamples();
+        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(1u);
+        bool failed = false;
+        try {
+            recorder.Submit();
+        } catch (const std::runtime_error&) {
+            failed = true;
+        }
+        AgcDriver::Graphics::Recorder::FailNextSubmitsForTest(0u);
+        Require(failed, "the batch that started counting was submitted past an injected failure");
+    }
+    device.WaitIdle();
+    SampleMarks marks(device, false);
+    Require(marks.Mark(), "the CPU sample total could not be read after the batch that started counting was discarded");
+    before = Fill(block, 902u);
+    mask = DrawCase(device, color, 0x1u, 0xf000u, Float32Export, Float32Program(rgba, Kill::BeforeExport), {PositionInputs, LateKill});
+    Require(marks.Mark(), "the CPU sample total could not be read after a counted killing merge");
+    ExpectKilled(device, block, layout, before, Packed(rgba), mask, "a killing merge drawn after the batch that started counting was discarded");
+    const auto counts = marks.Counts();
+    Require(counts.size() == 2u, "the CPU sample total was not read twice");
+    Require(counts.front() == 0u, "the CPU sample total counted " + std::to_string(counts.front()) + " samples drawn before counting started, after the batch that reset the shader counter was discarded");
+    const std::uint64_t expected = static_cast<std::uint64_t>(ScissorWidth) * Height / 2u;
+    Require(counts.back() - counts.front() == expected, "a counted killing merge counted " + std::to_string(counts.back() - counts.front()) + " samples, expected " + std::to_string(expected) + ", after the batch that started counting was discarded");
+}
+
+}
+
+int main(int argc, char** argv) {
+    try {
+        const bool discardedStart = argc > 1 && std::strcmp(argv[1], "discarded-start") == 0;
+        const bool withoutGpuCounter = argc > 1 && std::strcmp(argv[1], "no-gpu-counter") == 0;
+        const bool multisampledKill = argc > 1 && std::strcmp(argv[1], "multisampled-kill") == 0;
+        const bool coverageKill = argc > 1 && std::strcmp(argv[1], "coverage-kill") == 0;
+        const bool maskKill = argc > 1 && std::strcmp(argv[1], "sample-mask-kill") == 0;
+        if (withoutGpuCounter) AgcDriver::Graphics::Recorder::RefuseGpuSampleCounterForTest(true);
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityFragmentShaderPixelInterlockEXT)) {
@@ -481,7 +799,34 @@ int main() {
         }
         const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
         Block block(layout.Bytes());
-        const auto color = DecodeTarget(block);
+        Block countedDepth(static_cast<std::size_t>(Width) * Height * 4u);
+        const auto color = DecodeTarget(block, 2u);
+        if (withoutGpuCounter) {
+            WithoutGpuCounter(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed without the GPU occlusion counter: a killing merge drawn before counting is not counted, and one drawn while counting is refused");
+            return 0;
+        }
+        if (coverageKill) {
+            CoverageSamplesKillWhileCounting(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed with a killing merge to a target with several coverage samples: it is refused while counting, and a plain one after it counts its samples");
+            return 0;
+        }
+        if (maskKill) {
+            SampleMaskKillWhileCounting(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed with a killing merge that exports a sample mask: the shader is refused when it is compiled, and a plain one after it counts its samples");
+            return 0;
+        }
+        if (multisampledKill) {
+            MultisampledKillWhileCounting(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed with a multisampled killing merge while counting: it is refused before it is counted, and a single-sample one after it counts its samples");
+            return 0;
+        }
+        if (discardedStart) {
+            DiscardedCountStart(*device, block, layout, color);
+            std::puts("4_4_4_4 unorm partial write test passed with the batch that started counting discarded: samples drawn before counting never count, and a counted killing merge after it does");
+            return 0;
+        }
+        BlendedWrites(*device, block, layout);
         Require(AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 1u) == 0xf000u && AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 8u) == 0x000fu && AgcDriver::Graphics::PackedWriteMask(color.componentMapping, 5u) == 0xf0f0u, "the export components did not map to the guest nibbles (X in 15..12, W in 3..0)");
         const std::array<Case, 9> cases{{
             {0x1u, 0xf000u, {1.0f, 0.0f, 0.0f, 0.0f}},
@@ -525,8 +870,15 @@ int main() {
         SameDrawOverdraw(*device, block, layout, color, 0.2f, 0.8f, 401u);
         SameDrawOverdraw(*device, block, layout, color, 0.8f, 0.2f, 402u);
         DepthRejection(*device, block, layout, color);
-        CountedKill(*device, block, layout, color);
-        std::printf("4_4_4_4 unorm partial write tests passed: %zu masked draws, 3 back-to-back sequences, 4 checkerboard-killing draws, 2 same-draw overdraws of 16 layers, a depth-rejected merge and a refused killing merge while samples are counted, into a %ux%u tiled target, the killed, rejected and unscissored pixels kept\n", cases.size() + 1u, Width, Height);
+        const auto dumped = CountedKill(*device, block, countedDepth, layout, color, true);
+        const auto totalled = CountedKill(*device, block, countedDepth, layout, color, false);
+        const auto red = Float32Program({1.0f, 0.0f, 0.0f, 0.0f});
+        for (const auto& [swap, redMask] : {std::pair{1u, 0x0f00u}, std::pair{0u, 0x000fu}, std::pair{3u, 0x00f0u}}) {
+            before = Fill(block, 601u + swap);
+            DrawCase(*device, DecodeTarget(block, swap), 1u, redMask, Float32Export, red);
+            ExpectSurface(*device, block, layout, before, redMask, redMask, "a red-only 4_4_4_4 write with component swap " + std::to_string(swap));
+        }
+        std::printf("4_4_4_4 unorm partial write tests passed: %zu masked draws, 3 back-to-back sequences, 4 checkerboard-killing draws, 2 same-draw overdraws of 16 layers, a depth-rejected merge, %zu occlusion intervals around killing merges counted by GPU dumps and %zu by the CPU total (hardware intervals %s), into a %ux%u tiled target, the killed, rejected and unscissored pixels kept\n", cases.size() + 4u, dumped, totalled, device->graphicsContext().occlusionQueryPrecise ? "exact" : "nonzero", Width, Height);
         return 0;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

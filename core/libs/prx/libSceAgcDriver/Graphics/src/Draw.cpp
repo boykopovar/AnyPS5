@@ -481,7 +481,7 @@ std::array<std::byte, 16> clearTexel(const ColorTarget& color, DccKeys keys) {
         Require(elementBytes <= sizeof(color.clearWords), "the DCC register clear of a texel over 64 bits is not modeled");
         std::memcpy(texel.data(), color.clearWords.data(), elementBytes);
     } else {
-        Require(FillDccClear(color.format, keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
+        Require(FillDccClear(ColorTargetDccClearFormat(color), keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
     }
     return texel;
 }
@@ -528,14 +528,28 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
     MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
 }
 
+bool clearNeedsTargetLayout(const ColorTarget& color, DccKeys keys) {
+    return ColorTargetDccClearFormat(color) != color.format && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110);
+}
+
 void materializeRegisterClear(const Context& context, const ColorTarget& color, StorageTexture& resident) {
     if (color.dccAddress == 0 || resident.Descriptor().dccAddress != color.dccAddress) return;
-    if (ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof()) != DccKeys::ClearRegister) return;
+    const auto provedKeys = ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof());
+    const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
+    if (clearNeedsTargetLayout(color, provedKeys)) {
+        if (auto* recorder = Recorder::Active(); keyBytes != 0 && recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
+            Recorder::CountSync(2);
+            recorder->SyncThrough(color.dccAddress, keyBytes);
+        }
+        storeClearTexels(context, color, clearTexel(color, DccKeys::ClearRegister));
+        resident.Refresh();
+        return;
+    }
+    if (provedKeys != DccKeys::ClearRegister) return;
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
     const char* refusal = nullptr;
     const bool pendingKeysKnown = KnownPendingDccKeys(color.dccAddress, color.bytes) == DccKeys::ClearRegister;
     bool cleared = clearToTexel(resident, texel, color.elementBytes, refusal, pendingKeysKnown);
-    const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
     if (!cleared && keyBytes != 0) {
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
             Recorder::CountSync(2);
@@ -1808,6 +1822,8 @@ struct DrawInputs {
     std::uint32_t meshLayerStride = 0;
     std::vector<std::uint32_t> restartTable;
     std::uint32_t expandedIndexCount = 0;
+    bool shaderCountsSamples = false;
+    std::uint64_t countingProgram = 0;
     const VertexInputLayout& VertexLayout() const { return retainedVertexInput != nullptr ? *retainedVertexInput : vertexInput; }
 };
 
@@ -2003,9 +2019,13 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     if (draw.indexed) GuestMemory::CheckRange(reinterpret_cast<const void*>(draw.indexAddress), static_cast<std::size_t>(indexBytes), draw.indexSize);
     APS5_LOG_CHARS_OUT_DEBUG("Index buffer range OK");
     if (draw.indexed) RequireNoMultisampleTarget(draw.indexAddress, static_cast<std::size_t>(indexBytes), "an index buffer read", DepthReadCause::Reuse);
-    if (state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; })) {
+    inputs.shaderCountsSamples = ShadersCountSamples(shaders);
+    if (inputs.shaderCountsSamples) inputs.countingProgram = std::ranges::find(shaders, ShaderRecompiler::ShaderStage::Fragment, &CompiledShader::stage)->codeAddress;
+    if (inputs.shaderCountsSamples || (state.pixelKill && !state.pixelEarlyZ && std::ranges::any_of(state.colors, [](const ColorTarget& color) { return color.partialWriteMask != 0; }))) {
         const auto* recorder = Recorder::Active();
-        Require(recorder == nullptr || !recorder->CountingSamples(), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests cannot use while occlusion queries count samples: the early tests would count the pixels it kills");
+        Require(recorder == nullptr || !recorder->CountingSamples() || !inputs.shaderCountsSamples || state.samples == 1u, "a partial write of a packed color target that merges inside the pixel shader and kills pixels under late tests cannot be drawn to a multisampled target while occlusion queries count samples: a merge into a multisampled target runs the pixel shader once per sample, and the shader sample counter's count of those invocations is not verified against the occlusion queries");
+        Require(recorder == nullptr || !recorder->CountingSamples() || !inputs.shaderCountsSamples || std::ranges::none_of(state.colors, [](const ColorTarget& color) { return color.coverageSamples > 1u; }), "a partial write of a packed color target that merges inside the pixel shader and kills pixels under late tests cannot be drawn to a color target with several coverage samples while occlusion queries count samples: the shader sample counter counts surviving invocations, not covered samples");
+        Require(recorder == nullptr || !recorder->CountingSamples() || (inputs.shaderCountsSamples && recorder->CountsShaderSamples()), "a partial write of a packed color target merges inside the pixel shader after early depth and stencil tests, so a shader that kills pixels under late tests counts its own samples while occlusion queries count samples, which needs the device's shader sample counter and the GPU occlusion counter");
     }
     if (SampleMaskAfterEarlyTests(context, state, shaders)) {
         const auto* recorder = Recorder::Active();
@@ -2631,7 +2651,8 @@ void CompactIndirectListRestart(const Context& context, const Pm4::DrawParameter
 // GPU-side indirect draw from `argumentBuffer` or the CPU-read records with the driver's rules.
 bool recordDrawCommandsImpl(const Context& context, VkCommandBuffer commands, const State& state, const Pm4::DrawParameters& draw, const DrawInputs& inputs, const IndirectRecord* indirect, VkBuffer argumentBuffer, VkDeviceSize argumentOffset, const DrawTraceContext* trace, std::uint32_t& subdraw, std::optional<std::uint32_t> pieceFirstIndex = std::nullopt) {
     bool emitted = false;
-    if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
+    if (context.recorder != nullptr && inputs.shaderCountsSamples) context.recorder->NoteShaderCountedDraw(commands, inputs.countingProgram);
+    else if (context.recorder != nullptr) context.recorder->NoteSampledDraw(commands);
     const auto recorded = [&](std::uint32_t index) {
         if (trace != nullptr && context.recorder != nullptr) {
             context.recorder->NoteDrawTraceToken(trace->token);
@@ -4452,7 +4473,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     if (keys == DccKeys::ClearRegister) {
                         const auto texel = clearTexel(color, keys);
                         for (std::size_t offset = 0; offset + color.elementBytes <= pixels.size(); offset += color.elementBytes) std::memcpy(pixels.data() + offset, texel.data(), color.elementBytes);
-                    } else if (!FillDccClear(color.format, keys, color.dccAlphaOnMsb, pixels)) {
+                    } else if (!FillDccClear(ColorTargetDccClearFormat(color), keys, color.dccAlphaOnMsb, pixels)) {
                         static std::set<std::pair<std::uint64_t, int>> reported;
                         if (reported.size() < 32 && reported.insert({color.address, static_cast<int>(keys)}).second) std::fprintf(stderr, "[gpu] color target 0x%llx (VkFormat %d) has %s DCC keys; its stored texels are used\n", static_cast<unsigned long long>(color.address), static_cast<int>(color.format), DccKeysName(keys));
                         if (binding.gpuTiling) std::memcpy(pixels.data(), binding.original.data(), binding.original.size());
@@ -5684,7 +5705,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         const auto resident = metadataPassResident(context, color);
         if (resident != nullptr) {
             const char* refusal = nullptr;
-            const bool current = keys == DccKeys::ClearRegister ? clearToTexel(*resident, texel, color.elementBytes, refusal, true) : StorageTexture::FindPending(color.address, color.bytes) == resident || resident->UploadedKeys() == keys;
+            const bool current = keys == DccKeys::ClearRegister ? clearToTexel(*resident, texel, color.elementBytes, refusal, true) : StorageTexture::FindPending(color.address, color.bytes) == resident || (!clearNeedsTargetLayout(color, keys) && resident->UploadedKeys() == keys);
             if (current) {
                 resident->MarkDirty();
                 MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
@@ -5696,6 +5717,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
             if (materializeMipClear(context, color, chain)) continue;
         }
         storeClearTexels(context, color, texel);
+        if (resident != nullptr && clearNeedsTargetLayout(color, keys)) resident->Refresh();
     }
 }
 

@@ -289,6 +289,8 @@ function(add_shader_recompiler target runtimeTarget)
             FmaskLayoutOf
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
+            PipelineSpecialization::IsPipelineAddress
+            PipelineSpecialization::IsSampleCounter
             PipelineSpecialization::IsWorkgroupOffset
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
