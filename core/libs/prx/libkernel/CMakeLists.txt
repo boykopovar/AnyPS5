@@ -392,6 +392,11 @@ if(BUILD_TESTING)
         add_test(NAME guest_runtime_lifecycle COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_SOURCE_DIR}/core/relinker/relinker/tests/test_guest_runtime_lifecycle.py
             $<TARGET_FILE:relinker> $<TARGET_FILE:guest_runtime_lifecycle_tests> $<TARGET_FILE_DIR:libkernel>)
+        add_test_executable(guest_linux_deferred_loader_tests ${LIBS_INCLUDE_DIR}/tests/GuestLinuxDeferredLoader.cpp)
+        target_include_directories(guest_linux_deferred_loader_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_linux_deferred_loader_tests PRIVATE libkernel libc ${CMAKE_DL_LIBS})
+        set_target_properties(guest_linux_deferred_loader_tests PROPERTIES ENABLE_EXPORTS ON)
+        add_dependencies(guest_linux_deferred_loader_tests relinker guest_module_args_host)
     endif()
     add_library(guest_module_fixture SHARED ${LIBS_INCLUDE_DIR}/tests/GuestModuleFixture.cpp)
     target_include_directories(guest_module_fixture PRIVATE ${LIBS_INCLUDE_DIR})
