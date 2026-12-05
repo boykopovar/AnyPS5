@@ -144,6 +144,7 @@ int SyncOutput(Filebuf* buffer, Filebuf state) {
             throw std::invalid_argument("libc++ filebuf: unwritable conversion buffer");
         const auto* const vtable = Read(&state.codecvt->vtable);
         const auto unshift = Callable(Read(vtable).unshift);
+        const auto before = Read(&buffer->conversion);
         char* end = state.external;
         result = unshift(state.codecvt, &buffer->conversion, state.external,
                          reinterpret_cast<char*>(start + state.externalSize), &end);
@@ -151,6 +152,7 @@ int SyncOutput(Filebuf* buffer, Filebuf state) {
         const auto bytes = static_cast<std::size_t>(ByteCount(state.external, end));
         if (bytes > state.externalSize || (bytes != 0 && !GuestReadable_nid_no_patch(state.external, bytes)))
             throw std::invalid_argument("libc++ filebuf: invalid conversion output range");
+        if (result == ConversionPartial && bytes == 0 && Read(&buffer->conversion) == before) return -1;
         if (fwrite_nid_postfix(state.external, 1, bytes, state.file) != bytes) return -1;
     } while (result == ConversionPartial);
     return result == ConversionError || fflush_nid_postfix(state.file) != 0 ? -1 : 0;
