@@ -154,6 +154,10 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (device->Target().subgroupSize < 32) {
+            std::printf("skipped, subgroup size %u cannot hold a wave32\n", device->Target().subgroupSize);
+            return VulkanTestSkipped;
+        }
         Run(*device, 32, device->Target(), "wave32");
         Run(*device, 64, device->Target(), "wave64");
         Run(*device, 64, device->ComputeTarget(32), "wave64 split");

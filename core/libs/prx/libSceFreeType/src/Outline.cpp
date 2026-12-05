@@ -1,6 +1,7 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestFreeType.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <ft2build.h>
@@ -45,6 +46,15 @@ std::vector<Value> ReadGuestArray(const Value* source, std::size_t count, const 
 template <typename Value>
 void WriteGuestArray(Value* destination, const std::vector<Value>& values, const char* func) {
     if (!GuestCopyOut_nid_no_patch(destination, values.data(), values.size() * sizeof(Value))) NotImplementedAt_nid_no_patch(func, __FILE__, __LINE__);
+}
+
+bool IsGuestWritable(void* address, std::size_t size) {
+    if (size == 0) return true;
+    const int saved = errno;
+    const GuestArena::HostWrite guard(address, size);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    errno = saved;
+    return ok;
 }
 
 }
@@ -115,8 +125,8 @@ void APS5_VABI FT_Outline_Reverse_nid_postfix(GuestOutline* outline) {
         first = last + 2;
     }
     const std::int32_t flags = guest.flags ^ FT_OUTLINE_REVERSE_FILL;
-    if (!GuestWritable_nid_no_patch(guest.points, points.size() * sizeof(GuestVector)) || !GuestWritable_nid_no_patch(guest.tags, tags.size()) ||
-        !GuestWritable_nid_no_patch(FlagsOf(outline), sizeof(flags))) {
+    if (!IsGuestWritable(guest.points, points.size() * sizeof(GuestVector)) || !IsGuestWritable(guest.tags, tags.size()) ||
+        !IsGuestWritable(FlagsOf(outline), sizeof(flags))) {
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
     WriteGuestArray(guest.points, points, __func__);

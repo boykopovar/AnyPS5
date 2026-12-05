@@ -1,11 +1,13 @@
 #include "prx/libSceFreeType/include/GuestFreeType.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
 #include FT_TRIGONOMETRY_H
 
+#include <cerrno>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -36,6 +38,14 @@ FT_Vector LoadVector(const GuestVector* vector, const char* function) {
 void StoreVector(GuestVector* vector, const FT_Vector& value, const char* function) {
     const GuestVector guest{value.x, value.y};
     if (!GuestCopyOut_nid_no_patch(vector, &guest, sizeof(guest))) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+bool IsGuestWritable(void* address, std::size_t size) {
+    const int saved = errno;
+    const GuestArena::HostWrite guard(address, size);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    errno = saved;
+    return ok;
 }
 
 }
@@ -69,7 +79,7 @@ void APS5_VABI FT_Vector_Polarize_nid_postfix(const GuestVector* vector, std::in
     FT_Vector_Polarize(&native, &nativeLength, &nativeAngle);
     const std::int64_t guestLength = nativeLength;
     const std::int64_t guestAngle = nativeAngle;
-    if (!GuestWritable_nid_no_patch(length, sizeof(guestLength)) || !GuestWritable_nid_no_patch(angle, sizeof(guestAngle))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (!IsGuestWritable(length, sizeof(guestLength)) || !IsGuestWritable(angle, sizeof(guestAngle))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     if (!GuestCopyOut_nid_no_patch(length, &guestLength, sizeof(guestLength)) || !GuestCopyOut_nid_no_patch(angle, &guestAngle, sizeof(guestAngle))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
 }
 
