@@ -60,7 +60,7 @@ if(BUILD_TESTING)
 
     add_test_executable(guest_ajm_tests ${LIBS_INCLUDE_DIR}/tests/GuestAjm.cpp)
     target_include_directories(guest_ajm_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_ajm_tests PRIVATE libSceAjm.native libc ${CMAKE_DL_LIBS})
+    target_link_libraries(guest_ajm_tests PRIVATE libSceAjm.native libc opus ${CMAKE_DL_LIBS})
     configure_windows_unwind(guest_ajm_tests)
     add_dependencies(guest_ajm_tests libSceAjmi)
     add_test(NAME guest_ajm COMMAND guest_ajm_tests $<TARGET_FILE:libSceAjmi>)
