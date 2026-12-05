@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "Recompiler.hpp"
+#include "RecordingTableHook.hpp"
 #include "VulkanTestDevice.hpp"
 #include <array>
 #include <atomic>
@@ -181,29 +182,29 @@ bool SameCounters(const AgcDriver::Graphics::PipelineLibraryCounters& a, const A
     return a.built == b.built && a.linked == b.linked;
 }
 
-PFN_vkCmdSetColorWriteMaskEXT NativeSetMasks = nullptr;
+std::array<PFN_vkCmdSetColorWriteMaskEXT, 2> NativeSetMasks{};
 std::atomic<std::uint64_t> MaskSets{0u};
 std::mutex LastMasksMutex;
 std::vector<VkColorComponentFlags> LastMasks;
 
+template<std::size_t Table>
 VKAPI_ATTR void VKAPI_CALL CountMasks(VkCommandBuffer commands, std::uint32_t first, std::uint32_t count, const VkColorComponentFlags* masks) {
     {
         const std::lock_guard lock(LastMasksMutex);
         LastMasks.assign(masks, masks + count);
     }
     ++MaskSets;
-    NativeSetMasks(commands, first, count, masks);
+    NativeSetMasks[Table](commands, first, count, masks);
+}
+
+const AgcDriver::Graphics::Context& WithDynamicMasks(const AgcDriver::Graphics::Context& context) {
+    Require(context.dynamicColorWriteMask, "vkCmdSetColorWriteMaskEXT is unavailable");
+    return context;
 }
 
 struct MaskTrace {
-    AgcDriver::Graphics::DeviceFunctions* functions;
-    explicit MaskTrace(const AgcDriver::Graphics::Context& context) {
-        functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
-        NativeSetMasks = context.dynamicColorWriteMask ? reinterpret_cast<PFN_vkCmdSetColorWriteMaskEXT>(context.deviceProc(context.device, "vkCmdSetColorWriteMaskEXT")) : nullptr;
-        Require(functions != nullptr && NativeSetMasks != nullptr, "vkCmdSetColorWriteMaskEXT is unavailable");
-        functions->cmdSetColorWriteMask = CountMasks;
-    }
-    ~MaskTrace() { functions->cmdSetColorWriteMask = NativeSetMasks; }
+    RecordingTableHook<AgcDriver::Graphics::TrackedFunction<PFN_vkCmdSetColorWriteMaskEXT>> masks;
+    explicit MaskTrace(const AgcDriver::Graphics::Context& context) : masks(WithDynamicMasks(context), &AgcDriver::Graphics::DeviceFunctions::cmdSetColorWriteMask, "vkCmdSetColorWriteMaskEXT", NativeSetMasks, {&CountMasks<0>, &CountMasks<1>}) {}
 };
 
 std::string Masks(const std::vector<VkColorComponentFlags>& masks) {
