@@ -900,6 +900,21 @@ void ComputeInputIdentityTests() {
     Require(!check().readable, "a marker for this store generation was ignored");
     writeMark("shutdown timed out\ngeneration 000000000000002b\n");
     Require(check().matched == 1, "a stale marker hid the replacement store");
+    const auto hasIncompleteMark = [&] {
+        const auto contents = Inputs::ReadPipelineInputs(inputsPath);
+        return std::ranges::any_of(contents.skipped, [](const auto& entry) {
+            return entry.first.starts_with("incomplete: the input store's writer");
+        });
+    };
+    Require(std::filesystem::remove(inputsPath), "could not remove the input-store fixture");
+    Require(hasIncompleteMark(), "the shutdown marker was ignored when the store was absent");
+    {
+        std::ofstream partial(inputsPath, std::ios::binary);
+        const auto header = Inputs::EncodePipelineInputsHeader(43u);
+        Require(static_cast<bool>(partial.put(static_cast<char>(header.front()))), "could not seed the partial header");
+    }
+    Require(hasIncompleteMark(), "the shutdown marker was ignored when the store header was incomplete");
+    writeStore(true);
     writeMark("shutdown timed out\ngeneration incomplete\n");
     Require(!check().readable, "an unreadable marker was accepted as complete");
     Require(std::filesystem::remove(marker), "the input store marker fixture could not be removed");
@@ -1096,6 +1111,10 @@ int main(int argc, char** argv) {
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
                         "the already capped module lost the first exact input of a new pipeline");
+                FlushPipelineJournalAtShutdown(std::chrono::milliseconds(100));
+                auto marker = PipelineInputsPath();
+                marker += ".incomplete";
+                Require(std::filesystem::exists(marker), "the refused draw did not produce a shutdown marker");
                 return 0;
             }
             if (graphicsInput) {
