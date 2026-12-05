@@ -2,6 +2,7 @@
 #include "Recompiler.hpp"
 #include <array>
 #include <cstdio>
+#include <cstdlib>
 #include <exception>
 #include <span>
 #include <spirv/unified1/spirv.hpp>
@@ -135,7 +136,13 @@ int main() {
         const auto pixelRegistration = Compile(1, false, false, true, true);
         Check(pixelRegistration.compareExchanges == pixelSpecialized.compareExchanges, "formatted buffer once: in registration form a store through an aligned V# kept the unaligned compare-exchange path (" + std::to_string(pixelRegistration.compareExchanges) + " compare-exchanges, " + std::to_string(pixelSpecialized.compareExchanges) + " specialized)");
         Check(pixelRegistration.words < pixelSpecialized.words + pixelSpecialized.words / 2u, "formatted buffer once: in registration form a formatted load from a known descriptor kept every format's decoder (" + std::to_string(pixelRegistration.words) + " words, " + std::to_string(pixelSpecialized.words) + " specialized)");
-        Check(one.words < gpuOne.words / 2u, "formatted buffer once: a formatted load from a known descriptor kept every format's decoder (" + std::to_string(one.words) + " words, a GPU-selected descriptor needs " + std::to_string(gpuOne.words) + ")");
+        const bool runtimeFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr;
+        if (runtimeFormat) {
+            Check(one.words >= gpuOne.words / 2u, "formatted buffer once: with APS5_RUNTIME_FORMATTED_BUFFER_FORMAT a formatted load from a read-only descriptor folded its format (" + std::to_string(one.words) + " words, a GPU-selected descriptor needs " + std::to_string(gpuOne.words) + ")");
+            Check(one.words < 40000u, "formatted buffer once: with APS5_RUNTIME_FORMATTED_BUFFER_FORMAT a formatted load from a read-only descriptor takes " + std::to_string(one.words) + " SPIR-V words, expected under 40000 since every driver that inlines the shared function copies all of it");
+        } else {
+            Check(one.words < gpuOne.words / 2u, "formatted buffer once: a formatted load from a known descriptor kept every format's decoder (" + std::to_string(one.words) + " words, a GPU-selected descriptor needs " + std::to_string(gpuOne.words) + ")");
+        }
         Check(one.calls == none.calls + 1 && one.functions == none.functions + 1, "formatted buffer once: one formatted load emitted " + std::to_string(one.calls - none.calls) + " calls and " + std::to_string(one.functions - none.functions) + " functions more than none, expected one call to one shared function");
         Check(three.calls == one.calls + 2 && three.functions == one.functions, "formatted buffer once: two more formatted loads from the same descriptor emitted " + std::to_string(three.calls - one.calls) + " calls and " + std::to_string(three.functions - one.functions) + " functions more, expected two calls and no function");
         Check(three.switches == one.switches, "formatted buffer once: two more formatted loads from the same descriptor emitted " + std::to_string(three.switches - one.switches) + " more format switches");
@@ -156,7 +163,7 @@ int main() {
         Check(gpuThree.switches == gpuOne.switches, "formatted buffer once: two more formatted loads from a GPU-selected descriptor emitted " + std::to_string(gpuThree.switches - gpuOne.switches) + " more format switches");
         Check(gpuThree.words - gpuOne.words < gpuOne.words / 10u, "formatted buffer once: 2 more formatted loads from a GPU-selected descriptor added " + std::to_string(gpuThree.words - gpuOne.words) + " SPIR-V words to a " + std::to_string(gpuOne.words) + "-word module");
         Check(gpuOne.words < 40000u, "formatted buffer once: a formatted load from a GPU-selected descriptor takes " + std::to_string(gpuOne.words) + " SPIR-V words, expected under 40000 since every driver that inlines the shared function copies all of it");
-        std::printf("formatted buffer once tests passed (%zu words for 1 load, %zu for 3; GPU-selected %zu and %zu; pixel %zu specialized, %zu registration)\n", one.words, three.words, gpuOne.words, gpuThree.words, pixelSpecialized.words, pixelRegistration.words);
+        std::printf("formatted buffer once tests passed (%zu words for 1 load, %zu for 3, format %s; GPU-selected %zu and %zu; pixel %zu specialized, %zu registration)\n", one.words, three.words, runtimeFormat ? "read at run time" : "a constant", gpuOne.words, gpuThree.words, pixelSpecialized.words, pixelRegistration.words);
         return 0;
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
