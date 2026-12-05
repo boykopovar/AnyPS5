@@ -30,18 +30,23 @@
 #include "prx/libSceJsc/include/WtfSha1Exports.hpp"
 #include "prx/libSceJsc/src/YarrRegExpEngine.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <climits>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <mutex>
 #include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <vector>
 
 extern "C" {
@@ -57,19 +62,117 @@ using Jsc::YarrAbi::RegularExpression;
 using Jsc::YarrAbi::RegularExpressionPrivate;
 using Jsc::YarrAbi::StringReference;
 
-struct Units {
-    const void* data;
-    unsigned length;
-    bool is8Bit;
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CheckReadable(const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes);
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) &&
+        GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyIn(const void* source, T& out) {
+    return CopyInBytes(&out, source, sizeof(T));
+}
+
+bool Writable(void* destination, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+}
+
+bool CopyOutBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes) &&
+        GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+template <typename T>
+bool CopyOut(void* destination, const T& value) {
+    return CopyOutBytes(destination, &value, sizeof(T));
+}
+
+template <typename T>
+bool CopyOutAtOffset(void* base, std::size_t offset, const T& value) {
+    if (!base) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(base);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+    return CopyOut(reinterpret_cast<void*>(address + offset), value);
+}
+
+struct PrivateRegistry {
+    std::mutex lock;
+    std::unordered_map<const RegularExpressionPrivate*, const void*> entries;
+};
+
+PrivateRegistry& Registry() {
+    static auto* instance = new PrivateRegistry;
+    return *instance;
+}
+
+struct CopiedUnits {
+    std::vector<std::uint8_t> bytes;
+    unsigned length = 0;
+    bool is8Bit = true;
+
     char16_t At(unsigned index) const {
-        return is8Bit ? static_cast<const std::uint8_t*>(data)[index] : static_cast<const char16_t*>(data)[index];
+        if (is8Bit) return bytes[index];
+        char16_t unit = 0;
+        std::memcpy(&unit, bytes.data() + static_cast<std::size_t>(index) * 2u, sizeof(unit));
+        return unit;
+    }
+
+    const std::uint8_t* DataOrEmpty() const {
+        static const std::uint8_t empty[2] = {};
+        return bytes.empty() ? empty : bytes.data();
     }
 };
 
-Units UnitsOf(const StringImpl* impl, const char* message) {
-    if (!impl) return {nullptr, 0, true};
-    if (impl->length && !impl->data) throw std::invalid_argument(message);
-    return {impl->data, impl->length, (impl->hashAndFlags & StringImplFlag8Bit) != 0};
+CopiedUnits CopyUnits(const StringImpl* impl, const char* message) {
+    if (!impl) return {};
+    StringImpl header{};
+    if (!CopyIn(impl, header)) throw std::invalid_argument(message);
+    if (header.length && !header.data) throw std::invalid_argument(message);
+    const bool is8Bit = (header.hashAndFlags & StringImplFlag8Bit) != 0;
+    const std::size_t unitSize = is8Bit ? 1u : 2u;
+    if (header.length > std::numeric_limits<std::size_t>::max() / unitSize)
+        throw std::invalid_argument(message);
+    const std::size_t byteLength = static_cast<std::size_t>(header.length) * unitSize;
+    if (byteLength && (!ValidSpan(header.data, byteLength) || !CheckReadable(header.data, byteLength)))
+        throw std::invalid_argument(message);
+    CopiedUnits units{{}, header.length, is8Bit};
+    if (byteLength) {
+        units.bytes.resize(byteLength);
+        if (!CopyInBytes(units.bytes.data(), header.data, byteLength))
+            throw std::invalid_argument(message);
+    }
+    return units;
 }
 
 int HexValue(char16_t unit) {
@@ -79,7 +182,7 @@ int HexValue(char16_t unit) {
     return -1;
 }
 
-bool ReadEscape(const Units& pattern, unsigned& index, unsigned end, char32_t& codePoint) {
+bool ReadEscape(const CopiedUnits& pattern, unsigned& index, unsigned end, char32_t& codePoint) {
     if (index + 1 >= end || pattern.At(index) != u'\\' || pattern.At(index + 1) != u'u') return false;
     unsigned cursor = index + 2;
     char32_t value = 0;
@@ -106,7 +209,7 @@ bool ReadEscape(const Units& pattern, unsigned& index, unsigned end, char32_t& c
     return true;
 }
 
-std::u32string GroupName(const Units& pattern, unsigned begin, unsigned end) {
+std::u32string GroupName(const CopiedUnits& pattern, unsigned begin, unsigned end) {
     std::u32string name;
     unsigned index = begin;
     while (index < end) {
@@ -121,7 +224,7 @@ std::u32string GroupName(const Units& pattern, unsigned begin, unsigned end) {
     return name;
 }
 
-bool RejectedByYarr(const Units& pattern) {
+bool RejectedByYarr(const CopiedUnits& pattern) {
     std::vector<std::u32string> names;
     bool inClass = false;
     for (unsigned index = 0; index < pattern.length; ++index) {
@@ -173,7 +276,7 @@ void AppendUtf8(std::string& out, std::uint32_t codePoint) {
     }
 }
 
-std::string EncodePattern(const Units& pattern, bool unicode) {
+std::string EncodePattern(const CopiedUnits& pattern, bool unicode) {
     std::string out;
     for (unsigned index = 0; index < pattern.length; ++index) {
         std::uint32_t codePoint = pattern.At(index);
@@ -196,7 +299,7 @@ bool IsEngineLimit(std::string_view message) {
     return false;
 }
 
-std::uint8_t* Compile(const Units& pattern, int flags) {
+std::uint8_t* Compile(const CopiedUnits& pattern, int flags) {
     if (RejectedByYarr(pattern)) return nullptr;
     const std::string encoded = EncodePattern(pattern, (flags & LRE_FLAG_UNICODE) != 0);
     EngineState state{static_cast<const char*>(__builtin_frame_address(0)), 0};
@@ -209,22 +312,31 @@ std::uint8_t* Compile(const Units& pattern, int flags) {
     return nullptr;
 }
 
-const RegularExpression& Checked(const RegularExpression* self, const char* message) {
-    if (!self || !self->d) throw std::invalid_argument(message);
-    return *self;
+void CheckedPrivate(const RegularExpression* self, RegularExpressionPrivate*& outPtr,
+                    RegularExpressionPrivate& outState, const char* message) {
+    RegularExpression expr{};
+    if (!self || !CopyIn(self, expr) || !expr.d || !CopyIn(expr.d, outState))
+        throw std::invalid_argument(message);
+    {
+        auto& registry = Registry();
+        std::lock_guard lock(registry.lock);
+        const auto found = registry.entries.find(expr.d);
+        if (found == registry.entries.end() || found->second != outState.regExpByteCode)
+            throw std::invalid_argument(message);
+    }
+    outPtr = expr.d;
 }
 
-int MatchUnits(RegularExpressionPrivate& d, const Units& input, int startFrom, int* matchLength) {
+int MatchBuffer(RegularExpressionPrivate& d, const std::uint8_t* buffer, unsigned length, bool is8Bit,
+                int startFrom, int* matchLength) {
     if (!d.regExpByteCode) return -1;
     const auto* bytecode = static_cast<const std::uint8_t*>(d.regExpByteCode);
     bool matched = false;
     std::uint8_t* captures[2 * 255] = {};
-    static const std::uint8_t empty[2] = {};
-    const auto* buffer = input.data ? static_cast<const std::uint8_t*>(input.data) : empty;
-    if (input.length <= static_cast<unsigned>(INT_MAX) && static_cast<unsigned>(startFrom) <= input.length) {
+    if (length <= static_cast<unsigned>(INT_MAX) && static_cast<unsigned>(startFrom) <= length) {
         EngineState state{static_cast<const char*>(__builtin_frame_address(0)), 0};
-        const int type = input.is8Bit ? 0 : 1;
-        const int result = lre_exec(captures, bytecode, buffer, startFrom, static_cast<int>(input.length), type, &state);
+        const int type = is8Bit ? 0 : 1;
+        const int result = lre_exec(captures, bytecode, buffer, startFrom, static_cast<int>(length), type, &state);
         if (result == LRE_RET_MEMORY_ERROR) throw std::bad_alloc();
         if (result == 1) matched = true;
         else if (result != 0 && result != LRE_RET_TIMEOUT) throw std::logic_error("JSC::Yarr::RegularExpression: unknown libregexp result " + std::to_string(result));
@@ -233,7 +345,7 @@ int MatchUnits(RegularExpressionPrivate& d, const Units& input, int startFrom, i
         d.lastMatchLength = -1;
         return -1;
     }
-    const unsigned shift = input.is8Bit ? 0 : 1;
+    const unsigned shift = is8Bit ? 0 : 1;
     const int begin = static_cast<int>((captures[0] - buffer) >> shift);
     const int end = static_cast<int>((captures[1] - buffer) >> shift);
     d.lastMatchLength = end - begin;
@@ -241,59 +353,91 @@ int MatchUnits(RegularExpressionPrivate& d, const Units& input, int startFrom, i
     return begin;
 }
 
-int Match(RegularExpressionPrivate& d, const StringReference* string, int startFrom, int* matchLength) {
-    if (!string) throw std::invalid_argument("JSC::Yarr::RegularExpression: null string reference");
-    if (!d.regExpByteCode) return -1;
-    if (!string->impl) return -1;
-    const Units input = UnitsOf(string->impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
-    return MatchUnits(d, input, startFrom, matchLength);
+int Match(RegularExpressionPrivate* dPtr, RegularExpressionPrivate& dState, const StringReference* string,
+          int startFrom, int* matchLength) {
+    StringReference stringRef{};
+    if (!string || !CopyIn(string, stringRef))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: null string reference");
+    if (matchLength && !Writable(matchLength, sizeof(*matchLength)))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable match length");
+    if (!Writable(dPtr, sizeof(*dPtr)))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable private state");
+    if (!dState.regExpByteCode) return -1;
+    if (!stringRef.impl) return -1;
+    const CopiedUnits input = CopyUnits(stringRef.impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
+    int matchedLength = 0;
+    const int begin = MatchBuffer(dState, input.DataOrEmpty(), input.length, input.is8Bit, startFrom, &matchedLength);
+    if (!CopyOutAtOffset(dPtr, offsetof(RegularExpressionPrivate, lastMatchLength), dState.lastMatchLength))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable private state");
+    if (begin >= 0 && matchLength && !CopyOut(matchLength, matchedLength))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable match length");
+    return begin;
 }
 
 void Construct(RegularExpression* self, const StringReference* pattern, int caseSensitivity, int multilineMode, int unicodeMode) {
-    if (!self) throw std::invalid_argument("JSC::Yarr::RegularExpression: null this");
-    if (!pattern) throw std::invalid_argument("JSC::Yarr::RegularExpression: null pattern reference");
-    const Units units = UnitsOf(pattern->impl, "JSC::Yarr::RegularExpression: pattern with null characters and a nonzero length");
+    if (!self || !Writable(self, sizeof(*self)))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: null this");
+    StringReference patternRef{};
+    if (!pattern || !CopyIn(pattern, patternRef))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: null pattern reference");
+    const CopiedUnits units = CopyUnits(patternRef.impl, "JSC::Yarr::RegularExpression: pattern with null characters and a nonzero length");
     int flags = 0;
     if (caseSensitivity == Jsc::YarrAbi::TextCaseInsensitive) flags |= LRE_FLAG_IGNORECASE;
     if (multilineMode == Jsc::YarrAbi::MultilineEnabled) flags |= LRE_FLAG_MULTILINE;
     if (unicodeMode == Jsc::YarrAbi::UnicodeAwareMode) flags |= LRE_FLAG_UNICODE;
     std::uint8_t* bytecode = Compile(units, flags);
+    struct BytecodeGuard {
+        std::uint8_t* ptr;
+        ~BytecodeGuard() noexcept { std::free(ptr); }
+    } bytecodeGuard{bytecode};
     auto* d = static_cast<RegularExpressionPrivate*>(malloc_nid_postfix(sizeof(RegularExpressionPrivate)));
-    if (!d) {
-        std::free(bytecode);
-        throw std::bad_alloc();
+    if (!d) throw std::bad_alloc();
+    struct PrivateGuard {
+        RegularExpressionPrivate* ptr;
+        ~PrivateGuard() noexcept { if (ptr) free_nid_postfix(ptr); }
+    } privateGuard{d};
+    RegularExpressionPrivate state{};
+    state.refCount = 1;
+    state.lastMatchLength = -1;
+    state.numSubpatterns = bytecode ? static_cast<std::uint32_t>(lre_get_capture_count(bytecode) - 1) : 0;
+    state.regExpByteCode = bytecode;
+    if (!CopyOut(d, state))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable private storage");
+    {
+        auto& registry = Registry();
+        std::lock_guard lock(registry.lock);
+        registry.entries[d] = bytecode;
     }
-    std::memset(d, 0, sizeof(*d));
-    d->refCount = 1;
-    d->lastMatchLength = -1;
-    d->numSubpatterns = bytecode ? static_cast<std::uint32_t>(lre_get_capture_count(bytecode) - 1) : 0;
-    d->regExpByteCode = bytecode;
-    self->d = d;
+    struct RegistryGuard {
+        const RegularExpressionPrivate* ptr;
+        ~RegistryGuard() noexcept {
+            if (!ptr) return;
+            auto& registry = Registry();
+            std::lock_guard lock(registry.lock);
+            registry.entries.erase(ptr);
+        }
+    } registryGuard{d};
+    const RegularExpression published{d};
+    if (!CopyOut(self, published))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable this");
+    registryGuard.ptr = nullptr;
+    privateGuard.ptr = nullptr;
+    bytecodeGuard.ptr = nullptr;
 }
 
-void* AllocateStringStorage(std::size_t size) {
+const Jsc::WtfAbi::PersistenceAllocator* RequireAllocator() {
     const auto* allocator = RegisteredPersistenceAllocator_nid_no_patch();
     if (!allocator || !allocator->allocate || !allocator->deallocate)
         throw std::runtime_error("JSC::Yarr::replace: the string requires libSceNKWebKit fastMalloc");
-    void* storage = allocator->allocate(size);
-    if (!storage) throw std::bad_alloc();
-    return storage;
+    return allocator;
 }
 
-void DropReferenceKeepingStorage(StringImpl* impl) {
-    if (!impl) return;
-    if (impl->refCount > 2) {
-        impl->refCount -= 2;
-        return;
-    }
-    impl->refCount = 0;
-}
-
-StringImpl* AllocateString(const std::vector<char16_t>& units, bool is8Bit) {
+StringImpl* AllocateString(const Jsc::WtfAbi::PersistenceAllocator* allocator, const std::vector<char16_t>& units, bool is8Bit) {
     if (units.size() > std::numeric_limits<unsigned>::max()) throw std::length_error("JSC::Yarr::replace: result length above UINT_MAX");
     constexpr auto charactersOffset = offsetof(StringImpl, hashAndFlags) + sizeof(StringImpl::hashAndFlags);
     const std::size_t byteLength = units.size() * (is8Bit ? 1u : 2u);
-    void* storage = AllocateStringStorage(std::max<std::size_t>(sizeof(StringImpl), charactersOffset + byteLength));
+    void* storage = allocator->allocate(std::max<std::size_t>(sizeof(StringImpl), charactersOffset + byteLength));
+    if (!storage) throw std::bad_alloc();
     auto* characters = static_cast<std::uint8_t*>(storage) + charactersOffset;
     auto* impl = new (storage) StringImpl{2u, static_cast<unsigned>(units.size()), characters, is8Bit ? StringImplFlag8Bit : 0u};
     if (is8Bit) {
@@ -305,14 +449,21 @@ StringImpl* AllocateString(const std::vector<char16_t>& units, bool is8Bit) {
 }
 
 void Replace(StringReference* string, const RegularExpression* target, const StringReference* replacement) {
-    if (!string) throw std::invalid_argument("JSC::Yarr::replace: null string reference");
-    if (!target || !target->d) throw std::invalid_argument("JSC::Yarr::replace: null regular expression");
-    if (!replacement) throw std::invalid_argument("JSC::Yarr::replace: null replacement reference");
-    if (!string->impl) return;
-    RegularExpressionPrivate& d = *target->d;
-    const Units input = UnitsOf(string->impl, "JSC::Yarr::replace: string with null characters and a nonzero length");
+    StringReference stringRef{};
+    if (!string || !CopyIn(string, stringRef) || !Writable(string, sizeof(*string)))
+        throw std::invalid_argument("JSC::Yarr::replace: null string reference");
+    RegularExpressionPrivate* dPtr = nullptr;
+    RegularExpressionPrivate dState{};
+    CheckedPrivate(target, dPtr, dState, "JSC::Yarr::replace: null regular expression");
+    if (!Writable(dPtr, sizeof(*dPtr)))
+        throw std::invalid_argument("JSC::Yarr::replace: unwritable regular expression");
+    StringReference replacementRef{};
+    if (!replacement || !CopyIn(replacement, replacementRef))
+        throw std::invalid_argument("JSC::Yarr::replace: null replacement reference");
+    if (!stringRef.impl) return;
+    const CopiedUnits input = CopyUnits(stringRef.impl, "JSC::Yarr::replace: string with null characters and a nonzero length");
     if (input.length > static_cast<unsigned>(INT_MAX)) return;
-    const Units replacementUnits = UnitsOf(replacement->impl, "JSC::Yarr::replace: replacement with null characters and a nonzero length");
+    const CopiedUnits replacementUnits = CopyUnits(replacementRef.impl, "JSC::Yarr::replace: replacement with null characters and a nonzero length");
     std::vector<char16_t> text;
     text.reserve(input.length);
     for (unsigned at = 0; at < input.length; ++at) text.push_back(input.At(at));
@@ -320,9 +471,9 @@ void Replace(StringReference* string, const RegularExpression* target, const Str
     unsigned index = 0;
     bool changed = false;
     while (index < text.size()) {
-        const Units current{text.data(), static_cast<unsigned>(text.size()), false};
         int matchLength = 0;
-        const int begin = MatchUnits(d, current, static_cast<int>(index), &matchLength);
+        const int begin = MatchBuffer(dState, reinterpret_cast<const std::uint8_t*>(text.data()),
+                                      static_cast<unsigned>(text.size()), false, static_cast<int>(index), &matchLength);
         if (begin < 0) break;
         const unsigned start = static_cast<unsigned>(begin);
         const unsigned removed = static_cast<unsigned>(matchLength);
@@ -335,10 +486,28 @@ void Replace(StringReference* string, const RegularExpression* target, const Str
         changed = true;
         if (!removed) break;
     }
+    if (!CopyOutAtOffset(dPtr, offsetof(RegularExpressionPrivate, lastMatchLength), dState.lastMatchLength))
+        throw std::invalid_argument("JSC::Yarr::replace: unwritable regular expression");
     if (!changed) return;
-    StringImpl* next = AllocateString(text, input.is8Bit && replacementUnits.is8Bit);
-    DropReferenceKeepingStorage(string->impl);
-    string->impl = next;
+    StringImpl originalImpl{};
+    if (!CopyIn(stringRef.impl, originalImpl) || !Writable(stringRef.impl, sizeof(StringImpl)))
+        throw std::invalid_argument("JSC::Yarr::replace: unwritable source string");
+    const auto* allocator = RequireAllocator();
+    StringImpl* next = AllocateString(allocator, text, input.is8Bit && replacementUnits.is8Bit);
+    struct NextStringGuard {
+        const Jsc::WtfAbi::PersistenceAllocator* allocator;
+        StringImpl* ptr;
+        ~NextStringGuard() noexcept { if (ptr) allocator->deallocate(ptr); }
+    } nextGuard{allocator, next};
+    const std::uint32_t updatedRefCount = originalImpl.refCount > 2 ? originalImpl.refCount - 2 : 0;
+    if (!CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), updatedRefCount))
+        throw std::invalid_argument("JSC::Yarr::replace: unwritable source string");
+    const StringReference updatedRef{next};
+    if (!CopyOut(string, updatedRef)) {
+        (void)CopyOutAtOffset(stringRef.impl, offsetof(StringImpl, refCount), originalImpl.refCount);
+        throw std::invalid_argument("JSC::Yarr::replace: unwritable string reference");
+    }
+    nextGuard.ptr = nullptr;
 }
 
 }
@@ -358,32 +527,49 @@ void APS5_VABI _ZN3JSC4Yarr17RegularExpressionC2ERKN3WTF6StringENS0_19TextCaseSe
 }
 
 int APS5_VABI _ZNK3JSC4Yarr17RegularExpression5matchERKN3WTF6StringEiPi(const RegularExpression* self, const StringReference* string, int startFrom, int* matchLength) {
-    return Match(*Checked(self, "JSC::Yarr::RegularExpression::match: null this").d, string, startFrom, matchLength);
+    RegularExpressionPrivate* dPtr = nullptr;
+    RegularExpressionPrivate dState{};
+    CheckedPrivate(self, dPtr, dState, "JSC::Yarr::RegularExpression::match: null this");
+    return Match(dPtr, dState, string, startFrom, matchLength);
 }
 
 int APS5_VABI _ZNK3JSC4Yarr17RegularExpression9searchRevERKN3WTF6StringE(const RegularExpression* self, const StringReference* string) {
-    RegularExpressionPrivate& d = *Checked(self, "JSC::Yarr::RegularExpression::searchRev: null this").d;
-    int start = 0;
-    int pos;
+    RegularExpressionPrivate* dPtr = nullptr;
+    RegularExpressionPrivate dState{};
+    CheckedPrivate(self, dPtr, dState, "JSC::Yarr::RegularExpression::searchRev: null this");
+    if (!Writable(dPtr, sizeof(*dPtr)))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::searchRev: unwritable private state");
+    StringReference stringRef{};
+    if (!string || !CopyIn(string, stringRef))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: null string reference");
     int lastPos = -1;
     int lastMatchLength = -1;
-    do {
-        int matchLength;
-        pos = Match(d, string, start, &matchLength);
-        if (pos >= 0) {
-            if (pos + matchLength > lastPos + lastMatchLength) {
-                lastPos = pos;
-                lastMatchLength = matchLength;
+    if (dState.regExpByteCode && stringRef.impl) {
+        const CopiedUnits input = CopyUnits(stringRef.impl, "JSC::Yarr::RegularExpression: string with null characters and a nonzero length");
+        int start = 0;
+        int pos = -1;
+        do {
+            int matchLength = 0;
+            pos = MatchBuffer(dState, input.DataOrEmpty(), input.length, input.is8Bit, start, &matchLength);
+            if (pos >= 0) {
+                if (pos + matchLength > lastPos + lastMatchLength) {
+                    lastPos = pos;
+                    lastMatchLength = matchLength;
+                }
+                start = pos + 1;
             }
-            start = pos + 1;
-        }
-    } while (pos != -1);
-    d.lastMatchLength = lastMatchLength;
+        } while (pos != -1);
+    }
+    if (!CopyOutAtOffset(dPtr, offsetof(RegularExpressionPrivate, lastMatchLength), lastMatchLength))
+        throw std::invalid_argument("JSC::Yarr::RegularExpression::searchRev: unwritable private state");
     return lastPos;
 }
 
 bool APS5_VABI _ZNK3JSC4Yarr17RegularExpression7isValidEv(const RegularExpression* self) {
-    return Checked(self, "JSC::Yarr::RegularExpression::isValid: null this").d->regExpByteCode != nullptr;
+    RegularExpressionPrivate* dPtr = nullptr;
+    RegularExpressionPrivate dState{};
+    CheckedPrivate(self, dPtr, dState, "JSC::Yarr::RegularExpression::isValid: null this");
+    return dState.regExpByteCode != nullptr;
 }
 
 void APS5_VABI JscRegularExpressionConstruct_nid_no_patch(RegularExpression* self, const StringReference* pattern, int caseSensitivity, int multilineMode, int unicodeMode) {
@@ -396,11 +582,24 @@ int APS5_VABI JscRegularExpressionMatch_nid_no_patch(const RegularExpression* se
 
 void APS5_VABI JscRegularExpressionRelease_nid_no_patch(RegularExpressionPrivate* d) {
     if (!d) return;
-    if (d->refCount != 1) {
-        --d->refCount;
+    RegularExpressionPrivate state{};
+    if (!CopyIn(d, state) || !Writable(d, sizeof(*d)) || state.refCount == 0)
+        throw std::invalid_argument("JSC::Yarr::RegularExpression: invalid private state");
+    {
+        auto& registry = Registry();
+        std::lock_guard lock(registry.lock);
+        const auto found = registry.entries.find(d);
+        if (found == registry.entries.end() || found->second != state.regExpByteCode)
+            throw std::invalid_argument("JSC::Yarr::RegularExpression: unowned private state");
+        if (state.refCount == 1) registry.entries.erase(found);
+    }
+    if (state.refCount != 1) {
+        const std::uint32_t nextRefCount = state.refCount - 1;
+        if (!CopyOutAtOffset(d, offsetof(RegularExpressionPrivate, refCount), nextRefCount))
+            throw std::invalid_argument("JSC::Yarr::RegularExpression: unwritable private state");
         return;
     }
-    std::free(d->regExpByteCode);
+    std::free(state.regExpByteCode);
     free_nid_postfix(d);
 }
 
