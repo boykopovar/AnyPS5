@@ -1019,7 +1019,9 @@ void backingTests(const Device& device) {
     const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
     service.Serve(served, recorder);
     recorder.Sync();
-    Require(service.Owner(fixture.Key(0u)) != service.Owner(fixture.Key(1u)), "the test did not create distinct sampled owners");
+    const auto first = service.Owner(fixture.Key(0u)).get();
+    const auto second = service.Owner(fixture.Key(1u)).get();
+    Require(first != nullptr && second != nullptr && first != second, "the test did not create two distinct sampled owners");
     const auto live = service.Totals().pinnedBytes;
     fixture.memory->Unmap(fixture.resolver->Surface(0u), 2u * TextureService::PageBytes);
     service.Revalidate(recorder);
