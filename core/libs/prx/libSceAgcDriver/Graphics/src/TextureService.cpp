@@ -597,7 +597,7 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
     throw BindlessKeyTableFull("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and " + (serving.empty() ? std::string("every entry is used by the batch being recorded") : std::string("no entry outside the tables being served and the keys found through misses can be retired")));
 }
 
-void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed) {
+void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed) try {
     auto entry = entries.extract(entries.try_emplace(key).first);
     decltype(backings) stagedBackings;
     for (const auto& backing : resolution.backings) {
@@ -615,7 +615,6 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
             partial.sampler = VK_NULL_HANDLE;
             partial.owner.reset();
             releaseResolution(partial, recorder);
-            discard(resolution, recorder);
             throw;
         }
         return value;
@@ -634,6 +633,9 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
     entries.insert(std::move(entry));
     ++surfaceEpoch;
     if (!stagedPerUse.empty() && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
+} catch (...) {
+    discard(resolution, recorder);
+    throw;
 }
 
 BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
