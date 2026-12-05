@@ -839,7 +839,14 @@ public:
                 failedInputWithoutGeneration = true;
                 return false;
             }
+            auto use = inputUse.lock();
+            if (!use) {
+                use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
+                if (!use) return false;
+                inputUse = use;
+            }
             Pending pending;
+            pending.inputUse = std::move(use);
             pending.input = std::move(work);
             pending.inputBytes = bytes;
             queue.push_back(std::move(pending));
@@ -871,10 +878,16 @@ public:
                 generations = failedInputGenerations;
                 if (activeInputGeneration) generations.insert(*activeInputGeneration);
             }
+            auto use = inputUse.lock();
             lock.unlock();
             if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
             if (inputJobs == 0) return;
-            std::packaged_task<bool()> publish([inputs = PipelineInputsPath(), inputJobs, unresolvedGeneration,
+            if (!use) use = PipelineJournalUse::TryAcquire(path.parent_path(), PipelineJournalUse::Mode::Shared);
+            if (!use) {
+                std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes did not finish; cannot claim the cache to save the shutdown marker\n", inputJobs);
+                return;
+            }
+            std::packaged_task<bool()> publish([inputs = PipelineInputsPath(), inputJobs, unresolvedGeneration, use = std::move(use),
                                                 targets = std::vector(generations.begin(), generations.end())] {
                 std::filesystem::create_directories(inputs.parent_path());
                 auto markerLockPath = inputs;
@@ -932,6 +945,7 @@ private:
         std::vector<PendingModule> modules;
         std::vector<std::byte> payload;
         std::function<void(const SetPipelineInputGeneration&)> input;
+        std::shared_ptr<PipelineJournalUse> inputUse;
         std::size_t inputBytes = 0;
     };
 
@@ -1154,6 +1168,7 @@ private:
                 }
                 activeInputGeneration.reset();
                 pending.input = {};
+                pending.inputUse.reset();
                 queuedInputBytes -= pending.inputBytes;
                 writing = false;
                 if (queue.empty()) idle.notify_all();
@@ -1388,6 +1403,7 @@ private:
     std::condition_variable wake;
     std::condition_variable idle;
     std::deque<Pending> queue;
+    std::weak_ptr<PipelineJournalUse> inputUse;
     std::size_t queuedInputBytes = 0;
     std::size_t pendingInputJobs = 0;
     std::size_t failedInputJobs = 0;

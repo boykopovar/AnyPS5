@@ -393,9 +393,9 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
 }
 
 int main(int argc, char** argv) {
-    Check(argc == 2, "expected startup, now, busy, destructor, worker, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
+    Check(argc == 2, "expected startup, now, busy, destructor, worker, read-retry, first-save, external-merge, read-shared-delete, mapped, mapped-low-memory, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "read-shared-delete" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
     if (mode == "put-off") {
         const std::uint64_t mib = std::uint64_t{1} << 20u;
         const auto limit = PipelineCache::PutOffsBeforeForcedSave;
@@ -418,7 +418,7 @@ int main(int argc, char** argv) {
         return 0;
     }
 #ifndef _WIN32
-    if (mode == "read-retry" || mode.starts_with("mapped")) return 77;
+    if (mode == "read-retry" || mode == "read-shared-delete" || mode.starts_with("mapped")) return 77;
 #endif
     const auto root = std::filesystem::temp_directory_path() / ("aps5-cache-allocation-" + std::to_string(std::random_device{}()));
     Check(std::filesystem::create_directory(root), "test cache directory already exists");
@@ -480,6 +480,21 @@ int main(int argc, char** argv) {
     std::filesystem::path file;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) if (entry.path().extension() == ".bin") file = entry.path();
     Check(!file.empty(), "initial save created no cache file");
+#ifdef _WIN32
+    if (mode == "read-shared-delete") {
+        constexpr auto marker = std::byte{0x5a};
+        Mark(cache->Handle(), 48, marker);
+        Check(cache->Publish() == SaveOutcome::Saved, "could not write the marked cache");
+        const auto writer = CreateFileW(file.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                        nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        Check(writer != INVALID_HANDLE_VALUE, "could not acquire a replacement handle");
+        struct Close { HANDLE handle; ~Close() { CloseHandle(handle); } } close{writer};
+        PipelineCache reader(context, properties, true, true);
+        std::lock_guard lock(mutex);
+        Check(caches.at(reader.Handle()).at(48) == marker, "the cache reader excluded a handle with delete access");
+        return 0;
+    }
+#endif
     if (mode == "first-save") {
         Check(cache->Publish() == SaveOutcome::Unchanged, "a valid existing cache was not reported unchanged");
         Grow(cache->Handle());

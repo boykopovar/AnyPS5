@@ -25,6 +25,9 @@
 #include <psapi.h>
 #else
 #include <sys/resource.h>
+#ifdef __APPLE__
+#include <mach/mach.h>
+#endif
 #endif
 
 namespace {
@@ -50,6 +53,20 @@ std::uint64_t AvailableBytes() {
     status.dwLength = sizeof(status);
     if (GlobalMemoryStatusEx(&status) == 0) throw std::runtime_error("GlobalMemoryStatusEx failed");
     return status.ullAvailPhys;
+#elif defined(__APPLE__)
+    const auto host = mach_host_self();
+    struct ReleaseHost {
+        mach_port_t port;
+        ~ReleaseHost() { mach_port_deallocate(mach_task_self(), port); }
+    } release{host};
+    vm_size_t pageBytes = 0;
+    vm_statistics64_data_t memory{};
+    mach_msg_type_number_t count = HOST_VM_INFO64_COUNT;
+    if (host_page_size(host, &pageBytes) != KERN_SUCCESS ||
+        host_statistics64(host, HOST_VM_INFO64, reinterpret_cast<host_info64_t>(&memory), &count) != KERN_SUCCESS) {
+        throw std::runtime_error("available host memory could not be measured");
+    }
+    return (static_cast<std::uint64_t>(memory.free_count) + memory.inactive_count) * pageBytes;
 #else
     const auto available = AgcDriver::HostCompileHeadroom();
     if (!available) throw std::runtime_error("available host memory could not be measured");
@@ -175,6 +192,7 @@ private:
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "pipeline warm: memory sampling failed: %s\n", error.what());
                 samplingFailed = true;
+                stopped.store(true, std::memory_order_release);
                 device.CancelPipelineWarm();
                 return;
             }
@@ -374,17 +392,15 @@ int main(int argc, char** argv) {
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs, 6 deferred inputs.\n";
             return Done;
         }
-        if (!options.dryRun) {
-            const auto* launchRoot = std::getenv("ANYPS5_SHADER_CACHE_DIR");
-            if (launchRoot != nullptr && *launchRoot != '\0' && !SameCacheDirectory(launchRoot, options.cacheRoot)) {
-                std::fputs("pipeline warm: ANYPS5_SHADER_CACHE_DIR and --cache-root resolve to different directories\n", stderr);
-                return Failed;
-            }
-            if (LaunchDisables("ANYPS5_NO_SHADER_CACHE") || LaunchDisables("APS5_NO_PIPELINE_JOURNAL") ||
-                LaunchDisables("APS5_NO_PIPELINE_CACHE") || AgcDriver::Graphics::PipelineSwitch("APS5_PIPELINE_JOURNAL_THREADS", 1u) == 0) {
-                std::fputs("pipeline warm: the launch settings disable the shader cache, the pipeline cache, or journal replay\n", stderr);
-                return Uncovered;
-            }
+        const auto* launchRoot = std::getenv("ANYPS5_SHADER_CACHE_DIR");
+        if (launchRoot != nullptr && *launchRoot != '\0' && !SameCacheDirectory(launchRoot, options.cacheRoot)) {
+            std::fputs("pipeline warm: ANYPS5_SHADER_CACHE_DIR and --cache-root resolve to different directories\n", stderr);
+            return Failed;
+        }
+        if (LaunchDisables("ANYPS5_NO_SHADER_CACHE") || LaunchDisables("APS5_NO_PIPELINE_JOURNAL") ||
+            LaunchDisables("APS5_NO_PIPELINE_CACHE") || AgcDriver::Graphics::PipelineSwitch("APS5_PIPELINE_JOURNAL_THREADS", 1u) == 0) {
+            std::fputs("pipeline warm: the launch settings disable the shader cache, the pipeline cache, or journal replay\n", stderr);
+            return Uncovered;
         }
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", options.cacheRoot.string(), false);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0", false);

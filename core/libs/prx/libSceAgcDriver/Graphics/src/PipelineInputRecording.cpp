@@ -446,7 +446,7 @@ std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileRes
 void RecordGraphicsPipelineInputs(const Context& context, const State& state, const VertexInputLayout& vertexInput,
                                   const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders,
                                   VkImageLayout attachmentLayout, const std::shared_ptr<Pipeline>& pipeline) {
-    if (!PipelineInputsEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
+    if (!context.persistPipelineJournal || !PipelineInputsEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
     std::shared_ptr<GraphicsWrite> write;
     try {
         PipelineInputGraphics input;
