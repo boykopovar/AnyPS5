@@ -1,3 +1,6 @@
+#ifdef __APPLE__
+#define _DARWIN_UNLIMITED_SELECT
+#endif
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #ifdef _WIN32
@@ -21,6 +24,7 @@
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
+#include <sys/select.h>
 #include <unistd.h>
 #include <cerrno>
 #ifdef __linux__
@@ -830,8 +834,19 @@ constexpr PollFlag StatusFlags[] = {{0x8, POLLERR}, {0x10, POLLHUP}, {GuestPollI
 template <typename Descriptor>
 bool UrgentPending(Descriptor descriptor) {
 #ifdef __APPLE__
-    int atmark = 0;
-    return ::ioctl(static_cast<int>(descriptor), SIOCATMARK, &atmark) == 0 && atmark != 0;
+    const int value = static_cast<int>(descriptor);
+    if (value < 0) return false;
+    constexpr int MaskBits = static_cast<int>(sizeof(std::int32_t) * CHAR_BIT);
+    std::array<std::int32_t, FD_SETSIZE / MaskBits> fixed{};
+    thread_local std::vector<std::int32_t> grown;
+    std::int32_t* bits = fixed.data();
+    if (value >= FD_SETSIZE) {
+        grown.assign(static_cast<std::size_t>(value / MaskBits + 1), 0);
+        bits = grown.data();
+    }
+    bits[value / MaskBits] = static_cast<std::int32_t>(std::uint32_t{1} << (value % MaskBits));
+    timeval none{};
+    return ::select(value + 1, nullptr, nullptr, reinterpret_cast<fd_set*>(bits), &none) > 0;
 #else
     static_cast<void>(descriptor);
     return false;
@@ -1871,6 +1886,21 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
     }
     for (int index = 0; index < count; ++index)
         if (shutReader(index)) timeoutMilliseconds = 0;
+#ifdef __APPLE__
+    const bool waitsForUrgent = std::any_of(entries, entries + count, [](const auto& entry) { return (entry.events & KernelSocketPoll::Urgent) != 0; });
+#else
+    constexpr bool waitsForUrgent = false;
+#endif
+    const int step = waitsForUrgent ? 1 : SocketCloseCheckMilliseconds;
+    std::vector<bool> urgent(waitsForUrgent ? held.size() : 0);
+    const auto probeUrgent = [&] {
+        bool any = false;
+        for (std::size_t index = 0; index < held.size(); ++index) {
+            urgent[index] = (entries[index].events & KernelSocketPoll::Urgent) != 0 && UrgentPending(native[index].fd);
+            any = any || urgent[index];
+        }
+        return any;
+    };
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMilliseconds < 0 ? 0 : timeoutMilliseconds);
     int result = 0;
     for (;;) {
@@ -1883,10 +1913,12 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
             }
             return -9;
         }
-        int slice = SocketCloseCheckMilliseconds;
-        if (timeoutMilliseconds >= 0) {
+        const bool urgentPending = waitsForUrgent && probeUrgent();
+        int slice = step;
+        if (urgentPending) slice = 0;
+        else if (timeoutMilliseconds >= 0) {
             const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
-            slice = static_cast<int>(std::clamp<long long>(left, 0, SocketCloseCheckMilliseconds));
+            slice = static_cast<int>(std::clamp<long long>(left, 0, step));
         }
 #ifdef _WIN32
         result = WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice);
@@ -1894,6 +1926,13 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
         result = ::poll(native.data(), static_cast<nfds_t>(native.size()), slice);
 #endif
         if (result < 0) return -NativeError();
+        if (urgentPending) {
+            for (std::size_t index = 0; index < held.size(); ++index) {
+                if (!urgent[index]) continue;
+                if (native[index].revents == 0) ++result;
+                native[index].revents = static_cast<short>(native[index].revents | NativeUrgent);
+            }
+        }
         for (std::size_t index = 0; index < held.size(); ++index) {
             const auto current = Find(entries[index].descriptor);
             if (current == held[index]) continue;
@@ -1922,6 +1961,10 @@ int GuestSockets::Poll(KernelSocketPoll::Entry* entries, int count, int timeoutM
         if (revents != 0) ++ready;
     }
     return ready;
+}
+
+extern "C" bool KernelSocketUrgentPending_nid_no_patch(std::uintptr_t native) {
+    return UrgentPending(native);
 }
 
 extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native) {
