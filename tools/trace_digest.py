@@ -83,50 +83,27 @@ def allocation_text(record):
 SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other")
 
 
-def validate_submit_waits(record):
-    submits = record.get("submits")
-    if submits is not None and (not isinstance(submits, dict) or any(not isinstance(name, str) or type(value) is not int or not 0 <= value <= COUNTER_MAX for name, value in submits.items())):
-        raise ValueError(f"submits must map causes to integers from 0 to {COUNTER_MAX}")
-    if submits is not None and "total" in submits and submits["total"] != sum(value for name, value in submits.items() if name != "total"):
-        raise ValueError("submits total must equal the sum of its causes")
-    waits = record.get("gpu_write_waits")
-    if waits is None:
-        return
-    if not isinstance(waits, dict) or type(waits.get("count")) is not int or not 0 <= waits["count"] <= COUNTER_MAX:
-        raise ValueError(f"gpu_write_waits.count must be an integer from 0 to {COUNTER_MAX}")
-    interval_number(waits.get("ms"), "gpu_write_waits.ms")
-
-
-def per_present_scale(record):
-    presents = record.get("presents")
-    if type(presents) is not int or presents < 0:
-        raise ValueError("presents must be a non-negative integer")
-    return 1.0 / presents if presents else 0.0
+def per_present_counts(record, field, required):
+    counts = record.get(field)
+    if counts is None:
+        return None
+    if not isinstance(counts, dict) or not set(required) <= set(counts):
+        raise ValueError(f"{field} must be an object with {', '.join(required)}")
+    for name, value in counts.items():
+        interval_number(value, f"{field}.{name}")
+    return counts
 
 
 def submits_per_present(record):
-    validate_submit_waits(record)
-    submits = record.get("submits")
-    if submits is None:
-        return None
-    scale = per_present_scale(record)
-    result = {name: value * scale for name, value in submits.items() if name != "total"}
-    result["total"] = sum(value for name, value in submits.items() if name != "total") * scale
-    return result
+    return per_present_counts(record, "submits_per_present", ("total",))
 
 
 def gpu_write_waits_per_present(record):
-    validate_submit_waits(record)
-    waits = record.get("gpu_write_waits")
-    if waits is None:
-        return None
-    scale = per_present_scale(record)
-    return {"count": waits["count"] * scale, "ms": waits["ms"] * scale}
+    return per_present_counts(record, "gpu_write_waits_per_present", ("count", "ms"))
 
 
 def submit_causes(rates):
-    names = [name for name in SUBMIT_CAUSES if any(rate and rate.get(name) for rate in rates)]
-    return names + sorted({name for rate in rates for name, value in (rate or {}).items() if value and name != "total" and name not in SUBMIT_CAUSES})
+    return [name for name in SUBMIT_CAUSES if any(rate and rate.get(name) for rate in rates)]
 
 
 def submit_wait_text(record):
@@ -455,7 +432,8 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         if not math.isfinite(window_end):
             raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
-        validate_submit_waits(summary)
+        submits_per_present(summary)
+        gpu_write_waits_per_present(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
@@ -706,7 +684,8 @@ def validate_interval(record):
     if not isinstance(graphics, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in graphics.items()):
         raise ValueError("graphics_track must map names to non-negative integers")
     validate_device_allocations(record)
-    validate_submit_waits(record)
+    submits_per_present(record)
+    gpu_write_waits_per_present(record)
     if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     for field in INTERVAL_IDENTITY_STRINGS:

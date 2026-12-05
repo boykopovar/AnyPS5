@@ -51,7 +51,7 @@ struct DriverTestAccess {
     static void Stop() { Driver::Get().stop(); }
     static std::uint64_t BatchCap() { return Driver::batchCap(); }
     static void SubmitDueAfterCommit(VulkanDevice& device) { Driver::Get().submitDueAfterCommit(&device); }
-    static void SubmitOpenWork() { Driver::Get().submitOpenWork(); }
+    static void SubmitOpenWork() { Driver::Get().submitOpenWork({}, SubmitCause::Other); }
     static void FlushBetweenPackets() { Driver::Get().flushBetweenPackets(0, 0xc0001000u, false); }
 };
 
@@ -130,8 +130,12 @@ std::uint64_t Total(const SubmitWaitCounts& counts) {
     return total;
 }
 
+std::uint64_t Count(const SubmitWaitCounts& counts, SubmitCause cause) {
+    return counts.submits[static_cast<std::size_t>(cause)];
+}
+
 void RequireOne(const SubmitWaitCounts& counts, SubmitCause cause, const std::string& what) {
-    Require(counts.submits[static_cast<std::size_t>(cause)] == 1 && Total(counts) == 1, "submit causes: " + what + " did not count exactly one " + std::string(SubmitCauseNames[static_cast<std::size_t>(cause)]) + " submit:" + Describe(counts));
+    Require(Count(counts, cause) == 1 && Total(counts) == 1, "submit causes: " + what + " did not count exactly one " + std::string(SubmitCauseNames[static_cast<std::size_t>(cause)]) + " submit:" + Describe(counts));
     std::cout << "submit causes: " << what << " counted one " << SubmitCauseNames[static_cast<std::size_t>(cause)] << " submit\n";
 }
 
@@ -151,12 +155,24 @@ void OpenBatch(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Require(Recorder::PendingLabelSince() == std::nullopt, "submit causes: a label is pending");
 }
 
+void SubmitLocked(AgcDriver::VulkanDevice& device) {
+    std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
+    device.SubmitRecorded(false);
+}
+
 void Finish(AgcDriver::VulkanDevice& device) {
+    SubmitLocked(device);
+    device.WaitIdle();
+}
+
+void WriteLabel(AgcDriver::VulkanDevice& device, const GuestBlock& block, std::uint8_t value) {
+    const std::array<std::byte, 4> bytes{std::byte{value}, std::byte{0}, std::byte{0}, std::byte{0}};
     {
         std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        device.SubmitRecorded(false);
+        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, bytes, value, 0);
+        Require(reason == 0, "submit causes: the label was not recorded on the GPU (reason " + std::to_string(reason) + ")");
     }
-    device.WaitIdle();
+    Require(Recorder::PendingLabelSince().has_value(), "submit causes: the recorded label is not pending");
 }
 
 void CommitDue(AgcDriver::VulkanDevice& device) {
@@ -168,10 +184,7 @@ void CommitDue(AgcDriver::VulkanDevice& device) {
 void Other(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     OpenBatch(device, block);
     const auto before = PerformanceTrace::SubmitWaits();
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        device.SubmitRecorded(false);
-    }
+    SubmitLocked(device);
     RequireOne(Since(before), SubmitCause::Other, "a submit without a cause site");
     device.WaitIdle();
 }
@@ -180,23 +193,14 @@ void Empty(AgcDriver::VulkanDevice& device) {
     auto* recorder = Recorder::Active();
     Require(recorder != nullptr && recorder->OpenBatchSerial() == 0, "submit causes: a batch is open before the empty submit");
     const auto before = PerformanceTrace::SubmitWaits();
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        device.SubmitRecorded(false);
-    }
+    SubmitLocked(device);
     RequireNone(Since(before), "a submit without an open batch");
 }
 
 void LabelDeadline(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     OpenBatch(device, block);
-    const std::array<std::byte, 4> value{std::byte{1}, std::byte{0}, std::byte{0}, std::byte{0}};
     const auto before = PerformanceTrace::SubmitWaits();
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, value, 1, 0);
-        Require(reason == 0, "submit causes: the label was not recorded on the GPU (reason " + std::to_string(reason) + ")");
-    }
-    Require(Recorder::PendingLabelSince().has_value(), "submit causes: the recorded label is not pending");
+    WriteLabel(device, block, 1);
     CommitDue(device);
     Require(!Recorder::PendingLabelSince().has_value(), "submit causes: the commit did not submit the pending label past its deadline");
     RequireOne(Since(before), SubmitCause::LabelDeadline, "a pending label past its deadline at a commit");
@@ -218,14 +222,8 @@ void BatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
 void LabelDeadlineAtBatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     const auto cap = DriverTestAccess::BatchCap();
     OpenBatch(device, block);
-    const std::array<std::byte, 4> value{std::byte{3}, std::byte{0}, std::byte{0}, std::byte{0}};
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, value, 3, 0);
-        Require(reason == 0, "submit causes: the label was not recorded on the GPU (reason " + std::to_string(reason) + ")");
-    }
+    WriteLabel(device, block, 3);
     while (Recorder::RecordedWorkSinceSubmit() < cap) Recorder::CountRecordedWork();
-    Require(Recorder::PendingLabelSince().has_value(), "submit causes: the recorded label is not pending");
     const auto before = PerformanceTrace::SubmitWaits();
     CommitDue(device);
     Require(!Recorder::PendingLabelSince().has_value() && Recorder::RecordedWorkSinceSubmit() == 0, "submit causes: the commit did not submit the open batch with an overdue label at the cap");
@@ -256,14 +254,8 @@ void FlushAtBatchCap(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
 
 void FlushPastLabelDeadline(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     OpenBatch(device, block);
-    const std::array<std::byte, 4> value{std::byte{2}, std::byte{0}, std::byte{0}, std::byte{0}};
     const auto before = PerformanceTrace::SubmitWaits();
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        const int reason = device.WriteLabelOnGpu(block.Address() + LabelOffset, value, 2, 0);
-        Require(reason == 0, "submit causes: the label was not recorded on the GPU (reason " + std::to_string(reason) + ")");
-    }
-    Require(Recorder::PendingLabelSince().has_value(), "submit causes: the recorded label is not pending");
+    WriteLabel(device, block, 2);
     DriverTestAccess::FlushBetweenPackets();
     Require(!Recorder::PendingLabelSince().has_value(), "submit causes: the flush between packets did not submit the pending label past its deadline");
     RequireOne(Since(before), SubmitCause::LabelDeadline, "a pending label past its deadline at the flush between packets");
@@ -292,10 +284,7 @@ bool GpuWriteWait(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
     Finish(device);
     const std::array<std::uint32_t, 4> pattern{7, 7, 7, 7};
     Require(device.FillBuffer(block.Address(), 16, pattern), "submit causes: the written fill was not recorded");
-    {
-        std::lock_guard gpuLock(AgcDriver::GuestMemory::GpuMutex());
-        device.SubmitRecorded(false);
-    }
+    SubmitLocked(device);
     auto* recorder = Recorder::Active();
     Require(recorder != nullptr, "submit causes: no recorder");
     const auto before = PerformanceTrace::SubmitWaits();
@@ -488,40 +477,6 @@ volatile std::uint32_t* Slot(const GuestBlock& block, std::size_t index) {
     return reinterpret_cast<volatile std::uint32_t*>(block.Data() + index * 256u);
 }
 
-int RunGuest() {
-    auto probe = OpenVulkanTestDevice();
-    if (!probe) return VulkanTestSkipped;
-    probe.reset();
-    GuestBlock block;
-    std::vector<std::uint32_t> warm;
-    StoreDispatch(warm, Slot(block, 0));
-    SubmitGuest(warm);
-    Require(*Slot(block, 0) == 1, "submit causes: the warm-up dispatch did not store");
-    PerformanceTrace::SetOverlayTotals(true);
-
-    std::vector<std::uint32_t> end;
-    StoreDispatch(end, Slot(block, 1));
-    auto before = PerformanceTrace::SubmitWaits();
-    SubmitGuest(end);
-    auto counts = Since(before);
-    Require(*Slot(block, 1) == 1, "submit causes: the dispatch before the end of the submission did not store");
-    RequireOne(counts, SubmitCause::EndOfSubmission, "the end of a guest submission with open work");
-
-    std::vector<std::uint32_t> wait;
-    StoreDispatch(wait, Slot(block, 2));
-    WaitEqual(wait, Slot(block, 2), 1);
-    before = PerformanceTrace::SubmitWaits();
-    SubmitGuest(wait);
-    counts = Since(before);
-    Require(*Slot(block, 2) == 1, "submit causes: the dispatch before the guest wait did not store");
-    RequireOne(counts, SubmitCause::GuestWait, "a guest wait on memory an open batch writes");
-
-    PerformanceTrace::SetOverlayTotals(false);
-    AgcDriverShutdown_nid_postfix();
-    std::cout << "submit cause guest tests passed\n";
-    return 0;
-}
-
 void SubmitGraphics(std::vector<std::uint32_t>& words, volatile std::uint32_t* target) {
     Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
     Require(sceAgcDriverSubmitDcb(&packet) == 0, "submit causes: graphics submit failed");
@@ -529,29 +484,53 @@ void SubmitGraphics(std::vector<std::uint32_t>& words, volatile std::uint32_t* t
     AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(target), 4);
 }
 
-int RunGraphics() {
+template <class Body>
+int WithGuestDriver(const char* name, bool graphics, Body body) {
     auto probe = OpenVulkanTestDevice();
     if (!probe) return VulkanTestSkipped;
     probe.reset();
     GuestBlock block;
     std::vector<std::uint32_t> warm;
     StoreDispatch(warm, Slot(block, 0));
-    SubmitGraphics(warm, Slot(block, 0));
-    Require(*Slot(block, 0) == 1, "submit causes: the warm-up graphics dispatch did not store");
+    if (graphics) SubmitGraphics(warm, Slot(block, 0));
+    else SubmitGuest(warm);
+    Require(*Slot(block, 0) == 1, "submit causes: the warm-up dispatch did not store");
     PerformanceTrace::SetOverlayTotals(true);
-
-    std::vector<std::uint32_t> end;
-    StoreDispatch(end, Slot(block, 1));
-    const auto before = PerformanceTrace::SubmitWaits();
-    SubmitGraphics(end, Slot(block, 1));
-    const auto counts = Since(before);
-    Require(*Slot(block, 1) == 1, "submit causes: the graphics dispatch before the end of the submission did not store");
-    RequireOne(counts, SubmitCause::EndOfSubmission, "the end of a queue-0 submission with open work");
-
+    body(block);
     PerformanceTrace::SetOverlayTotals(false);
     AgcDriverShutdown_nid_postfix();
-    std::cout << "submit cause graphics tests passed\n";
+    std::cout << "submit cause " << name << " tests passed\n";
     return 0;
+}
+
+int RunGuest() {
+    return WithGuestDriver("guest", false, [](const GuestBlock& block) {
+        std::vector<std::uint32_t> end;
+        StoreDispatch(end, Slot(block, 1));
+        auto before = PerformanceTrace::SubmitWaits();
+        SubmitGuest(end);
+        Require(*Slot(block, 1) == 1, "submit causes: the dispatch before the end of the submission did not store");
+        RequireOne(Since(before), SubmitCause::EndOfSubmission, "the end of a guest submission with open work");
+
+        std::vector<std::uint32_t> wait;
+        StoreDispatch(wait, Slot(block, 2));
+        WaitEqual(wait, Slot(block, 2), 1);
+        before = PerformanceTrace::SubmitWaits();
+        SubmitGuest(wait);
+        Require(*Slot(block, 2) == 1, "submit causes: the dispatch before the guest wait did not store");
+        RequireOne(Since(before), SubmitCause::GuestWait, "a guest wait on memory an open batch writes");
+    });
+}
+
+int RunGraphics() {
+    return WithGuestDriver("graphics", true, [](const GuestBlock& block) {
+        std::vector<std::uint32_t> end;
+        StoreDispatch(end, Slot(block, 1));
+        const auto before = PerformanceTrace::SubmitWaits();
+        SubmitGraphics(end, Slot(block, 1));
+        Require(*Slot(block, 1) == 1, "submit causes: the graphics dispatch before the end of the submission did not store");
+        RequireOne(Since(before), SubmitCause::EndOfSubmission, "the end of a queue-0 submission with open work");
+    });
 }
 
 void WriteData(std::vector<std::uint32_t>& words, volatile std::uint32_t* target, std::uint32_t value) {
@@ -559,38 +538,22 @@ void WriteData(std::vector<std::uint32_t>& words, volatile std::uint32_t* target
 }
 
 int RunRewind() {
-    auto probe = OpenVulkanTestDevice();
-    if (!probe) return VulkanTestSkipped;
-    probe.reset();
-    GuestBlock block;
-    std::vector<std::uint32_t> warm;
-    StoreDispatch(warm, Slot(block, 0));
-    SubmitGraphics(warm, Slot(block, 0));
-    Require(*Slot(block, 0) == 1, "submit causes: the warm-up graphics dispatch did not store");
-    PerformanceTrace::SetOverlayTotals(true);
-
-    std::vector<std::uint32_t> rewound;
-    StoreDispatch(rewound, Slot(block, 1));
-    rewound.insert(rewound.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
-    WriteData(rewound, Slot(block, 2), 7);
-    // The tail records its own dispatch: a label alone may set read traps instead of recording work, leaving nothing to submit at the end.
-    StoreDispatch(rewound, Slot(block, 3));
-    const auto before = PerformanceTrace::SubmitWaits();
-    SubmitGraphics(rewound, Slot(block, 1));
-    const auto counts = Since(before);
-    AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Slot(block, 3)), 4);
-    Require(*Slot(block, 1) == 1, "submit causes: the dispatch before the REWIND did not store");
-    Require(*Slot(block, 2) == 7, "submit causes: the rewound submission's tail did not run");
-    Require(*Slot(block, 3) == 1, "submit causes: the dispatch in the rewound submission's tail did not store");
-    const auto openWork = counts.submits[static_cast<std::size_t>(SubmitCause::OpenWork)];
-    const auto ends = counts.submits[static_cast<std::size_t>(SubmitCause::EndOfSubmission)];
-    Require(openWork == 1 && ends == 1 && Total(counts) == 2, "submit causes: a rewound queue-0 submission did not count one open_work submit before its tail and one end_of_submission submit after it:" + Describe(counts));
-    std::cout << "submit causes: a rewound queue-0 submission counted one open_work submit before its tail and one end_of_submission submit after it\n";
-
-    PerformanceTrace::SetOverlayTotals(false);
-    AgcDriverShutdown_nid_postfix();
-    std::cout << "submit cause rewind tests passed\n";
-    return 0;
+    return WithGuestDriver("rewind", true, [](const GuestBlock& block) {
+        std::vector<std::uint32_t> rewound;
+        StoreDispatch(rewound, Slot(block, 1));
+        rewound.insert(rewound.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
+        WriteData(rewound, Slot(block, 2), 7);
+        StoreDispatch(rewound, Slot(block, 3));
+        const auto before = PerformanceTrace::SubmitWaits();
+        SubmitGraphics(rewound, Slot(block, 1));
+        const auto counts = Since(before);
+        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Slot(block, 3)), 4);
+        Require(*Slot(block, 1) == 1, "submit causes: the dispatch before the REWIND did not store");
+        Require(*Slot(block, 2) == 7, "submit causes: the rewound submission's tail did not run");
+        Require(*Slot(block, 3) == 1, "submit causes: the dispatch in the rewound submission's tail did not store");
+        Require(Count(counts, SubmitCause::OpenWork) == 1 && Count(counts, SubmitCause::EndOfSubmission) == 1 && Total(counts) == 2, "submit causes: a rewound queue-0 submission did not count one open_work submit before its tail and one end_of_submission submit after it:" + Describe(counts));
+        std::cout << "submit causes: a rewound queue-0 submission counted one open_work submit before its tail and one end_of_submission submit after it\n";
+    });
 }
 
 class Request final : public AgcDriver::IFlipRequest {
@@ -614,62 +577,44 @@ void Flip(std::vector<std::uint32_t>& words) {
     words.insert(words.end(), {AgcDriver::FlipPacketHeader, OutputHandle, 0xfffffffeu, 1, 0, 0});
 }
 
-void RequireFlipCounts(const SubmitWaitCounts& counts, std::uint64_t openWork, const std::string& what) {
-    const auto flips = counts.submits[static_cast<std::size_t>(SubmitCause::Other)];
-    const auto opens = counts.submits[static_cast<std::size_t>(SubmitCause::OpenWork)];
-    const auto ends = counts.submits[static_cast<std::size_t>(SubmitCause::EndOfSubmission)];
-    const auto expected = "one other submit at the flip, " + std::to_string(openWork) + " open_work submits and one end_of_submission submit";
-    Require(flips == 1 && opens == openWork && ends == 1 && Total(counts) == 2 + openWork, "submit causes: " + what + " did not count " + expected + ":" + Describe(counts));
-    std::cout << "submit causes: " << what << " counted " << expected << '\n';
-}
-
 int RunFlip(const std::string& mode) {
-    auto probe = OpenVulkanTestDevice();
-    if (!probe) return VulkanTestSkipped;
-    probe.reset();
     const bool rewind = mode == "flip_rewind";
     const bool skipped = mode == "flip_end_skipped";
-    GuestBlock block;
-    const auto output = std::make_shared<Output>();
-    AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
-    std::vector<std::uint32_t> warm;
-    StoreDispatch(warm, Slot(block, 0));
-    SubmitGraphics(warm, Slot(block, 0));
-    Require(*Slot(block, 0) == 1, "submit causes: the warm-up graphics dispatch did not store");
-    PerformanceTrace::SetOverlayTotals(true);
-
-    std::vector<std::uint32_t> words;
-    StoreDispatch(words, Slot(block, 1));
-    Flip(words);
-    if (skipped) WaitEqual(words, reinterpret_cast<volatile std::uint32_t*>(&Gate), 1);
-    StoreDispatch(words, Slot(block, 2));
-    if (rewind) {
-        words.insert(words.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
-        StoreDispatch(words, Slot(block, 3));
-    }
-    const auto before = PerformanceTrace::SubmitWaits();
-    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
-    Require(sceAgcDriverSubmitDcb(&packet) == 0, "submit causes: the flip submit failed");
-    if (skipped) {
-        std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
-        Packet behind{nop.data(), static_cast<std::uint32_t>(nop.size()), 0, {}};
-        Require(sceAgcDriverSubmitDcb(&behind) == 0, "submit causes: the submit behind the gated flip failed");
-        Gate.store(1, std::memory_order_release);
-    }
-    AgcDriverWaitIdle_nid_postfix();
-    const auto counts = Since(before);
-    Require(output->ready.load() == 1, "submit causes: the flip did not reach the video output");
-    for (std::size_t index = 1; index < (rewind ? 4u : 3u); ++index) {
-        AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Slot(block, index)), 4);
-        Require(*Slot(block, index) == 1, "submit causes: dispatch " + std::to_string(index) + " of the flip submission did not store");
-    }
-    RequireFlipCounts(counts, rewind ? 1 : 0, rewind ? "a rewound queue-0 submission that holds a flip" : skipped ? "a submission that holds a flip with another one queued behind it" : "a submission that holds a flip and completes on the draw pipeline");
-
-    PerformanceTrace::SetOverlayTotals(false);
-    AgcDriverUnregisterVideoOutput_nid_postfix(OutputHandle, output);
-    AgcDriverShutdown_nid_postfix();
-    std::cout << "submit cause flip tests passed\n";
-    return 0;
+    return WithGuestDriver("flip", true, [&](const GuestBlock& block) {
+        const auto output = std::make_shared<Output>();
+        AgcDriverRegisterVideoOutput_nid_postfix(OutputHandle, output);
+        std::vector<std::uint32_t> words;
+        StoreDispatch(words, Slot(block, 1));
+        Flip(words);
+        if (skipped) WaitEqual(words, reinterpret_cast<volatile std::uint32_t*>(&Gate), 1);
+        StoreDispatch(words, Slot(block, 2));
+        if (rewind) {
+            words.insert(words.end(), {0xc0005900u, AgcDriver::Pm4::RewindValid});
+            StoreDispatch(words, Slot(block, 3));
+        }
+        const auto before = PerformanceTrace::SubmitWaits();
+        Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, "submit causes: the flip submit failed");
+        if (skipped) {
+            std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
+            Packet behind{nop.data(), static_cast<std::uint32_t>(nop.size()), 0, {}};
+            Require(sceAgcDriverSubmitDcb(&behind) == 0, "submit causes: the submit behind the gated flip failed");
+            Gate.store(1, std::memory_order_release);
+        }
+        AgcDriverWaitIdle_nid_postfix();
+        const auto counts = Since(before);
+        Require(output->ready.load() == 1, "submit causes: the flip did not reach the video output");
+        for (std::size_t index = 1; index < (rewind ? 4u : 3u); ++index) {
+            AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(Slot(block, index)), 4);
+            Require(*Slot(block, index) == 1, "submit causes: dispatch " + std::to_string(index) + " of the flip submission did not store");
+        }
+        const std::uint64_t openWork = rewind ? 1 : 0;
+        const auto what = rewind ? "a rewound queue-0 submission that holds a flip" : skipped ? "a submission that holds a flip with another one queued behind it" : "a submission that holds a flip and completes on the draw pipeline";
+        const auto expected = "one other submit at the flip, " + std::to_string(openWork) + " open_work submits and one end_of_submission submit";
+        Require(Count(counts, SubmitCause::Other) == 1 && Count(counts, SubmitCause::OpenWork) == openWork && Count(counts, SubmitCause::EndOfSubmission) == 1 && Total(counts) == 2 + openWork, std::string("submit causes: ") + what + " did not count " + expected + ":" + Describe(counts));
+        std::cout << "submit causes: " << what << " counted " << expected << '\n';
+        AgcDriverUnregisterVideoOutput_nid_postfix(OutputHandle, output);
+    });
 }
 
 }
