@@ -160,12 +160,13 @@ InputStoreStamp inputStoreStamp(const std::filesystem::path& path) {
     return {std::filesystem::last_write_time(path), std::filesystem::file_size(path)};
 }
 
-std::uint64_t observeInputStore(const InputStoreStamp& stamp, bool externalChange) {
+std::uint64_t observeInputStore(const std::filesystem::path& path, const InputStoreStamp& stamp, bool externalChange) {
     auto& registered = registeredInputs();
     std::lock_guard lock(registered.mutex);
-    if (externalChange && registered.observedStore != stamp) ++registered.storeGeneration;
-    registered.observedStore = stamp;
-    return registered.storeGeneration;
+    const auto current = inputStoreStamp(path);
+    if ((externalChange || current != stamp) && registered.observedStore != current) ++registered.storeGeneration;
+    registered.observedStore = current;
+    return current == stamp ? registered.storeGeneration : GraphicsWriteFailed;
 }
 
 std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInputCompute* compute, const PipelineInputGraphics* graphics) {
@@ -187,7 +188,7 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
     const auto size = disk.size;
     const auto stamp = disk.modified;
     if (index.size != size || index.stamp != stamp) {
-        observeInputStore(disk, true);
+        observeInputStore(path, disk, true);
         Index current;
         const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
             current.requests.emplace(entry.id, entry.stage, entry.sourceVersion);
@@ -217,7 +218,7 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
             index.size = index.validBytes;
             index.stamp = std::filesystem::last_write_time(path);
         }
-        return observeInputStore({index.stamp, index.size}, false);
+        return observeInputStore(path, {index.stamp, index.size}, false);
     }
     if (addGraphics && std::ranges::any_of(graphics->stages, [&](const PipelineInputStage& stage) {
         return !stage.Generated() && !index.requests.contains({stage.request, stage.stage, ShaderRecompiler::ShaderDiskCache::SourceVersion()});
@@ -249,7 +250,7 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
     if (addRequest) index.requests.insert(requestKey);
     if (addCompute) index.compute.insert(computeKey);
     if (addGraphics) index.graphics.insert(graphics->id);
-    return observeInputStore({index.stamp, index.size}, false);
+    return observeInputStore(path, {index.stamp, index.size}, false);
 }
 
 PipelineInputRequest materializedInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
