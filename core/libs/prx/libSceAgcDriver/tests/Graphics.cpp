@@ -8631,6 +8631,133 @@ void descriptorCacheTests() {
     Require(mock.live == 0, "the lavapipe descriptor cache leaked a pool or layout");
 }
 
+void descriptorKeptLimitTest() {
+    using AgcDriver::Graphics::DescriptorCache;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.limits.maxDescriptorSetStorageBuffers = 16;
+    context.storageBufferUpdateAfterBind = true;
+    context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxPerStageUpdateAfterBindResources = 16384;
+    {
+        DescriptorCache cache(context);
+        const VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+        const VkDescriptorBindingFlags update = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
+        const std::array<std::uint32_t, 4> key{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT};
+        const auto layout = cache.Layout(key, std::span(&binding, 1), true, std::span(&update, 1));
+        const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097};
+        std::vector<DescriptorCache::SetAllocation> sets;
+        for (std::size_t i = 0; i != 65537u; ++i) sets.push_back(cache.AllocateRewritten(layout, std::span(&size, 1), true));
+        for (const auto& allocation : sets) cache.Recycle(layout, allocation);
+        Require(cache.Counters().recycledDedicatedSets == 65536u, "the environment setting exceeded the kept descriptor limit");
+    }
+    Require(mock.live == 0, "the retained descriptor limit test leaked a pool or layout");
+}
+
+void descriptorRecycleTests() {
+    using AgcDriver::Graphics::DescriptorCache;
+    using AgcDriver::Graphics::Recorder;
+    using AgcDriver::Graphics::ShaderResources;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.limits.maxDescriptorSetStorageBuffers = 16;
+    context.storageBufferUpdateAfterBind = true;
+    context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers = 8192;
+    context.descriptorIndexingLimits.maxPerStageUpdateAfterBindResources = 16384;
+    context.limits.maxPerStageDescriptorSampledImages = 2048;
+    context.limits.maxDescriptorSetSampledImages = 2048;
+    const auto tableLayout = [](DescriptorCache& cache) {
+        const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 128, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr}}};
+        const std::array<VkDescriptorBindingFlags, 2> flags{VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT, VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT | VK_DESCRIPTOR_BINDING_VARIABLE_DESCRIPTOR_COUNT_BIT};
+        const std::array<std::uint32_t, 9> key{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097, VK_SHADER_STAGE_FRAGMENT_BIT, 1, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 128, VK_SHADER_STAGE_FRAGMENT_BIT, VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT};
+        return cache.Layout(key, bindings, true, flags);
+    };
+    const auto sizedTable = [](std::uint32_t images) { return std::array<VkDescriptorPoolSize, 2>{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, images}}}; };
+    {
+        DescriptorCache cache(context);
+        const auto large = tableLayout(cache);
+        const std::int64_t before = mock.live;
+        for (std::uint32_t index = 0; index < 40; ++index) {
+            const auto sizes = sizedTable(index + 1);
+            cache.Recycle(large, cache.AllocateRewritten(large, sizes, true, index + 1));
+        }
+        const auto bounded = cache.Counters();
+        Require(bounded.dedicatedPools == 40 && bounded.liveDedicatedPools == 8 && bounded.recycledDedicatedSets == 8 && bounded.recycledSets == 8 && bounded.recycledKeys == 8, "retired draw sets of new big table sizes kept more dedicated pools than the bound");
+        Require(bounded.liveKept == 0 && static_cast<std::int64_t>(mock.live) == before + 8, "retired draw sets of new big table sizes left more than the bound of pools alive or took the kept sets");
+        const auto repeated = sizedTable(77);
+        const auto first = cache.AllocateRewritten(large, repeated, true, 77u);
+        cache.Recycle(large, first);
+        const auto again = cache.AllocateRewritten(large, repeated, true, 77u);
+        const auto reused = cache.Counters();
+        Require(again.set == first.set && again.pool == first.pool && reused.dedicatedPools == 41 && reused.liveDedicatedPools == 8 && reused.recycledDedicatedSets == 7, "a big table of a retired set's size did not take that set and pool");
+        const auto other = sizedTable(78);
+        const auto different = cache.AllocateRewritten(large, other, true, 78u);
+        Require(different.pool != again.pool && cache.Counters().dedicatedPools == 42, "a big table of another size took a retired set of a different size");
+        cache.Recycle(large, different);
+        cache.Recycle(large, again);
+        const auto chainLayout = [&](std::uint32_t binding) {
+            const VkDescriptorSetLayoutBinding item{binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
+            const std::array<std::uint32_t, 4> key{binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};
+            return cache.Layout(key, std::span(&item, 1));
+        };
+        const std::array<VkDescriptorPoolSize, 1> fitting{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1}}};
+        constexpr std::uint32_t keys = 5000;
+        std::vector<VkDescriptorSetLayout> layouts;
+        for (std::uint32_t index = 0; index < keys; ++index) {
+            layouts.push_back(chainLayout(index));
+            cache.Recycle(layouts.back(), cache.AllocateRewritten(layouts.back(), fitting));
+        }
+        const auto capped = cache.Counters();
+        Require(capped.recycledSets == 4096 + 8 && capped.recycledKeys == 4096 + 8 && capped.recycledDedicatedSets == 8, "retired chain sets of new keys were not capped at the recycle bound");
+        const auto sets = capped.sets;
+        const auto newest = cache.AllocateRewritten(layouts.back(), fitting);
+        Require(cache.Counters().sets == sets && cache.Counters().recycledSets == 4095 + 8, "the most recently retired chain set was not reused for its key");
+        const auto oldest = cache.AllocateRewritten(layouts.front(), fitting);
+        Require(cache.Counters().sets == sets + 1 && cache.Counters().recycledSets == 4095 + 8, "the least recently retired chain set was not the one evicted");
+        cache.Free(newest);
+        cache.Free(oldest);
+    }
+    Require(mock.live == 0, "the recycling descriptor cache leaked a pool or layout");
+    mock = MockVulkan{};
+    mock.deferFences = true;
+    {
+        DescriptorCache cache(context);
+        const auto large = tableLayout(cache);
+        const auto sizes = sizedTable(9);
+        std::weak_ptr<ShaderResources::DrawBindings> lifetime;
+        VkDescriptorPool pool = VK_NULL_HANDLE;
+        {
+            std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+            Recorder recorder(context);
+            auto bindings = std::make_shared<ShaderResources::DrawBindings>();
+            bindings->cache = &cache;
+            bindings->layout = large;
+            bindings->allocation = cache.AllocateRewritten(large, sizes, true, 9u);
+            pool = bindings->allocation.pool;
+            const auto set = bindings->allocation.set;
+            lifetime = bindings;
+            recorder.Keep(bindings);
+            bindings.reset();
+            Require(!lifetime.expired() && cache.Counters().liveDedicatedPools == 1 && cache.Counters().recycledDedicatedSets == 0, "a draw set was released while its batch was still recording");
+            recorder.Submit();
+            Require(!recorder.Reap() && recorder.InFlightBatches() == 1, "the deferred batch was reaped before its fence");
+            Require(!lifetime.expired() && mock.descriptorPools.count(pool) == 1 && cache.Counters().liveDedicatedPools == 1 && cache.Counters().recycledDedicatedSets == 0, "a draw set was released while its batch was in flight");
+            const auto concurrent = cache.AllocateRewritten(large, sizes, true, 9u);
+            Require(concurrent.pool != pool && concurrent.set != set, "a draw set still in flight was handed to another draw");
+            cache.Free(concurrent);
+            recorder.Sync();
+            Require(recorder.InFlightBatches() == 0, "the completed batch is still in flight");
+        }
+        Require(lifetime.expired() && mock.descriptorPools.count(pool) == 1 && cache.Counters().recycledDedicatedSets == 1, "a completed batch's draw set did not return to the cache");
+        const auto after = cache.AllocateRewritten(large, sizes, true, 9u);
+        Require(after.pool == pool && cache.Counters().recycledDedicatedSets == 0, "a draw set whose batch completed was not reused for its size");
+        cache.Free(after);
+    }
+    Require(mock.live == 0, "the in-flight descriptor test leaked a pool or layout");
+}
+
 void imageTableAllocationTests() {
     namespace Abi = ShaderRecompiler::ImageTableAbi;
     for (const bool cached : {false, true}) {
@@ -16305,6 +16432,14 @@ int main(int argc, char** argv) {
             descriptorCacheTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--descriptor-kept-limit") {
+            descriptorKeptLimitTest();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--descriptor-recycle") {
+            descriptorRecycleTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--unused-viewport-depth") {
             UnusedViewportDepthTests();
             DepthClipTests();
@@ -16802,6 +16937,7 @@ int main(int argc, char** argv) {
         drawMovedInPlaceTests();
         dispatchMoveTests();
         descriptorCacheTests();
+        descriptorRecycleTests();
         bufferBudgetPlacementTests();
         imageTableAllocationTests();
         imageTableSnapshotAllocationTests();
