@@ -583,7 +583,10 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
         for (std::size_t offset = 0; offset < order.size(); offset += wanted) {
             const auto end = std::min(order.size(), offset + wanted);
             for (auto index = offset; index < end; ++index) victims.insert(order[index].second);
-            const auto dropped = table.InsertAfterRetiring(key, makeValue, [&](const auto& resident) { return victims.contains(resident); });
+            const auto dropped = table.InsertAfterRetiring(key, [&] {
+                for (const auto& victim : victims) retainRetiringEntry(entries.at(victim), recorder);
+                return makeValue();
+            }, [&](const auto& resident) { return victims.contains(resident); });
             if (dropped == 0u) continue;
             Require(dropped == victims.size(), "the texture service selected an absent bindless victim");
             if (phase != 0u) ++totals.servingEvictions;
@@ -733,6 +736,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         value.samplerSlot = acquireSampler(fresh.sampler, recorder);
     } catch (...) {
         found->second.lastUsed = lastUsed;
+        discard(fresh, recorder);
         auto partial = fresh;
         partial.sampler = VK_NULL_HANDLE;
         partial.owner.reset();
@@ -1154,6 +1158,14 @@ void TextureService::evictIdle(Recorder& recorder, std::uint64_t idleBefore, std
     else retireNow(recorder);
 }
 
+void TextureService::retainRetiringEntry(const Entry& entry, Recorder& recorder) {
+    const auto& resolution = entry.resolution;
+    if (resolution.owner != nullptr)
+        Require(recorder.KeepWithOutstanding(resolution.owner), "could not retain an outstanding bindless image");
+    if (resolution.samplerOwner != nullptr)
+        Require(recorder.KeepWithOutstanding(resolution.samplerOwner), "could not retain an outstanding bindless sampler");
+}
+
 void TextureService::retireEntry(const DeviceImageKeys::Key& key, Recorder& recorder) {
     releaseResolution(take(key), recorder);
     ++totals.retired;
@@ -1178,11 +1190,7 @@ void TextureService::retireNow(Recorder& recorder) {
     for (const auto& key : retiring) {
         const auto found = entries.find(key);
         if (found == entries.end()) continue;
-        const auto& resolution = found->second.resolution;
-        if (resolution.owner != nullptr)
-            Require(recorder.KeepWithOutstanding(resolution.owner), "could not retain an outstanding bindless image");
-        if (resolution.samplerOwner != nullptr)
-            Require(recorder.KeepWithOutstanding(resolution.samplerOwner), "could not retain an outstanding bindless sampler");
+        retainRetiringEntry(found->second, recorder);
     }
     const auto dropped = table.Retire([&](const DeviceImageKeys::Key& key, const DeviceImageValue&) { return retiring.contains(key); });
     static_cast<void>(dropped);
