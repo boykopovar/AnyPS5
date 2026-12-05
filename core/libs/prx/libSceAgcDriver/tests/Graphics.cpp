@@ -1261,6 +1261,24 @@ void ShaderStageTests() {
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fan); }, "unsupported geometry input or output assembly");
     }
     {
+        auto rect = makeState();
+        rect.userConfig[0x242] = 7;
+        rect.context[0x2d5] = 0x2030;
+        rect.userConfig[0x25b] = 0x4020;
+        rect.context[0x1ff] = 256;
+        rect.context[0x2ce] = 3;
+        rect.context[0x29b] = 2;
+        rect.context[0x2ab] = 4;
+        rect.shader[0x8a] = 3u << 29u;
+        rect.shader[0x8b] = 3u << 16u;
+        const auto state = AgcDriver::Graphics::DecodeState(rect);
+        Require(state.topology == VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST && !state.rectList && state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.mesh, "a rect list with a geometry program did not decode as triangle-list input");
+        const auto& mesh = *state.stages.mesh;
+        Require(mesh.inputPrimitive == 7 && mesh.primitivesPerGroup == 10 && mesh.verticesPerGroup == 30 && mesh.maxVertices == 256 && mesh.maxPrimitives == 32 && mesh.threadsPerGroup == 256 && mesh.esgsItemSize == 4 && mesh.outputPrimitiveSize == 3, "a rect-list subgroup did not decode as ten pre-expanded triangles per subgroup");
+        rect.userConfig[0x242] = 17;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(rect); }, "unsupported geometry input or output assembly");
+    }
+    {
         auto fast = makeState();
         fast.userConfig[0x242] = 1;
         fast.context[0x2d5] = 0x482030;
@@ -1286,7 +1304,7 @@ void ShaderStageTests() {
         fast.userConfig[0x25b] = 0x402;
         expectFailure([&] { AgcDriver::Graphics::DecodeState(fast); }, "fast launch other than one vertex and one primitive per subgroup");
         fast.userConfig[0x25b] = 0x201;
-        for (const std::uint32_t type : {2u, 3u, 4u, 5u, 6u, 21u}) {
+        for (const std::uint32_t type : {2u, 3u, 4u, 5u, 6u, 7u, 21u}) {
             fast.userConfig[0x242] = type;
             const auto typed = AgcDriver::Graphics::DecodeState(fast);
             const auto& typedMesh = *typed.stages.mesh;
@@ -9850,6 +9868,7 @@ void sampleLocationGridFallbackTests() {
     sampleZero.sampleLocations = {};
     for (std::uint32_t pixel = 0; pixel < 4; ++pixel) sampleZero.sampleLocations[pixel * 8u] = checkerboard.sampleLocations[pixel * 8u];
     const auto previousDepthSamples = depthSampleCounts;
+    const bool previousWide = RuntimeSwitches::Set(RuntimeSwitch::WideLibraryKeys);
     depthSampleCounts = VK_SAMPLE_COUNT_2_BIT;
     ShaderRecompiler::RecompileResult vertex, fragment;
     vertex.spirv = makeModule({});
@@ -9858,8 +9877,10 @@ void sampleLocationGridFallbackTests() {
     fragment.variantId = 2;
     const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
     const std::array<std::uint32_t, 1> mainKey{41};
+    bool wide = false;
     const auto draw = [&](const State& decoded, VkSampleCountFlags gridSamples, bool libraries, bool depth) {
         mock = MockVulkan{};
+        RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, wide);
         pipelineSampleLocations.clear();
         passSampleLocations.clear();
         auto context = mockContext();
@@ -9898,7 +9919,7 @@ void sampleLocationGridFallbackTests() {
         }
         ClearPipelineLibraries(context.device);
         Require(mock.live == 0, "sample location grid fallback tests leaked Vulkan objects");
-        Require(pipelineSampleLocations.size() == 1u && passSampleLocations.empty(), "the pipeline or its output library did not take its sample locations once, or the render pass begin carried sample locations");
+        Require(pipelineSampleLocations.size() == (libraries && wide ? 2u : 1u) && passSampleLocations.empty(), "the pipeline or its libraries did not take their sample locations once per pipeline or library keyed by them, or the render pass begin carried sample locations");
         auto uses = pipelineSampleLocations;
         uses.insert(uses.end(), passSampleLocations.begin(), passSampleLocations.end());
         return uses;
@@ -9913,15 +9934,19 @@ void sampleLocationGridFallbackTests() {
     const std::array<VkSampleLocationEXT, 8> grid{{{0.75f, 0.5f}, {0.25f, 0.5f}, {0.75f, 0.5f}, {0.25f, 0.5f}, {0.25f, 0.5f}, {0.75f, 0.5f}, {0.25f, 0.5f}, {0.75f, 0.5f}}};
     const std::array<VkSampleLocationEXT, 1> sampleZeroPixelZero{{{0.75f, 0.5f}}};
     const std::array<VkSampleLocationEXT, 4> sampleZeroGrid{{{0.75f, 0.5f}, {0.75f, 0.5f}, {0.25f, 0.5f}, {0.25f, 0.5f}}};
-    for (const bool libraries : {true, false}) {
-        for (const bool depth : {false, true}) {
-            for (const VkSampleCountFlags gridSamples : {VkSampleCountFlags{0}, VkSampleCountFlags{VK_SAMPLE_COUNT_4_BIT}}) expect(draw(checkerboard, gridSamples, libraries, depth), {1, 1}, pixelZero, "a 2x checkerboard on a device without a 2x2 grid for 2 samples");
-            expect(draw(checkerboard, VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, libraries, depth), {2, 2}, grid, "a 2x checkerboard on a device with a 2x2 grid for 2 samples");
-            for (const VkSampleCountFlags gridSamples : {VkSampleCountFlags{0}, VkSampleCountFlags{VK_SAMPLE_COUNT_2_BIT}}) expect(draw(uniform, gridSamples, libraries, depth), {1, 1}, pixelZero, "a uniform 2x pattern");
+    for (const bool keys : {false, true}) {
+        wide = keys;
+        for (const bool libraries : {true, false}) {
+            for (const bool depth : {false, true}) {
+                for (const VkSampleCountFlags gridSamples : {VkSampleCountFlags{0}, VkSampleCountFlags{VK_SAMPLE_COUNT_4_BIT}}) expect(draw(checkerboard, gridSamples, libraries, depth), {1, 1}, pixelZero, "a 2x checkerboard on a device without a 2x2 grid for 2 samples");
+                expect(draw(checkerboard, VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, libraries, depth), {2, 2}, grid, "a 2x checkerboard on a device with a 2x2 grid for 2 samples");
+                for (const VkSampleCountFlags gridSamples : {VkSampleCountFlags{0}, VkSampleCountFlags{VK_SAMPLE_COUNT_2_BIT}}) expect(draw(uniform, gridSamples, libraries, depth), {1, 1}, pixelZero, "a uniform 2x pattern");
+            }
+            expect(draw(sampleZero, VK_SAMPLE_COUNT_2_BIT, libraries, false), {1, 1}, sampleZeroPixelZero, "one sample at sample 0's checkerboard locations on a device without a one-sample grid");
+            expect(draw(sampleZero, VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, libraries, false), {2, 2}, sampleZeroGrid, "one sample at sample 0's checkerboard locations on a device with a one-sample grid");
         }
-        expect(draw(sampleZero, VK_SAMPLE_COUNT_2_BIT, libraries, false), {1, 1}, sampleZeroPixelZero, "one sample at sample 0's checkerboard locations on a device without a one-sample grid");
-        expect(draw(sampleZero, VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, libraries, false), {2, 2}, sampleZeroGrid, "one sample at sample 0's checkerboard locations on a device with a one-sample grid");
     }
+    RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, previousWide);
     depthSampleCounts = previousDepthSamples;
     mock = MockVulkan{};
 }

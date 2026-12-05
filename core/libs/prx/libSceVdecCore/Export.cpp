@@ -21,6 +21,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -320,7 +321,11 @@ static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
 
 static bool GuestWritable(void* destination, std::size_t size) {
     const int saved = errno;
-    const bool ok = GuestWritable_nid_no_patch(destination, size);
+    bool ok = false;
+    {
+        const GuestArena::HostWrite write(destination, size);
+        ok = write.Open() && GuestWritable_nid_no_patch(destination, size);
+    }
     errno = saved;
     return ok;
 }

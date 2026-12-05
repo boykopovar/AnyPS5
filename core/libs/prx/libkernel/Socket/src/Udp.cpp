@@ -773,6 +773,16 @@ bool GuestSockets::Listening(int descriptor) {
     }
     return Listening(*socket);
 }
+bool GuestSockets::Sendable(int descriptor) {
+    std::shared_ptr<Socket> socket;
+    {
+        std::lock_guard lock(socketsMutex);
+        const auto found = sockets.find(descriptor);
+        if (found == sockets.end()) return false;
+        socket = found->second;
+    }
+    return socket->type == 2 || PeerConnected(*socket);
+}
 
 extern "C" bool GuestSocketIsOpen_nid_no_patch(int descriptor) {
     return GuestSockets::IsOpen(descriptor);
@@ -865,6 +875,14 @@ short ClosedStreamEvents(int descriptor, short revents, short requested) {
     if ((received.revents & POLLHUP) && (sent.revents & POLLHUP)) return revents;
     revents = static_cast<short>(revents & ~POLLHUP);
     return (sent.revents & (POLLOUT | POLLHUP)) ? static_cast<short>(revents | (requested & POLLOUT)) : revents;
+}
+
+short UnrequestedHangUp(int descriptor, int value) {
+    const auto socket = Find(descriptor);
+    if (!socket || socket->type != 1) return 0;
+    pollfd probe{value, POLLIN, 0};
+    if (::poll(&probe, 1, 0) <= 0) return 0;
+    return ClosedStreamEvents(descriptor, static_cast<short>(probe.revents & (POLLHUP | POLLERR)), 0);
 }
 #endif
 [[noreturn]] void ThrowReadEndWritable(int descriptor) {
@@ -3797,6 +3815,10 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
             if (WSAPoll(native.data(), static_cast<ULONG>(native.size()), slice) < 0) return Fail(NativeError());
 #else
             if (::poll(native.data(), static_cast<nfds_t>(native.size()), slice) < 0) return Fail(NativeError());
+#endif
+#ifdef __APPLE__
+            for (std::size_t i = 0; i < socketCount; ++i)
+                if (native[i].events == 0) native[i].revents = static_cast<short>(native[i].revents | UnrequestedHangUp(descriptors[owners[i]].descriptor, native[i].fd));
 #endif
         } else if (!ready && !checkedReady && !urgent) {
             const auto wake = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
