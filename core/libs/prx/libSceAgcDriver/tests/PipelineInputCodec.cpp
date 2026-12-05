@@ -1,22 +1,21 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include <cstdio>
-#include <cstdlib>
+#include <cstring>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 
 using namespace AgcDriver::Graphics;
 
 namespace {
 
 void Require(bool condition, const char* message) {
-    if (condition) return;
-    std::fprintf(stderr, "%s\n", message);
-    std::exit(1);
+    if (!condition) throw std::runtime_error(message);
 }
 
 }
 
-int main() {
+int main() try {
     const auto root = std::filesystem::temp_directory_path() / ("anyps5-input-codec-" + std::to_string(std::random_device{}()));
     Require(std::filesystem::create_directory(root), "could not create the input store fixture");
     struct Cleanup {
@@ -35,6 +34,13 @@ int main() {
     request.imageViews.emplace_back().effective[0] = 17;
     request.id = PipelineRequestInputId(request);
     const PipelineInputCompute compute{ComputePipelineInputId(request.id), request.id, true, {}};
+    auto laterRequest = request;
+    laterRequest.sourceVersion = request.sourceVersion + 1;
+    auto withoutPushConstants = compute;
+    withoutPushConstants.pushConstants = false;
+    auto unsupported = EncodePipelineInputCompute(withoutPushConstants);
+    const std::uint32_t unsupportedVersion = PipelineInputsRecordVersion + 1;
+    std::memcpy(unsupported.data() + sizeof(std::uint32_t), &unsupportedVersion, sizeof(unsupportedVersion));
     std::uint64_t goodBytes = 0;
     {
         std::ofstream out(file, std::ios::binary);
@@ -44,28 +50,38 @@ int main() {
         };
         append(EncodePipelineInputsHeader());
         append(EncodePipelineInputRequest(request));
+        append(EncodePipelineInputRequest(laterRequest));
         append(EncodePipelineInputCompute(compute));
         append(EncodePipelineInputCompute(compute));
-        append(EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion + 1, {}));
+        append(EncodePipelineInputCompute(withoutPushConstants));
+        append(unsupported);
         out.put('x');
     }
     const auto contents = ReadPipelineInputs(file);
-    Require(contents.headerValid && contents.format == PipelineInputsFormat && contents.records == 4, "could not read the supported record framing");
+    Require(contents.headerValid && contents.format == PipelineInputsFormat && contents.records == 6, "could not read the supported record framing");
     Require(contents.validBytes == goodBytes && contents.bytes == goodBytes + 1 && contents.skipped.contains("unreadable: torn tail"), "the reader did not preserve the valid prefix of a torn store");
     Require(contents.skipped.contains("duplicate: record held twice"), "the reader did not reject a duplicate record");
-    Require(contents.recordErrors && contents.skipped.size() == 3, "the reader did not flag the unsupported record version");
-    Require(contents.compute.size() == 1 && contents.compute.front().id == compute.id && contents.compute.front().pushConstants, "compute record did not round-trip");
-    Require(contents.requests.size() == 1, "request record did not round-trip");
+    const auto rejectedVersion = contents.skipped.find("incompatible: record version " + std::to_string(unsupportedVersion) +
+        " above this build's " + std::to_string(PipelineInputsRecordVersion));
+    Require(contents.recordErrors && rejectedVersion != contents.skipped.end() && rejectedVersion->second == 1,
+            "the reader did not reject the unsupported record version");
+    Require(contents.compute.size() == 2 && contents.compute.front().id == compute.id && contents.compute.front().pushConstants &&
+            contents.compute.back().id == compute.id && !contents.compute.back().pushConstants, "one push-constant mode was removed as a duplicate");
+    Require(contents.requests.size() == 2 && contents.requests.back().id == request.id &&
+            contents.requests.back().sourceVersion == laterRequest.sourceVersion, "one source version was removed as a duplicate");
     unsigned streamedRequests = 0;
     const auto streamed = ReadPipelineInputs(file, [&](const PipelineInputRequest& entry) {
         Require(entry.id == request.id && entry.request == request.request, "streamed input did not preserve the request");
         ++streamedRequests;
     });
-    Require(streamedRequests == 1 && streamed.requests.empty() && streamed.validBytes == contents.validBytes,
+    Require(streamedRequests == 2 && streamed.requests.empty() && streamed.validBytes == contents.validBytes,
             "streaming the requests changed the valid prefix or retained the decoded body");
     const auto& decoded = contents.requests.front();
     Require(decoded.id == request.id && decoded.request == request.request && decoded.switches == request.switches &&
             decoded.target == request.target && decoded.context == request.context && decoded.imageViews == request.imageViews,
             "request metadata changed during encoding");
     return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "%s\n", error.what());
+    return 1;
 }

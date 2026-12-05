@@ -9,6 +9,7 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <zstd.h>
 
@@ -329,7 +330,11 @@ std::vector<std::byte> field(PipelineInputField tag, std::span<const std::byte> 
     return std::move(out.out);
 }
 
+constexpr std::uint64_t MaxDecodedRequestBytes = std::uint64_t{64} << 20u;
+constexpr std::size_t MaxRetainedRequestBytes = std::size_t{512} << 20u;
+
 std::vector<std::byte> compressRequest(std::string_view text) {
+    if (text.size() > MaxDecodedRequestBytes) throw std::length_error("the decoded pipeline input request exceeds 64 MiB");
     std::vector<std::byte> out(sizeof(std::uint64_t) + ZSTD_compressBound(text.size()));
     const std::uint64_t raw = text.size();
     std::memcpy(out.data(), &raw, sizeof(raw));
@@ -344,7 +349,7 @@ bool expandRequest(std::span<const std::byte> bytes, std::string& text) {
     std::uint64_t raw = 0;
     std::memcpy(&raw, bytes.data(), sizeof(raw));
     const auto frame = bytes.subspan(sizeof(raw));
-    if (raw > (std::uint64_t{1} << 34u) || ZSTD_getFrameContentSize(frame.data(), frame.size()) != raw) return false;
+    if (raw > MaxDecodedRequestBytes || ZSTD_getFrameContentSize(frame.data(), frame.size()) != raw) return false;
     text.resize(static_cast<std::size_t>(raw));
     const auto expanded = ZSTD_decompress(text.data(), text.size(), frame.data(), frame.size());
     return !ZSTD_isError(expanded) && expanded == raw;
@@ -462,7 +467,9 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
 PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     const std::function<void(const PipelineInputRequest&)>& visitRequest) {
     PipelineInputsContents contents;
-    std::set<std::pair<std::uint32_t, PipelineInputId>> seen;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
+    std::size_t retainedRequestBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
     const auto badRecord = [&](const std::string& reason) {
         contents.recordErrors = true;
@@ -478,7 +485,6 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
             if (const auto problem = parseFields(record.payload, kind, fields); !problem.empty()) return badRecord(problem);
             PipelineInputId id{};
             if (!readId(at(fields, PipelineInputField::Id), id)) return badRecord("unreadable: malformed id");
-            const auto unseen = [&] { return seen.emplace(record.header.kind, id).second; };
             if (kind == PipelineInputKind::Request) {
                 PipelineInputRequest request;
                 request.id = id;
@@ -497,9 +503,13 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 request.sourceVersion = build.Raw<std::uint64_t>();
                 if (!build.Done()) return badRecord("unreadable: malformed build");
                 if (PipelineRequestInputId(request) != id) return badRecord("unreadable: input id mismatch");
-                if (!unseen()) return skipped("duplicate: record held twice");
-                if (visitRequest) visitRequest(request);
-                else contents.requests.push_back(std::move(request));
+                if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
+                if (visitRequest) return visitRequest(request);
+                if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
+                    return badRecord("unreadable: decoded pipeline input requests exceed 512 MiB");
+                }
+                retainedRequestBytes += request.request.size();
+                contents.requests.push_back(std::move(request));
             } else if (kind == PipelineInputKind::Compute) {
                 PipelineInputCompute compute;
                 compute.id = id;
@@ -509,7 +519,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 compute.pushConstants = pushConstants == 1u;
                 if (!readIdentity(at(fields, PipelineInputField::Output), compute.output)) return badRecord("unreadable: malformed output");
                 if (ComputePipelineInputId(compute.request) != id) return badRecord("unreadable: input id mismatch");
-                if (!unseen()) return skipped("duplicate: record held twice");
+                if (!seenCompute.emplace(id, compute.output, compute.pushConstants).second) return skipped("duplicate: record held twice");
                 contents.compute.push_back(compute);
             }
         });

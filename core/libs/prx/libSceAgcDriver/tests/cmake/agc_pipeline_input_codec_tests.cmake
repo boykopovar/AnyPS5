@@ -1,4 +1,4 @@
-add_test_executable(agc_pipeline_input_codec_tests EXCLUDE_FROM_ALL
+add_test_executable(agc_pipeline_input_codec_tests
     tests/PipelineInputCodec.cpp Graphics/src/PipelineInputs.cpp)
 target_include_directories(agc_pipeline_input_codec_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_pipeline_input_codec_tests PRIVATE shader_recompiler_agc_driver libc libzstd_static)
