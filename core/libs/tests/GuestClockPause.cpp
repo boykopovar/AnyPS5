@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <string_view>
 #include <thread>
 
 static void Require(bool value, std::source_location location = std::source_location::current()) {
@@ -370,13 +371,18 @@ static void DisabledPauseKeepsRealTime() {
     Require(RealNanos(Clock::now() - libcxxStart) >= 20 * Millisecond);
 }
 
-int main() {
+int main(int argc, char** argv) {
+    Require(argc == 2);
+    const std::string_view expected = argv[1];
+    Require(expected == "enabled" || expected == "disabled");
+    const bool pauseEnabled = KernelGuestClockPauseEnabled_nid_no_patch();
+    Require(pauseEnabled == (expected == "enabled"));
 #ifdef _WIN32
     MonotonicClocksAgree();
 #else
     if (std::getenv("APS5_TIME_SCALE") == nullptr) MonotonicClocksAgree();
 #endif
-    if (!KernelGuestClockPauseEnabled_nid_no_patch()) {
+    if (!pauseEnabled) {
         DisabledPauseKeepsRealTime();
         return 0;
     }
