@@ -390,7 +390,7 @@ def computed_forms(prefixes=PREFIXES):
     prefix = "|".join(re.escape(prefix) for prefix in prefixes)
     declaration = re.compile(r'\b(?P<ident>[A-Za-z_]\w*)\s*=\s*(?:u8|u|U|L)?"(?P<prefix>(?:' + prefix + r')[A-Za-z0-9_]*)"'
                              r'\s*\+\s*(?:std::)?to_string\s*\(\s*(?P<slot>[A-Za-z_]\w*)\s*'
-                             r'(?:(?P<sign>[+-])\s*(?P<offset>' + COMPUTED_INTEGER + r'))?\s*\)\s*\+\s*"(?P<suffix>[A-Za-z0-9_]*)"')
+                             r'(?:(?P<sign>[+-])\s*(?P<offset>' + COMPUTED_INTEGER + r'))?\s*\)(?:\s*\+\s*"(?P<suffix>[A-Za-z0-9_]*)"|(?=\s*[;,]))')
     loop = re.compile(r'\bfor\s*\(\s*[^;{}]*?\b(?P<slot>[A-Za-z_]\w*)\s*=\s*(?P<start>' + COMPUTED_INTEGER + r')\s*;\s*'
                       r'(?P=slot)\s*<\s*(?P<bound>[^;{}]+?)\s*;\s*(?:(?P=slot)\s*\+\+|\+\+\s*(?P=slot))\s*\)')
     reader = re.compile(r'(?<![\w:])(?:std::)?(?P<reader>' + "|".join(IDENTIFIER_READERS) + r')\s*\(\s*'
@@ -442,6 +442,57 @@ def _computed_decl_anchor(prefixes=PREFIXES):
     return re.compile(r'"(?:' + prefix + r')[A-Za-z0-9_]*"\s*\+\s*(?:std::)?to_string\s*\(')
 
 
+_CONTROL_HEAD = re.compile(r'(?P<keyword>if|for|while|switch)\b(?:(?<=if)\s*constexpr\b)?\s*(?=\()')
+_DO_HEAD = re.compile(r'do\b')
+_ELSE_HEAD = re.compile(r'\s*else\b')
+_WHILE_TAIL = re.compile(r'\s*while\b\s*(?=\()')
+
+
+def _closing(code, at):
+    depth = 0
+    for index in range(at, len(code)):
+        if code[index] in "([{":
+            depth += 1
+        elif code[index] in ")]}":
+            depth -= 1
+            if depth == 0:
+                return index
+    return len(code)
+
+
+def _statement_end(code, at):
+    while at < len(code) and code[at].isspace():
+        at += 1
+    if at >= len(code):
+        return len(code)
+    if code[at] == "{":
+        return _closing(code, at)
+    head = _CONTROL_HEAD.match(code, at)
+    if head:
+        end = _statement_end(code, _closing(code, head.end()) + 1)
+        other = _ELSE_HEAD.match(code, end + 1) if head.group("keyword") == "if" else None
+        return _statement_end(code, other.end()) if other else end
+    head = _DO_HEAD.match(code, at)
+    if head:
+        end = _statement_end(code, head.end())
+        tail = _WHILE_TAIL.match(code, end + 1)
+        if tail is None:
+            return end
+        semicolon = code.find(";", _closing(code, tail.end()))
+        return len(code) if semicolon < 0 else semicolon
+    depth = 0
+    for index in range(at, len(code)):
+        if code[index] in "([{":
+            depth += 1
+        elif code[index] in ")]}":
+            if depth == 0:
+                return index
+            depth -= 1
+        elif code[index] == ";" and depth == 0:
+            return index
+    return len(code)
+
+
 def computed_reads(text, prefixes=PREFIXES):
     if "to_string" not in text or ".c_str" not in text:
         return []
@@ -455,11 +506,12 @@ def computed_reads(text, prefixes=PREFIXES):
     readers = list(reader.finditer(text))
     if not readers:
         return []
-    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"))
+    code = _scan_cpp(text, blank_raw_char=True, blank_string=True, preserve_eol=True)
+    loops = [(match.start(), match.group("slot"), match.group("start"), match.group("bound"), _statement_end(code, match.end()))
              for match in loop.finditer(text)]
     names, wildcards = {}, {}
     for match in declarations:
-        expand = max((item for item in loops if item[0] < match.start() and item[1] == match.group("slot")),
+        expand = max((item for item in loops if item[0] < match.start() < item[4] and item[1] == match.group("slot")),
                      default=None)
         bound = _loop_bound(expand[3], text) if expand else None
         ident = match.group("ident")
@@ -468,10 +520,10 @@ def computed_reads(text, prefixes=PREFIXES):
             offset = _integer(match.group("offset")) if match.group("offset") else 0
             if match.group("sign") == "-":
                 offset = -offset
-            names.setdefault(ident, set()).update(match.group("prefix") + str(value) + match.group("suffix")
+            names.setdefault(ident, set()).update(match.group("prefix") + str(value) + (match.group("suffix") or "")
                                                   for value in range(start + offset, bound + offset))
         else:
-            wildcards.setdefault(ident, set()).add(match.group("prefix") + "*" + match.group("suffix"))
+            wildcards.setdefault(ident, set()).add(match.group("prefix") + "*" + (match.group("suffix") or ""))
     found = []
     for match in readers:
         ident = match.group("ident")
