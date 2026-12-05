@@ -518,6 +518,11 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
 }
 
 void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed) {
+    auto entry = entries.extract(entries.try_emplace(key).first);
+    decltype(owners) stagedOwners;
+    if (resolution.owner != nullptr) stagedOwners.try_emplace(resolution.owner.get());
+    decltype(perUseKeys) stagedPerUse;
+    if (resolution.perUse) stagedPerUse.insert(key);
     auto value = resolution.value;
     value.slot = acquireImage(resolution.view, resolution.layout, recorder);
     try {
@@ -538,16 +543,16 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         throw;
     }
     if (resolution.owner != nullptr) {
-        auto& owner = owners[resolution.owner.get()];
+        auto& owner = owners.insert(stagedOwners.extract(resolution.owner.get())).position->second;
         if (owner.references++ == 0u) {
             owner.bytes = resolution.bytes;
             pinnedBytes += resolution.bytes;
         }
     }
-    const bool perUse = resolution.perUse;
-    entries[key] = Entry{value, std::move(resolution), lastUsed};
+    entry.mapped() = Entry{value, std::move(resolution), lastUsed};
+    entries.insert(std::move(entry));
     ++surfaceEpoch;
-    if (perUse && perUseKeys.insert(key).second) ++perUseEpoch;
+    if (!stagedPerUse.empty() && perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
 }
 
 BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
