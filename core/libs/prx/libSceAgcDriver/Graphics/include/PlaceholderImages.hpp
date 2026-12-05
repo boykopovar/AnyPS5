@@ -62,6 +62,19 @@ constexpr std::optional<PlaceholderImageShape> PlaceholderImageShapeForDevice(st
     return shape;
 }
 
+template<typename TSupported>
+std::uint64_t MissingPlaceholderHeaps(bool nullDescriptors, bool storageImageMultisample, bool imageInt64Atomics, TSupported&& supported) {
+    std::uint64_t missing = 0;
+    if (nullDescriptors) return missing;
+    for (std::uint32_t index = 0; index < ShaderRecompiler::RuntimeAbi::ImageBindingCount; ++index) {
+        const auto shape = PlaceholderImageShapeForDevice(ShaderRecompiler::RuntimeAbi::FirstImageBinding + index, storageImageMultisample, imageInt64Atomics);
+        if (!shape || !supported(*shape)) missing |= std::uint64_t{1} << index;
+    }
+    return missing;
+}
+
+bool PlaceholderImageSupported(const Context& context, const PlaceholderImageShape& shape);
+
 class PlaceholderImages {
 public:
     explicit PlaceholderImages(const Context& context);

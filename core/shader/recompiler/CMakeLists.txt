@@ -293,9 +293,12 @@ function(add_shader_recompiler target runtimeTarget)
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
             PipelineSpecialization::IsWorkgroupOffset
+            PipelineSpecialization::RuntimeGraphicsFields
             PipelineSpecialization::WorkgroupOffsetBase
             PipelineSpecialization::WorkgroupOffsetWords
             PixelInput
+            PointFilteredSamplerWord
+            SamplerUsesBorderColorTable
             PixelInputBit
             RayTracingStrict
             RayTracingMiss
@@ -316,6 +319,7 @@ function(add_shader_recompiler target runtimeTarget)
             RegistrationResult
             ResolveSource
             ResourceMaterializer::EvaluateNanoseconds
+            ResourceMaterializer::FindBindlessInterface
             ResourceMaterializer::MaterializeNanoseconds
             ReleaseUndrawnResourcePlan
             ResourceMaterializer::SpecializationNanoseconds
@@ -338,7 +342,9 @@ function(add_shader_recompiler target runtimeTarget)
             ShaderDiskCache::Enabled
             ShaderDiskCache::EncodeResult
             ShaderDiskCache::EntryDirectory
+            ShaderDiskCache::PipelineJournalName
             ShaderDiskCache::SourceVersion
+            PipelineSpecialization::RuntimeDescriptorFields
             SrgbDecodeBit
             SrgbUnormFormat
             FindUserDataTail
