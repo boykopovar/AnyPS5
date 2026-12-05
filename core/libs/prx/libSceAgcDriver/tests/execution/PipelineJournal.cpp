@@ -40,6 +40,8 @@
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include <random>
 #include <span>
 #include <string>
@@ -843,13 +845,19 @@ void OversizedRecordKeepsTheJournal() {
     }
 }
 
-std::uint64_t PipelineBlobBytes(const std::filesystem::path& directory) {
-    std::uint64_t total = 0;
+std::string ReadFileBytes(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    Require(input.is_open(), "could not open " + path.string());
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem::path& directory) {
+    std::map<std::filesystem::path, std::string> blobs;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
-        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) total += entry.file_size();
+        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) blobs.emplace(entry.path().filename(), ReadFileBytes(entry.path()));
     }
-    return total;
+    return blobs;
 }
 
 void CompileOnlyReplayTests() {
@@ -888,7 +896,7 @@ void CompileOnlyReplayTests() {
         const auto name = entry.path().filename().string();
         if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
     }
-    const auto journalBytes = std::filesystem::file_size(journalPath);
+    const auto journalBytes = ReadFileBytes(journalPath);
     const auto before = Snapshot();
     {
         AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
@@ -898,14 +906,17 @@ void CompileOnlyReplayTests() {
         Require(after.journal.replaySkipped == before.journal.replaySkipped + 1 && after.journal.replayFailed == before.journal.replayFailed && after.journal.replayRejected == before.journal.replayRejected, "compile-only replay did not skip exactly the graphics record");
         Require(warm.ComputePipelinesCreated() == 1, "the compile-only device did not count its compute pipeline");
     }
-    const auto blobBytes = PipelineBlobBytes(directory);
-    Require(blobBytes != 0, "the compile-only device did not save its pipeline cache");
+    Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
+    const auto blobs = PipelineBlobs(directory);
+    Require(!blobs.empty() && std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
     {
         AgcDriver::VulkanDevice dryRun(CompileOnly{CompileOnly::Warm::DryRun});
         const auto totals = dryRun.WarmPipelineJournal();
         Require(totals.needed == 1 && totals.created == 0 && totals.unprobed == 1, "the dry run did not list its one compute pipeline without creating it");
         Require(dryRun.ComputePipelinesCreated() == 0, "the dry run counted a created pipeline");
     }
+    Require(ReadFileBytes(journalPath) == journalBytes, "dry-run changed the journal");
+    Require(PipelineBlobs(directory) == blobs, "dry-run changed the pipeline cache");
     {
         AgcDriver::VulkanDevice probe(CompileOnly{CompileOnly::Warm::DryRun, true});
         const auto totals = probe.WarmPipelineJournal();
@@ -914,8 +925,8 @@ void CompileOnlyReplayTests() {
         else Require(totals.unprobed == 1, "the probe did not report unknown residency");
         Require(probe.ComputePipelinesCreated() == 0, "the probe counted a created pipeline");
     }
-    Require(std::filesystem::file_size(journalPath) == journalBytes, "compile-only replay changed the journal");
-    Require(PipelineBlobBytes(directory) == blobBytes, "the dry run changed the pipeline cache");
+    Require(ReadFileBytes(journalPath) == journalBytes, "probe changed the journal");
+    Require(PipelineBlobs(directory) == blobs, "probe changed the pipeline cache");
 }
 
 std::uint64_t PeakResidentBytes() {
