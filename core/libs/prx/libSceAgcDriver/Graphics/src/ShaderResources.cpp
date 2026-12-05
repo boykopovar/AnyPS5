@@ -2675,16 +2675,16 @@ bool TableReplay() {
 }
 
 struct TableState {
-    std::uint64_t epoch = 0;
     std::uint64_t unwatched = 0;
     std::uint64_t allocations = 0;
     std::uint64_t depthSurfaces = 0;
+    std::uint64_t claims = 0;
     bool operator==(const TableState&) const = default;
 };
 
 TableState CurrentTableState() {
     if (!TableReuseEnabled()) return {};
-    return {GuestMemory::ThreadCollectEpoch(), GuestMemory::UnwatchSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), DepthSurfacesSerial()};
+    return {GuestMemory::UnwatchSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), DepthSurfacesSerial(), MultisampleClaimSerial()};
 }
 
 constexpr auto NoRepresentative = std::numeric_limits<std::uint32_t>::max();
@@ -2703,7 +2703,6 @@ struct ReusedTableElement {
     bool live = false;
     bool substitute = false;
     std::uint32_t representative = NoRepresentative;
-    GuestTextureResource representativeResource{};
     bool partner = false;
 };
 
@@ -2711,6 +2710,9 @@ struct ReusedTable {
     VkDevice device = VK_NULL_HANDLE;
     TableState state;
     std::uint64_t pendingSerial = 0;
+    std::uint64_t collectEpoch = 0;
+    std::uint64_t collectSince = 0;
+    bool shareable = true;
     std::vector<std::uint32_t> words;
     std::vector<ShaderRecompiler::DescriptorImageShape> shapes;
     ShaderRecompiler::ElementFlags depthCompare;
@@ -2729,32 +2731,56 @@ struct ReusedTable {
 
 constexpr std::size_t ReusedTableCount = 4;
 
-std::vector<ReusedTable>& ReusedTables() {
-    thread_local std::vector<ReusedTable>* slot = nullptr;
-    return ShaderRecompiler::ThreadOwned(slot);
+struct ReusedTableCache {
+    ReusedTableCache() { tables.reserve(ReusedTableCount + 1); }
+
+    std::mutex mutex;
+    std::vector<std::unique_ptr<ReusedTable>> tables;
+};
+
+ReusedTableCache& ReusedTables() {
+    static ReusedTableCache cache;
+    return cache;
 }
 
 bool SameTable(const ReusedTable& table, VkDevice device, const ShaderRecompiler::DescriptorBinding& binding) {
     return table.device == device && table.words == binding.guestDescriptor && table.shapes == binding.imageShapes && table.depthCompare == binding.imageDepthCompare;
 }
 
-ReusedTable* FindReusedTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, const TableState& state) {
-    if (state.epoch == 0) return nullptr;
-    auto& tables = ReusedTables();
-    std::erase_if(tables, [&](const ReusedTable& table) { return table.state != state; });
-    for (auto& table : tables) {
-        if (SameTable(table, device, binding)) return &table;
-    }
-    return nullptr;
+std::unique_ptr<ReusedTable> TakeReusedTable(VkDevice device, const ShaderRecompiler::DescriptorBinding& binding, std::uint64_t epoch) {
+    if (!TableReuseEnabled() || epoch == 0) return nullptr;
+    auto& cache = ReusedTables();
+    const std::lock_guard lock(cache.mutex);
+    const auto state = CurrentTableState();
+    std::erase_if(cache.tables, [&](const auto& table) { return table->state != state; });
+    const auto found = std::find_if(cache.tables.begin(), cache.tables.end(), [&](const auto& table) {
+        return (table->collectEpoch == epoch || table->shareable) && SameTable(*table, device, binding);
+    });
+    if (found == cache.tables.end()) return nullptr;
+    auto table = std::move(*found);
+    cache.tables.erase(found);
+    return table;
 }
 
 bool TableCurrent(ReusedTable& table) {
+    const auto epoch = GuestMemory::ThreadCollectEpoch();
+    const auto since = GuestMemory::CollectSince();
+    const bool collect = epoch != table.collectEpoch || since > table.collectSince;
+    if (collect) {
+        for (const auto& query : table.queries) {
+            if (!HostOnlySampleRanges(query.address, query.bytes).empty() || !FlushDepthPlanes(query.address, query.bytes).empty()) return false;
+            if (GuestMemory::CollectWrites(query.address, query.bytes) == 0) return false;
+        }
+    }
     const auto serial = StorageTexture::PendingSerial();
     if (serial != table.pendingSerial) {
         if (StorageTexture::AnyPendingOverlaps(table.ranges) || StorageTexture::PendingSerial() != serial) return false;
         table.pendingSerial = serial;
     }
-    return GuestMemory::UnchangedSinceAll(table.queries);
+    if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState()) return false;
+    table.collectEpoch = epoch;
+    table.collectSince = since;
+    return true;
 }
 
 bool CachedTableTextures(ReusedTable& table, std::vector<std::shared_ptr<Texture>>& cached) {
@@ -2799,14 +2825,15 @@ void logTableLookups(const ReusedTable& table, const std::vector<std::shared_ptr
     }
 }
 
-void RememberTable(ReusedTable&& table, const ShaderRecompiler::DescriptorBinding& binding) {
-    auto& tables = ReusedTables();
-    std::erase_if(tables, [&](const ReusedTable& entry) { return SameTable(entry, table.device, binding); });
-    table.words = binding.guestDescriptor;
-    table.shapes = binding.imageShapes;
-    table.depthCompare = binding.imageDepthCompare;
-    tables.insert(tables.begin(), std::move(table));
-    if (tables.size() > ReusedTableCount) tables.resize(ReusedTableCount);
+void RememberTable(std::unique_ptr<ReusedTable> table) {
+    auto& cache = ReusedTables();
+    const std::lock_guard lock(cache.mutex);
+    if (table->state != CurrentTableState()) return;
+    std::erase_if(cache.tables, [&](const auto& entry) {
+        return entry->device == table->device && entry->words == table->words && entry->shapes == table->shapes && entry->depthCompare == table->depthCompare;
+    });
+    cache.tables.insert(cache.tables.begin(), std::move(table));
+    if (cache.tables.size() > ReusedTableCount) cache.tables.pop_back();
 }
 
 std::string HexText(std::uint64_t value) {
@@ -5120,7 +5147,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
             const auto* images = tableImages(shaders, table.stage);
             if (images == nullptr || images->count != table.elementTextures.size()) return miss("image table of another size at texture", textureIndex);
             std::vector<std::shared_ptr<Texture>> cached;
-            if (auto* reused = partial ? nullptr : FindReusedTable(context.device, *images, CurrentTableState()); reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
+            if (auto reused = partial ? nullptr : TakeReusedTable(context.device, *images, GuestMemory::ThreadCollectEpoch()); reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
                 if (!reused->representatives.empty() && reused->representatives != variantRepresentatives(context.device, *images, table.elementBase, context.imageTableCapacity)) return false;
                 logTableLookups(*reused, cached);
                 auto next = cached.begin();
@@ -5143,7 +5170,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                         continue;
                     }
                     if (entry.live) {
-                        if (index == std::numeric_limits<std::size_t>::max()) continue;
+                        if (index == std::numeric_limits<std::size_t>::max()) return miss("unresolved live image table entry at texture", textureIndex);
                         same = index == textureIndex && currentTableEntry(*images, element);
                         ++textureIndex;
                         continue;
@@ -5155,6 +5182,7 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                 }
                 if (!same) return miss("reused image table at texture", textureIndex);
                 TextureCounts().tablesReused.fetch_add(1, std::memory_order_relaxed);
+                RememberTable(std::move(reused));
                 continue;
             }
             if (!table.representatives.empty() && table.representatives != variantRepresentatives(context.device, *images, table.elementBase, context.imageTableCapacity)) return miss("image table variants at texture", textureIndex);
@@ -7110,7 +7138,19 @@ void ShaderResources::resolveImageTables() {
             samplerKey.insert(samplerKey.end(), source.words.begin(), source.words.end());
             samplerKey.push_back((source.compareEnable ? 1u : 0u) | (source.unnormalized ? 2u : 0u) | (source.integerBorder ? 4u : 0u) | (BorderMappingKey(source.borderMapping) << 4u));
         }
+        std::vector<bool> representativeNeeded;
+        std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
+        const auto markRepresentatives = [&] {
+            representativeNeeded.assign(table.representatives.size(), false);
+            for (const auto representative : table.representatives) {
+                if (representative != NoRepresentative) representativeNeeded[representative] = true;
+            }
+        };
+        const auto needsSource = [&](std::uint32_t element) {
+            return element < representativeNeeded.size() && representativeNeeded[element];
+        };
         const auto place = [&](std::uint32_t element, std::shared_ptr<Texture> texture, const GuestTextureResource& resource, std::uint64_t guestBytes, bool firstLayer) {
+            if (needsSource(element)) representativeSources.emplace(element, resource);
             textures.push_back(std::move(texture));
             textureFirstLayer.push_back(firstLayer);
             describedRanges.push_back({"texture", resource.baseAddress, guestBytes, resource.width, resource.height, resource.format, static_cast<int>(resource.tileMode), resource.dccAddress, true});
@@ -7148,6 +7188,21 @@ void ShaderResources::resolveImageTables() {
             }
             place(element, std::move(texture), resource, guestBytes, firstLayer);
             return {};
+        };
+        const auto bindSubstitute = [&](std::uint32_t element, std::uint32_t representative) {
+            const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
+            const auto index = table.elementTextures[representative];
+            const auto source = representativeSources.find(representative);
+            const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], source->second);
+            if (!message.empty()) {
+                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
+                table.map[faults + element] = rejectTableElement(table, words, message);
+                counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+            table.elementTextures[element] = index;
+            item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
+            counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
         };
         struct DecodedEntry {
             GuestTextureResource resource{};
@@ -7250,9 +7305,11 @@ void ShaderResources::resolveImageTables() {
             static_cast<void>(FlushTableKeys(keyRanges));
         };
         const auto state = CurrentTableState();
+        const auto buildEpoch = GuestMemory::ThreadCollectEpoch();
+        const auto buildSince = GuestMemory::CollectSince();
         std::vector<std::shared_ptr<Texture>> cached;
         const bool storageTable = std::find(binding.imageWritten.begin(), binding.imageWritten.end(), true) != binding.imageWritten.end();
-        auto* reused = storageTable || item == nullptr ? nullptr : FindReusedTable(context.device, binding, state);
+        auto reused = storageTable || item == nullptr ? nullptr : TakeReusedTable(context.device, binding, buildEpoch);
         if (reused != nullptr && AnyPendingCpuWrites(context)) {
             bool landed = false;
             for (const auto& entry : reused->elements) {
@@ -7264,6 +7321,7 @@ void ShaderResources::resolveImageTables() {
         if (reused != nullptr && TableCurrent(*reused) && CachedTableTextures(*reused, cached)) {
             logTableLookups(*reused, cached);
             table.representatives = reused->representatives;
+            markRepresentatives();
             const bool replay = TableReplay() && reused->replayable && reused->imageSamplers == binding.imageSamplers && reused->samplers == samplerKey;
             if (!replay) reused->bound.assign(binding.count, {});
             flushTableKeys([&](std::uint32_t element) { return reused->elements[element].live; });
@@ -7309,18 +7367,7 @@ void ShaderResources::resolveImageTables() {
             for (std::uint32_t element = 0; element < binding.count; ++element) {
                 const auto& entry = reused->elements[element];
                 if (!entry.substitute || static_cast<std::uint64_t>(table.elementBase) + element >= context.imageTableCapacity) continue;
-                const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u);
-                const auto representativeWords = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(entry.representative) * 8u, 8u);
-                const auto index = table.elementTextures[entry.representative];
-                const auto message = index == std::numeric_limits<std::size_t>::max() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, representativeWords, textures[index], entry.representativeResource);
-                if (!message.empty()) {
-                    table.map[faults + element] = rejectTableElement(table, words, message);
-                    counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
-                    continue;
-                }
-                table.elementTextures[element] = index;
-                item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
-                counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
+                bindSubstitute(element, entry.representative);
             }
             if (!replay) {
                 reused->imageSamplers = binding.imageSamplers;
@@ -7328,20 +7375,17 @@ void ShaderResources::resolveImageTables() {
                 reused->replayable = static_cast<std::uint64_t>(table.elementBase) + binding.count <= context.imageTableCapacity;
             }
             (replay ? counters.tablesReplayed : counters.tablesReused).fetch_add(1, std::memory_order_relaxed);
+            RememberTable(std::move(reused));
             continue;
         }
         ReusedTable fresh;
         fresh.bound.assign(binding.count, {});
-        bool reusable = state.epoch != 0;
+        bool reusable = TableReuseEnabled() && buildEpoch != 0;
         std::vector<std::uint32_t> partners;
         resolveTableLayout(context.device, binding, table.elementBase, context.imageTableCapacity, table.representatives, partners);
         const auto& representatives = table.representatives;
-        std::vector<bool> representativeNeeded(representatives.size(), false);
-        for (const auto representative : representatives) {
-            if (representative != NoRepresentative) representativeNeeded[representative] = true;
-        }
+        markRepresentatives();
         flushTableKeys([&](std::uint32_t element) { return representatives.empty() || representatives[element] == NoRepresentative; });
-        std::unordered_map<std::uint32_t, GuestTextureResource> representativeSources;
         std::vector<std::uint32_t> substitutes;
         std::vector<std::uint32_t> order;
         if (!partners.empty()) {
@@ -7363,6 +7407,12 @@ void ShaderResources::resolveImageTables() {
             candidate.partner = true;
             candidate.representative = partners[element];
             return candidate;
+        };
+        const auto recordRejected = [&](std::uint32_t element, const std::string& message) {
+            if (!reusable) return;
+            if (isCandidate(element)) record(element) = candidateEntry(element);
+            else if (needsSource(element)) record(element).live = true;
+            else record(element) = ReusedTableElement{{}, {}, {}, 0, false, true, message};
         };
         for (std::uint32_t position = 0; position < binding.count; ++position) {
             const auto element = order.empty() ? position : order[position];
@@ -7411,7 +7461,7 @@ void ShaderResources::resolveImageTables() {
             }
             if (!decoded.rejected.empty()) {
                 table.map[faults + element] = rejectTableElement(table, words, decoded.rejected);
-                if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, decoded.rejected};
+                recordRejected(element, decoded.rejected);
                 continue;
             }
             const auto& resource = decoded.resource;
@@ -7468,7 +7518,7 @@ void ShaderResources::resolveImageTables() {
                 texture = lookupSampled(element, sampled);
             } catch (const std::runtime_error& error) {
                 table.map[faults + element] = rejectTableElement(table, words, error.what());
-                if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, error.what()};
+                recordRejected(element, error.what());
                 continue;
             }
             if (reusable && isCandidate(element)) {
@@ -7480,31 +7530,15 @@ void ShaderResources::resolveImageTables() {
                     record(element) = ReusedTableElement{MakeTextureKey(context.device, sampled.words, sampled.components, sampled.depthCompare), texture, sampled.resource, sampled.guestBytes, firstLayer, false, {}};
                     fresh.queries.push_back({sampled.resource.baseAddress, static_cast<std::size_t>(sampled.guestBytes), looked->generation});
                     fresh.ranges.emplace_back(sampled.resource.baseAddress, sampled.resource.baseAddress + sampled.guestBytes);
+                    fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
                 } else {
                     record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
                 }
             }
-            if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
         }
         for (const auto element : substitutes) {
-            const auto representative = representatives[element];
-            const auto words = std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(representative) * 8u, 8u);
-            const auto index = table.elementTextures[representative];
-            const auto source = representativeSources.find(representative);
-            const auto message = index == std::numeric_limits<std::size_t>::max() || source == representativeSources.end() ? std::string("the dynamic-resolution variant this entry borrows from was rejected") : refusal(element, words, textures[index], source->second);
-            if (reusable) {
-                if (fresh.elements[representative].rejected || source == representativeSources.end()) reusable = false;
-                else fresh.elements[element].representativeResource = source->second;
-            }
-            if (!message.empty()) {
-                table.map[faults + element] = rejectTableElement(table, words, message);
-                counters.variantRejected.fetch_add(1, std::memory_order_relaxed);
-                continue;
-            }
-            table.elementTextures[element] = index;
-            item->imageAllocations[static_cast<std::size_t>(table.elementBase) + element] = index;
-            counters.variantSubstituted.fetch_add(1, std::memory_order_relaxed);
+            bindSubstitute(element, representatives[element]);
         }
         counters.tablesResolved.fetch_add(1, std::memory_order_relaxed);
         const bool anyKept = std::any_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) { return !element.live && !element.partner; });
@@ -7514,12 +7548,20 @@ void ShaderResources::resolveImageTables() {
                 fresh.device = context.device;
                 fresh.state = state;
                 fresh.pendingSerial = serial;
+                fresh.collectEpoch = buildEpoch;
+                fresh.collectSince = buildSince;
+                fresh.shareable &= !fresh.queries.empty() && std::none_of(fresh.elements.begin(), fresh.elements.end(), [](const ReusedTableElement& element) {
+                    return element.rejected || element.substitute || element.partner;
+                });
+                fresh.words = binding.guestDescriptor;
+                fresh.shapes = binding.imageShapes;
+                fresh.depthCompare = binding.imageDepthCompare;
                 fresh.imageSamplers = binding.imageSamplers;
                 fresh.samplers = std::move(samplerKey);
                 fresh.replayable = static_cast<std::uint64_t>(table.elementBase) + binding.count <= context.imageTableCapacity;
                 fresh.representatives = table.representatives;
                 fresh.order = std::move(order);
-                RememberTable(std::move(fresh), binding);
+                RememberTable(std::make_unique<ReusedTable>(std::move(fresh)));
             }
         }
     }
