@@ -74,6 +74,16 @@ public:
         if (slot.token != token) return std::nullopt;
         return slot;
     }
+    void Discard(FaultToken first, FaultToken last, std::uint64_t recorderId) noexcept {
+        if (first == 0) return;
+        std::lock_guard lock(mutex);
+        for (auto& entry : entries) {
+            if (entry.token != 0 && entry.recorderId == recorderId && entry.token - first <= last - first) {
+                claims[static_cast<std::size_t>(entry.token) % Capacity] = 0;
+                entry.token = 0;
+            }
+        }
+    }
     std::vector<FaultTokenEntry> Recorded() const noexcept {
         std::vector<FaultTokenEntry> found;
         try {
@@ -96,10 +106,11 @@ private:
     std::array<FaultTokenEntry, Capacity> entries{};
 };
 
-inline FaultToken ClaimBatchBeginToken(FaultTokenRing& ring, std::uint64_t submitSerial) noexcept {
+inline FaultToken ClaimBatchBeginToken(FaultTokenRing& ring, std::uint64_t submitSerial, std::uint64_t recorderId = 0) noexcept {
     const FaultToken token = ring.Claim();
     FaultTokenEntry entry;
     entry.submitSerial = submitSerial;
+    entry.recorderId = recorderId;
     constexpr char description[] = "batch begin";
     for (std::size_t i = 0; i < sizeof(description); ++i) entry.desc[i] = description[i];
     return ring.Publish(token, entry) ? token : 0;
@@ -112,39 +123,37 @@ public:
     StalledBatches& operator=(const StalledBatches&) = delete;
     void NoteTimeout(std::uint64_t waited, std::uint64_t firstUnfinished) noexcept {
         if (waited == 0) return;
-        std::uint64_t current = waitedSerial.load(std::memory_order_acquire);
-        while ((current == 0 || waited < current) && !waitedSerial.compare_exchange_weak(current, waited, std::memory_order_acq_rel)) {
-        }
-        NoteFirstUnfinished(firstUnfinished);
+        std::lock_guard lock(mutex);
+        Advance(firstUnfinished);
+        if (waited >= firstUnfinishedSerial && (waitedSerial == 0 || waited < waitedSerial)) waitedSerial = waited;
     }
     void NoteReached(std::uint64_t completed) noexcept {
-        NoteFirstUnfinished(completed + 1);
-    }
-    void NoteFinished(std::uint64_t finished) noexcept {
-        std::uint64_t current = waitedSerial.load(std::memory_order_relaxed);
-        while (current != 0 && current <= finished && !waitedSerial.compare_exchange_weak(current, 0, std::memory_order_acq_rel)) {
-        }
+        std::lock_guard lock(mutex);
+        Advance(completed + 1);
     }
     void NoteSubmitted(std::uint64_t serial) noexcept {
         submittedSerial.store(serial, std::memory_order_release);
     }
     std::uint64_t Waited() const noexcept {
-        return waitedSerial.load(std::memory_order_acquire);
+        std::lock_guard lock(mutex);
+        return waitedSerial;
     }
     std::uint64_t FirstUnfinished() const noexcept {
-        return firstUnfinishedSerial.load(std::memory_order_acquire);
+        std::lock_guard lock(mutex);
+        return firstUnfinishedSerial;
     }
     std::uint64_t Submitted() const noexcept {
         return submittedSerial.load(std::memory_order_acquire);
     }
 private:
-    void NoteFirstUnfinished(std::uint64_t serial) noexcept {
-        std::uint64_t current = firstUnfinishedSerial.load(std::memory_order_relaxed);
-        while (serial > current && !firstUnfinishedSerial.compare_exchange_weak(current, serial, std::memory_order_acq_rel)) {
-        }
+    void Advance(std::uint64_t serial) noexcept {
+        if (serial <= firstUnfinishedSerial) return;
+        firstUnfinishedSerial = serial;
+        if (waitedSerial < serial) waitedSerial = 0;
     }
-    std::atomic<std::uint64_t> waitedSerial{0};
-    std::atomic<std::uint64_t> firstUnfinishedSerial{0};
+    mutable std::mutex mutex;
+    std::uint64_t waitedSerial = 0;
+    std::uint64_t firstUnfinishedSerial = 0;
     std::atomic<std::uint64_t> submittedSerial{0};
 };
 

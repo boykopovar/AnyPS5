@@ -2329,7 +2329,7 @@ void Recorder::ensureOpen() {
             if (open->queue == 0) {
                 WriteCheckpointSerial(context, open->commands, open->predictedSerial, open->queue);
                 if (BatchBeginTokensEnabled()) {
-                    const AgcDriver::FaultToken beginToken = AgcDriver::ClaimBatchBeginToken(AgcDriver::FaultTokenRing::Instance(), open->predictedSerial);
+                    const AgcDriver::FaultToken beginToken = AgcDriver::ClaimBatchBeginToken(AgcDriver::FaultTokenRing::Instance(), open->predictedSerial, id);
                     NoteFaultToken(beginToken);
                     WriteCheckpointMarker(context, open->commands, beginToken, open->queue);
                     WriteNvCheckpointToken(context, open->commands, beginToken, open->queue);
@@ -5186,7 +5186,7 @@ VkResult WaitTimeline(VkDevice device, VkSemaphore timeline, PFN_vkWaitSemaphore
         std::fprintf(stderr, "[gpu] recorded batch %llu still running on the GPU after %d s (timeline wait)\n", static_cast<unsigned long long>(serial), waited);
         result = waitSemaphores(device, &wait, 5'000'000'000ull);
     }
-    if (result == VK_SUCCESS) faultBatchProgress.NoteFinished(serial);
+    if (result == VK_SUCCESS) faultBatchProgress.NoteReached(serial);
     return result;
 }
 
@@ -5217,6 +5217,7 @@ bool Recorder::WaitSerialFor(std::uint64_t serial, std::uint64_t timeoutNanos) {
     const auto result = context.Function<PFN_vkWaitSemaphoresKHR>("vkWaitSemaphoresKHR")(context.device, &wait, timeoutNanos);
     if (result == VK_TIMEOUT) return false;
     Check(result, "vkWaitSemaphoresKHR submission progress");
+    faultBatchProgress.NoteReached(serial);
     return true;
 }
 
@@ -5695,7 +5696,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
             faultBatchProgress.NoteTimeout(batch->serial, 0);
             result = waitFences(context.device, 1, &batch->fence, VK_TRUE, 5'000'000'000ull);
         }
-        if (result == VK_SUCCESS && !fenceless) faultBatchProgress.NoteFinished(batch->serial);
+        if (result == VK_SUCCESS && !fenceless) faultBatchProgress.NoteReached(batch->serial);
         if (result != VK_SUCCESS && result != VK_ERROR_DEVICE_LOST) {
             const auto idle = context.Function<PFN_vkDeviceWaitIdle>("vkDeviceWaitIdle")(context.device);
             Check(idle, "vkDeviceWaitIdle after recorder fence failure");
@@ -5810,6 +5811,7 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
+    AgcDriver::FaultTokenRing::Instance().Discard(batch->firstToken, batch->lastToken, id);
     std::erase_if(pendingSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     std::erase_if(batch->foldedSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {

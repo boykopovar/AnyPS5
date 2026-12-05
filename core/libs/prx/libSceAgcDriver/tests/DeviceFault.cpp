@@ -895,14 +895,32 @@ void StalledBatchLifecycle() {
     stalled.NoteTimeout(12, 9);
     stalled.NoteTimeout(10, 8);
     Require(stalled.Waited() == 10 && stalled.FirstUnfinished() == 9, "two timed-out waits do not keep the lowest wait and the newest first unfinished serial");
-    stalled.NoteFinished(9);
+    stalled.NoteReached(9);
     Require(stalled.Waited() == 10, "an earlier batch finishing cleared the stall");
-    stalled.NoteFinished(12);
-    Require(stalled.Waited() == 0 && stalled.FirstUnfinished() == 9, "a later batch finishing did not clear the wait, or dropped the counter sample");
+    stalled.NoteReached(12);
+    Require(stalled.Waited() == 0 && stalled.FirstUnfinished() == 13, "a completed wait did not advance past its batch");
+    stalled.NoteTimeout(12, 9);
+    Require(stalled.Waited() == 0, "a delayed timeout restored a cleared wait");
+    stalled.NoteTimeout(14, 14);
+    Require(stalled.Waited() == 14, "a timeout for an unfinished batch was discarded");
     stalled.NoteReached(13);
     Require(stalled.FirstUnfinished() == 14, "a reached serial did not advance the first unfinished batch");
     stalled.NoteTimeout(0, 20);
-    Require(stalled.Waited() == 0 && stalled.FirstUnfinished() == 14, "a wait for serial 0 was recorded as a stall");
+    Require(stalled.Waited() == 14 && stalled.FirstUnfinished() == 14, "a wait for serial 0 changed the active stall");
+}
+
+void LastWorkDiscardedBatch() {
+    const auto ring = std::make_unique<AgcDriver::FaultTokenRing>();
+    AgcDriver::StalledBatches stalled;
+    const auto first = AgcDriver::ClaimBatchBeginToken(*ring, 4, 1);
+    const auto other = ClaimWork(*ring, 4, 0, 0x3000, AgcDriver::FaultStage::compute, "other recorder", 0, 2);
+    const auto last = ClaimWork(*ring, 4, 0, 0x4000, AgcDriver::FaultStage::compute, "discarded dispatch", 0, 1);
+    ring->Discard(first, last, 1);
+    Require(!ring->Find(first) && !ring->Find(last) && ring->Find(other), "discard did not remove precisely the abandoned batch");
+    ClaimWork(*ring, 4, 0, 0x5000, AgcDriver::FaultStage::compute, "replacement dispatch", 0, 1);
+    stalled.NoteSubmitted(4);
+    const auto lines = AgcDriver::DeviceFaultLastWorkLines(*ring, stalled, 1);
+    Require(lines.size() == 2 && lines.back().find("replacement dispatch") != std::string::npos, "reused batch serial reported discarded work");
 }
 
 void LastWorkFirstBatchPending() {
@@ -983,6 +1001,7 @@ int main() {
         LastWorkBoundsQueues();
         LastWorkAfterRingWrap();
         StalledBatchLifecycle();
+        LastWorkDiscardedBatch();
         LastWorkFirstBatchPending();
         LastWorkLossBeforeTimeout();
         LastWorkFullBatchBound();
