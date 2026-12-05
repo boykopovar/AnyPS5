@@ -30,6 +30,8 @@ std::atomic<unsigned> resolvedUnderLock{0};
 std::atomic<bool> lateMapped{false};
 std::atomic<bool> lateTrapped{false};
 std::atomic<bool> lateFailed{false};
+std::atomic<bool> lateBlocked{false};
+HANDLE lateStarted = nullptr;
 HANDLE lateDone = nullptr;
 
 void Require(bool condition, const char* message) {
@@ -59,6 +61,7 @@ void Store(std::uintptr_t begin, std::uintptr_t end) {
 }
 
 void MapLate() {
+    SetEvent(lateStarted);
     try {
         lateView = Map(physical + static_cast<std::int64_t>(Block), Block);
         std::memset(lateView, Fresh, Block);
@@ -73,7 +76,8 @@ void MapLate() {
 void StoreWhileMapping(std::uintptr_t begin, std::uintptr_t end) {
     if (!lateMapper.joinable()) {
         lateMapper = std::thread(&MapLate);
-        WaitForSingleObject(lateDone, 1000);
+        Require(WaitForSingleObject(lateStarted, 5000) == WAIT_OBJECT_0, "the second thread did not start");
+        lateBlocked.store(WaitForSingleObject(lateDone, 200) == WAIT_TIMEOUT);
     }
     Store(begin, end);
 }
@@ -90,6 +94,8 @@ void CheckAlias() {
 }
 
 void CheckConcurrent() {
+    lateStarted = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    Require(lateStarted != nullptr, "cannot create the mapper start event");
     lateDone = CreateEventW(nullptr, TRUE, FALSE, nullptr);
     Require(lateDone != nullptr, "cannot create the mapper event");
     Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&StoreWhileMapping), "cannot set the read trap resolver");
@@ -99,6 +105,7 @@ void CheckConcurrent() {
     const auto* both = Map(physical, 2 * Block);
     Require(lateMapper.joinable(), "mapping direct memory again did not store the trap on its first mapping");
     lateMapper.join();
+    Require(lateBlocked.load(), "a mapping of overlapping direct memory completed while a trap on it was being stored");
     Require(lateMapped.load() && !lateFailed.load(), "the second thread could not map direct memory");
     Require(resolvedUnderLock.load() == 0, "a mapping made during a trap resolution ran the resolver under the direct memory lock");
     Require(!lateTrapped.load() || resolved.load() == 2, "a trap on a mapping made during a trap resolution was not stored");
