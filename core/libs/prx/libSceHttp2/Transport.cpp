@@ -392,6 +392,8 @@ struct Request::State {
     int streamFailure = 0;
     bool started = false;
     bool callbackActive = false;
+    bool inParser = false;
+    bool closeSession = false;
     std::unique_lock<std::mutex>* callbackLock = nullptr;
     bool ready = false;
     bool ended = false;
@@ -453,7 +455,10 @@ struct Request::State {
 
     void Close() {
         callbackLock = nullptr;
-        if (session) nghttp2_session_del(std::exchange(session, nullptr));
+        if (session) {
+            if (inParser) closeSession = true;
+            else nghttp2_session_del(std::exchange(session, nullptr));
+        }
         if (ssl >= 0) sceSslDeleteConnection(std::exchange(ssl, -1));
         if (socket >= 0) sceNetSocketClose(std::exchange(socket, -1));
         socketOwner.reset();
@@ -526,7 +531,7 @@ struct Request::State {
             const int decision = InvokeCallback(*callbackLock, [&] {
                 return callback(id, address.c_str(), stored->c_str(), settings.cookieSendArgument);
             });
-            if (decision != 0) return std::nullopt;
+            if (decision != 0 || !Http2HasCookieBox(settings.cookieBox)) return std::nullopt;
         }
         return stored;
     }
@@ -1160,6 +1165,17 @@ struct Request::State {
         {
             const int size = RawRead(buffer.data(), buffer.size(), deadline);
             if (size == 0) Raise(ready ? ConnectionReset : ConnectionEnded, "sceHttp2: HTTP/2 connection ended");
+            struct ParserGuard {
+                State& state;
+                explicit ParserGuard(State& state) : state(state) { state.inParser = true; }
+                ~ParserGuard() {
+                    state.inParser = false;
+                    if (state.closeSession && state.session) {
+                        nghttp2_session_del(std::exchange(state.session, nullptr));
+                        state.closeSession = false;
+                    }
+                }
+            } parserGuard(*this);
             const auto consumed = nghttp2_session_mem_recv2(session, buffer.data(), static_cast<std::size_t>(size));
             if (callbackFailure) std::rethrow_exception(callbackFailure);
             CheckNg(static_cast<int>(consumed));
