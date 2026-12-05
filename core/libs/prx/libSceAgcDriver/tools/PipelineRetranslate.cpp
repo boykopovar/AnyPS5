@@ -352,7 +352,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             std::fprintf(stderr, "[pipeline-retranslate] compute input uncovered: %s\n", translated ? translated->refusal.c_str() : "its request is missing");
             continue;
         }
-        if (input.output != translated->input->output) {
+        if (translated->input->stage != ShaderStage::Compute || input.output != translated->input->output) {
             ++report.uncovered;
             std::fputs("[pipeline-retranslate] compute input uncovered: the recorded output differs from its request\n", stderr);
             continue;

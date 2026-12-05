@@ -1230,12 +1230,18 @@ if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIS
         "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
         "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
         "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
-        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslateCompute.cmake")
-    set_tests_properties(agc_driver_pipeline_retranslate_compute PROPERTIES TIMEOUT 30
-        SKIP_REGULAR_EXPRESSION "compute retranslation fixture requires Vulkan"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
+    add_test(NAME agc_driver_pipeline_retranslate_graphics COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+        -DKIND=graphics
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
+    set_tests_properties(agc_driver_pipeline_retranslate_compute agc_driver_pipeline_retranslate_graphics PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "pipeline retranslation fixture requires Vulkan"
         FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     if(WIN32)
-        set_tests_properties(agc_driver_pipeline_retranslate_compute PROPERTIES
+        set_tests_properties(agc_driver_pipeline_retranslate_compute agc_driver_pipeline_retranslate_graphics PROPERTIES
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

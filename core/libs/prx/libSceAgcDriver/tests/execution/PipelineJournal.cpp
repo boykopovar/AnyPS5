@@ -1097,8 +1097,10 @@ int main(int argc, char** argv) {
     try {
         const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
         const bool computeInput = recoverInputHeader || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input");
+        const bool graphicsInput = argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--graphics-input";
         const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
-        const bool externalDirectory = (computeInput && argc == 3) || verifyRetranslation;
+        const bool verifyGraphics = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-graphics";
+        const bool externalDirectory = argc == 3 && (computeInput || graphicsInput || verifyRetranslation || verifyGraphics);
         const auto directory = externalDirectory ? std::filesystem::path(argv[2]) :
             std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
@@ -1108,7 +1110,6 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_VERIFY_SET_LAYOUTS", "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
-        const bool graphicsInput = argc == 2 && std::string_view(argv[1]) == "--graphics-input";
         const bool graphicsAdmission = argc == 2 && std::string_view(argv[1]) == "--graphics-input-admission";
         if (computeInput || graphicsInput || graphicsAdmission) {
             SetEnvironment("APS5_PIPELINE_INPUTS", "1");
@@ -1183,6 +1184,7 @@ int main(int argc, char** argv) {
                     Require(request != contents.requests.end() && request->stage == stage.stage && request->output == stage.output && stage.output == recipe.stages[index].identity,
                             "the graphics recipe lost its recorded stage input identity");
                 }
+                if (externalDirectory) return 0;
                 const auto journal = PipelineJournalPath();
                 const auto inputs = PipelineInputsPath();
                 const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputs, journal}); };
@@ -1251,6 +1253,25 @@ int main(int argc, char** argv) {
                     device->WaitIdle();
                     FlushPipelineJournal();
                 }
+                return 0;
+            }
+            if (verifyGraphics) {
+                using namespace AgcDriver::Graphics;
+                device->WaitForPipelineJournalReplay();
+                const auto replayed = Snapshot();
+                Require(replayed.journal.loadedRecipes == 1 && replayed.journal.replayedGraphics == 1 &&
+                        replayed.journal.replayFailed == 0 && replayed.journal.replayRejected == 0,
+                        "the boot device did not replay the retranslated graphics pipeline");
+                const auto checked = AgcDriver::Tools::CheckPipelineInputs({PipelineInputsPath(), PipelineJournalPath()});
+                Require(checked.readable && checked.graphics == 1 && checked.graphicsMatched == 1,
+                        "the rebuilt graphics input store does not match the target journal");
+                Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
+                const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
+                Draw(*device, DecodeTarget(target), Program(red), false, true);
+                ExpectTexel(*device, target, 0x801f, "the first draw after graphics retranslation");
+                const auto drawn = Snapshot();
+                Require(drawn.store.hits == replayed.store.hits + 1 && drawn.store.misses == replayed.store.misses,
+                        "the first draw did not reuse the retranslated pipeline");
                 return 0;
             }
             if (verifyRetranslation) {
