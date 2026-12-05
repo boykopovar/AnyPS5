@@ -18,6 +18,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -46,9 +47,12 @@ public:
     void FrameBoundary();
     void RewindTailFlips(std::uint64_t flips);
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
+    static void SetBeforeSnapshotValidationForTest(std::function<void()> action, std::function<void()> before = {});
+    static void SetSnapshotReadForTest(std::function<void(std::uint64_t, std::span<std::byte>)> action);
 
 private:
     enum class State { Waiting, Recording, Done };
+    enum class StartRefusal { None, Accepting, NotIdle, TitleWait, NotSettled, NotResumable, ChangedDuringSnapshot };
 
     struct Range {
         std::uint64_t address = 0;
@@ -74,11 +78,13 @@ private:
     static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages);
     void emitShaderDelta(std::span<const Shader* const> shaders);
     void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {});
-    void frameBoundaryLocked();
+    void refuseStart(StartRefusal kind, const std::string& reason);
+    std::pair<std::uint64_t, std::uint64_t> progress() const;
+    bool frameBoundaryLocked(bool mayStart = true);
     bool triggered();
     void start();
     void finish();
-    void snapshot(const Range& range);
+    void snapshot(const Range& range, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect);
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();
     bool abandonIfDiskLow();
@@ -93,6 +99,7 @@ private:
     std::uint64_t atBoundary = 0;
     std::uint64_t frames = DefaultFrames;
     bool beforeFirstSubmit = false;
+    std::chrono::milliseconds busyStart{0};
     std::mutex mutex;
     State state = State::Waiting;
     std::unique_ptr<FrameCaptureWriter> writer;
@@ -115,8 +122,14 @@ private:
     std::uint64_t snapshotBytes = 0;
     std::uint64_t recordedCalls = 0;
     std::uint64_t startAttempts = 0;
+    StartRefusal reportedRefusal = StartRefusal::None;
+    std::vector<std::uint64_t> finishedBeforeStart;
+    std::uint64_t inFlightAtStart = 0;
     std::atomic<std::uint64_t> unrecordedAccepts{0};
     inline static std::function<bool()> startIdleWaitForTest;
+    inline static std::function<void()> beforeSnapshotValidationForTest;
+    inline static std::function<void()> beforeSnapshotForTest;
+    inline static std::function<void(std::uint64_t, std::span<std::byte>)> snapshotReadForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t allocationsGeneration = 0;
