@@ -6,7 +6,7 @@
 
 ## change [sceSrcUtilityFinalize, sceSrcUtilityFlush, sceSrcUtilityGetDelaySamples, sceSrcUtilityInitialize, sceSrcUtilityInitializeEx and sceSrcUtilityResample]
 
-- [sceSrcUtilityGetDelaySamples](../../../core/libs/prx/libSceSrcUtl/Export.cpp) (libSceSrcUtl) - throws through `NotImplemented_nid_no_patch` after validating the initialized handle and output pointer; left unimplemented to avoid overlapping with open PR #22326.
+- [sceSrcUtilityGetDelaySamples](../../../core/libs/prx/libSceSrcUtl/Export.cpp) (libSceSrcUtl) - `int (int inputRate, int outputRate)` returns the delay in samples from firmware 13.42's 44-entry table ([reading](https://github.com/boykopovar/AnyPS5/issues/21839#issuecomment-6939058941), disassembly only, not run on a console): `0x815D0004` for an input rate not in it, then `0x815D0005` for an output rate not listed with that input rate. A PS4 process gets the table value. Otherwise a failing `sceKernelGetProsperoCompiledSdkVersion` returns its error, and a title built with SDK 5.00 or later gets the module's six overrides (22050 to 96000 160, 22050 to 192000 324, 24000 to 44100 60, 44100 to 192000 160, 176400 to 44100 22, 192000 to 48000 22). The delay is the firmware's, not that of the `libswresample` filter AnyPS5 runs.
 
 ## change [sceSrcUtilityCreateEx, sceSrcUtilityDeleteEx and sceSrcUtilityTerminateEx]
 
