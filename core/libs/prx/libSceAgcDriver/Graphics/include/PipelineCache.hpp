@@ -3,6 +3,7 @@
 
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -34,8 +35,11 @@ public:
     static std::uint64_t MappedSaves();
     static std::uint64_t MappedSaveWindows();
     static std::uint64_t PostponedSaves();
+    static std::uint64_t BusySkippedSaves();
+    static std::uint64_t AlongsideSaves();
     static bool AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow);
     static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
+    static std::uint64_t SaveBusySeconds(std::uint32_t vendorID, const char* text);
 
     friend struct PipelineCacheTestAccess;
 
@@ -72,6 +76,8 @@ private:
     std::size_t settledBytes = 0;
     std::optional<FileHeader> settledFile;
     std::uint64_t putOffInARow = 0;
+    std::optional<std::chrono::steady_clock::time_point> busySince;
+    std::uint64_t busyPutOff = 0;
     std::mutex mutex;
     std::condition_variable wake;
     bool stopping = false;
