@@ -118,13 +118,18 @@ public:
     }
 
     ~GuestBlock() {
-        GuestAllocations::Mutation().Remove(block);
+        if (registeredWithGuest) Detach();
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(block, BlockBytes);
         GuestArena::GuestArenaRelease_nid_postfix(block, BlockBytes);
 #else
         munmap(block, BlockBytes);
-        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
+#endif
+    }
+
+    void KeepUnavailable() {
+        Detach();
+#ifndef _WIN32
+        Require(mprotect(block, BlockBytes, PROT_NONE) == 0, "image table reuse: cannot protect the discarded guest block");
 #endif
     }
 
@@ -132,7 +137,18 @@ public:
     float* Texels(std::uint32_t texture) const { return reinterpret_cast<float*>(block + TexturesOffset + static_cast<std::size_t>(texture) * TextureBytes); }
 
 private:
+    void Detach() {
+        GuestAllocations::Mutation().Remove(block);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(block, BlockBytes);
+#else
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
+#endif
+        registeredWithGuest = false;
+    }
+
     std::uint8_t* block = nullptr;
+    bool registeredWithGuest = true;
 };
 
 void SetRecord(const GuestBlock& block, std::uint32_t record, std::uint32_t texture, const GuestBlock* texels = nullptr) {
@@ -727,14 +743,12 @@ bool RunRejectedVariant(AgcDriver::VulkanDevice& device, const GuestBlock& block
     if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
     constexpr std::uint32_t Representative = 40;
     constexpr std::uint32_t Variant = 41;
-    std::uint64_t released = 0;
-    {
-        GuestBlock written(UnimportableBytes);
-        released = AddressOf(written.Texels(0));
-        Store(device, written, 0);
-        AgcDriver::Graphics::StorageTexture::FlushPending(released, TextureBytes, nullptr, "test");
-        device.WaitIdle();
-    }
+    GuestBlock written(UnimportableBytes);
+    const auto released = AddressOf(written.Texels(0));
+    Store(device, written, 0);
+    AgcDriver::Graphics::StorageTexture::FlushPending(released, TextureBytes, nullptr, "test");
+    device.WaitIdle();
+    written.KeepUnavailable();
 
     static_cast<void>(CompileTable(device, block));
     const auto full = Image(reinterpret_cast<const void*>(released));
