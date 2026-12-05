@@ -63,15 +63,43 @@ int main() try {
     Require(contents.skipped.contains("duplicate: record held twice"), "the reader did not reject a duplicate record");
     const auto rejectedVersion = contents.skipped.find("incompatible: record version " + std::to_string(unsupportedVersion) +
         " above this build's " + std::to_string(PipelineInputsRecordVersion));
-    Require(rejectedVersion != contents.skipped.end() && rejectedVersion->second == 1, "the reader did not reject the unsupported record version");
+    Require(contents.recordErrors && rejectedVersion != contents.skipped.end() && rejectedVersion->second == 1,
+            "the reader did not reject the unsupported record version");
     Require(contents.compute.size() == 2 && contents.compute.front().id == compute.id && contents.compute.front().pushConstants &&
             contents.compute.back().id == compute.id && !contents.compute.back().pushConstants, "one push-constant mode was removed as a duplicate");
     Require(contents.requests.size() == 2 && contents.requests.back().id == request.id &&
             contents.requests.back().sourceVersion == laterRequest.sourceVersion, "one source version was removed as a duplicate");
+    unsigned streamedRequests = 0;
+    const auto streamed = ReadPipelineInputs(file, [&](const PipelineInputRequest& entry) {
+        Require(entry.id == request.id && entry.request == request.request, "streamed input did not preserve the request");
+        ++streamedRequests;
+    });
+    Require(streamedRequests == 2 && streamed.requests.empty() && streamed.validBytes == contents.validBytes,
+            "streaming the requests changed the valid prefix or retained the decoded body");
     const auto& decoded = contents.requests.front();
     Require(decoded.id == request.id && decoded.request == request.request && decoded.switches == request.switches &&
             decoded.target == request.target && decoded.context == request.context && decoded.imageViews == request.imageViews,
             "request metadata changed during encoding");
+    const auto corrupted = root / "corrupted-inputs";
+    const auto header = EncodePipelineInputsHeader();
+    const auto invalid = [&] {
+        auto bytes = EncodePipelineInputCompute(compute);
+        bytes[2 * sizeof(std::uint32_t) + sizeof(std::uint64_t)] ^= std::byte{1};
+        return bytes;
+    }();
+    const auto intact = EncodePipelineInputCompute(withoutPushConstants);
+    {
+        std::ofstream out(corrupted, std::ios::binary);
+        for (const auto* bytes : {&header, &invalid, &intact}) {
+            out.write(reinterpret_cast<const char*>(bytes->data()), static_cast<std::streamsize>(bytes->size()));
+        }
+        out.close();
+        Require(static_cast<bool>(out), "could not write the checksum fixture");
+    }
+    const auto checked = ReadPipelineInputs(corrupted);
+    Require(checked.headerValid && checked.validBytes == header.size() && checked.recordErrors &&
+            checked.skipped.contains("unreadable: record checksum mismatch") &&
+            !checked.skipped.contains("unreadable: torn tail"), "the reader treated a corrupt complete record as a repairable tail");
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());

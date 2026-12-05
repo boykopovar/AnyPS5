@@ -24,6 +24,7 @@ struct FileHeader {
     std::uint32_t reserved1;
 };
 static_assert(sizeof(FileHeader) == 16 && std::is_trivially_copyable_v<FileHeader>);
+constexpr FileHeader CurrentHeader{PipelineInputsMagic, PipelineInputsFormat, 0u, 0u};
 
 struct RecordHeader {
     std::uint32_t kind;
@@ -257,6 +258,8 @@ struct ScannedRecord {
 struct Scan {
     bool present = false;
     bool headerValid = false;
+    bool repairableHeader = false;
+    bool checksumMismatch = false;
     std::uint32_t format = 0;
     std::uint64_t size = 0;
     std::uint64_t validBytes = 0;
@@ -282,7 +285,14 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
     if (!in) throw std::runtime_error("cannot open " + path.string());
     FileHeader header{};
     in.read(reinterpret_cast<char*>(&header), sizeof(header));
-    if (in.gcount() != sizeof(header)) return scan;
+    const auto headerBytes = static_cast<std::uint64_t>(in.gcount());
+    if (in.bad() || headerBytes != std::min<std::uint64_t>(scan.size, sizeof(header))) {
+        throw std::runtime_error("cannot read the pipeline input store header");
+    }
+    if (headerBytes < sizeof(header)) {
+        scan.repairableHeader = std::memcmp(&header, &CurrentHeader, static_cast<std::size_t>(headerBytes)) == 0;
+        return scan;
+    }
     scan.format = header.format;
     scan.headerValid = header.magic == PipelineInputsMagic && header.format == PipelineInputsFormat;
     if (!scan.headerValid) return scan;
@@ -295,7 +305,7 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         in.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
         RecordHeader record{};
         in.read(reinterpret_cast<char*>(&record), sizeof(record));
-        if (in.gcount() != sizeof(record)) break;
+        if (in.gcount() != sizeof(record)) throw std::runtime_error("cannot read a pipeline input record header");
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (record.payloadBytes > scan.size - payloadOffset ||
             record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -306,7 +316,11 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         if (end > scan.size) break;
         payload.resize(static_cast<std::size_t>(record.payloadBytes));
         in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-        if (in.gcount() != static_cast<std::streamsize>(payload.size()) || ShaderRecompiler::HashBytes(payload) != record.payloadHash) break;
+        if (in.gcount() != static_cast<std::streamsize>(payload.size())) throw std::runtime_error("cannot read a pipeline input record");
+        if (ShaderRecompiler::HashBytes(payload) != record.payloadHash) {
+            scan.checksumMismatch = true;
+            break;
+        }
         visit({cursor, record, payload});
         cursor = end;
         scan.validBytes = cursor;
@@ -408,7 +422,7 @@ PipelineInputId ComputePipelineInputId(const PipelineInputId& request) {
 
 std::vector<std::byte> EncodePipelineInputsHeader() {
     Bytes bytes;
-    bytes.Raw(FileHeader{PipelineInputsMagic, PipelineInputsFormat, 0u, 0u});
+    bytes.Raw(CurrentHeader);
     return std::move(bytes.out);
 }
 
@@ -454,43 +468,49 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
     return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
-PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
+PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
+    const std::function<void(const PipelineInputRequest&)>& visitRequest) {
     PipelineInputsContents contents;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
     std::size_t retainedRequestBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
+    const auto badRecord = [&](const std::string& reason) {
+        contents.recordErrors = true;
+        skipped(reason);
+    };
     Scan scan;
     try {
         scan = scanFile(path, 0, [&](const ScannedRecord& record) {
             ++contents.records;
-            if (const auto problem = recordProblem(record.header); !problem.empty()) return skipped(problem);
+            if (const auto problem = recordProblem(record.header); !problem.empty()) return badRecord(problem);
             const auto kind = static_cast<PipelineInputKind>(record.header.kind);
             Fields fields;
-            if (const auto problem = parseFields(record.payload, kind, fields); !problem.empty()) return skipped(problem);
+            if (const auto problem = parseFields(record.payload, kind, fields); !problem.empty()) return badRecord(problem);
             PipelineInputId id{};
-            if (!readId(at(fields, PipelineInputField::Id), id)) return skipped("unreadable: malformed id");
+            if (!readId(at(fields, PipelineInputField::Id), id)) return badRecord("unreadable: malformed id");
             if (kind == PipelineInputKind::Request) {
                 PipelineInputRequest request;
                 request.id = id;
                 std::uint32_t stage = 0;
                 if (!readRaw(at(fields, PipelineInputField::Stage), stage) ||
-                    stage > static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh)) return skipped("unreadable: malformed stage");
+                    stage > static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh)) return badRecord("unreadable: malformed stage");
                 request.stage = static_cast<ShaderRecompiler::ShaderStage>(stage);
-                if (!decodeSwitches(at(fields, PipelineInputField::Switches), request.switches)) return skipped("unreadable: malformed switches");
-                if (!decodeNamed(at(fields, PipelineInputField::Target), request.target)) return skipped("unreadable: malformed target");
-                if (!decodeNamed(at(fields, PipelineInputField::Context), request.context)) return skipped("unreadable: malformed context");
-                if (!decodeImageViews(at(fields, PipelineInputField::ImageViews), request.imageViews)) return skipped("unreadable: malformed image views");
-                if (!expandRequest(at(fields, PipelineInputField::Request), request.request)) return skipped("unreadable: request does not decompress");
-                if (!readIdentity(at(fields, PipelineInputField::Output), request.output)) return skipped("unreadable: malformed output");
+                if (!decodeSwitches(at(fields, PipelineInputField::Switches), request.switches)) return badRecord("unreadable: malformed switches");
+                if (!decodeNamed(at(fields, PipelineInputField::Target), request.target)) return badRecord("unreadable: malformed target");
+                if (!decodeNamed(at(fields, PipelineInputField::Context), request.context)) return badRecord("unreadable: malformed context");
+                if (!decodeImageViews(at(fields, PipelineInputField::ImageViews), request.imageViews)) return badRecord("unreadable: malformed image views");
+                if (!expandRequest(at(fields, PipelineInputField::Request), request.request)) return badRecord("unreadable: request does not decompress");
+                if (!readIdentity(at(fields, PipelineInputField::Output), request.output)) return badRecord("unreadable: malformed output");
                 Cursor build(at(fields, PipelineInputField::Build));
                 request.buildSourceVersion = build.Raw<std::uint64_t>();
                 request.sourceVersion = build.Raw<std::uint64_t>();
-                if (!build.Done()) return skipped("unreadable: malformed build");
-                if (PipelineRequestInputId(request) != id) return skipped("unreadable: input id mismatch");
+                if (!build.Done()) return badRecord("unreadable: malformed build");
+                if (PipelineRequestInputId(request) != id) return badRecord("unreadable: input id mismatch");
                 if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
+                if (visitRequest) return visitRequest(request);
                 if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
-                    return skipped("unreadable: decoded pipeline input requests exceed 512 MiB");
+                    return badRecord("unreadable: decoded pipeline input requests exceed 512 MiB");
                 }
                 retainedRequestBytes += request.request.size();
                 contents.requests.push_back(std::move(request));
@@ -498,11 +518,11 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
                 PipelineInputCompute compute;
                 compute.id = id;
                 std::uint8_t pushConstants = 0;
-                if (!readId(at(fields, PipelineInputField::RequestId), compute.request)) return skipped("unreadable: malformed request id");
-                if (!readRaw(at(fields, PipelineInputField::PushConstants), pushConstants) || pushConstants > 1u) return skipped("unreadable: malformed push constants");
+                if (!readId(at(fields, PipelineInputField::RequestId), compute.request)) return badRecord("unreadable: malformed request id");
+                if (!readRaw(at(fields, PipelineInputField::PushConstants), pushConstants) || pushConstants > 1u) return badRecord("unreadable: malformed push constants");
                 compute.pushConstants = pushConstants == 1u;
-                if (!readIdentity(at(fields, PipelineInputField::Output), compute.output)) return skipped("unreadable: malformed output");
-                if (ComputePipelineInputId(compute.request) != id) return skipped("unreadable: input id mismatch");
+                if (!readIdentity(at(fields, PipelineInputField::Output), compute.output)) return badRecord("unreadable: malformed output");
+                if (ComputePipelineInputId(compute.request) != id) return badRecord("unreadable: input id mismatch");
                 if (!seenCompute.emplace(id, compute.output, compute.pushConstants).second) return skipped("duplicate: record held twice");
                 contents.compute.push_back(compute);
             }
@@ -515,11 +535,13 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
     }
     contents.present = scan.present;
     contents.headerValid = scan.headerValid;
+    contents.repairableHeader = scan.repairableHeader;
     contents.format = scan.format;
     contents.validBytes = scan.validBytes;
     contents.bytes = scan.size;
     if (scan.present && !scan.headerValid) skipped(scan.size < sizeof(FileHeader) ? std::string("unreadable: file header missing") : "incompatible: file format " + std::to_string(scan.format) + ", this build reads " + std::to_string(PipelineInputsFormat));
-    if (scan.headerValid && scan.validBytes < scan.size) skipped("unreadable: torn tail");
+    if (scan.checksumMismatch) badRecord("unreadable: record checksum mismatch");
+    else if (scan.headerValid && scan.validBytes < scan.size) skipped("unreadable: torn tail");
     return contents;
 }
 
