@@ -211,7 +211,14 @@ std::uint64_t writeInputs(const PipelineInputRequest* request, const PipelineInp
     const bool addRequest = request && !index.requests.contains(requestKey);
     const bool addCompute = compute && !index.compute.contains(computeKey);
     const bool addGraphics = graphics && !index.graphics.contains(graphics->id);
-    if (!addRequest && !addCompute && !addGraphics) return observeInputStore(disk, false);
+    if (!addRequest && !addCompute && !addGraphics) {
+        if (index.size != index.validBytes) {
+            std::filesystem::resize_file(path, index.validBytes);
+            index.size = index.validBytes;
+            index.stamp = std::filesystem::last_write_time(path);
+        }
+        return observeInputStore({index.stamp, index.size}, false);
+    }
     if (addGraphics && std::ranges::any_of(graphics->stages, [&](const PipelineInputStage& stage) {
         return !stage.Generated() && !index.requests.contains({stage.request, stage.stage, ShaderRecompiler::ShaderDiskCache::SourceVersion()});
     })) {
