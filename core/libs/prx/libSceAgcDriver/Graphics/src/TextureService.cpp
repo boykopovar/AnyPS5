@@ -616,6 +616,14 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
         return;
     }
+    decltype(owners) stagedOwners;
+    if (fresh.owner != nullptr) stagedOwners.try_emplace(fresh.owner.get());
+    decltype(perUseKeys) stagedPerUse;
+    if (fresh.perUse) stagedPerUse.insert(key);
+    if (found->second.resolution.owner != nullptr)
+        Require(recorder.KeepWithOutstanding(found->second.resolution.owner), "could not retain an outstanding bindless image");
+    if (found->second.resolution.samplerOwner != nullptr)
+        Require(recorder.KeepWithOutstanding(found->second.resolution.samplerOwner), "could not retain an outstanding bindless sampler");
     const auto lastUsed = found->second.lastUsed;
     found->second.lastUsed = recorder.OpenSerial();
     if (!refusal.empty()) {
@@ -652,7 +660,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
     if (fresh.owner != nullptr) {
-        auto& owner = owners[fresh.owner.get()];
+        auto& owner = owners.insert(stagedOwners.extract(fresh.owner.get())).position->second;
         if (owner.references++ == 0u) {
             owner.bytes = fresh.bytes;
             pinnedBytes += fresh.bytes;
@@ -664,7 +672,7 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     found->second = Entry{value, std::move(fresh), lastUsed};
     ++surfaceEpoch;
     if (perUse) {
-        if (perUseKeys.insert(key).second) ++perUseEpoch;
+        if (perUseKeys.insert(stagedPerUse.extract(stagedPerUse.begin())).inserted) ++perUseEpoch;
     } else if (perUseKeys.erase(key) != 0u) {
         ++perUseEpoch;
     }
