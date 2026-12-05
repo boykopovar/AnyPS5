@@ -457,15 +457,15 @@ void HoldForHostStall(std::uint64_t deadline, bool cancellable) {
 }
 
 template <class TSleep>
-void SleepThroughHostStalls(std::uint64_t nanos, bool cancellable, TSleep sleep) {
+void SleepThroughHostStalls(std::uint64_t nanos, bool cancelHostStall, TSleep sleep) {
     if (nanos < HELD_SLEEP_NANOS || !HoldSleepsForHostStalls()) {
-        SleepGuestNanos(nanos, cancellable, sleep);
+        SleepGuestNanos(nanos, true, sleep);
         return;
     }
     const auto deadline = SleepDeadline(PausedRawMonotonicNanos(), nanos);
-    SleepGuestUntil(deadline, cancellable, sleep);
+    SleepGuestUntil(deadline, true, sleep);
     const int savedErrno = errno;
-    HoldForHostStall(deadline, cancellable);
+    HoldForHostStall(deadline, cancelHostStall);
     errno = savedErrno;
 }
 

@@ -8,6 +8,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
+#include <string_view>
 #include <thread>
 
 static void Require(bool value, std::source_location location = std::source_location::current()) {
@@ -40,6 +41,15 @@ static std::uint64_t MonotonicNanos() {
 
 static std::uint64_t ProcessElapsedNanos() {
     return ClockNanos(15);
+}
+
+static bool SameMonotonicTimeDomain() {
+#ifdef _WIN32
+    return true;
+#else
+    const char* scale = std::getenv("APS5_TIME_SCALE");
+    return scale == nullptr || std::strtod(scale, nullptr) == 1.0;
+#endif
 }
 
 static void PausedTimeIsNotCounted() {
@@ -107,7 +117,7 @@ static void ProcessElapsedClockFollowsThePause() {
     const auto resumed = ProcessElapsedNanos();
     const auto after = MonotonicNanos();
     Require(resumed > elapsed);
-    Require(before <= origin + resumed && origin + resumed <= after);
+    if (SameMonotonicTimeDomain()) Require(before <= origin + resumed && origin + resumed <= after);
 }
 
 static void SleepWithoutPauseTakesRealTime() {
@@ -130,6 +140,35 @@ static void ObserveSleep(bool woke) {
     }
     std::uint64_t expected = NotSleeping;
     sleepEntry.compare_exchange_strong(expected, GuestNanos());
+}
+
+static void* APS5_VABI CompleteSleepWorker(void*) {
+    sceKernelUsleep_nid_postfix(20000);
+    return nullptr;
+}
+
+static void CancelSleepBeforeClockResumes() {
+    sleepEntry.store(NotSleeping);
+    wokeAfterPause.store(false);
+    Pthread worker = nullptr;
+    KernelPauseGuestClock_nid_no_patch();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
+    Require(pthread_create_nid_postfix(&worker, nullptr, CompleteSleepWorker, nullptr) == 0);
+    const auto observeDeadline = Clock::now() + std::chrono::seconds(2);
+    while (!wokeAfterPause.load() && Clock::now() < observeDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    const bool waitingForResume = wokeAfterPause.load();
+    Require(pthread_cancel_nid_postfix(worker) == 0);
+    KernelTimespec deadline{};
+    Require(clock_gettime_nid_postfix(0, &deadline) == 0);
+    ++deadline.tv_sec;
+    void* result = nullptr;
+    const int joined = pthread_timedjoin_np_nid_postfix(worker, &result, &deadline);
+    KernelResumeGuestClock_nid_no_patch();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
+    if (joined != 0) Require(pthread_join_nid_postfix(worker, &result) == 0);
+    Require(waitingForResume && joined == 0 && result == reinterpret_cast<void*>(std::uintptr_t{1}));
 }
 
 template <class TSleep>
@@ -370,13 +409,14 @@ static void DisabledPauseKeepsRealTime() {
     Require(RealNanos(Clock::now() - libcxxStart) >= 20 * Millisecond);
 }
 
-int main() {
-#ifdef _WIN32
-    MonotonicClocksAgree();
-#else
-    if (std::getenv("APS5_TIME_SCALE") == nullptr) MonotonicClocksAgree();
-#endif
-    if (!KernelGuestClockPauseEnabled_nid_no_patch()) {
+int main(int argc, char** argv) {
+    Require(argc == 2);
+    const std::string_view expected = argv[1];
+    Require(expected == "enabled" || expected == "disabled");
+    const bool pauseEnabled = KernelGuestClockPauseEnabled_nid_no_patch();
+    Require(pauseEnabled == (expected == "enabled"));
+    if (SameMonotonicTimeDomain()) MonotonicClocksAgree();
+    if (!pauseEnabled) {
         DisabledPauseKeepsRealTime();
         return 0;
     }
@@ -384,6 +424,7 @@ int main() {
     ProcessElapsedClockFollowsThePause();
     ClockStaysMonotonicWhileToggled();
     SleepWithoutPauseTakesRealTime();
+    CancelSleepBeforeClockResumes();
     SleepSpanningPauseWaitsOutThePause();
     SleepStartedInNestedPauseWaitsForTheOuterResume();
     NanosleepSpanningPauseWaitsOutThePause();
