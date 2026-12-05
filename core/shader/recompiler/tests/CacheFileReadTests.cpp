@@ -1,4 +1,5 @@
 #include "ShaderCacheDirectory.hpp"
+#include <array>
 #include <iostream>
 #include <new>
 #include <stdexcept>
@@ -17,6 +18,33 @@ void operator delete[](void* memory) noexcept { ::operator delete(memory); }
 void operator delete[](void* memory, std::size_t) noexcept { ::operator delete(memory); }
 
 static void Require(bool ok, const char* message = "Cache file read failed") { if (!ok) throw std::runtime_error(message); }
+
+static void VerifyHashPairs() {
+    std::vector<std::byte> memory(131085 + 8);
+    for (std::size_t at = 0; at < memory.size(); ++at) memory[at] = static_cast<std::byte>((at * 131u + at / 13u + 7u) & 255u);
+    const std::array<std::array<std::uint64_t, 2>, 3> seeds{{{0, 0}, {~0ull, 1}, {0x5eed7e0d00000001ull, 0x5eed7e0d00000002ull}}};
+    const auto verify = [&](std::size_t offset, std::size_t size) {
+        const auto bytes = std::span<const std::byte>(memory).subspan(offset, size);
+        for (const auto& seed : seeds) {
+            const std::array expected{ShaderRecompiler::HashBytes(bytes, seed[0]), ShaderRecompiler::HashBytes(bytes, seed[1])};
+            Require(ShaderRecompiler::HashBytes(bytes, seed) == expected, "paired hash differs from the existing seeded hashes");
+        }
+    };
+    for (std::size_t offset = 0; offset < 8; ++offset) {
+        for (std::size_t size = 0; size <= 129; ++size) verify(offset, size);
+        for (const std::size_t size : {65535, 65536, 65537, 131085}) verify(offset, size);
+    }
+    for (const auto& seed : seeds) {
+        auto expected = seed;
+        auto paired = seed;
+        for (std::size_t at = 0; at < memory.size(); at += 65536) {
+            const auto bytes = std::span<const std::byte>(memory).subspan(at, std::min<std::size_t>(65536, memory.size() - at));
+            expected = {ShaderRecompiler::HashBytes(bytes, expected[0]), ShaderRecompiler::HashBytes(bytes, expected[1])};
+            paired = ShaderRecompiler::HashBytes(bytes, paired);
+        }
+        Require(paired == expected, "paired chunk chaining differs from the existing seeded hashes");
+    }
+}
 
 #ifdef _WIN32
 static void RemoveCachePaths(const std::filesystem::path& path) {
@@ -110,6 +138,7 @@ int main() {
     directory += "-paths";
     int status = 0;
     try {
+        VerifyHashPairs();
         std::vector<std::byte> bytes{std::byte{1}};
         Require(!ShaderRecompiler::ReadWholeFile(path, bytes) && bytes.empty());
         { std::ofstream file(path, std::ios::binary); }

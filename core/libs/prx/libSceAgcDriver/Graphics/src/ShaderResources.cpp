@@ -2880,8 +2880,25 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         }
         bindings.reserve(plannedBindings);
         allocations.reserve(plannedAllocations);
+        static const bool noLayoutPlan = std::getenv("APS5_NO_LAYOUT_CACHE") != nullptr || std::getenv("APS5_NO_POOL_CACHE") != nullptr;
+        if (drawBuild && context.descriptorCache != nullptr && !noLayoutPlan) constructionPlan = context.descriptorCache->CurrentLayoutPlan();
         std::vector<std::uint32_t> occupied;
         occupied.reserve(plannedBindings);
+        bool matchingNumbers = constructionPlan != nullptr && constructionPlan->uniqueBindings;
+        std::size_t matchedNumbers = 0;
+        const auto uniqueBinding = [&](std::uint32_t number) {
+            if (matchingNumbers && matchedNumbers < constructionPlan->schema.size() && constructionPlan->schema[matchedNumbers].layout.binding == number) {
+                ++matchedNumbers;
+                return true;
+            }
+            if (matchingNumbers) {
+                for (std::size_t index = 0; index < matchedNumbers; ++index) occupied.push_back(constructionPlan->schema[index].layout.binding);
+                matchingNumbers = false;
+            }
+            if (std::find(occupied.begin(), occupied.end(), number) != occupied.end()) return false;
+            occupied.push_back(number);
+            return true;
+        };
         for (const auto& shader : shaders) {
             Require(shader.program != nullptr, "missing compiled shader");
             ShaderRecompiler::RuntimeAbi::RequireVersion(shader.program->runtimeAbiVersion);
@@ -2918,8 +2935,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                     table.firstSampler = firstSampler;
                     continue;
                 }
-                Require(std::find(occupied.begin(), occupied.end(), binding.binding) == occupied.end(), "duplicate shader binding");
-                occupied.push_back(binding.binding);
+                Require(uniqueBinding(binding.binding), "duplicate shader binding");
                 if (binding.role == ShaderRecompiler::DescriptorRole::SamplerTable) {
                     addSamplerTable(binding, flags, tableStage(shader));
                     continue;
@@ -2958,6 +2974,7 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
                 storageBuffers += binding.count;
                 requireStageLimits();
                 Binding item{{binding.binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, binding.count, flags, nullptr}, {}};
+                if (constructionPlan != nullptr && bindings.size() < constructionPlan->allocationIndices.size()) item.allocations.Borrow(constructionPlan->allocationIndices[bindings.size()]);
                 if (binding.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
                     Require(binding.guestDescriptor.size() == static_cast<std::uint64_t>(binding.count) * 4, "guest buffer descriptor must contain four DWORDs per array element");
                     for (std::uint32_t element = 0; element < binding.count; ++element) {
@@ -3057,115 +3074,115 @@ void ShaderResources::buildPrepare(std::span<const CompiledShader> shaders, cons
         guestMemory.UploadPrepare(usesBda);
         timing.uploadMs = phase(BuildPhase::Upload);
         splitSets = SplitsSets(context, shaders);
-        std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
-        bool tablesUpdateAfterBind = false;
-        for (const auto& binding : bindings) {
-            const auto set = setOf(binding);
-            descriptions[set].push_back(binding.layout);
-            (set == 0 ? layoutBindingFlags : fragmentBindingFlags).push_back(binding.flags | (updateAfterBind && binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0));
-            tablesUpdateAfterBind |= (binding.flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) != 0;
-            auto& key = set == 0 ? layoutKey : fragmentLayoutKey;
-            key.insert(key.end(), {binding.layout.binding, static_cast<std::uint32_t>(binding.layout.descriptorType), binding.layout.descriptorCount, binding.layout.stageFlags});
-        }
-        updateAfterBind = updateAfterBind || tablesUpdateAfterBind;
-        if (updateAfterBind) {
-            layoutKey.push_back(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
-            if (splitSets) fragmentLayoutKey.push_back(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
-        }
-        static const bool noLayoutCache = std::getenv("APS5_NO_LAYOUT_CACHE") != nullptr;
-        static const bool noPoolCache = std::getenv("APS5_NO_POOL_CACHE") != nullptr;
-        const auto tableDescriptorCount = [&](std::size_t set) { return std::max(1u, std::min(tableElements[set], context.imageTableCapacity)); };
-        const auto tableVariableCount = [&](std::size_t set) { return tableBindings[set] != std::numeric_limits<std::size_t>::max() ? std::optional<std::uint32_t>(tableDescriptorCount(set)) : std::nullopt; };
-        const auto splitPoolSizes = [&](std::size_t set) {
-            std::map<VkDescriptorType, std::uint32_t> counts;
-            for (std::size_t index = 0; index < bindings.size(); ++index) {
-                if (setOf(bindings[index]) != set) continue;
-                counts[bindings[index].layout.descriptorType] += index == tableBindings[set] ? tableDescriptorCount(set) : bindings[index].layout.descriptorCount;
-            }
-            std::vector<VkDescriptorPoolSize> sizes;
-            for (const auto& [type, count] : counts) sizes.push_back({type, count});
-            return sizes;
-        };
-        const auto allocateVariableSet = [&](VkDescriptorPool from, VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount) {
-            const std::uint32_t variable = variableCount.value_or(0u);
-            VkDescriptorSetVariableDescriptorCountAllocateInfoEXT variableInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO_EXT};
-            variableInfo.descriptorSetCount = 1;
-            variableInfo.pDescriptorCounts = &variable;
-            VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-            allocation.pNext = variableCount.has_value() ? &variableInfo : nullptr;
-            allocation.descriptorPool = from;
-            allocation.descriptorSetCount = 1;
-            allocation.pSetLayouts = &layout;
-            VkDescriptorSet set = VK_NULL_HANDLE;
-            Check(context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocation, &set), "vkAllocateDescriptorSets");
-            return set;
-        };
-        const auto createLayout = [&](const std::vector<std::uint32_t>& key, const std::vector<VkDescriptorSetLayoutBinding>& description, const std::vector<VkDescriptorBindingFlags>& flags, bool& owns) {
-            if (context.descriptorCache != nullptr && !noLayoutCache) return context.descriptorCache->Layout(key, description, updateAfterBind, flags);
-            ValidateDescriptorLayout(context, description, updateAfterBind);
-            owns = true;
-            return CreateSetLayout(context, description, updateAfterBind, flags);
-        };
-        _layout = createLayout(layoutKey, descriptions[0], layoutBindingFlags, ownsLayout);
-        if (splitSets) {
-            fragment.layout = createLayout(fragmentLayoutKey, descriptions[1], fragmentBindingFlags, fragment.ownsLayout);
-            {
-                const auto sizes = splitPoolSizes(1);
-                const auto variableCount = tableVariableCount(1);
-                if (context.descriptorCache != nullptr && !noPoolCache) {
-                    fragment.cacheAllocation = context.descriptorCache->Allocate(fragment.layout, sizes, updateAfterBind, variableCount);
-                    fragment.set = fragment.cacheAllocation.set;
-                }
-                if (fragment.set == VK_NULL_HANDLE) {
-                    fragment.pool = CreateSetPool(context, sizes, updateAfterBind);
-                    fragment.set = allocateVariableSet(fragment.pool, fragment.layout, variableCount);
-                }
-            }
-        }
-        if (splitSets) {
-            const auto sizes = splitPoolSizes(0);
-            const auto variableCount = tableVariableCount(0);
-            if (context.descriptorCache != nullptr && !noPoolCache) {
-                cacheAllocation = context.descriptorCache->Allocate(_layout, sizes, updateAfterBind, variableCount);
-                _set = cacheAllocation.set;
-            }
-            if (_set == VK_NULL_HANDLE) {
-                pool = CreateSetPool(context, sizes, updateAfterBind);
-                _set = allocateVariableSet(pool, _layout, variableCount);
-            }
-        }
-        if (!splitSets && !bindings.empty()) {
-            // The set is sized from the plan: every image element becomes exactly one descriptor
-            // when stage B looks it up.
-            std::vector<VkDescriptorPoolSize> sizes;
-            if (storageBuffers != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<std::uint32_t>(storageBuffers)});
-            const auto tableDescriptors = tableBindings[0] != std::numeric_limits<std::size_t>::max() ? tableDescriptorCount(0) : 0u;
-            if (plannedSampledImages + tableDescriptors != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, plannedSampledImages + tableDescriptors});
-            const auto storageTableDescriptors = storageTableBindings[0] != std::numeric_limits<std::size_t>::max() ? bindings[storageTableBindings[0]].layout.descriptorCount : 0u;
-            if (plannedStorageImages + storageTableDescriptors != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, plannedStorageImages + storageTableDescriptors});
-            std::uint32_t samplerDescriptors = 0;
+        if (!prepareLayoutPlan()) {
+            std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
+            bool tablesUpdateAfterBind = false;
             for (const auto& binding : bindings) {
-                if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) samplerDescriptors += binding.layout.descriptorCount;
+                const auto set = setOf(binding);
+                descriptions[set].push_back(binding.layout);
+                (set == 0 ? layoutBindingFlags : fragmentBindingFlags).push_back(binding.flags | (updateAfterBind && binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0));
+                tablesUpdateAfterBind |= (binding.flags & VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT) != 0;
+                auto& key = set == 0 ? layoutKey : fragmentLayoutKey;
+                key.insert(key.end(), {binding.layout.binding, static_cast<std::uint32_t>(binding.layout.descriptorType), binding.layout.descriptorCount, binding.layout.stageFlags});
             }
-            if (samplerDescriptors != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_SAMPLER, samplerDescriptors});
-            const auto variableCount = tableVariableCount(0);
-            if (context.descriptorCache != nullptr && !noPoolCache) {
-                const auto allocated = context.descriptorCache->Allocate(_layout, sizes, updateAfterBind, variableCount);
-                _set = allocated.set;
-                cacheAllocation = allocated;
+            updateAfterBind = updateAfterBind || tablesUpdateAfterBind;
+            if (updateAfterBind) {
+                layoutKey.push_back(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
+                if (splitSets) fragmentLayoutKey.push_back(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
             }
-            if (_set == VK_NULL_HANDLE) {
-                pool = CreateSetPool(context, sizes, updateAfterBind);
+            static const bool noLayoutCache = std::getenv("APS5_NO_LAYOUT_CACHE") != nullptr;
+            static const bool noPoolCache = std::getenv("APS5_NO_POOL_CACHE") != nullptr;
+            const auto tableDescriptorCount = [&](std::size_t set) { return std::max(1u, std::min(tableElements[set], context.imageTableCapacity)); };
+            const auto tableVariableCount = [&](std::size_t set) { return tableBindings[set] != std::numeric_limits<std::size_t>::max() ? std::optional<std::uint32_t>(tableDescriptorCount(set)) : std::nullopt; };
+            const auto splitPoolSizes = [&](std::size_t set) {
+                std::map<VkDescriptorType, std::uint32_t> counts;
+                for (std::size_t index = 0; index < bindings.size(); ++index) {
+                    if (setOf(bindings[index]) != set) continue;
+                    counts[bindings[index].layout.descriptorType] += index == tableBindings[set] ? tableDescriptorCount(set) : bindings[index].layout.descriptorCount;
+                }
+                std::vector<VkDescriptorPoolSize> sizes;
+                for (const auto& [type, count] : counts) sizes.push_back({type, count});
+                return sizes;
+            };
+            const auto allocateVariableSet = [&](VkDescriptorPool from, VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount) {
                 const std::uint32_t variable = variableCount.value_or(0u);
                 VkDescriptorSetVariableDescriptorCountAllocateInfoEXT variableInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO_EXT};
                 variableInfo.descriptorSetCount = 1;
                 variableInfo.pDescriptorCounts = &variable;
                 VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
                 allocation.pNext = variableCount.has_value() ? &variableInfo : nullptr;
-                allocation.descriptorPool = pool;
+                allocation.descriptorPool = from;
                 allocation.descriptorSetCount = 1;
-                allocation.pSetLayouts = &_layout;
-                Check(context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocation, &_set), "vkAllocateDescriptorSets");
+                allocation.pSetLayouts = &layout;
+                VkDescriptorSet set = VK_NULL_HANDLE;
+                Check(context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocation, &set), "vkAllocateDescriptorSets");
+                return set;
+            };
+            const auto createLayout = [&](const std::vector<std::uint32_t>& key, const std::vector<VkDescriptorSetLayoutBinding>& description, const std::vector<VkDescriptorBindingFlags>& flags, bool& owns) {
+                if (context.descriptorCache != nullptr && !noLayoutCache) return context.descriptorCache->Layout(key, description, updateAfterBind, flags);
+                ValidateDescriptorLayout(context, description, updateAfterBind);
+                owns = true;
+                return CreateSetLayout(context, description, updateAfterBind, flags);
+            };
+            _layout = createLayout(layoutKey, descriptions[0], layoutBindingFlags, ownsLayout);
+            if (splitSets) {
+                fragment.layout = createLayout(fragmentLayoutKey, descriptions[1], fragmentBindingFlags, fragment.ownsLayout);
+                {
+                    const auto sizes = splitPoolSizes(1);
+                    const auto variableCount = tableVariableCount(1);
+                    if (context.descriptorCache != nullptr && !noPoolCache) {
+                        fragment.cacheAllocation = context.descriptorCache->Allocate(fragment.layout, sizes, updateAfterBind, variableCount);
+                        fragment.set = fragment.cacheAllocation.set;
+                    }
+                    if (fragment.set == VK_NULL_HANDLE) {
+                        fragment.pool = CreateSetPool(context, sizes, updateAfterBind);
+                        fragment.set = allocateVariableSet(fragment.pool, fragment.layout, variableCount);
+                    }
+                }
+            }
+            if (splitSets) {
+                const auto sizes = splitPoolSizes(0);
+                const auto variableCount = tableVariableCount(0);
+                if (context.descriptorCache != nullptr && !noPoolCache) {
+                    cacheAllocation = context.descriptorCache->Allocate(_layout, sizes, updateAfterBind, variableCount);
+                    _set = cacheAllocation.set;
+                }
+                if (_set == VK_NULL_HANDLE) {
+                    pool = CreateSetPool(context, sizes, updateAfterBind);
+                    _set = allocateVariableSet(pool, _layout, variableCount);
+                }
+            }
+            if (!splitSets && !bindings.empty()) {
+                std::vector<VkDescriptorPoolSize> sizes;
+                if (storageBuffers != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, static_cast<std::uint32_t>(storageBuffers)});
+                const auto tableDescriptors = tableBindings[0] != std::numeric_limits<std::size_t>::max() ? tableDescriptorCount(0) : 0u;
+                if (plannedSampledImages + tableDescriptors != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, plannedSampledImages + tableDescriptors});
+                const auto storageTableDescriptors = storageTableBindings[0] != std::numeric_limits<std::size_t>::max() ? bindings[storageTableBindings[0]].layout.descriptorCount : 0u;
+                if (plannedStorageImages + storageTableDescriptors != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, plannedStorageImages + storageTableDescriptors});
+                std::uint32_t samplerDescriptors = 0;
+                for (const auto& binding : bindings) {
+                    if (binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_SAMPLER) samplerDescriptors += binding.layout.descriptorCount;
+                }
+                if (samplerDescriptors != 0) sizes.push_back({VK_DESCRIPTOR_TYPE_SAMPLER, samplerDescriptors});
+                const auto variableCount = tableVariableCount(0);
+                if (context.descriptorCache != nullptr && !noPoolCache) {
+                    const auto allocated = context.descriptorCache->Allocate(_layout, sizes, updateAfterBind, variableCount);
+                    _set = allocated.set;
+                    cacheAllocation = allocated;
+                }
+                if (_set == VK_NULL_HANDLE) {
+                    pool = CreateSetPool(context, sizes, updateAfterBind);
+                    const std::uint32_t variable = variableCount.value_or(0u);
+                    VkDescriptorSetVariableDescriptorCountAllocateInfoEXT variableInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_VARIABLE_DESCRIPTOR_COUNT_ALLOCATE_INFO_EXT};
+                    variableInfo.descriptorSetCount = 1;
+                    variableInfo.pDescriptorCounts = &variable;
+                    VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+                    allocation.pNext = variableCount.has_value() ? &variableInfo : nullptr;
+                    allocation.descriptorPool = pool;
+                    allocation.descriptorSetCount = 1;
+                    allocation.pSetLayouts = &_layout;
+                    Check(context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocation, &_set), "vkAllocateDescriptorSets");
+                }
             }
         }
         writeOnlyRanges.clear();
@@ -5932,6 +5949,97 @@ VkDescriptorSetLayout DescriptorCache::Layout(std::span<const std::uint32_t> key
     return layout;
 }
 
+std::shared_ptr<const DescriptorCache::LayoutPlan> DescriptorCache::PrepareLayouts(std::span<const LayoutBinding> schema, bool split, bool updateAfterBind, std::span<const std::span<const std::size_t>> allocationIndices) {
+    const auto same = [](const LayoutBinding& first, const LayoutBinding& second) {
+        return first.set == second.set && first.flags == second.flags && first.layout.binding == second.layout.binding && first.layout.descriptorType == second.layout.descriptorType && first.layout.descriptorCount == second.layout.descriptorCount && first.layout.stageFlags == second.layout.stageFlags && first.layout.pImmutableSamplers == second.layout.pImmutableSamplers;
+    };
+    Require(allocationIndices.empty() || allocationIndices.size() == schema.size(), "binding allocation plans disagree with the layout");
+    {
+        std::lock_guard lock(mutex);
+        if (lastLayoutPlan != nullptr && lastLayoutPlan->split == split && lastLayoutPlan->updateAfterBind == updateAfterBind && std::equal(lastLayoutPlan->schema.begin(), lastLayoutPlan->schema.end(), schema.begin(), schema.end(), same)) return lastLayoutPlan;
+    }
+    auto plan = std::make_shared<LayoutPlan>();
+    plan->split = split;
+    plan->updateAfterBind = updateAfterBind;
+    plan->schema.assign(schema.begin(), schema.end());
+    std::vector<std::uint32_t> numbers;
+    numbers.reserve(schema.size());
+    for (const auto& item : schema) numbers.push_back(item.layout.binding);
+    std::sort(numbers.begin(), numbers.end());
+    plan->uniqueBindings = std::adjacent_find(numbers.begin(), numbers.end()) == numbers.end();
+    plan->allocationIndices.reserve(allocationIndices.size());
+    for (const auto indices : allocationIndices) plan->allocationIndices.emplace_back(indices.begin(), indices.end());
+    std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
+    std::array<std::map<VkDescriptorType, std::uint32_t>, 2> totals;
+    for (const auto& item : schema) {
+        Require(item.set < (split ? 2u : 1u), "resource layout set lies outside its plan");
+        Require(item.layout.pImmutableSamplers == nullptr, "compiled resource layouts cannot contain immutable samplers");
+        descriptions[item.set].push_back(item.layout);
+        plan->flags[item.set].push_back(item.flags);
+        plan->keys[item.set].insert(plan->keys[item.set].end(), {item.layout.binding, static_cast<std::uint32_t>(item.layout.descriptorType), item.layout.descriptorCount, item.layout.stageFlags});
+        totals[item.set][item.layout.descriptorType] += item.layout.descriptorCount;
+    }
+    for (std::size_t set = 0; set < (split ? 2u : 1u); ++set) {
+        if (updateAfterBind) plan->keys[set].push_back(VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT);
+        plan->layouts[set] = Layout(plan->keys[set], descriptions[set], updateAfterBind, plan->flags[set]);
+        if (split) {
+            for (const auto& [type, count] : totals[set]) plan->sizes[set].push_back({type, count});
+        } else {
+            for (const auto type : {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER}) {
+                const auto found = totals[set].find(type);
+                if (found != totals[set].end() && found->second != 0) plan->sizes[set].push_back({type, found->second});
+            }
+        }
+    }
+    std::lock_guard lock(mutex);
+    lastLayoutPlan = plan;
+    return plan;
+}
+
+std::shared_ptr<const DescriptorCache::LayoutPlan> DescriptorCache::CurrentLayoutPlan() const {
+    std::lock_guard lock(mutex);
+    return lastLayoutPlan;
+}
+
+bool ShaderResources::prepareLayoutPlan() {
+    static const bool noLayoutCache = std::getenv("APS5_NO_LAYOUT_CACHE") != nullptr;
+    static const bool noPoolCache = std::getenv("APS5_NO_POOL_CACHE") != nullptr;
+    if (!drawBuild || context.descriptorCache == nullptr || noLayoutCache || noPoolCache || !tableStages.empty() || std::any_of(bindings.begin(), bindings.end(), [](const Binding& binding) { return binding.flags != 0 || binding.layout.pImmutableSamplers != nullptr; })) return false;
+    std::array<DescriptorCache::LayoutBinding, 64> local;
+    std::vector<DescriptorCache::LayoutBinding> overflow;
+    std::array<std::span<const std::size_t>, 64> localIndices;
+    std::vector<std::span<const std::size_t>> overflowIndices;
+    std::span<std::span<const std::size_t>> indices;
+    std::span<DescriptorCache::LayoutBinding> schema;
+    if (bindings.size() <= local.size()) {
+        schema = std::span(local).first(bindings.size());
+        indices = std::span(localIndices).first(bindings.size());
+    }
+    else {
+        overflow.resize(bindings.size());
+        schema = overflow;
+        overflowIndices.resize(bindings.size());
+        indices = overflowIndices;
+    }
+    for (std::size_t index = 0; index < bindings.size(); ++index) {
+        const auto& binding = bindings[index];
+        const auto flags = binding.flags | (updateAfterBind && binding.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0);
+        schema[index] = {binding.layout, flags, setOf(binding)};
+        indices[index] = std::span<const std::size_t>(binding.allocations.data(), binding.allocations.size());
+    }
+    layoutPlan = context.descriptorCache->PrepareLayouts(schema, splitSets, updateAfterBind, indices);
+    _layout = layoutPlan->layouts[0];
+    if (splitSets) fragment.layout = layoutPlan->layouts[1];
+    if (!splitSets && bindings.empty()) return true;
+    cacheAllocation = context.descriptorCache->Allocate(_layout, layoutPlan->sizes[0], updateAfterBind);
+    _set = cacheAllocation.set;
+    if (splitSets) {
+        fragment.cacheAllocation = context.descriptorCache->Allocate(fragment.layout, layoutPlan->sizes[1], updateAfterBind);
+        fragment.set = fragment.cacheAllocation.set;
+    }
+    return true;
+}
+
 namespace {
 std::uint32_t SetDescriptorLimit(const Context& context, VkDescriptorType type, bool updateAfterBind) {
     const auto& limits = context.limits;
@@ -6220,7 +6328,7 @@ std::size_t ShaderResources::addDataBuffer(std::span<const std::uint32_t> words)
     const auto size = words.size() * sizeof(std::uint32_t);
     Require(size <= context.limits.maxStorageBufferRange, "shader data buffer exceeds descriptor range limit");
     const bool refreshable = TemplateDataRefresh() && size <= MaxRefreshBytes;
-    auto buffer = std::make_unique<Buffer>(context, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    auto buffer = std::make_unique<Buffer>(context, size, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, Buffer::Bounds::DescriptorRange);
     std::memcpy(buffer->Bytes().data(), words.data(), size);
     Allocation allocation{0, size, false, std::move(buffer)};
     if (refreshable && keepsTemplateRecords()) allocation.dataWords.assign(words.begin(), words.end());
@@ -8328,6 +8436,11 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bind
 
 void ShaderResources::CheckFaults() const {
     if (bda) bda->CheckFault();
+}
+
+void ShaderResources::HostReadBuffers(std::vector<VkBuffer>& buffers) const {
+    if (bda) buffers.push_back(bda->Fault().buffer);
+    guestMemory.HostReadBuffers(buffers);
 }
 
 void ShaderResources::WriteBackBuffers() {

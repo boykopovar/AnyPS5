@@ -174,6 +174,7 @@ std::atomic<std::uint64_t> refreshesProvedPendingKeys{0};
 std::atomic<std::uint64_t> untrackedCompares{0};
 std::atomic<std::uint64_t> rewatchedConfirms{0};
 std::atomic<std::uint64_t> guestSnapshots{0};
+std::atomic<std::uint64_t> contentHashBytes{0};
 
 struct StorageTraffic {
     AgcDriver::Mutex mutex;
@@ -3488,6 +3489,10 @@ std::uint64_t StorageTexture::GuestSnapshots() {
     return guestSnapshots.load(std::memory_order_relaxed);
 }
 
+std::uint64_t StorageTexture::ContentHashBytes() {
+    return contentHashBytes.load(std::memory_order_relaxed);
+}
+
 bool StorageTexture::ServesKeysAt(std::uint64_t dccAddress) const {
     const bool locked = GuestMemory::GpuMutex().HeldByThisThread();
     const auto readFollowed = [&] {
@@ -3589,13 +3594,9 @@ std::array<std::uint64_t, 2> StorageTexture::unitContentHash(std::uint32_t unit)
     std::array<std::uint64_t, 2> hash{0x5eed7e0d00000001ull, 0x5eed7e0d00000002ull};
     const auto begin = layerBegin(unit);
     const auto bytes = static_cast<std::size_t>(layerBytes(unit));
-    std::vector<std::byte> chunk(std::min(chunkBytes, bytes));
-    for (std::size_t at = 0; at < bytes; at += chunkBytes) {
-        const auto part = std::span<std::byte>(chunk).first(std::min(chunkBytes, bytes - at));
-        GuestMemory::ReadCommittedUnsynced(begin + at, part);
-        hash[0] = ShaderRecompiler::HashBytes(part, hash[0]);
-        hash[1] = ShaderRecompiler::HashBytes(part, hash[1]);
-    }
+    std::vector<std::byte> scratch;
+    contentHashBytes.fetch_add(bytes, std::memory_order_relaxed);
+    for (std::size_t at = 0; at < bytes; at += chunkBytes) hash = ShaderRecompiler::HashBytes(GuestMemory::ViewCommitted(begin + at, std::min(chunkBytes, bytes - at), false, scratch), hash);
     if (hash[0] == 0 && hash[1] == 0) hash[0] = 1;
     return hash;
 }
@@ -3897,7 +3898,7 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     const auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     CompletePendingCpuWrites(context, descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     if (descriptor.dccAddress != 0) CompletePendingCpuWrites(context, descriptor.dccAddress, DccKeyBytes(guestBytes));
-    CaptureTrace::Log("upload image=%llx bytes=%llu generation=%llu reason=%s partial=%d", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), static_cast<unsigned long long>(generation), uploadReason, layers != nullptr);
+    CaptureTrace::Log("upload image=%llx bytes=%llu generation=%llu reason=%s partial=%d width=%u height=%u layers=%u mips=%u format=%u tile=%u dcc=%llx", static_cast<unsigned long long>(descriptor.baseAddress), static_cast<unsigned long long>(guestBytes), static_cast<unsigned long long>(generation), uploadReason, layers != nullptr, descriptor.width, descriptor.height, arrayLayers, descriptor.mipCount, descriptor.format, static_cast<unsigned>(descriptor.tileMode), static_cast<unsigned long long>(descriptor.dccAddress));
     const auto elementBytes = BytesPerElement(descriptor.format);
     const auto linearBytes = sliceLinearBytes * arrayLayers;
     if (layers != nullptr && ((!blockUnits && trackedLayers != arrayLayers) || std::all_of(layers->begin(), layers->end(), [](bool selected) { return selected; }))) layers = nullptr;
@@ -5445,6 +5446,11 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
     if (newUnits) {
         std::vector<bool> unsaved;
         bool anyUnsaved = false;
+        std::optional<bool> surfaceWatched;
+        const auto watchedSurface = [&] {
+            if (!surfaceWatched) surfaceWatched = GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
+            return *surfaceWatched;
+        };
         const bool trims = CommitTrims();
         if (trims) {
             for (std::uint32_t layer = first; layer < first + count && !anyUnsaved; ++layer) anyUnsaved = !layerPending[layer] && !layerOriginal[layer] && (layerGeneration[layer] == 0 || savedTicket[layer] == 0 || keptForCpu(layer));
@@ -5460,7 +5466,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
                 }
                 auto miss = BaselineMiss::LeftWatchWhilePending;
                 if (layerGeneration[layer] != 0 && savedTicket[layer] != 0) miss = BaselineMiss::SaveInFlight;
-                else if (layerGeneration[layer] != 0 && !GuestMemory::Watched(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)))) {
+                else if (layerGeneration[layer] != 0 && !watchedSurface() && !GuestMemory::Watched(layerBegin(layer), static_cast<std::size_t>(layerBytes(layer)))) {
                     awaitRebase(layer);
                     miss = baselineMiss(layer);
                 }
@@ -5473,7 +5479,7 @@ void StorageTexture::markLayersPending(std::uint32_t first, std::uint32_t count)
                 if (!layerPending[layer]) pendingMiss[layer] = layerOriginal[layer] ? BaselineMiss::SavedBytesDropped : BaselineMiss::SaveInFlight;
             }
         }
-        if (anyUnsaved && !GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes))) {
+        if (anyUnsaved && !watchedSurface()) {
             captureGuestBytes(&unsaved, true);
             for (std::uint32_t layer = first; layer < first + count; ++layer) {
                 if (unsaved[layer]) pendingMiss[layer] = BaselineMiss::SavedBytesDropped;
@@ -6379,9 +6385,10 @@ void StorageTexture::commitStoredSave(const std::vector<std::uint32_t>& units) {
         applyStoredSave(ticket, units);
         return;
     }
+    const std::array<VkBuffer, 1> hostReads{savedBytes != nullptr ? savedBytes->Handle() : VK_NULL_HANDLE};
     recorder->OnComplete([texture = weak_from_this(), bytes = savedBytes, ticket, units] {
         if (auto alive = texture.lock()) alive->applyStoredSave(ticket, units);
-    });
+    }, hostReads);
 }
 
 void StorageTexture::applyStoredSave(std::uint64_t ticket, const std::vector<std::uint32_t>& units) {

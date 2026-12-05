@@ -1952,6 +1952,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     const auto exportSlots = exportStorage.Span();
     const auto exportCount = ColorExportCount(cx, targetMask, exportSlots);
     result.hasColorTarget = exportCount != 0;
+    result.colors.reserve(exportCount);
     APS5_LOG_OUT_DEBUG("hasColorTarget=%u exports=%u", result.hasColorTarget ? 1u : 0u, exportCount);
 
     // CB_COLOR_CONTROL mode 0 disables color writes, which only matters when a target is written.
@@ -2124,6 +2125,11 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             unite(bounds, scissor);
         }
         result.scissor = bounds;
+    }
+    if (!result.hasColorTarget && !result.depth) {
+        const auto right = static_cast<std::uint32_t>(result.scissor.offset.x) + result.scissor.extent.width;
+        const auto bottom = static_cast<std::uint32_t>(result.scissor.offset.y) + result.scissor.extent.height;
+        result.renderExtent = {std::max(std::min(right, result.renderExtent.width), 1u), std::max(std::min(bottom, result.renderExtent.height), 1u)};
     }
     result.blends.assign(exportCount, VkPipelineColorBlendAttachmentState{});
     std::array<float, 4> requiredBlendConstants{};

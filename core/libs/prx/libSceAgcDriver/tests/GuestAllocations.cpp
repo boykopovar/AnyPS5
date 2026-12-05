@@ -8,13 +8,14 @@
 #include <atomic>
 #include <exception>
 #include <memory>
+#include <span>
 #include <thread>
 #include <array>
 #include <span>
 #include <algorithm>
 #include <utility>
 #include <vector>
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -440,7 +441,7 @@ void RunVanishedPageReadTests() {
 }
 
 void RunPageBlockTests() {
-#if defined(__linux__)
+#if defined(__linux__) || defined(__APPLE__)
     namespace GuestMemory = AgcDriver::GuestMemory;
     using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     if (!GuestArena::GuestArenaAvailable_nid_postfix()) return;
@@ -473,6 +474,30 @@ void RunPageBlockTests() {
         protect(index, true);
         Require(GuestMemory::DescribeCommitted(base, bytes, true).whole, "a long run of pages made writable again was not described whole");
     }
+    for (std::size_t index = 1; index < count; index += 2) protect(index, false);
+    Ranges alternating;
+    for (std::size_t index = 0; index < count; index += 2) alternating.emplace_back(base + index * page, base + (index + 1) * page);
+    Require(GuestMemory::Accessible(guest, bytes) && !GuestMemory::Accessible(guest, bytes, true), "alternating read-only pages are not readable but not writable");
+    Require(GuestMemory::Accessible(guest, page, true) && !GuestMemory::Accessible(guest + page, page, true) && GuestMemory::Accessible(guest + 2 * page, 5 * page) && !GuestMemory::Accessible(guest + 2 * page, 5 * page, true), "the first alternating pages are misreported");
+    Require(GuestMemory::CommittedRanges(base, bytes) == Ranges{{base, base + bytes}} && GuestMemory::DescribeCommitted(base, bytes).whole, "the readable pages of alternating read-only pages were misdescribed");
+    Require(GuestMemory::CommittedRanges(base, bytes, true) == alternating && !GuestMemory::DescribeCommitted(base, bytes, true).whole, "the writable pages of alternating read-only pages were misdescribed");
+    std::vector<std::byte> copy(bytes);
+    Require(GuestMemory::CopyMapped(base, copy) == GuestMemory::Compare::Equal && GuestMemory::CompareMapped(base, copy) == GuestMemory::Compare::Equal, "alternating read-only pages were not copied and compared whole");
+    copy[700 * page + 5] = std::byte{1};
+    Require(GuestMemory::CompareMapped(base, copy) == GuestMemory::Compare::Differs, "a byte that differs inside alternating read-only pages was missed");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Protect(guest + 900 * page, page, false, false, true, [&] { Require(mprotect(guest + 900 * page, page, PROT_NONE) == 0, "cannot revoke a page block test page"); });
+    }
+    Require(!GuestMemory::Accessible(guest, bytes) && GuestMemory::Accessible(guest, 900 * page) && GuestMemory::Accessible(guest + 901 * page, bytes - 901 * page), "a page without access among alternating read-only pages kept its access");
+    Require(GuestMemory::CommittedRanges(base, bytes) == Ranges{{base, base + 900 * page}, {base + 901 * page, base + bytes}}, "the readable pages around a page without access were misdescribed");
+    Require(GuestMemory::CompareMapped(base, copy) == GuestMemory::Compare::Differs && GuestMemory::CompareMapped(base + 800 * page, std::span(copy).subspan(800 * page)) == GuestMemory::Compare::Unmapped && GuestMemory::CopyMapped(base + 800 * page, std::span(copy).subspan(800 * page)) == GuestMemory::Compare::Unmapped, "a page without access among alternating read-only pages was compared or copied");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Protect(guest + 900 * page, page, true, true, true, [&] { Require(mprotect(guest + 900 * page, page, PROT_READ | PROT_WRITE) == 0, "cannot restore a page block test page"); });
+    }
+    for (std::size_t index = 1; index < count; index += 2) protect(index, true);
+    Require(GuestMemory::DescribeCommitted(base, bytes, true).whole, "alternating pages made writable again were not described whole");
     std::atomic<bool> done{false};
     std::atomic<std::size_t> described{0};
     std::vector<std::thread> readers;

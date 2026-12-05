@@ -749,19 +749,19 @@ struct PageSpan {
                 index = std::min(stop, (index / ChunkEntries + 1) * ChunkEntries);
                 continue;
             }
-            if (index % BlockPages == 0) {
-                const auto block = index / BlockPages;
-                const auto* summary = blockEntry(block, false);
-                if (block % 8 == 0 && index + 8 * BlockPages <= stop && loadWide(summary) == wide) {
-                    index += 8 * BlockPages;
-                    continue;
-                }
-                if (index + BlockPages <= stop && loadByte(summary) == value) {
-                    index += BlockPages;
-                    continue;
-                }
-            }
             if (index % 8 == 0 && index + 8 <= stop && loadWide(at) == wide) {
+                if (index % BlockPages == 0) {
+                    const auto block = index / BlockPages;
+                    const auto* summary = blockEntry(block, false);
+                    if (block % 8 == 0 && index + 8 * BlockPages <= stop && loadWide(summary) == wide) {
+                        index += 8 * BlockPages;
+                        continue;
+                    }
+                    if (index + BlockPages <= stop && loadByte(summary) == value) {
+                        index += BlockPages;
+                        continue;
+                    }
+                }
                 index += 8;
                 continue;
             }
@@ -786,6 +786,27 @@ struct PageStates {
     PageSpan image;
 
     void initialize();
+
+    bool allow(std::uintptr_t address, std::size_t bytes, std::uint8_t need) const {
+        if (!ready.load(std::memory_order_acquire) || bytes == 0) return false;
+        const PageSpan& span = arena.covers(address) ? arena : image;
+        if (!span.covers(address) || bytes > span.size - (address - span.base)) return false;
+        auto index = (address - span.base) / PageBytes;
+        const auto stop = (address - span.base + bytes - 1) / PageBytes + 1;
+        const std::uint64_t wide = 0x0101010101010101ull * need;
+        while (index < stop) {
+            const auto* at = span.entry(index, false);
+            if (at == nullptr) return false;
+            if (index % 8 == 0 && index + 8 <= stop) {
+                if ((PageSpan::loadWide(at) & wide) != wide) return false;
+                index += 8;
+                continue;
+            }
+            if ((PageSpan::loadByte(at) & need) != need) return false;
+            ++index;
+        }
+        return true;
+    }
 
     PageSpan* spanOf(std::uintptr_t address) {
         if (image.covers(address)) return &image;
@@ -1238,6 +1259,10 @@ std::string verify(std::uintptr_t address, std::size_t bytes, bool writable) {
     return reason;
 }
 
+bool arenaAllows(std::uintptr_t address, std::size_t bytes, bool writable) {
+    return !MemoryProfiled() && Pages().allow(address, bytes, writable ? PageReadable | PageWritable : PageReadable);
+}
+
 }
 
 void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable) {
@@ -1245,6 +1270,7 @@ void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, b
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
     require(address != 0 && address % alignment == 0, "null or misaligned address");
     require(bytes <= std::numeric_limits<std::uintptr_t>::max() - address, "address range overflow");
+    if (arenaAllows(address, bytes, writable)) return;
     const auto reason = verify(address, bytes, writable);
     if (!reason.empty()) {
         // Debug aid: APS5_TRACE_UNREADABLE names the code that checked an inaccessible range.
@@ -1256,7 +1282,7 @@ void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, b
 
 bool Accessible(const void* pointer, std::size_t bytes, bool writable) {
     const auto address = reinterpret_cast<std::uintptr_t>(pointer);
-    return address != 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - address && checkAccess(address, bytes, writable, nullptr);
+    return address != 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - address && (arenaAllows(address, bytes, writable) || checkAccess(address, bytes, writable, nullptr));
 }
 
 std::uint64_t ForgetSerial() {
@@ -3262,6 +3288,20 @@ static GuestAllocations::Lease::Ranges pinStoreRanges(std::uint64_t address, std
 struct BreakWhenStored {
     ~BreakWhenStored() { BreakProofs(); }
 };
+#ifdef __APPLE__
+struct OpenedPages {
+    OpenedPages(std::uint64_t first, std::uint64_t stop) : pointer(reinterpret_cast<const void*>(first)), bytes(static_cast<std::size_t>(stop - first)) {
+        GuestWriteWatch::GuestWriteWatchBeginHostWrite_nid_postfix(pointer, bytes);
+    }
+    ~OpenedPages() {
+        GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
+    }
+    OpenedPages(const OpenedPages&) = delete;
+    OpenedPages& operator=(const OpenedPages&) = delete;
+    const void* pointer;
+    std::size_t bytes;
+};
+#endif
 
 static std::atomic<bool> ownStoreCompare{false};
 
@@ -3281,7 +3321,7 @@ private:
     std::size_t bytes;
 };
 
-std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<std::byte>)>& store, bool complete = true) {
+std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, const std::function<std::pair<std::uint64_t, std::uint64_t>(std::span<std::byte>)>& store, bool complete = true, bool storesWholeRange = false) {
     if (bytes == 0) return 0;
     const auto pinned = pinStoreRanges(address, bytes);
     BreakProofs();
@@ -3318,9 +3358,17 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
         window = WindowCopy{first, {}, image, StampKind::Driver};
     }
     if (!walkWrites(tracker, first, stop, StampKind::Cpu)) return stampStored(tracker, store({}));
+    const auto storedImage = image.empty() ? std::span<std::byte>{} : std::span<std::byte>(image).subspan(static_cast<std::size_t>(address - first), bytes);
     const auto stored = [&] {
         const OwnStoreFaults faults(first, stop);
-        return store(image.empty() ? std::span<std::byte>{} : std::span<std::byte>(image).subspan(static_cast<std::size_t>(address - first), bytes));
+#ifdef __APPLE__
+        if (!storesWholeRange) return store(storedImage);
+        const OpenedPages opened(first, stop);
+        return store(storedImage);
+#else
+        static_cast<void>(storesWholeRange);
+        return store(storedImage);
+#endif
     }();
     walkWrites(tracker, first, stop, StampKind::Driver, false, window ? &*window : nullptr);
     return stampStored(tracker, stored);
@@ -3330,14 +3378,14 @@ std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std:
     return storeOwn(address, bytes, false, [&](std::span<std::byte>) {
         store();
         return std::pair<std::uint64_t, std::uint64_t>{address, address + bytes};
-    });
+    }, true, true);
 }
 
 std::uint64_t StoreOwnBytes(std::uint64_t address, std::size_t bytes, const std::function<void(std::span<std::byte>)>& store) {
     return storeOwn(address, bytes, true, [&](std::span<std::byte> image) {
         store(image);
         return std::pair<std::uint64_t, std::uint64_t>{address, address + bytes};
-    });
+    }, true, true);
 }
 
 static void copyOwnBytes(std::uint64_t address, std::span<const std::byte> source) {
@@ -3581,7 +3629,7 @@ bool WrittenSince(std::uint64_t address, std::size_t bytes, std::uint64_t genera
     auto& tracker = Tracker();
     const auto lock = lockTracker(tracker);
     tracker.initialize();
-    if (!tracker.watched || generation == 0 || bytes == 0 || !tracker.covers(address, bytes)) return false;
+    if (!tracker.watched || generation == 0 || bytes == 0 || generation >= tracker.generation.load(std::memory_order_relaxed) || !tracker.covers(address, bytes)) return false;
     const auto first = tracker.blockOf(address);
     const auto last = tracker.blockOf(address + bytes - 1);
     for (auto block = first; block <= last; ++block) {
@@ -4335,6 +4383,18 @@ void ReadCommittedUnsynced(std::uint64_t address, std::span<std::byte> destinati
     copyCommitted(address, destination);
 }
 
+std::span<const std::byte> ViewCommitted(std::uint64_t address, std::size_t bytes, bool flushGpuWrites, std::vector<std::byte>& scratch) {
+    if (bytes == 0) return {};
+    GuardRead(address, bytes);
+    if (flushGpuWrites) FlushGpuWrites(address, bytes);
+    const TimedAccess timed(CounterRead, bytes);
+    CountReadCaller(__builtin_return_address(0));
+    if (Accessible(reinterpret_cast<const void*>(address), bytes)) return {reinterpret_cast<const std::byte*>(address), bytes};
+    scratch.resize(bytes);
+    copyCommitted(address, scratch);
+    return scratch;
+}
+
 bool EqualsCommitted(std::uint64_t address, std::span<const std::byte> bytes) {
     if (bytes.empty()) return true;
     FlushGpuWrites(address, bytes.size());
@@ -4427,7 +4487,7 @@ Compare CompareMapped(std::uint64_t address, std::span<const std::byte> bytes) {
         if (compared != Compare::Unmapped) continue;
         compared = Compare::Equal;
         for (std::size_t at = done, next = 0; at < end && compared == Compare::Equal; at = next) {
-            next = std::min(end, at + PageBytes - (address + at) % PageBytes);
+            next = std::min<std::size_t>(end, at + PageBytes - (address + at) % PageBytes);
             compared = compareRun(at, next - at);
         }
     }

@@ -42,6 +42,12 @@ inline bool CaptureRegisteredViewsCurrent(std::span<const ShaderRecompiler::Regi
 
 inline constexpr std::size_t MaxDispatchVariants = 8;
 
+struct PatchedDataResult {
+    explicit PatchedDataResult(std::shared_ptr<const ShaderRecompiler::RecompileResult> from) : source(std::move(from)), result(*source) {}
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> source;
+    ShaderRecompiler::RecompileResult result;
+};
+
 struct DispatchVariant {
 
     std::vector<std::pair<std::uint64_t, std::uint64_t>> runs;
@@ -61,6 +67,7 @@ struct DispatchVariant {
     std::vector<std::uint32_t> dataPositions;
     std::vector<std::uint32_t> dataSlots;
     std::uint32_t flatBinding = NoFlatBinding;
+    mutable AtomicSharedPtr<const PatchedDataResult> patchedData;
 
     std::uint32_t pushOffset = 0;
     std::vector<std::int8_t> runBases;

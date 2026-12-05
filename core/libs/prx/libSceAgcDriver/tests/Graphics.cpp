@@ -135,6 +135,49 @@ void expectFailure(TAction action, std::string_view reason) {
     throw std::runtime_error("expected graphics rejection: " + std::string(reason));
 }
 
+void attachmentlessRenderAreaTests() {
+    const auto attachmentless = [](std::uint32_t windowTopLeft, std::uint32_t windowBottomRight) {
+        auto queue = makeState();
+        queue.context[0x202] = 0xcc0000;
+        queue.context[0xd] = (16384u << 16u) | 16384u;
+        for (const auto offset : {0x81u, 0x90u, 0x94u}) {
+            queue.context[offset] = windowTopLeft | (offset == 0x81u ? 0x80000000u : 0u);
+            queue.context[offset + 1] = windowBottomRight;
+        }
+        return AgcDriver::Graphics::DecodeState(queue);
+    };
+    const auto full = attachmentless(0, (1080u << 16u) | 1920u);
+    Require(!full.hasColorTarget && !full.depth, "the attachment-less fixture decoded a target");
+    Require(full.scissor.offset.x == 0 && full.scissor.offset.y == 0 && full.scissor.extent.width == 1920 && full.scissor.extent.height == 1080, "the attachment-less draw lost its 1920x1080 scissor");
+    Require(full.renderExtent.width == 1920 && full.renderExtent.height == 1080, "an attachment-less draw renders over the 16384x16384 screen scissor instead of its 1920x1080 scissor: " + std::to_string(full.renderExtent.width) + "x" + std::to_string(full.renderExtent.height));
+    const auto offset = attachmentless((50u << 16u) | 100u, (300u << 16u) | 400u);
+    Require(offset.scissor.offset.x == 100 && offset.scissor.offset.y == 50 && offset.scissor.extent.width == 300 && offset.scissor.extent.height == 250, "the offset attachment-less scissor changed");
+    Require(offset.renderExtent.width == 400 && offset.renderExtent.height == 300, "an attachment-less render area does not end at its scissor's bottom-right corner: " + std::to_string(offset.renderExtent.width) + "x" + std::to_string(offset.renderExtent.height));
+    const auto empty = attachmentless((50u << 16u) | 100u, (50u << 16u) | 100u);
+    Require(empty.scissor.extent.width == 0 && empty.renderExtent.width >= 1 && empty.renderExtent.height >= 1 && empty.renderExtent.width <= 100 && empty.renderExtent.height <= 50, "an empty attachment-less scissor gave a render area of " + std::to_string(empty.renderExtent.width) + "x" + std::to_string(empty.renderExtent.height));
+    auto split = makeState();
+    split.context[0x202] = 0xcc0000;
+    split.context[0xd] = (16384u << 16u) | 16384u;
+    for (const auto offset : {0x81u, 0x90u}) {
+        split.context[offset] = offset == 0x81u ? 0x80000000u : 0u;
+        split.context[offset + 1] = (1080u << 16u) | 1920u;
+    }
+    split.context[0x94] = 0;
+    split.context[0x95] = (100u << 16u) | 100u;
+    split.context[0x96] = 500u;
+    split.context[0x97] = (100u << 16u) | 600u;
+    split.context[0x207] |= AgcDriver::Graphics::ViewportIndexExport;
+    const std::array<float, 6> secondViewport{50.0f, 550.0f, 50.0f, 50.0f, 0.5f, 0.5f};
+    for (std::uint32_t index = 0; index < secondViewport.size(); ++index) split.context[0x115 + index] = std::bit_cast<std::uint32_t>(secondViewport[index]);
+    const auto both = AgcDriver::Graphics::DecodeState(split);
+    Require(both.viewportScissors.size() >= 2 && both.viewportScissors[1].offset.x == 500 && both.viewportScissors[1].extent.width == 100 && both.viewportScissors[1].extent.height == 100, "the second viewport's scissor of an attachment-less draw was clipped to the first viewport's render area");
+    Require(both.renderExtent.width == 600 && both.renderExtent.height == 100, "an attachment-less render area does not cover the scissors of every viewport: " + std::to_string(both.renderExtent.width) + "x" + std::to_string(both.renderExtent.height));
+    auto targeted = makeState();
+    targeted.context[0xd] = (16384u << 16u) | 16384u;
+    const auto withTarget = AgcDriver::Graphics::DecodeState(targeted);
+    Require(withTarget.hasColorTarget && withTarget.renderExtent.width == 64 && withTarget.renderExtent.height == 4, "a draw with a color target no longer renders over the target's extent");
+}
+
 void inactiveVertexPointSizeTests() {
     const auto pointSizeState = [] {
         auto queue = makeState();
@@ -7610,6 +7653,52 @@ void descriptorPoolTests() {
         Require(mock.descriptorPools.at(first.pool).resets == 2 && mock.descriptorPools.at(third.pool).resets == 1 && mock.descriptorPools.at(fifth.pool).resets == 1, "descriptor pool ownership was lost after recycling");
     }
     Require(mock.live == 0 && mock.descriptorPools.empty(), "descriptor pool cache leaked Vulkan objects");
+}
+
+void readonlyDescriptorBufferTests() {
+    using namespace AgcDriver::Graphics;
+    for (const bool robust : {false, true}) {
+        mock = MockVulkan{};
+        {
+            auto context = mockContext();
+            context.robustBufferAccess2 = robust;
+            GetBufferPool(context);
+            ShaderRecompiler::RecompileResult program;
+            ShaderRecompiler::DescriptorBinding data{};
+            data.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+            data.role = ShaderRecompiler::DescriptorRole::FlattenedSrt;
+            data.binding = 0;
+            data.count = 1;
+            program.bindings.push_back(data);
+            const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+            bool capacities = true;
+            for (std::size_t draw = 0; draw < 32; ++draw) {
+                program.bindings[0].guestDescriptor.assign(17 + draw % 15, static_cast<std::uint32_t>(draw + 1));
+                mock.writes.clear();
+                ShaderResources resources(context, shader);
+                const auto& info = findWrite(0).buffers.front();
+                const auto size = program.bindings[0].guestDescriptor.size() * sizeof(std::uint32_t);
+                Require(info.range == size && info.offset == 0, "read-only buffer pooling changed descriptor bounds");
+                const auto bytes = mockBufferMemory(info.buffer);
+                Require(std::memcmp(bytes.data(), program.bindings[0].guestDescriptor.data(), size) == 0, "read-only buffer pooling lost shader data");
+                if (robust) {
+                    capacities &= bytes.size() == BufferPool::Capacity(size);
+                    Require(std::all_of(bytes.begin() + static_cast<std::ptrdiff_t>(size), bytes.end(), [](std::byte byte) { return byte == std::byte{0}; }), "robust descriptor padding exposes previous pool contents");
+                } else Require(bytes.size() == size, "a device without robustness2 lost exact buffer bounds");
+            }
+            if (robust) Require(mock.bufferSizes.size() <= 1 && capacities, "read-only descriptor buffers recreate Vulkan objects for changing ranges");
+            Buffer writable(context, 100, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            Require(mockBufferMemory(writable.Handle()).size() == 100, "default storage buffers lost exact writable bounds");
+            constexpr auto host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            Buffer vertex(context, 100, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_VERTEX_BUFFER_BIT, host, Buffer::Bounds::DescriptorRange);
+            Require(mockBufferMemory(vertex.Handle()).size() == 100, "vertex buffer observability was replaced by descriptor bounds");
+            context.bufferDeviceAddress = true;
+            Buffer addressable(context, 100, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT, host, Buffer::Bounds::DescriptorRange);
+            Require(mockBufferMemory(addressable.Handle()).size() == 100 && addressable.DeviceAddress() != 0, "addressable buffers lost exact buffer bounds");
+
+        }
+        Require(mock.live == 0, "read-only descriptor buffer pooling leaked Vulkan objects");
+    }
 }
 
 void descriptorPoolResetFailureTest() {
@@ -16269,6 +16358,10 @@ int main(int argc, char** argv) {
             faultOnlyTemplateRecordTests();
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--readonly-buffer-ranges") {
+            readonlyDescriptorBufferTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--misaligned-shader-data-moves") {
             misalignedShaderDataMoveTests();
             return 0;
@@ -16289,6 +16382,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--command-state") {
             commandStateTests();
             std::cout << "graphics command state suppression tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--attachmentless-render-area") {
+            attachmentlessRenderAreaTests();
+            std::cout << "attachment-less draws render over their scissor\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--command-batch-fence-failure") {
@@ -16748,6 +16846,7 @@ int main(int argc, char** argv) {
         UnsupportedTessellationFieldTests();
         NggVertexWorkgroupTests();
         inactiveVertexPointSizeTests();
+        attachmentlessRenderAreaTests();
         PolygonPrimitiveTests();
         VertexControlTests();
         vertexPointListTests();

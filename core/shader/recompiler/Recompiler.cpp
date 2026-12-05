@@ -28,6 +28,7 @@
 #include <shared_mutex>
 #include <tuple>
 #include <unordered_map>
+#include <utility>
 #include "ControlFlow/include/ControlFlow/GraphBuilder.hpp"
 #include "ControlFlow/include/ControlFlow/Structurizer.hpp"
 #include "RdnaDecoder/include/RdnaDecoder/RdnaInstructionDecoder.hpp"
@@ -522,6 +523,11 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::vector<EmissionFailure> emissionFailures;
     std::unique_ptr<ResultMemoTable> memo;
     std::unique_ptr<ResultMemoTable> maskedMemo;
+    std::shared_ptr<const RecompileResult> lastPatched;
+    std::uint64_t lastPatchedVariant = 0;
+    std::uint64_t lastPatchedHash = 0;
+    std::uint64_t lastPatchedBytes = 0;
+    std::uint64_t lastPatchedUsed = 0;
 };
 
 namespace {
@@ -2047,7 +2053,8 @@ ResultMemoEntry* memoSet(const std::unique_ptr<ResultMemoTable>& table, std::uin
 struct ResultMemoCounters {
     std::atomic<std::uint64_t> hits{0}, patched{0}, misses{0}, evictions{0}, trimmed{0}, populateNanoseconds{0}, patchNanoseconds{0}, mismatches{0};
     std::atomic<std::int64_t> lastReport{0};
-    std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0};
+    std::atomic<std::uint64_t> clock{0}, heldBytes{0}, heldEntries{0}, patchedBytes{0};
+    std::uint64_t budgetedBytes() const { return heldBytes.load(std::memory_order_relaxed) + patchedBytes.load(std::memory_order_relaxed); }
 };
 
 void applyMemoPatch(RecompileResult& result, const MemoPatch& patch, const ResourceSnapshot& snapshot) {
@@ -2165,7 +2172,7 @@ std::function<void()>& resultMemoTrimHook() {
 void trimResultMemo(std::uint64_t budget) {
     std::lock_guard trim(resultMemoTrimMutex());
     auto& counters = resultMemoCounters();
-    for (auto held = counters.heldBytes.load(std::memory_order_relaxed); held > budget; held = counters.heldBytes.load(std::memory_order_relaxed)) {
+    for (auto held = counters.budgetedBytes(); held > budget; held = counters.budgetedBytes()) {
         if (auto hook = std::exchange(resultMemoTrimHook(), nullptr)) hook();
         std::vector<std::shared_ptr<SourceEntry>> sources;
         {
@@ -2179,6 +2186,7 @@ void trimResultMemo(std::uint64_t budget) {
         std::vector<std::pair<std::uint64_t, std::uint64_t>> stamps;
         for (const auto& source : sources) {
             std::lock_guard lock(source->mutex);
+            if (source->lastPatched != nullptr) stamps.emplace_back(source->lastPatchedUsed, source->lastPatchedBytes);
             for (const auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
                 for (const auto& entry : *table) {
@@ -2199,6 +2207,13 @@ void trimResultMemo(std::uint64_t budget) {
         std::uint64_t dropped = 0;
         for (const auto& source : sources) {
             std::lock_guard lock(source->mutex);
+            if (source->lastPatched != nullptr && source->lastPatchedUsed <= threshold) {
+                counters.patchedBytes.fetch_sub(source->lastPatchedBytes, std::memory_order_relaxed);
+                counters.trimmed.fetch_add(1, std::memory_order_relaxed);
+                source->lastPatched = nullptr;
+                source->lastPatchedBytes = 0;
+                ++dropped;
+            }
             for (auto* table : {source->memo.get(), source->maskedMemo.get()}) {
                 if (table == nullptr) continue;
                 for (auto& entry : *table) {
@@ -2415,16 +2430,27 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     {
         std::unique_lock lock(source.mutex, std::defer_lock);
         if (!acquire(lock)) return nullptr;
-        if (auto* set = memoSet(source.memo, index)) {
+        std::shared_ptr<const RecompileResult> hit;
+        const auto poisonedSrtReads = static_cast<std::uint32_t>(snapshot.srtPoison.size()) + snapshot.nullRootReads;
+        if (source.lastPatched != nullptr && source.lastPatchedVariant == variantId && source.lastPatchedHash == hash && source.lastPatched->poisonedSrtReads == poisonedSrtReads) {
+            source.lastPatchedUsed = nextMemoUse();
+            hit = source.lastPatched;
+        } else if (auto* set = memoSet(source.memo, index)) {
             for (std::size_t way = 0; way < ResultMemoWays; ++way) {
                 auto& entry = set[way];
                 if (entry.result == nullptr || entry.variantId != variantId || entry.hash != hash) continue;
                 entry.used = nextMemoUse();
-                counters.hits.fetch_add(1, std::memory_order_relaxed);
-                if (memoHit != nullptr) *memoHit = true;
-                reportResultMemo();
-                return entry.result;
+                hit = entry.result;
+                break;
             }
+        }
+        if (hit != nullptr) {
+            counters.hits.fetch_add(1, std::memory_order_relaxed);
+            if (memoHit != nullptr) *memoHit = true;
+            lock.unlock();
+            if (const auto budget = resultMemoBudget(); !memoOnly && budget != 0 && counters.budgetedBytes() > budget) trimResultMemo(budget);
+            reportResultMemo();
+            return hit;
         }
     }
     const bool masking = MaskedResultMemo();
@@ -2465,6 +2491,23 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
     result->cacheHit = cacheHit;
     std::shared_ptr<const RecompileResult> shared = std::move(result);
     if (donor != nullptr) {
+        std::shared_ptr<const RecompileResult> replaced;
+        {
+            std::unique_lock lock(source.mutex, std::defer_lock);
+            if (memoOnly) lock.try_lock();
+            else lock.lock();
+            if (lock.owns_lock()) {
+                const auto bytes = resultBytes(*shared);
+                counters.patchedBytes.fetch_add(bytes, std::memory_order_relaxed);
+                counters.patchedBytes.fetch_sub(source.lastPatchedBytes, std::memory_order_relaxed);
+                replaced = std::exchange(source.lastPatched, shared);
+                source.lastPatchedVariant = variantId;
+                source.lastPatchedHash = hash;
+                source.lastPatchedBytes = bytes;
+                source.lastPatchedUsed = nextMemoUse();
+            }
+        }
+        if (const auto budget = resultMemoBudget(); !memoOnly && budget != 0 && counters.budgetedBytes() > budget) trimResultMemo(budget);
         reportResultMemo();
         return shared;
     }
@@ -2504,7 +2547,7 @@ std::shared_ptr<const RecompileResult> materializePreparedMemoized(SourceEntry& 
         shared = insert(source.memo, index, hash, nullptr, true);
         if (patch != nullptr && patch->valid) static_cast<void>(insert(source.maskedMemo, maskedIndex, maskedHash, patch, false));
     }
-    if (const auto budget = resultMemoBudget(); budget != 0 && counters.heldBytes.load(std::memory_order_relaxed) > budget) trimResultMemo(budget);
+    if (const auto budget = resultMemoBudget(); budget != 0 && counters.budgetedBytes() > budget) trimResultMemo(budget);
     reportResultMemo();
     return shared;
 }
@@ -2855,7 +2898,7 @@ void InjectNanSpeculationFailures(std::uint32_t count, bool includingExact) {
 
 void SetResultMemoBudget(std::uint64_t bytes) {
     resultMemoBudgetBytes().store(bytes, std::memory_order_relaxed);
-    if (bytes != 0 && resultMemoCounters().heldBytes.load(std::memory_order_relaxed) > bytes) trimResultMemo(bytes);
+    if (bytes != 0 && resultMemoCounters().budgetedBytes() > bytes) trimResultMemo(bytes);
 }
 
 void SetResultMemoTrimHook(std::function<void()> hook) {

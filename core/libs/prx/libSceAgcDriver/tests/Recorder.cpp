@@ -145,6 +145,52 @@ bool collectMappingHistoryTests() {
     return true;
 }
 
+bool committedReadTests() {
+    constexpr std::size_t unit = 65536;
+    auto* memory = static_cast<std::uint8_t*>(AllocateWatched(2 * unit, unit));
+    if (memory == nullptr) return false;
+    struct Cleanup {
+        std::uint8_t* memory;
+        ~Cleanup() {
+            GuestAllocations::Mutation().Remove(memory);
+            ReleaseWatched(memory, 2 * unit);
+        }
+    } cleanup{memory};
+    std::mt19937_64 rng(7);
+    for (std::size_t index = 0; index < 2 * unit; ++index) memory[index] = static_cast<std::uint8_t>(rng() | 1u);
+    GuestAllocations::Mutation().Add(memory, 2 * unit, true, true, false);
+    const auto address = reinterpret_cast<std::uint64_t>(memory);
+    for (const bool flush : {true, false}) {
+        std::vector<std::byte> inside(unit);
+        if (flush) AgcDriver::GuestMemory::ReadCommitted(address + unit / 2, inside);
+        else AgcDriver::GuestMemory::ReadCommittedUnsynced(address + unit / 2, inside);
+        Require(std::memcmp(inside.data(), memory + unit / 2, unit) == 0, "a read of committed memory differs from the guest bytes");
+        std::vector<std::byte> scratch;
+        const auto view = AgcDriver::GuestMemory::ViewCommitted(address + unit / 2, unit, flush, scratch);
+        Require(view.data() == reinterpret_cast<const std::byte*>(memory + unit / 2) && view.size() == unit && scratch.empty(), "a view of committed memory was copied");
+        Require(AgcDriver::GuestMemory::ViewCommitted(address, 0, flush, scratch).empty(), "an empty view has bytes");
+    }
+#ifndef _WIN32
+    auto* partial = static_cast<std::uint8_t*>(mmap(nullptr, 2 * unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    if (partial == MAP_FAILED) throw std::runtime_error("cannot map the partial block");
+    std::memset(partial, 0x5a, 2 * unit);
+    munmap(partial + unit, unit);
+    const auto partialAddress = reinterpret_cast<std::uint64_t>(partial);
+    for (const bool flush : {true, false}) {
+        std::vector<std::byte> straddle(unit);
+        if (flush) AgcDriver::GuestMemory::ReadCommitted(partialAddress + unit - 100, straddle);
+        else AgcDriver::GuestMemory::ReadCommittedUnsynced(partialAddress + unit - 100, straddle);
+        Require(std::all_of(straddle.begin(), straddle.begin() + 100, [](std::byte value) { return value == std::byte{0x5a}; }), "a read crossing a commit edge lost its committed bytes");
+        Require(std::all_of(straddle.begin() + 100, straddle.end(), [](std::byte value) { return value == std::byte{0}; }), "a read crossing a commit edge did not zero the uncommitted bytes");
+        std::vector<std::byte> scratch;
+        const auto view = AgcDriver::GuestMemory::ViewCommitted(partialAddress + unit - 100, unit, flush, scratch);
+        Require(view.size() == straddle.size() && std::memcmp(view.data(), straddle.data(), straddle.size()) == 0, "a view crossing a commit edge differs from the committed read");
+    }
+    munmap(partial, unit);
+#endif
+    return true;
+}
+
 bool partialWatchRestorationTests() {
 #ifdef _WIN32
     constexpr std::size_t bytes = 131072;
@@ -629,9 +675,14 @@ public:
                 function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &features);
                 nullDescriptors = robustness.nullDescriptor == VK_TRUE;
             }
+            const bool robustBuffers = robustness.robustBufferAccess2 == VK_TRUE && supported.robustBufferAccess == VK_TRUE;
+            context.robustBufferAccess2 = robustBuffers;
+            std::printf("robustBufferAccess2=%d\n", robustBuffers);
+            if (robustBuffers) enabled.robustBufferAccess = VK_TRUE;
             robustness = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
-            robustness.nullDescriptor = VK_TRUE;
-            if (nullDescriptors) {
+            robustness.nullDescriptor = nullDescriptors ? VK_TRUE : VK_FALSE;
+            robustness.robustBufferAccess2 = robustBuffers ? VK_TRUE : VK_FALSE;
+            if (nullDescriptors || robustBuffers) {
                 extensionsEnabled.push_back(VK_EXT_ROBUSTNESS_2_EXTENSION_NAME);
                 robustness.pNext = address.pNext;
                 address.pNext = &robustness;
@@ -1742,6 +1793,19 @@ void overlappedRangeTests(Recorder& recorder) {
         }
     }
     Require(matched == 12, "the overlap comparison covered too few overlapped ranges");
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> within;
+    for (const std::size_t first : {0u, 3u, 6u, 10u}) {
+        OverlappedRanges(std::span<const TestRange>(ranges), first, writes, indices);
+        const auto expected = indices;
+        recorder.PendingWriteRangesIn(ranges[first < ranges.size() ? first : ranges.size() - 1].begin, ranges.back().end, within);
+        OverlappedRanges(std::span<const TestRange>(ranges), first, within, indices);
+        Require(indices == expected, "the pending writes within the ranges list other ranges than all pending writes");
+        Require(within.size() <= writes.size(), "the pending writes within a window outnumber all pending writes");
+    }
+    recorder.PendingWriteRangesIn(0x210800, 0x210800, within);
+    Require(within.empty(), "an empty window holds pending writes");
+    recorder.PendingWriteRangesIn(0x1000, 0x2000, within);
+    Require(within.empty(), "a window below every pending write holds some");
     recorder.Sync();
     recorder.PendingWriteRanges(writes);
     Require(writes.empty(), "pending write ranges outlived their batches");
@@ -2156,6 +2220,73 @@ int gpuTimingCompletionTests(const Device& device, bool incomplete) {
         }
     }
     std::cout << "GPU timing batch completion checked, incomplete=" << incomplete << '\n';
+    return 0;
+}
+
+void gpuBreakdownSegmentTests() {
+    using Mark = Recorder::BreakdownMark;
+    const auto mark = [](std::uint8_t kind, std::uint64_t key, std::string label = {}, std::uint64_t views = 0, std::uint32_t draws = 0, std::vector<std::uint64_t> contents = {}) {
+        Mark value;
+        value.kind = kind;
+        value.key = key;
+        value.label = std::move(label);
+        value.views = views;
+        value.draws = draws;
+        value.contents = std::move(contents);
+        return value;
+    };
+    const auto draw = Recorder::ClassKey(Recorder::CommandClass::Draw);
+    const auto fill = Recorder::ClassKey(Recorder::CommandClass::Fill);
+    const auto copy = Recorder::ClassKey(Recorder::CommandClass::Copy);
+    const std::vector<Mark> marks{mark(Recorder::BreakdownHead, 0), mark(Recorder::BreakdownPass, draw, "target A", 7, 3), mark(Recorder::BreakdownAfter, draw), mark(Recorder::BreakdownItem, fill), mark(Recorder::BreakdownPass, draw, "target A", 7, 1), mark(Recorder::BreakdownAfter, draw, {}, 0, 0, {copy, copy}), mark(Recorder::BreakdownPass, draw, "target B", 9, 2), mark(Recorder::BreakdownAfter, draw), mark(Recorder::BreakdownTail, 0)};
+    const std::vector<std::uint64_t> stamps{1000, 1100, 2100, 2150, 2300, 2800, 2900, 4900, 4950};
+    const auto segments = Recorder::BreakdownSegments(marks, stamps, 2.0);
+    Require(segments.size() == 8, "breakdown: every mark but the tail opens a segment");
+    const auto approx = [](double value, double expected) { return value > expected - 1e-9 && value < expected + 1e-9; };
+    Require(!segments[0].pass && segments[0].label == "batch head: untimed" && approx(segments[0].ms, 0.0002), "breakdown: the batch head runs to the first pass");
+    Require(segments[1].pass && segments[1].label == "target A" && segments[1].draws == 3 && approx(segments[1].ms, 0.002) && !segments[1].restart && segments[1].next == "fill", "breakdown: a pass takes the time to its end mark, its draws and the command after it");
+    Require(!segments[2].pass && segments[2].label == "after pass: untimed" && approx(segments[2].ms, 0.0001), "breakdown: the untimed work after a pass is its own segment");
+    Require(!segments[3].pass && segments[3].label == "fill" && approx(segments[3].ms, 0.0003), "breakdown: a timed command runs to the next mark");
+    Require(segments[4].pass && segments[4].restart && segments[4].draws == 1 && segments[4].next == "copy", "breakdown: a pass on the previous pass's attachments is a restart, ended by the first command after it");
+    Require(segments[5].label == "after pass: copy", "breakdown: the commands between passes name the segment");
+    Require(segments[6].pass && !segments[6].restart && segments[6].next == "submit" && approx(segments[6].ms, 0.004), "breakdown: other attachments are no restart and a pass before the tail ends at the submit");
+    const std::vector<std::uint64_t> backwards{1000, 900, 2100, 2150, 2300, 2800, 2900, 4900, 4950};
+    Require(Recorder::BreakdownSegments(marks, backwards, 1.0)[0].ms == 0.0, "breakdown: a stamp before the previous one gives an empty segment");
+    bool refused = false;
+    try {
+        static_cast<void>(Recorder::BreakdownSegments(marks, std::span(stamps).first(3), 1.0));
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Require(refused, "breakdown: marks without their timestamps are refused");
+    Require(Recorder::BreakdownKeyName(0x1234, nullptr) == "program 0x1234" && Recorder::BreakdownKeyName(copy, nullptr) == "copy", "breakdown: keys are named by class or program");
+}
+
+int gpuBreakdownRecordTests(const Device& device) {
+    gpuBreakdownSegmentTests();
+    if (!device.Timestamps()) {
+        std::cout << "skipped, queue timestamp queries unavailable\n";
+        return 77;
+    }
+    Require(Recorder::GpuBreakdownLevel() == 2, "the GPU breakdown recording test requires APS5_GPU_BREAKDOWN=2");
+    std::unique_lock gpu(GpuMutex());
+    int completed = 0;
+    Recorder recorder(device.GetContext());
+    recorder.Activate();
+    for (int round = 0; round < 3; ++round) {
+        static_cast<void>(recorder.Commands());
+        const auto first = recorder.BeginGpuTiming(0x12340);
+        Require(first != Recorder::NoTiming && first >= Recorder::BreakdownIndexBase, "a timed command was not marked");
+        recorder.EndGpuTiming(first);
+        const auto barrier = recorder.BeginGpuTiming(Recorder::CommandClass::DispatchLeading);
+        Require(barrier == Recorder::NoTiming, "a barrier-only class was marked");
+        recorder.EndGpuTiming(barrier);
+        recorder.OnComplete([&] { ++completed; });
+        recorder.Submit();
+        recorder.Sync();
+        Require(completed == round + 1 && recorder.Idle(), "the breakdown marks prevented batch completion");
+    }
+    std::cout << "GPU breakdown segments and marks checked\n";
     return 0;
 }
 
@@ -7454,6 +7585,225 @@ void drawInputReuseTests(const Device& device, Recorder& recorder) {
     Require(recorder.KnownHighestIndex(rangeAddress, 4096, Use::Index16, rangeHighest, &rangeLowest) && rangeHighest == 9u && rangeLowest == 4u, "a kept index range lost its lowest index");
     recorder.Sync();
 }
+
+PFN_vkGetDeviceProcAddr hostBarrierProc = nullptr;
+PFN_vkCmdPipelineBarrier hostBarrierRecord = nullptr;
+PFN_vkCmdUpdateBuffer hostBarrierUpdate = nullptr;
+std::vector<VkCommandBuffer> hostReadBarriers;
+struct HostReadEvent {
+    VkCommandBuffer commands;
+    int kind;
+    VkPipelineStageFlags source;
+    std::vector<VkBuffer> buffers;
+};
+std::vector<HostReadEvent> hostReadEvents;
+
+VKAPI_ATTR void VKAPI_CALL CountHostReadBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkDependencyFlags dependencies, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
+    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 && std::any_of(memory, memory + memoryCount, [](const VkMemoryBarrier& barrier) { return (barrier.dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0; })) {
+        hostReadBarriers.push_back(commands);
+        hostReadEvents.push_back({commands, 0, sourceStage, {}});
+    }
+    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) != 0 && std::any_of(buffers, buffers + bufferCount, [](const VkBufferMemoryBarrier& barrier) { return (barrier.dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0; })) {
+        HostReadEvent event{commands, 1, sourceStage, {}};
+        for (std::uint32_t i = 0; i < bufferCount; ++i) {
+            if ((buffers[i].dstAccessMask & VK_ACCESS_HOST_READ_BIT) != 0) event.buffers.push_back(buffers[i].buffer);
+        }
+        hostReadEvents.push_back(std::move(event));
+    }
+    hostBarrierRecord(commands, sourceStage, destinationStage, dependencies, memoryCount, memory, bufferCount, buffers, imageCount, images);
+}
+
+VKAPI_ATTR void VKAPI_CALL NoteHostReadUpdate(VkCommandBuffer commands, VkBuffer buffer, VkDeviceSize offset, VkDeviceSize bytes, const void* data) {
+    hostReadEvents.push_back({commands, 2, 0, {buffer}});
+    hostBarrierUpdate(commands, buffer, offset, bytes, data);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL HostBarrierResolver(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCmdPipelineBarrier") == 0) {
+        hostBarrierRecord = reinterpret_cast<PFN_vkCmdPipelineBarrier>(hostBarrierProc(device, name));
+        return reinterpret_cast<PFN_vkVoidFunction>(CountHostReadBarrier);
+    }
+    if (std::strcmp(name, "vkCmdUpdateBuffer") == 0) {
+        hostBarrierUpdate = reinterpret_cast<PFN_vkCmdUpdateBuffer>(hostBarrierProc(device, name));
+        return reinterpret_cast<PFN_vkVoidFunction>(NoteHostReadUpdate);
+    }
+    return hostBarrierProc(device, name);
+}
+
+bool hostBarrierTests(const Device& device, Recorder& outer) {
+    auto context = device.GetContext();
+    constexpr std::size_t bytes = 65536;
+    void* block = context.hostImportAlignment != 0 ? AllocateWatched(bytes, 65536) : nullptr;
+    if (block == nullptr) return false;
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, bytes); }
+    } release{block};
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    hostBarrierProc = context.deviceProc;
+    context.deviceProc = HostBarrierResolver;
+    DeviceFunctions functions;
+    FillDeviceFunctions(context, functions);
+    context.functions = &functions;
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    struct Restore {
+        const Context& context;
+        Recorder& recorder;
+        Recorder& outer;
+        void* block;
+        ~Restore() {
+            recorder.Sync();
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+            outer.Activate();
+        }
+    } restore{context, recorder, outer, block};
+    recorder.Activate();
+    const auto* import = HostImportFor(context, address, bytes);
+    if (import == nullptr) return false;
+    std::memset(block, 0, 64);
+    recorder.Sync();
+    hostReadBarriers.clear();
+    constexpr std::uint32_t runs = 4;
+    for (std::uint32_t run = 1; run <= runs; ++run) {
+        const std::array<std::uint32_t, 2> words{run, 0x100u + run};
+        recorder.RecordStore(import->buffer, address - import->base, std::as_bytes(std::span(words.data(), 1)), address);
+        recorder.RecordStore(import->buffer, address + 16 * run - import->base, std::as_bytes(std::span(words.data() + 1, 1)), address + 16 * run);
+        recorder.FlushStores();
+    }
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (int barrier = 0; barrier < 2; ++barrier) RecordMemoryBarrier(context, recorder.Commands(), VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    }
+    const auto commands = recorder.Commands();
+    recorder.Sync();
+    std::array<std::uint32_t, runs + 1> seen{};
+    std::memcpy(&seen[0], block, sizeof(std::uint32_t));
+    for (std::uint32_t run = 1; run <= runs; ++run) std::memcpy(&seen[run], static_cast<const std::byte*>(block) + 16 * run, sizeof(std::uint32_t));
+    Require(seen[0] == runs, "in-place store runs to one label lost their order: the host read " + std::to_string(seen[0]) + " after " + std::to_string(runs) + " runs");
+    for (std::uint32_t run = 1; run <= runs; ++run) Require(seen[run] == 0x100u + run, "an in-place store run's value did not reach the host before the batch's fence");
+    const auto counted = std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands);
+    std::cout << "host barriers: " << counted << " global host-read barriers in a batch of " << runs << " in-place store runs and two host-read barriers recorded through RecordMemoryBarrier\n";
+    Require(counted == 1, "a batch of " + std::to_string(runs) + " in-place store runs and two host-read barriers recorded " + std::to_string(counted) + " global host-read barriers instead of one before its fence");
+    return true;
+}
+
+bool scopedHostBarrierTests(const Device& device, Recorder& outer) {
+    auto context = device.GetContext();
+    constexpr std::size_t bytes = 65536;
+    void* block = context.hostImportAlignment != 0 ? AllocateWatched(bytes, 65536) : nullptr;
+    if (block == nullptr) return false;
+    struct Release {
+        void* block;
+        ~Release() { ReleaseWatched(block, bytes); }
+    } release{block};
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(block, bytes, true, true, true);
+    }
+    hostBarrierProc = context.deviceProc;
+    context.deviceProc = HostBarrierResolver;
+    DeviceFunctions functions;
+    FillDeviceFunctions(context, functions);
+    context.functions = &functions;
+    Recorder recorder(context);
+    context.recorder = &recorder;
+    struct Restore {
+        const Context& context;
+        Recorder& recorder;
+        Recorder& outer;
+        void* block;
+        ~Restore() {
+            recorder.Sync();
+            {
+                GuestAllocations::Mutation mutation;
+                mutation.Remove(block);
+            }
+            HostImportFor(context, reinterpret_cast<std::uint64_t>(block), bytes);
+            outer.Activate();
+        }
+    } restore{context, recorder, outer, block};
+    recorder.Activate();
+    const auto* import = HostImportFor(context, address, bytes);
+    if (import == nullptr) return false;
+    const VkBuffer imported = import->buffer;
+    const auto offset = [&](std::uint64_t at) { return at - import->base; };
+    const auto word = [&](std::size_t at) {
+        std::uint32_t value = 0;
+        std::memcpy(&value, static_cast<const std::byte*>(block) + at, sizeof(value));
+        return value;
+    };
+    std::memset(block, 0, 256);
+    recorder.Sync();
+    hostReadBarriers.clear();
+    hostReadEvents.clear();
+    for (std::uint32_t run = 1; run <= 2; ++run) {
+        recorder.RecordStore(imported, offset(address + 16 * run), std::as_bytes(std::span(&run, 1)), address + 16 * run);
+        recorder.FlushStores();
+    }
+    VkCommandBuffer commands = VK_NULL_HANDLE;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        commands = recorder.Commands();
+        context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, imported, offset(address + 64), 16, 0x5a5a5a5au);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT, std::span(&imported, 1));
+    }
+    std::uint32_t completedFill = 0;
+    recorder.OnComplete([&] { completedFill = word(64); }, std::span<const VkBuffer>());
+    const std::uint32_t label = 0x1abe1u;
+    recorder.RecordStore(imported, offset(address), std::as_bytes(std::span(&label, 1)), address);
+    recorder.Sync();
+    Require(word(16) == 1 && word(32) == 2, "an in-place store run's value did not reach the host before the batch's fence");
+    Require(word(64) == 0x5a5a5a5au && completedFill == 0x5a5a5a5au, "a fill named for the host did not reach the host before the batch's fence and its completion");
+    Require(word(0) == label, "a label stored at submit did not reach the host before the batch's fence");
+    const auto globals = std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands);
+    std::size_t labelStore = hostReadEvents.size();
+    for (std::size_t i = 0; i < hostReadEvents.size(); ++i) {
+        if (hostReadEvents[i].commands == commands && hostReadEvents[i].kind == 2) labelStore = i;
+    }
+    Require(labelStore != hostReadEvents.size(), "the label stored at submit was not recorded in the batch");
+    const auto names = [&](const HostReadEvent& event) { return event.commands == commands && event.kind == 1 && std::find(event.buffers.begin(), event.buffers.end(), imported) != event.buffers.end(); };
+    const auto scopedBefore = std::count_if(hostReadEvents.begin(), hostReadEvents.begin() + static_cast<std::ptrdiff_t>(labelStore), [&](const HostReadEvent& event) { return names(event) && (event.source & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0; });
+    const auto scopedAfter = std::count_if(hostReadEvents.begin() + static_cast<std::ptrdiff_t>(labelStore), hostReadEvents.end(), names);
+    std::cout << "scoped host barriers: " << globals << " global host-read barriers, " << scopedBefore << " import-scoped results-before-label barriers, " << scopedAfter << " import-scoped barriers after the label\n";
+    Require(globals == 0, "a batch whose host reads all name their buffers recorded " + std::to_string(globals) + " global host-read barriers");
+    Require(scopedBefore == 1, "the batch's results reached the host through " + std::to_string(scopedBefore) + " import-scoped barriers before its label instead of one");
+    Require(scopedAfter == 1, "the label stored at submit reached the host through " + std::to_string(scopedAfter) + " import-scoped barriers instead of one");
+    hostReadBarriers.clear();
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        commands = recorder.Commands();
+        context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, imported, offset(address + 96), 16, 0x3c3c3c3cu);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    }
+    recorder.Sync();
+    Require(word(96) == 0x3c3c3c3cu, "a fill read by the host without a named buffer did not reach the host before the batch's fence");
+    Require(std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands) == 1, "a batch with a host read that names no buffer did not keep one global host-read barrier");
+    hostReadBarriers.clear();
+    const std::uint32_t last = 3;
+    recorder.RecordStore(imported, offset(address + 48), std::as_bytes(std::span(&last, 1)), address + 48);
+    recorder.FlushStores();
+    std::uint32_t completedStore = 0;
+    recorder.OnComplete([&] { completedStore = word(48); });
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        commands = recorder.Commands();
+    }
+    recorder.Sync();
+    Require(word(48) == last && completedStore == last, "an in-place store run did not reach a completion that names no buffer");
+    Require(std::count(hostReadBarriers.begin(), hostReadBarriers.end(), commands) == 1, "a batch with a completion that names no buffer did not keep one global host-read barrier");
+    return true;
+}
+
 
 void drawInputInPlaceTests(const Device& device, Recorder& recorder, bool copied = false) {
     auto context = device.GetContext();
@@ -18273,6 +18623,46 @@ int pipelineStoreMemoryBench(const Device& device, std::uint32_t count) {
     }
     return 0;
 }
+bool resourceLabelTests(const Device& device, Recorder& recorder, bool benchmark) {
+    auto context = device.GetContext();
+    Buffer buffer(context, 8, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+    struct Complete {
+        Recorder& recorder;
+        ~Complete() { recorder.Sync(); }
+    } complete{recorder};
+    const auto address = reinterpret_cast<std::uint64_t>(buffer.Bytes().data());
+    recorder.Sync();
+    const auto submissions = recorder.Submissions();
+    std::uint64_t falseWaits = 0;
+    const auto count = benchmark ? 64u : 2u;
+    const auto begin = std::chrono::steady_clock::now();
+    for (std::uint32_t i = 0; i < count; ++i) {
+        const std::uint32_t value = i + 43;
+        context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(recorder.Commands(), buffer.Handle(), 0, 4, value);
+        recorder.NoteLabel(address, std::as_bytes(std::span(&value, 1)), i + 1, 0);
+        auto completed = std::make_shared<bool>(false);
+        Require(recorder.AfterRecordedWork([completed] { *completed = true; }), "the unrelated host completion was not queued");
+        Require(recorder.PendingLabelIn(address, 4) && !recorder.CompletionLabelIn(address, 4), "an ordinary GPU label became a CPU completion store");
+        const bool waited = CompletePendingCpuWrites(context, address, 4);
+        falseWaits += waited;
+        if (!benchmark) Require(!waited && !*completed, "an unrelated host completion forced a wait for an ordinary GPU label");
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+        const VkBufferCopy copy{0, 4, 4};
+        context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, buffer.Handle(), buffer.Handle(), 1, &copy);
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        recorder.Sync();
+        buffer.Invalidate();
+        std::array<std::uint32_t, 2> words{};
+        std::memcpy(words.data(), buffer.Bytes().data(), sizeof(words));
+        Require(*completed && words[0] == value && words[1] == value, "the GPU-ordered consumer lost its value or host completion");
+    }
+    const auto elapsed = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - begin).count();
+    std::cout << "label-bench cases=" << count << " us/case=" << elapsed / count << " submits=" << recorder.Submissions() - submissions << " false_waits=" << falseWaits << '\n';
+    if (!benchmark) Require(recorder.Submissions() - submissions == count, "resource acquisition split an ordered GPU label and its consumer into separate batches");
+    return true;
+}
+
 
 void pipelineCacheTests(const Device& device, bool benchmark) {
     std::thread establishThreadedProcess([] {});
@@ -20272,6 +20662,8 @@ void smallElementDetileTests(Device& device) {
     }
     std::cout << "small element detile tests passed\n";
 }
+void RunDrawLayoutPlanTests(const Context& context);
+void RunDrawCommitterTests(const Context& context, Recorder& recorder, bool benchmark, std::size_t period = 63);
 
 void dataRunAccessTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
@@ -20350,6 +20742,11 @@ int main(int argc, char** argv) {
             std::cout << "interior watched driver write tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--committed-read-only") {
+            if (!committedReadTests()) return 77;
+            std::cout << "committed read tests passed\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--partial-watch-restoration-only") {
             if (!partialWatchRestorationTests()) return 77;
             std::cout << "partial private write-watch restoration tests passed\n";
@@ -20391,6 +20788,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && (std::string_view(argv[1]) == "--gpu-timing-complete-only" || std::string_view(argv[1]) == "--gpu-timing-incomplete-only")) {
             return gpuTimingCompletionTests(device, std::string_view(argv[1]) == "--gpu-timing-incomplete-only");
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-breakdown-only") return gpuBreakdownRecordTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {
             importWatchTests(device);
             return 0;
@@ -20892,6 +21290,20 @@ int main(int argc, char** argv) {
             std::cout << "Pending DCC key store tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--host-barriers-only") {
+            if (!hostBarrierTests(device, recorder)) {
+                std::cout << "skipped, host imports are unavailable\n";
+                return 77;
+            }
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--scoped-host-barriers-only") {
+            if (!scopedHostBarrierTests(device, recorder)) {
+                std::cout << "skipped, host imports are unavailable\n";
+                return 77;
+            }
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--sample-dumps-only") {
             if (device.GetContext().hostImportAlignment == 0) {
                 std::cout << "skipped, host imports are unavailable\n";
@@ -21004,6 +21416,24 @@ int main(int argc, char** argv) {
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::FmaskDecompress);
             msaaClearPassTests(device, recorder, ColorMetadataPass::Mode::EliminateFastClear);
             metadataPassOverMultisampleMemoryTests(device, recorder);
+            return 0;
+        }
+        if (argc == 2 && (std::string_view(argv[1]) == "--resource-label-only" || std::string_view(argv[1]) == "--resource-label-bench")) {
+            return resourceLabelTests(device, recorder, std::string_view(argv[1]) == "--resource-label-bench") ? 0 : 77;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--draw-layout-plan-bench") {
+            RunDrawLayoutPlanTests(device.GetContext());
+            return 0;
+        }
+        if (argc >= 2 && (std::string_view(argv[1]) == "--draw-committer-only" || std::string_view(argv[1]) == "--draw-committer-bench")) {
+            Require(argc <= 3, "draw committer benchmark takes one size period");
+            std::size_t period = 63;
+            if (argc == 3) {
+                const std::string_view value(argv[2]);
+                const auto parsed = std::from_chars(value.data(), value.data() + value.size(), period);
+                Require(parsed.ec == std::errc{} && parsed.ptr == value.data() + value.size() && period > 0 && period <= 1024, "invalid draw committer size period");
+            }
+            RunDrawCommitterTests(device.GetContext(), recorder, std::string_view(argv[1]) == "--draw-committer-bench", period);
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--draw-descriptors-only") {

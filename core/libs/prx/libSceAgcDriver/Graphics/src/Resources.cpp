@@ -14,9 +14,7 @@
 #include <atomic>
 #include <cstdio>
 #include <exception>
-#ifdef __APPLE__
 #include <cstring>
-#endif
 
 namespace AgcDriver::Graphics {
 void WriteCheckpointSentinel(const Context& context, VkCommandBuffer commands);
@@ -38,7 +36,7 @@ VkDeviceSize ClassAllocationBytes(const VkMemoryRequirements& requirements, std:
     return std::max<VkDeviceSize>(requirements.size, (static_cast<VkDeviceSize>(capacity) + alignment - 1) / alignment * alignment);
 }
 
-VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize availableBytes) {
+VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkDeviceMemory memory, VkDeviceSize offset, VkDeviceSize availableBytes, std::size_t* actualBytes = nullptr, std::size_t fallbackBytes = 0) {
     VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     info.size = size;
     info.usage = usage;
@@ -48,31 +46,47 @@ VkBuffer BindExactBuffer(const Context& context, std::size_t size, VkBufferUsage
     try {
         VkMemoryRequirements requirements{};
         context.Resolved(&DeviceFunctions::getBufferMemoryRequirements, "vkGetBufferMemoryRequirements")(context.device, buffer, &requirements);
+        if (fallbackBytes != 0 && (requirements.size > availableBytes || (requirements.alignment != 0 && offset % requirements.alignment != 0))) {
+            context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
+            buffer = VK_NULL_HANDLE;
+            return BindExactBuffer(context, fallbackBytes, usage, memory, offset, availableBytes, actualBytes);
+        }
         Require(requirements.size <= availableBytes, "pooled buffer memory is smaller than the requested buffer");
         Require(requirements.alignment == 0 || offset % requirements.alignment == 0, "pooled buffer offset breaks the requested buffer's alignment");
         Check(context.Resolved(&DeviceFunctions::bindBufferMemory, "vkBindBufferMemory")(context.device, buffer, memory, offset), "vkBindBufferMemory pooled");
     } catch (...) {
-        context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
+        if (buffer != VK_NULL_HANDLE) context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
         throw;
     }
+    if (actualBytes != nullptr) *actualBytes = size;
     return buffer;
 }
 
 }
 
-Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties) : Buffer(context, size, usage, properties, false) {}
+Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, Bounds bounds) : Buffer(context, size, usage, properties, false, bounds) {}
 
 std::shared_ptr<Buffer> Buffer::WithinDeviceLocalHeadroom(const Context& context, std::size_t size, VkBufferUsageFlags usage) {
-    std::shared_ptr<Buffer> buffer(new Buffer(context, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true));
+    std::shared_ptr<Buffer> buffer(new Buffer(context, size, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, true, Bounds::Exact));
     return buffer->ready ? buffer : nullptr;
 }
 
-Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom) : context(context), size(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, properties)), properties(properties) {
+Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties, bool headroom, Bounds bounds) : context(context), size(size), bufferBytes(size), capacity(BufferPool::Capacity(size)), usage(BufferPool::Usage(usage, properties)), properties(properties) {
     Require(size != 0, "zero-sized GPU buffer");
     const bool addressable = (usage & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) != 0;
     Require(!addressable || context.bufferDeviceAddress, "buffer device address is not enabled");
+    constexpr VkMemoryPropertyFlags host = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    constexpr VkBufferUsageFlags allowed = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    const bool ranged = bounds == Bounds::DescriptorRange && context.robustBufferAccess2 && (properties & host) == host && (usage & VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) != 0 && (usage & ~allowed) == 0;
+    if (ranged) bufferBytes = capacity;
+    const auto clearPadding = [&] {
+        if (!ranged) return;
+        constexpr std::size_t alignment = 256;
+        const auto bytes = std::min(capacity - size, (alignment - size % alignment) % alignment);
+        if (bytes != 0) std::memset(static_cast<std::byte*>(mapping) + size, 0, bytes);
+    };
     cache = GetBufferPool(context);
-    if (const auto allocation = cache->Take(size, this->usage, properties, "vkAllocateMemory buffer")) {
+    if (const auto allocation = cache->Take(ranged ? capacity : size, this->usage, properties, "vkAllocateMemory buffer")) {
         buffer = allocation->buffer;
         memory = allocation->memory;
         mapping = allocation->mapping;
@@ -84,12 +98,14 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
 #ifdef __APPLE__
         ClearPooledTail(mapping, size, std::min<VkDeviceSize>(capacity, allocationBytes), properties);
 #endif
-        if (allocation->bufferBytes != size) {
+        bufferBytes = allocation->bufferBytes;
+        if (bufferBytes != size && (!ranged || bufferBytes < size)) {
             context.Resolved(&DeviceFunctions::destroyBuffer, "vkDestroyBuffer")(context.device, buffer, nullptr);
             buffer = VK_NULL_HANDLE;
             deviceAddress = 0;
             try {
-                buffer = BindExactBuffer(context, size, this->usage, memory, offset, allocationBytes);
+                bufferBytes = ranged ? capacity : size;
+                buffer = BindExactBuffer(context, bufferBytes, this->usage, memory, offset, allocationBytes, &bufferBytes, ranged ? size : 0);
                 initializeAddress(usage);
             } catch (...) {
                 release();
@@ -97,11 +113,12 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             }
         }
         ready = true;
+        clearPadding();
         return;
     }
     try {
         VkBufferCreateInfo info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        info.size = size;
+        info.size = bufferBytes;
         info.usage = this->usage;
         info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
         Check(context.Resolved(&DeviceFunctions::createBuffer, "vkCreateBuffer")(context.device, &info, nullptr, &buffer), "vkCreateBuffer");
@@ -134,6 +151,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
             ClearPooledTail(mapping, size, capacity, properties);
 #endif
             ready = true;
+            clearPadding();
             return;
         }
         memory = cache->AllocateMemory(allocation, "vkAllocateMemory buffer");
@@ -141,6 +159,7 @@ Buffer::Buffer(const Context& context, std::size_t size, VkBufferUsageFlags usag
         initializeAddress(usage);
         if ((properties & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) Check(context.Resolved(&DeviceFunctions::mapMemory, "vkMapMemory")(context.device, memory, 0, VK_WHOLE_SIZE, 0, &mapping), "vkMapMemory");
         ready = true;
+        clearPadding();
     } catch (...) {
         release();
         throw;
@@ -153,7 +172,7 @@ Buffer::~Buffer() {
 
 void Buffer::release() noexcept {
     if (ready && cache) {
-        cache->Put({buffer, memory, mapping, deviceAddress, allocationBytes, capacity, usage, properties, offset, slab, size});
+        cache->Put({buffer, memory, mapping, deviceAddress, allocationBytes, capacity, usage, properties, offset, slab, bufferBytes});
         return;
     }
     if (slab) {
@@ -271,8 +290,32 @@ void CopyBuffer(const Context& context, VkCommandBuffer commands, VkBuffer sourc
 }
 
 void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) {
+    const Recorder::BarrierCallerScope caller(__builtin_return_address(0));
+    if (context.recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && context.recorder->RecordsInto(commands)) {
+        context.recorder->Barrier(commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
+        return;
+    }
     const VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess};
     context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, sourceStage, destinationStage, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+}
+
+void RecordMemoryBarrier(const Context& context, VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess, std::span<const VkBuffer> hostReads) {
+    const Recorder::BarrierCallerScope caller(__builtin_return_address(0));
+    if (context.recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread() && context.recorder->RecordsInto(commands)) {
+        context.recorder->Barrier(commands, sourceStage, destinationStage, sourceAccess, destinationAccess, hostReads);
+        return;
+    }
+    if ((destinationStage & VK_PIPELINE_STAGE_HOST_BIT) == 0 || (destinationAccess & VK_ACCESS_HOST_READ_BIT) == 0) {
+        RecordMemoryBarrier(context, commands, sourceStage, destinationStage, sourceAccess, destinationAccess);
+        return;
+    }
+    const VkMemoryBarrier device{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess & ~static_cast<VkAccessFlags>(VK_ACCESS_HOST_READ_BIT | VK_ACCESS_HOST_WRITE_BIT)};
+    std::vector<VkBufferMemoryBarrier> buffers;
+    buffers.reserve(hostReads.size());
+    for (const auto buffer : hostReads) {
+        if (buffer != VK_NULL_HANDLE) buffers.push_back({VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, nullptr, sourceAccess, destinationAccess, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, buffer, 0, VK_WHOLE_SIZE});
+    }
+    context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier")(commands, sourceStage, destinationStage, 0, device.dstAccessMask != 0 ? 1u : 0u, &device, static_cast<std::uint32_t>(buffers.size()), buffers.data(), 0, nullptr);
 }
 
 void FillDeviceFunctions(const Context& context, DeviceFunctions& functions) {
@@ -414,7 +457,10 @@ CommandBatch::CommandBatch(const Context& context) : context(context) {
         Check(context.Function<PFN_vkBeginCommandBuffer>("vkBeginCommandBuffer")(commands, &begin), "vkBeginCommandBuffer");
         WriteCheckpointSentinel(context, commands);
         // Work recorded so far goes first in queue order, so this batch sees its results.
-        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) recorder->Submit();
+        if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->Recording()) {
+            const Recorder::SubmitCauseScope cause(Recorder::SubmitCause::CommandBatch);
+            recorder->Submit();
+        }
         if (context.detiler != nullptr) {
             detiler = context.detiler;
             detiler->BeginStandaloneBatch();
@@ -477,6 +523,7 @@ void CommandBatch::Submit() {
     Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence), "vkQueueSubmit graphics");
     pending = true;
     submitted = true;
+    Recorder::CountCommandBatch(false, 0);
     timing.Mark("queue_submit");
     if (GuestWorkMark::Take(commands)) LibcRunReportMilestone_nid_no_patch(2);
 }
@@ -488,6 +535,7 @@ void CommandBatch::Wait() {
         return;
     }
     PerformanceTimer timing("Graphics.Wait");
+    const auto waitStart = std::chrono::steady_clock::now();
     const auto waitFences = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
     auto result = waitFences(context.device, 1, &fence, VK_TRUE, 5'000'000'000ULL);
     if (result == VK_TIMEOUT) stalledWaits.fetch_add(1, std::memory_order_relaxed);
@@ -496,6 +544,7 @@ void CommandBatch::Wait() {
         std::fprintf(stderr, "[gpu] command batch still running on the GPU after %d s\n", waited);
         result = waitFences(context.device, 1, &fence, VK_TRUE, 5'000'000'000ULL);
     }
+    Recorder::CountCommandBatch(true, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - waitStart).count());
     timing.Mark("fence_wait");
     if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) pending = false;
     Check(result, "vkWaitForFences graphics");

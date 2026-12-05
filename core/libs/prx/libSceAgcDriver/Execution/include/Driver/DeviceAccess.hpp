@@ -22,6 +22,8 @@ public:
 
 private:
     AtomicSharedPtr<VulkanDevice> pointer;
+    std::atomic<VulkanDevice*> raw{nullptr};
+    std::mutex assignment;
 };
 
 class DeviceUseGate {
@@ -30,6 +32,7 @@ public:
     void unlock_shared();
     void lock();
     void unlock();
+    bool ReplacementPending() const { return (state.load(std::memory_order_acquire) & Replacing) != 0; }
 
 private:
     static constexpr std::uint32_t Replacing = 0x80000000u;

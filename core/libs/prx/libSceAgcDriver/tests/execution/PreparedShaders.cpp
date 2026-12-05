@@ -2013,6 +2013,110 @@ void AbiBackgroundClose() {
     AgcDriverShutdown_nid_postfix();
 }
 
+void MemoizedAbiKeys() {
+    static AbiHeader front;
+    static AbiHeader pixel;
+    DescribeFront(front);
+    DescribeAbi(pixel, PassthroughPixelCode, 1, {{0x8, ProgramLow(PassthroughPixelCode.data())}, {0x9, ProgramHigh(PassthroughPixelCode.data())}, {0xa, 0}, {0xb, 0}}, {{0x1b6, 1}, {0x1b3, 2}, {0x1b4, 2}, {0x191, 0}, {0x1c5, 4}});
+    for (auto* header : {&front, &pixel}) AgcDriverRegisterShader_nid_postfix(&header->shader);
+    const std::array<const Shader*, 2> stages{&front.shader, &pixel.shader};
+    std::array<ShaderRegister, 1> primitive{{{0x242, 4}}};
+    std::array<ShaderRegister, 1> context{{{0x191, 0}}};
+    const auto resolve = [&] {
+        AgcDriver::ShaderPreparationScope scope({&front.shader, &pixel.shader});
+        AgcDriverResolveShaderAbi_nid_postfix(&pixel.shader, context, {});
+        AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, context, primitive);
+        AgcDriverResolveGraphicsAbi_nid_postfix(&front.shader, &pixel.shader, 0);
+        scope.Commit();
+    };
+    const auto repeated = [&] {
+        resolve();
+        AgcDriver::DriverDetail::AwaitRegistrationPreparation();
+        AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
+        resolve();
+        const auto before = AgcDriver::DriverDetail::ShaderAbiWorkCounts();
+        for (unsigned index = 0; index < 100; ++index) resolve();
+        const auto after = AgcDriver::DriverDetail::ShaderAbiWorkCounts();
+        Require(after.stateDecodes == before.stateDecodes && after.keyBuilds == before.keyBuilds, "repeated public ABI resolution decoded registered state or rebuilt its ABI key");
+        Require(after.registryLookups == before.registryLookups, "repeated public ABI resolution locked the shader registry");
+    };
+    repeated();
+    std::vector<std::future<void>> workers;
+    workers.reserve(5);
+    std::atomic<int> start{0};
+    try {
+        for (unsigned index = 0; index < 5; ++index) workers.push_back(std::async(std::launch::async, [&] {
+            start.wait(0);
+            if (start.load() == 1) repeated();
+        }));
+    } catch (...) {
+        start.store(-1);
+        start.notify_all();
+        throw;
+    }
+    start.store(1);
+    start.notify_all();
+    for (auto& worker : workers) worker.get();
+    const auto before = AgcDriver::DriverDetail::ShaderAbiWorkCounts();
+    context.front().value = 0x20;
+    primitive.front().value = 3;
+    repeated();
+    const auto changed = AgcDriver::DriverDetail::ShaderAbiWorkCounts();
+    Require(changed.keyBuilds >= before.keyBuilds + 2, "changed ABI registers reused an old key");
+    context.front().value = 0;
+    primitive.front().value = 4;
+    repeated();
+    Require(AgcDriver::DriverDetail::ShaderAbiWorkCounts().keyBuilds == changed.keyBuilds, "restoring ABI registers did not reuse their memoized key");
+    {
+        const auto registry = AgcDriver::DriverDetail::Driver::Get().RegisteredShaders();
+        const auto snapshot = AgcDriver::DriverDetail::RegisteredHeader(*registry, &pixel.shader);
+        {
+            AgcDriver::DriverDetail::ShaderPreparationTransaction transaction;
+            transaction.Edit(*snapshot).registeredAbis.clear();
+            const auto beforeEdit = AgcDriver::DriverDetail::ShaderAbiWorkCounts();
+            AgcDriverResolveShaderAbi_nid_postfix(&pixel.shader, context, {});
+            Require(AgcDriver::DriverDetail::ShaderAbiWorkCounts().registryLookups > beforeEdit.registryLookups, "a committed ABI memo bypassed a transaction's edited shader state");
+            transaction.Commit();
+        }
+        std::lock_guard lock(snapshot->prepared->mutex);
+        Require(snapshot->prepared->registeredAbis.size() == 1, "the edited transaction did not restore its resolved ABI");
+    }
+    repeated();
+    const auto pixelCode = pixel.shader.code;
+    pixel.shader.code = reinterpret_cast<const void*>(0x100);
+    ExpectFailure([&] { AgcDriverResolveShaderAbi_nid_postfix(&pixel.shader, context, {}); }, "unregistered shader");
+    ExpectFailure([&] { AgcDriverResolveGraphicsStagesAbi_nid_postfix(stages, context, primitive); }, "unregistered shader");
+    ExpectFailure([&] { AgcDriverResolveGraphicsAbi_nid_postfix(&front.shader, &pixel.shader, 0); }, "unregistered shader");
+    pixel.shader.code = pixelCode;
+    repeated();
+    pixel.shader.file_header = 0;
+    ExpectFailure([&] { AgcDriverRegisterShader_nid_postfix(&pixel.shader); }, "invalid shader header");
+    pixel.shader.file_header = 0x34333231u;
+    const auto beforeFailedRegistration = AgcDriver::DriverDetail::ShaderAbiWorkCounts();
+    resolve();
+    Require(AgcDriver::DriverDetail::ShaderAbiWorkCounts().registryLookups > beforeFailedRegistration.registryLookups, "a failed registration did not invalidate the committed ABI memo");
+    repeated();
+    auto copy = front;
+    copy.shader.sh_registers = copy.registers.data();
+    AgcDriverResolveShaderAbi_nid_postfix(&copy.shader, {}, primitive);
+    AgcDriverResolveShaderAbi_nid_postfix(&copy.shader, {}, primitive);
+    copy.registers[2].value ^= 2u;
+    ExpectFailure([&] { AgcDriverResolveShaderAbi_nid_postfix(&copy.shader, {}, primitive); }, "replaced shader header");
+    copy.registers[2].value ^= 2u;
+    copy.shader.type = 0;
+    ExpectFailure([&] { AgcDriverResolveShaderAbi_nid_postfix(&copy.shader, {}, primitive); }, "replaced shader header");
+    copy.shader = front.shader;
+    copy.shader.code = reinterpret_cast<const void*>(0x100);
+    ExpectFailure([&] { AgcDriverResolveShaderAbi_nid_postfix(&copy.shader, {}, primitive); }, "unregistered shader");
+    const auto beforeReplacement = AgcDriver::DriverDetail::ShaderAbiWorkCounts();
+    const std::weak_ptr<const AgcDriver::DriverDetail::ShaderRegistry> registryBefore = AgcDriver::DriverDetail::Driver::Get().RegisteredShaders();
+    pixel.context.back().value ^= 1u;
+    AgcDriverRegisterShader_nid_postfix(&pixel.shader);
+    Require(registryBefore.expired(), "ABI key memo retained a replaced shader registry");
+    repeated();
+    Require(AgcDriver::DriverDetail::ShaderAbiWorkCounts().keyBuilds >= beforeReplacement.keyBuilds + 2, "replacing the registry reused its old ABI keys");
+}
+
 void RelocatedHeaders() {
     alignas(256) static const std::array<std::uint32_t, 11> code{0x7e0002ffu, 0, 0x7e0202ffu, 0, 0x7e0402ffu, 0, 0x7e0602ffu, 0x3f800000u, 0xf80008cfu, 0x03020100u, 0xbf810000u};
     struct Header {
@@ -2154,6 +2258,12 @@ int main(int argc, char** argv) {
         Require(SetStdHandle(STD_ERROR_HANDLE, diagnosticError) != 0, "cannot retain native diagnostics during stderr capture");
 #endif
         const std::string_view abiMode = argc == 2 ? argv[1] : "";
+        if (abiMode == "--abi-memo") {
+            if (!OpenVulkanTestDevice()) return VulkanTestSkipped;
+            MemoizedAbiKeys();
+            AgcDriverShutdown_nid_postfix();
+            return 0;
+        }
         const bool abiDeferred = abiMode == "--abi-deferred-compute" || abiMode == "--abi-deferred-concurrent" || abiMode == "--abi-deferred-pixel" || abiMode == "--abi-deferred-stages" || abiMode == "--abi-deferred-rectangle" || abiMode == "--abi-deferred-undecodable-state" || abiMode == "--abi-deferred-registration-failure" || abiMode == "--abi-deferred-vertex-inputs" || abiMode == "--abi-deferred-rectangle-pairs" || abiMode == "--abi-deferred-background-draw" || abiMode == "--abi-deferred-background-progress" || abiMode == "--abi-deferred-background-close";
         Require(argc == 1 || abiDeferred || (argc == 2 && (std::string_view(argv[1]) == "--indirect" || std::string_view(argv[1]) == "--fail-before-registration" || std::string_view(argv[1]) == "--deferred" || std::string_view(argv[1]) == "--deferred-undecodable" || std::string_view(argv[1]) == "--registered-workgroup" || std::string_view(argv[1]) == "--dispatch-ahead-prewarm" || std::string_view(argv[1]) == "--lazy")), "invalid test arguments");
         if (abiDeferred) {
@@ -2222,6 +2332,7 @@ int main(int argc, char** argv) {
         CommittedAbis();
         UnprovenProgramsAtSubmit();
         RegistrationRetry();
+        MemoizedAbiKeys();
         RegistrationWithoutSpecials();
         FetchShaderRegistration();
         Registration(argc == 2);

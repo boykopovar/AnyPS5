@@ -1,8 +1,10 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawRegisterKey.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstdio>
 #include <random>
 #include <stdexcept>
@@ -10,6 +12,17 @@
 
 using namespace AgcDriver;
 using namespace AgcDriver::DriverDetail;
+
+namespace AgcDriver::DriverDetail {
+struct DriverTestAccess {
+    static std::uint64_t identity(const QueueState& queue, const ShaderRegistry& registry) {
+        return Driver::drawIdentityKey(queue, registry);
+    }
+    static std::uint64_t registerKey(const QueueState& queue, const ShaderRegistry& registry, std::uint64_t serial, std::uint64_t* shape, std::array<std::uint64_t, 5>* components) {
+        return Driver::drawRegisterKey(queue, registry, serial, shape, components);
+    }
+};
+}
 
 namespace {
 
@@ -152,6 +165,109 @@ void testShaderSetKey() {
     check(DrawShaderSetKey(queue, first) != DrawShaderSetKey(queue, second), "different shader snapshots shared a shader-set key");
 }
 
+std::uint64_t baselineDrawIdentityKey(const QueueState& queue, const ShaderRegistry& registry) {
+    std::uint64_t key = 0x84222325cbf29ce4ull;
+    const auto mix = [&](std::uint64_t value) { key = (key ^ value) * 0x100000001b3ull; };
+    for (const auto base : {0x008u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
+        const auto low = queue.shader.find(base);
+        const auto high = queue.shader.find(base + 1);
+        if (low == queue.shader.end() || high == queue.shader.end()) { mix(0); continue; }
+        mix(low->second);
+        mix(high->second);
+        const auto resources = queue.shader.find(base + 3);
+        mix(resources == queue.shader.end() ? 0 : resources->second);
+        const auto address = (static_cast<std::uint64_t>(low->second) << 8u) | (static_cast<std::uint64_t>(high->second & 0xffu) << 40u);
+        auto it = registry.upper_bound(address);
+        if (it == registry.begin()) { mix(1); continue; }
+        --it;
+        for (const auto& snapshot : it->second) mix(reinterpret_cast<std::uintptr_t>(snapshot.get()));
+        mix(address - it->first);
+    }
+    return key == 0 ? 1 : key;
+}
+
+std::uint64_t baselineDrawShaderSetKey(const QueueState& queue, const ShaderRegistry& registry) {
+    std::uint64_t key = 0xcbf29ce484222325ull;
+    const auto mix = [&](std::uint64_t value) { key = (key ^ value) * 0x100000001b3ull; };
+    for (const auto base : {0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
+        const auto low = queue.shader.find(base);
+        const auto high = queue.shader.find(base + 1);
+        if (low == queue.shader.end() || high == queue.shader.end()) { mix(0); continue; }
+        const auto address = (static_cast<std::uint64_t>(low->second) << 8u) | (static_cast<std::uint64_t>(high->second & 0xffu) << 40u);
+        auto it = registry.upper_bound(address);
+        if (it == registry.begin()) { mix(1); continue; }
+        --it;
+        for (const auto& snapshot : it->second) mix(reinterpret_cast<std::uintptr_t>(snapshot.get()));
+        mix(address - it->first);
+    }
+    return key;
+}
+
+std::uint64_t baselineDrawRegisterKey(const QueueState& queue, const ShaderRegistry& registry, std::uint64_t serial, std::uint64_t* outputShape, std::array<std::uint64_t, 5>* components) {
+    static const bool allUserWords = std::getenv("APS5_DRAW_KEY_ALL_USER_WORDS") != nullptr;
+    std::uint64_t shape = 0;
+    RegisterStateKeyParts parts;
+    auto key = RegisterStateKey(queue, allUserWords, true, &shape, components == nullptr ? nullptr : &parts);
+    if (components != nullptr) {
+        (*components)[0] = parts.stableRegisters;
+        (*components)[1] = parts.userDataRegisters;
+        (*components)[2] = parts.auxiliaryRegisters;
+        (*components)[3] = serial;
+        (*components)[4] = baselineDrawShaderSetKey(queue, registry);
+    }
+    const auto mix = [&](std::uint64_t value) { key = (key ^ value) * 0x100000001b3ull; shape = (shape ^ value) * 0x100000001b3ull; };
+    mix(serial);
+    mix(queue.splitRenderExtent ? (static_cast<std::uint64_t>((*queue.splitRenderExtent)[0]) << 32u) | (*queue.splitRenderExtent)[1] : 0u);
+    for (const auto base : {0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u}) {
+        const auto low = queue.shader.find(base);
+        const auto high = queue.shader.find(base + 1);
+        if (low == queue.shader.end() || high == queue.shader.end()) { mix(0); continue; }
+        const auto address = (static_cast<std::uint64_t>(low->second) << 8u) | (static_cast<std::uint64_t>(high->second & 0xffu) << 40u);
+        auto it = registry.upper_bound(address);
+        if (it == registry.begin()) { mix(1); continue; }
+        --it;
+        for (const auto& snapshot : it->second) mix(reinterpret_cast<std::uintptr_t>(snapshot.get()));
+        mix(address - it->first);
+    }
+    if (outputShape != nullptr) *outputShape = shape;
+    return key;
+}
+
+void testDrawKeysMatchBaseImplementation() {
+    constexpr std::array<std::uint32_t, 6> bases{0x008u, 0x048u, 0x088u, 0x0c8u, 0x108u, 0x148u};
+    std::mt19937 random(20261023);
+    ShaderRegistry registry;
+    for (std::uint64_t address = 0x1000; address < 0x200000; address += 0x1000) {
+        registry[address].push_back(std::make_shared<ShaderSnapshot>());
+        if ((address & 0x7000u) == 0x3000u) registry[address].push_back(std::make_shared<ShaderSnapshot>());
+    }
+    for (std::uint32_t iteration = 0; iteration < 20000; ++iteration) {
+        QueueState queue;
+        for (std::size_t i = 0; i < bases.size(); ++i) {
+            if ((random() & 7u) != 0) queue.shader[bases[i]] = random() & 0x7fffu;
+            if ((random() & 7u) != 0) queue.shader[bases[i] + 1] = random() & 0xffu;
+            if ((random() & 3u) != 0) queue.shader[bases[i] + 3] = random();
+        }
+        queue.context[random() % 0x300u] = random();
+        queue.shader[0x00b] = random();
+        queue.shader[0x08b] = random();
+        queue.shader[0x10b] = random();
+        queue.userConfig[random() % 0x100u] = random();
+        if ((random() & 3u) == 0) {
+            const std::uint32_t width = random() & 0xffffu;
+            const std::uint32_t height = random() & 0xffffu;
+            queue.splitRenderExtent = std::array<std::uint32_t, 2>{width, height};
+        }
+        const auto serial = (static_cast<std::uint64_t>(random()) << 32u) | random();
+        check(DriverTestAccess::identity(queue, registry) == baselineDrawIdentityKey(queue, registry), "draw identity key differs from the base implementation");
+        std::uint64_t actualShape = 0, expectedShape = 0;
+        std::array<std::uint64_t, 5> actualParts{}, expectedParts{};
+        const auto actualKey = DriverTestAccess::registerKey(queue, registry, serial, &actualShape, &actualParts);
+        const auto expectedKey = baselineDrawRegisterKey(queue, registry, serial, &expectedShape, &expectedParts);
+        check(actualKey == expectedKey && actualShape == expectedShape && actualParts == expectedParts, "draw register key differs from the base implementation");
+    }
+}
+
 
 }
 
@@ -159,6 +275,7 @@ int main() {
     try {
         testFingerprints();
         testShaderSetKey();
+        testDrawKeysMatchBaseImplementation();
         std::puts("Register fingerprint dependencies and mutations passed");
         return 0;
     } catch (const std::exception& error) {

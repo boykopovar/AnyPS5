@@ -38,26 +38,26 @@ struct RegisterState {
 static_assert(offsetof(RegisterState, vectorOut) == 32 && offsetof(RegisterState, avx) == 64 && offsetof(RegisterState, r12) == 72 && offsetof(RegisterState, r13) == 80);
 
 extern "C" {
-std::uint64_t APS5_VABI FaultTestRead(std::uintptr_t address);
-void FaultTestReadSite();
-void FaultTestReadResume();
-std::uint64_t APS5_VABI FaultTestWrite(std::uintptr_t address, std::uint64_t value);
-void FaultTestWriteSite();
-void FaultTestWriteResume();
-std::uint64_t APS5_VABI FaultTestIllegal();
-void FaultTestIllegalSite();
-void FaultTestIllegalResume();
-std::uint64_t APS5_VABI FaultTestDivide(std::int32_t dividend, std::int32_t divisor);
-void FaultTestDivideSite();
-void FaultTestDivideResume();
-void APS5_VABI FaultTestRegisters(std::uintptr_t address, RegisterState* state);
-void FaultTestRegistersSite();
-void FaultTestRegistersResume();
-std::uint64_t APS5_VABI FaultTestJump(std::uintptr_t address, void* buffer);
-void FaultTestJumpSite();
-std::uint64_t APS5_VABI FaultTestSimdDivide();
-void FaultTestSimdDivideSite();
-void FaultTestSimdDivideResume();
+std::uint64_t APS5_VABI FaultTestRead(std::uintptr_t address) __asm__(APS5_ASM_SYMBOL("FaultTestRead"));
+void FaultTestReadSite() __asm__(APS5_ASM_SYMBOL("FaultTestReadSite"));
+void FaultTestReadResume() __asm__(APS5_ASM_SYMBOL("FaultTestReadResume"));
+std::uint64_t APS5_VABI FaultTestWrite(std::uintptr_t address, std::uint64_t value) __asm__(APS5_ASM_SYMBOL("FaultTestWrite"));
+void FaultTestWriteSite() __asm__(APS5_ASM_SYMBOL("FaultTestWriteSite"));
+void FaultTestWriteResume() __asm__(APS5_ASM_SYMBOL("FaultTestWriteResume"));
+std::uint64_t APS5_VABI FaultTestIllegal() __asm__(APS5_ASM_SYMBOL("FaultTestIllegal"));
+void FaultTestIllegalSite() __asm__(APS5_ASM_SYMBOL("FaultTestIllegalSite"));
+void FaultTestIllegalResume() __asm__(APS5_ASM_SYMBOL("FaultTestIllegalResume"));
+std::uint64_t APS5_VABI FaultTestDivide(std::int32_t dividend, std::int32_t divisor) __asm__(APS5_ASM_SYMBOL("FaultTestDivide"));
+void FaultTestDivideSite() __asm__(APS5_ASM_SYMBOL("FaultTestDivideSite"));
+void FaultTestDivideResume() __asm__(APS5_ASM_SYMBOL("FaultTestDivideResume"));
+void APS5_VABI FaultTestRegisters(std::uintptr_t address, RegisterState* state) __asm__(APS5_ASM_SYMBOL("FaultTestRegisters"));
+void FaultTestRegistersSite() __asm__(APS5_ASM_SYMBOL("FaultTestRegistersSite"));
+void FaultTestRegistersResume() __asm__(APS5_ASM_SYMBOL("FaultTestRegistersResume"));
+std::uint64_t APS5_VABI FaultTestJump(std::uintptr_t address, void* buffer) __asm__(APS5_ASM_SYMBOL("FaultTestJump"));
+void FaultTestJumpSite() __asm__(APS5_ASM_SYMBOL("FaultTestJumpSite"));
+std::uint64_t APS5_VABI FaultTestSimdDivide() __asm__(APS5_ASM_SYMBOL("FaultTestSimdDivide"));
+void FaultTestSimdDivideSite() __asm__(APS5_ASM_SYMBOL("FaultTestSimdDivideSite"));
+void FaultTestSimdDivideResume() __asm__(APS5_ASM_SYMBOL("FaultTestSimdDivideResume"));
 }
 
 asm(".text\n"

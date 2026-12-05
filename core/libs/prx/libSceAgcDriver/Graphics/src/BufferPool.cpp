@@ -194,7 +194,7 @@ VkDeviceMemory BufferPool::TakeImageMemory(const VkMemoryAllocateInfo& allocatio
             const auto memory = slots.back().allocation.memory;
             imageOrder.erase(slots.back().order);
             slots.pop_back();
-            if (slots.empty()) deviceTier.free.erase(found);
+            if (slots.empty()) deviceTier.erase(found);
             --deviceTier.slots;
             deviceTier.retainedBytes -= allocation.allocationSize;
             --imageSlots;
@@ -289,13 +289,13 @@ void BufferPool::PutImageMemory(VkDeviceMemory memory, VkDeviceSize bytes, std::
             }
             while (deviceTier.slots != 0 && (deviceTier.retainedBytes + bytes > deviceTier.budget || deviceTier.slots >= maxSlots)) evictOldest(deviceTier, evicted);
             const SlotKey imageKey{allocation.bytes, 0, allocation.properties, memoryType};
-            auto& slots = deviceTier.free[imageKey];
+            auto& slots = deviceTier.slotsFor(imageKey);
             slots.push_back({allocation, ++clock, {}});
             try {
                 slots.back().order = imageOrder.insert(imageOrder.end(), &slots.back());
             } catch (...) {
                 slots.pop_back();
-                if (slots.empty()) deviceTier.free.erase(imageKey);
+                if (slots.empty()) deviceTier.erase(deviceTier.free.find(imageKey));
                 throw;
             }
             ++deviceTier.slots;
@@ -508,19 +508,24 @@ std::optional<BufferAllocation> BufferPool::Take(std::size_t bytes, VkBufferUsag
     auto& tier = tierFor(capacity, properties);
     const auto largest = (&tier == &deviceTier || &tier == &smallDeviceTier) && !exactSizes() && bytes <= std::numeric_limits<std::size_t>::max() / 2 ? std::max(capacity, bytes * 2) : capacity;
     auto found = tier.free.end();
-    for (auto size = capacity; size <= largest && found == tier.free.end(); size = NextCapacity(size)) found = tier.free.find({size, usage, properties, 0, hostPlaced});
+    for (auto size = capacity; size <= largest && found == tier.free.end(); size = NextCapacity(size)) {
+        found = tier.free.find({size, usage, properties, 0, hostPlaced, bytes});
+        if (found != tier.free.end()) continue;
+        const auto sizes = tier.bufferSizes.find({size, usage, properties, 0, hostPlaced});
+        if (sizes == tier.bufferSizes.end()) continue;
+        for (const auto bufferBytes : sizes->second) {
+            const auto candidate = tier.free.find({size, usage, properties, 0, hostPlaced, bufferBytes});
+            if (candidate != tier.free.end() && !candidate->second.empty() && (found == tier.free.end() || candidate->second.back().lastUse > found->second.back().lastUse)) found = candidate;
+        }
+    }
     if (found == tier.free.end() || found->second.empty()) {
         if (!hostPlaced) ++tier.misses;
         return std::nullopt;
     }
     auto& slots = found->second;
-    const auto newest = std::prev(slots.end());
-    auto chosen = newest;
-    for (std::size_t scanned = 1; chosen->allocation.bufferBytes != bytes && scanned < exactSizeScan && chosen != slots.begin(); ++scanned) --chosen;
-    if (chosen->allocation.bufferBytes != bytes) chosen = newest;
-    auto result = chosen->allocation;
-    slots.erase(chosen);
-    if (slots.empty()) tier.free.erase(found);
+    auto result = slots.back().allocation;
+    slots.pop_back();
+    if (slots.empty()) tier.erase(found);
     --tier.slots;
     tier.retainedBytes -= result.allocationBytes;
     ++tier.hits;
@@ -541,7 +546,7 @@ void BufferPool::evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted)
         ++imageEvictions;
     }
     oldest->second.pop_front();
-    if (oldest->second.empty()) tier.free.erase(oldest);
+    if (oldest->second.empty()) tier.erase(oldest);
     --tier.slots;
     ++tier.evictions;
 }
@@ -556,7 +561,7 @@ void BufferPool::evictImageSlot(std::list<Slot*>::iterator order, std::vector<Bu
     deviceTier.retainedBytes -= bytes;
     imageBytes -= bytes;
     found->second.pop_front();
-    if (found->second.empty()) deviceTier.free.erase(found);
+    if (found->second.empty()) deviceTier.erase(found);
     --deviceTier.slots;
     --imageSlots;
     ++deviceTier.evictions;
@@ -607,7 +612,7 @@ VkDeviceSize BufferPool::ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::stea
             selected += allocation.allocationBytes;
             deviceTier.retainedBytes -= allocation.allocationBytes;
             oldest->second.pop_front();
-            if (oldest->second.empty()) deviceTier.free.erase(oldest);
+            if (oldest->second.empty()) deviceTier.erase(oldest);
             --deviceTier.slots;
             ++deviceTier.evictions;
         }
@@ -640,6 +645,7 @@ VkDeviceSize BufferPool::trim() {
         std::lock_guard lock(mutex);
         for (const auto& [tier, retired] : {std::pair{&smallTier, &retiredSmall}, std::pair{&largeTier, &retiredLarge}, std::pair{&deviceTier, &retiredDevice}, std::pair{&smallDeviceTier, &retiredSmallDevice}, std::pair{&hostImageTier, &retiredHostImage}}) {
             tier->free.swap(retired->free);
+            tier->bufferSizes.swap(retired->bufferSizes);
             tier->evictions += tier->slots;
             tier->retainedBytes = 0;
             tier->slots = 0;
@@ -686,7 +692,14 @@ void BufferPool::Put(const BufferAllocation& allocation) noexcept {
             evicted.push_back(allocation);
         } else {
             while (tier.slots != 0 && (tier.retainedBytes + allocation.allocationBytes > tier.budget || tier.slots >= maxSlots)) evictOldest(tier, evicted);
-            tier.free[{allocation.bytes, allocation.usage, allocation.properties, 0, allocation.hostPlaced}].push_back({allocation, ++clock, {}});
+            const SlotKey key{allocation.bytes, allocation.usage, allocation.properties, 0, allocation.hostPlaced, allocation.bufferBytes};
+            auto& slots = tier.slotsFor(key);
+            try {
+                slots.push_back({allocation, ++clock, {}});
+            } catch (...) {
+                if (slots.empty()) tier.erase(tier.free.find(key));
+                throw;
+            }
             ++tier.slots;
             tier.retainedBytes += allocation.allocationBytes;
             if (allocation.slab) MemoryAccounting::RetainPart(device, allocation.memory, allocation.allocationBytes, true);

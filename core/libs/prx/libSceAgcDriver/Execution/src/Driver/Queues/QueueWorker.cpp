@@ -87,11 +87,28 @@ void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress)
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::End);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto localDevice = device.Load();
+    const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::SubmissionEnd);
     if (work) {
         recordDeferredLabels(localDevice.get(), 0);
-        if (localDevice != nullptr) localDevice->SubmitRecorded(true);
+        static const bool submitAtEnd = std::getenv("APS5_SUBMIT_AT_END") != nullptr;
+        if (localDevice != nullptr && !progress && !submitAtEnd && !Graphics::Recorder::PendingLabelSince().has_value() && DrawPipeline::OnCommitterThread() && DrawPipeline::QueuedItems() > 1) {
+            ++submissionCosts(0).endSkipped;
+            DrawPipeline::OweEndSubmit();
+            submitDueAfterCommit(localDevice.get());
+        } else if (localDevice != nullptr) {
+            localDevice->SubmitRecorded(true);
+        }
     }
     if (progress) progress->Publish(localDevice, localDevice ? localDevice->SubmittedEpoch() : 0);
+}
+
+void Driver::SubmitOwedEnd() {
+    if (Graphics::Recorder::RecordedWorkSinceSubmit() == 0) return;
+    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::End);
+    std::lock_guard gpuLock(GuestMemory::GpuMutex());
+    const auto localDevice = device.Load();
+    const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::SubmissionEnd);
+    if (localDevice != nullptr) localDevice->SubmitRecorded(true);
 }
 
 void Driver::wakeQueueZeroForCompletions() {

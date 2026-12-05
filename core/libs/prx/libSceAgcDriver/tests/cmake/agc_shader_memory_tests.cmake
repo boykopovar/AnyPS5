@@ -17,6 +17,10 @@ target_include_directories(agc_driver_image_table_cache_bounds_tests PRIVATE $<T
 
 if(BUILD_TESTING)
     add_test(NAME agc_shader_bindless COMMAND agc_shader_memory_tests --bindless)
+    add_test(NAME agc_shader_srt_tape_walk_growth COMMAND agc_shader_memory_tests --srt-tape-walk-growth)
+    if(WIN32)
+        set_tests_properties(agc_shader_srt_tape_walk_growth PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_shader_table_binding_growth COMMAND agc_shader_memory_tests --table-binding-growth)
     add_test(NAME agc_shader_table_resolution_growth COMMAND agc_shader_memory_tests --table-resolution-growth)
     add_test(NAME agc_shader_empty_table_resolution COMMAND agc_shader_memory_tests --empty-table-resolution)

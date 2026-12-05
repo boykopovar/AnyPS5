@@ -1173,7 +1173,7 @@ public:
         {
             const Lock lock(_lock);
             if (take != Take::Fresh && !covers(begin, end)) return false;
-            forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
+            forEachWrittenPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
                 if ((state & Written) == 0) return;
                 const bool fresh = (state & Fresh) != 0;
                 if ((take == Take::Armed && fresh) || (take == Take::Fresh && !fresh)) return;
@@ -1248,8 +1248,9 @@ public:
 
     void openHostWrite(std::uintptr_t begin, std::uintptr_t end) {
         _hostWrites.emplace_back(begin, end);
+        ProtectRun run;
         forEachPage(begin, end, [&](std::uintptr_t page, std::uint8_t& state) {
-            if ((state & Protected) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+            if ((state & Protected) != 0) run.add(page, _page, state & ProtectionMask);
             state = static_cast<std::uint8_t>((state & (ProtectionMask | Fresh)) | Written);
         });
     }
@@ -1393,6 +1394,33 @@ private:
     struct Range {
         std::uintptr_t end;
         std::vector<std::uint8_t> pages;
+    };
+
+    struct ProtectRun {
+        void add(std::uintptr_t page, std::uintptr_t size, int wanted) {
+            if (protection == wanted && end == page) {
+                end = page + size;
+                return;
+            }
+            flush();
+            begin = page;
+            end = page + size;
+            pageSize = size;
+            protection = wanted;
+        }
+        void flush() {
+            if (protection >= 0 && ::mprotect(reinterpret_cast<void*>(begin), end - begin, protection) != 0) {
+                for (auto page = begin; page < end; page += pageSize) ::mprotect(reinterpret_cast<void*>(page), pageSize, protection);
+            }
+            protection = -1;
+        }
+        ~ProtectRun() {
+            flush();
+        }
+        std::uintptr_t begin = 0;
+        std::uintptr_t end = 0;
+        std::uintptr_t pageSize = 0;
+        int protection = -1;
     };
 
     struct Mutex {
@@ -1772,6 +1800,32 @@ private:
         }
     }
 
+    template <typename TFunction>
+    void forEachWrittenPage(std::uintptr_t begin, std::uintptr_t end, TFunction function) {
+        constexpr std::uint64_t writtenBits = 0x0101010101010101ull * Written;
+        auto it = _ranges.upper_bound(begin);
+        if (it != _ranges.begin()) --it;
+        for (; it != _ranges.end() && it->first < end; ++it) {
+            const auto first = std::max(begin, it->first);
+            const auto last = std::min(end, it->second.end);
+            auto* states = it->second.pages.data();
+            auto index = (first - it->first) / _page;
+            const auto stop = first < last ? (last - it->first) / _page : index;
+            while (index < stop) {
+                if (stop - index >= 8) {
+                    std::uint64_t word;
+                    std::memcpy(&word, states + index, sizeof(word));
+                    if ((word & writtenBits) == 0) {
+                        index += 8;
+                        continue;
+                    }
+                }
+                function(it->first + index * _page, states[index]);
+                ++index;
+            }
+        }
+    }
+
     void protect(std::uintptr_t begin, std::uintptr_t end) {
         std::uintptr_t runStart = 0;
         std::uintptr_t previous = begin;
@@ -1820,10 +1874,12 @@ private:
             it = _ranges.erase(it);
             const auto cutBegin = std::max(begin, rangeBegin);
             const auto cutEnd = std::min(end, rangeEnd);
+            ProtectRun run;
             for (auto page = cutBegin; page < cutEnd; page += _page) {
                 const auto state = pages[(page - rangeBegin) / _page];
-                if ((state & (Protected | ReadTrapped)) != 0) ::mprotect(reinterpret_cast<void*>(page), _page, state & ProtectionMask);
+                if ((state & (Protected | ReadTrapped)) != 0) run.add(page, _page, state & ProtectionMask);
             }
+            run.flush();
             if (rangeBegin < cutBegin) _ranges.emplace(rangeBegin, Range{cutBegin, std::vector<std::uint8_t>(pages.begin(), pages.begin() + (cutBegin - rangeBegin) / _page)});
             if (cutEnd < rangeEnd) it = _ranges.emplace(cutEnd, Range{rangeEnd, std::vector<std::uint8_t>(pages.begin() + (cutEnd - rangeBegin) / _page, pages.end())}).first;
         }
