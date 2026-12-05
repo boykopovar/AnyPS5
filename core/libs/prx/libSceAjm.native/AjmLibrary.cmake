@@ -10,6 +10,6 @@ function(add_sce_ajm_library target)
             ${CMAKE_SOURCE_DIR}/3rdparty/LibAtrac9/C/src
             ${CMAKE_SOURCE_DIR}/3rdparty/vgmstream/src/coding/libs
     )
-    target_link_libraries(${target} PRIVATE atrac9 atrac9_vibration ffmpeg libc libkernel)
+    target_link_libraries(${target} PRIVATE atrac9 atrac9_vibration ffmpeg opus libc libkernel)
     configure_windows_unwind(${target})
 endfunction()
