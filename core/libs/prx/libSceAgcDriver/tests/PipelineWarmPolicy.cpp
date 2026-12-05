@@ -41,6 +41,12 @@ void ParseTests() {
     Require(probe.probe && probe.dryRun, "--probe does not imply --dry-run");
     Require(probe.key && *probe.key == 0xc3b5d8a2fed3afe2ull, "--key is not read as hexadecimal");
     Require(probe.workers == 1 && probe.capMiB && *probe.capMiB == 0, "--workers or --memory-cap-mib was not read");
+    const auto oldKey = Parse({"--cache-root", "cache", "--retranslate", "C3B5d8a2fed3afe2"});
+    Require(oldKey.retranslateFrom == 0xc3b5d8a2fed3afe2ull && !oldKey.inputs, "--retranslate did not select the old key");
+    const auto inputFile = Parse({"--cache-root", "cache", "--inputs", "seed/pipelines.inputs"});
+    Require(inputFile.inputs == std::filesystem::path("seed/pipelines.inputs") && !inputFile.retranslateFrom, "--inputs did not select the named store");
+    Require(Throws({"--cache-root", "cache", "--inputs", "seed", "--retranslate", "1"}), "two retranslation sources are accepted");
+    Require(Throws({"--cache-root", "cache", "--inputs", "seed", "--probe"}), "retranslation accepted a read-only mode");
     Require(Parse({"--help"}).help, "--help without a root is refused");
     Require(Throws({}), "a missing --cache-root is accepted");
     Require(Throws({"--cache-root"}), "--cache-root without a value is accepted");

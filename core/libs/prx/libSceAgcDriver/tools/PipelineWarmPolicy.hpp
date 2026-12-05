@@ -19,6 +19,8 @@ inline constexpr std::uint64_t MaximumCapMiB = 20480;
 struct Options {
     std::filesystem::path cacheRoot;
     std::optional<std::uint64_t> key;
+    std::optional<std::uint64_t> retranslateFrom;
+    std::optional<std::filesystem::path> inputs;
     unsigned workers = 6;
     bool dryRun = false;
     bool probe = false;
@@ -58,6 +60,12 @@ inline Options Parse(std::span<const std::string_view> arguments) {
             options.cacheRoot = std::filesystem::path(std::string(root));
         }
         else if (argument == "--key" && !options.key) options.key = ParseNumber(argument, value(), 0, UINT64_MAX, 16);
+        else if (argument == "--retranslate" && !options.retranslateFrom) options.retranslateFrom = ParseNumber(argument, value(), 0, UINT64_MAX, 16);
+        else if (argument == "--inputs" && !options.inputs) {
+            const auto file = value();
+            if (file.empty()) throw std::runtime_error("--inputs needs a file");
+            options.inputs = std::filesystem::path(file);
+        }
         else if (argument == "--workers") options.workers = static_cast<unsigned>(ParseNumber(argument, value(), 1, 64));
         else if (argument == "--dry-run") options.dryRun = true;
         else if (argument == "--probe") options.probe = true;
@@ -75,6 +83,8 @@ inline Options Parse(std::span<const std::string_view> arguments) {
     if (options.help) return options;
     if (options.cacheRoot.empty()) throw std::runtime_error("--cache-root DIRECTORY is required: the root the title's shader cache uses");
     if (options.probe) options.dryRun = true;
+    if (options.inputs && options.retranslateFrom) throw std::runtime_error("use either --inputs or --retranslate");
+    if ((options.inputs || options.retranslateFrom) && options.dryRun) throw std::runtime_error("retranslation needs build mode");
     if (options.killMiB >= options.stopMiB) throw std::runtime_error("--kill-free-mib must be below --stop-free-mib");
     if (options.stopMiB > options.reserveMiB) throw std::runtime_error("--reserve-mib must be at least --stop-free-mib");
     return options;

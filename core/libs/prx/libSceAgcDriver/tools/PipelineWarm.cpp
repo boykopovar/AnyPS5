@@ -1,6 +1,8 @@
 #include "PipelineWarmPolicy.hpp"
+#include "PipelineRetranslate.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderDiskCache.hpp"
 #include <atomic>
@@ -29,7 +31,7 @@ namespace {
 using AgcDriver::PipelineWarm::MiB;
 using AgcDriver::PipelineWarm::Options;
 
-enum ExitCode { Done = 0, Failed = 1, NothingToWarm = 2, Memory = 3, InUse = 4 };
+enum ExitCode { Done = 0, Failed = 1, NothingToWarm = 2, Memory = 3, InUse = 4, Uncovered = 5, Deferred = 6 };
 
 void SetEnvironment(const char* name, const std::string& value, bool keepExisting) {
     if (keepExisting && std::getenv(name) != nullptr) return;
@@ -227,11 +229,22 @@ int Run(const Options& options) {
         return Failed;
     }
     const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
+    std::filesystem::path sourcePath;
+    if (options.inputs) {
+        sourcePath = std::filesystem::absolute(*options.inputs);
+    } else if (options.retranslateFrom) {
+        if (*options.retranslateFrom == key) throw std::runtime_error("--retranslate needs an older cache key");
+        sourcePath = std::filesystem::absolute(options.cacheRoot / Hex(*options.retranslateFrom) /
+                                                AgcDriver::Graphics::PipelineInputsPath().filename());
+    }
     std::error_code error;
-    if (!std::filesystem::is_regular_file(directory / "pipelines.journal", error)) {
-        std::fprintf(stderr, "pipeline warm: %s has no pipeline journal; nothing to warm\n", directory.string().c_str());
+    const auto sourceFile = sourcePath.empty() ? directory / "pipelines.journal" : sourcePath;
+    if (!std::filesystem::is_regular_file(sourceFile, error)) {
+        if (sourcePath.empty()) std::fprintf(stderr, "pipeline warm: %s has no pipeline journal; nothing to warm\n", directory.string().c_str());
+        else std::fprintf(stderr, "pipeline warm: %s has no pipeline input store; nothing to warm\n", sourcePath.string().c_str());
         return NothingToWarm;
     }
+    if (!sourcePath.empty()) sourcePath = std::filesystem::canonical(sourcePath);
     const auto available = AvailableBytes();
     if (!AgcDriver::PipelineWarm::MayStart(available, options)) {
         std::fprintf(stderr, "pipeline warm: %llu MiB free is not above --reserve-mib %llu; not starting\n", static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(options.reserveMiB));
@@ -239,16 +252,31 @@ int Run(const Options& options) {
     }
     const auto cap = options.dryRun ? 0 : AgcDriver::PipelineWarm::MemoryCapBytes(available, options);
     const ProcessBounds bounds(options, cap);
+    if (!sourcePath.empty()) std::filesystem::create_directories(directory);
     const auto use = AgcDriver::Graphics::PipelineJournalUse::TryAcquire(directory, AgcDriver::Graphics::PipelineJournalUse::Mode::Exclusive);
     if (use == nullptr) {
         std::fprintf(stderr, "pipeline warm: another process (a title or a warm) uses %s; not starting\n", directory.string().c_str());
         return InUse;
     }
-    std::fprintf(stdout, "[pipeline-warm] key %s root %s mode %s workers %u free %llu MiB memory cap %llu MiB\n", Hex(key).c_str(), options.cacheRoot.string().c_str(), options.probe ? "probe" : options.dryRun ? "dry-run" : "build", options.workers, static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(cap / MiB));
+    std::unique_ptr<AgcDriver::Graphics::PipelineJournalUse> sourceUse;
+    std::optional<AgcDriver::Graphics::PipelineInputsContents> captured;
+    if (!sourcePath.empty()) {
+        if (std::filesystem::equivalent(sourcePath.parent_path(), directory, error)) throw std::runtime_error("source and target share a cache directory");
+        sourceUse = AgcDriver::Graphics::PipelineJournalUse::TryAcquire(sourcePath.parent_path(), AgcDriver::Graphics::PipelineJournalUse::Mode::Exclusive);
+        if (sourceUse == nullptr) {
+            std::fprintf(stderr, "pipeline warm: another process uses the source pipeline input store\n");
+            return InUse;
+        }
+        captured = AgcDriver::Graphics::ReadPipelineInputs(sourcePath);
+        if (!captured->headerValid || captured->validBytes != captured->bytes) throw std::runtime_error("the source pipeline input store is unreadable or incomplete");
+    }
+    const auto runMode = captured ? "retranslate" : options.probe ? "probe" : options.dryRun ? "dry-run" : "build";
+    std::fprintf(stdout, "[pipeline-warm] key %s root %s mode %s workers %u free %llu MiB memory cap %llu MiB\n", Hex(key).c_str(), options.cacheRoot.string().c_str(), runMode, options.workers, static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(cap / MiB));
     std::fflush(stdout);
     const auto blobBefore = BlobBytes(directory);
     const auto started = std::chrono::steady_clock::now();
     AgcDriver::VulkanDevice::PipelineWarmTotals totals;
+    AgcDriver::Tools::RetranslateReport retranslated;
     bool probing = false;
     bool stopped = false;
     std::uint64_t lowest = available;
@@ -261,12 +289,20 @@ int Run(const Options& options) {
         if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
         {
             const Watchdog watchdog(options, bounds, device);
-            totals = device.WarmPipelineJournal();
+            if (captured) retranslated = AgcDriver::Tools::RetranslateComputeInputs(*captured, device, options.workers, [&] { return watchdog.Stopped(); });
+            else totals = device.WarmPipelineJournal();
             stopped = watchdog.Stopped();
             lowest = std::min(lowest, watchdog.LowestBytes());
         }
     }
     AgcDriver::StopProfileOutput_nid_no_patch();
+    if (captured) {
+        std::fprintf(stdout, "[pipeline-retranslate] compute records: %zu verified, %zu deferred, %zu uncovered; %zu build jobs\n",
+                     retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
+        if (stopped) return Memory;
+        if (retranslated.uncovered != 0) return Uncovered;
+        return retranslated.deferred == 0 ? Done : Deferred;
+    }
     const auto journal = AgcDriver::Graphics::PipelineJournalTotals();
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
     std::fprintf(stdout,
@@ -292,8 +328,9 @@ int main(int argc, char** argv) {
         if (options.help) {
             std::cout << "agc_pipeline_warm --cache-root DIRECTORY [--key HEX] [--workers N] [--dry-run] [--probe] [--stop-free-mib M] [--kill-free-mib M] [--reserve-mib M] [--memory-cap-mib M] [--cpu-percent P] [--no-job]\n"
                          "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
+                         "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute requests into the current key.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
-                         "Exit codes: 0 done, 1 failed, 2 no journal, 3 stopped or refused for memory, 4 the cache is in use.\n";
+                         "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs, 6 deferred inputs.\n";
             return Done;
         }
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", options.cacheRoot.string(), false);

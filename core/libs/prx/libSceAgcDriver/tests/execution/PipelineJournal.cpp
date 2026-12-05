@@ -1034,7 +1034,11 @@ void UndecodableModuleIsNotExpanded() {
 
 int main(int argc, char** argv) {
     try {
-        const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
+        const bool computeInput = argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input";
+        const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
+        const bool externalDirectory = (computeInput && argc == 3) || verifyRetranslation;
+        const auto directory = externalDirectory ? std::filesystem::path(argv[2]) :
+            std::filesystem::temp_directory_path() / ("aps5-pipeline-journal-test-" + std::to_string(std::random_device{}()));
         std::filesystem::create_directories(directory);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", directory.string());
@@ -1042,15 +1046,14 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_VERIFY_SET_LAYOUTS", "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
-        const bool computeInput = argc == 2 && std::string_view(argv[1]) == "--compute-input";
         if (computeInput) SetEnvironment("APS5_PIPELINE_INPUTS", "1");
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
                 std::error_code error;
-                std::filesystem::remove_all(directory, error);
+                if (!directory.empty()) std::filesystem::remove_all(directory, error);
             }
-        } cleanup{directory};
+        } cleanup{externalDirectory ? std::filesystem::path{} : directory};
         KeepVulkanDriversLoaded();
         if (argc == 2 && std::string(argv[1]) == "--compile-reserve") {
             {
@@ -1092,6 +1095,33 @@ int main(int argc, char** argv) {
                         "retranslation did not restore the request fields or disable the shader disk cache");
                 const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
                 Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
+                if (externalDirectory) {
+                    device->WaitForPipelineJournalReplay();
+                    device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                    device->WaitIdle();
+                    FlushPipelineJournal();
+                }
+                return 0;
+            }
+            if (verifyRetranslation) {
+                using namespace AgcDriver::Graphics;
+                device->WaitForPipelineJournalReplay();
+                const auto journal = PipelineJournalTotals();
+                Require(journal.loadedRecipes == 1 && journal.replayedCompute + journal.replayPresent == 1 &&
+                        journal.replayFailed == 0 && journal.replayRejected == 0,
+                        "the boot device did not replay the retranslated compute pipeline");
+                const auto checked = AgcDriver::Tools::CheckPipelineInputs({PipelineInputsPath(), PipelineJournalPath()});
+                Require(checked.readable && checked.compute == 1 && checked.matched == 1,
+                        "the rebuilt pipeline's input store does not match the target journal");
+                Block block(BlockBytes);
+                const auto code = ComputeCode(0);
+                const auto shader = CompileCompute(*device, code, AddressWords(block), 32);
+                const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts();
+                device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                device->WaitIdle();
+                Require(AgcDriver::VulkanDevice::ComputePipelineCounts().created == before.created,
+                        "the first dispatch compiled a new pipeline after retranslation");
+                ExpectConstantStore(block, "the replayed compute pipeline");
                 return 0;
             }
         }

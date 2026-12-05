@@ -1210,7 +1210,8 @@ if(MINGW)
 endif()
 configure_windows_unwind(agc_shader_precompile)
 
-add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL tools/PipelineWarm.cpp)
+add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL
+        tools/PipelineWarm.cpp tools/PipelineRetranslate.cpp tools/PipelineInputsCheck.cpp)
 target_include_directories(agc_pipeline_warm PRIVATE
         ${LIBS_INCLUDE_DIR}
         ${CMAKE_SOURCE_DIR}/core/shader/recompiler
@@ -1222,6 +1223,21 @@ set_target_properties(agc_pipeline_warm PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_pipeline_warm)
 if(WIN32)
     target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
+endif()
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
+    add_test(NAME agc_driver_pipeline_retranslate_compute COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslateCompute.cmake")
+    set_tests_properties(agc_driver_pipeline_retranslate_compute PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "compute retranslation fixture requires Vulkan"
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_retranslate_compute PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
 endif()
 
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
