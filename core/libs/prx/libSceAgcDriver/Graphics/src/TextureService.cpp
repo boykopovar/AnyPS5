@@ -486,9 +486,25 @@ std::uint32_t TextureService::acquireSampler(VkSampler sampler, Recorder& record
     return ref.slot;
 }
 
+void TextureService::holdBackings(const BindlessResolution& resolution) {
+    for (const auto& backing : resolution.backings) {
+        if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+        auto& held = backings[backing.allocation];
+        if (held.references++ == 0u) {
+            held.bytes = backing.bytes;
+            pinnedBytes += backing.bytes;
+        }
+    }
+}
+
 void TextureService::discard(const BindlessResolution& resolution, Recorder& recorder) {
-    if (resolution.owner != nullptr) recorder.Keep(resolution.owner);
-    if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
+    if (resolution.owner != nullptr) {
+        recorder.Retain(resolution.owner);
+        for (const auto& backing : resolution.backings) {
+            if (!backings.contains(backing.allocation)) recorder.KeepBytes(backing.allocation, backing.bytes);
+        }
+    }
+    recorder.Retain(resolution.samplerOwner);
 }
 
 void TextureService::releaseResolution(const BindlessResolution& resolution, Recorder& recorder) {
@@ -510,14 +526,17 @@ void TextureService::releaseResolution(const BindlessResolution& resolution, Rec
         }
     }
     if (resolution.owner != nullptr) {
-        auto found = owners.find(resolution.owner.get());
-        if (found != owners.end() && --found->second.references == 0u) {
-            pinnedBytes -= std::min(pinnedBytes, found->second.bytes);
-            owners.erase(found);
+        for (const auto& backing : resolution.backings) {
+            if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+            const auto found = backings.find(backing.allocation);
+            Require(found != backings.end() && found->second.references != 0u, "a bindless entry released a backing it did not hold");
+            if (--found->second.references == 0u) {
+                pinnedBytes -= found->second.bytes;
+                backings.erase(found);
+            }
         }
-        recorder.Keep(resolution.owner);
     }
-    if (resolution.samplerOwner != nullptr) recorder.Keep(resolution.samplerOwner);
+    discard(resolution, recorder);
 }
 
 namespace {
@@ -546,8 +565,10 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
 
 void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed) {
     auto entry = entries.extract(entries.try_emplace(key).first);
-    decltype(owners) stagedOwners;
-    if (resolution.owner != nullptr) stagedOwners.try_emplace(resolution.owner.get());
+    decltype(backings) stagedBackings;
+    for (const auto& backing : resolution.backings) {
+        if (backing.allocation != nullptr && backing.bytes != 0u) stagedBackings.try_emplace(backing.allocation);
+    }
     decltype(perUseKeys) stagedPerUse;
     if (resolution.perUse) stagedPerUse.insert(key);
     auto value = resolution.value;
@@ -569,11 +590,14 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         releaseResolution(partial, recorder);
         throw;
     }
-    if (resolution.owner != nullptr) {
-        auto& owner = owners.insert(stagedOwners.extract(resolution.owner.get())).position->second;
-        if (owner.references++ == 0u) {
-            owner.bytes = resolution.bytes;
-            pinnedBytes += resolution.bytes;
+    for (const auto& backing : resolution.backings) {
+        if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+        auto found = backings.find(backing.allocation);
+        if (found == backings.end()) found = backings.insert(stagedBackings.extract(backing.allocation)).position;
+        auto& held = found->second;
+        if (held.references++ == 0u) {
+            held.bytes = backing.bytes;
+            pinnedBytes += backing.bytes;
         }
     }
     entry.mapped() = Entry{value, std::move(resolution), lastUsed};
@@ -649,8 +673,10 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         else if (kept.perUse && perUseKeys.insert(key).second) ++perUseEpoch;
         return;
     }
-    decltype(owners) stagedOwners;
-    if (fresh.owner != nullptr) stagedOwners.try_emplace(fresh.owner.get());
+    decltype(backings) stagedBackings;
+    for (const auto& backing : fresh.backings) {
+        if (backing.allocation != nullptr && backing.bytes != 0u) stagedBackings.try_emplace(backing.allocation);
+    }
     decltype(perUseKeys) stagedPerUse;
     if (fresh.perUse) stagedPerUse.insert(key);
     if (found->second.resolution.owner != nullptr)
@@ -692,13 +718,11 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
-    if (fresh.owner != nullptr) {
-        auto& owner = owners.insert(stagedOwners.extract(fresh.owner.get())).position->second;
-        if (owner.references++ == 0u) {
-            owner.bytes = fresh.bytes;
-            pinnedBytes += fresh.bytes;
-        }
+    for (const auto& backing : fresh.backings) {
+        if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+        if (!backings.contains(backing.allocation)) backings.insert(stagedBackings.extract(backing.allocation));
     }
+    holdBackings(fresh);
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
@@ -1088,10 +1112,10 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     for (const auto& [used, key] : idle) {
         if (targetBytes != 0 ? projected <= targetBytes : staged.size() >= wanted) break;
         staged.insert(key);
-        const auto& owner = entries.at(key).resolution.owner;
-        if (owner == nullptr) continue;
-        const auto found = owners.find(owner.get());
-        if (found != owners.end() && ++dropping[owner.get()] == found->second.references) projected -= std::min(projected, found->second.bytes);
+        for (const auto& backing : entries.at(key).resolution.backings) {
+            const auto found = backings.find(backing.allocation);
+            if (found != backings.end() && ++dropping[backing.allocation] == found->second.references) projected -= found->second.bytes;
+        }
     }
     if (staged.empty()) return false;
     commitEviction(staged, recorder);

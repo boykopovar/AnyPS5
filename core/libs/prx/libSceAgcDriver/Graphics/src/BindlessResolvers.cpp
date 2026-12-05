@@ -215,6 +215,10 @@ BindlessResolution DriverBindlessResolver::Commit(const BindlessPrepared& prepar
         resolution.sampler = sampler->Handle();
         resolution.samplerOwner = std::move(sampler);
     }
+    resolution.backings[0] = {texture->AllocationIdentity(), static_cast<std::size_t>(texture->AllocationBytes())};
+    if (const auto& source = texture->SharedStorageSource(); source != nullptr) {
+        resolution.backings[1] = {source.get(), static_cast<std::size_t>(source->BudgetBytes())};
+    }
     resolution.owner = std::move(texture);
     return resolution;
 }

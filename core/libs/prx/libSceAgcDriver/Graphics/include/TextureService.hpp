@@ -57,6 +57,11 @@ struct BindlessPrepared {
     std::shared_ptr<void> state;
 };
 
+struct BindlessBacking {
+    const void* allocation = nullptr;
+    std::size_t bytes = 0;
+};
+
 struct BindlessResolution {
     DeviceImageValue value;
     std::shared_ptr<void> owner;
@@ -69,6 +74,7 @@ struct BindlessResolution {
     std::uint64_t generation = 0;
     bool perUse = false;
     bool dcc = false;
+    std::array<BindlessBacking, 2> backings{};
 };
 
 class BindlessResolver {
@@ -232,7 +238,7 @@ private:
         std::uint32_t slot = 0;
         std::uint32_t references = 0;
     };
-    struct OwnerRef {
+    struct BackingRef {
         std::uint64_t bytes = 0;
         std::uint32_t references = 0;
     };
@@ -259,7 +265,8 @@ private:
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder);
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder);
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
-    static void discard(const BindlessResolution& resolution, Recorder& recorder);
+    void holdBackings(const BindlessResolution& resolution);
+    void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
     bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::span<const std::uint64_t> kept = {});
     bool evictUnserved(Recorder& recorder, std::size_t wanted);
@@ -294,7 +301,7 @@ private:
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::map<VkImageView, SlotRef> imageSlots;
     std::map<VkSampler, SlotRef> samplerSlots;
-    std::map<const void*, OwnerRef> owners;
+    std::map<const void*, BackingRef> backings;
     std::set<DeviceImageKeys::Key> retiring;
     std::vector<std::uint64_t> serving;
     std::set<DeviceImageKeys::Key> perUseKeys;
