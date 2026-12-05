@@ -1766,7 +1766,8 @@ void EmitGetSrtResource(SpirvValueEmitContext& context) {
     EmitVoid(context);
 }
 
-void EmitGetBufferResource(SpirvValueEmitContext& context) {
+void EmitGetBufferResource(SpirvValueEmitContext& context, const IrValue& instruction) {
+    PrepareRuntimeBufferFields(context, instruction);
     EmitVoid(context);
 }
 

@@ -144,6 +144,8 @@ public:
     static ShaderMemory::PendingWrite QueryPendingSpan(std::uint64_t address, std::size_t bytes, std::span<std::byte> known);
     std::shared_ptr<const ShaderRegistry> RegisteredShaders();
     static void SetCaptureCheckHook(void (*hook)());
+    using IndirectRecordHook = void (*)(const VulkanDevice& device, const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages, std::uint32_t record);
+    static void SetIndirectRecordHook(IndirectRecordHook hook);
     static void SetDispatchItemHook(void (*hook)(std::span<const Graphics::GuestMemorySnapshot>));
 
 private:
@@ -154,6 +156,16 @@ private:
         RecaptureScope(const RecaptureScope&) = delete;
         RecaptureScope& operator=(const RecaptureScope&) = delete;
     };
+    class SpecializedSelectorsScope {
+    public:
+        SpecializedSelectorsScope();
+        ~SpecializedSelectorsScope();
+        SpecializedSelectorsScope(const SpecializedSelectorsScope&) = delete;
+        SpecializedSelectorsScope& operator=(const SpecializedSelectorsScope&) = delete;
+    private:
+        bool previous;
+    };
+    static bool& specializedImageSelectors();
     friend class SampledReadScope;
     friend struct PendingView;
     friend struct PacketTimer;
