@@ -128,6 +128,18 @@ struct NonNullArgData {
     int index;
 };
 
+struct DynamicTypeCacheMissData {
+    Location loc;
+    const void* type;
+    const void* typeInfo;
+    unsigned char kind;
+};
+
+struct FunctionTypeMismatchData {
+    Location loc;
+    const void* type;
+};
+
 struct FloatCastV1 {
     const void* from;
     const void* to;
@@ -139,6 +151,8 @@ static_assert(offsetof(AlignmentAssumptionData, type) == 32);
 static_assert(offsetof(ImplicitConversionData, kind) == 32);
 static_assert(offsetof(InvalidBuiltinData, kind) == 16);
 static_assert(offsetof(NonNullArgData, index) == 32);
+static_assert(offsetof(DynamicTypeCacheMissData, kind) == 32);
+static_assert(offsetof(FunctionTypeMismatchData, type) == 16);
 
 constexpr auto Int = Integer(5, true, "'int'");
 constexpr auto UInt = Integer(5, false, "'unsigned int'");
@@ -451,6 +465,64 @@ void Unaligned() {
     Require(std::strcmp(__ubsan_default_options(), "") == 0, "default options");
 }
 
+void DynamicTypes() {
+    DynamicTypeCacheMissData miss{{"v.c", 1, 1}, &Int, nullptr, 11};
+    Expect(Run([&] { __ubsan_handle_dynamic_type_cache_miss(&miss, 0x2000, 0x1234); }), 0,
+           "v.c:1:1: runtime error: dynamic operation on address 0x000000002000 which does not point to an object of type 'int'\n"
+           "0x000000002000: note: pointer points here\n" + Summary("v.c:1:1"),
+           "dynamic type cache miss");
+    DynamicTypeCacheMissData fatal{{"v.c", 2, 1}, &Long, nullptr, 4};
+    Expect(Run([&] {
+                __ubsan_handle_dynamic_type_cache_miss_abort(&fatal, 0x3000, 0);
+                std::fputs("returned\n", stderr);
+            }),
+            1,
+            "v.c:2:1: runtime error: member call on address 0x000000003000 which does not point to an object of type 'long'\n"
+            "0x000000003000: note: pointer points here\n" + Summary("v.c:2:1"),
+            "cache miss abort exits 1");
+}
+
+void FunctionTypes() {
+    FunctionTypeMismatchData call{{"c.c", 2, 3}, &Int};
+    const std::uintptr_t first = reinterpret_cast<std::uintptr_t>(&Int);
+    const std::uintptr_t second = reinterpret_cast<std::uintptr_t>(&UInt);
+    Expect(Run([&] { __ubsan_handle_function_type_mismatch_v1(&call, 0x4000, first, first); }), 0, "", "equal rtti stays silent");
+    FunctionTypeMismatchData mismatch{{"c.c", 3, 3}, &Int};
+    Expect(Run([&] { __ubsan_handle_function_type_mismatch_v1(&mismatch, 0x4000, first, second); }), 0,
+           "c.c:3:3: runtime error: call to function 0x000000004000 through pointer to incorrect function type 'int'\n"
+           "0x000000004000: note: function defined here\n" + Summary("c.c:3:3"),
+           "function type mismatch");
+    FunctionTypeMismatchData fatal{{"c.c", 4, 3}, &Int};
+    Expect(Run([&] {
+                __ubsan_handle_function_type_mismatch_v1_abort(&fatal, 0x4000, first, second);
+                std::fputs("returned\n", stderr);
+            }),
+            1,
+            "c.c:4:3: runtime error: call to function 0x000000004000 through pointer to incorrect function type 'int'\n"
+            "0x000000004000: note: function defined here\n" + Summary("c.c:4:3"),
+            "function mismatch abort exits 1");
+}
+
+void ReportFd() {
+    int channel[2] = {-1, -1};
+    Require(::pipe(channel) == 0, "pipe");
+    __sanitizer_set_report_fd(reinterpret_cast<void*>(static_cast<std::uintptr_t>(channel[1])));
+    __sanitizer_print_stack_trace();
+    __sanitizer_set_report_fd(reinterpret_cast<void*>(static_cast<std::uintptr_t>(2)));
+    Require(::close(channel[1]) == 0, "close");
+    std::string output;
+    char buffer[512];
+    for (ssize_t count; (count = ::read(channel[0], buffer, sizeof(buffer))) > 0;) output.append(buffer, static_cast<std::size_t>(count));
+    Require(::close(channel[0]) == 0, "close");
+    Require(output.rfind("    #0 0x", 0) == 0, "stack trace to fd");
+    Require(output.size() >= 2 && output.compare(output.size() - 2, 2, "\n\n") == 0, "stack trace ending");
+    try {
+        __sanitizer_set_report_fd(reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x100000000ull)));
+        Require(false, "wide descriptor throws");
+    } catch (const std::invalid_argument&) {
+    }
+}
+
 }
 
 int main() {
@@ -464,6 +536,9 @@ int main() {
     UnknownLocation();
     Faults();
     Unaligned();
+    DynamicTypes();
+    FunctionTypes();
+    ReportFd();
     std::puts("guest_ubsan_handlers passed");
     return 0;
 }

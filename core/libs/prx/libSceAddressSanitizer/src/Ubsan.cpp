@@ -304,6 +304,31 @@ void TypeMismatch(const void* data, std::uintptr_t pointer, bool unrecoverable, 
     if (pointer != 0) report.Note(pointer, "pointer points here");
 }
 
+void DynamicTypeCacheMiss(const void* data, std::uintptr_t pointer, bool unrecoverable, std::uintptr_t pc) {
+    const SourceLocation at = AcquireLocation(Field(data, 0));
+    const TypeDescriptor type = ReadTypeAt(Field(data, 16));
+    const auto kind = ReadGuest<std::uint8_t>(Field(data, 32));
+    if (kind >= std::size(TypeCheckKinds)) throw std::invalid_argument("ubsan: unknown type check kind");
+    if (Ignore(at, unrecoverable)) return;
+    const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
+    Report report(location);
+    report.Error(location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) + " which does not point to an object of type " +
+                               RenderType(type));
+    report.Note(pointer, "pointer points here");
+}
+
+void FunctionTypeMismatch(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti, bool unrecoverable,
+                          std::uintptr_t pc) {
+    if (calleeRtti == fnRtti) return;
+    const SourceLocation at = AcquireLocation(Field(data, 0));
+    const TypeDescriptor type = ReadTypeAt(Field(data, 16));
+    if (Ignore(at, unrecoverable)) return;
+    const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
+    Report report(location);
+    report.Error(location, "call to function " + RenderPointer(function) + " through pointer to incorrect function type " + RenderType(type));
+    report.Note(function, "function defined here");
+}
+
 void AlignmentAssumption(const void* data, std::uintptr_t pointer, std::uintptr_t alignment, std::uintptr_t offset, bool unrecoverable) {
     const SourceLocation at = AcquireLocation(Field(data, 0));
     const SourceLocation assumption = AcquireLocation(Field(data, 16));
@@ -534,6 +559,25 @@ void APS5_VABI __ubsan_handle_type_mismatch_v1(const void* data, std::uintptr_t 
 
 void APS5_VABI __ubsan_handle_type_mismatch_v1_abort(const void* data, std::uintptr_t pointer) {
     TypeMismatch(data, pointer, true, APS5_CALLER_PC);
+    Die();
+}
+
+void APS5_VABI __ubsan_handle_dynamic_type_cache_miss(const void* data, std::uintptr_t pointer, std::uintptr_t) {
+    DynamicTypeCacheMiss(data, pointer, false, APS5_CALLER_PC);
+}
+
+void APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort(const void* data, std::uintptr_t pointer, std::uintptr_t) {
+    DynamicTypeCacheMiss(data, pointer, false, APS5_CALLER_PC);
+    Die();
+}
+
+void APS5_VABI __ubsan_handle_function_type_mismatch_v1(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti) {
+    FunctionTypeMismatch(data, function, calleeRtti, fnRtti, false, APS5_CALLER_PC);
+}
+
+void APS5_VABI __ubsan_handle_function_type_mismatch_v1_abort(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti,
+                                                              std::uintptr_t fnRtti) {
+    FunctionTypeMismatch(data, function, calleeRtti, fnRtti, false, APS5_CALLER_PC);
     Die();
 }
 

@@ -36,11 +36,6 @@ int APS5_VABI __asan_unregister_image_globals() {
     return 0;
 }
 
-int APS5_VABI __sanitizer_set_report_fd() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI __ubsan_current_error_report() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -56,32 +51,12 @@ int APS5_VABI __ubsan_get_current_report_data() {
     return 0;
 }
 
-int APS5_VABI __ubsan_handle_dynamic_type_cache_miss() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI __ubsan_handle_function_type_mismatch() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI __ubsan_handle_function_type_mismatch_abort() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_handle_function_type_mismatch_v1() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_handle_function_type_mismatch_v1_abort() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

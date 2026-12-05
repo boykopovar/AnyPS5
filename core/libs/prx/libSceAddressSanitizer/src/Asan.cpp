@@ -30,6 +30,7 @@
 #if defined(_WIN32)
 #include <windows.h>
 #include <process.h>
+#include <io.h>
 #elif defined(__APPLE__)
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
@@ -325,6 +326,7 @@ std::filesystem::path reportHostPrefix;
 std::string reportFullPath;
 std::FILE* reportFile = nullptr;
 bool reportToStdout = false;
+int reportFd = -1;
 
 std::FILE* ReportSinkLocked() {
     if (reportToStdout) return stdout;
@@ -342,8 +344,30 @@ std::FILE* ReportSinkLocked() {
     return reportFile;
 }
 
+void EmitToFd(int fd, const char* data, std::size_t size) {
+    std::size_t done = 0;
+    while (done < size) {
+#if defined(_WIN32)
+        const int count = _write(fd, data + done, static_cast<unsigned>(size - done));
+        if (count <= 0) throw std::runtime_error("guest AddressSanitizer: report write failed");
+#else
+        const auto count = ::write(fd, data + done, size - done);
+        if (count < 0) {
+            if (errno == EINTR) continue;
+            throw std::runtime_error("guest AddressSanitizer: report write failed");
+        }
+        if (count == 0) throw std::runtime_error("guest AddressSanitizer: report write failed");
+#endif
+        done += static_cast<std::size_t>(count);
+    }
+}
+
 void Emit(const std::string& text) {
     std::lock_guard lock(reportPathMutex);
+    if (reportFd >= 0) {
+        EmitToFd(reportFd, text.data(), text.size());
+        return;
+    }
     std::FILE* const sink = ReportSinkLocked();
     std::fwrite(text.data(), 1, text.size(), sink);
     std::fflush(sink);
@@ -371,6 +395,13 @@ const char* GetReportPath() {
     std::lock_guard lock(reportPathMutex);
     ReportSinkLocked();
     return reportFullPath.c_str();
+}
+
+void SetReportFd(void* fd) {
+    const uptr raw = reinterpret_cast<uptr>(fd);
+    if (raw > static_cast<uptr>(std::numeric_limits<int>::max())) throw std::invalid_argument("guest AddressSanitizer: report descriptor out of range");
+    std::lock_guard lock(reportPathMutex);
+    reportFd = static_cast<int>(raw);
 }
 
 std::string ReportLine(const std::string& text) {
@@ -1292,6 +1323,10 @@ void APS5_VABI __asan_after_dynamic_init() {
 
 void APS5_VABI __sanitizer_set_report_path(const char* path) {
     SetReportPath(path);
+}
+
+void APS5_VABI __sanitizer_set_report_fd(void* fd) {
+    SetReportFd(fd);
 }
 
 const char* APS5_VABI __sanitizer_get_report_path() {
