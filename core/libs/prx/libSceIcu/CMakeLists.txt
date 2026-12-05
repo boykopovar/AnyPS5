@@ -560,7 +560,7 @@ endif()
 if(BUILD_TESTING)
     add_test_executable(guest_icu_character_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/Character.cpp)
     target_include_directories(guest_icu_character_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_icu_character_tests PRIVATE libSceIcu)
+    target_link_libraries(guest_icu_character_tests PRIVATE libSceIcu libc)
     configure_windows_unwind(guest_icu_character_tests)
     add_test(NAME guest_icu_character COMMAND guest_icu_character_tests)
     set_tests_properties(guest_icu_character PROPERTIES TIMEOUT 30)
@@ -889,6 +889,7 @@ set(ICU_RECOVERED_SOURCES
     FormattedValue.cpp
     Idna.cpp
     ListFormatter.cpp
+    ListFormatterBackend.cpp
     LocaleDisplayNames.cpp
     NumberFormat.cpp
     NumberFormatter.cpp
@@ -1310,4 +1311,19 @@ if(BUILD_TESTING)
         set_tests_properties(guest_icu_display_keyword_value PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_resbund_family_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ResbundFamily.cpp)
+    target_include_directories(guest_icu_resbund_family_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_resbund_family_tests PRIVATE libSceIcu libc libkernel icu_common)
+    configure_windows_unwind(guest_icu_resbund_family_tests)
+    foreach(mode empty data)
+        add_test(NAME guest_icu_resbund_family_${mode} COMMAND guest_icu_resbund_family_tests ${mode})
+        set_tests_properties(guest_icu_resbund_family_${mode} PROPERTIES TIMEOUT 20)
+        if(WIN32)
+            set_tests_properties(guest_icu_resbund_family_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+        endif()
+    endforeach()
 endif()
