@@ -261,6 +261,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
     } else {
         for (auto& header : codeHeaders) {
             if (header.Type != 1 || (header.Flags & 1) == 0) continue;
+            range(header.Offset, header.FileSize);
             trimToCode(header, header.MappedAddress + header.FileSize, false);
         }
     }

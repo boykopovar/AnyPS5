@@ -112,7 +112,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
     }
     std::vector<std::filesystem::path> paths;
     std::map<std::filesystem::path, std::filesystem::path> replacements;
-    std::set<std::filesystem::path> consumed;
+    std::vector<std::filesystem::path> consumed;
     std::set<std::string> unmatchedExclusions = excludedModules;
     for (const auto& directory : directories) {
         if (!std::filesystem::is_directory(directory)) throw Domain::RelinkerException("Guest module path is not a directory: " + Io::Utf8Path(directory));
@@ -137,11 +137,12 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
             if (!header->Self) continue;
             const auto backup = entry.path().parent_path() / (filename + ".esbak");
             std::optional<CandidateHeader> backupHeader;
-            if (std::filesystem::exists(backup)) backupHeader = TryReadCandidateHeader(backup);
+            std::error_code backupError;
+            if (std::filesystem::is_regular_file(backup, backupError)) backupHeader = TryReadCandidateHeader(backup);
             if (backupHeader && backupHeader->Elf && !excludedModules.contains(filename + ".esbak")) {
                 paths.push_back(entry.path());
                 replacements.emplace(entry.path(), backup);
-                consumed.insert(backup);
+                consumed.push_back(backup);
                 std::cout << "Using " << backup.lexically_relative(root).generic_string() << " for SELF container "
                           << entry.path().lexically_relative(root).generic_string() << "\n";
             } else {
@@ -150,7 +151,7 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
             }
         }
         for (const auto& candidate : candidates)
-            if (!consumed.contains(candidate)) paths.push_back(candidate);
+            if (std::none_of(consumed.begin(), consumed.end(), [&](const auto& backup) { return Io::SameFile(backup, candidate); })) paths.push_back(candidate);
     }
     if (!unmatchedExclusions.empty()) throw Domain::RelinkerException("Excluded guest module file not found: " + *unmatchedExclusions.begin());
     std::sort(paths.begin(), paths.end());
