@@ -5810,7 +5810,7 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
     bool stored = backing != nullptr;
     for (const auto& surface : surfaces()) {
         if (surface.get() == backing || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire)) continue;
-        if (backing != nullptr || wholePlaneWritten || surface.get() == newest) stored = surface->StoreBackCovering(storage, surface.get() != newest) || stored;
+        if (backing != nullptr || wholePlaneWritten || surface.get() == newest) stored = surface->StoreBackCovering(storage, surface.get() != newest && !wholePlaneWritten) || stored;
     }
     return stored;
 }
