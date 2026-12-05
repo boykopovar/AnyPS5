@@ -1,0 +1,111 @@
+#pragma once
+
+#include <cstdint>
+#include "SceTypes.hpp"
+
+struct NpToolkit2RequestBase {
+    std::uint32_t serviceType;
+    std::uint32_t functionType;
+};
+
+extern "C" {
+
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request10InitParamsC1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request10InitParamsC2Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request10InitParamsD1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request10InitParamsD2Ev(void* self);
+
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request10TermParamsC1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request10TermParamsC2Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request10TermParamsD1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request10TermParamsD2Ev(void* self);
+
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request11AddCallbackC1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request11AddCallbackC2Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request11AddCallbackD1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request11AddCallbackD2Ev(void* self);
+
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request14RemoveCallbackC1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request14RemoveCallbackC2Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request14RemoveCallbackD1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request14RemoveCallbackD2Ev(void* self);
+
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request16TerminateServiceC1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request16TerminateServiceC2Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request16TerminateServiceD1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core7Request16TerminateServiceD2Ev(void* self);
+
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core11RequestBaseC1ENS3_11ServiceTypeENS3_12FunctionTypeE(NpToolkit2RequestBase* self, std::uint32_t serviceType, std::uint32_t functionType);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core11RequestBaseC2ENS3_11ServiceTypeENS3_12FunctionTypeE(NpToolkit2RequestBase* self, std::uint32_t serviceType, std::uint32_t functionType);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core11RequestBaseC1ERKS4_(NpToolkit2RequestBase* self, const NpToolkit2RequestBase* other);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core11RequestBaseC2ERKS4_(NpToolkit2RequestBase* self, const NpToolkit2RequestBase* other);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core11RequestBaseD1Ev(NpToolkit2RequestBase* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core11RequestBaseD2Ev(NpToolkit2RequestBase* self);
+NpToolkit2RequestBase* APS5_VABI _ZN3sce7Toolkit2NP2V24Core11RequestBaseaSERKS4_(NpToolkit2RequestBase* self, const NpToolkit2RequestBase* other);
+std::uint32_t APS5_VABI _ZNK3sce7Toolkit2NP2V24Core11RequestBase14getServiceTypeEv(const NpToolkit2RequestBase* self);
+std::uint32_t APS5_VABI _ZNK3sce7Toolkit2NP2V24Core11RequestBase15getFunctionTypeEv(const NpToolkit2RequestBase* self);
+
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBaseC1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBaseC2Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBaseD1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBaseD2Ev(void* self);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase13getReturnCodeEv(const void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase13setReturnCodeEi(void* self, int returnCode);
+bool APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase8isLockedEv(const void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase9setLockedEb(void* self, bool locked);
+void* APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase14getServerErrorEv(const void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase14setServerErrorEPNS3_11ServerErrorE(void* self, void* serverError);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core12ResponseBase11resetValuesEv(void* self);
+
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEEC1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEEC2Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEED1Ev(void* self);
+void APS5_VABI _ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEED2Ev(void* self);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core8ResponseINS3_5EmptyEE5resetEv(void* self);
+
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core4initERKNS3_7Request10InitParamsE(const void* params);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core4termERKNS3_7Request10TermParamsE(const void* params);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core12abortRequestEi(int requestId);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core11addCallbackERKNS3_7Request11AddCallbackE(const void* request);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core14removeCallbackERKNS3_7Request14RemoveCallbackE(const void* request);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core16terminateServiceERKNS3_7Request16TerminateServiceEPNS3_8ResponseINS3_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core18getMemoryPoolStatsERNS3_15MemoryPoolStatsE(void* stats);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core20getErrorCodeAsStringEiRNS3_15StringifyResultE(int errorCode, void* result);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core22getServiceTypeAsStringENS3_11ServiceTypeERNS3_15StringifyResultE(std::uint32_t serviceType, void* result);
+int APS5_VABI _ZN3sce7Toolkit2NP2V24Core23getFunctionTypeAsStringENS3_12FunctionTypeERNS3_15StringifyResultE(std::uint32_t functionType, void* result);
+
+int APS5_VABI _ZN3sce7Toolkit2NP2V27NpUtils17checkAvailabilityERKNS3_7Request17CheckAvailabilityEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27NpUtils17checkPsPlusAccessERKNS3_7Request17CheckPsPlusAccessEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27NpUtils19displaySigninDialogERKNS3_7Request19DisplaySigninDialogEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27NpUtils22getAccountIdByOnlineIdERKNS3_7Request22GetAccountIdByOnlineIdEPNS2_4Core8ResponseINS3_5IdMapEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27NpUtils22getOnlineIdByAccountIdERKNS3_7Request22GetOnlineIdByAccountIdEPNS2_4Core8ResponseINS3_5IdMapEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27NpUtils24setTitleIdForDevelopmentERKNS3_7Request24SetTitleIdForDevelopmentEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+
+int APS5_VABI _ZN3sce7Toolkit2NP2V211UserProfile13getNpProfilesERKNS3_7Request13GetNpProfilesEPNS2_4Core8ResponseINS3_10NpProfilesEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V211UserProfile24displayUserProfileDialogERKNS3_7Request24DisplayUserProfileDialogEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V211UserProfile27displayGriefReportingDialogERKNS3_7Request27DisplayGriefReportingDialogEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V211UserProfile27getVerifiedAccountsForTitleERKNS3_7Request27GetVerifiedAccountsForTitleEPNS2_4Core8ResponseINS3_10NpProfilesEEE(const void* request, void* response);
+
+int APS5_VABI _ZN3sce7Toolkit2NP2V26Trophy18registerTrophyPackERKNS3_7Request18RegisterTrophyPackEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V26Trophy6unlockERKNS3_7Request6UnlockEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V26Trophy19getUnlockedTrophiesERKNS3_7Request19GetUnlockedTrophiesEPNS2_4Core8ResponseINS3_16UnlockedTrophiesEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V26Trophy20getTrophyPackSummaryERKNS3_7Request20GetTrophyPackSummaryEPNS2_4Core8ResponseINS3_17TrophyPackSummaryEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V26Trophy18getTrophyPackGroupERKNS3_7Request18GetTrophyPackGroupEPNS2_4Core8ResponseINS3_15TrophyPackGroupEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V26Trophy19getTrophyPackTrophyERKNS3_7Request19GetTrophyPackTrophyEPNS2_4Core8ResponseINS3_16TrophyPackTrophyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V26Trophy13setScreenshotERKNS3_7Request13SetScreenshotEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V26Trophy23displayTrophyListDialogERKNS3_7Request23DisplayTrophyListDialogEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session6createERKNS3_7Request6CreateEPNS2_4Core8ResponseINS3_9SessionIdEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session4joinERKNS3_7Request4JoinEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session5leaveERKNS3_7Request5LeaveEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session6searchERKNS3_7Request6SearchEPNS2_4Core8ResponseINS3_8SessionsEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session6updateERKNS3_7Request6UpdateEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session7getInfoERKNS3_7Request7GetInfoEPNS2_4Core8ResponseINS3_7SessionEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session7getDataERKNS3_7Request7GetDataEPNS2_4Core8ResponseINS3_11SessionDataEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session14sendInvitationERKNS3_7Request14SendInvitationEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session17consumeInvitationERKNS3_7Request17ConsumeInvitationEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session17getInvitationDataERKNS3_7Request17GetInvitationDataEPNS2_4Core8ResponseINS3_14InvitationDataEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session22getReceivedInvitationsERKNS3_7Request22GetReceivedInvitationsEPNS2_4Core8ResponseINS3_11InvitationsEEE(const void* request, void* response);
+int APS5_VABI _ZN3sce7Toolkit2NP2V27Session32displayReceivedInvitationsDialogERKNS3_7Request32DisplayReceivedInvitationsDialogEPNS2_4Core8ResponseINS8_5EmptyEEE(const void* request, void* response);
+
+}
