@@ -1025,6 +1025,21 @@ void ComputeBenchTests() {
     const auto replay = device.ReplayComputePipeline(capture, {}, false, false);
     Require(replay.pipelineMilliseconds >= 0.0 && replay.totalMilliseconds >= replay.pipelineMilliseconds && replay.cache.empty(), "the described pipeline did not build without exporting its cache");
     Require(entries.front().device == device.JournalDeviceFingerprint(), "the journal reader does not report the device that wrote the journal");
+    const auto copy = path.parent_path() / "incomplete-compute.journal";
+    std::filesystem::copy_file(path, copy);
+    {
+        std::ofstream out(copy, std::ios::binary | std::ios::app);
+        out.put('x');
+        out.close();
+        Require(static_cast<bool>(out), "could not write an incomplete journal fixture");
+    }
+    bool incompleteRejected = false;
+    try {
+        static_cast<void>(AgcDriver::Graphics::ReadJournalComputePipelines(copy));
+    } catch (const std::exception&) {
+        incompleteRejected = true;
+    }
+    Require(incompleteRejected, "the benchmark accepted an incomplete journal as a complete listing");
 }
 
 void UndecodableModuleIsNotExpanded() {
@@ -1073,7 +1088,8 @@ void UndecodableModuleIsNotExpanded() {
 
 int main(int argc, char** argv) {
     try {
-        const bool computeInput = argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input";
+        const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
+        const bool computeInput = recoverInputHeader || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input");
         const bool verifyRetranslation = argc == 3 && std::string_view(argv[1]) == "--verify-retranslated-compute";
         const bool externalDirectory = (computeInput && argc == 3) || verifyRetranslation;
         const auto directory = externalDirectory ? std::filesystem::path(argv[2]) :
@@ -1085,7 +1101,10 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_VERIFY_SET_LAYOUTS", "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
-        if (computeInput) SetEnvironment("APS5_PIPELINE_INPUTS", "1");
+        if (computeInput) {
+            SetEnvironment("APS5_PIPELINE_INPUTS", "1");
+            SetEnvironment("APS5_PIPELINE_INPUTS_MAX_MIB", "4");
+        }
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
@@ -1115,6 +1134,16 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             if (computeInput) {
                 using namespace AgcDriver::Graphics;
+                if (recoverInputHeader) {
+                    const auto path = PipelineInputsPath();
+                    std::filesystem::create_directories(path.parent_path());
+                    std::ofstream partialHeader(path, std::ios::binary);
+                    const auto header = EncodePipelineInputsHeader();
+                    partialHeader.put(static_cast<char>(header.front()));
+                    partialHeader.close();
+                    Require(static_cast<bool>(partialHeader) && std::filesystem::file_size(path) == 1,
+                            "could not seed the incomplete input store header");
+                }
                 Block block(BlockBytes);
                 const auto words = AddressWords(block);
                 const auto code = ComputeCode(0);

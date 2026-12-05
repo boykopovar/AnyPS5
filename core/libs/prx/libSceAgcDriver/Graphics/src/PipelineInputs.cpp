@@ -11,6 +11,7 @@
 #include <set>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <type_traits>
 #include <zstd.h>
 
@@ -52,6 +53,7 @@ struct FileHeader {
     std::uint32_t reserved1;
 };
 static_assert(sizeof(FileHeader) == 16 && std::is_trivially_copyable_v<FileHeader>);
+constexpr FileHeader CurrentHeader{PipelineInputsMagic, PipelineInputsFormat, 0u, 0u};
 
 struct RecordHeader {
     std::uint32_t kind;
@@ -285,6 +287,7 @@ struct ScannedRecord {
 struct Scan {
     bool present = false;
     bool headerValid = false;
+    bool repairableHeader = false;
     std::uint32_t format = 0;
     std::uint64_t size = 0;
     std::uint64_t validBytes = 0;
@@ -310,7 +313,14 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
     if (!in) throw std::runtime_error("cannot open " + path.string());
     FileHeader header{};
     in.read(reinterpret_cast<char*>(&header), sizeof(header));
-    if (in.gcount() != sizeof(header)) return scan;
+    const auto headerBytes = static_cast<std::uint64_t>(in.gcount());
+    if (in.bad() || headerBytes != std::min<std::uint64_t>(scan.size, sizeof(header))) {
+        throw std::runtime_error("cannot read the pipeline input store header");
+    }
+    if (headerBytes < sizeof(header)) {
+        scan.repairableHeader = std::memcmp(&header, &CurrentHeader, static_cast<std::size_t>(headerBytes)) == 0;
+        return scan;
+    }
     scan.format = header.format;
     scan.headerValid = header.magic == PipelineInputsMagic && header.format == PipelineInputsFormat;
     if (!scan.headerValid) return scan;
@@ -323,7 +333,7 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         in.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
         RecordHeader record{};
         in.read(reinterpret_cast<char*>(&record), sizeof(record));
-        if (in.gcount() != sizeof(record)) break;
+        if (in.gcount() != sizeof(record)) throw std::runtime_error("cannot read a pipeline input record header");
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (record.payloadBytes > scan.size - payloadOffset ||
             record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -334,7 +344,8 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         if (end > scan.size) break;
         payload.resize(static_cast<std::size_t>(record.payloadBytes));
         in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-        if (in.gcount() != static_cast<std::streamsize>(payload.size()) || ShaderRecompiler::HashBytes(payload) != record.payloadHash) break;
+        if (in.gcount() != static_cast<std::streamsize>(payload.size())) throw std::runtime_error("cannot read a pipeline input record");
+        if (ShaderRecompiler::HashBytes(payload) != record.payloadHash) break;
         visit({cursor, record, payload});
         cursor = end;
         scan.validBytes = cursor;
@@ -348,7 +359,11 @@ std::vector<std::byte> field(PipelineInputField tag, std::span<const std::byte> 
     return std::move(out.out);
 }
 
+constexpr std::uint64_t MaxDecodedRequestBytes = std::uint64_t{64} << 20u;
+constexpr std::size_t MaxRetainedRequestBytes = std::size_t{512} << 20u;
+
 std::vector<std::byte> compressRequest(std::string_view text) {
+    if (text.size() > MaxDecodedRequestBytes) throw std::length_error("the decoded pipeline input request exceeds 64 MiB");
     std::vector<std::byte> out(sizeof(std::uint64_t) + ZSTD_compressBound(text.size()));
     const std::uint64_t raw = text.size();
     std::memcpy(out.data(), &raw, sizeof(raw));
@@ -363,7 +378,7 @@ bool expandRequest(std::span<const std::byte> bytes, std::string& text) {
     std::uint64_t raw = 0;
     std::memcpy(&raw, bytes.data(), sizeof(raw));
     const auto frame = bytes.subspan(sizeof(raw));
-    if (raw > (std::uint64_t{1} << 34u) || ZSTD_getFrameContentSize(frame.data(), frame.size()) != raw) return false;
+    if (raw > MaxDecodedRequestBytes || ZSTD_getFrameContentSize(frame.data(), frame.size()) != raw) return false;
     text.resize(static_cast<std::size_t>(raw));
     const auto expanded = ZSTD_decompress(text.data(), text.size(), frame.data(), frame.size());
     return !ZSTD_isError(expanded) && expanded == raw;
@@ -486,7 +501,7 @@ PipelineInputId ComputePipelineInputId(const PipelineInputId& request) {
 
 std::vector<std::byte> EncodePipelineInputsHeader() {
     Bytes bytes;
-    bytes.Raw(FileHeader{PipelineInputsMagic, PipelineInputsFormat, 0u, 0u});
+    bytes.Raw(CurrentHeader);
     return std::move(bytes.out);
 }
 
@@ -532,51 +547,62 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
     return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
-PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
+PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
+    const std::function<void(const PipelineInputRequest&)>& visitRequest) {
     PipelineInputsContents contents;
-    std::set<std::pair<std::uint32_t, PipelineInputId>> seen;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
+    std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
+    std::size_t retainedRequestBytes = 0;
     const auto skipped = [&](const std::string& reason) { ++contents.skipped[reason]; };
+    const auto badRecord = [&](const std::string& reason) {
+        contents.recordErrors = true;
+        skipped(reason);
+    };
     Scan scan;
     try {
         scan = scanFile(path, 0, [&](const ScannedRecord& record) {
             ++contents.records;
-            if (const auto problem = recordProblem(record.header); !problem.empty()) return skipped(problem);
+            if (const auto problem = recordProblem(record.header); !problem.empty()) return badRecord(problem);
             const auto kind = static_cast<PipelineInputKind>(record.header.kind);
             Fields fields;
-            if (const auto problem = parseFields(record.payload, kind, fields); !problem.empty()) return skipped(problem);
+            if (const auto problem = parseFields(record.payload, kind, fields); !problem.empty()) return badRecord(problem);
             PipelineInputId id{};
-            if (!readId(at(fields, PipelineInputField::Id), id)) return skipped("unreadable: malformed id");
-            const auto unseen = [&] { return seen.emplace(record.header.kind, id).second; };
+            if (!readId(at(fields, PipelineInputField::Id), id)) return badRecord("unreadable: malformed id");
             if (kind == PipelineInputKind::Request) {
                 PipelineInputRequest request;
                 request.id = id;
                 std::uint32_t stage = 0;
                 if (!readRaw(at(fields, PipelineInputField::Stage), stage) ||
-                    stage > static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh)) return skipped("unreadable: malformed stage");
+                    stage > static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh)) return badRecord("unreadable: malformed stage");
                 request.stage = static_cast<ShaderRecompiler::ShaderStage>(stage);
-                if (!decodeSwitches(at(fields, PipelineInputField::Switches), request.switches)) return skipped("unreadable: malformed switches");
-                if (!decodeNamed(at(fields, PipelineInputField::Target), request.target)) return skipped("unreadable: malformed target");
-                if (!decodeNamed(at(fields, PipelineInputField::Context), request.context)) return skipped("unreadable: malformed context");
-                if (!decodeImageViews(at(fields, PipelineInputField::ImageViews), request.imageViews)) return skipped("unreadable: malformed image views");
-                if (!expandRequest(at(fields, PipelineInputField::Request), request.request)) return skipped("unreadable: request does not decompress");
-                if (!readIdentity(at(fields, PipelineInputField::Output), request.output)) return skipped("unreadable: malformed output");
+                if (!decodeSwitches(at(fields, PipelineInputField::Switches), request.switches)) return badRecord("unreadable: malformed switches");
+                if (!decodeNamed(at(fields, PipelineInputField::Target), request.target)) return badRecord("unreadable: malformed target");
+                if (!decodeNamed(at(fields, PipelineInputField::Context), request.context)) return badRecord("unreadable: malformed context");
+                if (!decodeImageViews(at(fields, PipelineInputField::ImageViews), request.imageViews)) return badRecord("unreadable: malformed image views");
+                if (!expandRequest(at(fields, PipelineInputField::Request), request.request)) return badRecord("unreadable: request does not decompress");
+                if (!readIdentity(at(fields, PipelineInputField::Output), request.output)) return badRecord("unreadable: malformed output");
                 Cursor build(at(fields, PipelineInputField::Build));
                 request.buildSourceVersion = build.Raw<std::uint64_t>();
                 request.sourceVersion = build.Raw<std::uint64_t>();
-                if (!build.Done()) return skipped("unreadable: malformed build");
-                if (PipelineRequestInputId(request) != id) return skipped("unreadable: input id mismatch");
-                if (!unseen()) return skipped("duplicate: record held twice");
+                if (!build.Done()) return badRecord("unreadable: malformed build");
+                if (PipelineRequestInputId(request) != id) return badRecord("unreadable: input id mismatch");
+                if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
+                if (visitRequest) return visitRequest(request);
+                if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
+                    return badRecord("unreadable: decoded pipeline input requests exceed 512 MiB");
+                }
+                retainedRequestBytes += request.request.size();
                 contents.requests.push_back(std::move(request));
             } else if (kind == PipelineInputKind::Compute) {
                 PipelineInputCompute compute;
                 compute.id = id;
                 std::uint8_t pushConstants = 0;
-                if (!readId(at(fields, PipelineInputField::RequestId), compute.request)) return skipped("unreadable: malformed request id");
-                if (!readRaw(at(fields, PipelineInputField::PushConstants), pushConstants) || pushConstants > 1u) return skipped("unreadable: malformed push constants");
+                if (!readId(at(fields, PipelineInputField::RequestId), compute.request)) return badRecord("unreadable: malformed request id");
+                if (!readRaw(at(fields, PipelineInputField::PushConstants), pushConstants) || pushConstants > 1u) return badRecord("unreadable: malformed push constants");
                 compute.pushConstants = pushConstants == 1u;
-                if (!readIdentity(at(fields, PipelineInputField::Output), compute.output)) return skipped("unreadable: malformed output");
-                if (ComputePipelineInputId(compute.request) != id) return skipped("unreadable: input id mismatch");
-                if (!unseen()) return skipped("duplicate: record held twice");
+                if (!readIdentity(at(fields, PipelineInputField::Output), compute.output)) return badRecord("unreadable: malformed output");
+                if (ComputePipelineInputId(compute.request) != id) return badRecord("unreadable: input id mismatch");
+                if (!seenCompute.emplace(id, compute.output, compute.pushConstants).second) return skipped("duplicate: record held twice");
                 contents.compute.push_back(compute);
             }
         });
@@ -588,6 +614,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
     }
     contents.present = scan.present;
     contents.headerValid = scan.headerValid;
+    contents.repairableHeader = scan.repairableHeader;
     contents.format = scan.format;
     contents.validBytes = scan.validBytes;
     contents.bytes = scan.size;

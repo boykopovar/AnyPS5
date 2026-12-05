@@ -1,4 +1,4 @@
-add_test_executable(agc_pipeline_input_codec_tests EXCLUDE_FROM_ALL
+add_test_executable(agc_pipeline_input_codec_tests
     tests/PipelineInputCodec.cpp Graphics/src/PipelineInputs.cpp)
 target_include_directories(agc_pipeline_input_codec_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(agc_pipeline_input_codec_tests PRIVATE shader_recompiler_agc_driver libc libzstd_static)
@@ -11,16 +11,4 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(agc_pipeline_input_codec PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-endif()
-
-if(BUILD_TESTING)
-    foreach(mode compute_input)
-        string(REPLACE "_" "-" argument ${mode})
-        set(test agc_driver_pipeline_journal_${mode})
-        add_test(NAME ${test} COMMAND agc_driver_pipeline_journal_tests --${argument})
-        set_tests_properties(${test} PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
-        if(WIN32)
-            set_tests_properties(${test} PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
-        endif()
-    endforeach()
 endif()
