@@ -21,6 +21,14 @@ FULL = re.compile(r"^CMakeLists\.txt$|^core/libs/CMakeLists\.txt$|^\.github/work
 LOCAL = re.compile(r"(^|/)CMakeLists\.txt$|\.cmake$")
 BATCH = 20000
 CTEST_INDEX_PREFIX = "0,0,0,"
+VERDICT_FRAGMENT = re.compile(r"core/libs/(?:[A-Za-z0-9_-]+/)+tests/cmake/[A-Za-z0-9_-]+\.cmake")
+VERDICT_COMMAND = re.compile(r"^[ \t]*set_tests_properties[ \t]*\((?P<arguments>[^()\n]*)\)[ \t]*$"
+                             r"|(?P<paren>[()])", re.I | re.M)
+VERDICT_ARGUMENT = r'(?:[A-Za-z0-9_.+/-]+|"(?:[^"\\]|\\.)*")'
+VERDICT_ARGUMENTS = re.compile(rf"[ \t]*{VERDICT_ARGUMENT}(?:[ \t]+{VERDICT_ARGUMENT})*[ \t]*")
+TEST_NAME = re.compile(r"[A-Za-z0-9_.+-]+")
+VERDICT_PROPERTIES = {"PASS_REGULAR_EXPRESSION", "FAIL_REGULAR_EXPRESSION", "SKIP_REGULAR_EXPRESSION"}
+LITERAL_VERDICT = re.compile(r'"[^"\\$\r\n]*"')
 
 
 def read_cmake_cache(path):
@@ -389,6 +397,105 @@ def select(graph, changed, reasons=None):
 def ctest_listing(command, *arguments):
     return json.loads(subprocess.run([*command, "--show-only=json-v1", *arguments],
                                      capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+
+
+def ctest_tests(build_dir, *arguments):
+    return ctest_listing(["ctest", "--test-dir", str(build_dir)], *arguments).get("tests", [])
+
+
+def masked_test_verdicts(source):
+    content, code = REGISTRATION._mask_cmake(source)
+    parts = []
+    verdicts = []
+    position = 0
+    depth = 0
+    for command in VERDICT_COMMAND.finditer(code):
+        if (paren := command["paren"]) is not None:
+            depth += 1 if paren == "(" else -1
+            continue
+        arguments = command.span("arguments")
+        if depth or not VERDICT_ARGUMENTS.fullmatch(content, *arguments):
+            continue
+        tokens = list(REGISTRATION.ARGUMENT.finditer(content, *arguments))
+        if len(tokens) < 4 or len(tokens) % 2 or not TEST_NAME.fullmatch(tokens[0].group()):
+            continue
+        if tokens[1].group() != "PROPERTIES":
+            continue
+        name = tokens[0].group()
+        for prop, value in zip(tokens[2::2], tokens[3::2]):
+            if prop.group() not in VERDICT_PROPERTIES or not LITERAL_VERDICT.fullmatch(value.group()):
+                continue
+            parts.append(source[position:value.start()])
+            parts.append('""')
+            position = value.end()
+            verdicts.append((name, prop.group(), value.group()))
+    parts.append(source[position:])
+    return "".join(parts), verdicts
+
+
+def changed_verdict_tests(source_root, changed_paths, base_sha):
+    if not base_sha or not re.fullmatch(r"[0-9a-f]{40}", base_sha) or not changed_paths:
+        return set()
+    names = set()
+    for path in changed_paths:
+        path = Path(path).as_posix()
+        if not VERDICT_FRAGMENT.fullmatch(path) or (source_root / path).is_symlink():
+            return set()
+        try:
+            previous = subprocess.run(
+                ["git", "cat-file", "blob", f"{base_sha}:{path}"], cwd=source_root,
+                capture_output=True, text=True, encoding="utf-8",
+            )
+            current = (source_root / path).read_text(encoding="utf-8")
+        except (OSError, UnicodeError):
+            return set()
+        if previous.returncode:
+            return set()
+        old_masked, old_values = masked_test_verdicts(previous.stdout)
+        new_masked, new_values = masked_test_verdicts(current)
+        if old_masked != new_masked or [item[:2] for item in old_values] != [item[:2] for item in new_values]:
+            return set()
+        changed = {old[0] for old, new in zip(old_values, new_values) if old[2] != new[2]}
+        if not changed:
+            return set()
+        names.update(changed)
+    return names
+
+
+def fixture_consumers(tests, selected):
+    setups = {}
+    consumers = collections.defaultdict(list)
+    for index, test in enumerate(tests, 1):
+        properties = {item["name"]: item["value"] for item in test.get("properties", [])}
+        setups[index] = properties.get("FIXTURES_SETUP", [])
+        for fixture in properties.get("FIXTURES_REQUIRED", []):
+            consumers[fixture].append(index)
+    added = set()
+    pending = list(selected)
+    while pending:
+        for fixture in setups[pending.pop()]:
+            for consumer in consumers[fixture]:
+                if consumer not in selected and consumer not in added:
+                    added.add(consumer)
+                    pending.append(consumer)
+    return sorted(added)
+
+
+def verdict_test_names(build_dir, names):
+    tests = ctest_tests(build_dir)
+    indices = {index for index, test in enumerate(tests, 1) if test["name"] in names}
+    if {tests[index - 1]["name"] for index in indices} != names:
+        return set()
+    indices.update(fixture_consumers(tests, indices))
+    if any(prop["name"] in {"DEPENDS", "FIXTURES_CLEANUP"}
+           for index in indices for prop in tests[index - 1].get("properties", [])):
+        return set()
+    return {tests[index - 1]["name"] for index in indices}
+
+
+def changed_verdict_test_names(build_dir, source_root, changed_paths):
+    names = changed_verdict_tests(source_root, changed_paths, os.environ.get("ANYPS5_CTEST_BASE_SHA"))
+    return verdict_test_names(build_dir, names) if names else set()
 
 
 @contextmanager

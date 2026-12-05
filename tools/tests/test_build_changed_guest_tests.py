@@ -11,6 +11,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import build_changed_guest_tests
+import select_tests
 
 
 def run_result(stdout=""):
@@ -155,6 +156,71 @@ class GuestTestTargets(unittest.TestCase):
         self.assertEqual(self.selections(self.fixture([guest]), ["core/relinker/codegen/src/Amd64OnlyConverter.cpp"]), [])
 
 
+class ChangedCTestVerdicts(unittest.TestCase):
+    fragment = "core/libs/prx/libSceAgcDriver/tests/cmake/readback_tests.cmake"
+    base = "a" * 40
+    before = (
+        "if(BUILD_TESTING)\n"
+        '    add_test(NAME label_off COMMAND target)\n'
+        '    set_tests_properties(label_off PROPERTIES ENVIRONMENT "MODE=off" '
+        'PASS_REGULAR_EXPRESSION "first message" TIMEOUT 60)\n'
+        '    set_tests_properties(label_on PROPERTIES PASS_REGULAR_EXPRESSION "third message")\n'
+        "endif()\n"
+    )
+    after = before.replace('"first message"', '"first message;second (message)"')
+
+    def verdicts(self, after, base_content=None, paths=None):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            fragment = root / self.fragment
+            fragment.parent.mkdir(parents=True)
+            fragment.write_text(after, encoding="utf-8")
+            with mock.patch.object(build_changed_guest_tests.subprocess, "run",
+                                   return_value=run_result(self.before if base_content is None else base_content)):
+                return select_tests.changed_verdict_tests(root, paths or [self.fragment], self.base)
+
+    def test_selects_only_named_verdict_changes(self):
+        self.assertEqual(self.verdicts(self.after), {"label_off"})
+
+    def test_unknown_syntax_and_nonverdict_edits_keep_broad_selection(self):
+        for after in (
+            self.after.replace("TIMEOUT 60", "TIMEOUT 90"),
+            self.after.replace("COMMAND target", "COMMAND other"),
+            self.after.replace('"first message;second (message)"', '"${selected_matcher}"'),
+            self.after.replace('set_tests_properties(label_off ', 'set_tests_properties(label_off;label_on '),
+            self.after.replace('set_tests_properties(label_off ', '# set_tests_properties(label_off '),
+            'set(OTHER [=[\n' + self.after + ']=])\n',
+        ):
+            with self.subTest(after=after):
+                self.assertFalse(self.verdicts(after))
+        self.assertFalse(self.verdicts(self.after, paths=[self.fragment, "core/libs/lib.cpp"]))
+
+    def test_command_looking_text_in_bracket_string_is_not_a_verdict(self):
+        def wrap(content):
+            return 'set(OTHER [=[\n' + content + ']=])\n'
+        self.assertFalse(self.verdicts(wrap(self.after), base_content=wrap(self.before)))
+
+    def test_nested_argument_looking_like_a_property_command_is_not_a_verdict(self):
+        def wrap(content):
+            return "custom_call(\n" + content + ")\n"
+        self.assertFalse(self.verdicts(wrap(self.after), base_content=wrap(self.before)))
+
+    def test_named_verdict_includes_fixture_consumers_and_missing_name_falls_back(self):
+        tests = [
+            {"name": "unrelated"},
+            {"name": "label_off", "properties": [{"name": "FIXTURES_SETUP", "value": ["readback"]}]},
+            {"name": "consumer", "properties": [{"name": "FIXTURES_REQUIRED", "value": ["readback"]}]},
+        ]
+        with mock.patch.object(select_tests, "ctest_tests", return_value=tests):
+            self.assertEqual(select_tests.verdict_test_names(Path("build"), {"label_off"}),
+                             {"label_off", "consumer"})
+            self.assertFalse(select_tests.verdict_test_names(Path("build"), {"label_off", "missing"}))
+            for prop in ("DEPENDS", "FIXTURES_CLEANUP"):
+                with self.subTest(property=prop):
+                    tests[0]["properties"] = [{"name": prop, "value": ["readback"]}]
+                    self.assertFalse(select_tests.verdict_test_names(Path("build"), {"unrelated"}))
+
+
 class PhaseReport(unittest.TestCase):
     def report(self, label, seconds, detail=""):
         with mock.patch.object(build_changed_guest_tests.time, "perf_counter", return_value=10.0 + seconds):
@@ -265,6 +331,49 @@ class Main(unittest.TestCase):
         changed = Path(self.temporary.name) / "changed.txt"
         changed.write_text("\n".join(changed_lines), encoding="utf-8")
         return build_changed_guest_tests.main([str(build), str(changed)])
+
+    def test_both_windows_steps_use_the_verdict_selection(self):
+        build = self.fixture([
+            self.target("guest_np_common_tests", fragment="libc.prx"),
+            self.target("guest_pad_tests", fragment="libc.prx"),
+        ])
+        root = Path(self.temporary.name)
+        fragment = root / ChangedCTestVerdicts.fragment
+        fragment.parent.mkdir(parents=True)
+        before = ('set_tests_properties(guest_np_common_build PROPERTIES '
+                  'PASS_REGULAR_EXPRESSION "first")\n')
+        fragment.write_text(before.replace('"first"', '"second"'), encoding="utf-8")
+        changed = root / "changed.txt"
+        changed.write_text(ChangedCTestVerdicts.fragment + "\n", encoding="utf-8")
+        commands = []
+        selections = []
+
+        def execute(command, **_):
+            commands.append(command)
+            if command[0] == "git":
+                return run_result(before)
+            if runs_selected_tests(command):
+                selections.append(Path(command[command.index("-I") + 1]).read_text())
+            if "--show-only=json-v1" in command:
+                listing = json.loads(self.listing())
+                if "-I" in command:
+                    listing["tests"] = listing["tests"][:1]
+                return run_result(json.dumps(listing))
+            return run_result()
+
+        with (
+            mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute),
+            mock.patch.dict(build_changed_guest_tests.os.environ, {"ANYPS5_CTEST_BASE_SHA": ChangedCTestVerdicts.base}),
+        ):
+            host_code = build_changed_guest_tests.host_only.main([str(build), str(changed)])
+            self.assertFalse(any(cmd[0] == "cmake" for cmd in commands))
+            code = build_changed_guest_tests.main([str(build), str(changed)])
+
+        self.assertEqual(host_code, 0)
+        self.assertEqual(code, 0)
+        self.assertEqual(selections, ["0,0,0,1\n"])
+        builds = [cmd[cmd.index("--target") + 1:] for cmd in commands if cmd[0] == "cmake"]
+        self.assertEqual(builds, [["libs"], ["guest_np_common_tests"]])
 
     def test_mixed_argument_bearing_and_argumentless_tests_all_run(self):
         build = self.fixture([
