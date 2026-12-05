@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include <string>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 static_assert(sizeof(LibreSslCtxInternal) == 464);
 static_assert(offsetof(LibreSslCtxInternal, newSessionCb) == 24);
@@ -47,8 +48,12 @@ void WriteInternal(LibreSslCtx* ctx, std::size_t offset, const TValue& value, co
     LibreSslCtxInternal* internal = ReadInternal(ctx, function);
     auto* destination = reinterpret_cast<std::byte*>(internal) + offset;
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(destination, sizeof(value));
-    const bool copied = writable && GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    bool copied = false;
+    {
+        const GuestArena::HostWrite write(destination, sizeof(value));
+        const bool writable = write.Open() && GuestWritable_nid_no_patch(destination, sizeof(value));
+        copied = writable && GuestCopyOut_nid_no_patch(destination, &value, sizeof(value));
+    }
     errno = savedErrno;
     if (!copied) throw std::invalid_argument(std::string(function) + ": unwritable internal state");
 }

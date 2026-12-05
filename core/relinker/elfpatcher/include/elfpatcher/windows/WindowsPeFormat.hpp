@@ -55,6 +55,7 @@ struct PeImport {
     bool Weak = false;
     bool Function = false;
     bool Lazy = false;
+    bool LegacyQualified = false;
 };
 
 struct PeRelocations {
