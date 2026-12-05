@@ -1611,6 +1611,10 @@ static void CheckRecvmsgNameFaults() {
     Require(Failed(sceNetRecvmsg(receiver, &message, 0), 35));
 #endif
     Require(message.name_length == 16 && message.flags == -1);
+    NetMsghdr zeroLength{name, 16, nullptr, 0, nullptr, 123, -1};
+    Require(sceNetRecvmsg(receiver, &zeroLength, 0) == 0);
+    Require(zeroLength.name_length == 0 && zeroLength.flags == 0 && zeroLength.control_length == 0);
+    Require(std::all_of(name, name + 16, [](std::uint8_t byte) { return byte == 0xa5; }));
     const int blocking = 0;
     Require(sceNetSetsockopt(receiver, 0xffff, 0x1200, &blocking, sizeof(blocking)) == 0);
     const int receiveTimeout = 2000000;

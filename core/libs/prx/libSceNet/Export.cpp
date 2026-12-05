@@ -2261,6 +2261,19 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     }
     const std::uint32_t nameBytes = datagram && header.name ?
         std::min<std::uint32_t>(header.name_length, socket.family == NET_AF_INET ? 16u : 28u) : 0u;
+    std::vector<char> buffer;
+    try {
+        buffer.resize(static_cast<std::size_t>(total) + (datagram ? 1u : 0u));
+    } catch (const std::bad_alloc&) {
+        return fail(55);
+    }
+    if (total == 0 && datagram_queue_empty(socket)) {
+        header.flags = 0;
+        if (header.name) header.name_length = 0;
+        header.control_length = 0;
+        if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
+        return 0;
+    }
     if (nameBytes != 0) {
         const GuestArena::HostWrite nameOutput(header.name, nameBytes);
         const int savedErrno = errno;
@@ -2277,19 +2290,6 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
             return fail(NET_EFAULT);
         }
         errno = savedErrno;
-    }
-    std::vector<char> buffer;
-    try {
-        buffer.resize(static_cast<std::size_t>(total) + (datagram ? 1u : 0u));
-    } catch (const std::bad_alloc&) {
-        return fail(55);
-    }
-    if (total == 0 && datagram_queue_empty(socket)) {
-        header.flags = 0;
-        if (header.name) header.name_length = 0;
-        header.control_length = 0;
-        *msg = header;
-        return 0;
     }
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
