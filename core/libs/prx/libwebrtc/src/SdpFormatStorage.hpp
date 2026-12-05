@@ -154,7 +154,7 @@ inline void ValidateMapNodes(const WebRtcStringMap& map, const char* message, st
             throw std::invalid_argument(message);
         WebRtcStringMapNode nodeCopy{};
         CopyInChecked(&nodeCopy, current.node, sizeof(nodeCopy), message);
-        if (nodeCopy.links.parent != current.expectedParent)
+        if (nodeCopy.links.parent != current.expectedParent || (nodeCopy.links.left && nodeCopy.links.left == nodeCopy.links.right))
             throw std::invalid_argument(message);
         ValidateString(nodeCopy.key, message);
         ValidateString(nodeCopy.value, message);
@@ -209,6 +209,7 @@ inline void CloneMap(const WebRtcStringMap& source, WebRtcStringMap& destination
         return;
 
     NodeGuard guard;
+    guard.nodes.reserve(validated.size());
     struct CloneTask {
         const WebRtcStringMapNode* source;
         WebRtcStringMapNode** slot;

@@ -7,6 +7,14 @@ struct WebRtcAudioEncoder {
     const void* vtable;
 };
 
+struct WebRtcAudioEncoderPointerView {
+    WebRtcAudioEncoder** data;
+    std::size_t size;
+};
+
+static_assert(sizeof(WebRtcAudioEncoderPointerView) == 16);
+static_assert(offsetof(WebRtcAudioEncoderPointerView, size) == 8);
+
 struct WebRtcBitrateAllocationUpdate {
     std::int64_t targetBitrateBps;
     std::int64_t stableTargetBitrateBps;

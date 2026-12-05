@@ -44,11 +44,13 @@
 #include "prx/libc/GuestStringStorage.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <atomic>
 #include <charconv>
 #include <climits>
+#include <cerrno>
 #include <cstdarg>
 #include <cstring>
 #include <mutex>
@@ -82,6 +84,7 @@ constexpr std::size_t StringCapacityMask = 15;
 constexpr std::int64_t MinusInfinity = INT64_MIN;
 constexpr int LineRefSinkSlot = 8;
 constexpr int StringSeveritySinkSlot = 3;
+constexpr int StringViewSinkSlot = 7;
 
 char* Data(WebRtcGuestString& string) {
     return string.capacity > WebRtcGuestStringInlineCapacity ? string.pointer : string.buffer;
@@ -216,6 +219,18 @@ void OutputToDebug(const WebRtcLogLineRef& line) {
 
 template<typename TFunction> TFunction SinkSlot(const WebRtcLogSink* sink, int slot) {
     return reinterpret_cast<TFunction>(static_cast<void* const*>(sink->vtable)[slot]);
+}
+
+template<typename TFunction> TFunction ReadSinkSlot(const WebRtcLogSink* sink, int slot, const char* message) {
+    const int savedErrno = errno;
+    const void* const* vtable = nullptr;
+    void* function = nullptr;
+    const bool read = sink && GuestCopyIn_nid_no_patch(&vtable, &sink->vtable, sizeof(vtable)) && vtable &&
+                      GuestCopyIn_nid_no_patch(&function, vtable + slot, sizeof(function)) && function;
+    errno = savedErrno;
+    if (!read)
+        throw std::invalid_argument(message);
+    return reinterpret_cast<TFunction>(function);
 }
 
 #ifdef _WIN32
@@ -442,6 +457,10 @@ void APS5_VABI _ZN3rtc7LogSink12OnLogMessageERKNS_10LogLineRefE_nid_postfix(WebR
         throw;
     }
     ReleaseString(text);
+}
+
+void APS5_VABI _ZN3rtc7LogSink12OnLogMessageENSt8__sce_v217basic_string_viewIcNS1_11char_traitsIcEEEENS_15LoggingSeverityE_nid_postfix(WebRtcLogSink* sink, WebRtcStringView message, std::int32_t) {
+    ReadSinkSlot<void (APS5_VABI*)(WebRtcLogSink*, WebRtcStringView)>(sink, StringViewSinkSlot, "LogSink::OnLogMessage requires a readable sink with a string_view overload")(sink, message);
 }
 
 void APS5_VABI _ZN3rtc19webrtc_logging_impl3LogEPKNS0_10LogArgTypeEz_nid_postfix(const WebRtcLogArgType* format, ...) {
