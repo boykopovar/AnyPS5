@@ -407,6 +407,7 @@ private:
         append(key, value.spannedShuffleThroughMemory);
         append(key, value.spannedUnreachableStays);
         append(key, value.spannedUnreachableVerify);
+        if (value.wgsl) append(key, std::uint64_t{1});
     }
 };
 
