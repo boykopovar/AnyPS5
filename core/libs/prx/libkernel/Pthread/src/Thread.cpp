@@ -1764,7 +1764,8 @@ int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
 }
 
 int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
-    if (!thread || !name) return SCE_KERNEL_ERROR_EINVAL;
+    if (!thread) return SCE_KERNEL_ERROR_ESRCH;
+    if (!name) return SCE_KERNEL_ERROR_EFAULT;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     char copy[THREAD_NAME_CAPACITY];
