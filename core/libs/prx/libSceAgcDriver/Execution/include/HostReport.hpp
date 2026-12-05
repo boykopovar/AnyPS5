@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <functional>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 #include <vector>
@@ -89,6 +90,15 @@ std::string DescribeMissingRequirements(const HostGpuFacts& gpu, const std::vect
 bool ParseHostReportSetting(const char* value);
 std::string RedactHostText(const std::string& text, const std::vector<std::string>& names = {});
 std::string FormatHostReport(const HostFacts& facts);
+struct BootFeatureSwitch {
+    const char* name;
+    const char* kind;
+};
+
+std::string UppercaseEnvironmentName(std::string entry);
+std::vector<std::string> BootFeatureEnvironment(std::vector<std::string>* redactions = nullptr);
+std::string FormatBootFeatureManifest(const std::vector<std::string>& environment, std::span<const BootFeatureSwitch> known, const std::vector<std::string>& redactions);
+
 
 }
 
