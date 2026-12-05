@@ -166,7 +166,7 @@ char* RetainBuffer(const Filebuf& previous, char* storage, std::size_t size) {
         const auto ownedBegin = reinterpret_cast<std::uintptr_t>(owned);
         const auto ownedEnd = reinterpret_cast<std::uintptr_t>(Advance(owned, capacity));
         if (begin >= ownedEnd || end <= ownedBegin) return nullptr;
-        if (begin != ownedBegin || end > ownedEnd)
+        if (begin != ownedBegin || end != ownedEnd)
             throw std::invalid_argument("libc++ filebuf: replacement aliases an owned buffer");
         return owned;
     };
@@ -209,7 +209,7 @@ int RefillConvertedInput(Filebuf* buffer, const Filebuf& state, BufferArea area,
     const auto count = fread_nid_postfix(append, 1, std::min(externalCapacity - bytes, capacity - putback), state.file);
     auto* const inputEnd = Advance(append, count);
     Write(&buffer->externalWindow, BufferWindow{state.external, inputEnd});
-    if (count == 0) return EOF;
+    if (bytes == 0 && count == 0) return EOF;
     if (!state.codecvt) __cxa_bad_cast_nid_postfix();
 
     auto* const outputBegin = Advance(area.begin, putback);
@@ -228,6 +228,7 @@ int RefillConvertedInput(Filebuf* buffer, const Filebuf& state, BufferArea area,
     Write(&buffer->externalWindow, BufferWindow{
         Advance(state.external, static_cast<std::size_t>(ByteCount(state.external, next))), inputEnd});
     if (converted == ConversionNoconv) {
+        Write(&buffer->externalWindow, BufferWindow{inputEnd, inputEnd});
         Write(&buffer->get, BufferArea{state.external, state.external, inputEnd});
         return Read(reinterpret_cast<const unsigned char*>(state.external));
     }
@@ -313,18 +314,19 @@ bool FlushPutArea(Filebuf* buffer, const Filebuf& state, BufferArea& put, bool b
         result = out(current.codecvt, &buffer->conversion, put.begin, put.current, &next,
                      current.external, outputEnd, &written);
         RequireSameFile(buffer, state.file);
-        const auto consumed = static_cast<std::size_t>(ByteCount(put.begin, next));
-        if (consumed == 0) return false;
-        if (consumed > remaining)
-            throw std::invalid_argument("libc++ filebuf: invalid conversion input cursor");
         if (result == ConversionNoconv) return FlushRawOutput(buffer, state.file, put, buffered);
         if (result != ConversionOk && result != ConversionPartial) return false;
-        if (static_cast<std::size_t>(ByteCount(current.external, written)) > current.externalSize)
+        const auto consumed = static_cast<std::size_t>(ByteCount(put.begin, next));
+        if (consumed > remaining)
+            throw std::invalid_argument("libc++ filebuf: invalid conversion input cursor");
+        const auto produced = static_cast<std::size_t>(ByteCount(current.external, written));
+        if (produced > current.externalSize)
             throw std::invalid_argument("libc++ filebuf: invalid conversion output cursor");
+        if (consumed == 0 && produced == 0) return false;
         put.begin = const_cast<char*>(next);
         put.end = put.current;
         if (buffered) Write(&buffer->put, put);
-        if (current.external != written) {
+        if (produced != 0) {
             const BufferWindow pending{current.external, written};
             Write(&buffer->externalWindow, pending);
             if (!DrainConvertedOutput(buffer, current, pending)) return false;
@@ -516,7 +518,7 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
         Write(&buffer->put, EmptyPutArea(state));
         return result;
     }
-    if (character == EOF || !full) return EOF;
+    if (character == EOF) return EOF;
     if (put.begin == put.current) return result;
     auto stored = Read(&buffer->put);
     stored.current = put.current - 1;
@@ -618,7 +620,8 @@ extern "C" void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbu
             throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
         buffer->get = {};
         buffer->put = {};
-        if (previous.currentMode & Out) buffer->externalWindow = {};
+        if ((previous.currentMode & Out) || external != previous.external || capacity != previous.externalSize)
+            buffer->externalWindow = {};
         buffer->external = external;
         buffer->externalSize = capacity;
         buffer->internal = internal;

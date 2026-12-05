@@ -1,3 +1,7 @@
+if(NOT BUILD_TESTING)
+    return()
+endif()
+
 add_test_executable(guest_libcxx_filebuf_sync_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcxxFilebufSync.cpp)
 target_include_directories(guest_libcxx_filebuf_sync_tests PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(guest_libcxx_filebuf_sync_tests PRIVATE libc)
