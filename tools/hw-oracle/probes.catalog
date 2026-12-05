@@ -2350,14 +2350,14 @@
         {"name": "8-8-8-8snorm-a", "input": ["0x31039fac", "0x3f000000", "0xbf000000", "0x3fc00000"]},
         {"name": "8-8-8-8snorm-b", "input": ["0x31039fac", "0x7fc00000", "0x7f800000", "0xff800000"]},
         {"name": "8-8-8-8snorm-c", "input": ["0x31039fac", "0x3b008081", "0x3f7fffff", "0xc0000000"]},
-        {"name": "2-10-10-10unorm-a", "input": ["0x3102cfac", "0x3f000000", "0xbf000000", "0x3fc00000"]},
-        {"name": "2-10-10-10unorm-b", "input": ["0x3102cfac", "0x7fc00000", "0x7f800000", "0xff800000"]},
-        {"name": "2-10-10-10unorm-c", "input": ["0x3102cfac", "0x3b008081", "0x3f7fffff", "0xc0000000"]},
-        {"name": "10-11-11float-a", "input": ["0x3102bfac", "0x3f000000", "0xbf000000", "0x3fc00000"]},
-        {"name": "10-11-11float-b", "input": ["0x3102bfac", "0x7fc00000", "0x7f800000", "0xff800000"]},
-        {"name": "10-11-11float-c", "input": ["0x3102bfac", "0x3b008081", "0x3f7fffff", "0xc0000000"]},
-        {"name": "11-11-10float-a", "input": ["0x31024fac", "0x3f000000", "0xbf000000", "0x3fc00000"]},
-        {"name": "11-11-10float-b", "input": ["0x31024fac", "0x7fc00000", "0x7f800000", "0xff800000"]}
+        {"name": "10-10-10-2unorm-a", "input": ["0x3102cfac", "0x3f000000", "0xbf000000", "0x3fc00000"]},
+        {"name": "10-10-10-2unorm-b", "input": ["0x3102cfac", "0x7fc00000", "0x7f800000", "0xff800000"]},
+        {"name": "10-10-10-2unorm-c", "input": ["0x3102cfac", "0x3b008081", "0x3f7fffff", "0xc0000000"]},
+        {"name": "11-11-10float-a", "input": ["0x3102bfac", "0x3f000000", "0xbf000000", "0x3fc00000"]},
+        {"name": "11-11-10float-b", "input": ["0x3102bfac", "0x7fc00000", "0x7f800000", "0xff800000"]},
+        {"name": "11-11-10float-c", "input": ["0x3102bfac", "0x3b008081", "0x3f7fffff", "0xc0000000"]},
+        {"name": "10-11-11float-a", "input": ["0x31024fac", "0x3f000000", "0xbf000000", "0x3fc00000"]},
+        {"name": "10-11-11float-b", "input": ["0x31024fac", "0x7fc00000", "0x7f800000", "0xff800000"]}
       ]
     },
     {
@@ -2401,7 +2401,7 @@
         "0xeeeeeeee", "0xeeeeeeee", "0xeeeeeeee", "0xeeeeeeee", "0xeeeeeeee", "0xeeeeeeee", "0xeeeeeeee", "0xeeeeeeee"
       ],
       "rows": [
-        {"name": "11-11-10float-c", "input": ["0x31024fac", "0x3b008081", "0x3f7fffff", "0xc0000000"]},
+        {"name": "10-11-11float-c", "input": ["0x31024fac", "0x3b008081", "0x3f7fffff", "0xc0000000"]},
         {"name": "8uscaled-a", "input": ["0x31003fac", "0x3f000000", "0xbf000000", "0x3fc00000"]},
         {"name": "8uscaled-b", "input": ["0x31003fac", "0x7fc00000", "0x7f800000", "0xff800000"]},
         {"name": "8uscaled-c", "input": ["0x31003fac", "0x3b008081", "0x3f7fffff", "0xc0000000"]},
@@ -2426,9 +2426,9 @@
         {"name": "16sint-a", "input": ["0x3100cfac", "0x0000007f", "0x00000080", "0x000001ff"]},
         {"name": "16sint-b", "input": ["0x3100cfac", "0xffffff80", "0xffffffff", "0x7fffffff"]},
         {"name": "16sint-c", "input": ["0x3100cfac", "0x12345678", "0x0000ffff", "0x80000000"]},
-        {"name": "2-10-10-10uint-a", "input": ["0x31030fac", "0x0000007f", "0x00000080", "0x000001ff"]},
-        {"name": "2-10-10-10uint-b", "input": ["0x31030fac", "0xffffff80", "0xffffffff", "0x7fffffff"]},
-        {"name": "2-10-10-10uint-c", "input": ["0x31030fac", "0x12345678", "0x0000ffff", "0x80000000"]}
+        {"name": "10-10-10-2uint-a", "input": ["0x31030fac", "0x0000007f", "0x00000080", "0x000001ff"]},
+        {"name": "10-10-10-2uint-b", "input": ["0x31030fac", "0xffffff80", "0xffffffff", "0x7fffffff"]},
+        {"name": "10-10-10-2uint-c", "input": ["0x31030fac", "0x12345678", "0x0000ffff", "0x80000000"]}
       ]
     },
     {
