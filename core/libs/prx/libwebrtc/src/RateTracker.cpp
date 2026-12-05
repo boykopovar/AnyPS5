@@ -64,6 +64,14 @@ void RequireWritable(void* address, std::size_t bytes, const char* message) {
     if (!address)
         throw std::invalid_argument(message);
     ErrnoGuard guard;
+    if (!GuestWritable_nid_no_patch(address, bytes))
+        throw std::invalid_argument(message);
+}
+
+void RequireWritableGuarded(void* address, std::size_t bytes, const char* message) {
+    if (!address)
+        throw std::invalid_argument(message);
+    ErrnoGuard guard;
     const GuestArena::HostWrite hostWrite(address, bytes);
     if (!hostWrite.Open() || !GuestWritable_nid_no_patch(address, bytes))
         throw std::invalid_argument(message);
@@ -171,7 +179,7 @@ void APS5_VABI _ZN3rtc11RateTrackerC1Elm_nid_postfix(WebRtcRateTracker* tracker,
     constexpr const char* message = "RateTracker requires valid tracker and positive bucket parameters";
     if (bucketMilliseconds <= 0 || bucketCount == 0)
         throw std::invalid_argument("RateTracker requires positive bucket parameters");
-    RequireWritable(tracker, sizeof(*tracker), message);
+    RequireWritableGuarded(tracker, sizeof(*tracker), message);
     if (bucketCount >= std::numeric_limits<std::size_t>::max() / sizeof(std::int64_t))
         throw std::bad_array_new_length();
     WebRtcRateTracker host{};
@@ -193,7 +201,7 @@ void APS5_VABI _ZN3rtc11RateTrackerC1Elm_nid_postfix(WebRtcRateTracker* tracker,
 
 void APS5_VABI _ZN3rtc11RateTrackerD1Ev_nid_postfix(WebRtcRateTracker* tracker) {
     constexpr const char* message = "RateTracker destructor requires a valid tracker";
-    RequireWritable(tracker, sizeof(*tracker), message);
+    RequireWritableGuarded(tracker, sizeof(*tracker), message);
     WebRtcRateTracker host{};
     CopyInTracker(tracker, host, message);
     if (host.sampleBuckets)

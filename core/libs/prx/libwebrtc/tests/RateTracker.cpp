@@ -427,8 +427,10 @@ struct ReadOnlyPage {
 std::uintptr_t g_expectedHostWriteAddress = 0;
 std::size_t g_expectedHostWriteSize = 0;
 std::size_t g_expectedHostWriteHits = 0;
+std::size_t g_hostWriteCalls = 0;
 
 void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    ++g_hostWriteCalls;
     if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
         ++g_expectedHostWriteHits;
     errno = EIO;
@@ -487,17 +489,27 @@ void TestGuardedPointers() {
     g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.address);
     g_expectedHostWriteSize = sizeof(WebRtcRateTracker);
     g_expectedHostWriteHits = 0;
+    g_hostWriteCalls = 0;
     errno = 71;
     RequireInvalidArgument([&] { _ZN3rtc11RateTrackerC1Elm_nid_postfix(readOnly.As<WebRtcRateTracker>(), 100, 10); });
-    Require(g_expectedHostWriteHits == 1 && errno == 71);
+    Require(g_expectedHostWriteHits == 1 && g_hostWriteCalls == 1 && errno == 71);
     g_expectedHostWriteHits = 0;
+    g_hostWriteCalls = 0;
     errno = 72;
     RequireInvalidArgument([&] { _ZN3rtc11RateTrackerD1Ev_nid_postfix(readOnly.As<WebRtcRateTracker>()); });
-    Require(g_expectedHostWriteHits == 1 && errno == 72);
+    Require(g_expectedHostWriteHits == 1 && g_hostWriteCalls == 1 && errno == 72);
     g_expectedHostWriteHits = 0;
+    g_hostWriteCalls = 0;
     errno = 73;
     RequireInvalidArgument([&] { _ZN3rtc11RateTracker10AddSamplesEl_nid_postfix(readOnly.As<WebRtcRateTracker>(), 1); });
-    Require(g_expectedHostWriteHits == 1 && errno == 73);
+    Require(g_hostWriteCalls == 0 && errno == 73);
+    valid.object.sampleBuckets = readOnly.As<std::int64_t>();
+    g_expectedHostWriteHits = 0;
+    g_hostWriteCalls = 0;
+    errno = 74;
+    RequireInvalidArgument([&] { _ZN3rtc11RateTracker10AddSamplesEl_nid_postfix(&valid.object, 1); });
+    Require(g_hostWriteCalls == 0 && errno == 74);
+    valid.object.sampleBuckets = realBuckets;
 }
 
 }
