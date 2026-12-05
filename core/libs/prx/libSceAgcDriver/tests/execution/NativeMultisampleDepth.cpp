@@ -4068,7 +4068,15 @@ void CheckUniformPlanesWithoutHtile(Context context, std::uint32_t samples) {
         TargetRefuses([&] { lookup(); }, "guest writes");
         clear();
     }
-    std::printf("Native D32S8 without HTILE, samples=%u: uniform planes imported and sampled, other planes refused\n", samples);
+    fill(0.25f, 0x5au);
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the uniform-plane stencil store fixture has no attachment view");
+    Require(lookup() != nullptr, "the uniform-plane stencil store fixture was not sampled natively");
+    recorder.Sync();
+    QueueTargetWordFill(context, recorder, target.stencilAddress, stencilBytes, 0xfffc000fu);
+    TargetRefuses([&] { lookup(); }, "external GPU writes over native multisample depth are not implemented");
+    recorder.Sync();
+    clear();
+    std::printf("Native D32S8 without HTILE, samples=%u: uniform planes imported and sampled, other planes and a GPU store of HTILE-like words over the stencil plane refused\n", samples);
 }
 
 void CheckDemandZeroPlanes(Context context, std::uint32_t samples, bool withStencil, bool race) {
@@ -5743,6 +5751,44 @@ void CheckElidedFillOverArmedClear(Context context, std::uint32_t samples) {
     std::printf("Native D32 with HTILE, samples=%u: a recorded fill superseded an armed clear dispatch while an elided fill kept its pending-write refusal\n", samples);
 }
 
+void CheckHtileStoreClearAfterRebind(Context context, std::uint32_t samples, float from, float to, bool storeNew) {
+    constexpr VkExtent2D extent{5u, 3u};
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    TargetMemory memory(depthBytes), metadata(65536u);
+    std::memset(memory.Data(), 0, depthBytes);
+    const auto clearWord = [](float depth) { return depth == 1.0f ? 0xfffffff0u : 0u; };
+    const std::uint32_t initial = clearWord(from);
+    for (std::size_t offset = 0u; offset + 4u <= metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &initial, 4u);
+    DepthTarget target{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, from, 0u, metadata.Address(), false, samples};
+    target.depthSwizzle = 24u;
+    target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+    } cleanup{recorder, context};
+    const auto words = DepthSampleWords(target);
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the HTILE store rebind fixture has no attachment view");
+    auto texture = CachedSampledTexture(context, words);
+    Require(texture != nullptr, "the HTILE store rebind fixture was not imported");
+    recorder.Sync();
+    auto rebound = target;
+    rebound.clearDepth = to;
+    Require(DepthSurfaceView(context, rebound) != VK_NULL_HANDLE, "the HTILE store rebind fixture has no attachment view after the rebind");
+    recorder.Sync();
+    QueueTargetWordFill(context, recorder, target.htileAddress, metadataBytes, clearWord(storeNew ? to : from));
+    if (storeNew) {
+        Require(CachedSampledTexture(context, words) != nullptr, "a GPU store of HTILE words cleared at the rebound clear depth was refused");
+        Require(DepthSurfaceHolds(context, DecodeTextureResource(words), texture.get()), "a GPU store of HTILE words cleared at the rebound clear depth lost the native depth view");
+    } else {
+        TargetRefuses([&] { CachedSampledTexture(context, words); }, "external GPU writes over native multisample depth are not implemented");
+    }
+    std::printf("Native D32 with HTILE, samples=%u: clear %.0f rebound to %.0f, GPU store of %s-clear words %s\n", samples, from, to, storeNew ? "new" : "old", storeNew ? "accepted" : "refused");
+}
+
 void CheckExpandedHtileStore(Context context, std::uint32_t samples) {
     constexpr VkExtent2D extent{5u, 3u};
     const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
@@ -6364,6 +6410,12 @@ int main(int argc, char** argv) {
                     CheckHtileClearAfterRebind(context, samples, 1.0f, 1.0f, true, false);
                 }
                 if (DepthSupported(context, VK_FORMAT_D32_SFLOAT, samples)) CheckCpuDepthPlaneWriteBesideExpandedHtile(context, samples);
+                if (DepthSupported(context, VK_FORMAT_D32_SFLOAT, samples)) {
+                    for (const auto& [from, to] : {std::pair{1.0f, 0.0f}, std::pair{0.0f, 1.0f}}) {
+                        CheckHtileStoreClearAfterRebind(context, samples, from, to, true);
+                        CheckHtileStoreClearAfterRebind(context, samples, from, to, false);
+                    }
+                }
                 ++checked;
             }
             std::printf("Native depth stored repeated HTILE fill cases checked=%u unavailable=%u\n", checked, unavailable);

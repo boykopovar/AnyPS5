@@ -1,5 +1,9 @@
 # Environment variables
 
+Run `python3 tools/env_reference.py --check` from the repository root to check this table locally.
+It reports missing rows, stale rows and wildcard names found in recognized computed reads. Reads through identifiers
+with no unique known value may be skipped. `--table` prints rows for the reads the scanner found.
+
 The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetting`, `MaskFromEnvironment`, `EnvInt`, `GetEnvironmentVariableA`, `GetEnvironmentVariableW` and `_wgetenv` with a wide literal, `configured`, `PipelineSwitch`, `environmentCount`, `EnvironmentNumber`, `MebibytesFromEnvironment` and `addWideString` (the wide names the Windows entry stub reads). This table lists every `APS5_*` and `ANYPS5_*` name it reads, its kind, the value used when it is unset and what it does, one table per library. Regenerate the names with `python3 tools/env_reference.py --table`; the Conventions check fails when a name the code reads has no row here, or a row's name is no longer read.
 
 ### core/libs
@@ -692,7 +696,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `APS5_VERIFY_KNOWN_VALUES` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Memory/BufferCopy.cpp` |  | serves known values through the hook too and counts mismatches |
 | `APS5_VERIFY_OWNED_DRAW_INPUTS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Recorder.cpp` |  | compares reused owned input bytes and throws if they differ while the proof still holds |
 | `APS5_VERIFY_PASS_ATTACHMENTS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp` |  | looks up the attachments of every pass attachment memo hit anew as well, prints the first twenty that differ and counts the checked hits on the `[pass-attachments]` line of `APS5_PIPELINE_STATS` or `APS5_PROFILE_DRAW`; on those draws the target memo does not serve either, so the check is against a full lookup, unless `APS5_VERIFY_TARGET_MEMO` is also set, whose own full lookup the check then uses |
-| `APS5_VERIFY_PROOFS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | runs the full walk beside every own-object refresh proof and aborts on a different decision |
+| `APS5_VERIFY_PROOFS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/ShaderResources.cpp` |  | runs the full walk beside every own-object refresh proof and aborts on a different decision; a walk that views a storage image with no results pending where the proof keeps a snapshot of the same surface, or that uploads memory the CPU wrote during the walk, is reported as the same texels instead |
 | `APS5_VERIFY_RECIPE` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/VulkanDevice.cpp` |  | makes the ordinary prepare path beside a recipe hit and compares the answers |
 | `APS5_VERIFY_REGISTER_KEYS` | presence | `core/libs/prx/libSceAgcDriver/Execution/src/Driver/Draw/DrawRegisterKey.cpp` |  | checks the incremental register fingerprint against the full state |
 | `APS5_VERIFY_SET_LAYOUTS` | presence | `core/libs/prx/libSceAgcDriver/Graphics/src/Draw.cpp` |  | checks the draw's set layouts against those described from the shaders |
@@ -832,6 +836,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 |------|------|--------|---------|-------------|
 | `ANYPS5_DISPLAY_INDEX` | integer | `core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp` | 0 | SDL display index used for the initial window size and centered position; invalid or unavailable indices fail window creation; selection does not guarantee the window will not activate |
 | `ANYPS5_FULLSCREEN` | string | `core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp` | windowed | `1` or `borderless` opens the display window fullscreen at the desktop resolution, `0` or `windowed` (or empty) keeps it windowed; any other non-empty value opens it fullscreen as before and prints a warning naming the value; F11 switches in either case |
+| `ANYPS5_HEADLESS` | presence | `core/libs/prx/libSceVideoOut/src/VideoOutDriver.cpp` |  | on Linux, selects SDL's offscreen video driver and presents through `VK_EXT_headless_surface` instead of a visible Vulkan window |
 | `ANYPS5_WINDOW_MODE` | string | `core/libs/prx/libSceVideoOut/src/DisplayWindow.cpp` | windowed | `borderless` starts the display window borderless, sized to its display, unless `ANYPS5_FULLSCREEN` opens it fullscreen; any other value, or unset, starts it as a normal window; F2 switches borderless on and off in either case |
 | `ANYPS5_INPUT_CONFIG` | string | `core/libs/prx/libSceVideoOut/src/InputMapping.cpp` |  | path of the input mapping file that binds host keys and mouse to guest pad actions |
 | `ANYPS5_AUDIO_DEVICE` | string | `core/libs/prx/libSceAudioOut/src/AudioOut.cpp` |  | the exact name of a host output device to play the title's audio on; a name that is not listed is refused with the list of output devices in the log, and the default device is used |
