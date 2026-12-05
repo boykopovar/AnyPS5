@@ -115,6 +115,13 @@ class RebaseVerifyTests(unittest.TestCase):
     def test_a_clean_rebase_keeps_every_line_author_and_commit(self):
         self.assertEqual(self.verify(), [])
 
+    def test_a_check_lists_the_files_of_each_range_once(self):
+        with patch.object(rebase_verify, "git", wraps=rebase_verify.git) as git:
+            self.assertEqual(self.verify(), [])
+        listed = [call.args[-3:-1] for call in git.call_args_list if call.args[1] == "diff" and "--raw" in call.args]
+        self.assertTrue(listed)
+        self.assertEqual(len(listed), len(set(listed)))
+
     def test_revision_range_like_filename_does_not_break_validation(self):
         (self.root / f"{self.base}..old").touch()
         (self.root / f"{self.base}..{self.old}").touch()
@@ -403,6 +410,14 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("commit", "-q", "--amend", "--no-edit", "--author=Someone Else <other@example.com>", "-a")
         self.assertIn("authors or subjects differ between the old and the new commits", self.verify())
 
+    def test_a_signature_the_log_shows_is_neither_a_commit_nor_an_author(self):
+        header, _, message = self.git("cat-file", "commit", "old", raw=True).partition(b"\n\n")
+        signature = b"gpgsig -----BEGIN SSH SIGNATURE-----\n U1NIU0lH\n -----END SSH SIGNATURE-----\n"
+        signed = self.git("hash-object", "-t", "commit", "-w", "--stdin", input_bytes=header + b"\n" + signature + b"\n" + message)
+        self.git("update-ref", "refs/heads/old", signed)
+        self.git("config", "log.showSignature", "true")
+        self.assertEqual(rebase_verify.verify(self.root, "old", "new", "main")[1:], (2, 2, []))
+
     def test_a_dropped_commit_is_reported(self):
         self.git("reset", "-q", "--hard", "main")
         self.git("cherry-pick", f"{self.old}~2..{self.old}~1")
@@ -533,7 +548,7 @@ class CountHelperTests(unittest.TestCase):
     def test_default_onto_returns_an_explicit_name_without_asking_git(self):
         self.assertEqual(rebase_verify.default_onto(Path("."), "origin/main"), "origin/main")
 
-    def test_commits_and_people_count_the_commits_between_two_refs(self):
+    def test_people_counts_the_commits_between_two_refs(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             run_git(root, "init", "-q")
@@ -545,8 +560,9 @@ class CountHelperTests(unittest.TestCase):
                 run_git(root, "-c", f"user.name={name}", "-c", f"user.email={email}",
                         "commit", "-q", "--allow-empty", "-m", f"change by {name}")
             tip = run_git(root, "rev-parse", "HEAD").strip()
-            self.assertEqual(rebase_verify.commits(root, base, tip), 3)
-            self.assertEqual(rebase_verify.people(root, base, tip), collections.Counter({
+            people = rebase_verify.people(root, base, tip)
+            self.assertEqual(sum(people.values()), 3)
+            self.assertEqual(people, collections.Counter({
                 "Alice <alice@example.invalid>\x1fchange by Alice": 2,
                 "Bob <bob@example.invalid>\x1fchange by Bob": 1}))
 class ChangedModeTests(unittest.TestCase):
@@ -563,7 +579,7 @@ class ChangedModeTests(unittest.TestCase):
             base = self.commit(root, "base")
             run_git(root, "update-index", "--chmod=+x", "--", "f.txt")
             tip = self.commit(root, "make executable")
-            self.assertEqual(rebase_verify.changed_modes(root, base, tip), {b"f.txt": ("100644", "100755")})
+            self.assertEqual(rebase_verify.changed_modes(rebase_verify.changed_files(root, base, tip)), {b"f.txt": ("100644", "100755")})
 
     def test_changed_modes_is_empty_for_a_content_only_change(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -575,13 +591,14 @@ class ChangedModeTests(unittest.TestCase):
             (root / "f.txt").write_text("y\n", encoding="utf-8")
             run_git(root, "add", "f.txt")
             tip = self.commit(root, "edit")
-            self.assertEqual(rebase_verify.changed_modes(root, base, tip), {})
+            self.assertEqual(rebase_verify.changed_modes(rebase_verify.changed_files(root, base, tip)), {})
 
 
 class ModeDifferencesTests(unittest.TestCase):
     def differences(self, table):
-        with patch.object(rebase_verify, "changed_modes", side_effect=lambda root, base, ref: table.get((base, ref), {})):
-            return rebase_verify.mode_differences("root", table["old_base"], "old", table["new_base"], "new")
+        def files(base, ref):
+            return {path: rebase_verify.Change(*modes, b"", b"", False) for path, modes in table.get((base, ref), {}).items()}
+        return rebase_verify.mode_differences(files, table["old_base"], "old", table["new_base"], "new")
 
     def test_preserved_mode_changes_have_no_problems(self):
         change = {b"a": ("100644", "100755")}
