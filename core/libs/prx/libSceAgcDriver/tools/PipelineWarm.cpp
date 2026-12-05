@@ -379,6 +379,8 @@ int Run(const Options& options) {
                      retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
         std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
+        std::fprintf(stdout, "[pipeline-retranslate] pipeline build jobs: %zu for %zu distinct pipeline IDs; %zu graphics inputs journaled for first draw\n",
+                     retranslated.builds + retranslated.graphicsBuilds, retranslated.distinctPipelineIds, retranslated.graphicsFirstDraw);
         if (samplingFailed) return Failed;
         if (stopped) return Memory;
         if (retranslated.uncovered != 0 || retranslated.graphicsUncovered != 0) return Uncovered;

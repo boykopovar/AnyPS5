@@ -14,6 +14,9 @@ namespace AgcDriver::Tools {
 
 struct RetranslateReport {
     std::size_t builds = 0;
+    std::size_t graphicsBuilds = 0;
+    std::size_t distinctPipelineIds = 0;
+    std::size_t graphicsFirstDraw = 0;
     std::size_t graphicsVerified = 0;
     std::size_t graphicsSubstituted = 0;
     std::size_t graphicsDeferred = 0;

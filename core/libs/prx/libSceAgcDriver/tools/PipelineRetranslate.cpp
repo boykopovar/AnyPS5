@@ -107,7 +107,14 @@ using Graphics::PipelineInputGeneratorParameter;
 struct GraphicsBuild {
     const Graphics::PipelineInputGraphics* input = nullptr;
     VulkanDevice::RetranslatedBuild result{BuildOutcome::Cancelled, {}};
+    bool attempted = false;
 };
+
+void ReportGraphicsInput(const Graphics::PipelineInputGraphics& input, const char* verdict, const char* build, const char* reason) {
+    std::fprintf(stdout, "[pipeline-retranslate] graphics input %016llx%016llx %s, build %s%s%s\n",
+                 static_cast<unsigned long long>(input.id[0]), static_cast<unsigned long long>(input.id[1]),
+                 verdict, build, *reason == '\0' ? "" : ": ", reason);
+}
 
 std::uint32_t parameter(const AgcDriver::Graphics::PipelineInputStage& stage, PipelineInputGeneratorParameter which) {
     const auto index = static_cast<std::size_t>(which);
@@ -154,7 +161,8 @@ ShaderRecompiler::RecompileResult RegenerateStage(const AgcDriver::Graphics::Pip
 
 VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineInputGraphics& input,
                                                        const std::map<RecordedRequestKey, TranslatedRequest>& translations,
-                                                       const std::filesystem::path& sourcePath, VulkanDevice& device) {
+                                                       const std::filesystem::path& sourcePath, VulkanDevice& device,
+                                                       bool& attempted) {
     Graphics::GraphicsPipelineRecipe recipe;
     if (input.recipeFormat != Graphics::PipelineInputsRecipeVersion ||
         !Graphics::DecodeGraphicsPipelineRecipe(input.recipe, recipe) ||
@@ -198,6 +206,7 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
                                             decodedVertex->decoded.request.target));
         stages[index].program = &generated.back();
     }
+    attempted = true;
     return device.BuildRetranslatedGraphics(recipe.state, stages, recipe.attachmentLayout, heap);
 }
 
@@ -423,7 +432,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         build.input = &source.graphics[index];
         if (cancelled()) return;
         try {
-            build.result = BuildRecordedGraphics(*build.input, translations, sourcePath, device);
+            build.result = BuildRecordedGraphics(*build.input, translations, sourcePath, device, build.attempted);
         } catch (const std::exception& error) {
             build.result = {BuildOutcome::Refused, error.what()};
         }
@@ -446,6 +455,19 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         else ++report.verified;
         carried.push_back(recipe);
     }
+    report.distinctPipelineIds = std::ranges::count_if(jobs, [](const auto* job) { return !job->first.first.Empty(); });
+    {
+        const auto recipeLess = [](std::span<const std::byte> left, std::span<const std::byte> right) {
+            return std::ranges::lexicographical_compare(left, right);
+        };
+        std::set<std::span<const std::byte>, decltype(recipeLess)> distinctRecipes(recipeLess);
+        for (const auto& build : graphics) {
+            if (build.attempted) ++report.graphicsBuilds;
+            if (!build.result.graphicsRecipe.empty()) distinctRecipes.emplace(build.result.graphicsRecipe);
+        }
+        report.distinctPipelineIds += distinctRecipes.size();
+    }
+
     std::vector<GraphicsBuild> carriedGraphics;
     for (auto& build : graphics) {
         const auto& result = build.result;
@@ -454,12 +476,25 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
             ++report.graphicsUncovered;
             const auto* reason = result.outcome == BuildOutcome::Cancelled ? "build cancelled" :
                 result.outcome == BuildOutcome::Refused ? result.reason.c_str() : "the target journal did not retain the graphics recipe";
-            std::fprintf(stderr, "[pipeline-retranslate] graphics input uncovered: %s\n", reason);
+            const auto* outcome = result.outcome == BuildOutcome::Cancelled ? "cancelled" :
+                result.outcome == BuildOutcome::Refused ? "refused" : "not retained";
+            ReportGraphicsInput(*build.input, "uncovered", outcome, reason);
             continue;
         }
-        if (result.outcome == BuildOutcome::Journaled) ++report.graphicsDeferred;
-        else if (std::ranges::any_of(build.input->stages, &Graphics::PipelineInputStage::Substituted)) ++report.graphicsSubstituted;
-        else ++report.graphicsVerified;
+        if (result.outcome == BuildOutcome::FirstDraw) {
+            ++report.graphicsUncovered;
+            ++report.graphicsFirstDraw;
+            ReportGraphicsInput(*build.input, "uncovered", "journaled for first draw", result.reason.c_str());
+        } else if (result.outcome == BuildOutcome::Journaled) {
+            ++report.graphicsDeferred;
+            ReportGraphicsInput(*build.input, "deferred", "journaled for boot replay", result.reason.c_str());
+        } else if (std::ranges::any_of(build.input->stages, &Graphics::PipelineInputStage::Substituted)) {
+            ++report.graphicsSubstituted;
+            ReportGraphicsInput(*build.input, "substituted", "created", "");
+        } else {
+            ++report.graphicsVerified;
+            ReportGraphicsInput(*build.input, "verified", "created", "");
+        }
         carriedGraphics.push_back(std::move(build));
     }
     CarryPipelineInputs(outputPath, existing, sourcePath, carried, carriedGraphics, translations);

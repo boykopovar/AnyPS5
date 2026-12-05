@@ -3451,6 +3451,10 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
         Graphics::RecordGraphicsPipeline(recipe, shaders);
         return {Outcome::Journaled, "an atomic lock table or shader sample counter address is provided by the live device", 0, std::move(encoded)};
     }
+    if (auto refusal = Graphics::AttachmentSetLayoutRefusal(context, shaders, static_cast<std::uint32_t>(masked.colors.size())); !refusal.empty()) {
+        Graphics::RecordGraphicsPipeline(recipe, shaders);
+        return {Outcome::FirstDraw, std::move(refusal), 0, std::move(encoded)};
+    }
     const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
     const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
     if (!admission.Admitted()) return {Outcome::Refused, "not enough host memory to compile"};
