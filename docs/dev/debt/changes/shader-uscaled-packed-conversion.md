@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Packed scaled image views](../../../core/libs/prx/libSceAgcDriver/Graphics/src/TextureFormat.cpp) - codes 32, 33, 39, 40, 46 and 47 (`11_11_10_USCALED/SSCALED`, `10_11_11_USCALED/SSCALED`, `2_10_10_10_USCALED/SSCALED`) sample through `R32_UINT` with identity host swizzles; the shader extracts each field and converts it to float with `OpConvertUToF`/`OpConvertSToF` through the existing scaled normalization. Layouts follow the unsigned packed32 entry (Mesa `418c4cfa6708a0e0b1175e72fb8fd27d3ca1615a`, `gfx10-rsrc.json`, `gfx10_format_table.py`): X/Y/Z widths 11/11/10 at offsets 0/11/22 for 32/33, X/Y/Z widths 10/11/11 at offsets 0/10/21 for 39/40, X/Y/Z/W widths 2/10/10/10 at 0/2/12/22 for 46/47. Sampled loads only; stores, gathers, packed/BY/PCK access, image tables, depth compare, LOD queries beyond the converted path and render targets throw. Not measured on AMD or PS5 hardware. Closes when: measured on a PS5 or an RDNA2 hardware-oracle run over scaled edges and swizzles.

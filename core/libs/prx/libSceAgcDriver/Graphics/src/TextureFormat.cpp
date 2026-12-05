@@ -121,6 +121,7 @@ constexpr auto MakeFormatLookupTable() {
 constexpr auto kFormatLookupTable = MakeFormatLookupTable();
 
 std::uint32_t remapGuestFormat(std::uint32_t guestFormat) {
+    if (guestFormat == 32 || guestFormat == 33 || guestFormat == 39 || guestFormat == 40 || guestFormat == 46 || guestFormat == 47) return 20;
     return guestFormat == 30 || guestFormat == 34 || guestFormat == 36 || guestFormat == 37 || guestFormat == 41 || guestFormat == 43 || guestFormat == 44 || guestFormat == 48 || guestFormat == 131 ? 20 : guestFormat;
 }
 
