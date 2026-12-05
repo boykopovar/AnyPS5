@@ -1132,7 +1132,17 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
     }
     if (!hostHead) return result;
     guest_curl_httppost** const link = last ? &last->next : httppost;
-    if (!GuestWritable_nid_no_patch(link, sizeof(*link)) || !GuestWritable_nid_no_patch(last_post, sizeof(*last_post))) {
+    auto writableGuarded = [](void* destination, std::size_t bytes) {
+        const int savedErrno = errno;
+        bool writable = false;
+        {
+            const GuestArena::HostWrite write(destination, bytes);
+            writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+        }
+        errno = savedErrno;
+        return writable;
+    };
+    if (!writableGuarded(link, sizeof(*link)) || !writableGuarded(last_post, sizeof(*last_post))) {
         ::curl_formfree(hostHead);
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
@@ -1142,7 +1152,11 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
         return CURL_FORMADD_MEMORY;
     }
     FreeHostFormNodes(hostHead);
-    if (!GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) || !GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest)))
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(link, &guest, sizeof(guest)) &&
+                        GuestCopyOut_nid_no_patch(last_post, &guest, sizeof(guest));
+    errno = savedErrno;
+    if (!copied)
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     return result;
 }
