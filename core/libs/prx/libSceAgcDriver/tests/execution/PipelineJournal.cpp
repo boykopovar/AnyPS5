@@ -164,7 +164,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 }
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
-          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false) {
+          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
+          bool retryStageInputs = false, bool expectDeferredInputs = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -180,6 +181,17 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     };
     vertex.useCache = false;
     auto vertexResult = std::make_shared<const ShaderRecompiler::RecompileResult>(ShaderRecompiler::Recompile(vertex));
+    if (retryStageInputs) {
+        using namespace AgcDriver::Graphics;
+        const auto path = PipelineInputsPath();
+        std::filesystem::create_directories(path.parent_path());
+        auto header = EncodePipelineInputsHeader();
+        header.front() ^= std::byte{1};
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        out.close();
+        Require(static_cast<bool>(out), "could not seed an incompatible input store");
+    }
     if (recordInputs) vertexResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(vertex, vertexMemory, vertexResult, nullptr);
     const auto vertexPush = static_cast<std::uint32_t>(vertexResult->pushConstants.size());
 
@@ -233,12 +245,31 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     const auto capture = invocation.Capture(runtime);
     auto pixelResult = invocation.Materialize(*capture);
     if (recordInputs) pixelResult = AgcDriver::Graphics::RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, pixelResult, capture.get());
+    if (expectDeferredInputs) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        Require(!ReadPipelineInputs(PipelineInputsPath()).present, "a stage-only write used space before its graphics recipe");
+        std::vector<std::byte> pressure(std::size_t{9} << 20u);
+        const std::array<ShaderRecompiler::MemoryRegion, 2> extraMemory{{
+            vertexMemory.front(), {reinterpret_cast<std::uintptr_t>(pressure.data()), pressure}
+        }};
+        for (const auto marker : {std::byte{1}, std::byte{2}}) {
+            pressure.front() = marker;
+            static_cast<void>(RecordGraphicsPipelineStageInput(vertex, extraMemory, vertexResult, nullptr));
+        }
+    }
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
         {ShaderStage::Vertex, vertexResult.get(), 0},
         {ShaderStage::Fragment, pixelResult.get(), PixelPushOffset(vertexPush, target)}
     }};
     const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
     device.Draw(state, draw, shaders);
+    if (retryStageInputs) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        Require(std::filesystem::remove(PipelineInputsPath()), "could not remove the incompatible input store");
+        device.Draw(state, draw, shaders);
+    }
     if (probeRecordingQueue) {
         using namespace AgcDriver::Graphics;
         FlushPipelineInputs();
@@ -1049,7 +1080,8 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
         const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
         const bool computeInput = recoverInputHeader || (argc == 2 && std::string_view(argv[1]) == "--compute-input");
-        const bool graphicsInput = argc == 2 && std::string_view(argv[1]) == "--graphics-input";
+        const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
+        const bool graphicsInput = stageRetry || (argc == 2 && std::string_view(argv[1]) == "--graphics-input");
         const bool graphicsAdmission = argc == 2 && std::string_view(argv[1]) == "--graphics-input-admission";
         if (computeInput || graphicsInput || graphicsAdmission) {
             SetEnvironment("APS5_PIPELINE_INPUTS", "1");
@@ -1074,7 +1106,7 @@ int main(int argc, char** argv) {
                 const auto code = Program(red);
                 const auto color = DecodeTarget(target);
                 for (std::uint32_t input = 0; input < 3; ++input) {
-                    Draw(*device, color, code, false, true, input);
+                    Draw(*device, color, code, false, true, input, false, false, input == 0);
                     FlushPipelineInputs();
                 }
                 const auto limited = ReadPipelineInputs(PipelineInputsPath());
@@ -1107,7 +1139,7 @@ int main(int argc, char** argv) {
                         "the graphics recipe did not distinguish generated barycentric stages from guest stages");
                 Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
                 const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
-                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, true);
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, !stageRetry, stageRetry);
                 ExpectTexel(*device, target, 0x801f, "the graphics input fixture");
                 FlushPipelineInputs();
                 const auto contents = ReadPipelineInputs(PipelineInputsPath());
