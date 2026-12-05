@@ -20,7 +20,7 @@ if(BUILD_TESTING)
     endforeach()
     set_tests_properties(agc_driver_sampled_cache_budget_pressure PROPERTIES
         PASS_REGULAR_EXPRESSION "sampled-pressure=reclaim.*reclaimed_bytes=8388608.*host_admission_budget_bytes=2147483648"
-        FAIL_REGULAR_EXPRESSION "AGC graphics:|VUID-")
+        FAIL_REGULAR_EXPRESSION "FAIL:|AGC graphics:|VUID-")
     add_test(NAME agc_driver_sampled_cache_budget_without_storage_image_multisample COMMAND agc_driver_sampled_cache_budget_tests without-storage-image-multisample)
     set_tests_properties(agc_driver_sampled_cache_budget_without_storage_image_multisample PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_sampled_cache_device_selection COMMAND agc_driver_sampled_cache_budget_tests device-selection-cpu)

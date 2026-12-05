@@ -601,7 +601,7 @@ public:
     // The cached, live image whose surface is exactly [address, address + bytes), if any (the newest
     // of several: see ClassifyFill).
     static std::shared_ptr<StorageTexture> FindLive(std::uint64_t address, std::uint64_t bytes);
-    static VkDeviceSize CachedBudgetOnHeap(VkDevice device, std::uint32_t heap);
+    static std::pair<VkDeviceSize, VkDeviceSize> CachedMemoryOnHeap(VkDevice device, std::uint32_t heap);
     // Whether the two surfaces differ in nothing but their address (and DCC metadata).
     bool SameSurfaceShape(const StorageTexture& other) const;
     bool ImageCoversGuestBytes() const;

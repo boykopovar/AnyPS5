@@ -919,8 +919,9 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
         context.memoryProperties2(context.physical, &properties);
         const auto owned = UsageWithoutHostImports(context.memory, reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
         sampled = SampledTextureMemory(context.device);
-        storageBytes = StorageTexture::CachedBudgetOnHeap(context.device, *heap);
-        baseReserve = sampledBaseReserve(context.memory, reported.heapBudget[*heap], storageBytes, demandBudget());
+        const auto [storageAllocated, storageBudgeted] = StorageTexture::CachedMemoryOnHeap(context.device, *heap);
+        storageBytes = storageAllocated;
+        baseReserve = sampledBaseReserve(context.memory, reported.heapBudget[*heap], storageBudgeted, demandBudget());
         const auto usage = owned.heapUsage[*heap];
         const auto credited = std::min(usage, addBudgetBytes(sampled[*heap], storageBytes));
         reserved = addBudgetBytes(usage - credited, baseReserve);

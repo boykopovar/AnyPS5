@@ -8211,15 +8211,16 @@ std::shared_ptr<StorageTexture> StorageTexture::FindLive(std::uint64_t address, 
     return nullptr;
 }
 
-VkDeviceSize StorageTexture::CachedBudgetOnHeap(VkDevice device, std::uint32_t heap) {
+std::pair<VkDeviceSize, VkDeviceSize> StorageTexture::CachedMemoryOnHeap(VkDevice device, std::uint32_t heap) {
     auto& live = Live();
     std::lock_guard lock(live.mutex);
-    VkDeviceSize total = 0;
+    std::pair<VkDeviceSize, VkDeviceSize> total{};
     for (const auto* texture : live.textures) {
         if (texture->context.device != device || !texture->Cached() || !texture->imageAllocation) continue;
         const auto type = texture->imageAllocation.MemoryType();
         if (texture->context.memory.memoryTypes[type].heapIndex != heap) continue;
-        total += texture->BudgetBytes();
+        total.first += texture->AllocationBytes();
+        total.second += texture->BudgetBytes();
     }
     return total;
 }

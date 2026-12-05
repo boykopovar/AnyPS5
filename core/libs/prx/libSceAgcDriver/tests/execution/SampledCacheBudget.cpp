@@ -1510,18 +1510,27 @@ bool TestSampledBudgetPressure(Context context) {
 void TestSampledBudgetHeap(Context context) {
     const auto selected = LargestDeviceLocalHeap(context.memory);
     Require(selected.has_value(), "the heap fixture needs a device-local heap");
-    const auto other = (*selected + 1u) % VK_MAX_MEMORY_HEAPS;
-    context.memory.memoryHeapCount = std::max(context.memory.memoryHeapCount, other + 1u);
-    for (auto& type : context.memory.memoryTypes) type.heapIndex = other;
-    context.memory.memoryHeaps[other] = {GiB, 0};
     context.memoryProperties2 = nullptr;
     Block block(context);
-    auto held = Sampled(context, block.Surface(0));
+    auto offHeap = context;
+    const auto other = (*selected + 1u) % VK_MAX_MEMORY_HEAPS;
+    offHeap.memory.memoryHeapCount = std::max(offHeap.memory.memoryHeapCount, other + 1u);
+    for (auto& type : offHeap.memory.memoryTypes) type.heapIndex = other;
+    offHeap.memory.memoryHeaps[other] = {GiB, 0};
+    auto held = Sampled(offHeap, block.Surface(0));
     Require(held != nullptr && held->AllocationBytes() != 0, "the fixture did not create an owned sampled texture");
     sampledBudgetProbe.heap = *selected;
     context.memoryProperties2 = ReportSampledBudget;
-    Require(ReadBudget(context) == 5 * GiB + 256 * MiB, "an off-heap sampled image inflated the selected heap's credit");
-    ClearCachedTextures(context.device);
+    constexpr auto healthy = 5 * GiB + 256 * MiB;
+    Require(ReadBudget(context) == healthy, "an off-heap sampled image inflated the selected heap's credit");
+
+    auto padded = Resource(block.Surface(1));
+    padded.tileMode = TextureTileMode::kLinear;
+    padded.linearPitch = Side * 8u;
+    const auto storage = CachedStorageSurface(context, padded);
+    Require(storage != nullptr && storage->Cached() && storage->GuestBytes() > storage->AllocationBytes(), "the fixture did not cache a padded storage image");
+    const auto padding = storage->GuestBytes() - storage->AllocationBytes();
+    Require(ReadBudget(context) == healthy - padding, "guest padding inflated the storage image credit on the sampled heap");
 }
 
 constexpr std::uint64_t PressedUsage = ReportedBudget - 9ull * (1ull << 30u);
@@ -2246,7 +2255,7 @@ int main(int argc, char** argv) {
         std::puts("sampled texture cache budget tests passed");
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
+        std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
     }
 }
