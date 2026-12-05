@@ -65,29 +65,31 @@ ShaderRecompiler::RecompileResult RetranslatePrepared(const ShaderRecompiler::Re
 PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& options) {
     const auto journal = Graphics::ReadJournalPipelineRecipes(options.journal);
     if (!journal) return {};
-    const auto store = Graphics::ReadPipelineInputs(options.inputs);
+    struct RequestIdentity {
+        ShaderRecompiler::ShaderStage stage;
+        ShaderRecompiler::PipelineIdentity output;
+    };
+    std::map<Graphics::PipelineInputId, RequestIdentity> requests;
+    const auto store = Graphics::ReadPipelineInputs(options.inputs, [&](const Graphics::PipelineInputRequest& request) {
+        if (request.sourceVersion != journal->sourceVersion || request.output.Empty() ||
+            request.id != Graphics::PipelineRequestInputId(request)) return;
+        try {
+            const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
+            if (decoded.request.shader.stage == request.stage) requests.emplace(request.id, RequestIdentity{request.stage, request.output});
+        } catch (const std::exception&) {
+        }
+    });
     if (!store.headerValid || store.validBytes != store.bytes || std::ranges::any_of(store.skipped, [](const auto& entry) {
         return entry.first != "duplicate: record held twice";
     }) || std::ranges::any_of(store.gaps, [](const auto& gap) {
         return gap.subject == Graphics::PipelineInputGapSubject::Store;
     })) return {};
 
-    std::map<Graphics::PipelineInputId, const Graphics::PipelineInputRequest*> requests;
-    for (const auto& request : store.requests) {
-        if (request.sourceVersion != journal->sourceVersion || request.output.Empty() ||
-            request.id != Graphics::PipelineRequestInputId(request)) continue;
-        try {
-            const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
-            if (decoded.request.shader.stage == request.stage) requests.emplace(request.id, &request);
-        } catch (const std::exception&) {
-        }
-    }
-
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> covered;
     for (const auto& compute : store.compute) {
         const auto request = requests.find(compute.request);
-        if (request != requests.end() && request->second->stage == ShaderRecompiler::ShaderStage::Compute &&
-            request->second->output == compute.output &&
+        if (request != requests.end() && request->second.stage == ShaderRecompiler::ShaderStage::Compute &&
+            request->second.output == compute.output &&
             compute.id == Graphics::ComputePipelineInputId(compute.request)) {
             covered.emplace(compute.output, compute.pushConstants);
         }
@@ -110,7 +112,7 @@ PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& 
                        stage.pushConstantOffset == target.pushConstantOffset && stage.Generated() == target.generated;
             if (!stage.Generated()) {
                 const auto request = requests.find(stage.request);
-                matches &= request != requests.end() && request->second->stage == stage.stage && request->second->output == stage.output;
+                matches &= request != requests.end() && request->second.stage == stage.stage && request->second.output == stage.output;
             }
             target.identity = {};
             substituted |= stage.Substituted();
