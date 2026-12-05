@@ -9,7 +9,32 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <typeinfo>
 #include <unistd.h>
+
+struct VptrBase {
+    virtual ~VptrBase() = default;
+    int base = 0;
+};
+
+struct VptrDerived : VptrBase {};
+
+struct VptrOther {
+    virtual ~VptrOther() = default;
+    long other = 0;
+};
+
+struct VptrMulti : VptrOther, VptrBase {};
+
+struct VptrUnrelated {
+    virtual ~VptrUnrelated() = default;
+};
+
+struct VptrLeft : virtual VptrBase {};
+
+struct VptrRight : virtual VptrBase {};
+
+struct VptrDiamond : VptrLeft, VptrRight {};
 
 namespace {
 
@@ -479,21 +504,85 @@ void Unaligned() {
     Require(std::strcmp(__ubsan_default_options(), "") == 0, "default options");
 }
 
+std::string Hex(const void* pointer) {
+    char text[32];
+    std::snprintf(text, sizeof(text), "0x%012llx", static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(pointer)));
+    return text;
+}
+
+std::uintptr_t Address(const void* pointer) {
+    return reinterpret_cast<std::uintptr_t>(pointer);
+}
+
+constexpr Type<11> VptrBaseType{0xffff, 0, "'VptrBase'"};
+constexpr Type<16> VptrUnrelatedType{0xffff, 0, "'VptrUnrelated'"};
+
 void DynamicTypes() {
-    DynamicTypeCacheMissData miss{{"v.c", 1, 1}, &Int, nullptr, 11};
-    Expect(Run([&] { __ubsan_handle_dynamic_type_cache_miss(&miss, 0x2000, 0x1234); }), 0,
-           "v.c:1:1: runtime error: dynamic operation on address 0x000000002000 which does not point to an object of type 'int'\n"
-           "0x000000002000: note: pointer points here\n" + Summary("v.c:1:1"),
-           "dynamic type cache miss");
-    DynamicTypeCacheMissData fatal{{"v.c", 2, 1}, &Long, nullptr, 4};
+    static const VptrDerived derived;
+    static const VptrMulti multi;
+    static const VptrUnrelated unrelated;
+    static const VptrDiamond diamond;
+    const auto* derivedBase = static_cast<const VptrBase*>(&derived);
+    const auto* multiBase = static_cast<const VptrBase*>(&multi);
+    const auto* diamondBase = static_cast<const VptrBase*>(&diamond);
+    Require(Address(multiBase) != Address(&multi), "the second base sits at an offset");
+
+    DynamicTypeCacheMissData match{{"v.c", 1, 1}, &VptrBaseType, &typeid(VptrBase), 11};
     Expect(Run([&] {
-                __ubsan_handle_dynamic_type_cache_miss_abort(&fatal, 0x3000, 0);
-                std::fputs("returned\n", stderr);
-            }),
-            1,
-            "v.c:2:1: runtime error: member call on address 0x000000003000 which does not point to an object of type 'long'\n"
-            "0x000000003000: note: pointer points here\n" + Summary("v.c:2:1"),
-            "cache miss abort exits 1");
+               __ubsan_handle_dynamic_type_cache_miss(&match, Address(derivedBase), 0x10001);
+               Require(__ubsan_vptr_type_cache_nid_postfix[0x10001 % 128] == 0x10001, "a matching type fills the cache");
+               __ubsan_handle_dynamic_type_cache_miss(&match, Address(multiBase), 0x20002);
+               Require(__ubsan_vptr_type_cache_nid_postfix[0x20002 % 128] == 0x20002, "a base at an offset matches");
+               __ubsan_handle_dynamic_type_cache_miss(&match, Address(diamondBase), 0x30003);
+               Require(__ubsan_vptr_type_cache_nid_postfix[0x30003 % 128] == 0x30003, "a virtual base matches");
+               __ubsan_vptr_type_cache_nid_postfix[0x10001 % 128] = 0;
+               __ubsan_handle_dynamic_type_cache_miss(&match, Address(&unrelated), 0x10001);
+               Require(__ubsan_vptr_type_cache_nid_postfix[0x10001 % 128] == 0x10001, "an evicted hash refills from the hash set");
+               __ubsan_handle_dynamic_type_cache_miss(&match, Address(&unrelated), 0x40004);
+           }),
+           0,
+           "v.c:1:1: runtime error: dynamic operation on address " + Hex(&unrelated) + " which does not point to an object of type 'VptrBase'\n" + Hex(&unrelated) +
+               ": note: object is of type 'VptrUnrelated'\n" + Summary("v.c:1:1"),
+           "a passing check leaves the location to the later mismatch");
+
+    DynamicTypeCacheMissData subobject{{"v.c", 2, 1}, &VptrUnrelatedType, &typeid(VptrUnrelated), 4};
+    Expect(Run([&] { __ubsan_handle_dynamic_type_cache_miss(&subobject, Address(multiBase), 0x50005); }), 0,
+           "v.c:2:1: runtime error: member call on address " + Hex(multiBase) + " which does not point to an object of type 'VptrUnrelated'\n" + Hex(&multi) +
+               ": note: object is base class subobject at offset " + std::to_string(Address(multiBase) - Address(&multi)) +
+               " within object of type 'VptrMulti'\n" + Summary("v.c:2:1"),
+           "base class subobject");
+
+    static const std::uintptr_t noTypeInfo[3] = {0, 0, 0};
+    static const std::uintptr_t* const invalid = &noTypeInfo[2];
+    DynamicTypeCacheMissData broken{{"v.c", 3, 1}, &VptrBaseType, &typeid(VptrBase), 3};
+    Expect(Run([&] { __ubsan_handle_dynamic_type_cache_miss(&broken, Address(&invalid), 0x60006); }), 0,
+           "v.c:3:1: runtime error: member access within address " + Hex(&invalid) + " which does not point to an object of type 'VptrBase'\n" + Hex(&invalid) +
+               ": note: object has invalid vptr\n" + Summary("v.c:3:1"),
+           "invalid vptr");
+
+    static const std::uintptr_t farTypeInfo[3] = {std::uintptr_t(1) << 21, Address(&typeid(VptrDerived)), 0};
+    static const std::uintptr_t* const far = &farTypeInfo[2];
+    DynamicTypeCacheMissData distant{{"v.c", 4, 1}, &VptrBaseType, &typeid(VptrBase), 3};
+    Expect(Run([&] { __ubsan_handle_dynamic_type_cache_miss(&distant, Address(&far), 0x70007); }), 0,
+           "v.c:4:1: runtime error: member access within address " + Hex(&far) + " which does not point to an object of type 'VptrBase'\n" + Hex(&far) +
+               ": note: object has a possibly invalid vptr: abs(offset to top) too big\n" + Summary("v.c:4:1"),
+           "offset to top too big");
+
+    DynamicTypeCacheMissData quiet{{"v.c", 5, 1}, &VptrBaseType, &typeid(VptrBase), 4};
+    Expect(Run([&] {
+               __ubsan_handle_dynamic_type_cache_miss_abort(&quiet, Address(derivedBase), 0x80008);
+               std::fputs("returned\n", stderr);
+           }),
+           0, "returned\n", "a matching abort check returns");
+    DynamicTypeCacheMissData fatal{{"v.c", 6, 1}, &VptrBaseType, &typeid(VptrBase), 4};
+    Expect(Run([&] {
+               __ubsan_handle_dynamic_type_cache_miss_abort(&fatal, Address(&unrelated), 0x90009);
+               std::fputs("returned\n", stderr);
+           }),
+           1,
+           "v.c:6:1: runtime error: member call on address " + Hex(&unrelated) + " which does not point to an object of type 'VptrBase'\n" + Hex(&unrelated) +
+               ": note: object is of type 'VptrUnrelated'\n" + Summary("v.c:6:1"),
+           "cache miss abort exits 1");
 }
 
 void FunctionTypes() {

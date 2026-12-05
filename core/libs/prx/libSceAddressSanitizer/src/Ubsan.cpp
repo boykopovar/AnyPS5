@@ -17,6 +17,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cstdlib>
+#include <cxxabi.h>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -340,17 +342,209 @@ void TypeMismatch(const void* data, std::uintptr_t pointer, bool unrecoverable, 
     if (pointer != 0) report.Note(pointer, "pointer points here");
 }
 
-void DynamicTypeCacheMiss(const void* data, std::uintptr_t pointer, bool unrecoverable, std::uintptr_t pc) {
-    const SourceLocation at = AcquireLocation(Field(data, 0));
+constexpr std::intptr_t VptrMaxOffsetToTop = std::intptr_t(1) << 20;
+constexpr std::size_t VptrTypeCacheSize = 128;
+constexpr unsigned VptrHashSetSize = 65537;
+constexpr unsigned TypeHierarchyMaximum = 128;
+
+std::uintptr_t vptrHashSet[VptrHashSetSize];
+
+std::uintptr_t* TypeCacheHashTableBucket(std::uintptr_t value) {
+    const unsigned first = static_cast<unsigned>((value & 65535) ^ 1);
+    unsigned probe = first;
+    for (int tries = 5; tries != 0; --tries) {
+        const std::uintptr_t entry = __atomic_load_n(&vptrHashSet[probe], __ATOMIC_RELAXED);
+        if (entry == 0 || entry == value) return &vptrHashSet[probe];
+        probe += static_cast<unsigned>((value >> 16) & 65535) + 1;
+        if (probe >= VptrHashSetSize) probe -= VptrHashSetSize;
+    }
+    return &vptrHashSet[first];
+}
+
+std::string GuestCString(std::uintptr_t address) {
+    std::string text;
+    if (CopyGuestString_nid_no_patch(reinterpret_cast<const char*>(address), TypeNameMaximum, text) != 0)
+        throw std::invalid_argument("ubsan: type_info name is not readable");
+    return text;
+}
+
+std::uintptr_t TypeInfoName(std::uintptr_t typeInfo) {
+    return ReadGuest<std::uintptr_t>(typeInfo + sizeof(std::uintptr_t));
+}
+
+std::uintptr_t TypeOfTypeInfo(std::uintptr_t typeInfo) {
+    return ReadGuest<std::uintptr_t>(ReadGuest<std::uintptr_t>(typeInfo) - sizeof(std::uintptr_t));
+}
+
+enum class ClassKind { None, Plain, Single, Multiple };
+
+ClassKind ClassKindNamed(const std::string& name) {
+    if (name == "N10__cxxabiv117__class_type_infoE") return ClassKind::Plain;
+    if (name == "N10__cxxabiv120__si_class_type_infoE") return ClassKind::Single;
+    if (name == "N10__cxxabiv121__vmi_class_type_infoE") return ClassKind::Multiple;
+    return ClassKind::None;
+}
+
+std::uintptr_t SingleBase(std::uintptr_t typeInfo) {
+    return ReadGuest<std::uintptr_t>(typeInfo + 16);
+}
+
+std::uint32_t BaseCount(std::uintptr_t typeInfo) {
+    return ReadGuest<std::uint32_t>(typeInfo + 20);
+}
+
+std::uintptr_t BaseType(std::uintptr_t typeInfo, std::uint32_t index) {
+    return ReadGuest<std::uintptr_t>(typeInfo + 24 + std::uintptr_t(index) * 16);
+}
+
+std::intptr_t BaseOffsetFlags(std::uintptr_t typeInfo, std::uint32_t index) {
+    return ReadGuest<std::intptr_t>(typeInfo + 32 + std::uintptr_t(index) * 16);
+}
+
+std::uintptr_t BaseAtSameAddress(std::uintptr_t typeInfo) {
+    const ClassKind kind = ClassKindNamed(GuestCString(TypeInfoName(TypeOfTypeInfo(typeInfo))));
+    if (kind == ClassKind::Single) return SingleBase(typeInfo);
+    if (kind != ClassKind::Multiple) return 0;
+    if (BaseCount(typeInfo) != 1 || (BaseOffsetFlags(typeInfo, 0) & ~std::intptr_t(2)) != 0) return 0;
+    return BaseType(typeInfo, 0);
+}
+
+ClassKind KindOf(std::uintptr_t typeInfo) {
+    std::uintptr_t kind = TypeOfTypeInfo(typeInfo);
+    std::string name = GuestCString(TypeInfoName(kind));
+    for (unsigned depth = 0; depth < 16 && name.compare(0, 13, "N10__cxxabiv1") != 0; ++depth) {
+        const std::uintptr_t base = BaseAtSameAddress(kind);
+        if (base == 0) break;
+        kind = base;
+        name = GuestCString(TypeInfoName(kind));
+    }
+    return ClassKindNamed(name);
+}
+
+bool SameType(std::uintptr_t first, std::uintptr_t second) {
+    const std::uintptr_t firstName = TypeInfoName(first);
+    const std::uintptr_t secondName = TypeInfoName(second);
+    if (firstName == secondName) return true;
+    const std::string firstText = GuestCString(firstName);
+    const std::string secondText = GuestCString(secondName);
+    return !firstText.starts_with('*') && !secondText.starts_with('*') && firstText == secondText;
+}
+
+bool IsDerivedFromAtOffset(std::uintptr_t derived, std::uintptr_t base, std::intptr_t offset, unsigned depth) {
+    if (depth > TypeHierarchyMaximum) throw std::invalid_argument("ubsan: class hierarchy is deeper than the runtime walks");
+    if (SameType(derived, base)) return offset == 0;
+    const ClassKind kind = KindOf(derived);
+    if (kind == ClassKind::Single) return IsDerivedFromAtOffset(SingleBase(derived), base, offset, depth + 1);
+    if (kind != ClassKind::Multiple) return false;
+    const std::uint32_t count = BaseCount(derived);
+    for (std::uint32_t index = 0; index != count; ++index) {
+        const std::intptr_t flags = BaseOffsetFlags(derived, index);
+        if ((flags & 1) != 0) return true;
+        if (IsDerivedFromAtOffset(BaseType(derived, index), base, offset - (flags >> 8), depth + 1)) return true;
+    }
+    return false;
+}
+
+std::uintptr_t FindBaseAtOffset(std::uintptr_t derived, std::intptr_t offset, unsigned depth) {
+    if (depth > TypeHierarchyMaximum) throw std::invalid_argument("ubsan: class hierarchy is deeper than the runtime walks");
+    if (offset == 0) return derived;
+    const ClassKind kind = KindOf(derived);
+    if (kind == ClassKind::Single) return FindBaseAtOffset(SingleBase(derived), offset, depth + 1);
+    if (kind != ClassKind::Multiple) return 0;
+    const std::uint32_t count = BaseCount(derived);
+    for (std::uint32_t index = 0; index != count; ++index) {
+        const std::intptr_t flags = BaseOffsetFlags(derived, index);
+        if ((flags & 1) != 0) continue;
+        if (const std::uintptr_t found = FindBaseAtOffset(BaseType(derived, index), offset - (flags >> 8), depth + 1)) return found;
+    }
+    return 0;
+}
+
+struct VtablePrefix {
+    std::intptr_t offset = 0;
+    std::uintptr_t typeInfo = 0;
+};
+
+bool ReadVtablePrefix(std::uintptr_t vtable, VtablePrefix* prefix) {
+    if (vtable < sizeof(VtablePrefix)) return false;
+    if (!GuestCopyIn_nid_no_patch(prefix, reinterpret_cast<const void*>(vtable - sizeof(VtablePrefix)), sizeof(VtablePrefix))) return false;
+    return prefix->typeInfo != 0;
+}
+
+bool CheckDynamicType(std::uintptr_t object, std::uintptr_t type, std::uintptr_t hash) {
+    std::uintptr_t* bucket = TypeCacheHashTableBucket(hash);
+    if (__atomic_load_n(bucket, __ATOMIC_RELAXED) == hash) {
+        __atomic_store_n(&__ubsan_vptr_type_cache_nid_postfix[hash % VptrTypeCacheSize], hash, __ATOMIC_RELAXED);
+        return true;
+    }
+    VtablePrefix prefix;
+    if (!ReadVtablePrefix(ReadGuest<std::uintptr_t>(object), &prefix)) return false;
+    if (prefix.offset < -VptrMaxOffsetToTop || prefix.offset > VptrMaxOffsetToTop) return false;
+    if (KindOf(prefix.typeInfo) == ClassKind::None) return false;
+    if (!IsDerivedFromAtOffset(prefix.typeInfo, type, -prefix.offset, 0)) return false;
+    __atomic_store_n(&__ubsan_vptr_type_cache_nid_postfix[hash % VptrTypeCacheSize], hash, __ATOMIC_RELAXED);
+    __atomic_store_n(bucket, hash, __ATOMIC_RELAXED);
+    return true;
+}
+
+struct DynamicTypeInfo {
+    bool valid = false;
+    std::intptr_t offset = 0;
+    std::uintptr_t mostDerivedName = 0;
+    std::uintptr_t subobjectName = 0;
+};
+
+DynamicTypeInfo DynamicTypeInfoFromObject(std::uintptr_t object) {
+    DynamicTypeInfo info;
+    VtablePrefix prefix;
+    if (!ReadVtablePrefix(ReadGuest<std::uintptr_t>(object), &prefix)) return info;
+    if (prefix.offset < -VptrMaxOffsetToTop || prefix.offset > VptrMaxOffsetToTop) {
+        info.offset = prefix.offset;
+        return info;
+    }
+    info.valid = true;
+    info.offset = -prefix.offset;
+    info.mostDerivedName = TypeInfoName(prefix.typeInfo);
+    if (const std::uintptr_t subobject = FindBaseAtOffset(prefix.typeInfo, -prefix.offset, 0)) info.subobjectName = TypeInfoName(subobject);
+    return info;
+}
+
+std::string RenderTypeName(std::uintptr_t name) {
+    const std::string mangled = GuestCString(name);
+    int status = 0;
+    char* demangled = abi::__cxa_demangle(mangled.c_str(), nullptr, nullptr, &status);
+    if (demangled == nullptr) return "'" + mangled + "'";
+    std::string rendered = std::string("'") + demangled + "'";
+    std::free(demangled);
+    return rendered;
+}
+
+bool DynamicTypeCacheMiss(const void* data, std::uintptr_t pointer, std::uintptr_t hash, std::uintptr_t pc) {
     const TypeDescriptor type = ReadTypeAt(Field(data, 16));
+    const auto typeInfo = ReadGuest<std::uintptr_t>(Field(data, 24));
     const auto kind = ReadGuest<std::uint8_t>(Field(data, 32));
     if (kind >= std::size(TypeCheckKinds)) throw std::invalid_argument("ubsan: unknown type check kind");
-    if (Ignore(at, unrecoverable)) return;
+    if (CheckDynamicType(pointer, typeInfo, hash)) return false;
+    const DynamicTypeInfo dynamic = DynamicTypeInfoFromObject(pointer);
+    const SourceLocation at = AcquireLocation(Field(data, 0));
+    if (Ignore(at, false)) return false;
     const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
     Report report(location);
     report.Error("dynamic-type-mismatch", location, std::string(TypeCheckKinds[kind]) + " address " + RenderPointer(pointer) + " which does not point to an object of type " +
                                RenderType(type));
-    report.Note(pointer, "pointer points here");
+    if (!dynamic.valid) {
+        if (dynamic.offset < -VptrMaxOffsetToTop || dynamic.offset > VptrMaxOffsetToTop)
+            report.Note(pointer, "object has a possibly invalid vptr: abs(offset to top) too big");
+        else
+            report.Note(pointer, "object has invalid vptr");
+    } else if (dynamic.offset == 0) {
+        report.Note(pointer, "object is of type " + RenderTypeName(dynamic.mostDerivedName));
+    } else {
+        report.Note(pointer - static_cast<std::uintptr_t>(dynamic.offset),
+                    "object is base class subobject at offset " + RenderSigned(dynamic.offset) + " within object of type " +
+                        RenderTypeName(dynamic.mostDerivedName));
+    }
+    return true;
 }
 
 void FunctionTypeMismatch(const void* data, std::uintptr_t function, bool rttiMismatch, bool unrecoverable, std::uintptr_t pc) {
@@ -630,13 +824,12 @@ void APS5_VABI __ubsan_handle_type_mismatch_v1_abort(const void* data, std::uint
     Die();
 }
 
-void APS5_VABI __ubsan_handle_dynamic_type_cache_miss(const void* data, std::uintptr_t pointer, std::uintptr_t) {
-    DynamicTypeCacheMiss(data, pointer, false, APS5_CALLER_PC);
+void APS5_VABI __ubsan_handle_dynamic_type_cache_miss(const void* data, std::uintptr_t pointer, std::uintptr_t hash) {
+    DynamicTypeCacheMiss(data, pointer, hash, APS5_CALLER_PC);
 }
 
-void APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort(const void* data, std::uintptr_t pointer, std::uintptr_t) {
-    DynamicTypeCacheMiss(data, pointer, true, APS5_CALLER_PC);
-    Die();
+void APS5_VABI __ubsan_handle_dynamic_type_cache_miss_abort(const void* data, std::uintptr_t pointer, std::uintptr_t hash) {
+    if (DynamicTypeCacheMiss(data, pointer, hash, APS5_CALLER_PC)) Die();
 }
 
 void APS5_VABI __ubsan_handle_function_type_mismatch_v1(const void* data, std::uintptr_t function, std::uintptr_t calleeRtti, std::uintptr_t fnRtti) {
