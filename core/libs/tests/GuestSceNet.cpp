@@ -2844,6 +2844,54 @@ static void CheckRecvmsgOversizedNameCapacity(int family) {
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
 }
 
+static void CheckRecvmsgHugeNameCapacity(int family) {
+    if (family == 28 && (ipv6Unavailable || HostIpv6LoopbackUnavailable())) return;
+    constexpr std::size_t page = 0x4000;
+    constexpr std::uint32_t requested = 4096;
+    const std::uint32_t addressSize = family == 2 ? 16 : 28;
+    std::int64_t physical = 0;
+    Require(sceKernelAllocateDirectMemory(0, 0x7fffffffffll, page * 2, 0, 0, &physical) == 0);
+    void* mapping = nullptr;
+    Require(sceKernelMapDirectMemory(&mapping, page * 2, 3, 0, physical, 0) == 0);
+    auto* boundary = static_cast<std::uint8_t*>(mapping) + page;
+    Require(sceKernelMprotect(boundary, page, 0) == 0);
+    auto* name = boundary - requested;
+    std::memset(name, 0xa5, requested);
+    const int receiver = sceNetSocket("recvmsg-huge-name-receiver", family, 2, 17);
+    const int sender = sceNetSocket("recvmsg-huge-name-sender", family, 2, 17);
+    Require(receiver >= 0 && sender >= 0);
+    std::array<std::uint8_t, 28> destination{};
+    destination[0] = static_cast<std::uint8_t>(addressSize);
+    destination[1] = static_cast<std::uint8_t>(family);
+    if (family == 2) {
+        destination[4] = 127;
+        destination[7] = 1;
+    } else {
+        destination[23] = 1;
+    }
+    Require(sceNetBind_nid_postfix(receiver, destination.data(), addressSize) == 0);
+    std::uint32_t size = destination.size();
+    Require(sceNetGetsockname(receiver, destination.data(), &size) == 0 && size == addressSize);
+    Require(sceNetConnect(sender, destination.data(), addressSize) == 0);
+    std::array<std::uint8_t, 28> source{};
+    size = source.size();
+    Require(sceNetGetsockname(sender, source.data(), &size) == 0 && size == addressSize);
+    const char payload[] = "huge name";
+    char received[sizeof(payload)]{};
+    NetIovec vectors[]{{received, sizeof(received)}};
+    NetMsghdr message{name, requested, vectors, 1, nullptr, 0, -1};
+    Require(sceNetSend(sender, payload, sizeof(payload), 0) == sizeof(payload));
+    Require(sceNetRecvmsg(receiver, &message, 0) == static_cast<std::int64_t>(sizeof(payload)));
+    Require(message.name_length == addressSize && message.flags == 0 && message.control_length == 0);
+    Require(std::memcmp(received, payload, sizeof(payload)) == 0);
+    Require(std::memcmp(name, source.data(), addressSize) == 0);
+    Require(std::all_of(name + addressSize, name + requested, [](std::uint8_t byte) { return byte == 0xa5; }));
+    Require(sceKernelMprotect(boundary, page, 3) == 0);
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapping), page * 2) == 0);
+    Require(sceKernelReleaseDirectMemory(physical, page * 2) == 0);
+    Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
+}
+
 static void CheckStreamAddressLengths() {
     const int listener = sceNetSocket("length-listener", 2, 1, 6);
     Require(listener >= 0);
@@ -3876,6 +3924,8 @@ int main(int argc, char** argv) {
         CheckRecvmsgStreamNameSkip();
         CheckRecvmsgOversizedNameCapacity(2);
         CheckRecvmsgOversizedNameCapacity(28);
+        CheckRecvmsgHugeNameCapacity(2);
+        CheckRecvmsgHugeNameCapacity(28);
         return 0;
     }
     CheckEtherAddress();
@@ -4192,6 +4242,8 @@ int main(int argc, char** argv) {
     CheckRecvmsgStreamNameSkip();
     CheckRecvmsgOversizedNameCapacity(2);
     CheckRecvmsgOversizedNameCapacity(28);
+    CheckRecvmsgHugeNameCapacity(2);
+    CheckRecvmsgHugeNameCapacity(28);
     Require(sceNetSocketClose(udp_sender) == 0);
     Require(sceNetSocketClose(udp_receiver) == 0);
 
