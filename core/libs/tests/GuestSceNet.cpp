@@ -2542,6 +2542,47 @@ static void CheckBufferSizes() {
     Require(sceNetSocketClose(socket) == 0);
 }
 
+static void CheckReceiveAfterShutdown() {
+    for (const int how : {0, 2, -1}) {
+        const int listener = sceNetSocket("shut-listener", 2, 1, 6);
+        const int client = sceNetSocket("shut-client", 2, 1, 6);
+        const int sender = sceNetSocket("shut-sender", 2, 2, 17);
+        const int receiver = sceNetSocket("shut-receiver", 2, 2, 17);
+        Require(listener >= 0 && client >= 0 && sender >= 0 && receiver >= 0);
+        std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+        std::uint32_t size = address.size();
+        Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+        Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+        Require(sceNetConnect(client, address.data(), size) == 0);
+        const int accepted = sceNetAccept(listener, nullptr, nullptr);
+        Require(accepted >= 0);
+        std::array<std::uint8_t, 16> peer{16, 2, 0, 0, 127, 0, 0, 1};
+        size = peer.size();
+        Require(sceNetBind_nid_postfix(sender, peer.data(), peer.size()) == 0 && sceNetGetsockname(sender, peer.data(), &size) == 0);
+        Require(sceNetConnect(receiver, peer.data(), size) == 0);
+        for (const int socket : {accepted, receiver}) {
+            char buffer[4]{};
+            if (how < 0) {
+                Require(sceNetSocketAbort(socket, 0) == 0);
+#ifdef _WIN32
+                Require(sceNetRecv(socket, buffer, sizeof(buffer), 0) < 0);
+#endif
+                continue;
+            }
+            Require(sceNetShutdown(socket, how) == 0);
+            std::array<std::uint8_t, 16> source{};
+            source.fill(0xaa);
+            std::uint32_t sourceSize = source.size();
+            NetIovec vector{buffer, sizeof(buffer)};
+            NetMsghdr message{source.data(), static_cast<std::uint32_t>(source.size()), &vector, 1, nullptr, 0, -1};
+            Require(sceNetRecv(socket, buffer, sizeof(buffer), 0) == 0);
+            Require(sceNetRecvfrom(socket, buffer, sizeof(buffer), 0, source.data(), &sourceSize) == 0 && sourceSize == 0);
+            Require(sceNetRecvmsg(socket, &message, 0) == 0 && message.name_length == 0 && message.flags == 0);
+        }
+        for (const int socket : {receiver, sender, accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
+    }
+}
+
 static void CheckOnesBroadcast() {
     const auto read = [](int socket) {
         int value = -1;
@@ -3400,6 +3441,7 @@ int main(int argc, char** argv) {
     CheckStreamAddressLengths();
     CheckBufferSizes();
     CheckOnesBroadcast();
+    CheckReceiveAfterShutdown();
     CheckKernelSocketOption();
     CheckEpollKernelSocket();
 
