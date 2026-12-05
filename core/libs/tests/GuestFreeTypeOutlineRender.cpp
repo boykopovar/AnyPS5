@@ -257,6 +257,61 @@ static void CheckUnusableGuestPointers(GuestLibrary& library, FT_Library native)
     errno = 71;
     Require(FT_Outline_Render_nid_postfix(&library, &outline, &unmappedTarget) == FT_Err_Invalid_Argument);
     Require(errno == 71 && unmappedTarget.source == nullptr);
+
+    GuestRasterParams nonExecCallback{};
+    nonExecCallback.flags = FT_RASTER_FLAG_AA | FT_RASTER_FLAG_DIRECT;
+    nonExecCallback.graySpans = reinterpret_cast<void*>(readOnly);
+    nonExecCallback.user = &spans;
+    errno = 71;
+    Require(FT_Outline_Render_nid_postfix(&library, &outline, &nonExecCallback) == FT_Err_Invalid_Argument);
+    Require(errno == 71 && nonExecCallback.source == nullptr && spans.empty());
+
+    GuestRasterParams unmappedCallback{};
+    unmappedCallback.flags = FT_RASTER_FLAG_AA | FT_RASTER_FLAG_DIRECT;
+    unmappedCallback.graySpans = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    unmappedCallback.user = &spans;
+    errno = 71;
+    Require(FT_Outline_Render_nid_postfix(&library, &outline, &unmappedCallback) == FT_Err_Invalid_Argument);
+    Require(errno == 71 && unmappedCallback.source == nullptr && spans.empty());
+
+    GuestBitmap readOnlyBitmap{};
+    readOnlyBitmap.rows = 8;
+    readOnlyBitmap.width = 8;
+    readOnlyBitmap.pitch = 8;
+    readOnlyBitmap.buffer = reinterpret_cast<unsigned char*>(readOnly);
+    readOnlyBitmap.num_grays = 256;
+    readOnlyBitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+    GuestRasterParams readOnlyTargetParams{};
+    readOnlyTargetParams.flags = FT_RASTER_FLAG_AA;
+    readOnlyTargetParams.target = &readOnlyBitmap;
+    errno = 71;
+    Require(FT_Outline_Render_nid_postfix(&library, &outline, &readOnlyTargetParams) == FT_Err_Invalid_Argument);
+    Require(errno == 71 && readOnlyTargetParams.source == nullptr);
+
+    std::vector<unsigned char> bitmapBuffer(8 * 8, 0);
+    GuestBitmap validBitmap{};
+    validBitmap.rows = 8;
+    validBitmap.width = 8;
+    validBitmap.pitch = 8;
+    validBitmap.buffer = bitmapBuffer.data();
+    validBitmap.num_grays = 256;
+    validBitmap.pixel_mode = FT_PIXEL_MODE_GRAY;
+    GuestRasterParams unusedGraySpansParams{};
+    unusedGraySpansParams.flags = FT_RASTER_FLAG_AA;
+    unusedGraySpansParams.target = &validBitmap;
+    unusedGraySpansParams.graySpans = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    errno = 71;
+    Require(FT_Outline_Render_nid_postfix(&library, &outline, &unusedGraySpansParams) == 0);
+    Require(errno == 71 && unusedGraySpansParams.source == &outline);
+
+    GuestRasterParams unusedTargetParams{};
+    unusedTargetParams.flags = FT_RASTER_FLAG_AA | FT_RASTER_FLAG_DIRECT;
+    unusedTargetParams.target = reinterpret_cast<const GuestBitmap*>(std::uintptr_t{0x10});
+    unusedTargetParams.graySpans = reinterpret_cast<void*>(&Collect);
+    unusedTargetParams.user = &spans;
+    errno = 71;
+    Require(FT_Outline_Render_nid_postfix(&library, &outline, &unusedTargetParams) == 0);
+    Require(errno == 71 && unusedTargetParams.source == &outline && !spans.empty());
 }
 
 int main() {

@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 #include "prx/libc/include/specifics/linux/ElfTypes.hpp"
 #include "prx/libc/include/specifics/itanium/UnwindAbi.hpp"
@@ -105,6 +106,14 @@ namespace LibcException {
 namespace LibcException {
 
 struct CategoryObject { const void* vtable; };
+struct SharedWeakCountRtti {
+    const void* vtable;
+    const char* name;
+    std::uint32_t flags;
+    std::uint32_t baseCount;
+    const void* base;
+    std::int64_t offsetFlags;
+};
 
 struct ExceptionObject { const void* vtable; const char* message; };
 
@@ -503,6 +512,22 @@ __complex__ double APS5_VABI ctanh_nid_postfix(__complex__ double z);
 __complex__ double APS5_VABI cpow_nid_postfix(__complex__ double x, __complex__ double y);
 float APS5_VABI cabsf_nid_postfix(__complex__ float z);
 long double APS5_VABI cabsl_nid_postfix(__complex__ long double z);
+__complex__ float APS5_VABI cacosf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI cacoshf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI casinf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI casinhf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI catanf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI catanhf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI ccosf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI ccoshf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI cexpf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI clogf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI csinf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI csinhf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI csqrtf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI ctanf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI ctanhf_nid_postfix(__complex__ float z);
+__complex__ float APS5_VABI cpowf_nid_postfix(__complex__ float x, __complex__ float y);
 __complex__ long double APS5_VABI cacosl_nid_postfix(__complex__ long double z);
 __complex__ long double APS5_VABI cacoshl_nid_postfix(__complex__ long double z);
 __complex__ long double APS5_VABI casinl_nid_postfix(__complex__ long double z);
@@ -588,6 +613,7 @@ int APS5_VABI fwide_nid_postfix(FileStream* stream, int mode);
 int APS5_VABI chdir_nid_postfix(const char* path);
 char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size);
 char* APS5_VABI getwd_nid_postfix(char* buffer);
+void* APS5_VABI valloc_nid_postfix(std::size_t size);
 void APS5_VABI sceLibcInternalBacktraceForGame_nid_postfix(const char* heapName);
 void APS5_VABI sceLibcInternalHeapErrorReportForGame_nid_postfix(void* heap, void* block, std::uint32_t error);
 int APS5_VABI gethostname_nid_postfix(char* name, std::size_t length);
@@ -1301,6 +1327,12 @@ void APS5_VABI clearerr_unlocked_nid_postfix(FileStream* stream);
 int APS5_VABI fileno_unlocked_nid_postfix(FileStream* stream);
 int APS5_VABI setvbuf_nid_postfix(FileStream* stream, char* buffer, int mode, std::size_t size);
 void APS5_VABI setbuf_nid_postfix(FileStream* stream, char* buffer);
+int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(void* stream);
+void* APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(void* stream, char* buffer, std::int64_t count);
+int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* stream, int character);
+int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix(void* stream, int character);
+std::int64_t APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv_nid_postfix(void* stream);
+int APS5_VABI _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix(void* stream);
 const char* APS5_VABI setlocale_nid_postfix(int, const char* locale);
 int APS5_VABI _new_setup_nid_postfix(const void* table);
 int CrtNewSetup_nid_no_patch(const void* table);
@@ -1341,6 +1373,7 @@ char* APS5_VABI dirname_nid_postfix(const char* path);
 std::size_t APS5_VABI strnlen_nid_postfix(const char* text, std::size_t limit);
 std::size_t APS5_VABI strnlen_s_nid_postfix(const char* text, std::size_t limit);
 char* APS5_VABI strsep_nid_postfix(char** text, const char* delimiters);
+int APS5_VABI strtofflags_nid_postfix(char** stringp, std::uint64_t* setp, std::uint64_t* clrp);
 char* APS5_VABI strncat_nid_postfix(char* destination, const char* source, std::size_t limit);
 char* APS5_VABI strpbrk_nid_postfix(const char* text, const char* accept);
 std::size_t APS5_VABI strcspn_nid_postfix(const char* text, const char* reject);
@@ -1901,6 +1934,10 @@ void APS5_VABI _ZSt14_Throw_C_errori_nid_postfix(int code);
 void APS5_VABI _ZNSt13exception_ptrC1ERKS__nid_postfix(GuestLibcxxExceptionPointer* self, const GuestLibcxxExceptionPointer* source) noexcept;
 void APS5_VABI _ZNSt13exception_ptrD1Ev_nid_postfix(GuestLibcxxExceptionPointer* self) noexcept;
 [[noreturn]] void APS5_VABI _ZSt17rethrow_exceptionSt13exception_ptr_nid_postfix(const GuestLibcxxExceptionPointer* exception);
+const void* APS5_VABI _ZNKSt3__119__shared_weak_count13__get_deleterERKSt9type_info_nid_postfix(const void* self, const std::type_info* type);
+void APS5_VABI _ZNSt3__119__shared_weak_countD2Ev_nid_postfix(void* self);
+void APS5_VABI _ZNSt3__114__shared_countD2Ev_nid_postfix(void* self);
+extern const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix;
 [[noreturn]] void APS5_VABI _ZSt19_Throw_future_errorRKSt10error_code_nid_postfix(const LibcException::ErrorCode* code);
 [[noreturn]] void APS5_VABI _ZSt25_Rethrow_future_exceptionSt13exception_ptr_nid_postfix(GuestExceptionPointerArgument exception);
 [[noreturn]] void APS5_VABI _ZSt9terminatev_nid_postfix();
@@ -1917,6 +1954,19 @@ LibcRaiseHandler APS5_VABI LibcExchangeRaiseHandler_nid_no_patch(LibcRaiseHandle
 [[noreturn]] void APS5_VABI __cxa_throw_bad_array_new_length_nid_postfix();
 [[noreturn]] void APS5_VABI _ZSt6_ThrowRKSt20bad_array_new_length_nid_postfix(const LibcException::ExceptionObject* error);
 [[noreturn]] void APS5_VABI _ZSt6_ThrowRKSt8bad_cast_nid_postfix(const LibcException::ExceptionObject* error);
+struct LibcxxErrorCondition {
+    std::int32_t value;
+    std::uint32_t reserved;
+    const void* category;
+};
+
+LibcxxErrorCondition APS5_VABI _ZNKSt3__114error_category23default_error_conditionEi_nid_postfix(
+    const void* category, std::int32_t value);
+bool APS5_VABI _ZNKSt3__114error_category10equivalentERKNS_10error_codeEi_nid_postfix(
+    const void* category, const LibcxxErrorCondition* code, std::int32_t condition);
+bool APS5_VABI _ZNKSt3__114error_category10equivalentEiRKNS_15error_conditionE_nid_postfix(
+    const void* category, std::int32_t code, const LibcxxErrorCondition* condition);
+
 [[noreturn]] void APS5_VABI _ZSt11_Xbad_allocv_nid_postfix();
 [[noreturn]] void APS5_VABI _ZSt14_Xout_of_rangePKc_nid_postfix(const char* message);
 [[noreturn]] void APS5_VABI _ZSt14_Xlength_errorPKc_nid_postfix(const char* message);
@@ -1926,6 +1976,7 @@ LibcRaiseHandler APS5_VABI LibcExchangeRaiseHandler_nid_no_patch(LibcRaiseHandle
 [[noreturn]] void APS5_VABI LibcThrowOverflowError_nid_no_patch(const char* message);
 [[noreturn]] void APS5_VABI LibcThrowBadException_nid_no_patch();
 std::uint64_t APS5_VABI _ZNSt3__112__next_primeEm_nid_postfix(std::uint64_t minimum);
+void APS5_VABI _ZNSt3__18ios_base33__set_badbit_and_consider_rethrowEv_nid_postfix(void* self);
 void* APS5_VABI _ZNSt3__19to_stringEi_nid_postfix(void* string, std::int32_t value);
 void* APS5_VABI _ZNSt3__19to_stringEj_nid_postfix(void* string, std::uint32_t value);
 void* APS5_VABI _ZNSt3__19to_stringEm_nid_postfix(void* string, std::uint64_t value);
@@ -2079,6 +2130,16 @@ extern GuestLocale::LibcxxLocaleId _ZNSt3__18messagesIcE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIcE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18numpunctIwE2idE_nid_postfix;
 extern GuestLocale::LibcxxLocaleId _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
+void APS5_VABI _ZNSt3__16localeC1Ev_nid_postfix(GuestLocale::LibcxxLocale* self);
+void APS5_VABI _ZNSt3__16localeC1ERKS0__nid_postfix(GuestLocale::LibcxxLocale* self, const GuestLocale::LibcxxLocale* other);
+void APS5_VABI _ZNSt3__16localeD1Ev_nid_postfix(GuestLocale::LibcxxLocale* self);
+const GuestLocale::LibcxxLocale* APS5_VABI _ZNSt3__16localeaSERKS0__nid_postfix(GuestLocale::LibcxxLocale* self, const GuestLocale::LibcxxLocale* other);
+void APS5_VABI _ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl_nid_postfix(GuestLocale::LibcxxLocale* self, const GuestLocale::LibcxxLocale* other, GuestLocale::LibcxxFacet* facet, std::int64_t id);
+const GuestLocale::LibcxxLocale* APS5_VABI _ZNSt3__16locale7classicEv_nid_postfix();
+void* APS5_VABI _ZNKSt3__16locale4nameEv_nid_postfix(void* result, const GuestLocale::LibcxxLocale* self);
+bool APS5_VABI _ZNKSt3__16localeeqERKS0__nid_postfix(const GuestLocale::LibcxxLocale* self, const GuestLocale::LibcxxLocale* other);
+bool APS5_VABI _ZNKSt3__16locale9has_facetERNS0_2idE_nid_postfix(const GuestLocale::LibcxxLocale* self, GuestLocale::LibcxxLocaleId* id);
+GuestLocale::LibcxxFacet* APS5_VABI _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(const GuestLocale::LibcxxLocale* self, GuestLocale::LibcxxLocaleId* id);
 std::size_t APS5_VABI _ZNSt8numpunctIcE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(GuestLocale::Facet** facet, const GuestLocale::Implementation* const*);
 extern std::uint64_t _ZNSt8numpunctIwE2idE_nid_postfix;
 extern std::uintptr_t _ZTVSt7collateIcE_nid_postfix[9];
