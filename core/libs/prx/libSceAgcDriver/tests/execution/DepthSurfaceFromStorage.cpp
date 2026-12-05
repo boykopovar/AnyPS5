@@ -175,7 +175,7 @@ void StoreIndependent(AgcDriver::VulkanDevice& device, std::uint8_t* plane, floa
         const std::array<std::uint32_t, 4> pattern{bits, bits, bits, bits};
         const char* refusal = nullptr;
         Require(storage->FillClear(pattern, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the fill of an R32F storage image over a depth plane was refused");
-        static_cast<void>(AgcDriver::Graphics::DepthSurfaceStoreBack(context, *storage));
+        Require(AgcDriver::Graphics::DepthSurfaceStoreBack(context, *storage, true), "the whole-plane storage fill was not stored back");
         recorder.Submit();
     }
     if (previous != nullptr) previous->Activate();

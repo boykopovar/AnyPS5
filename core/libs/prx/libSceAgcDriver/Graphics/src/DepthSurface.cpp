@@ -5784,7 +5784,7 @@ std::array<std::uint32_t, 8> DepthCopySourceWords(const DepthTarget& target, boo
     return {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>((base >> 32u) & 255u) | ((stencil ? 5u : 22u) << 20u) | ((width & 3u) << 30u), (width >> 2u) | (height << 14u), (type << 28u) | (target.depthSwizzle << 20u) | (count << 16u) | 0x204u, 0u, count << 4u, word6, static_cast<std::uint32_t>(metadata >> 8u)};
 }
 
-bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage) {
+bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage, bool wholePlaneWritten) {
     std::lock_guard lock(surfacesMutex());
     for (auto& [key, entry] : layeredStorages()) {
         if (std::get<0>(key) != context.device || entry->storage.get() != &storage) continue;
@@ -5809,7 +5809,8 @@ bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage
     }
     bool stored = backing != nullptr;
     for (const auto& surface : surfaces()) {
-        if (surface.get() != backing && surface->context.device == context.device && surface->active->load(std::memory_order_acquire)) stored = surface->StoreBackCovering(storage, surface.get() != newest) || stored;
+        if (surface.get() == backing || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire)) continue;
+        if (backing != nullptr || wholePlaneWritten || surface.get() == newest) stored = surface->StoreBackCovering(storage, surface.get() != newest) || stored;
     }
     return stored;
 }

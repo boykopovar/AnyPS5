@@ -1306,7 +1306,10 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
         const auto planeWords = tsharp({base, FormatR32Float, 256, 256, TileDepth64KB});
         const auto covering = StorageTexture::Create(owned, detiler, DecodeTextureResource(planeWords), 0);
         forget();
-        Require(DepthSurfaceStoreBack(owned, *covering), "a storage image covering a depth plane must be stored back");
+        Require(DepthSurfaceStoreBack(owned, *covering), "the newest pairing did not take the independent storage image");
+        Require(touches(secondImage) && !touches(firstImage), "an image without whole-plane write proof overwrote another pairing");
+        forget();
+        Require(DepthSurfaceStoreBack(owned, *covering, true), "a proven store over a whole depth plane must be stored back");
         Require(touches(firstImage), "a covering store-back must write the pairing that owns the depth plane, not only the newest pairing created");
         Require(touches(secondImage), "a covering store-back must also write a live pairing that covers the depth plane without owning it");
     }
@@ -1344,7 +1347,7 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
         const auto planeWords = tsharp({base, FormatR32Float, 256, 256, TileDepth64KB});
         const auto covering = StorageTexture::Create(owned, detiler, DecodeTextureResource(planeWords), 0);
         forget();
-        return DepthSurfaceStoreBack(owned, *covering);
+        return DepthSurfaceStoreBack(owned, *covering, true);
     };
     const auto htileAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(htileWords.data()));
     const auto htileBytes = htileWords.size() * sizeof(std::uint32_t);
