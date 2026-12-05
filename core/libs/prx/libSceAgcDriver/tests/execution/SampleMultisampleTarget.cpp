@@ -283,7 +283,7 @@ struct Block {
     std::uint8_t* data = nullptr;
 };
 
-AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::uint32_t sampleShift = SampleShift, VkExtent2D extent = {Side, Side}, std::uint32_t infoBits = 0u) {
+AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::uint32_t sampleShift = SampleShift, VkExtent2D extent = {Side, Side}, std::uint32_t infoBits = 0u, std::uint32_t lastArraySlice = 0u) {
     AgcDriver::Registers cx;
     cx[0x318] = static_cast<std::uint32_t>(address >> 8u);
     cx[0x31b] = 0;
@@ -291,7 +291,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(std::uint64_t address, std::uint32
     cx[0x31f] = 0u;
     cx[0x31d] = (sampleShift << 12u) | (sampleShift << 15u);
     cx[0x3b0] = ((extent.width - 1u) << 14u) | (extent.height - 1u);
-    cx[0x3b8] = TiledAttrib3;
+    cx[0x3b8] = TiledAttrib3 | lastArraySlice;
     cx[0x390] = static_cast<std::uint32_t>(address >> 40u);
     const auto color = AgcDriver::Graphics::DecodeColorBuffer(cx, 0);
     Require(color.format == VK_FORMAT_R16G16B16A16_SFLOAT && color.samples == 1u << sampleShift && color.extent.width == extent.width && color.extent.height == extent.height, "the target did not decode as an RGBA16F surface of " + std::to_string(extent.width) + "x" + std::to_string(extent.height) + " and " + std::to_string(1u << sampleShift) + " samples");
@@ -1055,6 +1055,28 @@ std::vector<std::array<float, 4>> StoreInitial(const Block& block, std::uint32_t
     return expected;
 }
 
+void CheckDrawOverInitial(const AgcDriver::Graphics::State& state, const std::vector<std::array<float, 4>>& loaded, const std::vector<std::array<float, 4>>& expected, std::uint32_t fragments) {
+    const auto locations = AgcDriver::Graphics::SampleLocations(state);
+    std::uint32_t drawn = 0u, untouched = 0u;
+    for (std::uint32_t y = 0u; y < Side; ++y) {
+        for (std::uint32_t x = 0u; x < Side; ++x) {
+            for (std::uint32_t sample = 0u; sample < fragments; ++sample) {
+                const auto index = (y * Side + x) * fragments + sample;
+                const auto& texel = loaded[index];
+                Require(texel == Drawn || texel == expected[index], "a first partial draw lost a nonuniform initial sample");
+                const auto px = x + static_cast<double>(locations[sample].x);
+                const auto py = y + static_cast<double>(locations[sample].y);
+                const auto distance = std::min({EdgeDistance(px, py, 0u), EdgeDistance(px, py, 1u), EdgeDistance(px, py, 2u)});
+                if (std::fabs(distance) < EdgeMargin) continue;
+                Require(texel == (distance > 0.0 ? Drawn : expected[index]), "nonuniform initial contents and raster coverage disagree");
+                drawn += distance > 0.0;
+                untouched += distance < 0.0;
+            }
+        }
+    }
+    Require(drawn != 0u && untouched != 0u, "nonuniform samples were not checked on both sides of the draw");
+}
+
 int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
     using namespace AgcDriver::Graphics;
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
@@ -1076,26 +1098,7 @@ int NonuniformInitialContents(AgcDriver::VulkanDevice& device) {
             Draw(device, state);
             auto descriptor = TargetDescriptor(block, shift);
             descriptor[0] ^= pipeBankXor >> 8u;
-            const auto loaded = LoadSamples(device, descriptor, fragments);
-            const auto locations = SampleLocations(state);
-            std::uint32_t drawn = 0u, untouched = 0u;
-            for (std::uint32_t y = 0u; y < Side; ++y) {
-                for (std::uint32_t x = 0u; x < Side; ++x) {
-                    for (std::uint32_t sample = 0u; sample < fragments; ++sample) {
-                        const auto index = (y * Side + x) * fragments + sample;
-                        const auto& texel = loaded[index];
-                        Require(texel == Drawn || texel == expected[index], "a first partial draw lost a nonuniform initial sample");
-                        const auto px = x + static_cast<double>(locations[sample].x);
-                        const auto py = y + static_cast<double>(locations[sample].y);
-                        const auto distance = std::min({EdgeDistance(px, py, 0u), EdgeDistance(px, py, 1u), EdgeDistance(px, py, 2u)});
-                        if (std::fabs(distance) < EdgeMargin) continue;
-                        Require(texel == (distance > 0.0 ? Drawn : expected[index]), "nonuniform initial contents and raster coverage disagree");
-                        drawn += distance > 0.0;
-                        untouched += distance < 0.0;
-                    }
-                }
-            }
-            Require(drawn != 0u && untouched != 0u, "nonuniform samples were not checked on both sides of the draw");
+            CheckDrawOverInitial(state, LoadSamples(device, descriptor, fragments), expected, fragments);
             Require(std::equal(before.begin(), before.end(), block.data), "nonuniform initialization changed guest bytes or padding");
             device.SubmitRecorded(true);
             device.WaitIdle();
@@ -1331,6 +1334,31 @@ std::vector<std::array<float, 4>> ReadHalfSamples(const AgcDriver::Graphics::Con
         result[index] = values[static_cast<std::size_t>(found - bits.begin())];
     }
     return result;
+}
+
+int NonuniformInitialArraySlice(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (!InitialColorUploadSupported(context)) {
+        std::puts("nonuniform initial array slice skipped, the device lacks multisampled storage writes and sample rate shading");
+        return VulkanTestSkipped;
+    }
+    Block block(4u * BlockBytes);
+    const auto expected = StoreInitial(block, Samples, 0u, false);
+    const std::vector<std::uint8_t> before(block.data, block.data + block.bytes);
+    const auto color = DecodeTarget(block.Address(), SampleShift, {Side, Side}, 0u, 1u);
+    Require(color.arrayLastSlice == 1u && color.arraySlice == 0u && color.layers == 1u, "the target did not decode as slice 0 of a two-slice array surface");
+    const auto state = TargetState(color);
+    Draw(device, state);
+    CheckDrawOverInitial(state, LoadSamples(device, TargetDescriptor(block, SampleShift), Samples), expected, Samples);
+    CheckDrawOverInitial(state, ReadHalfSamples(context, color), expected, Samples);
+    Require(std::equal(before.begin(), before.end(), block.data), "the array slice initialization changed guest bytes or padding");
+    device.SubmitRecorded(true);
+    device.WaitIdle();
+    ClearCachedTextures(context.device);
+    ClearMultisampleTargets(context.device);
+    std::puts("nonuniform initial contents of slice 0 of a two-slice array surface: untouched samples keep their initial values");
+    return 0;
 }
 
 void RequireReadbackRefused(const AgcDriver::Graphics::Context& context, const AgcDriver::Graphics::ColorTarget& color, const std::string& expected) {
@@ -2864,6 +2892,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--initial-nonuniform_capabilities") return NonuniformInitialCapabilities(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-nonuniform_hook") return NonuniformInitialHook(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-nonuniform") return NonuniformInitialContents(*device);
+        if (argc == 2 && std::string_view(argv[1]) == "--initial-nonuniform_array_slice") return NonuniformInitialArraySlice(*device);
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform") { UniformInitialContents(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_refusals") { UniformInitialRefusals(*device); return 0; }
         if (argc == 2 && std::string_view(argv[1]) == "--initial-uniform_hook") { UniformInitialFlushHook(*device); return 0; }
