@@ -8,6 +8,22 @@ project(Relinker CXX)
 set(ANYPS5_TEST_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/tests")
 if(MINGW)
     enable_language(RC)
+    function(configure_windows_resource_preprocessor target source)
+        if(NOT CMAKE_HOST_WIN32 OR CMAKE_VERSION VERSION_LESS 3.25 OR NOT CMAKE_GENERATOR MATCHES "Ninja|Makefiles")
+            return()
+        endif()
+        get_filename_component(resourceCompiler "${CMAKE_RC_COMPILER}" NAME_WE)
+        get_filename_component(resourceCompilerDirectory "${CMAKE_RC_COMPILER}" DIRECTORY)
+        if(NOT resourceCompiler MATCHES "^(.*-mingw32-)?windres$" OR NOT resourceCompilerDirectory MATCHES " "
+                OR NOT EXISTS "${resourceCompilerDirectory}/gcc.exe")
+            return()
+        endif()
+        set(launcher "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/cmake/WindowsResourceCompiler.cmake")
+        set_property(TARGET ${target} PROPERTY RULE_LAUNCH_COMPILE
+            "\"${CMAKE_COMMAND}\" -P \"${launcher}\" --")
+        set_property(SOURCE "${source}" APPEND PROPERTY OBJECT_DEPENDS "${launcher}")
+    endfunction()
+
     function(add_test_executable_manifests_test)
         if(NOT BUILD_TESTING)
             return()
@@ -259,6 +275,7 @@ if(MINGW)
     add_library(anyps5_windows_test_exit OBJECT cmake/WindowsTestExit.cpp)
     add_library(anyps5_windows_test_manifest OBJECT cmake/WindowsManifest.rc)
     set_source_files_properties(cmake/WindowsManifest.rc PROPERTIES OBJECT_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/cmake/WindowsManifest.manifest)
+    configure_windows_resource_preprocessor(anyps5_windows_test_manifest cmake/WindowsManifest.rc)
 endif()
 
 if(BUILD_TESTING)
@@ -374,6 +391,18 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_run_report_summary.py)
         set_tests_properties(run_report_summary PROPERTIES TIMEOUT 30)
         set_tests_properties(tools_nid_name_audit PROPERTIES TIMEOUT 20)
+        add_test(NAME tools_library_oracle COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/library-oracle/test_library_oracle.py)
+        set_tests_properties(tools_library_oracle PROPERTIES TIMEOUT 60)
+        add_test(NAME tools_frame_capture_minimize COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_frame_capture_minimize.py)
+        set_tests_properties(tools_frame_capture_minimize PROPERTIES TIMEOUT 60)
+        add_test(NAME tools_patch_advisor_json COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_patch_advisor_json.py)
+        set_tests_properties(tools_patch_advisor_json PROPERTIES TIMEOUT 60)
+        add_test(NAME tools_suggest_patches COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_suggest_patches.py)
+        set_tests_properties(tools_suggest_patches PROPERTIES TIMEOUT 60)
         add_test(NAME pr_overlap_encoding COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_pr_overlap_encoding.py)
         add_test(NAME pr_overlap_dependencies COMMAND ${Python3_EXECUTABLE}
@@ -482,6 +511,9 @@ if(BUILD_TESTING)
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_export_gap.py)
         set_tests_properties(isa_profiles PROPERTIES TIMEOUT 60)
         set_tests_properties(export_gap PROPERTIES TIMEOUT 30)
+        add_test(NAME base_ref_resolve COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_base_ref.py)
+        set_tests_properties(base_ref_resolve PROPERTIES TIMEOUT 60)
         add_test(NAME unwrap_self COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_unwrap_self.py)
         add_test(NAME tools_compile_plan COMMAND ${Python3_EXECUTABLE}
@@ -699,6 +731,9 @@ if(BUILD_TESTING)
         add_test(NAME configure_seed_paths COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py ConfigureSeedPathTests)
         set_tests_properties(configure_seed_paths PROPERTIES TIMEOUT 20)
+        add_test(NAME configure_seed_check_name_round_trips COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py ConfigureSeedCheckNameRoundTripTests)
+        set_tests_properties(configure_seed_check_name_round_trips PROPERTIES TIMEOUT 30)
         add_test(NAME configure_seed_round_trips COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_configure_seed.py ConfigureSeedRoundTripTests)
         set_tests_properties(configure_seed_round_trips PROPERTIES TIMEOUT 30)
@@ -734,6 +769,9 @@ if(BUILD_TESTING)
             add_test(NAME vulkan_validation_gate_nested_containment COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_vulkan_validation_gate.py NestedContainmentTests)
         endif()
+        add_test(NAME frame_capture_minimize_replay COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_SOURCE_DIR}/tools/tests/test_frame_capture_minimize_replay.py)
+        set_tests_properties(frame_capture_minimize_replay PROPERTIES TIMEOUT 20)
         add_test(NAME vulkan_validation_gate_arguments COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_vulkan_validation_gate.py ArgumentTests)
         add_test(NAME vulkan_validation_gate_identity COMMAND ${Python3_EXECUTABLE}
@@ -900,6 +938,11 @@ if(BUILD_TESTING)
             add_test(NAME conventions_env_reference_${test_case} COMMAND ${Python3_EXECUTABLE}
                 "${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_check_conventions_env_reference.py" "EnvReferenceDiffTests.${test_case}")
             set_tests_properties(conventions_env_reference_${test_case} PROPERTIES TIMEOUT 30)
+        endforeach()
+        foreach(ctest_bundle_compare_class IN ITEMS BundleValidationTests OutcomeTests ObservationTests FingerprintTests CliTests CTestIntegrationTests)
+            add_test(NAME ctest_bundle_compare_${ctest_bundle_compare_class} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_ctest_bundle_compare.py ${ctest_bundle_compare_class})
+            set_tests_properties(ctest_bundle_compare_${ctest_bundle_compare_class} PROPERTIES TIMEOUT 30)
         endforeach()
         add_test(NAME tools_annotation_symbols_json COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_annotation_symbols_json.py)

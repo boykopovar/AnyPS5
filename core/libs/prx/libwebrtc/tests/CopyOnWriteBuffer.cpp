@@ -1,8 +1,10 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -237,6 +239,60 @@ void TestGuardedPointers() {
     Destroy(valid);
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if ((g_expectedHostWriteAddress == 0 || address == g_expectedHostWriteAddress) && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    GuardedPage guard;
+    WebRtcCopyOnWriteBuffer badBacking{guard.As<WebRtcRefCountedBuffer>(), 0, 8};
+
+    {
+        const ScopedHostWriteHook hook;
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(guard.As<WebRtcCopyOnWriteBuffer>());
+        g_expectedHostWriteSize = sizeof(WebRtcCopyOnWriteBuffer);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN3rtc17CopyOnWriteBufferC1Em_nid_postfix(guard.As<WebRtcCopyOnWriteBuffer>(), 8); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(guard.As<WebRtcRefCountedBuffer>());
+        g_expectedHostWriteSize = sizeof(WebRtcRefCountedBuffer);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        RequireInvalidArgument([&] { _ZN3rtc17CopyOnWriteBufferD1Ev_nid_postfix(&badBacking); });
+        Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+        WebRtcCopyOnWriteBuffer original{}, copy{};
+        _ZN3rtc17CopyOnWriteBufferC1Em_nid_postfix(&original, 13);
+        _ZN3rtc17CopyOnWriteBufferC1ERKS0__nid_postfix(&copy, &original);
+        g_expectedHostWriteAddress = 0;
+        g_expectedHostWriteSize = 13;
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        _ZN3rtc17CopyOnWriteBuffer24UnshareAndEnsureCapacityEm_nid_postfix(&copy, 20);
+        Require(g_expectedHostWriteHits == 2 && errno == 71);
+        Destroy(copy);
+        Destroy(original);
+    }
+}
+
 }
 
 int main() {
@@ -251,6 +307,7 @@ int main() {
         TestGuestBacking();
         TestAllocationFailure();
         TestGuardedPointers();
+        TestHostWriteGuards();
         Require(allocations.empty() && allocated == freed);
     } catch (const std::exception& error) {
         std::fprintf(stderr, "CopyOnWriteBuffer exception: %s\n", error.what());
