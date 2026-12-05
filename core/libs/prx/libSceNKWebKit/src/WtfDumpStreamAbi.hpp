@@ -14,7 +14,12 @@ enum PrintStreamSlot : std::size_t {
     PrintStreamEnd = 5
 };
 
+struct RawPointer {
+    const void* value;
+};
+
 static_assert(sizeof(PrintStream) == 8);
+static_assert(sizeof(RawPointer) == 8);
 static_assert(offsetof(PrintStream, vtable) == 0);
 
 }  // namespace NKWebKit::WtfDumpAbi

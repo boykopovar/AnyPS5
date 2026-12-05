@@ -147,6 +147,12 @@ void PrintInternal(PrintStream& out, WTF::ClockType type) {
 
 extern "C" {
 
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamENS_9ClockTypeE(PrintStream* out, WTF::ClockType type) {
+    if (!out || !out->vtable) throw std::invalid_argument(__func__);
+    if (!ClockTypeName(type)) throw std::invalid_argument("WTF::printInternal: unknown ClockType");
+    PrintInternal(*out, type);
+}
+
 void APS5_VABI _ZNK3WTF7Seconds4dumpERNS_11PrintStreamE(const WTF::Seconds* self, PrintStream* out) {
     if (!self || !out) throw std::invalid_argument(__func__);
     Print(*out, self->m_value, " sec");

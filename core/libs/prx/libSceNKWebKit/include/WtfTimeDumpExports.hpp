@@ -9,6 +9,7 @@
 
 extern "C" {
 
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamENS_9ClockTypeE(NKWebKit::WtfDumpAbi::PrintStream* out, WTF::ClockType type);
 void APS5_VABI _ZNK3WTF12ASCIILiteral4dumpERNS_11PrintStreamE(const NKWebKit::HttpAbi::ASCIILiteral* self, NKWebKit::WtfDumpAbi::PrintStream* out);
 void APS5_VABI _ZNK3WTF13MonotonicTime4dumpERNS_11PrintStreamE(const WTF::MonotonicTime* self, NKWebKit::WtfDumpAbi::PrintStream* out);
 void APS5_VABI _ZNK3WTF24TimeWithDynamicClockType4dumpERNS_11PrintStreamE(const WTF::TimeWithDynamicClockType* self, NKWebKit::WtfDumpAbi::PrintStream* out);

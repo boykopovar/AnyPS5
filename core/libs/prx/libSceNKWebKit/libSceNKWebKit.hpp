@@ -93,6 +93,7 @@
 #include "prx/libSceNKWebKit/include/TextureMapperFPSCounterExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfThreadFlagsExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfTimeDumpExports.hpp"
+#include "prx/libSceNKWebKit/include/WtfPrintStreamExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfMediaTimeRangeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfThreadingExports.hpp"
 #include "prx/libSceNKWebKit/include/SerializedCryptoKeyWrapExports.hpp"
