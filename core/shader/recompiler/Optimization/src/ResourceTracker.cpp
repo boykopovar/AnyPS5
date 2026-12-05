@@ -936,6 +936,8 @@ private:
         std::uint32_t descriptorOffset = 0;
         const auto runtimeAddress = [&] {
             if (!dynamic) return false;
+            plan.hopReads.clear();
+            plan.hopMemory.clear();
             DescriptorSource direct;
             MakeSource(handle, width, sampler, false, direct);
             std::uint32_t badDword = 0;
