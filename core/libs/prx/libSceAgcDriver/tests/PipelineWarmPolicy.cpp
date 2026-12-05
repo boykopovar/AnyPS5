@@ -1,0 +1,111 @@
+#include "../tools/PipelineWarmPolicy.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include <array>
+#include <cstdio>
+#include <filesystem>
+#include <iostream>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+
+using AgcDriver::PipelineWarm::MemoryAction;
+using AgcDriver::PipelineWarm::MiB;
+using AgcDriver::PipelineWarm::Options;
+using Use = AgcDriver::Graphics::PipelineJournalUse;
+
+void Require(bool condition, const std::string& message) {
+    if (!condition) throw std::runtime_error(message);
+}
+
+Options Parse(std::vector<std::string_view> arguments) {
+    return AgcDriver::PipelineWarm::Parse(arguments);
+}
+
+bool Throws(std::vector<std::string_view> arguments) {
+    try {
+        static_cast<void>(Parse(std::move(arguments)));
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void ParseTests() {
+    const auto defaults = Parse({"--cache-root", "cache"});
+    Require(defaults.cacheRoot == "cache" && !defaults.key && defaults.workers == 6 && !defaults.dryRun && !defaults.probe && defaults.job, "the defaults are not a six-worker build of the named root");
+    Require(defaults.stopMiB == 9728 && defaults.killMiB == 8192 && defaults.reserveMiB == 11776 && !defaults.capMiB && defaults.cpuPercent == 60, "the default memory and CPU bounds are not 9.5 GiB, 8 GiB, 11.5 GiB, an automatic cap and 60 %");
+    const auto probe = Parse({"--cache-root", "cache", "--probe", "--key", "C3B5d8a2fed3afe2", "--workers", "1", "--memory-cap-mib", "0"});
+    Require(probe.probe && probe.dryRun, "--probe does not imply --dry-run");
+    Require(probe.key && *probe.key == 0xc3b5d8a2fed3afe2ull, "--key is not read as hexadecimal");
+    Require(probe.workers == 1 && probe.capMiB && *probe.capMiB == 0, "--workers or --memory-cap-mib was not read");
+    Require(Parse({"--help"}).help, "--help without a root is refused");
+    Require(Throws({}), "a missing --cache-root is accepted");
+    Require(Throws({"--cache-root"}), "--cache-root without a value is accepted");
+    Require(Throws({"--cache-root", "a", "--cache-root", "b"}), "a repeated --cache-root is accepted");
+    Require(Throws({"--cache-root", "a", "--workers", "0"}) && Throws({"--cache-root", "a", "--workers", "65"}) && Throws({"--cache-root", "a", "--workers", "2x"}), "a worker count outside 1 to 64 is accepted");
+    Require(Throws({"--cache-root", "a", "--key", "xyz"}), "a key that is not hexadecimal is accepted");
+    Require(Throws({"--cache-root", "a", "--kill-free-mib", "9728"}), "a kill threshold at the stop threshold is accepted");
+    Require(Throws({"--cache-root", "a", "--reserve-mib", "9000"}), "a reserve below the stop threshold is accepted");
+    Require(Throws({"--cache-root", "a", "--cpu-percent", "0"}) && Throws({"--cache-root", "a", "--cpu-percent", "101"}), "a CPU rate outside 1 to 100 % is accepted");
+    Require(Throws({"--cache-root", "a", "--fast"}), "an unknown option is accepted");
+}
+
+void MemoryTests() {
+    const auto options = Parse({"--cache-root", "cache"});
+    using AgcDriver::PipelineWarm::Judge;
+    Require(Judge(9728 * MiB, options) == MemoryAction::Continue, "9.5 GiB free stops the warm");
+    Require(Judge(9728 * MiB - 1, options) == MemoryAction::Stop, "under 9.5 GiB free does not stop the warm");
+    Require(Judge(8192 * MiB, options) == MemoryAction::Stop, "8 GiB free kills the warm instead of stopping it");
+    Require(Judge(8192 * MiB - 1, options) == MemoryAction::Kill, "under 8 GiB free does not kill the warm");
+    using AgcDriver::PipelineWarm::MemoryCapBytes;
+    Require(MemoryCapBytes(37ull << 30u, options) == 20480 * MiB, "the cap with 37 GiB free is not 20 GiB");
+    Require(MemoryCapBytes(25ull << 30u, options) == (25ull << 30u) - 11776 * MiB, "the cap with 25 GiB free is not what stays above the 11.5 GiB reserve");
+    Require(MemoryCapBytes(11776 * MiB, options) == 0, "a cap is given when nothing is free above the reserve");
+    Require(MemoryCapBytes(37ull << 30u, Parse({"--cache-root", "cache", "--memory-cap-mib", "4096"})) == 4096 * MiB, "--memory-cap-mib does not set the cap");
+    using AgcDriver::PipelineWarm::MayStart;
+    Require(!MayStart(11776 * MiB, options) && MayStart(11776 * MiB + 1, options), "the start does not need more than the 11.5 GiB reserve free");
+}
+
+void UseLockTests() {
+    const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-warm-test-" + std::to_string(std::random_device{}()));
+    std::filesystem::create_directories(directory);
+    struct Cleanup {
+        std::filesystem::path directory;
+        ~Cleanup() {
+            std::error_code error;
+            std::filesystem::remove_all(directory, error);
+        }
+    } cleanup{directory};
+    {
+        auto title = Use::TryAcquire(directory, Use::Mode::Shared);
+        auto second = Use::TryAcquire(directory, Use::Mode::Shared);
+        Require(title != nullptr && second != nullptr, "two titles cannot share a cache");
+        Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm starts while a title uses the cache");
+        title.reset();
+        Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm starts while a second title still uses the cache");
+    }
+    auto warm = Use::TryAcquire(directory, Use::Mode::Exclusive);
+    Require(warm != nullptr, "a warm cannot take an unused cache");
+    Require(Use::TryAcquire(directory, Use::Mode::Shared) == nullptr, "a title takes the cache a warm holds");
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "two warms hold one cache");
+    warm.reset();
+    Require(Use::TryAcquire(directory, Use::Mode::Shared) != nullptr, "the cache stays held after the warm released it");
+}
+
+}
+
+int main() {
+    try {
+        ParseTests();
+        MemoryTests();
+        UseLockTests();
+        std::puts("pipeline warm policy passed");
+        return 0;
+    } catch (const std::exception& error) {
+        std::cerr << error.what() << '\n';
+        return 1;
+    }
+}

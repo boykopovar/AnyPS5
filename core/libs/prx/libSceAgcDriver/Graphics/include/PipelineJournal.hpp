@@ -59,6 +59,7 @@ struct PipelineJournalCounters {
     std::uint64_t replayedCompute = 0;
     std::uint64_t replayPresent = 0;
     std::uint64_t replaySkipped = 0;
+    std::uint64_t replayMemoryRefused = 0;
     std::uint64_t replayRejected = 0;
     std::uint64_t replayFailed = 0;
     double replayMs = 0;
@@ -89,6 +90,7 @@ struct JournalComputeRecipes {
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
 [[nodiscard]] bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes);
+[[nodiscard]] bool BindPipelineJournal(std::uint64_t deviceFingerprint);
 void FlushPipelineJournal();
 void ReportPipelineJournal();
 
@@ -102,9 +104,28 @@ public:
     [[nodiscard]] virtual bool Done() const = 0;
 };
 
+enum class ComputePipelineReplayStatus { Built, Present, MemoryRefused, Skipped };
+
 struct PipelineJournalHooks {
-    std::function<bool(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    std::function<ComputePipelineReplayStatus(const ShaderRecompiler::RecompileResult& shader, bool pushConstants)> compute;
+    bool computeOnly = false;
 };
+
+class PipelineJournalUse {
+public:
+    enum class Mode { Shared, Exclusive };
+    [[nodiscard]] static std::unique_ptr<PipelineJournalUse> TryAcquire(const std::filesystem::path& directory, Mode mode);
+    ~PipelineJournalUse();
+    PipelineJournalUse(const PipelineJournalUse&) = delete;
+    PipelineJournalUse& operator=(const PipelineJournalUse&) = delete;
+
+private:
+    struct Lock;
+    explicit PipelineJournalUse(std::unique_ptr<Lock> lock);
+    std::unique_ptr<Lock> lock;
+};
+
+[[nodiscard]] std::filesystem::path PipelineJournalDirectory();
 
 // The journal belongs to the device that wrote it, named by the same properties as the driver's
 // pipeline cache file; a replay for another device starts the file over.
