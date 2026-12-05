@@ -2840,7 +2840,7 @@ void unwatchLocked(WriteTracker& tracker, std::uint64_t address, std::size_t byt
         }
     }
 #else
-    if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes)) {
+    if (GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(reinterpret_cast<const void*>(address), bytes, true)) {
         unwatchSerial.fetch_add(1, std::memory_order_release);
         bumpSubscriptions(address, bytes, WriteBumpSource::Unwatch);
         noteLeftWatch(address, bytes);

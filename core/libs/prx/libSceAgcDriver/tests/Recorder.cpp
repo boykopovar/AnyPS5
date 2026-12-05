@@ -5328,6 +5328,17 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 recorder.Sync();
                 kept.clear();
             }
+            {
+                AgcDriver::GuestMemory::Unwatch(viewAddress, elementBytes);
+                std::array<std::uintptr_t, 64> ranges{};
+                std::size_t count = 0;
+                for (const auto address : {element, viewAddress}) {
+                    Require(!GuestWriteWatch::GuestWriteWatchAliasRanges_nid_postfix(address, elementBytes, ranges.data(), ranges.size() / 2u, &count, nullptr) && count != 0,
+                        "the listing did not report a mapped but unwatched peer as incomplete");
+                }
+                Require(!carriedAfter([&] { recorder.NotePendingWrite(viewAddress + 8192u, 4096u); }),
+                    "a fresh carry survived a pending write through a mapped but unwatched peer");
+            }
 #endif
             std::cout << "carried shadows over linked guest views: checked\n";
             GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(view, elementBytes);

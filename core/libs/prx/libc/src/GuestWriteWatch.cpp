@@ -113,12 +113,12 @@ public:
         return t_registrationFailure;
     }
 
-    bool Unregister(std::uintptr_t begin, std::uintptr_t end) {
+    bool Unregister(std::uintptr_t begin, std::uintptr_t end, bool keepAliases) {
         if (!Available() || end <= begin) return false;
         std::unique_lock lock(_lock);
         const bool watched = remove(_ranges, begin, end);
         remove(_fresh, begin, end);
-        cut(begin, end);
+        if (!keepAliases) cut(begin, end);
         _topology.fetch_add(1, std::memory_order_release);
         return watched;
     }
@@ -140,12 +140,18 @@ public:
         *count = 0;
         if (!Available() || end <= begin || capacity == 0) return false;
         std::shared_lock lock(_lock);
-        if (!covers(begin, end)) return false;
+        if (!covers(begin, end) && translations(begin, end).empty()) return false;
         if (stamp != nullptr) *stamp = _linkVersion.load(std::memory_order_relaxed);
         std::vector<std::pair<std::uintptr_t, std::uintptr_t>> found{{begin, end}};
         const auto limit = 4 * capacity;
         for (std::size_t next = 0; next < found.size(); ++next) {
             const auto [from, to] = found[next];
+            if (!covers(from, to)) {
+                ranges[0] = begin;
+                ranges[1] = end;
+                *count = 1;
+                return false;
+            }
             for (const auto& [left, right, partner] : translations(from, to)) {
                 std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces{{partner, partner + (right - left)}};
                 for (const auto& [low, high] : found) {
@@ -2355,13 +2361,17 @@ void GuestWriteWatchRegister_nid_postfix(const void* pointer, std::size_t bytes)
 #endif
 }
 
-bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t bytes) {
+bool GuestWriteWatchUnregister_nid_postfix(const void* pointer, std::size_t bytes, [[maybe_unused]] bool keepAliases) {
 #ifdef APS5_GUEST_WRITE_WATCH
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
 #if defined(APS5_LINUX_READ_TRAPS)
     ReadTraps::Get().Forget(begin, begin + bytes);
 #endif
+#if defined(APS5_LINUX_READ_TRAPS)
+    return Watch::Get().Unregister(begin, begin + bytes, keepAliases);
+#else
     return Watch::Get().Unregister(begin, begin + bytes);
+#endif
 #elif defined(APS5_WINDOWS_READ_TRAPS)
     const auto begin = reinterpret_cast<std::uintptr_t>(pointer);
     ReadTraps::Get().Forget(begin, begin + bytes);
