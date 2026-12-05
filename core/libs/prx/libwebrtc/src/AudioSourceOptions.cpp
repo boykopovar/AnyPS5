@@ -42,16 +42,39 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 
-#include <cstring>
+#include <array>
+#include <cerrno>
+#include <cstdint>
 #include <stdexcept>
+
+namespace {
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
+bool WritableOptions(WebRtcAudioOptions* result) {
+    if (!result)
+        return false;
+    ErrnoGuard guard;
+    const GuestArena::HostWrite hostWrite(result, sizeof(*result));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+}
+
+}
 
 extern "C" {
 
 WebRtcAudioOptions* APS5_VABI _ZNK6webrtc20AudioSourceInterface7optionsEv_nid_postfix(WebRtcAudioOptions* result, const void*) {
-    if (!result)
+    if (!WritableOptions(result))
         throw std::invalid_argument("AudioSourceInterface::options requires a result");
-    std::memset(result, 0, sizeof(WebRtcAudioOptions));
+    const std::array<std::uint8_t, sizeof(WebRtcAudioOptions)> zero{};
+    if (!GuestBytes(result).CopyOut(zero.data(), zero.size()))
+        throw std::invalid_argument("AudioSourceInterface::options requires a result");
     return result;
 }
 

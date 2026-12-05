@@ -25,6 +25,14 @@ int main() {
         Require(sceBackupRestoreUtilGetBackupTelemetryInfo() == notInitialized);
         Require(sceBackupRestoreUtilGetRestoreTelemetryInfo() == notInitialized);
         Require(sceBackupRestoreUtilCancelCalcRequiredSize() == notInitialized);
+        Require(sceBackupRestoreUtilCalcRequiredSize() == notInitialized);
+        Require(sceBackupRestoreUtilCancelBackupData() == notInitialized);
+        Require(sceBackupRestoreUtilCancelRestoreData() == notInitialized);
+        Require(sceBackupRestoreUtilDeleteBackupData() == notInitialized);
+        Require(sceBackupRestoreUtilGetRequiredSize() == notInitialized);
+        Require(sceBackupRestoreUtilGetRestoreFailedTitles() == notInitialized);
+        Require(sceBackupRestoreUtilGetTitles() == notInitialized);
+        Require(sceBackupRestoreUtilTerminate() == 0);
     }
     return 0;
 }

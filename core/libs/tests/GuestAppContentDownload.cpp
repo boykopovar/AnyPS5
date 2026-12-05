@@ -3,6 +3,7 @@
 #include "ProcessParametersFixture.hpp"
 
 #include <array>
+#include <cerrno>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -21,6 +22,35 @@ static void Require(bool condition, const char* message) {
     std::exit(1);
 }
 
+static void CheckBlockSize() {
+    constexpr int errorParameter = static_cast<int>(0x80D90002u);
+    constexpr int errorNotMounted = static_cast<int>(0x80D90004u);
+    size_t blockSize = 12345;
+    const AppContentMountPoint invalidMount{"/temp0"};
+    const auto* unreadableMount = reinterpret_cast<const AppContentMountPoint*>(std::uintptr_t{0x10});
+    auto* unwritableSize = reinterpret_cast<size_t*>(std::uintptr_t{0x10});
+
+    errno = EBUSY;
+    Require(sceAppContentDownloadDataGetBlockSize(unreadableMount, &blockSize) == errorParameter, "unreadable block-size mount was accepted");
+    Require(errno == EBUSY && blockSize == 12345, "invalid mount changed errno or the block-size output");
+    Require(sceAppContentDownloadDataGetBlockSize(&invalidMount, &blockSize) == errorNotMounted, "non-download block-size mount was accepted");
+    Require(blockSize == 12345, "non-download mount changed the block-size output");
+
+    for (const char* name : {"/download0", "/download1", "/download2"}) {
+        AppContentMountPoint mount{};
+        std::memcpy(mount.data, name, std::strlen(name) + 1);
+        std::array<size_t, 3> output{12345, 0, 67890};
+        errno = EBUSY;
+        Require(sceAppContentDownloadDataGetBlockSize(&mount, &output[1]) == 0, "valid block-size query failed");
+        Require(errno == EBUSY, "valid block-size query changed errno");
+        Require(output[0] == 12345 && output[1] > 0 && output[2] == 67890, "block-size query wrote the wrong range or reported zero");
+        Require(std::filesystem::is_directory(ResolvePath_nid_no_patch(name)), "block-size query did not prepare download storage");
+        errno = EBUSY;
+        Require(sceAppContentDownloadDataGetBlockSize(&mount, unwritableSize) == errorParameter, "unwritable block-size output was accepted");
+        Require(errno == EBUSY, "unwritable block-size output changed errno");
+    }
+}
+
 int main(int argc, char** argv) {
     Require(argc == 2, "expected a quota in MiB");
     const auto quotaMiB = std::stoull(argv[1]);
@@ -29,7 +59,7 @@ int main(int argc, char** argv) {
     const std::uint32_t sdkVersion = 0x01500000;
     std::memcpy(process.data() + 16, &sdkVersion, sizeof(sdkVersion));
     const auto original = std::filesystem::current_path();
-    const auto directory = original / ("appcontent-download-test-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto directory = original / ("appcontent-download-test-" + std::to_string(quotaMiB) + "-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
     Require(std::filesystem::create_directory(directory), "could not create test directory");
     std::filesystem::current_path(directory);
     std::filesystem::create_directories("app0/sce_sys");
@@ -78,6 +108,7 @@ int main(int argc, char** argv) {
             Require(available > 0, "largest representable quota returned no space");
         }
     }
+    CheckBlockSize();
     std::filesystem::current_path(original);
     std::filesystem::remove_all(directory);
 }
