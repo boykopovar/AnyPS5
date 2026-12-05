@@ -4,6 +4,11 @@ Running a game is a big effort for the community: a legally dumped title, a suit
 
 For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE](ARCHITECTURE.md).
 
+Before rebasing a branch used for testing, save its tip as a local ref or record its hash. Run
+`python3 tools/rebase_verify.py <old> <new>` before collecting results on the rebased tip. The verifier defaults
+to the first available ref among `upstream/main`, `origin/main` and `main`. Pass `--onto <ref>` if you rebased
+onto a different target. Exit status 1 lists differences to review. Status 2 means the comparison could not run.
+
 ## Before a run
 
 - Build `main` or the PR head in a clean worktree. With `BUILD_TESTING=OFF`, build the `libs` target explicitly. With `BUILD_TESTING=ON`, the default build includes it. If a new test breaks the build, `cmake --build build --target libs relinker` is enough to convert and run a title.
@@ -13,6 +18,7 @@ For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE]
 - Convert the title from plain ELF files (`tools/unwrap_self.py` unwraps a dump's `eboot.bin` and `.prx`):
   - Linux: `relinker --registry src/eboot.elf app.elf`
   - Windows: `relinker --windows --registry src/eboot.elf app.exe`. Without `--windows` the output is an ELF file whatever its name, and Windows refuses to start it (exit code 216, "not compatible with the version of Windows").
+  - macOS: `relinker --macos --registry --to-rosetta src/eboot.elf app` on Apple silicon with Rosetta. Use `--to-intel` on Intel Macs. `tools/title_run.py` selects these flags for local smoke runs when the build contains the macOS runtime libraries.
 - A dump whose `app0` holds `ampr_assets.index` and `ampr_assets-*.pak` was repacked for [ampr_emu](https://github.com/drakmor/ampr_emu): the packed files were removed from `app0`, and only ampr_emu reads the packs. Restore them first with ampr_emu's `tools/ampr_pack.py unpack --index app0/ampr_assets.index --output <dir>` and copy the files missing from `app0`. Without them a Unity title stops at start-up on the missing `Media/Resources/unity default resources`.
 - Convert every module the title loads from its own folders (`sce_module/`, `Media/Modules/`, `Media/Plugins/`). Unity titles need `--module-dir Media/Modules --module-dir Media/Plugins`. The relinker writes each converted module as `<name>.guest.prx` into `app0/` beside the output, in the module's own folder, and lists it in the `Arrange the files like this` tree it prints. Keep the original `.prx` next to it.
 - `libs/` holds only AnyPS5's own libraries, from `build/core/libs/libs` (not `unpatched/`). A game module placed there fails to load (error 193 on Windows). A self-built `libs/` on Windows also needs `libgcc_s_seh-1.dll`, `libstdc++-6.dll` and `libwinpthread-1.dll` from the toolchain's `mingw64/bin`, or every library fails with error 126 ([USAGE](../user/USAGE.md#runtime-layout)).
@@ -21,6 +27,8 @@ For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE]
   unwrapping, the conversion with `--registry` and the audit in one step, from every module folder above and `.prx`
   files beside `eboot.bin`, into a temporary directory (or `--work <dir>`), reading the dump only. `--trap-sdk-syscall-stubs`
   and `--function-symbol-roots` pass the relinker options of the same name, for a title converted with them.
+  Use a dedicated `--work` directory. The audit clears its `source/` and `output/` subdirectories before reuse.
+  Save a machine-readable result with `--json` using a path outside the dump and those generated directories.
 - Run one title at a time. Titles share the GPU and the controller file. Some titles start a second process (Peace Walker's `mgspw.mgspw.elf`) that can outlive a time cap on the first: check that every process of the previous run is gone.
 
 ## Launch
@@ -91,7 +99,7 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
 - **Stall:** no `[present]` lines for a long time while other periodic lines keep coming. Some titles present only when the view changes, so first send one input (`tools/pad_input.py`) and check whether presents resume.
 - **Slowdown:** presents per 10 s far below earlier runs of the same scene. Record the scene (save file or level), since it changes the numbers, and check power and caches first.
 - **Crash on Linux:** take the `ip` from `dmesg` and its offset in the image. Repeat the run under `gdb` (launched by gdb, not attached) for registers, the faulting instructions and all thread stacks.
-- **Crash on Windows:** the `FATAL: unhandled exception ...` report in the log lists the faulting `rip` (for example `app.exe+0x...`), the registers and a stack scan. `APS5_CRASH_INDIRECT_MEMORY=1` adds up to 64 bytes from each pointer in the register dump. `APS5_HANG_DUMP_SECS=<n>` (Windows) prints the crash report with every thread n seconds after start-up and then aborts the title, so set it to a time after the title has stopped. `APS5_TRACE_EXIT=1` reports the process exit point.
+- **Crash on Windows:** the `FATAL: unhandled exception ...` report in the log lists the faulting `rip` (for example `app.exe+0x...`), the registers and a stack scan. `APS5_CRASH_INDIRECT_MEMORY=1` adds up to 64 bytes from each pointer in the register dump. `APS5_HANG_DUMP_SECS=<n>` (Windows and Linux) prints the crash report with every thread n seconds after start-up and then aborts the title, so set it to a time after the title has stopped. On Linux a thread that blocks the dump signal is listed with its kernel state and wait channel instead of a stack. `APS5_TRACE_EXIT=1` reports the process exit point.
 - **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with nested slice bars on each thread's track and a track for presents. Use `--from-ms` and `--to-ms` to narrow the time window, `--thread` to select threads and `--max-slices` to cap slice bars. Present markers remain visible when filtering threads. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
   Use `--a-frames START:COUNT` and `--b-frames START:COUNT` to select the same scene in each capture.
   The zero-based start indexes complete frames in that capture, so `0:1` needs at least two present markers.

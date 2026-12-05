@@ -284,6 +284,8 @@ class Main(unittest.TestCase):
         run_cmd = [cmd for cmd in calls if cmd[0] == "ctest" and not any("--show-only" in part for part in cmd)][0]
         self.assertEqual(selections, ["0,0,0,1,2,3\n"])
         self.assertIn("--no-tests=error", run_cmd)
+        self.assertIn("--repeat", run_cmd)
+        self.assertEqual(run_cmd[run_cmd.index("--repeat") + 1], "until-pass:2")
 
     def test_cmake_wrapper_is_not_owned_by_its_guest_client_argument(self):
         build = self.fixture([
