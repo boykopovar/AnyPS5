@@ -61,10 +61,18 @@ void RunParallel(std::size_t count, unsigned workers, const Work& work) {
 
 struct TranslatedRequest {
     const PipelineInputRequest* input = nullptr;
-    std::optional<DecodedPipelineInput> decoded;
+    std::uint64_t codeAddress = 0;
+    bool gcnGuestShaders = false;
+    bool split = false;
     std::optional<ShaderRecompiler::RecompileResult> shader;
     std::string refusal;
 };
+
+PipelineInputRequest LoadRequest(const std::filesystem::path& path, const PipelineInputRequest& metadata) {
+    auto request = metadata;
+    request.request = Graphics::ReadPipelineInputRequestBody(path, metadata);
+    return request;
+}
 
 struct BuildJob {
     const ShaderRecompiler::RecompileResult* shader = nullptr;
@@ -130,7 +138,7 @@ ShaderRecompiler::RecompileResult RegenerateStage(const AgcDriver::Graphics::Pip
 
 VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineInputGraphics& input,
                                                        const std::map<PipelineInputId, TranslatedRequest>& translations,
-                                                       VulkanDevice& device) {
+                                                       const std::filesystem::path& sourcePath, VulkanDevice& device) {
     Graphics::GraphicsPipelineRecipe recipe;
     if (input.recipeFormat != Graphics::PipelineInputsRecipeVersion ||
         !Graphics::DecodeGraphicsPipelineRecipe(input.recipe, recipe) ||
@@ -164,13 +172,15 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
         if (!vertex && stage.stage == ShaderStage::Vertex) vertex = &translation;
         if (stage.stage == ShaderStage::Fragment) fragment = &translation;
     }
+    std::optional<DecodedPipelineInput> decodedVertex;
     for (std::size_t index = 0; index < input.stages.size(); ++index) {
         if (!input.stages[index].Generated()) continue;
-        if (!vertex || !fragment || !vertex->decoded) {
+        if (!vertex || !fragment) {
             return {BuildOutcome::Refused, "a generated stage needs its vertex and fragment input requests"};
         }
+        if (!decodedVertex) decodedVertex = DecodePipelineInput(LoadRequest(sourcePath, *vertex->input));
         generated.push_back(RegenerateStage(input.stages[index], recipe, *vertex->shader, *fragment->shader,
-                                            vertex->decoded->decoded.request.target));
+                                            decodedVertex->decoded.request.target));
         stages[index].program = &generated.back();
     }
     return device.BuildRetranslatedGraphics(recipe.state, stages, recipe.attachmentLayout);
@@ -192,7 +202,7 @@ bool TargetStoreRecoverable(const Graphics::PipelineInputsContents& store) {
     });
 }
 
-void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations, unsigned workers,
+void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations, const std::filesystem::path& sourcePath, unsigned workers,
                      const std::function<bool()>& cancelled) {
     using PreparedKey = std::pair<std::uint64_t, std::vector<std::uint64_t>>;
     std::map<PreparedKey, std::vector<TranslatedRequest*>> byCode;
@@ -211,9 +221,11 @@ void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations,
             if (!std::ranges::is_permutation(translation.input->switches, Graphics::PipelineInputCurrentSwitches())) {
                 throw std::invalid_argument("the recorded translation switches differ from the current switches");
             }
-            translation.decoded = DecodePipelineInput(*translation.input);
-            const auto& decoded = *translation.decoded;
+            const auto decoded = DecodePipelineInput(LoadRequest(sourcePath, *translation.input));
             const auto& request = decoded.decoded.request;
+            translation.codeAddress = request.shader.codeAddress;
+            translation.gcnGuestShaders = decoded.gcnGuestShaders;
+            translation.split = !request.context.splitState.empty();
             ShaderRecompiler::SetGcnGuestShaders(decoded.gcnGuestShaders);
             PreparedKey key;
             key.first = ShaderRecompiler::HashBytes(std::as_bytes(request.shader.code));
@@ -225,11 +237,11 @@ void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations,
     }
 
     for (const auto& [key, entries] : byCode) {
-        const auto gcn = entries.front()->decoded->gcnGuestShaders;
-        const auto address = entries.front()->decoded->decoded.request.shader.codeAddress;
-        const bool mixedModes = std::ranges::any_of(entries, [&](const auto* entry) { return entry->decoded->gcnGuestShaders != gcn; });
-        const bool split = std::ranges::any_of(entries, [](const auto* entry) { return !entry->decoded->decoded.request.context.splitState.empty(); });
-        const bool mixedAddresses = split && std::ranges::any_of(entries, [&](const auto* entry) { return entry->decoded->decoded.request.shader.codeAddress != address; });
+        const auto gcn = entries.front()->gcnGuestShaders;
+        const auto address = entries.front()->codeAddress;
+        const bool mixedModes = std::ranges::any_of(entries, [&](const auto* entry) { return entry->gcnGuestShaders != gcn; });
+        const bool split = std::ranges::any_of(entries, [](const auto* entry) { return entry->split; });
+        const bool mixedAddresses = split && std::ranges::any_of(entries, [&](const auto* entry) { return entry->codeAddress != address; });
         for (auto* entry : entries) {
             if (mixedModes) entry->refusal = "the same prepared shader was recorded in both guest instruction modes";
             else if (mixedAddresses) entry->refusal = "the split shader's preparation depends on its recorded address";
@@ -247,17 +259,18 @@ void RestoreRequests(std::map<PipelineInputId, TranslatedRequest>& translations,
                 return;
             }
             try {
-                translation.shader = RetranslatePrepared(translation.decoded->decoded.request, translation.input->imageViews);
+                const auto decoded = DecodePipelineInput(LoadRequest(sourcePath, *translation.input));
+                translation.shader = RetranslatePrepared(decoded.decoded.request, translation.input->imageViews);
             } catch (const std::exception& error) {
                 translation.refusal = error.what();
             }
-            if (translation.input->stage == ShaderStage::Compute) translation.decoded.reset();
         });
     }
 }
 
 void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::PipelineInputsContents& existing,
-                         const std::vector<Recipe>& recipes, const std::vector<GraphicsBuild>& graphics,
+                         const std::filesystem::path& sourcePath, const std::vector<Recipe>& recipes,
+                         const std::vector<GraphicsBuild>& graphics,
                          const std::map<PipelineInputId, TranslatedRequest>& translations,
                          std::span<const Graphics::PipelineInputGap> losses) {
     if (recipes.empty() && graphics.empty() && losses.empty()) return;
@@ -281,7 +294,7 @@ void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::Pipe
         if (existing.validBytes == 0) write(Graphics::EncodePipelineInputsHeader(Graphics::NewPipelineInputStoreGeneration()));
         const auto writeRequest = [&](const PipelineInputRequest& source, PipelineIdentity identity) {
             if (!storedRequests.emplace(source.id, source.stage).second) return;
-            auto request = source;
+            auto request = LoadRequest(sourcePath, source);
             request.output = identity;
             request.buildSourceVersion = ShaderRecompiler::ShaderDiskCache::Generated::SourceVersion;
             request.sourceVersion = sourceVersion;
@@ -330,7 +343,8 @@ void CarryPipelineInputs(const std::filesystem::path& path, const Graphics::Pipe
 
 }
 
-RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsContents& source, VulkanDevice& device,
+RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsContents& source,
+                                          const std::filesystem::path& sourcePath, VulkanDevice& device,
                                           unsigned workers, const std::function<bool()>& cancelled) {
     if (!source.headerValid) throw std::runtime_error("the source pipeline input store is incompatible");
     const auto existingJournalPath = Graphics::PipelineJournalDirectory() / "pipelines.journal";
@@ -342,7 +356,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     }
     if (!device.BindPipelineJournal()) throw std::runtime_error("the target pipeline journal could not be bound");
     const auto outputPath = Graphics::PipelineInputsPath();
-    const auto existing = Graphics::ReadPipelineInputs(outputPath);
+    const auto existing = Graphics::ReadPipelineInputs(outputPath, {}, Graphics::PipelineInputReadMode::Metadata);
     if (!TargetStoreRecoverable(existing)) throw std::runtime_error("the target pipeline input store is incomplete or incompatible");
 
     std::set<PipelineInputId> needed;
@@ -356,7 +370,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
     for (const auto& input : source.requests) {
         if (needed.contains(input.id)) translations.try_emplace(input.id, TranslatedRequest{&input});
     }
-    RestoreRequests(translations, workers, cancelled);
+    RestoreRequests(translations, sourcePath, workers, cancelled);
 
     RetranslateReport report;
     report.priorLosses = source.gaps.size() + existing.gaps.size();
@@ -413,7 +427,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         build.input = &source.graphics[index];
         if (cancelled()) return;
         try {
-            build.result = BuildRecordedGraphics(*build.input, translations, device);
+            build.result = BuildRecordedGraphics(*build.input, translations, sourcePath, device);
         } catch (const std::exception& error) {
             build.result = {BuildOutcome::Refused, error.what()};
         }
@@ -455,7 +469,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         else ++report.graphicsVerified;
         carriedGraphics.push_back(std::move(build));
     }
-    CarryPipelineInputs(outputPath, existing, carried, carriedGraphics, translations, losses);
+    CarryPipelineInputs(outputPath, existing, sourcePath, carried, carriedGraphics, translations, losses);
     device.FinishRetranslatedBuilds();
     return report;
 }
