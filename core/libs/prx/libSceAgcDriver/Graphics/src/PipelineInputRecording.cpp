@@ -142,7 +142,14 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
     const ComputeKey computeKey{compute.id, compute.output, compute.pushConstants};
     const bool addRequest = !index.requests.contains(requestKey);
     const bool addCompute = !index.compute.contains(computeKey);
-    if (!addRequest && !addCompute) return;
+    if (!addRequest && !addCompute) {
+        if (index.size != index.validBytes) {
+            std::filesystem::resize_file(path, index.validBytes);
+            index.size = index.validBytes;
+            index.stamp = std::filesystem::last_write_time(path);
+        }
+        return;
+    }
     const auto header = index.validBytes == 0 ? EncodePipelineInputsHeader() : std::vector<std::byte>{};
     const auto requestBytes = addRequest ? EncodePipelineInputRequest(request) : std::vector<std::byte>{};
     const auto computeBytes = addCompute ? EncodePipelineInputCompute(compute) : std::vector<std::byte>{};
