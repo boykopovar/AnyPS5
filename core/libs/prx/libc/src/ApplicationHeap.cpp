@@ -14,6 +14,8 @@
 #include <stdexcept>
 #include <string>
 #include <algorithm>
+#include <memory>
+#include <optional>
 
 namespace {
 
@@ -217,17 +219,159 @@ void ApplicationHeapFinalize_nid_no_patch() {
     finalize();
 }
 
+namespace {
+
+struct CustomNode {
+    CustomNode* next = nullptr;
+    const void* pointer = nullptr;
+    std::size_t count = 0;
+    std::size_t bytes = 0;
+};
+
+struct CustomAllocationTable {
+    static constexpr std::size_t StripeCount = 64;
+    static constexpr std::size_t SlotsPerStripe = 64;
+    struct Stripe {
+        std::mutex lock;
+        std::array<CustomNode*, SlotsPerStripe> heads{};
+    };
+    std::array<Stripe, StripeCount> stripes;
+
+    static std::size_t hashPointer(const void* pointer) noexcept {
+        const auto raw = reinterpret_cast<std::uintptr_t>(pointer);
+        return static_cast<std::size_t>((raw >> 4) ^ (raw >> 14) ^ (raw >> 24));
+    }
+
+    Stripe& stripeFor(const void* pointer, std::size_t& slot) noexcept {
+        const std::size_t hash = hashPointer(pointer);
+        slot = (hash / StripeCount) & (SlotsPerStripe - 1);
+        return stripes[hash & (StripeCount - 1)];
+    }
+};
+
+struct ReleasedCustomAllocation {
+    std::unique_ptr<CustomNode> node;
+    std::optional<std::size_t> bytes;
+};
+
+std::atomic<CustomAllocationTable*> customTable{nullptr};
+
+CustomAllocationTable* ensureCustomTable() {
+    if (auto* table = customTable.load(std::memory_order_acquire)) return table;
+    auto created = std::make_unique<CustomAllocationTable>();
+    CustomAllocationTable* expected = nullptr;
+    if (customTable.compare_exchange_strong(expected, created.get(), std::memory_order_acq_rel, std::memory_order_acquire))
+        return created.release();
+    return expected;
+}
+
+std::unique_ptr<CustomNode> reserveCustomNode() {
+    if (heapKind.load(std::memory_order_acquire) != 2) return nullptr;
+    (void)ensureCustomTable();
+    return std::make_unique<CustomNode>();
+}
+
+void trackCustomAllocate(std::unique_ptr<CustomNode> reserved, const void* pointer, std::size_t bytes) noexcept {
+    if (pointer == nullptr || !reserved) return;
+    auto* table = customTable.load(std::memory_order_acquire);
+    if (!table) return;
+    std::size_t slot = 0;
+    auto& stripe = table->stripeFor(pointer, slot);
+    std::lock_guard lock(stripe.lock);
+    for (CustomNode* node = stripe.heads[slot]; node != nullptr; node = node->next) {
+        if (node->pointer == pointer) {
+            ++node->count;
+            node->bytes = bytes;
+            return;
+        }
+    }
+    reserved->pointer = pointer;
+    reserved->count = 1;
+    reserved->bytes = bytes;
+    reserved->next = stripe.heads[slot];
+    stripe.heads[slot] = reserved.release();
+}
+
+ReleasedCustomAllocation trackCustomRelease(const void* pointer) noexcept {
+    ReleasedCustomAllocation released{};
+    if (pointer == nullptr || heapKind.load(std::memory_order_acquire) != 2) return released;
+    auto* table = customTable.load(std::memory_order_acquire);
+    if (!table) return released;
+    std::size_t slot = 0;
+    auto& stripe = table->stripeFor(pointer, slot);
+    std::lock_guard lock(stripe.lock);
+    CustomNode** link = &stripe.heads[slot];
+    while (*link != nullptr) {
+        CustomNode* node = *link;
+        if (node->pointer == pointer) {
+            released.bytes = node->bytes;
+            if (--node->count == 0) {
+                *link = node->next;
+                node->next = nullptr;
+                released.node.reset(node);
+            }
+            return released;
+        }
+        link = &node->next;
+    }
+    return released;
+}
+
+void restoreCustomRelease(ReleasedCustomAllocation& released, std::unique_ptr<CustomNode>& fallback, const void* pointer) noexcept {
+    if (!released.bytes || pointer == nullptr) return;
+    auto node = released.node ? std::move(released.node) : std::move(fallback);
+    if (node) {
+        trackCustomAllocate(std::move(node), pointer, *released.bytes);
+        return;
+    }
+    auto* table = customTable.load(std::memory_order_acquire);
+    if (!table) return;
+    std::size_t slot = 0;
+    auto& stripe = table->stripeFor(pointer, slot);
+    std::lock_guard lock(stripe.lock);
+    for (CustomNode* current = stripe.heads[slot]; current != nullptr; current = current->next) {
+        if (current->pointer == pointer) {
+            ++current->count;
+            return;
+        }
+    }
+}
+
+bool customAllocationOwns(const void* pointer, std::size_t minimumBytes) noexcept {
+    auto* table = customTable.load(std::memory_order_acquire);
+    if (!table) return false;
+    std::size_t slot = 0;
+    auto& stripe = table->stripeFor(pointer, slot);
+    std::lock_guard lock(stripe.lock);
+    for (const CustomNode* node = stripe.heads[slot]; node != nullptr; node = node->next) {
+        if (node->pointer == pointer) return node->bytes >= minimumBytes;
+    }
+    return false;
+}
+
+}
+
 void* ApplicationHeapAllocate_nid_no_patch(std::size_t bytes) {
     const auto allocate = callback<Allocate>(0);
+    auto reserved = reserveCustomNode();
     CallbackScope scope;
-    return requireAllocation(allocate(bytes));
+    void* result = requireAllocation(allocate(bytes));
+    trackCustomAllocate(std::move(reserved), result, bytes);
+    return result;
 }
 
 void ApplicationHeapFree_nid_no_patch(void* pointer) {
     if (pointer == nullptr) return;
     const auto free = callback<Free>(1);
     CallbackScope scope;
-    free(pointer);
+    auto released = trackCustomRelease(pointer);
+    try {
+        free(pointer);
+    } catch (...) {
+        std::unique_ptr<CustomNode> none;
+        restoreCustomRelease(released, none, pointer);
+        throw;
+    }
 }
 
 void* ApplicationHeapReallocate_nid_no_patch(void* pointer, std::size_t bytes) {
@@ -236,16 +380,28 @@ void* ApplicationHeapReallocate_nid_no_patch(void* pointer, std::size_t bytes) {
         return nullptr;
     }
     const auto reallocate = callback<Reallocate>(3);
+    auto reserved = reserveCustomNode();
     CallbackScope scope;
-    return requireAllocation(reallocate(pointer, bytes));
+    auto released = trackCustomRelease(pointer);
+    void* result = nullptr;
+    try {
+        result = requireAllocation(reallocate(pointer, bytes));
+    } catch (...) {
+        restoreCustomRelease(released, reserved, pointer);
+        throw;
+    }
+    trackCustomAllocate(std::move(reserved), result, bytes);
+    return result;
 }
 
 void* ApplicationHeapAlign_nid_no_patch(std::size_t alignment, std::size_t bytes) {
     requireAlignment(alignment);
     const auto align = callback<Align>(4);
+    auto reserved = reserveCustomNode();
     CallbackScope scope;
     void* pointer = requireAllocation(align(alignment, bytes));
     if (reinterpret_cast<std::uintptr_t>(pointer) % alignment != 0) throw std::runtime_error("application heap: allocator returned a misaligned pointer");
+    trackCustomAllocate(std::move(reserved), pointer, bytes);
     return pointer;
 }
 
@@ -281,17 +437,29 @@ void* ApplicationHeapRealign_nid_no_patch(void* pointer, std::size_t bytes, std:
         if (heapApi[5] != nullptr) std::memcpy(&realign, &heapApi[5], sizeof(realign));
         else realign = defaultRealign;
     }
+    auto reserved = reserveCustomNode();
     CallbackScope scope;
-    void* result = requireAllocation(realign(pointer, bytes, alignment));
+    auto released = trackCustomRelease(pointer);
+    void* result = nullptr;
+    try {
+        result = requireAllocation(realign(pointer, bytes, alignment));
+    } catch (...) {
+        restoreCustomRelease(released, reserved, pointer);
+        throw;
+    }
     if (reinterpret_cast<std::uintptr_t>(result) % alignment != 0) throw std::runtime_error("application heap: allocator returned a misaligned pointer");
+    trackCustomAllocate(std::move(reserved), result, bytes);
     return result;
 }
 
 void* ApplicationHeapCalloc_nid_no_patch(std::size_t count, std::size_t bytes) {
     if (bytes != 0 && count > std::numeric_limits<std::size_t>::max() / bytes) throw std::length_error("application heap: calloc size overflow");
     const auto calloc = callback<Calloc>(2);
+    auto reserved = reserveCustomNode();
     CallbackScope scope;
-    return requireAllocation(calloc(count, bytes));
+    void* result = requireAllocation(calloc(count, bytes));
+    trackCustomAllocate(std::move(reserved), result, count * bytes);
+    return result;
 }
 
 int ApplicationHeapPosixAlign_nid_no_patch(void** pointer, std::size_t alignment, std::size_t bytes) {
@@ -299,6 +467,12 @@ int ApplicationHeapPosixAlign_nid_no_patch(void** pointer, std::size_t alignment
     requireAlignment(alignment);
     if (alignment < sizeof(void*)) throw std::invalid_argument("application heap: invalid POSIX alignment");
     const auto align = callback<PosixAlign>(6);
+    std::unique_ptr<CustomNode> reserved;
+    try {
+        reserved = reserveCustomNode();
+    } catch (const std::bad_alloc&) {
+        return 12;
+    }
     CallbackScope scope;
     void* result = nullptr;
     const int error = align(&result, alignment, bytes);
@@ -306,6 +480,7 @@ int ApplicationHeapPosixAlign_nid_no_patch(void** pointer, std::size_t alignment
     requireAllocation(result);
     if (reinterpret_cast<std::uintptr_t>(result) % alignment != 0) throw std::runtime_error("application heap: allocator returned a misaligned pointer");
     *pointer = result;
+    trackCustomAllocate(std::move(reserved), result, bytes);
     return 0;
 }
 
@@ -352,4 +527,25 @@ std::size_t ApplicationHeapUsableSize_nid_no_patch(void* pointer) {
     if (usableSize == nullptr) return GuestHeap::GuestHeapUsableSize_nid_postfix(pointer);
     CallbackScope scope;
     return usableSize(pointer);
+}
+
+bool ApplicationHeapOwns_nid_no_patch(const void* pointer, std::size_t minimumBytes) {
+    if (pointer == nullptr) return false;
+    int kind = heapKind.load(std::memory_order_acquire);
+    if (kind == 0) {
+        std::unique_lock lock(heapMutex);
+        ensureInitialized(lock);
+        if (heapFailure || heapFinalized) return false;
+        kind = heapKind.load(std::memory_order_acquire);
+    }
+    if (publishedApi.load(std::memory_order_acquire) == nullptr) return false;
+    if (kind == 1) {
+        try {
+            return GuestHeap::GuestHeapUsableSize_nid_postfix(pointer) >= minimumBytes;
+        } catch (...) {
+            return false;
+        }
+    }
+    if (kind == 2) return customAllocationOwns(pointer, minimumBytes);
+    return false;
 }

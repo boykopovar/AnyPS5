@@ -45,10 +45,28 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libwebrtc/include/ModuleStorage.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#elif defined(__APPLE__)
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#elif defined(__linux__)
+#include "prx/libc/include/specifics/linux/HostMapping.hpp"
+#endif
 
 namespace {
 
@@ -56,10 +74,132 @@ constexpr std::size_t HeaderLength = 4;
 constexpr std::size_t ReceiverReportBaseLength = 4;
 constexpr std::size_t ReportBlockLength = 24;
 constexpr std::size_t MaxReportBlocks = 0x1f;
+constexpr std::size_t BigAllocationBytes = 0x1000;
+constexpr std::size_t BigAllocationPadding = 0x27;
+constexpr std::uintptr_t BigAllocationAlignment = 0x20;
 constexpr std::uint8_t PacketType = 201;
-constexpr int BlockLengthSlot = 2;
+constexpr std::size_t BlockLengthSlot = 2;
 
 using PacketReady = void (APS5_VABI*)(void* function, const std::uint8_t* data, std::size_t size);
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() noexcept { errno = savedErrno; }
+};
+
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CheckReadable(const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes);
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+    return GuestReadable_nid_no_patch(source, bytes) &&
+        GuestCopyIn_nid_no_patch(destination, source, bytes);
+}
+
+template<typename T>
+bool CopyIn(const void* source, T& out) {
+    return CopyInBytes(&out, source, sizeof(T));
+}
+
+bool Writable(void* destination, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+}
+
+bool CopyOutBytes(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(destination, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(destination, bytes) &&
+        GuestCopyOut_nid_no_patch(destination, source, bytes);
+}
+
+template<typename T>
+bool CopyOut(void* destination, const T& value) {
+    return CopyOutBytes(destination, &value, sizeof(T));
+}
+
+bool CopyInVtableSlot(const void* vtable, std::size_t slot, const void*& out) {
+    if (!vtable) return false;
+    const auto base = reinterpret_cast<std::uintptr_t>(vtable);
+    if (slot > std::numeric_limits<std::uintptr_t>::max() / sizeof(void*)) return false;
+    const std::size_t offset = slot * sizeof(void*);
+    if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
+    return CopyIn(reinterpret_cast<const void*>(base + offset), out);
+}
+
+bool IsExecutableAddress(const void* address) {
+    if (!address) return false;
+    const ErrnoGuard savedErrno;
+#ifdef _WIN32
+    MEMORY_BASIC_INFORMATION info{};
+    if (VirtualQuery(address, &info, sizeof(info)) != sizeof(info)) return false;
+    if (info.State != MEM_COMMIT) return false;
+    if ((info.Protect & (PAGE_GUARD | PAGE_NOACCESS)) != 0) return false;
+    const DWORD protect = info.Protect & 0xffU;
+    return protect == PAGE_EXECUTE || protect == PAGE_EXECUTE_READ ||
+        protect == PAGE_EXECUTE_READWRITE || protect == PAGE_EXECUTE_WRITECOPY;
+#elif defined(__APPLE__)
+    const mach_vm_address_t target = reinterpret_cast<mach_vm_address_t>(address);
+    mach_vm_address_t region = target;
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    if (mach_vm_region(mach_task_self(), &region, &size, VM_REGION_BASIC_INFO_64,
+            reinterpret_cast<vm_region_info_t>(&info), &count, &object) != KERN_SUCCESS)
+        return false;
+    if (object != MACH_PORT_NULL) mach_port_deallocate(mach_task_self(), object);
+    return target >= region && (target - region) < size && (info.protection & VM_PROT_EXECUTE) != 0;
+#elif defined(__linux__)
+    const auto mapping = HostMapping::Find(
+        static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(address)),
+        "ReceiverReport::IsExecutableAddress");
+    return mapping && mapping->executable;
+#else
+    throw std::runtime_error("ReceiverReport::IsExecutableAddress: no checked executable probe is available on this host");
+#endif
+}
+
+bool OwnedHeapAllocation(const void* pointer, std::size_t minimumBytes) {
+    if (!pointer) return false;
+    const ErrnoGuard savedErrno;
+    return ApplicationHeapOwns_nid_no_patch(pointer, minimumBytes);
+}
+
+bool TryBlockSpan(const WebRtcRtcpReportBlock* begin, const WebRtcRtcpReportBlock* end, std::size_t& count) {
+    if (!begin && !end) {
+        count = 0;
+        return true;
+    }
+    if (!begin || !end) return false;
+    const auto beginAddr = reinterpret_cast<std::uintptr_t>(begin);
+    const auto endAddr = reinterpret_cast<std::uintptr_t>(end);
+    if (endAddr < beginAddr) return false;
+    const std::size_t bytes = endAddr - beginAddr;
+    if (bytes % sizeof(WebRtcRtcpReportBlock) != 0) return false;
+    count = bytes / sizeof(WebRtcRtcpReportBlock);
+    return true;
+}
 
 void WriteBigEndian(std::uint8_t* bytes, std::uint32_t value) {
     bytes[0] = static_cast<std::uint8_t>(value >> 24);
@@ -81,57 +221,133 @@ void WriteReportBlock(std::uint8_t* bytes, const WebRtcRtcpReportBlock& block) {
     WriteBigEndian(bytes + 20, block.delaySinceLastSr);
 }
 
-std::size_t Count(const WebRtcRtcpReceiverReport* report) {
-    return static_cast<std::size_t>(report->reportBlocksEnd - report->reportBlocksBegin);
-}
-
 std::size_t APS5_VABI ReceiverReportBlockLength_nid_no_patch(const WebRtcRtcpReceiverReport* report) {
-    return HeaderLength + ReceiverReportBaseLength + Count(report) * ReportBlockLength;
+    WebRtcRtcpReceiverReport state{};
+    std::size_t count = 0;
+    if (!report || !CopyIn(report, state) || !TryBlockSpan(state.reportBlocksBegin, state.reportBlocksEnd, count))
+        throw std::invalid_argument("ReceiverReport::BlockLength requires a valid report object");
+    constexpr std::size_t baseLength = HeaderLength + ReceiverReportBaseLength;
+    if (count > (std::numeric_limits<std::size_t>::max() - baseLength) / ReportBlockLength)
+        throw std::invalid_argument("ReceiverReport::BlockLength report block count overflow");
+    return baseLength + count * ReportBlockLength;
 }
 
-std::size_t BlockLength(const WebRtcRtcpReceiverReport* report) {
+std::size_t BlockLength(const WebRtcRtcpReceiverReport* report, const void* vtable) {
+    const void* entry = nullptr;
+    if (!CopyInVtableSlot(vtable, BlockLengthSlot, entry) || !IsExecutableAddress(entry))
+        throw std::invalid_argument("ReceiverReport::Create requires a valid vtable");
     using Function = std::size_t (APS5_VABI*)(const WebRtcRtcpReceiverReport*);
-    return reinterpret_cast<Function>(static_cast<void* const*>(const_cast<void*>(report->vtable))[BlockLengthSlot])(report);
+    return reinterpret_cast<Function>(const_cast<void*>(entry))(report);
 }
 
 bool APS5_VABI ReceiverReportCreate_nid_no_patch(const WebRtcRtcpReceiverReport* report, std::uint8_t* packet, std::size_t* index, std::size_t maxLength, void* function, PacketReady call) {
-    if (packet == nullptr || index == nullptr)
-        throw std::invalid_argument("ReceiverReport::Create requires a packet buffer and an index");
-    const std::size_t count = Count(report);
+    if (report == nullptr || packet == nullptr || index == nullptr)
+        throw std::invalid_argument("ReceiverReport::Create requires a report, packet buffer, and index");
+    WebRtcRtcpReceiverReport state{};
+    std::size_t count = 0;
+    if (!CopyIn(report, state) || !state.vtable || !TryBlockSpan(state.reportBlocksBegin, state.reportBlocksEnd, count))
+        throw std::invalid_argument("ReceiverReport::Create requires a readable report object");
     if (count > MaxReportBlocks)
         throw std::invalid_argument("ReceiverReport::Create holds more report blocks than the header can count");
-    while (*index + BlockLength(report) > maxLength) {
-        if (*index == 0)
+    std::vector<WebRtcRtcpReportBlock> blocks(count);
+    if (count != 0 && !CopyInBytes(blocks.data(), state.reportBlocksBegin, count * sizeof(WebRtcRtcpReportBlock)))
+        throw std::invalid_argument("ReceiverReport::Create requires readable report blocks");
+    std::size_t currentIndex = 0;
+    if (!CopyIn(index, currentIndex) || !Writable(index, sizeof(*index)))
+        throw std::invalid_argument("ReceiverReport::Create requires a readable and writable index");
+    std::size_t blockLength = BlockLength(report, state.vtable);
+    while (blockLength > maxLength || currentIndex > maxLength - blockLength) {
+        if (currentIndex == 0)
             return false;
-        if (!call)
-            throw std::invalid_argument("ReceiverReport::Create needs a callback to send a full buffer");
-        call(function, packet, *index);
-        *index = 0;
+        if (!call || !IsExecutableAddress(reinterpret_cast<const void*>(call)))
+            throw std::invalid_argument("ReceiverReport::Create needs a valid callback to send a full buffer");
+        if (!CheckReadable(packet, currentIndex))
+            throw std::invalid_argument("ReceiverReport::Create requires a readable packet buffer");
+        call(function, packet, currentIndex);
+        currentIndex = 0;
+        if (!CopyOut(index, currentIndex))
+            throw std::invalid_argument("ReceiverReport::Create requires a writable index");
+        blockLength = BlockLength(report, state.vtable);
     }
-    const std::size_t words = (BlockLength(report) - HeaderLength) / 4;
-    packet[*index] = static_cast<std::uint8_t>((2 << 6) | count);
-    packet[*index + 1] = PacketType;
-    packet[*index + 2] = static_cast<std::uint8_t>((words >> 8) & 0xff);
-    packet[*index + 3] = static_cast<std::uint8_t>(words & 0xff);
-    *index += HeaderLength;
-    WriteBigEndian(packet + *index, report->senderSsrc);
-    *index += ReceiverReportBaseLength;
-    for (const WebRtcRtcpReportBlock* block = report->reportBlocksBegin; block != report->reportBlocksEnd; ++block) {
-        WriteReportBlock(packet + *index, *block);
-        *index += ReportBlockLength;
+    if (blockLength < HeaderLength)
+        throw std::invalid_argument("ReceiverReport::Create received an invalid block length");
+    const std::size_t encodedSize = HeaderLength + ReceiverReportBaseLength + count * ReportBlockLength;
+    if (encodedSize > maxLength || currentIndex > maxLength - encodedSize)
+        throw std::invalid_argument("ReceiverReport::Create packet buffer is too small");
+    const auto packetAddr = reinterpret_cast<std::uintptr_t>(packet);
+    if (currentIndex > std::numeric_limits<std::uintptr_t>::max() - packetAddr)
+        throw std::invalid_argument("ReceiverReport::Create packet offset overflow");
+    auto* destination = reinterpret_cast<std::uint8_t*>(packetAddr + currentIndex);
+    if (!Writable(destination, encodedSize) || !Writable(index, sizeof(*index)))
+        throw std::invalid_argument("ReceiverReport::Create requires writable packet buffer and index");
+    std::vector<std::uint8_t> encoded(encodedSize);
+    const std::size_t words = (blockLength - HeaderLength) / 4;
+    encoded[0] = static_cast<std::uint8_t>((2 << 6) | count);
+    encoded[1] = PacketType;
+    encoded[2] = static_cast<std::uint8_t>((words >> 8) & 0xff);
+    encoded[3] = static_cast<std::uint8_t>(words & 0xff);
+    WriteBigEndian(encoded.data() + HeaderLength, state.senderSsrc);
+    std::size_t offset = HeaderLength + ReceiverReportBaseLength;
+    for (const WebRtcRtcpReportBlock& block : blocks) {
+        WriteReportBlock(encoded.data() + offset, block);
+        offset += ReportBlockLength;
     }
+    if (!CopyOutBytes(destination, encoded.data(), encoded.size()))
+        throw std::invalid_argument("ReceiverReport::Create requires a writable packet buffer");
+    const std::size_t nextIndex = currentIndex + encoded.size();
+    if (!CopyOut(index, nextIndex))
+        throw std::invalid_argument("ReceiverReport::Create requires a writable index");
     return true;
 }
 
 void APS5_VABI DestroyReceiverReport_nid_no_patch(WebRtcRtcpReceiverReport* report) {
-    const auto capacity = static_cast<std::size_t>(report->reportBlocksCapacity - report->reportBlocksBegin) * sizeof(WebRtcRtcpReportBlock);
-    WebRtcModuleStorage::Free(report->reportBlocksBegin, capacity);
-    report->reportBlocksBegin = nullptr;
-    report->reportBlocksEnd = nullptr;
-    report->reportBlocksCapacity = nullptr;
+    WebRtcRtcpReceiverReport state{};
+    std::size_t usedCount = 0;
+    std::size_t capacityCount = 0;
+    if (!report || !CopyIn(report, state) || !Writable(report, sizeof(*report)) ||
+        !TryBlockSpan(state.reportBlocksBegin, state.reportBlocksEnd, usedCount) ||
+        !TryBlockSpan(state.reportBlocksBegin, state.reportBlocksCapacity, capacityCount) ||
+        usedCount > capacityCount)
+        throw std::invalid_argument("ReceiverReport destructor requires a valid report object");
+    if (capacityCount > std::numeric_limits<std::size_t>::max() / sizeof(WebRtcRtcpReportBlock))
+        throw std::invalid_argument("ReceiverReport destructor report block capacity overflow");
+    const std::size_t capacity = capacityCount * sizeof(WebRtcRtcpReportBlock);
+    void* releaseTarget = state.reportBlocksBegin;
+    if (state.reportBlocksBegin) {
+        if (capacity >= BigAllocationBytes) {
+            const auto storageAddr = reinterpret_cast<std::uintptr_t>(state.reportBlocksBegin);
+            if (storageAddr % BigAllocationAlignment != 0 || storageAddr < sizeof(void*))
+                throw std::invalid_argument("ReceiverReport destructor requires aligned large report block storage");
+            void* rawStorage = nullptr;
+            if (!CopyIn(reinterpret_cast<const void*>(storageAddr - sizeof(void*)), rawStorage) || !rawStorage)
+                throw std::invalid_argument("ReceiverReport destructor requires readable allocation header");
+            const auto rawAddr = reinterpret_cast<std::uintptr_t>(rawStorage);
+            if (rawAddr > std::numeric_limits<std::uintptr_t>::max() - BigAllocationPadding ||
+                ((rawAddr + BigAllocationPadding) & ~(BigAllocationAlignment - 1)) != storageAddr ||
+                capacity > std::numeric_limits<std::size_t>::max() - BigAllocationPadding)
+                throw std::invalid_argument("ReceiverReport destructor requires a valid large allocation back-pointer");
+            const std::size_t allocationBytes = capacity + BigAllocationPadding;
+            if (!OwnedHeapAllocation(rawStorage, allocationBytes) || !Writable(rawStorage, allocationBytes))
+                throw std::invalid_argument("ReceiverReport destructor requires owned writable large report block storage");
+            releaseTarget = rawStorage;
+        } else if (!OwnedHeapAllocation(state.reportBlocksBegin, capacity) ||
+            !Writable(state.reportBlocksBegin, capacity != 0 ? capacity : std::size_t{1})) {
+            throw std::invalid_argument("ReceiverReport destructor requires owned writable report block storage");
+        }
+    }
+    WebRtcRtcpReceiverReport cleared = state;
+    cleared.reportBlocksBegin = nullptr;
+    cleared.reportBlocksEnd = nullptr;
+    cleared.reportBlocksCapacity = nullptr;
+    if (!CopyOut(report, cleared))
+        throw std::invalid_argument("ReceiverReport destructor requires a writable report object");
+    if (releaseTarget)
+        free_nid_postfix(releaseTarget);
 }
 
 void APS5_VABI DeleteReceiverReport_nid_no_patch(WebRtcRtcpReceiverReport* report) {
+    if (!report || !OwnedHeapAllocation(report, sizeof(*report)))
+        throw std::invalid_argument("ReceiverReport deleting destructor requires an owned report object");
     DestroyReceiverReport_nid_no_patch(report);
     _ZdlPv_nid_postfix(report);
 }
@@ -151,11 +367,14 @@ extern "C" {
 void APS5_VABI _ZN6webrtc4rtcp14ReceiverReportC1Ev_nid_postfix(WebRtcRtcpReceiverReport* report) {
     if (!report)
         throw std::invalid_argument("ReceiverReport constructor requires a packet object");
-    report->vtable = Vtable + 2;
-    report->senderSsrc = 0;
-    report->reportBlocksBegin = nullptr;
-    report->reportBlocksEnd = nullptr;
-    report->reportBlocksCapacity = nullptr;
+    WebRtcRtcpReceiverReport init{};
+    init.vtable = Vtable + 2;
+    init.senderSsrc = 0;
+    init.reportBlocksBegin = nullptr;
+    init.reportBlocksEnd = nullptr;
+    init.reportBlocksCapacity = nullptr;
+    if (!CopyOut(report, init))
+        throw std::invalid_argument("ReceiverReport constructor requires a writable packet object");
 }
 
 }
