@@ -40,6 +40,7 @@ enum class RuntimeSwitch : std::size_t {
     NoSnapshotDigest,
     NoParallelTableCompare,
     NoTableCompareSkip,
+    WindowSelects,
     Count,
 };
 
