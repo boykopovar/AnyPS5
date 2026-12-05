@@ -5108,6 +5108,10 @@ bool bdaStagingTests(const Device& device, Recorder& recorder) {
     return true;
 }
 
+#ifdef _WIN32
+void passShadowAliasTest(const Context& context, Recorder& recorder, std::uint64_t element, std::uint64_t alias, std::size_t bytes);
+#endif
+
 bool carriedShadowTests(const Device& device, Recorder& recorder) {
     const auto& context = device.GetContext();
     if (context.hostImportAlignment == 0) {
@@ -5558,6 +5562,7 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
             readback->Invalidate();
             Require(std::ranges::all_of(readback->Bytes(), [](std::byte value) { return value == std::byte{0x44}; }), "staging did not read the GPU write through the second shared guest view");
             kept.clear();
+            passShadowAliasTest(context, recorder, firstElement, secondElement, elementBytes);
             GuestBufferMemory cached(context);
             cached.AllowDeviceStaging();
             cached.AddWritable(firstElement, elementBytes, false, true);
@@ -14927,6 +14932,51 @@ private:
     VkShaderModule fragment = VK_NULL_HANDLE;
     VkPipeline pipeline = VK_NULL_HANDLE;
 };
+
+#ifdef _WIN32
+void passShadowAliasTest(const Context& context, Recorder& recorder, std::uint64_t element, std::uint64_t alias, std::size_t bytes) {
+    if ((!context.pushDescriptors && !context.bufferDeviceAddress) || std::getenv("APS5_NO_CHANGED_COPY_BACK") != nullptr) return;
+    const auto flag = RuntimeSwitch::PassStaging;
+    const auto configured = RuntimeSwitches::Set(flag);
+    struct Restore {
+        bool configured;
+        ~Restore() { RuntimeSwitches::Assign(RuntimeSwitch::PassStaging, configured); }
+    } restore{configured};
+    RuntimeSwitches::Assign(flag, true);
+    const CoverPass cover(context);
+    const auto upload = [&] {
+        auto memory = std::make_unique<GuestBufferMemory>(context);
+        memory->AllowDeviceStaging();
+        memory->AllowPassStaging();
+        memory->AddWritable(element, bytes, false, true);
+        memory->Upload(false);
+        return memory;
+    };
+    const auto publish = [&](GuestBufferMemory& memory) {
+        memory.DeferCopyBacks(recorder);
+        recorder.NotePendingWrites(memory.Writes());
+        memory.MarkDirectWrites();
+        memory.NotePassShadows(recorder);
+    };
+    const auto before = GuestBufferMemory::PassStagingTotals();
+    auto first = upload();
+    static_cast<void>(cover.Draw(recorder));
+    publish(*first);
+    auto joined = upload();
+    const auto afterJoin = GuestBufferMemory::PassStagingTotals();
+    const auto accepted = AgcDriver::GuestMemory::TrackerGeneration();
+    AgcDriver::GuestMemory::MarkWritten(alias + 8192, 4096);
+    Require(!AgcDriver::GuestMemory::UnchangedSince(alias + 8192, 4096, accepted), "the fixture did not publish an alias write to the tracker");
+    Require(AgcDriver::GuestMemory::UnchangedSince(element + 8192, 4096, accepted), "the fixture also stamped the pass shadow's own view");
+    publish(*joined);
+    auto next = upload();
+    const auto afterWrite = GuestBufferMemory::PassStagingTotals();
+    recorder.Sync();
+    Require(afterJoin.deferred == before.deferred + 1 && afterJoin.joined == before.joined + 1, "the pass shadow alias fixture did not join the resident staging buffer");
+    Require(afterWrite.joined == afterJoin.joined, "a pass shadow accepted an alias store collected between joining and publication");
+    std::cout << "pass shadow late alias write checked\n";
+}
+#endif
 
 void inPassSampleDumpTests(Recorder& recorder, const Context& context, const CoverPass& cover, std::uint64_t* words, std::uint64_t address, VkDeviceAddress target) {
     const auto samples = [&](std::uint64_t word) { return word & ~SampleReady; };

@@ -8025,6 +8025,7 @@ struct PassShadow {
     std::uint64_t importSerial = 0;
     std::uint64_t note = 0;
     std::uint64_t generation = 0;
+    std::uint64_t aliasGeneration = 0;
     GuestTopology topology;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> owed;
     std::weak_ptr<void> owedToken;
@@ -8122,8 +8123,10 @@ std::shared_ptr<PassShadow> currentPassShadow(const Context& context, const Reco
     const auto topology = guestTopology(begin, end);
     if (topology.listing != ViewListing::Listed || topology != shadow->topology || newestViewNote(recorder, topology.views) != shadow->note) return nullptr;
     if (shadow->importSerial == 0 || HostImportSerial(context, begin, bytes, false) != shadow->importSerial) return nullptr;
+    const auto acceptedGeneration = GuestMemory::TrackerGeneration();
     static_cast<void>(GuestMemory::CollectWrites(begin, bytes));
-    if (!GuestMemory::UnchangedSince(begin, bytes, shadow->generation) || !otherViewsUnchanged(topology, begin, end, shadow->generation)) return nullptr;
+    if (!GuestMemory::UnchangedSince(begin, bytes, shadow->generation) || !otherViewsUnchanged(topology, begin, end, shadow->aliasGeneration)) return nullptr;
+    shadow->aliasGeneration = acceptedGeneration;
     return shadow;
 }
 
@@ -8232,7 +8235,7 @@ bool GuestBufferMemory::joinPassShadows(Recorder& recorder, std::span<Region* co
     }
     for (std::size_t index = 0; index < copies.size(); ++index) {
         auto* region = copies[index];
-        region->carriedAliasGeneration = joined[index]->generation;
+        region->carriedAliasGeneration = joined[index]->aliasGeneration;
         region->passShadow = std::move(joined[index]);
         region->copiedBack = true;
         region->shadowCopy = nullptr;
@@ -8290,7 +8293,12 @@ void GuestBufferMemory::NotePassShadows(const Recorder& recorder, std::span<cons
         shadow->topology = guestTopology(region.begin, region.end);
         const bool published = shadow->topology.listing == ViewListing::Listed && !writesOtherView(shadow->topology.views, region.begin, region.end, writes) && !writesOtherView(shadow->topology.views, region.begin, region.end, reach);
         shadow->note = published ? newestViewNote(recorder, shadow->topology.views) : 0;
-        shadow->generation = shadow->generation == 0 ? GuestMemory::CollectWrites(region.begin, bytes) : GuestMemory::TrackerGeneration();
+        if (shadow->generation == 0) {
+            shadow->generation = GuestMemory::CollectWrites(region.begin, bytes);
+            shadow->aliasGeneration = region.carriedAliasGeneration.value_or(shadow->generation);
+        } else {
+            shadow->generation = GuestMemory::TrackerGeneration();
+        }
     }
 }
 
