@@ -1,8 +1,10 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/LibcxxMutexForwards.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -21,9 +23,21 @@ const LibcxxMutexForwards_nid_no_patch& Kernel(const char* function) {
     return *forwards;
 }
 
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
+
 PthreadMutex* CheckedMutex(PthreadMutex* self, const char* function) {
-    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0 ||
-        !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0)
+        throw std::invalid_argument(std::string(function) + ": invalid recursive mutex address");
+    bool writable = false;
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(self, sizeof(PthreadMutex));
+        writable = write.Open() && GuestWritable_nid_no_patch(self, sizeof(PthreadMutex));
+    }
+    if (!writable)
         throw std::invalid_argument(std::string(function) + ": invalid recursive mutex address");
     return self;
 }
