@@ -165,6 +165,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
 #ifdef __linux__
     bool connectPending = false;
     int connectsInHost = 0;
+    int connectFailure = 0;
 #endif
     std::uint32_t inode = 0;
     std::weak_ptr<Socket> peer;
@@ -2325,6 +2326,10 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
     }
 #endif
     std::unique_lock lock(socket->modeMutex);
+#ifdef __linux__
+    if (socket->type == 1 && socket->connectFailure) return Fail(socket->connectFailure);
+    const bool retried = socket->type == 1 && socket->connectStarted;
+#endif
     socket->options.reportedError = 0;
     socket->connectStarted = true;
 #ifdef __linux__
@@ -2347,11 +2352,15 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
 #endif
 #ifdef __linux__
         const int host = errno;
-        const int error = ConnectError();
+        int error = ConnectError();
         if (socket->type == 1) {
             std::lock_guard ended(socket->modeMutex);
             --socket->connectsInHost;
             socket->connectPending = host == EINPROGRESS || host == EALREADY || host == EINTR || socket->connectsInHost > 0 || HostConnecting(socket->value);
+            if (host == ECONNREFUSED || host == ECONNABORTED || host == ETIMEDOUT || host == ECONNRESET) {
+                socket->connectFailure = GuestSockets::GuestErrorFromHost(ECONNREFUSED);
+                if (retried) error = socket->connectFailure;
+            }
         }
         return Fail(error);
 #else
