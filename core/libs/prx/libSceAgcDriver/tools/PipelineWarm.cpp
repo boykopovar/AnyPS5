@@ -1,5 +1,6 @@
 #include "PipelineWarmPolicy.hpp"
 #include "PipelineRetranslate.hpp"
+#include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
@@ -43,6 +44,7 @@ void SetEnvironment(const char* name, const std::string& value, bool keepExistin
 }
 
 std::uint64_t AvailableBytes() {
+    if (const auto headroom = AgcDriver::HostCompileHeadroom()) return *headroom;
 #ifdef _WIN32
     MEMORYSTATUSEX status{};
     status.dwLength = sizeof(status);
