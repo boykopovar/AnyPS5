@@ -1084,19 +1084,17 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     std::sort(idle.begin(), idle.end());
     std::uint64_t projected = pinnedBytes;
     std::map<const void*, std::uint32_t> dropping;
-    std::size_t taken = 0;
+    std::set<DeviceImageKeys::Key> staged;
     for (const auto& [used, key] : idle) {
-        if (targetBytes != 0 ? projected <= targetBytes : taken >= wanted) break;
-        retiring.insert(key);
-        ++taken;
-        ++totals.evicted;
+        if (targetBytes != 0 ? projected <= targetBytes : staged.size() >= wanted) break;
+        staged.insert(key);
         const auto& owner = entries.at(key).resolution.owner;
         if (owner == nullptr) continue;
         const auto found = owners.find(owner.get());
         if (found != owners.end() && ++dropping[owner.get()] == found->second.references) projected -= std::min(projected, found->second.bytes);
     }
-    if (taken == 0) return false;
-    retireNow(recorder);
+    if (staged.empty()) return false;
+    commitEviction(staged, recorder);
     return true;
 }
 
@@ -1118,12 +1116,24 @@ bool TextureService::evictUnserved(Recorder& recorder, std::size_t wanted) {
     if (order.empty()) return false;
     std::sort(order.begin(), order.end());
     if (order.size() > wanted) order.resize(wanted);
-    for (const auto& [used, key] : order) {
-        retiring.insert(key);
-        ++totals.evicted;
-    }
-    retireNow(recorder);
+    std::set<DeviceImageKeys::Key> staged;
+    for (const auto& [used, key] : order) staged.insert(key);
+    commitEviction(staged, recorder);
     return true;
+}
+
+void TextureService::commitEviction(std::set<DeviceImageKeys::Key>& staged, Recorder& recorder) {
+    const std::vector selected(staged.begin(), staged.end());
+    retiring.merge(staged);
+    try {
+        retireNow(recorder);
+    } catch (...) {
+        for (const auto& key : selected) {
+            if (table.Find(key).has_value()) retiring.erase(key);
+        }
+        throw;
+    }
+    totals.evicted += selected.size();
 }
 
 void TextureService::retireNow(Recorder& recorder) {

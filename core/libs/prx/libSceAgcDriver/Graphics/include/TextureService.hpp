@@ -273,6 +273,7 @@ private:
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void checkRefusalMapping(Recorder& recorder);
+    void commitEviction(std::set<DeviceImageKeys::Key>& staged, Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
