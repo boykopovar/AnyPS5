@@ -12,7 +12,6 @@
 #include <bit>
 #include <mutex>
 #include <numeric>
-#include <unordered_set>
 #include <unordered_map>
 #include <vector>
 #include "SceTypes.hpp"
@@ -27,8 +26,8 @@ constexpr int SCE_ACM_ERROR_ALIGNMENT = static_cast<int>(0x8194000A);
 constexpr std::size_t ReverbDescriptorSize = 0x280;
 
 std::mutex g_mutex;
-std::unordered_set<AcmContextId> g_contexts;
-std::atomic<uint32_t> g_nextId{1};
+std::unordered_map<AcmContextId, std::uint64_t> g_contexts;
+std::atomic<AcmContextId> g_nextContext{1};
 
 struct ReverbEntry {
     const void* samples;
@@ -78,6 +77,18 @@ bool probeGuestWritable(void* address) {
 
 bool hasBatchRoom(const AcmBatchInfo& batch, std::size_t bytes) {
     return batch.offset <= batch.buffer_size && batch.buffer_size - batch.offset >= bytes;
+}
+
+int SubmitBatch(const AcmBatchInfo& info, std::uint64_t& completed, AcmBatchId* result) {
+    if (info.offset > info.buffer_size || !GuestReadable_nid_no_patch(info.buffer, info.offset)) {
+        return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    auto next = completed + 1;
+    if (static_cast<AcmBatchId>(next) == 0) ++next;
+    const auto id = static_cast<AcmBatchId>(next);
+    if (!storeGuest(result, id)) return SCE_ACM_ERROR_BAD_POINTER;
+    completed = next;
+    return 0;
 }
 
 template <std::size_t N>
@@ -517,48 +528,41 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput_2() {
 }
 
 int APS5_VABI sceAcmBatchStartBuffer(AcmContextId context, const void* batch_commands, size_t batch_size, AcmBatchError* batch_error, AcmBatchId* batch) {
-    (void)batch_commands;
-    (void)batch_size;
     if (!batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
-    if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_contexts.contains(context)) return SCE_ACM_ERROR_BAD_CONTEXT;
-    AcmBatchId id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    while (id == 0) id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    const bool copied = GuestCopyOut_nid_no_patch(batch, &id, sizeof(id));
-    if (!copied) return SCE_ACM_ERROR_BAD_POINTER;
-    return 0;
+    const auto state = g_contexts.find(context);
+    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
+    return SubmitBatch({const_cast<void*>(batch_commands), batch_size, batch_size}, state->second, batch);
 }
 
-int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t batch_info_count, const AcmBatchInfo* const batch_info[], AcmBatchError* batch_error, AcmBatchId* batch) {
-    (void)batch_info_count;
+int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const AcmBatchInfo* const batch_info[], AcmBatchError* batch_error, AcmBatchId* batch) {
     if (!batch_info || !batch || batch_error) return SCE_ACM_ERROR_BAD_POINTER;
-    if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_contexts.contains(context)) return SCE_ACM_ERROR_BAD_CONTEXT;
-    AcmBatchId id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    while (id == 0) id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    const bool copied = GuestCopyOut_nid_no_patch(batch, &id, sizeof(id));
-    if (!copied) return SCE_ACM_ERROR_BAD_POINTER;
-    return 0;
+    const auto state = g_contexts.find(context);
+    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (mode != 0) NotImplemented_nid_no_patch(__func__);
+    const AcmBatchInfo* address = nullptr;
+    AcmBatchInfo descriptor{};
+    if (!loadGuest(address, batch_info) || !address || !loadGuest(descriptor, address)) return SCE_ACM_ERROR_BAD_POINTER;
+    return SubmitBatch(descriptor, state->second, batch);
 }
 
 int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {
-    (void)batch;
     (void)timeout;
-    if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard<std::mutex> lock(g_mutex);
-    if (!g_contexts.contains(context)) return SCE_ACM_ERROR_BAD_CONTEXT;
+    const auto state = g_contexts.find(context);
+    if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
+    if (batch == 0 || batch > state->second) NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
     if (!context) return SCE_ACM_ERROR_BAD_POINTER;
-    AcmContextId id = g_nextId.fetch_add(1, std::memory_order_relaxed);
-    while (id == 0) id = g_nextId.fetch_add(1, std::memory_order_relaxed);
+    AcmContextId id = g_nextContext.fetch_add(1, std::memory_order_relaxed);
+    while (id == 0) id = g_nextContext.fetch_add(1, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> lock(g_mutex);
-        g_contexts.insert(id);
+        g_contexts.emplace(id, 0);
     }
     const bool copied = GuestCopyOut_nid_no_patch(context, &id, sizeof(id));
     if (!copied) {
