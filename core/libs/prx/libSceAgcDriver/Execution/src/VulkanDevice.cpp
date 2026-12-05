@@ -771,6 +771,7 @@ struct VulkanDevice::State {
     // the pool at teardown.
     Graphics::DeviceFunctions deviceFunctions;
     bool functionsReady = false;
+    Graphics::StorageImageFormatCache storageImageFormats;
     Graphics::Context context;
     bool contextReady = false;
     std::unique_ptr<Graphics::TextureDetiler> detiler;
@@ -5389,6 +5390,7 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.imageFormatList = state->imageFormatList;
     context.imageViewFormatReinterpretation = state->imageViewFormatReinterpretation;
     context.imageFormatProperties2 = state->InstanceFunction<PFN_vkGetPhysicalDeviceImageFormatProperties2>("vkGetPhysicalDeviceImageFormatProperties2");
+    context.storageImageFormats = &state->storageImageFormats;
     context.demoteToHelperInvocation = state->demoteToHelperInvocation;
     context.earlyFragmentSampleMaskTestBeforeSampleCounting = state->earlyFragmentSampleMaskTestBeforeSampleCounting;
     context.staticSampleMaskStopsShading = state->driverId != VK_DRIVER_ID_MOLTENVK;

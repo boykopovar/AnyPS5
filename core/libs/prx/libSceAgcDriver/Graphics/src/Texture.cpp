@@ -1786,7 +1786,7 @@ std::uint32_t Float16StorageComponents(VkFormat format) {
     }
 }
 
-bool StorageImageFitsWithUsage(const Context& context, const VkImageCreateInfo& image) {
+std::optional<VkImageFormatProperties> QueryStorageImageFormat(const Context& context, const VkImageCreateInfo& image) {
     VkImageFormatProperties properties{};
     VkResult result;
     if (context.imageFormatProperties2 != nullptr) {
@@ -1795,16 +1795,20 @@ bool StorageImageFitsWithUsage(const Context& context, const VkImageCreateInfo& 
         VkImageFormatProperties2 supported{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
         result = context.imageFormatProperties2(context.physical, &requested, &supported);
         properties = supported.imageFormatProperties;
-    } else if (context.imageFormatProperties != nullptr) {
-        result = context.imageFormatProperties(context.physical, image.format, image.imageType, image.tiling, image.usage, image.flags, &properties);
     } else {
-        return true;
+        result = context.imageFormatProperties(context.physical, image.format, image.imageType, image.tiling, image.usage, image.flags, &properties);
     }
-    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) return false;
+    if (result == VK_ERROR_FORMAT_NOT_SUPPORTED) return std::nullopt;
     Check(result, "query storage image format properties");
-    return properties.maxExtent.width >= image.extent.width && properties.maxExtent.height >= image.extent.height &&
-        properties.maxExtent.depth >= image.extent.depth && properties.maxMipLevels >= image.mipLevels &&
-        properties.maxArrayLayers >= image.arrayLayers && (properties.sampleCounts & image.samples) != 0;
+    return properties;
+}
+
+bool StorageImageFitsWithUsage(const Context& context, const VkImageCreateInfo& image) {
+    if (context.imageFormatProperties2 == nullptr && context.imageFormatProperties == nullptr) return true;
+    const auto properties = context.storageImageFormats != nullptr ? context.storageImageFormats->Properties(context, image) : QueryStorageImageFormat(context, image);
+    return properties && properties->maxExtent.width >= image.extent.width && properties->maxExtent.height >= image.extent.height &&
+        properties->maxExtent.depth >= image.extent.depth && properties->maxMipLevels >= image.mipLevels &&
+        properties->maxArrayLayers >= image.arrayLayers && (properties->sampleCounts & image.samples) != 0;
 }
 
 bool Float16TransfersKeepBits(const Context& context, VkFormat format, bool colorAttachment) {
@@ -1947,26 +1951,67 @@ VkImageCreateFlags StorageImageFlags(const GuestTextureResource& descriptor) {
     return (descriptor.dimension == TextureDimension::kCube ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0u) | (descriptor.dimension == TextureDimension::k3D ? VK_IMAGE_CREATE_2D_ARRAY_COMPATIBLE_BIT : 0u) | VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 }
 
-VkImageUsageFlags StorageImageUsage(const Context& context, VkFormat format, TextureDimension dimension) {
+bool QueryColorAttachmentSupport(const Context& context, VkFormat format) {
     VkFormatProperties properties{};
     context.formatProperties(context.physical, format, &properties);
+    return (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
+}
+
+VkImageUsageFlags StorageImageUsage(const Context& context, VkFormat format, TextureDimension dimension) {
     VkImageUsageFlags usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
-    if ((dimension == TextureDimension::k2D || dimension == TextureDimension::k3D || dimension == TextureDimension::k2DArray) && (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    if (dimension == TextureDimension::k2D || dimension == TextureDimension::k3D || dimension == TextureDimension::k2DArray) {
+        const bool attachable = context.storageImageFormats != nullptr ? context.storageImageFormats->ColorAttachment(context, format) : QueryColorAttachmentSupport(context, format);
+        if (attachable) usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    }
     return usage;
 }
 
 bool StorageImageFitsWithUsage(const Context& context, VkFormat format, const GuestTextureResource& descriptor, VkImageUsageFlags usage) {
-    if (context.imageFormatProperties == nullptr) return false;
+    if (context.imageFormatProperties2 == nullptr && context.imageFormatProperties == nullptr) return false;
     const auto geometry = DescribeSurface(descriptor);
-    VkImageFormatProperties properties{};
-    const auto result = context.imageFormatProperties(context.physical, format, ImageTypeFor(descriptor.dimension), VK_IMAGE_TILING_OPTIMAL, usage, StorageImageFlags(descriptor), &properties);
-    return result == VK_SUCCESS && properties.maxExtent.width >= descriptor.width && properties.maxExtent.height >= descriptor.height && properties.maxExtent.depth >= geometry.imageDepth && properties.maxMipLevels >= descriptor.mipCount && properties.maxArrayLayers >= geometry.imageLayers;
+    VkImageCreateInfo image{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    image.flags = StorageImageFlags(descriptor);
+    image.imageType = ImageTypeFor(descriptor.dimension);
+    image.format = format;
+    image.extent = {descriptor.width, descriptor.height, geometry.imageDepth};
+    image.mipLevels = descriptor.mipCount;
+    image.arrayLayers = geometry.imageLayers;
+    image.samples = VK_SAMPLE_COUNT_1_BIT;
+    image.tiling = VK_IMAGE_TILING_OPTIMAL;
+    image.usage = usage;
+    return StorageImageFitsWithUsage(context, image);
 }
 
 bool StorageImageFits(const Context& context, VkFormat format, const GuestTextureResource& descriptor) {
     return StorageImageFitsWithUsage(context, format, descriptor, StorageImageUsage(context, format, descriptor.dimension));
 }
 
+}
+
+bool StorageImageFormatCache::ColorAttachment(const Context& context, VkFormat format) {
+    const auto key = std::tuple{reinterpret_cast<std::uintptr_t>(context.physical), reinterpret_cast<std::uintptr_t>(context.formatProperties), format};
+    std::lock_guard lock(mutex);
+    if (const auto found = colorAttachments.find(key); found != colorAttachments.end()) return found->second;
+    const bool attachable = QueryColorAttachmentSupport(context, format);
+    colorAttachments.emplace(key, attachable);
+    return attachable;
+}
+
+std::optional<VkImageFormatProperties> StorageImageFormatCache::Properties(const Context& context, const VkImageCreateInfo& image) {
+    const auto* chain = static_cast<const VkBaseInStructure*>(image.pNext);
+    if (chain != nullptr && (chain->sType != VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO || chain->pNext != nullptr)) {
+        return QueryStorageImageFormat(context, image);
+    }
+    const auto query = context.imageFormatProperties2 != nullptr ? reinterpret_cast<std::uintptr_t>(context.imageFormatProperties2) : reinterpret_cast<std::uintptr_t>(context.imageFormatProperties);
+    Key key{reinterpret_cast<std::uintptr_t>(context.physical), query, image.format, image.imageType, image.tiling, image.usage, image.flags, {}};
+    if (const auto* list = static_cast<const VkImageFormatListCreateInfo*>(image.pNext); list != nullptr && list->viewFormatCount != 0) {
+        key.viewFormats.assign(list->pViewFormats, list->pViewFormats + list->viewFormatCount);
+    }
+    std::lock_guard lock(mutex);
+    if (const auto found = formats.find(key); found != formats.end()) return found->second;
+    const auto properties = QueryStorageImageFormat(context, image);
+    formats.emplace(std::move(key), properties);
+    return properties;
 }
 
 bool StorageFormatAvailable(const Context& context, std::uint32_t guestFormat) {
@@ -2235,10 +2280,12 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
                 const auto reason = "storage image format " + std::to_string(storageFormat) + " with usage " + std::to_string(imageInfo.usage);
                 NotImplemented_nid_no_patch(reason.c_str());
             };
-            if (fallback == VK_FORMAT_UNDEFINED || !context.imageFormatList || !context.imageViewFormatReinterpretation) reportUnsupported();
+            if (fallback == VK_FORMAT_UNDEFINED || !context.imageViewFormatReinterpretation) reportUnsupported();
             imageInfo.format = fallback;
-            addStorageViewFormat(fallback);
-            restrictViews();
+            if (context.imageFormatList) {
+                addStorageViewFormat(fallback);
+                restrictViews();
+            }
             if (!StorageImageFitsWithUsage(context, imageInfo)) reportUnsupported();
             imageFormat = fallback;
         }

@@ -82,6 +82,7 @@ struct Filter {
     VkPhysicalDevice real = VK_NULL_HANDLE;
     PFN_vkGetPhysicalDeviceFormatProperties format = nullptr;
     PFN_vkGetPhysicalDeviceImageFormatProperties image = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 image2 = nullptr;
     VkFormat hiddenA = VK_FORMAT_UNDEFINED;
     VkFormat hiddenB = VK_FORMAT_UNDEFINED;
     bool refuseAliasImages = false;
@@ -94,9 +95,18 @@ void VKAPI_CALL FilteredFormat(VkPhysicalDevice, VkFormat format, VkFormatProper
     if (format == filter.hiddenA || format == filter.hiddenB) *properties = {};
 }
 
+bool RefuseImageFormat(VkFormat format) {
+    return filter.refuseAliasImages && (format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16_SFLOAT);
+}
+
 VkResult VKAPI_CALL ForwardImageFormat(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
-    if (filter.refuseAliasImages && (format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16_SFLOAT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (RefuseImageFormat(format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     return filter.image(filter.real, format, type, tiling, usage, flags, properties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormat2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
+    if (RefuseImageFormat(requested->format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    return filter.image2(filter.real, requested, properties);
 }
 
 class GuestBlock {
@@ -472,6 +482,7 @@ void RequireAliasImageQueryFallback(AgcDriver::VulkanDevice& device, const Conte
     constexpr std::uint32_t size = 256;
     Context context = base;
     context.imageFormatProperties = ForwardImageFormat;
+    context.imageFormatProperties2 = ForwardImageFormat2;
     filter.refuseAliasImages = true;
     GuestBlock block;
     const auto address = Address(block.Plane(0));
@@ -1104,10 +1115,13 @@ void RunMode(AgcDriver::VulkanDevice& device, const Context& base, const Shaders
     context.physical = reinterpret_cast<VkPhysicalDevice>(static_cast<std::uintptr_t>(hiddenA ^ hiddenB ^ 0x44u));
     context.formatProperties = FilteredFormat;
     context.imageFormatProperties = ForwardImageFormat;
+    context.imageFormatProperties2 = ForwardImageFormat2;
+    context.storageImageFormats = nullptr;
     context.memoryProperties2 = nullptr;
     filter.real = base.physical;
     filter.format = base.formatProperties;
     filter.image = base.imageFormatProperties;
+    filter.image2 = base.imageFormatProperties2;
     filter.hiddenA = hiddenA;
     filter.hiddenB = hiddenB;
     const auto host = HostDepthFormat(context, VK_FORMAT_D16_UNORM_S8_UINT);

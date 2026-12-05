@@ -79,6 +79,7 @@ struct FormatFilter {
     VkPhysicalDevice real = VK_NULL_HANDLE;
     PFN_vkGetPhysicalDeviceFormatProperties format = nullptr;
     PFN_vkGetPhysicalDeviceImageFormatProperties image = nullptr;
+    PFN_vkGetPhysicalDeviceImageFormatProperties2 image2 = nullptr;
     VkFormat hiddenA = VK_FORMAT_UNDEFINED;
     VkFormat hiddenB = VK_FORMAT_UNDEFINED;
     bool refuseAliasImages = false;
@@ -93,11 +94,20 @@ VKAPI_ATTR void VKAPI_CALL FilteredFormat(VkPhysicalDevice, VkFormat format, VkF
     if (format == formatFilter.hiddenA || format == formatFilter.hiddenB) *properties = {};
 }
 
+bool RefuseImageFormat(VkFormat format, VkImageUsageFlags usage, VkImageCreateFlags flags) {
+    if (formatFilter.refuseAliasImages && (format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16_SFLOAT)) return true;
+    if (formatFilter.rejectCubeColorAttachment && (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0u && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) return true;
+    return formatFilter.requireR16UintStorageOnly && format == VK_FORMAT_R16_UINT && usage != VK_IMAGE_USAGE_STORAGE_BIT;
+}
+
 VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormat(VkPhysicalDevice, VkFormat format, VkImageType type, VkImageTiling tiling, VkImageUsageFlags usage, VkImageCreateFlags flags, VkImageFormatProperties* properties) {
-    if (formatFilter.refuseAliasImages && (format == VK_FORMAT_R16_SNORM || format == VK_FORMAT_R16_SINT || format == VK_FORMAT_R16_SFLOAT)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (formatFilter.rejectCubeColorAttachment && (flags & VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT) != 0u && (usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0u) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (formatFilter.requireR16UintStorageOnly && format == VK_FORMAT_R16_UINT && usage != VK_IMAGE_USAGE_STORAGE_BIT) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (RefuseImageFormat(format, usage, flags)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     return formatFilter.image(formatFilter.real, format, type, tiling, usage, flags, properties);
+}
+
+VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormat2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
+    if (RefuseImageFormat(requested->format, requested->usage, requested->flags)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    return formatFilter.image2(formatFilter.real, requested, properties);
 }
 
 alignas(256) constexpr std::array<std::uint32_t, 14> ScaleDepthCode{
@@ -553,11 +563,13 @@ AgcDriver::Graphics::Context ForcedContext(AgcDriver::VulkanDevice& device, VkFo
     serial += 0x1000u;
     context.formatProperties = FilteredFormat;
     context.imageFormatProperties = ForwardImageFormat;
+    context.imageFormatProperties2 = ForwardImageFormat2;
     context.memoryProperties2 = nullptr;
     context.imageFormatList = imageFormatList;
     formatFilter.real = base.physical;
     formatFilter.format = base.formatProperties;
     formatFilter.image = base.imageFormatProperties;
+    formatFilter.image2 = base.imageFormatProperties2;
     formatFilter.hiddenA = hiddenA;
     formatFilter.hiddenB = hiddenB;
     formatFilter.refuseAliasImages = refuseAliasImages;
