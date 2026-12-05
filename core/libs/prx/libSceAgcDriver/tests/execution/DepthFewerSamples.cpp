@@ -386,6 +386,39 @@ void CoverFollowsAnchoredStencil(std::uint32_t locations, const std::string& wha
     for (std::uint32_t sample = 0; sample < 2; ++sample) Require(CopiedStencil(sample, what) == before[sample], what + ": stored stencil sample " + std::to_string(sample) + " changed under the color draws that only test it");
 }
 
+void ReusedTwinFollowsEachSource(std::uint32_t locations, const std::string& what) {
+    constexpr std::array<std::uint8_t, 2> stencils{CoverStencil, 0x3c};
+    constexpr std::array<ConstantProgram, 2> programs{White, HalfRed};
+    constexpr std::array<std::uint32_t, 2> masks{0x3u, 0xcu};
+    const AnchorTarget target{PlainColor, Rgba8Blended, FourFragments, nullptr, nullptr, "a four-sample color target"};
+    const auto registers = TargetRegisters(target);
+    std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+    std::vector<std::uint32_t> commands;
+    AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .pixel = ConstantCode[Black].data(), .extra = registers});
+    for (std::size_t draw = 0; draw < stencils.size(); ++draw) {
+        AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = stencils[draw] | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations});
+        auto cover = registers;
+        cover.insert(cover.end(), {{0x30e, masks[draw] | (masks[draw] << 16u)}, {0x30f, masks[draw] | (masks[draw] << 16u)}});
+        AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = StencilEnable | Equal, .stencilRefMask = stencils[draw] | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[programs[draw]].data(), .extra = cover});
+    }
+    auto resolve = registers;
+    const auto destination = reinterpret_cast<std::uintptr_t>(Resolved);
+    resolve.insert(resolve.end(), {{0x202, 0xcc0030u}, {0x327, static_cast<std::uint32_t>(destination >> 8u)}, {0x391, static_cast<std::uint32_t>(destination >> 40u)}, {0x32a, 0u}, {0x32b, Rgba8Blended}, {0x32c, 0u}, {0x3b1, ((Width - 1u) << 14u) | (Height - 1u)}, {0x3b9, RenderTargetTiling}});
+    AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .targetMask = 0xff, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .extra = resolve});
+    std::fill(Resolved, Resolved + ColorBlockBytes, std::byte{Untouched});
+    Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+    Require(sceAgcDriverSubmitDcb(&packet) == 0, what + ": the base fill, two stencil fills each followed by a stencil-tested color draw, and the CB resolve were not submitted");
+    AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(destination, ColorBlockBytes);
+    for (std::size_t index = 0; index < Width * Height; ++index) {
+        const auto texel = ResolvedTexel(index);
+        for (std::uint32_t channel = 0; channel < 4; ++channel) {
+            const auto expected = (2.0f * Unorm(Constants[programs[0]][channel]) + 2.0f * Unorm(Constants[programs[1]][channel])) / 4.0f;
+            Require(std::fabs(texel[channel] - expected) <= 2.0f, what + ": the resolve holds " + std::to_string(texel[channel]) + " in channel " + std::to_string(channel) + " of texel " + std::to_string(index) + ", expected " + std::to_string(expected) + " from samples 0 and 1 drawn after the stencil fill of " + std::to_string(stencils[0]) + " and samples 2 and 3 drawn after the stencil fill of " + std::to_string(stencils[1]) + ", each draw testing equal to the fill before it");
+        }
+    }
+}
+
 constexpr std::uint8_t PriorStencil = 0x93;
 constexpr float WritingShift = -4.0f;
 
@@ -652,6 +685,7 @@ int main(int argc, char** argv) {
         CoverFollowsAnchoredStencil(0x622ae6aeu, "the standard four-sample locations");
         CoverFollowsAnchoredStencil(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
         CoverFollowsAnchoredStencil(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317), whose samples 2 and 3 are assumed to take the lower stored sample of a tie");
+        ReusedTwinFollowsEachSource(0x622ae6aeu, "two color draws in one submission reusing one expanded depth target after different stencil fills");
         MemoryWritingPixelShaderRefusedThenShutdown();
         std::puts("a two-sample stencil target under a four-sample rasterizer kept the coverage of the first two samples for draws that write no color, gave color-writing draws each coverage sample's nearest stored sample, and refused a pixel shader that stores to memory");
         return 0;
