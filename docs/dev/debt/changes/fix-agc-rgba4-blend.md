@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Blending into DCC-compressed 4_4_4_4 color targets](../../../core/libs/prx/libSceAgcDriver/Graphics/src/StagedMerge.cpp) (libSceAgcDriver) runs in an R32G32B32A32_SFLOAT proxy, unpacked from and packed back to the whole R16_UINT surface around each pass. Only MIN, MAX and replacement on the written channels go this way, as they keep the 4-bit result under overlap. NaN under MIN or MAX follows the host. The storage cache weighs a texture before its proxy exists. Throwing: other operations, no such proxy format, multisampled, mipmapped, array or volume targets, another slot or a shader store on the same memory, a reversed swap with different color and alpha equations, BLEND_CLAMP off, mixed DCC keys, alpha-to-coverage, a logic operation, and MIN or MAX with factors other than ONE, which AMD applies ([PAL](https://github.com/GPUOpen-Drivers/pal/blob/c5e800072a32f68b6ccc4422936d96167c6e0728/src/core/hw/gfxip/gfx9/gfx9ColorBlendState.cpp#L323-L336)).

@@ -2,6 +2,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/shaders/BlendProxyPack_spv.h"
+#include "prx/libSceAgcDriver/Graphics/shaders/BlendProxyUnpack_spv.h"
 #include "prx/libSceAgcDriver/Graphics/shaders/PackedMerge_spv.h"
 #include <array>
 #include <limits>
@@ -15,6 +17,9 @@ namespace {
 constexpr VkAccessFlags anyWrite = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT;
 constexpr VkAccessFlags anyAccess = anyWrite | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT;
 constexpr std::uint32_t setsPerPool = 64;
+constexpr std::size_t MergeKind = 0;
+constexpr std::size_t UnpackKind = 1;
+constexpr std::size_t PackKind = 2;
 
 struct MergePush {
     std::uint32_t origin[2];
@@ -100,9 +105,32 @@ public:
     }
 
     void Merge(VkCommandBuffer commands, StagedTemporary& temporary, VkImageView target, std::uint32_t mask, std::uint32_t samples, VkRect2D area) {
-        const auto pipeline = mergePipeline();
+        const auto x = static_cast<std::uint32_t>(area.offset.x);
+        const auto y = static_cast<std::uint32_t>(area.offset.y);
+        dispatch(commands, MergeKind, temporary.View(), target, {{x, y}, {x + area.extent.width, y + area.extent.height}, mask, samples}, area.extent);
+    }
+
+    void Dispatch(VkCommandBuffer commands, std::size_t kind, VkDescriptorSet set, std::uint8_t mapping, VkExtent2D extent) {
+        const MergePush push{{0u, 0u}, {extent.width, extent.height}, mapping, 1u};
+        record(commands, pipelineFor(kind), set, push, extent);
+    }
+
+    void Prepare(std::size_t kind) {
+        pipelineFor(kind);
+    }
+
+    VkDescriptorSetLayout SetLayout() {
+        if (pipelineLayout == VK_NULL_HANDLE) createLayout();
+        return setLayout;
+    }
+
+    Context context;
+
+private:
+    void dispatch(VkCommandBuffer commands, std::size_t kind, VkImageView first, VkImageView second, const MergePush& push, VkExtent2D extent) {
+        const auto pipeline = pipelineFor(kind);
         const auto set = allocate();
-        const std::array<VkDescriptorImageInfo, 2> images{{{VK_NULL_HANDLE, temporary.View(), VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, target, VK_IMAGE_LAYOUT_GENERAL}}};
+        const std::array<VkDescriptorImageInfo, 2> images{{{VK_NULL_HANDLE, first, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, second, VK_IMAGE_LAYOUT_GENERAL}}};
         std::array<VkWriteDescriptorSet, 2> writes{};
         for (std::uint32_t binding = 0; binding < 2; ++binding) {
             writes[binding] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -113,20 +141,38 @@ public:
             writes[binding].pImageInfo = &images[binding];
         }
         context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, 2, writes.data(), 0, nullptr);
-        const auto x = static_cast<std::uint32_t>(area.offset.x);
-        const auto y = static_cast<std::uint32_t>(area.offset.y);
-        const MergePush push{{x, y}, {x + area.extent.width, y + area.extent.height}, mask, samples};
+        record(commands, pipeline, set, push, extent);
+    }
+
+    void record(VkCommandBuffer commands, VkPipeline pipeline, VkDescriptorSet set, const MergePush& push, VkExtent2D extent) {
         context.BindComputePipeline(commands, pipeline);
         context.Resolved(&DeviceFunctions::cmdBindDescriptorSets, "vkCmdBindDescriptorSets")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout, 0, 1, &set, 0, nullptr);
         context.Resolved(&DeviceFunctions::cmdPushConstants, "vkCmdPushConstants")(commands, pipelineLayout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(push), &push);
-        context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (area.extent.width + 7u) / 8u, (area.extent.height + 7u) / 8u, 1);
+        context.Resolved(&DeviceFunctions::cmdDispatch, "vkCmdDispatch")(commands, (extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1);
     }
 
-    Context context;
+    VkPipeline pipelineFor(std::size_t kind) {
+        if (pipelines[kind] != VK_NULL_HANDLE) return pipelines[kind];
+        if (pipelineLayout == VK_NULL_HANDLE) createLayout();
+        const std::array<std::pair<const std::uint32_t*, std::size_t>, 3> modules{{{PACKED_MERGE_SPV, sizeof(PACKED_MERGE_SPV)}, {BLEND_PROXY_UNPACK_SPV, sizeof(BLEND_PROXY_UNPACK_SPV)}, {BLEND_PROXY_PACK_SPV, sizeof(BLEND_PROXY_PACK_SPV)}}};
+        const auto shader = CreateShaderModule(context, modules[kind].first, modules[kind].second, kind == MergeKind ? "vkCreateShaderModule staged merge" : "vkCreateShaderModule blend proxy");
+        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+        info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+        info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
+        info.stage.module = shader;
+        info.stage.pName = "main";
+        info.layout = pipelineLayout;
+        VkResult created;
+        {
+            auto pipelineCacheLock = context.LockPipelineCacheForUse();
+            created = context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &info, nullptr, &pipelines[kind]);
+        }
+        context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, shader, nullptr);
+        Check(created, kind == MergeKind ? "vkCreateComputePipelines staged merge" : "vkCreateComputePipelines blend proxy");
+        return pipelines[kind];
+    }
 
-private:
-    VkPipeline mergePipeline() {
-        if (pipeline != VK_NULL_HANDLE) return pipeline;
+    void createLayout() {
         std::array<VkDescriptorSetLayoutBinding, 2> bindings{{{0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}};
         VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
         setInfo.bindingCount = 2;
@@ -139,21 +185,6 @@ private:
         layoutInfo.pushConstantRangeCount = 1;
         layoutInfo.pPushConstantRanges = &range;
         Check(context.Function<PFN_vkCreatePipelineLayout>("vkCreatePipelineLayout")(context.device, &layoutInfo, nullptr, &pipelineLayout), "vkCreatePipelineLayout staged merge");
-        const auto shader = CreateShaderModule(context, PACKED_MERGE_SPV, sizeof(PACKED_MERGE_SPV), "vkCreateShaderModule staged merge");
-        VkComputePipelineCreateInfo info{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
-        info.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
-        info.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT;
-        info.stage.module = shader;
-        info.stage.pName = "main";
-        info.layout = pipelineLayout;
-        VkResult created;
-        {
-            auto pipelineCacheLock = context.LockPipelineCacheForUse();
-            created = context.Function<PFN_vkCreateComputePipelines>("vkCreateComputePipelines")(context.device, context.pipelineCache, 1, &info, nullptr, &pipeline);
-        }
-        context.Function<PFN_vkDestroyShaderModule>("vkDestroyShaderModule")(context.device, shader, nullptr);
-        Check(created, "vkCreateComputePipelines staged merge");
-        return pipeline;
     }
 
     VkDescriptorSet allocate() {
@@ -197,7 +228,9 @@ private:
 
     void release() noexcept {
         temporaries.clear();
-        if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
+        for (const auto pipeline : pipelines) {
+            if (pipeline) context.Function<PFN_vkDestroyPipeline>("vkDestroyPipeline")(context.device, pipeline, nullptr);
+        }
         for (const auto pool : pools) context.Function<PFN_vkDestroyDescriptorPool>("vkDestroyDescriptorPool")(context.device, pool, nullptr);
         if (pipelineLayout) context.Function<PFN_vkDestroyPipelineLayout>("vkDestroyPipelineLayout")(context.device, pipelineLayout, nullptr);
         if (setLayout) context.Function<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(context.device, setLayout, nullptr);
@@ -206,12 +239,25 @@ private:
     std::vector<std::shared_ptr<Temporary>> temporaries;
     VkDescriptorSetLayout setLayout = VK_NULL_HANDLE;
     VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
-    VkPipeline pipeline = VK_NULL_HANDLE;
+    std::array<VkPipeline, 3> pipelines{};
     std::vector<VkDescriptorPool> pools;
     std::vector<std::uint64_t> serials;
     std::size_t current = 0;
     std::uint32_t used = 0;
 };
+
+VkImageMemoryBarrier proxyLayout(VkImage image, VkAccessFlags source, VkAccessFlags destination, VkImageLayout from, VkImageLayout to) {
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask = source;
+    barrier.dstAccessMask = destination;
+    barrier.oldLayout = from;
+    barrier.newLayout = to;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.image = image;
+    barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    return barrier;
+}
 
 std::mutex& mergesMutex() {
     static std::mutex mutex;
@@ -266,6 +312,73 @@ void RecordStagedMerge(const Context& context, VkCommandBuffer commands, StagedT
     }
     RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, anyAccess);
     if (Recorder::Active() != nullptr) Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
+}
+
+VkDescriptorPool CreateBlendProxyPool(const Context& context) {
+    const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, BlendProxyMappings * 4u};
+    VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    info.maxSets = BlendProxyMappings * 2u;
+    info.poolSizeCount = 1;
+    info.pPoolSizes = &size;
+    VkDescriptorPool pool = VK_NULL_HANDLE;
+    Check(context.Function<PFN_vkCreateDescriptorPool>("vkCreateDescriptorPool")(context.device, &info, nullptr, &pool), "vkCreateDescriptorPool blend proxy");
+    return pool;
+}
+
+BlendProxySets AllocateBlendProxySets(const Context& context, VkDescriptorPool pool, VkImageView packed, VkImageView proxy) {
+    VkDescriptorSetLayout layout = VK_NULL_HANDLE;
+    {
+        std::lock_guard lock(mergesMutex());
+        layout = mergesFor(context).SetLayout();
+    }
+    const std::array<VkDescriptorSetLayout, 2> layouts{layout, layout};
+    VkDescriptorSetAllocateInfo allocation{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocation.descriptorPool = pool;
+    allocation.descriptorSetCount = 2;
+    allocation.pSetLayouts = layouts.data();
+    std::array<VkDescriptorSet, 2> sets{};
+    Check(context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocation, sets.data()), "vkAllocateDescriptorSets blend proxy");
+    const std::array<VkDescriptorImageInfo, 2> images{{{VK_NULL_HANDLE, packed, VK_IMAGE_LAYOUT_GENERAL}, {VK_NULL_HANDLE, proxy, VK_IMAGE_LAYOUT_GENERAL}}};
+    std::array<VkWriteDescriptorSet, 4> writes{};
+    for (std::uint32_t index = 0; index < 4; ++index) {
+        const auto set = index / 2u;
+        const auto binding = index % 2u;
+        writes[index] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        writes[index].dstSet = sets[set];
+        writes[index].dstBinding = binding;
+        writes[index].descriptorCount = 1;
+        writes[index].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+        writes[index].pImageInfo = &images[set == 0u ? binding : 1u - binding];
+    }
+    context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, 4, writes.data(), 0, nullptr);
+    return {sets[0], sets[1]};
+}
+
+void RecordBlendProxyUnpack(const Context& context, VkCommandBuffer commands, const BlendProxySets& sets, VkImage proxyImage, VkExtent2D extent, std::uint8_t mapping, VkImageLayout attachmentLayout) {
+    const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+    const VkMemoryBarrier written{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, anyWrite, VK_ACCESS_SHADER_READ_BIT};
+    const auto discard = proxyLayout(proxyImage, 0, VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &written, 0, nullptr, 1, &discard);
+    {
+        std::lock_guard lock(mergesMutex());
+        auto& merges = mergesFor(context);
+        merges.Prepare(PackKind);
+        merges.Dispatch(commands, UnpackKind, sets.unpack, mapping, extent);
+    }
+    const auto attach = proxyLayout(proxyImage, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, attachmentLayout);
+    barrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, 0, 0, nullptr, 0, nullptr, 1, &attach);
+}
+
+void RecordBlendProxyPack(const Context& context, VkCommandBuffer commands, const BlendProxySets& sets, VkImage proxyImage, VkExtent2D extent, std::uint8_t mapping, VkImageLayout attachmentLayout) {
+    const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+    const VkMemoryBarrier pending{VK_STRUCTURE_TYPE_MEMORY_BARRIER, nullptr, anyWrite, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT};
+    const auto detach = proxyLayout(proxyImage, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, attachmentLayout, VK_IMAGE_LAYOUT_GENERAL);
+    barrier(commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &pending, 0, nullptr, 1, &detach);
+    {
+        std::lock_guard lock(mergesMutex());
+        mergesFor(context).Dispatch(commands, PackKind, sets.pack, mapping, extent);
+    }
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_SHADER_WRITE_BIT, anyAccess);
 }
 
 void ClearStagedMerges(VkDevice device) {

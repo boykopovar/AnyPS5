@@ -479,7 +479,7 @@ std::array<std::byte, 16> clearTexel(const ColorTarget& color, DccKeys keys) {
         Require(elementBytes <= sizeof(color.clearWords), "the DCC register clear of a texel over 64 bits is not modeled");
         std::memcpy(texel.data(), color.clearWords.data(), elementBytes);
     } else {
-        Require(FillDccClear(color.format, keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
+        Require(FillDccClear(ColorTargetDccClearFormat(color), keys, color.dccAlphaOnMsb, std::span(texel.data(), elementBytes)), "the target's format has no encoding of its DCC clear code");
     }
     return texel;
 }
@@ -526,14 +526,44 @@ void storeSingleTexels(const Context& context, const ColorTarget& color) {
     MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
 }
 
+bool clearNeedsTargetLayout(const ColorTarget& color, DccKeys keys) {
+    return ColorTargetDccClearFormat(color) != color.format && (keys == DccKeys::Clear0001 || keys == DccKeys::Clear1110);
+}
+
+void expandBlendDccKeys(const Context& context, const ColorTarget& color) {
+    Require(color.mipCount == 1 && color.chainDccAddress == 0, "a blend into a mipmapped DCC-compressed 4_4_4_4 unorm color target is not implemented");
+    if (auto* recorder = Recorder::Active(); recorder != nullptr && GuestMemory::GpuMutex().HeldByThisThread()) {
+        const auto keyBytes = static_cast<std::size_t>(colorKeyCount(color, color.bytes));
+        if (keyBytes != 0 && KnownPendingDccKeys(color.dccAddress, color.bytes) != DccKeys::Uncompressed && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
+            Recorder::CountSync(2);
+            recorder->SyncThrough(color.dccAddress, keyBytes);
+        }
+    }
+    const auto keys = CurrentDccKeys(color.dccAddress, color.bytes);
+    if (keys == DccKeys::Uncompressed) return;
+    if (keys == DccKeys::ClearSingle) return storeSingleTexels(context, color);
+    Require(IsDccClear(keys), std::string("a blend into a DCC-compressed 4_4_4_4 unorm color target over DCC keys that are ") + DccKeysName(keys) + " is not implemented");
+    storeClearTexels(context, color, clearTexel(color, keys));
+}
+
 void materializeRegisterClear(const Context& context, const ColorTarget& color, StorageTexture& resident) {
     if (color.dccAddress == 0 || resident.Descriptor().dccAddress != color.dccAddress) return;
-    if (ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof()) != DccKeys::ClearRegister) return;
+    const auto provedKeys = ProvedCurrentDccKeys(color.dccAddress, color.bytes, resident.TargetKeyProof());
+    const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
+    if (clearNeedsTargetLayout(color, provedKeys)) {
+        if (auto* recorder = Recorder::Active(); keyBytes != 0 && recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
+            Recorder::CountSync(2);
+            recorder->SyncThrough(color.dccAddress, keyBytes);
+        }
+        storeClearTexels(context, color, clearTexel(color, DccKeys::ClearRegister));
+        resident.Refresh();
+        return;
+    }
+    if (provedKeys != DccKeys::ClearRegister) return;
     const auto texel = clearTexel(color, DccKeys::ClearRegister);
     const char* refusal = nullptr;
     const bool pendingKeysKnown = KnownPendingDccKeys(color.dccAddress, color.bytes) == DccKeys::ClearRegister;
     bool cleared = clearToTexel(resident, texel, color.elementBytes, refusal, pendingKeysKnown);
-    const auto keyBytes = static_cast<std::size_t>(color.bytes / 256);
     if (!cleared && keyBytes != 0) {
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(color.dccAddress, keyBytes)) {
             Recorder::CountSync(2);
@@ -2947,7 +2977,7 @@ struct BorrowedDraw {
     std::span<const std::shared_ptr<StorageTexture>> targets;
     std::span<const std::pair<std::uint32_t, std::uint32_t>> targetSlices;
     std::vector<std::shared_ptr<void>> multisampleTargets;
-    std::vector<std::shared_ptr<StorageTexture>> proxies;
+    std::vector<std::pair<std::shared_ptr<StorageTexture>, std::uint8_t>> proxies;
     std::vector<VkImage> multisampleImages;
     std::vector<StagedWrite> staged;
     const IndirectRecord* indirect = nullptr;
@@ -3363,8 +3393,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     if (continued) {
         record.pipeline->Continue(rec, state, record.masked);
     } else {
-        for (const auto& proxy : record.proxies) {
-            proxy->RecordAttachmentProxyLoad(cb, VK_IMAGE_LAYOUT_GENERAL);
+        for (const auto& [proxy, blendMapping] : record.proxies) {
+            proxy->RecordAttachmentProxyLoad(cb, VK_IMAGE_LAYOUT_GENERAL, blendMapping);
             countBarrier(2);
         }
         if (start.barrier) {
@@ -3484,8 +3514,8 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     if (!continued && (!record.proxies.empty() || !record.reordered.empty() || record.depthLocations)) {
         storeProxies = [proxies = record.proxies, reordered = record.reordered, reorderPass = record.reorderPass, depthLocations = record.depthLocations, context, recorder](CommandState& passRecording) {
             const auto passCommands = passRecording.Commands();
-            for (const auto& proxy : proxies) {
-                proxy->RecordAttachmentProxyStore(passCommands, VK_IMAGE_LAYOUT_GENERAL);
+            for (const auto& [proxy, blendMapping] : proxies) {
+                proxy->RecordAttachmentProxyStore(passCommands, VK_IMAGE_LAYOUT_GENERAL, blendMapping);
                 Recorder::CountBarriers(Recorder::CommandClass::Draw, 2);
             }
             if (!reordered.empty()) {
@@ -3573,6 +3603,10 @@ std::optional<std::string> KnownValidationFailure(const Context& context, std::s
 }
 
 namespace {
+
+std::uint8_t blendProxyMapping(const ColorTarget& color) {
+    return color.blendProxy ? color.componentMapping : std::uint8_t{0};
+}
 
 struct TargetBinding {
     ColorTarget color;
@@ -3779,7 +3813,7 @@ void rememberShape(const Context& context, std::uint64_t shape, std::span<const 
 }
 
 bool sameColorTarget(const ColorTarget& a, const ColorTarget& b) {
-    return a.address == b.address && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.bytes == b.bytes && a.componentMapping == b.componentMapping && a.tileMode == b.tileMode && a.elementBytes == b.elementBytes && a.packing == b.packing && a.dccAddress == b.dccAddress && a.chainDccAddress == b.chainDccAddress && a.dccAlphaOnMsb == b.dccAlphaOnMsb && a.dccPipeAligned == b.dccPipeAligned && a.cmaskAddress == b.cmaskAddress && a.cmaskBytes == b.cmaskBytes && a.cmaskFastClear == b.cmaskFastClear && a.eqaaFragments == b.eqaaFragments && a.surfaceAddress == b.surfaceAddress && a.surfaceExtent.width == b.surfaceExtent.width && a.surfaceExtent.height == b.surfaceExtent.height && a.mipCount == b.mipCount && a.mip == b.mip && a.mipTail == b.mipTail && a.clearWords == b.clearWords && a.slot == b.slot && a.depth == b.depth && a.depthSlice == b.depthSlice && a.arrayAddress == b.arrayAddress && a.arrayLastSlice == b.arrayLastSlice && a.arraySlice == b.arraySlice && a.layers == b.layers && a.exportIndex == b.exportIndex && a.uintExport == b.uintExport && a.volume == b.volume && a.pipeBankXor == b.pipeBankXor && a.samples == b.samples && a.coverageSamples == b.coverageSamples && a.dccControl == b.dccControl && a.fmaskAddress == b.fmaskAddress && a.fmaskPipeBankXor == b.fmaskPipeBankXor && a.partialWriteMask == b.partialWriteMask && a.staged == b.staged && a.stagedMask == b.stagedMask && a.stagedFormat == b.stagedFormat;
+    return a.address == b.address && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && a.bytes == b.bytes && a.componentMapping == b.componentMapping && a.tileMode == b.tileMode && a.elementBytes == b.elementBytes && a.packing == b.packing && a.dccAddress == b.dccAddress && a.chainDccAddress == b.chainDccAddress && a.dccAlphaOnMsb == b.dccAlphaOnMsb && a.dccPipeAligned == b.dccPipeAligned && a.cmaskAddress == b.cmaskAddress && a.cmaskBytes == b.cmaskBytes && a.cmaskFastClear == b.cmaskFastClear && a.eqaaFragments == b.eqaaFragments && a.surfaceAddress == b.surfaceAddress && a.surfaceExtent.width == b.surfaceExtent.width && a.surfaceExtent.height == b.surfaceExtent.height && a.mipCount == b.mipCount && a.mip == b.mip && a.mipTail == b.mipTail && a.clearWords == b.clearWords && a.slot == b.slot && a.depth == b.depth && a.depthSlice == b.depthSlice && a.arrayAddress == b.arrayAddress && a.arrayLastSlice == b.arrayLastSlice && a.arraySlice == b.arraySlice && a.layers == b.layers && a.exportIndex == b.exportIndex && a.uintExport == b.uintExport && a.volume == b.volume && a.pipeBankXor == b.pipeBankXor && a.samples == b.samples && a.coverageSamples == b.coverageSamples && a.dccControl == b.dccControl && a.fmaskAddress == b.fmaskAddress && a.fmaskPipeBankXor == b.fmaskPipeBankXor && a.partialWriteMask == b.partialWriteMask && a.staged == b.staged && a.stagedMask == b.stagedMask && a.stagedFormat == b.stagedFormat && a.blendProxy == b.blendProxy;
 }
 
 bool sameDepthTarget(const DepthTarget& a, const DepthTarget& b) {
@@ -4371,6 +4405,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             RetireDepthSurfaces(context.device, color.address, colorLayout.Bytes());
             ClaimMultisampleTargetMemory(color.address, colorLayout.Bytes());
             if (color.fmaskAddress != 0) GuardOneFragmentFmask(context, color);
+            if (color.blendProxy && color.dccAddress != 0) expandBlendDccKeys(context, color);
             constexpr VkBufferUsageFlags copies = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
             timer.phase(PhaseSetup);
             // Debug aid: APS5_NO_RESIDENT_TARGETS=1 copies every target in and out again.
@@ -4411,9 +4446,14 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             }
             if (binding.resident != nullptr) {
                 timer.phase(PhaseReadTarget);
-                binding.proxied = AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED;
-                targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView() : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
+                binding.proxied = color.blendProxy || AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED;
+                targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView(blendProxyMapping(color)) : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
                 continue;
+            }
+            if (color.blendProxy) {
+                char detail[160];
+                std::snprintf(detail, sizeof(detail), " (address 0x%llx, %ux%u, tile mode %u, %zu bytes)", static_cast<unsigned long long>(color.address), color.extent.width, color.extent.height, static_cast<unsigned>(color.tileMode), static_cast<std::size_t>(color.bytes));
+                throw std::runtime_error(std::string("AGC graphics: blending into a 4_4_4_4 unorm color target needs the resident image of its surface") + detail);
             }
             materializeCmaskClear(context, color, nullptr);
             Require(!color.mipTail || binding.gpuTiling, "rendering into a packed mip tail requires the GPU tiled fallback");
@@ -4456,7 +4496,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                     if (keys == DccKeys::ClearRegister) {
                         const auto texel = clearTexel(color, keys);
                         for (std::size_t offset = 0; offset + color.elementBytes <= pixels.size(); offset += color.elementBytes) std::memcpy(pixels.data() + offset, texel.data(), color.elementBytes);
-                    } else if (!FillDccClear(color.format, keys, color.dccAlphaOnMsb, pixels)) {
+                    } else if (!FillDccClear(ColorTargetDccClearFormat(color), keys, color.dccAlphaOnMsb, pixels)) {
                         static std::set<std::pair<std::uint64_t, int>> reported;
                         if (reported.size() < 32 && reported.insert({color.address, static_cast<int>(keys)}).second) std::fprintf(stderr, "[gpu] color target 0x%llx (VkFormat %d) has %s DCC keys; its stored texels are used\n", static_cast<unsigned long long>(color.address), static_cast<int>(color.format), DccKeysName(keys));
                         if (binding.gpuTiling) std::memcpy(pixels.data(), binding.original.data(), binding.original.size());
@@ -4561,6 +4601,12 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         })) {
         inputs.result = DrawResult::NeedsIndividualRecords;
         return false;
+    }
+    for (const auto& target : targets) {
+        if (!target.color.blendProxy || target.resident == nullptr || !storesIntoResident(*resources, *target.resident)) continue;
+        char detail[96];
+        std::snprintf(detail, sizeof(detail), " (address 0x%llx, %zu bytes)", static_cast<unsigned long long>(target.color.address), static_cast<std::size_t>(target.color.bytes));
+        throw std::runtime_error(std::string("AGC graphics: blending into a 4_4_4_4 unorm color target through its proxy while the draw's shaders store into the same surface is not implemented") + detail);
     }
     if (!stencilReferences.empty() && resources->ChecksFaults()) recordable = false;
     if (!stencilReferences.empty()) {
@@ -4744,6 +4790,10 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     for (std::size_t index = 0; index < targets.size(); ++index) {
         if (!targets[index].proxied) continue;
         if (!masked.has_value()) masked = state;
+        if (state.colors[index].blendProxy) {
+            masked->colors[index].format = BlendProxyFormat;
+            continue;
+        }
         masked->colors[index].format = AttachmentProxyFormat(context, state.colors[index].format);
         masked->blends.at(state.colors[index].exportIndex).colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
     }
@@ -4866,7 +4916,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
         record.targets = owners;
         record.targetSlices = slices.Span();
         for (const auto& binding : targets) {
-            if (binding.proxied) record.proxies.push_back(binding.resident);
+            if (binding.proxied) record.proxies.emplace_back(binding.resident, blendProxyMapping(binding.color));
             if (binding.multisampled) {
                 record.multisampleImages.push_back(binding.multisampleImage);
                 record.multisampleTargets.push_back(binding.multisampleOwner);
@@ -5015,7 +5065,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     }
     for (auto& binding : targets) {
         if (binding.proxied) {
-            binding.resident->RecordAttachmentProxyLoad(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            binding.resident->RecordAttachmentProxyLoad(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, blendProxyMapping(binding.color));
             countBarrier(2);
             continue;
         }
@@ -5096,7 +5146,7 @@ void recordPreparedDraw(const Context& context, const State& state, const Pm4::D
     APS5_LOG_CHARS_OUT_DEBUG("Render pass ended");
     for (auto& binding : targets) {
         if (binding.proxied) {
-            binding.resident->RecordAttachmentProxyStore(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+            binding.resident->RecordAttachmentProxyStore(commands, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, blendProxyMapping(binding.color));
             countBarrier(2);
             continue;
         }
@@ -5681,7 +5731,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
         const auto resident = metadataPassResident(context, color);
         if (resident != nullptr) {
             const char* refusal = nullptr;
-            const bool current = keys == DccKeys::ClearRegister ? clearToTexel(*resident, texel, color.elementBytes, refusal, true) : StorageTexture::FindPending(color.address, color.bytes) == resident || resident->UploadedKeys() == keys;
+            const bool current = keys == DccKeys::ClearRegister ? clearToTexel(*resident, texel, color.elementBytes, refusal, true) : StorageTexture::FindPending(color.address, color.bytes) == resident || (!clearNeedsTargetLayout(color, keys) && resident->UploadedKeys() == keys);
             if (current) {
                 resident->MarkDirty();
                 MarkDccUncompressed(context, color.dccAddress, color.bytes, colorKeyCount(color, color.bytes));
@@ -5693,6 +5743,7 @@ void RunColorMetadataPass(const Context& context, const ColorMetadataPass& pass)
             if (materializeMipClear(context, color, chain)) continue;
         }
         storeClearTexels(context, color, texel);
+        if (resident != nullptr && clearNeedsTargetLayout(color, keys)) resident->Refresh();
     }
 }
 
