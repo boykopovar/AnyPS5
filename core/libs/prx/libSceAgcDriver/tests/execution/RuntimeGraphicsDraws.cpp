@@ -717,10 +717,19 @@ int main(int argc, char** argv) {
         Require(!compare || runtime, "--compare runs with run-time graphics fields, but APS5_RUNTIME_GRAPHICS_FIELDS is off");
         Require(clamp == "none" || clamp == "set-storage-buffers" || clamp == "stage-resources" || clamp == "stage-resources-without-update-after-bind", "--clamp takes none, set-storage-buffers, stage-resources or stage-resources-without-update-after-bind");
         Require(scene == "states" || scene == "indirect-records" || scene == "indirect-records-over-limit" || scene == "indirect-records-tightened" || scene == "indirect-records-vertex-selector" || scene == "indirect-records-forwarded" || scene == "warm-then-clamp" || scene == "second-color-target", "--scene takes states, indirect-records, indirect-records-over-limit, indirect-records-tightened, indirect-records-vertex-selector, indirect-records-forwarded, warm-then-clamp or second-color-target");
+        struct CacheDirectory {
+            std::filesystem::path path;
+            ~CacheDirectory() {
+                if (path.empty()) return;
+                std::error_code error;
+                std::filesystem::remove_all(path, error);
+            }
+        } inputCache;
         if (scene == "indirect-records-vertex-selector") {
-            const auto directory = std::filesystem::current_path() /
+            const auto directory = std::filesystem::temp_directory_path() /
                 ("runtime-graphics-inputs-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
             Require(std::filesystem::create_directory(directory), "cannot create the indirect-record input store");
+            inputCache.path = directory;
 #ifdef _WIN32
             const bool configured = _putenv_s("ANYPS5_SHADER_CACHE_DIR", directory.string().c_str()) == 0;
 #else
