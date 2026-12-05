@@ -222,6 +222,7 @@ constexpr std::size_t kHashTableMetadataFields = 4;
 constexpr std::size_t kHashTableSizeField = 3;
 constexpr unsigned kStringImplFlag8Bit = 4u;
 constexpr unsigned kStringImplBufferOwnershipMask = 3u;
+constexpr unsigned kStringImplBufferExternal = 1u;
 constexpr unsigned kStringImplBufferSubstring = 2u;
 constexpr unsigned kStringImplBufferOwned = 3u;
 constexpr unsigned kStringImplTerminatingFlagsMask = 48u;
@@ -291,6 +292,20 @@ std::u16string ReadGuestStringUnits(const StringImpl* impl, const char* function
     return text;
 }
 
+struct GuestAllocationHeader {
+    const void* raw;
+    std::size_t size;
+};
+
+static_assert(sizeof(GuestAllocationHeader) == 16);
+
+void RequireAllocation(const void* payload, std::size_t bytes, const char* function) {
+    const auto* const at = reinterpret_cast<const unsigned char*>(payload) - sizeof(GuestAllocationHeader);
+    const auto header = ReadGuestValue<GuestAllocationHeader>(at, function);
+    if (header.raw == nullptr || reinterpret_cast<std::uintptr_t>(header.raw) > reinterpret_cast<std::uintptr_t>(at) || header.size < bytes)
+        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
 void PlanRelease(StringImpl* impl, const char* function, std::vector<PlannedRelease>& planned, std::deque<GuestArena::HostWrite>& writeGuards, unsigned depth = 0) {
     if (!impl) return;
     if (depth >= 64u) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
@@ -316,6 +331,15 @@ void PlanRelease(StringImpl* impl, const char* function, std::vector<PlannedRele
     const unsigned flags = planned[index].hashAndFlags;
     if ((flags & kStringImplTerminatingFlagsMask) != 0u || (flags & kStringImplBufferOwnershipMask) == kStringImplBufferOwned)
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    RequireAllocation(impl, sizeof(StringImpl), function);
+    if ((flags & kStringImplBufferOwnershipMask) == kStringImplBufferExternal) {
+        const StringImpl header = ReadGuestValue<StringImpl>(impl, function);
+        if (header.data) {
+            const std::size_t bytes = static_cast<std::size_t>(header.length) * ((flags & kStringImplFlag8Bit) != 0 ? 1u : sizeof(char16_t));
+            RequireReadableGuestBytes(header.data, bytes, function);
+            RequireAllocation(header.data, bytes, function);
+        }
+    }
     planned[index].destroyed = true;
     if ((flags & kStringImplBufferOwnershipMask) == kStringImplBufferSubstring) {
         RequireReadableGuestBytes(impl, kSubstringHeaderBytes, function);
