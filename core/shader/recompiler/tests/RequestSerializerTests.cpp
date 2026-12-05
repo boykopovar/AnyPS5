@@ -1317,7 +1317,8 @@ void VerifyBindlessTargetFlags() {
     const ShaderRecompiler::RequestSerializer serializer;
     for (const bool heap : {false, true}) {
         for (const bool fragmentSubgroups : {false, true}) {
-            ShaderRecompiler::RecompileRequest request;
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
             request.target.bindlessImages = heap;
             request.target.bindlessFragmentSubgroups = fragmentSubgroups;
             const auto replay = serializer.Deserialize(serializer.Serialize(request));
