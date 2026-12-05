@@ -12,21 +12,19 @@ namespace AgcDriver::Tools {
 PipelineInputsCheckReport CheckPipelineInputs(const PipelineInputsCheckOptions& options) {
     const auto journal = Graphics::ReadJournalComputeRecipes(options.journal);
     if (!journal) return {};
-    const auto store = Graphics::ReadPipelineInputs(options.inputs);
-    if (!store.headerValid || store.validBytes != store.bytes || std::ranges::any_of(store.skipped, [](const auto& entry) {
-        return entry.first != "duplicate: record held twice";
-    })) return {};
-
     std::map<Graphics::PipelineInputId, ShaderRecompiler::PipelineIdentity> computeRequests;
-    for (const auto& request : store.requests) {
+    const auto store = Graphics::ReadPipelineInputs(options.inputs, [&](const Graphics::PipelineInputRequest& request) {
         if (request.stage != ShaderRecompiler::ShaderStage::Compute || request.sourceVersion != journal->sourceVersion ||
-            request.output.Empty() || request.id != Graphics::PipelineRequestInputId(request)) continue;
+            request.output.Empty() || request.id != Graphics::PipelineRequestInputId(request)) return;
         try {
             const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(request.request);
             if (decoded.request.shader.stage == ShaderRecompiler::ShaderStage::Compute) computeRequests.emplace(request.id, request.output);
         } catch (const std::exception&) {
         }
-    }
+    });
+    if (!store.headerValid || store.validBytes != store.bytes || std::ranges::any_of(store.skipped, [](const auto& entry) {
+        return entry.first != "duplicate: record held twice";
+    })) return {};
 
     std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> covered;
     for (const auto& compute : store.compute) {
