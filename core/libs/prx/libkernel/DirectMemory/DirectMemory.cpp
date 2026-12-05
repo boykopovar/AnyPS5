@@ -1076,7 +1076,7 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
             if (::mmap(addr, len, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "remap anonymous memory");
             GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
 #if defined(__linux__)
-            if (t_mapFlexible && !zero) BackFlexibleMapping(addr, len, prot);
+            if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(addr, len, prot);
 #endif
 #endif
         }
@@ -1423,7 +1423,7 @@ static int MapAnonymous(void** addr, size_t len, int prot, int flags, size_t ali
         if (zero) GuestArena::GuestArenaMapZero_nid_postfix(mapped, len);
 #endif
 #if defined(__linux__)
-        if (t_mapFlexible && !zero) BackFlexibleMapping(mapped, len, prot);
+        if (t_mapFlexible && RegistersGpu(prot, zero)) BackFlexibleMapping(mapped, len, prot);
 #endif
         const bool gpu = RegistersGpu(prot, zero);
         mutation.Add(mapped, len, (prot & 3) != 0, (prot & 2) != 0, gpu, gpu && (prot & GuestProtGpuWrite) != 0);
