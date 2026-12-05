@@ -1327,7 +1327,10 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                     GuestMemory::StoreOwnBytes(semaphore, sizeof(*word), [&] {
                         taken = shared.compare_exchange_strong(value, value - 1, std::memory_order_acq_rel);
                     });
-                    if (taken) return;
+                    if (taken) {
+                        GuestMemory::NoteGuestSignal();
+                        return;
+                    }
                     continue;
                 }
                 PreciseSleepUs(50);
