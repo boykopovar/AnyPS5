@@ -48,6 +48,16 @@ if(LOSS_HISTORY)
     file(APPEND "${target}/${oldKey}/pipelines.inputs" "torn")
 endif()
 set(ENV{ANYPS5_SHADER_CACHE_DIR} "${fixture}/different-cache")
+execute_process(COMMAND "${WARM}" --cache-root "${target}"
+    RESULT_VARIABLE buildRefused ERROR_VARIABLE buildRefusal)
+if(NOT buildRefused STREQUAL "1" OR NOT buildRefusal MATCHES "resolve to different directories")
+    fail("Ordinary build with conflicting launch cache root" "${buildRefused}")
+endif()
+execute_process(COMMAND "${WARM}" --cache-root "${target}" --dry-run
+    RESULT_VARIABLE inspected ERROR_VARIABLE inspection)
+if(NOT inspected STREQUAL "2" OR NOT inspection MATCHES "has no pipeline journal")
+    fail("Read-only inspection with different launch cache root" "${inspected}")
+endif()
 execute_process(COMMAND "${WARM}" --cache-root "${target}" --retranslate "${oldKey}"
     RESULT_VARIABLE refused ERROR_VARIABLE refusal)
 if(NOT refused STREQUAL "1" OR NOT refusal MATCHES "resolve to different directories")
