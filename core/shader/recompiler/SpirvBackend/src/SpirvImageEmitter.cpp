@@ -3163,7 +3163,7 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     if (probe.unreadable != 0u) {
         result = EmitValueOrDefaultIfCondition(state, Binary(state, spv::OpLogicalAnd, boolean, exec, probe.unreadable), uvec4, result, [&] {
             const auto read = EmitBindlessArguments(ctx, inst, memory, true).probe;
-            const auto record = state.bindlessWaveUniform ? Binary(state, spv::OpLogicalOr, boolean, Unary(state, spv::OpLogicalNot, boolean, probe.uniform), BindlessElect(state)) : ConstantBool(state, true);
+            const auto record = ConstantBool(state, true);
             const auto looked = state.module.AllocateId();
             state.module.AddFunction(spv::OpFunctionCall, uvec4, looked, state.bindlessLookupFunctions[addressed], read.image, read.sampler, read.samplerWords, read.extra, pc, record);
             return looked;
