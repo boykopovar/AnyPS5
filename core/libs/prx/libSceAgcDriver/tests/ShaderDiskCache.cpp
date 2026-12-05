@@ -15,6 +15,7 @@
 #include "tests/CommandLineArgument.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -574,6 +575,248 @@ void verifyEntryRoundTrip() {
     require(ShaderDiskCache::DecodeEntry(incompatibleFile, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an incompatible runtime ABI loads");
 }
 
+struct ScopedZstdEnabled {
+    explicit ScopedZstdEnabled(bool enabled) : previous(ShaderDiskCache::ZstdEnabled()) {
+        ShaderDiskCache::SetZstdEnabled(enabled);
+    }
+    ~ScopedZstdEnabled() {
+        ShaderDiskCache::SetZstdEnabled(previous);
+    }
+    bool previous;
+};
+
+struct ScopedMaterializedSpirvBudget {
+    explicit ScopedMaterializedSpirvBudget(std::uint64_t bytes) : previous(ShaderDiskCache::MaterializedSpirvBudget()) {
+        ShaderDiskCache::SetMaterializedSpirvBudget(bytes);
+    }
+    ~ScopedMaterializedSpirvBudget() {
+        ShaderDiskCache::SetMaterializedSpirvBudget(previous);
+    }
+    std::uint64_t previous;
+};
+
+void verifyZstdRoundTrip() {
+    ScopedZstdEnabled zstdGuard(true);
+    ScopedMaterializedSpirvBudget budgetGuard(0u);
+    for (const std::size_t count : {0u, 1u, 7u, 16u, 1025u}) {
+        std::vector<std::uint32_t> words(count);
+        for (std::size_t index = 0; index < count; ++index) words[index] = static_cast<std::uint32_t>(index * 0x9e3779b1u + 0x12345678u);
+        const SpirvContentHash expected{HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)};
+        require(HashSpirvContent(words) == expected, "single-pass SPIR-V content hash differs from two-pass hash");
+    }
+    SampleRequest sample;
+    const auto key = sample.Key();
+    auto variant = sampleVariant();
+    variant.artifact.spirv = std::vector<std::uint32_t>(32768u);
+    variant.artifact.spirv[0] = spv::MagicNumber;
+    variant.artifact.spirv[1] = 0x00010500u;
+    for (std::size_t index = 2; index < variant.artifact.spirv.size(); ++index) variant.artifact.spirv[index] = static_cast<std::uint32_t>(index % 127u) * 0x01010101u;
+    variant.atomicLockTable = false;
+    const auto compressed = ShaderDiskCache::EncodeEntry(key, variant);
+    std::vector<std::byte> raw;
+    {
+        ScopedZstdEnabled rawGuard(false);
+        raw = ShaderDiskCache::EncodeEntry(key, variant);
+    }
+    require(compressed.size() * 2u < raw.size(), "SPIR-V zstd did not reduce the encoded entry");
+    auto stored = std::make_shared<const std::vector<std::byte>>(compressed);
+    CompiledVariant decoded;
+    require(ShaderDiskCache::DecodeEntry(*stored, key, decoded, stored) == ShaderDiskCache::LoadStatus::Loaded, "a compressed entry does not decode");
+    require(decoded.atomicLockTable == false, "decoded entry lost atomicLockTable=false");
+    auto lockedVariant = variant;
+    lockedVariant.atomicLockTable = true;
+    CompiledVariant lockedDecoded;
+    require(ShaderDiskCache::DecodeEntry(ShaderDiskCache::EncodeEntry(key, lockedVariant), key, lockedDecoded) == ShaderDiskCache::LoadStatus::Loaded && lockedDecoded.atomicLockTable == true, "decoded entry lost atomicLockTable=true");
+    require(decoded.artifact.spirv.Compressed() && !decoded.artifact.spirv.Materialized(), "compressed SPIR-V was materialized while loading");
+    require(decoded.artifact.spirv.ContentHash() == variant.artifact.spirv.ContentHash() && decoded.artifact.spirv.size() == variant.artifact.spirv.size(), "compressed SPIR-V metadata differs without materialization");
+    require(decoded.artifact.spirv.Magic() == spv::MagicNumber && decoded.artifact.spirv.Version() == 0x00010500u, "compressed SPIR-V header metadata differs without materialization");
+    require(!decoded.artifact.spirv.Materialized(), "compressed SPIR-V metadata materialized the payload");
+    {
+        auto invalidMagicVariant = variant;
+        invalidMagicVariant.artifact.spirv[0] = 0xdeadbeefu;
+        invalidMagicVariant.artifact.spirv[1] = 0x00010300u;
+        const auto invalidMagicBytes = ShaderDiskCache::EncodeEntry(key, invalidMagicVariant);
+        CompiledVariant invalidMagicDecoded;
+        require(ShaderDiskCache::DecodeEntry(invalidMagicBytes, key, invalidMagicDecoded) == ShaderDiskCache::LoadStatus::Loaded && invalidMagicDecoded.artifact.spirv.Compressed(), "an invalid-magic compressed fixture did not decode");
+        require(invalidMagicDecoded.artifact.spirv.Magic() == 0xdeadbeefu && invalidMagicDecoded.artifact.spirv.Version() == 0x00010300u && !invalidMagicDecoded.artifact.spirv.Materialized(), "reading Magic/Version on a compressed module with invalid magic failed or materialized");
+    }
+    {
+        auto mutated = decoded.artifact.spirv;
+        mutated[0] = 0x11223344u;
+        mutated[1] = 0x00010400u;
+        require(!mutated.Compressed() && mutated.Magic() == 0x11223344u && mutated.Version() == 0x00010400u, "mutated SPIR-V returned stale header metadata");
+    }
+    {
+        const auto words = decoded.artifact.spirv.Words();
+        require(decoded.artifact.spirv.Materialized() && std::ranges::equal(words, variant.artifact.spirv.Words()), "compressed SPIR-V does not round trip through a lease");
+    }
+    require(!decoded.artifact.spirv.Materialized(), "a released SPIR-V lease retained its decompressed words");
+    {
+        ScopedMaterializedSpirvBudget retainGuard(std::uint64_t{1} << 20u);
+        CompiledVariant retained;
+        require(ShaderDiskCache::DecodeEntry(*stored, key, retained, stored) == ShaderDiskCache::LoadStatus::Loaded && retained.artifact.spirv.Compressed(), "the retention fixture is not compressed");
+        const auto first = retained.artifact.spirv.Words().data();
+        require(retained.artifact.spirv.Materialized() && ShaderDiskCache::MaterializedSpirvBytes() == variant.artifact.spirv.size() * sizeof(std::uint32_t), "a released lease within the budget was not retained");
+        require(retained.artifact.spirv.Words().data() == first, "a retained module was decompressed again");
+        ShaderDiskCache::SetMaterializedSpirvBudget(0u);
+        require(!retained.artifact.spirv.Materialized() && ShaderDiskCache::MaterializedSpirvBytes() == 0u, "a zero budget kept decompressed SPIR-V");
+        require(std::ranges::equal(retained.artifact.spirv.Words(), variant.artifact.spirv.Words()), "a module decompressed again after eviction differs");
+    }
+    CompiledVariant rawDecoded;
+    require(ShaderDiskCache::DecodeEntry(raw, key, rawDecoded) == ShaderDiskCache::LoadStatus::Loaded && !rawDecoded.artifact.spirv.Compressed(), "the zstd kill switch did not write raw SPIR-V");
+    requireSameVariant(variant, rawDecoded, "raw kill switch round trip");
+    auto journal = sampleResult();
+    journal.spirv = std::vector<std::uint32_t>(16384u, 0x12345678u);
+    std::vector<std::byte> journalBytes;
+    ShaderDiskCache::EncodeResult(journal, journalBytes);
+    RecompileResult journalDecoded;
+    require(ShaderDiskCache::DecodeResult(journalBytes, journalDecoded) && !journalDecoded.spirv.Compressed(), "the pipeline journal SPIR-V codec is compressed instead of raw");
+    require(std::ranges::equal(journalDecoded.spirv.Words(), journal.spirv.Words()), "the pipeline journal SPIR-V changed");
+    auto corrupt = compressed;
+    corrupt[corrupt.size() - 5u] ^= std::byte{0x40};
+    require(ShaderDiskCache::DecodeEntry(corrupt, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a corrupt compressed entry loads");
+    require(ShaderDiskCache::DecodeEntry(std::span(compressed).first(compressed.size() / 2u), key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a truncated compressed entry loads");
+    auto oversized = compressed;
+    constexpr std::size_t fileHeaderBytes = 48;
+    constexpr std::size_t payloadBytesOffset = 24;
+    constexpr std::size_t payloadHashOffset = 40;
+    constexpr std::size_t spirvWordCountOffset = sizeof(std::uint32_t) * 2u;
+    constexpr std::size_t spirvHeaderOffset = spirvWordCountOffset + sizeof(std::uint64_t) * 3u;
+    constexpr std::size_t spirvByteCountOffset = spirvHeaderOffset + sizeof(std::uint32_t) * 2u;
+    const auto payloadOffset = (fileHeaderBytes + key.size() + 7u) / 8u * 8u;
+    const std::uint64_t tooManyWords = ShaderDiskCache::MaxCachedSpirvWords + 1u;
+    std::memcpy(oversized.data() + payloadOffset + spirvWordCountOffset, &tooManyWords, sizeof(tooManyWords));
+    const auto payloadHash = HashBytes(std::span(oversized).subspan(payloadOffset));
+    std::memcpy(oversized.data() + payloadHashOffset, &payloadHash, sizeof(payloadHash));
+    require(ShaderDiskCache::DecodeEntry(oversized, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a cached SPIR-V count above the word limit loads");
+    {
+        auto badHeader = compressed;
+        const std::uint32_t spoofedMagic = 0xdeadbeefu;
+        std::memcpy(badHeader.data() + payloadOffset + spirvHeaderOffset, &spoofedMagic, sizeof(spoofedMagic));
+        const auto badHeaderHash = HashBytes(std::span(badHeader).subspan(payloadOffset));
+        std::memcpy(badHeader.data() + payloadHashOffset, &badHeaderHash, sizeof(badHeaderHash));
+        CompiledVariant spoofedDecoded;
+        require(ShaderDiskCache::DecodeEntry(badHeader, key, spoofedDecoded) == ShaderDiskCache::LoadStatus::Loaded, "spoofed header fixture failed to decode outer envelope");
+        bool threw = false;
+        try {
+            static_cast<void>(spoofedDecoded.artifact.spirv.Words());
+        } catch (const std::runtime_error&) {
+            threw = true;
+        }
+        require(threw, "decompression accepted a zstd SPIR-V whose header metadata differed from decompressed words");
+    }
+    {
+        auto trailing = compressed;
+        std::uint64_t byteCount = 0;
+        std::memcpy(&byteCount, trailing.data() + payloadOffset + spirvByteCountOffset, sizeof(byteCount));
+        const std::size_t frameEnd = payloadOffset + spirvByteCountOffset + sizeof(byteCount) + static_cast<std::size_t>(byteCount);
+        trailing.insert(trailing.begin() + static_cast<std::ptrdiff_t>(frameEnd), std::byte{0x5au});
+        ++byteCount;
+        std::memcpy(trailing.data() + payloadOffset + spirvByteCountOffset, &byteCount, sizeof(byteCount));
+        const std::uint64_t newPayloadBytes = trailing.size() - payloadOffset;
+        std::memcpy(trailing.data() + payloadBytesOffset, &newPayloadBytes, sizeof(newPayloadBytes));
+        const auto trailingHash = HashBytes(std::span(trailing).subspan(payloadOffset));
+        std::memcpy(trailing.data() + payloadHashOffset, &trailingHash, sizeof(trailingHash));
+        require(ShaderDiskCache::DecodeEntry(trailing, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "a zstd SPIR-V payload with trailing bytes was accepted");
+    }
+}
+
+void verifyZstdConcurrent() {
+    ScopedZstdEnabled zstdGuard(true);
+    ScopedMaterializedSpirvBudget budgetGuard(0u);
+    SampleRequest sample;
+    const auto key = sample.Key();
+    auto variant = sampleVariant();
+    variant.artifact.spirv = std::vector<std::uint32_t>(16384u, 0x12345678u);
+    const auto file = ShaderDiskCache::EncodeEntry(key, variant);
+    auto stored = std::make_shared<const std::vector<std::byte>>(file);
+    CompiledVariant decoded;
+    require(ShaderDiskCache::DecodeEntry(*stored, key, decoded, stored) == ShaderDiskCache::LoadStatus::Loaded && decoded.artifact.spirv.Compressed(), "the concurrent fixture is not compressed");
+    std::atomic<bool> start{false};
+    std::atomic<unsigned> ready{0};
+    std::vector<std::future<void>> readers;
+    for (unsigned thread = 0; thread < 8u; ++thread) {
+        readers.push_back(std::async(std::launch::async, [&] {
+            ready.fetch_add(1u, std::memory_order_release);
+            while (!start.load(std::memory_order_acquire)) std::this_thread::yield();
+            for (unsigned iteration = 0; iteration < 64u; ++iteration) {
+                const auto words = decoded.artifact.spirv.Words();
+                require(words.size() == variant.artifact.spirv.size() && words.front() == 0x12345678u && words.back() == 0x12345678u, "a concurrent compressed lease returned other words");
+                require(decoded.artifact.spirv.ContentHash() == variant.artifact.spirv.ContentHash(), "a concurrent compressed read changed the identity");
+            }
+        }));
+    }
+    while (ready.load(std::memory_order_acquire) != readers.size()) std::this_thread::yield();
+    start.store(true, std::memory_order_release);
+    for (auto& reader : readers) reader.get();
+    require(!decoded.artifact.spirv.Materialized(), "concurrent readers retained decompressed SPIR-V after their leases");
+}
+
+void verifyMaterializedLruRecency() {
+    ScopedZstdEnabled zstdGuard(true);
+    ScopedMaterializedSpirvBudget budgetGuard(0u);
+    SampleRequest sample;
+    const auto key = sample.Key();
+    constexpr std::size_t words = 8192u;
+    const auto bytes = static_cast<std::uint64_t>(words) * sizeof(std::uint32_t);
+    const auto make = [&](std::uint32_t seed) {
+        auto variant = sampleVariant();
+        variant.artifact.spirv = std::vector<std::uint32_t>(words);
+        for (std::size_t index = 0; index < words; ++index) variant.artifact.spirv[index] = seed * 0x01010101u + static_cast<std::uint32_t>(index);
+        return ShaderDiskCache::EncodeEntry(key, variant);
+    };
+    auto storeA = std::make_shared<const std::vector<std::byte>>(make(1u));
+    auto storeB = std::make_shared<const std::vector<std::byte>>(make(2u));
+    auto storeC = std::make_shared<const std::vector<std::byte>>(make(3u));
+    CompiledVariant a;
+    CompiledVariant b;
+    CompiledVariant c;
+    require(ShaderDiskCache::DecodeEntry(*storeA, key, a, storeA) == ShaderDiskCache::LoadStatus::Loaded && a.artifact.spirv.Compressed(), "the LRU fixture A is not compressed");
+    require(ShaderDiskCache::DecodeEntry(*storeB, key, b, storeB) == ShaderDiskCache::LoadStatus::Loaded && b.artifact.spirv.Compressed(), "the LRU fixture B is not compressed");
+    require(ShaderDiskCache::DecodeEntry(*storeC, key, c, storeC) == ShaderDiskCache::LoadStatus::Loaded && c.artifact.spirv.Compressed(), "the LRU fixture C is not compressed");
+    ShaderDiskCache::SetMaterializedSpirvBudget(bytes * 2u);
+    { const auto leased = a.artifact.spirv.Words(); require(leased.size() == words, "LRU fixture A materialized other words"); }
+    { const auto leased = b.artifact.spirv.Words(); require(leased.size() == words, "LRU fixture B materialized other words"); }
+    require(a.artifact.spirv.Materialized() && b.artifact.spirv.Materialized() && ShaderDiskCache::MaterializedSpirvBytes() == bytes * 2u, "two modules within the budget were not both retained");
+    { const auto leased = a.artifact.spirv.Words(); require(leased.size() == words, "the recency refresh read other words"); }
+    { const auto leased = c.artifact.spirv.Words(); require(leased.size() == words, "LRU fixture C materialized other words"); }
+    require(a.artifact.spirv.Materialized(), "a touched module was evicted instead of the least recently used one");
+    require(c.artifact.spirv.Materialized(), "the newly read module was not retained");
+    require(!b.artifact.spirv.Materialized(), "the least recently used module survived its eviction");
+    require(ShaderDiskCache::MaterializedSpirvBytes() == bytes * 2u, "the LRU budget was not restored to two modules");
+    {
+        const auto pinned = a.artifact.spirv.Words();
+        { const auto leased = c.artifact.spirv.Words(); require(leased.size() == words, "LRU fixture C re-read failed"); }
+        { const auto leased = b.artifact.spirv.Words(); require(leased.size() == words, "LRU fixture B re-read failed"); }
+        { const auto hit = a.artifact.spirv.Words(); require(hit.data() == pinned.data(), "a live pinned lease re-materialized"); }
+    }
+    require(a.artifact.spirv.Materialized() && b.artifact.spirv.Materialized() && !c.artifact.spirv.Materialized(), "a live evicted module touched while leased was not re-retained in the LRU");
+    ShaderDiskCache::SetMaterializedSpirvBudget(0u);
+    require(ShaderDiskCache::MaterializedSpirvBytes() == 0u, "a zero budget kept decompressed SPIR-V");
+}
+
+void verifyLeaseLifetime() {
+    const std::vector<std::uint32_t> expected{spv::MagicNumber, 0x00010000u, 1u, 2u, 3u};
+    SharedSpirv::Lease raw;
+    {
+        SharedSpirv owned(expected);
+        raw = owned.Words();
+    }
+    require(std::ranges::equal(raw, expected), "a raw SPIR-V lease did not retain its owner");
+    SampleRequest sample;
+    const auto key = sample.Key();
+    auto variant = sampleVariant();
+    variant.artifact.spirv = std::vector<std::uint32_t>(16384u, 0x12345678u);
+    const auto file = ShaderDiskCache::EncodeEntry(key, variant);
+    SharedSpirv::Lease compressed;
+    {
+        CompiledVariant decoded;
+        require(ShaderDiskCache::DecodeEntry(file, key, decoded) == ShaderDiskCache::LoadStatus::Loaded && decoded.artifact.spirv.Compressed(), "the lease lifetime fixture is not compressed");
+        compressed = decoded.artifact.spirv.Words();
+    }
+    require(std::ranges::equal(compressed, variant.artifact.spirv.Words()), "a compressed SPIR-V lease did not retain its decompressed owner");
+}
+
 std::vector<std::byte> packBytes(const std::vector<std::pair<std::vector<std::byte>, std::vector<std::byte>>>& entries) {
     using namespace ShaderRecompiler::ShaderDiskCache;
     std::vector<PackRecord> records;
@@ -608,51 +851,75 @@ void verifyPrebuiltPackOwnership(const std::filesystem::path& directory) {
     require(WriteFileAtomically(path, packBytes({{key, EncodeEntry(key, variant)}})), "cannot write the ownership test pack");
     CompiledVariant first, second;
     PackLoadTimings timings;
-    const std::uint32_t* words = nullptr;
+    const std::byte* storedWords = nullptr;
     {
         CachePack pack(path);
         require(pack.Valid(), "the ownership test pack is invalid");
         require(pack.Load(key, first, timings) == LoadStatus::Loaded, "cannot load the first packed variant");
         require(pack.Load(key, second, timings) == LoadStatus::Loaded, "cannot load the second packed variant");
-        words = first.artifact.spirv.Words().data();
-        require(!first.artifact.spirv.empty() && words == second.artifact.spirv.Words().data(), "packed SPIR-V was copied instead of sharing its mapping");
+        storedWords = first.artifact.spirv.MappedBytes().data();
+        require(!first.artifact.spirv.empty() && storedWords == second.artifact.spirv.MappedBytes().data(), "packed SPIR-V was copied instead of sharing its mapping");
     }
     requireSameVariant(variant, first, "packed variant outlives its pack");
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(words, &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "packed SPIR-V lost its mapping after pack destruction");
+    require(VirtualQuery(storedWords, &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "packed SPIR-V lost its mapping after pack destruction");
 #endif
     auto edited = first.artifact.spirv;
     edited[0] ^= 1u;
-    require(edited.Words().data() != words && edited.Words()[0] != first.artifact.spirv.Words()[0], "editing packed SPIR-V modified the shared mapping");
+    require(!edited.Compressed() && edited.Words()[0] != first.artifact.spirv.Words()[0], "editing packed SPIR-V modified the shared mapping");
     first = {};
     requireSameVariant(variant, second, "last packed variant retains its mapping");
     std::vector<std::byte> published;
     require(ReadWholeFile(path, published) && published == packBytes({{key, EncodeEntry(key, variant)}}), "editing packed SPIR-V modified the cache file");
     second = {};
 #ifdef _WIN32
-    require(VirtualQuery(words, &region, sizeof(region)) == sizeof(region) && region.State == MEM_FREE, "the final packed variant did not release its mapping");
+    require(VirtualQuery(storedWords, &region, sizeof(region)) == sizeof(region) && region.State == MEM_FREE, "the final packed variant did not release its mapping");
 #endif
-    const auto offset = sizeof(PackHeader) + sizeof(PackRecord);
-    published.insert(published.begin() + offset, std::byte{});
-    PackHeader header;
-    PackRecord record;
-    std::memcpy(&header, published.data(), sizeof(header));
-    std::memcpy(&record, published.data() + sizeof(header), sizeof(record));
-    ++header.fileBytes;
-    ++record.offset;
-    std::memcpy(published.data() + sizeof(header), &record, sizeof(record));
-    header.indexHash = ShaderRecompiler::HashBytes(std::span<const std::byte>(published).subspan(sizeof(header), sizeof(record)));
-    std::memcpy(published.data(), &header, sizeof(header));
-    require(WriteFileAtomically(path, published), "cannot publish an unaligned packed entry");
+    const auto makeUnaligned = [&](std::vector<std::byte> pack) {
+        const auto offset = sizeof(PackHeader) + sizeof(PackRecord);
+        pack.insert(pack.begin() + offset, std::byte{});
+        PackHeader header;
+        PackRecord record;
+        std::memcpy(&header, pack.data(), sizeof(header));
+        std::memcpy(&record, pack.data() + sizeof(header), sizeof(record));
+        ++header.fileBytes;
+        ++record.offset;
+        std::memcpy(pack.data() + sizeof(header), &record, sizeof(record));
+        header.indexHash = ShaderRecompiler::HashBytes(std::span<const std::byte>(pack).subspan(sizeof(header), sizeof(record)));
+        std::memcpy(pack.data(), &header, sizeof(header));
+        return pack;
+    };
     {
+        ScopedZstdEnabled rawGuard(false);
+        const auto rawUnaligned = makeUnaligned(packBytes({{key, EncodeEntry(key, variant)}}));
+        require(WriteFileAtomically(path, rawUnaligned), "cannot publish an unaligned raw packed entry");
         CachePack pack(path);
-        require(pack.Valid(), "an unaligned packed entry was rejected");
-        require(pack.Load(key, first, timings) == LoadStatus::Loaded && pack.Load(key, second, timings) == LoadStatus::Loaded, "an unaligned packed entry did not load");
-        require(first.artifact.spirv.Words().data() != second.artifact.spirv.Words().data(), "an unaligned packed module did not use aligned owned storage");
+        require(pack.Valid(), "an unaligned raw packed entry was rejected");
+        require(pack.Load(key, first, timings) == LoadStatus::Loaded && pack.Load(key, second, timings) == LoadStatus::Loaded, "an unaligned raw packed entry did not load");
+        require(!first.artifact.spirv.Compressed() && !first.artifact.spirv.Mapped(), "an unaligned raw packed module was not copied into owned storage");
+        const auto firstWords = first.artifact.spirv.Words();
+        const auto secondWords = second.artifact.spirv.Words();
+        require(firstWords.data() != secondWords.data(), "an unaligned raw packed module did not use aligned owned storage");
     }
-    requireSameVariant(variant, first, "unaligned packed variant outlives its pack");
-    requireSameVariant(variant, second, "second unaligned packed variant outlives its pack");
+    requireSameVariant(variant, first, "unaligned raw packed variant outlives its pack");
+    requireSameVariant(variant, second, "second unaligned raw packed variant outlives its pack");
+    {
+        ScopedZstdEnabled zstdGuard(true);
+        ScopedMaterializedSpirvBudget budgetGuard(0u);
+        auto compressible = variant;
+        compressible.artifact.spirv = std::vector<std::uint32_t>(4096u, 0x07230203u);
+        compressible.artifact.spirv[1] = 0x00010500u;
+        const auto zstdUnaligned = makeUnaligned(packBytes({{key, EncodeEntry(key, compressible)}}));
+        require(WriteFileAtomically(path, zstdUnaligned), "cannot publish an unaligned zstd packed entry");
+        CachePack pack(path);
+        require(pack.Valid(), "an unaligned zstd packed entry was rejected");
+        require(pack.Load(key, first, timings) == LoadStatus::Loaded && pack.Load(key, second, timings) == LoadStatus::Loaded, "an unaligned zstd packed entry did not load");
+        require(first.artifact.spirv.Compressed() && first.artifact.spirv.Mapped() && !first.artifact.spirv.Materialized(), "an unaligned zstd packed entry lost mapped compressed storage");
+        require(first.artifact.spirv.Magic() == 0x07230203u && first.artifact.spirv.Version() == 0x00010500u && !first.artifact.spirv.Materialized(), "unaligned zstd packed header read materialized the payload");
+        requireSameVariant(compressible, first, "unaligned zstd packed variant outlives its pack");
+        requireSameVariant(compressible, second, "second unaligned zstd packed variant outlives its pack");
+    }
 }
 
 void refreshIndexHash(std::vector<std::byte>& pack, std::size_t entries) {
@@ -1250,6 +1517,22 @@ void verifyStore() {
     require(ShaderDiskCache::Load(key, loaded), "a rewritten entry does not load");
 }
 
+void verifyOversizedStore() {
+    require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
+    const std::vector<std::byte> key{std::byte{0x6f}, std::byte{0x76}, std::byte{0x72}, std::byte{0x73}, std::byte{0x7a}};
+    auto oversized = sampleVariant();
+    oversized.artifact.spirv = std::vector<std::uint32_t>(ShaderDiskCache::MaxCachedSpirvWords + 1u);
+    const auto before = ShaderDiskCache::Totals();
+    ShaderDiskCache::Store(key, std::make_shared<const CompiledVariant>(std::move(oversized)));
+    ShaderDiskCache::Flush();
+    require(ShaderDiskCache::Totals().writeFailures == before.writeFailures + 1, "an oversized entry was not counted as a write failure");
+    require(!std::filesystem::exists(ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key)), "an oversized entry was written");
+    ShaderDiskCache::Store(key, std::make_shared<const CompiledVariant>(sampleVariant()));
+    ShaderDiskCache::Flush();
+    CompiledVariant loaded;
+    require(ShaderDiskCache::Load(key, loaded), "an entry does not load after a failed oversized write");
+}
+
 void verifySpecializedStore() {
     require(ShaderDiskCache::Enabled(), "the disk cache is not enabled");
     const std::vector<std::byte> key{std::byte{0x73}, std::byte{0x70}, std::byte{0x65}, std::byte{0x63}, std::byte{0x01}};
@@ -1319,20 +1602,20 @@ void verifyPersist() {
     const auto path = ShaderDiskCache::EntryDirectory() / ShaderDiskCache::EntryName(key);
 #ifdef _WIN32
     MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(persisted->artifact.spirv.data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "persisted SPIR-V is not a mapped cache entry");
+    require(VirtualQuery(persisted->artifact.spirv.MappedBytes().data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "persisted SPIR-V is not a mapped cache entry");
     const auto close = [](void* handle) { CloseHandle(handle); };
     std::unique_ptr<void, decltype(close)> writer(CreateFileW(path.c_str(), GENERIC_WRITE | DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr), close);
     require(writer.get() != INVALID_HANDLE_VALUE, "cannot retain the published cache writer");
     CompiledVariant loaded;
     require(ShaderDiskCache::Load(key, loaded), "cannot load a cache entry while its writer retains rename access");
     const auto& loadedWords = loaded.artifact.spirv;
-    require(VirtualQuery(loadedWords.data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "cache loading with a retained writer did not map the entry");
+    require(VirtualQuery(loadedWords.MappedBytes().data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED, "cache loading with a retained writer did not map the entry");
     writer.reset();
 #endif
     requireSameVariant(variant, *persisted, "persist round trip");
     auto detached = persisted->artifact.spirv;
     detached[0] ^= 1u;
-    require(detached[0] != persisted->artifact.spirv[0], "changing a copied mapped module changed its owner");
+    require(detached[0] != persisted->artifact.spirv.Words()[0], "changing a copied mapped module changed its owner");
 #ifdef _WIN32
     if (PosixReplaceUnsupported(path.parent_path())) {
         std::fprintf(stderr, "shader disk cache: %s has no POSIX rename (ERROR_INVALID_PARAMETER), so a mapped persisted entry cannot be replaced there; skipping that check\n", path.parent_path().string().c_str());
@@ -1347,21 +1630,29 @@ void verifyPersist() {
 }
 
 void verifyReleaseMapped() {
+    ScopedMaterializedSpirvBudget budgetGuard(0u);
     const std::vector<std::uint32_t> words{0x07230203u, 0x00010000u, 1u, 2u, 3u};
     const SharedSpirv owned(words);
     ShaderDiskCache::ReleaseMapped(owned);
     require(!owned.Mapped() && std::ranges::equal(words, owned.Words()), "releasing an owned module changed its words");
     SampleRequest sample;
     const auto key = sample.Key();
-    const auto variant = sampleVariant();
+    const auto variant = [&] {
+        auto large = sampleVariant();
+        large.artifact.spirv = std::vector<std::uint32_t>(16384u, 0x12345678u);
+        return large;
+    }();
     const auto persisted = ShaderDiskCache::Persist(key, variant);
     require(persisted != nullptr, "a persisted entry was not read back");
+    require(persisted->artifact.spirv.Compressed() && !persisted->artifact.spirv.Materialized(), "persisting compressed SPIR-V materialized it");
 #ifdef _WIN32
     require(persisted->artifact.spirv.Mapped(), "persisted SPIR-V is not a mapped cache entry");
 #endif
     ShaderDiskCache::ReleaseMapped(persisted->artifact.spirv);
     ShaderDiskCache::ReleaseMapped(persisted->artifact.spirv);
+    require(!persisted->artifact.spirv.Materialized(), "releasing compressed pages materialized SPIR-V");
     requireSameArtifact(variant.artifact, persisted->artifact, "a mapped entry whose pages were released");
+    require(!persisted->artifact.spirv.Materialized(), "comparing compressed SPIR-V retained its decompressed words");
 }
 
 #ifdef _WIN32
@@ -1401,7 +1692,7 @@ void verifyLongHostPaths() {
             "the long-path cache entry was not correctly published before mapping");
     require(persisted != nullptr, "a long-path cache entry was not persisted and mapped");
     MEMORY_BASIC_INFORMATION region{};
-    require(VirtualQuery(persisted->artifact.spirv.data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED,
+    require(VirtualQuery(persisted->artifact.spirv.MappedBytes().data(), &region, sizeof(region)) == sizeof(region) && region.Type == MEM_MAPPED,
             "long-path persisted SPIR-V is not mapped");
     requireSameVariant(variant, *persisted, "long-path persist round trip");
     CompiledVariant loaded;
@@ -1560,6 +1851,50 @@ void verifyFailureMemoSwitch(const std::filesystem::path& self) {
     require(RunSelf(self, "--no-failure-memo") == 0, "the process with APS5_NO_FAILURE_MEMO=1 failed");
 }
 
+void verifyMaterializeDoesNotDecompress() {
+    ScopedZstdEnabled zstdGuard(true);
+    ScopedMaterializedSpirvBudget budgetGuard(0u);
+    ComputeRequest plain(true);
+    plain.code = {0xbf810000u};
+    plain.request.shader.code = plain.code;
+    plain.request.shader.codeAddress = 0x28000u;
+    plain.request.layout.pushConstantSizeBytes = 0u;
+    const auto plainHandle = PrepareShader(plain.request);
+    const auto& plainArtifact = GetPreparedArtifact(*plainHandle);
+    require(plainArtifact.spirv.Compressed() && !plainArtifact.spirv.Materialized(), "prepared plain compute shader was not stored compressed and unmaterialized");
+    ShaderDiskCache::SetMaterializedSpirvBudget(std::uint64_t{16} << 20u);
+    RequestMemoryView plainMemory(plain.request.context.memory);
+    const auto plainCapture = CaptureResources(plain.request, plainMemory.MakeRuntime(plain.request.context.userData, plain.request.shader.codeAddress), *plainHandle);
+    const auto plainMaterialized = MaterializeShader(plain.request, *plainCapture, *plainHandle);
+    require(!plainArtifact.spirv.Materialized() && !plainMaterialized->spirv.Materialized() && ShaderDiskCache::MaterializedSpirvBytes() == 0u, "materializing an unspecialized cached shader decompressed its SPIR-V before pipeline creation");
+    ComputeRequest plainFresh(false);
+    plainFresh.code = plain.code;
+    plainFresh.request.shader.code = plainFresh.code;
+    plainFresh.request.shader.codeAddress = 0x28000u;
+    plainFresh.request.layout.pushConstantSizeBytes = 0u;
+    require(std::ranges::equal(plainMaterialized->spirv.Words(), Recompile(plainFresh.request).spirv.Words()), "materialized cached shader SPIR-V differs from a fresh compile");
+
+    ShaderDiskCache::SetMaterializedSpirvBudget(0u);
+    ComputeRequest specialized(true);
+    specialized.request.shader.codeAddress = 0x28400u;
+    const auto specializedHandle = PrepareShader(specialized.request);
+    const auto& specializedArtifact = GetPreparedArtifact(*specializedHandle);
+    require(specializedArtifact.spirv.Compressed() && !specializedArtifact.spirv.Materialized(), "prepared specialized compute shader was not stored compressed and unmaterialized");
+    RequestMemoryView specializedMemory(specialized.request.context.memory);
+    const auto firstCapture = CaptureResources(specialized.request, specializedMemory.MakeRuntime(specialized.request.context.userData, specialized.request.shader.codeAddress), *specializedHandle);
+    const auto firstResult = MaterializeShader(specialized.request, *firstCapture, *specializedHandle);
+    ShaderDiskCache::Flush();
+    ShaderDiskCache::SetMaterializedSpirvBudget(0u);
+    ShaderDiskCache::SetMaterializedSpirvBudget(std::uint64_t{16} << 20u);
+    require(!specializedArtifact.spirv.Materialized() && ShaderDiskCache::MaterializedSpirvBytes() == 0u, "clearing the materialized budget did not evict the base shader");
+    specialized.userData[0] += 0x10000u;
+    const auto secondCapture = CaptureResources(specialized.request, specializedMemory.MakeRuntime(specialized.request.context.userData, specialized.request.shader.codeAddress), *specializedHandle);
+    const auto secondResult = MaterializeShader(specialized.request, *secondCapture, *specializedHandle);
+    require(!specializedArtifact.spirv.Materialized() && ShaderDiskCache::MaterializedSpirvBytes() == 0u, "materializing a cached specialized shader decompressed its base SPIR-V");
+    require(std::ranges::equal(secondResult->spirv.Words(), firstResult->spirv.Words()), "cached specialized shader SPIR-V changed across materializations");
+    ShaderDiskCache::SetMaterializedSpirvBudget(0u);
+}
+
 void verifyInvocationIsolation() {
     ComputeRequest request(true);
     const auto first = Recompile(request.request);
@@ -1568,7 +1903,7 @@ void verifyInvocationIsolation() {
     require(first.variantId != 0 && first.variantId == second.variantId, "a buffer address change did not reuse the artifact");
     require(second.cacheHit, "the second invocation missed the compiled cache");
     requireSameArtifact(first, second, "invocations sharing an artifact");
-    require(first.spirv.data() == second.spirv.data(), "invocations duplicated SPIR-V storage");
+    require(first.spirv.Words().data() == second.spirv.Words().data(), "invocations duplicated SPIR-V storage");
     require(!sameBindings(first.bindings, second.bindings) || first.pushConstants != second.pushConstants, "the second invocation reused stale resource data");
     request.userData[0] -= 0x10000u;
     const auto restored = Recompile(request.request);
@@ -1591,17 +1926,17 @@ void verifyInvocationIsolation() {
         const auto changed = Recompile(request.request);
         require(changed.cacheHit && first.variantId == changed.variantId, "buffer metadata changed the compiled variant");
         if ((descriptor[0] & 3u) == (original[0] & 3u) && (descriptor[1] & 0xffff0000u) == (original[1] & 0xffff0000u) && descriptor[3] == original[3] && (descriptor[0] != 0u || (descriptor[1] & 0xffffu) != 0u)) {
-            require(first.spirv.data() == changed.spirv.data() && first.PipelineVariantId() == changed.PipelineVariantId(), "buffer address or size rebuilt the specialized module");
+            require(first.spirv.Words().data() == changed.spirv.Words().data() && first.PipelineVariantId() == changed.PipelineVariantId(), "buffer address or size rebuilt the specialized module");
         }
         if (descriptor[2] == 0u) {
-            require(first.spirv.data() == changed.spirv.data() && first.PipelineVariantId() == changed.PipelineVariantId(), "a null V# did not specialize with the bound slot's substitute");
+            require(first.spirv.Words().data() == changed.spirv.Words().data() && first.PipelineVariantId() == changed.PipelineVariantId(), "a null V# did not specialize with the bound slot's substitute");
             continue;
         }
         ComputeRequest fresh(false);
         fresh.userData = descriptor;
         requireSameResult(Recompile(fresh.request), changed, "reused binding plan against fresh compilation");
         const auto repeated = Recompile(request.request);
-        require(changed.spirv.data() == repeated.spirv.data() && changed.PipelineVariantId() == repeated.PipelineVariantId(), "buffer specialization did not reuse its module");
+        require(changed.spirv.Words().data() == repeated.spirv.Words().data() && changed.PipelineVariantId() == repeated.PipelineVariantId(), "buffer specialization did not reuse its module");
     }
     request.userData = original;
     request.userData[3] |= 0x40000000u;
@@ -1620,11 +1955,12 @@ void verifyBufferAlignmentSpecialization() {
     const auto misses = diskMisses();
     const auto aligned = Recompile(request.request);
     const auto countAtomics = [](const RecompileResult& result) {
+        const auto words = result.spirv.Words();
         std::size_t atomics = 0;
-        for (std::size_t cursor = 5; cursor < result.spirv.size();) {
-            const auto count = result.spirv[cursor] >> 16u;
-            require(count != 0u && count <= result.spirv.size() - cursor, "invalid specialized buffer instruction");
-            if ((result.spirv[cursor] & 0xffffu) == spv::OpAtomicCompareExchange) ++atomics;
+        for (std::size_t cursor = 5; cursor < words.size();) {
+            const auto count = words[cursor] >> 16u;
+            require(count != 0u && count <= words.size() - cursor, "invalid specialized buffer instruction");
+            if ((words[cursor] & 0xffffu) == spv::OpAtomicCompareExchange) ++atomics;
             cursor += count;
         }
         return atomics;
@@ -1637,11 +1973,11 @@ void verifyBufferAlignmentSpecialization() {
         require(countAtomics(unaligned) == 2u, "unaligned DWORD store did not split into two atomic updates");
         request.userData[0] += 0x10000u;
         const auto relocated = Recompile(request.request);
-        require(unaligned.spirv.data() == relocated.spirv.data(), "relocation with unchanged alignment rebuilt the buffer specialization");
+        require(unaligned.spirv.Words().data() == relocated.spirv.Words().data(), "relocation with unchanged alignment rebuilt the buffer specialization");
     }
     request.userData[0] = 0x10000000u;
     const auto restored = Recompile(request.request);
-    require(restored.spirv.data() == aligned.spirv.data(), "unaligned buffers replaced the aligned specialization");
+    require(restored.spirv.Words().data() == aligned.spirv.Words().data(), "unaligned buffers replaced the aligned specialization");
 }
 
 void verifyBindingPlanSelection() {
@@ -2976,6 +3312,7 @@ std::filesystem::path planEntryPath(PlanFixture& fixture) {
 
 int runPlanLoadingProcess(std::string_view mode) {
     if (mode == "--load-plan-switch") setEnvironment("APS5_TRACE_IMAGE_TABLE", "1");
+    if (mode == "--load-plan-zstd-off") setEnvironment("APS5_NO_SHADER_CACHE_ZSTD", "1");
     if (mode == "--load-plan-off") setEnvironment("APS5_NO_PERF_DISK_PLANS", "1");
     if (mode == "--load-plan-reuse-off") {
         setEnvironment("APS5_NO_TABLE_SNAPSHOT_REUSE", "1");
@@ -2994,7 +3331,7 @@ int runPlanLoadingProcess(std::string_view mode) {
         std::cout << "a process with another switch value rebuilt all " << count << " plans\n";
         return 0;
     }
-    if (mode == "--load-plan") {
+    if (mode == "--load-plan" || mode == "--load-plan-zstd-off") {
         require(builds == 0u && totals.planHits == count && totals.planMisses == 0u && totals.planLoadFailures == 0u && totals.hits == count && totals.misses == 0u, "the second process ran the front end" + counts);
     } else if (mode == "--load-plan-reuse-off") {
         require(builds == 0u && totals.planHits == count && totals.planMisses == 0u && totals.planLoadFailures == 0u && totals.hits == count && totals.misses == 0u, "turning the image table reuse off changed the stored plan or variant keys" + counts);
@@ -3059,6 +3396,7 @@ void verifyPlanAcrossProcesses(const std::filesystem::path& self) {
     const auto run = [&](const char* mode) {
         require(RunSelf(self, mode) == 0, std::string("the process ") + mode + " failed");
     };
+    run("--load-plan-zstd-off");
     run("--load-plan");
     run("--load-plan-off");
     run("--load-plan-reuse-off");
@@ -3144,6 +3482,14 @@ int main(int argc, char** argv) {
             std::cout << "artifact codec tests passed\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--zstd-codec") {
+            verifyZstdRoundTrip();
+            verifyZstdConcurrent();
+            verifyMaterializedLruRecency();
+            verifyLeaseLifetime();
+            std::cout << "zstd codec tests passed\n";
+            return 0;
+        }
 #ifdef _WIN32
         if (argc == 2 && std::string_view(argv[1]) == "--host-stderr") {
             verifyHostStandardError();
@@ -3174,6 +3520,10 @@ int main(int argc, char** argv) {
         verifyResultRoundTrip();
         verifyElementFlags();
         verifyEntryRoundTrip();
+        verifyZstdRoundTrip();
+        verifyZstdConcurrent();
+        verifyMaterializedLruRecency();
+        verifyLeaseLifetime();
         verifyPrebuiltPack(directory / "packs");
         verifyArtifactStorageIsolation();
         verifyHashBytes();
@@ -3184,6 +3534,7 @@ int main(int argc, char** argv) {
         verifyPlanKey();
         verifySharedPlans();
         verifyStore();
+        verifyOversizedStore();
         verifySpecializedStore();
         verifySpecializedSwitch(argv[0]);
         verifyPersist();
@@ -3193,6 +3544,7 @@ int main(int argc, char** argv) {
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();
         verifyFailureMemoSwitch(ArgumentPath(argv, 0));
+        verifyMaterializeDoesNotDecompress();
         verifyInvocationIsolation();
         verifyBufferAlignmentSpecialization();
         verifyBindingPlanSelection();

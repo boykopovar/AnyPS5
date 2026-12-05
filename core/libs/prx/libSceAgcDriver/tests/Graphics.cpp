@@ -10698,6 +10698,28 @@ void framebufferOwnerTests() {
         fragment.spirv = makeModule({.fragment = true});
         const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
         Pipeline pipeline(context, state, VertexInputLayout{}, PipelineSetLayouts{}, shaders);
+        {
+            Context rectContext = context;
+            rectContext.tessellationShader = true;
+            rectContext.limits.maxTessellationPatchSize = 4u;
+            State rectState = state;
+            rectState.rectList = true;
+            const auto rawVertex = makeModule({});
+            static std::atomic<unsigned> materializeCount{0u};
+            materializeCount.store(0u, std::memory_order_relaxed);
+            const auto compressedWords = std::make_shared<std::vector<std::uint32_t>>(rawVertex);
+            const auto countingMaterialize = +[](std::span<const std::byte> bytes, std::size_t wordCount, ShaderRecompiler::SpirvContentHash, std::array<std::uint32_t, 2>, bool) -> std::shared_ptr<const ShaderRecompiler::SharedSpirv::Buffer> {
+                materializeCount.fetch_add(1u, std::memory_order_relaxed);
+                auto copy = std::make_unique_for_overwrite<std::uint32_t[]>(wordCount);
+                std::memcpy(copy.get(), bytes.data(), wordCount * sizeof(std::uint32_t));
+                return std::make_shared<const ShaderRecompiler::SharedSpirv::Buffer>(ShaderRecompiler::SharedSpirv::Buffer{std::move(copy), wordCount});
+            };
+            ShaderRecompiler::RecompileResult compressedVertex;
+            compressedVertex.spirv = ShaderRecompiler::SharedSpirv(compressedWords, std::as_bytes(std::span<const std::uint32_t>(*compressedWords)), compressedWords->size(), ShaderRecompiler::HashSpirvContent(*compressedWords), {(*compressedWords)[0], (*compressedWords)[1]}, false, countingMaterialize);
+            const std::array<CompiledShader, 2> rectShaders{{{ShaderRecompiler::ShaderStage::Vertex, &compressedVertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+            Pipeline rectPipeline(rectContext, rectState, VertexInputLayout{}, PipelineSetLayouts{}, rectShaders);
+            Require(materializeCount.load(std::memory_order_relaxed) == 1u, "Pipeline::Pipeline decompressed a compressed vertex shader more than once when DemoteVertexLayerOutput returned no patch");
+        }
         const std::array<VkImageView, 1> views{makeHandle<VkImageView>()};
         std::array<std::shared_ptr<void>, 1> owners{std::make_shared<int>(1)};
         const std::weak_ptr<void> firstOwner = owners[0];
@@ -13796,10 +13818,11 @@ void validationTests() {
         pixel.spirv = ShaderRecompiler::SpecializeSpirv(makeModule({.fragment = true, .terminateInvocation = true}));
         std::size_t terminates = 0;
         std::size_t declarations = 0;
-        for (std::size_t at = 5; at < pixel.spirv.size(); at += pixel.spirv[at] >> 16u) {
-            const auto op = pixel.spirv[at] & 0xffffu;
+        const auto words = pixel.spirv.Words();
+        for (std::size_t at = 5; at < words.size(); at += words[at] >> 16u) {
+            const auto op = words[at] & 0xffffu;
             if (op == spv::OpTerminateInvocation) ++terminates;
-            if (op == spv::OpExtension && std::string_view(reinterpret_cast<const char*>(&pixel.spirv[at + 1])) == "SPV_KHR_terminate_invocation") ++declarations;
+            if (op == spv::OpExtension && std::string_view(reinterpret_cast<const char*>(&words[at + 1])) == "SPV_KHR_terminate_invocation") ++declarations;
         }
         Require(terminates == 1u && declarations == 1u, "specialization dropped OpTerminateInvocation or its extension declaration");
         validateTerminate(true);
@@ -15186,9 +15209,9 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         const auto& constFirst = first;
         auto copy = first;
         const auto& constCopy = copy;
-        Require(!constFirst.Identity().Empty() && constFirst.Identity() == constCopy.Identity() && constFirst.spirv.data() == constCopy.spirv.data(), "a copied result did not share its module and identity");
+        Require(!constFirst.Identity().Empty() && constFirst.Identity() == constCopy.Identity() && constFirst.spirv.Words().data() == constCopy.spirv.Words().data(), "a copied result did not share its module and identity");
         copy.spirv[8] = 99;
-        Require(!(constCopy.Identity() == constFirst.Identity()) && constCopy.spirv.data() != constFirst.spirv.data() && constFirst.Identity() == module(1).Identity(), "writing a copied module did not give it an identity of its own");
+        Require(!(constCopy.Identity() == constFirst.Identity()) && constCopy.spirv.Words().data() != constFirst.spirv.Words().data() && constFirst.Identity() == module(1).Identity(), "writing a copied module did not give it an identity of its own");
         auto specialized = module(1);
         specialized.specialization.push_back({3, 4});
         Require(!(specialized.Identity() == constFirst.Identity()), "specialization constants did not enter the identity");

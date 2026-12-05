@@ -74,7 +74,7 @@ ShaderRecompiler::RecompileResult CompileResult(AgcDriver::VulkanDevice& device,
 std::uint64_t Compile(AgcDriver::VulkanDevice& device, const Case& item, bool window, bool* selects) {
     const auto result = CompileResult(device, item, window);
     *selects = result.windowSelects;
-    return Fnv(std::span<const std::uint32_t>(result.spirv.data(), result.spirv.size()));
+    return Fnv(result.spirv.Words());
 }
 
 void CheckStagedDeviceLifetime(AgcDriver::VulkanDevice& device) {
