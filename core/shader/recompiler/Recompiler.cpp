@@ -1932,7 +1932,7 @@ std::shared_ptr<const CompiledVariant> findOrCompileVariant(SourceEntry& source,
     if (disk) {
         ShaderDiskCache::BuildKey(request, HostSubgroupSize(request), diskKey);
         CompiledVariant loaded;
-        if (ShaderDiskCache::Load(diskKey, loaded)) {
+        if (ShaderDiskCache::Load(diskKey, loaded, request.target.nonConstantImageOffsets)) {
             loaded.layout = request.layout;
             loaded.artifact.variantId = nextVariantId();
             attachSubstitutes(loaded);

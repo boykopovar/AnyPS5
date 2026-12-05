@@ -135,7 +135,19 @@ public:
     [[nodiscard]] std::uint64_t U64() { return Raw<std::uint64_t>(); }
 
     template<typename TValue>
+    [[nodiscard]] TValue Enum(TValue last) {
+        const auto value = U32();
+        if (value > static_cast<std::uint32_t>(last)) ok = false;
+        return ok ? static_cast<TValue>(value) : TValue{};
+    }
+
+    template<typename TValue>
     void Raws(std::vector<TValue>& values, std::size_t limit) requires std::is_trivially_copyable_v<TValue> {
+        List(values, limit, [](Reader& reader) { return reader.Raw<TValue>(); });
+    }
+
+    template<typename TValue, typename TDecode>
+    void List(std::vector<TValue>& values, std::size_t limit, TDecode decode) {
         const auto count = U64();
         if (!ok || count > limit || count > (bytes.size() - position) / sizeof(TValue)) {
             ok = false;
@@ -143,7 +155,7 @@ public:
             return;
         }
         values.resize(static_cast<std::size_t>(count));
-        for (auto& value : values) value = Raw<TValue>();
+        for (auto& value : values) value = decode(*this);
     }
 
 private:
@@ -251,9 +263,30 @@ void encodeState(Writer& writer, const State& state) {
     writer.U32(static_cast<std::uint32_t>(state.extraViewports.size()));
 }
 
+VkStencilOpState decodeStencil(Reader& reader) {
+    static_assert(sizeof(VkStencilOpState) == 7 * sizeof(std::uint32_t));
+    return {reader.Enum(VK_STENCIL_OP_DECREMENT_AND_WRAP), reader.Enum(VK_STENCIL_OP_DECREMENT_AND_WRAP),
+        reader.Enum(VK_STENCIL_OP_DECREMENT_AND_WRAP), reader.Enum(VK_COMPARE_OP_ALWAYS), reader.U32(), reader.U32(), reader.U32()};
+}
+
+VkPipelineColorBlendAttachmentState decodeBlend(Reader& reader) {
+    static_assert(sizeof(VkPipelineColorBlendAttachmentState) == 8 * sizeof(std::uint32_t));
+    VkPipelineColorBlendAttachmentState blend{};
+    blend.blendEnable = reader.U32();
+    blend.srcColorBlendFactor = reader.Enum(VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA);
+    blend.dstColorBlendFactor = reader.Enum(VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA);
+    blend.colorBlendOp = reader.Enum(VK_BLEND_OP_MAX);
+    blend.srcAlphaBlendFactor = reader.Enum(VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA);
+    blend.dstAlphaBlendFactor = reader.Enum(VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA);
+    blend.alphaBlendOp = reader.Enum(VK_BLEND_OP_MAX);
+    blend.colorWriteMask = reader.U32();
+    if (blend.blendEnable > VK_TRUE || blend.colorWriteMask > (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT)) reader.Fail();
+    return blend;
+}
+
 void decodeState(Reader& reader, State& state) {
     state = State{};
-    state.stages.path = static_cast<ShaderPath>(reader.U32());
+    state.stages.path = reader.Enum(ShaderPath::TessellationGeometry);
     state.stages.vertexWaveSize = reader.U32();
     state.stages.fragmentWaveSize = reader.U32();
     state.meshLayerBase = reader.U32();
@@ -264,19 +297,19 @@ void decodeState(Reader& reader, State& state) {
     if (reader.Bool()) decodeMesh(reader, state.stages.tessellationGeometry.emplace());
     if (reader.Bool()) {
         auto& depth = state.depth.emplace();
-        depth.format = static_cast<VkFormat>(reader.U32());
+        depth.format = reader.Enum(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
         depth.samples = reader.U32();
     }
     state.depthTest = reader.Bool();
     state.depthWrite = reader.Bool();
-    state.depthCompare = static_cast<VkCompareOp>(reader.U32());
+    state.depthCompare = reader.Enum(VK_COMPARE_OP_ALWAYS);
     state.depthBoundsTest = reader.Bool();
     state.depthBias = reader.Bool();
     state.depthBiasClamp = reader.Raw<float>();
     state.depthBiasPerFace = reader.Bool();
     state.stencilTest = reader.Bool();
-    state.stencilFront = reader.Raw<VkStencilOpState>();
-    state.stencilBack = reader.Raw<VkStencilOpState>();
+    state.stencilFront = decodeStencil(reader);
+    state.stencilBack = decodeStencil(reader);
     if (reader.Bool()) state.stencilReplayReference = 0u;
     const auto colors = reader.U64();
     if (!reader.Ok() || colors > 8u) {
@@ -286,30 +319,30 @@ void decodeState(Reader& reader, State& state) {
     }
     for (std::uint64_t index = 0; index < colors; ++index) {
         ColorTarget color{};
-        color.format = static_cast<VkFormat>(reader.U32());
+        color.format = reader.Enum(VK_FORMAT_ASTC_12x12_SRGB_BLOCK);
         color.exportIndex = reader.U32();
         color.componentMapping = reader.Raw<std::uint8_t>();
         color.partialWriteMask = reader.Raw<std::uint32_t>();
         color.mergeBlend = reader.Raw<std::uint32_t>();
         state.colors.push_back(color);
     }
-    reader.Raws(state.blends, 8u);
+    reader.List(state.blends, 8u, decodeBlend);
     for (auto& value : state.blendConstants) value = reader.Raw<float>();
     state.hasColorTarget = reader.Bool();
     state.rectList = reader.Bool();
     state.dualSourceBlend = reader.Bool();
     state.reversedBlend = reader.U32();
     state.colorRop = static_cast<std::uint8_t>(reader.U32());
-    state.topology = static_cast<VkPrimitiveTopology>(reader.U32());
+    state.topology = reader.Enum(VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     state.primitiveRestart = reader.Bool();
     state.negativeOneToOne = reader.Bool();
     state.depthClamp = reader.Bool();
-    state.conservativeRasterization = static_cast<VkConservativeRasterizationModeEXT>(reader.U32());
+    state.conservativeRasterization = reader.Enum(VK_CONSERVATIVE_RASTERIZATION_MODE_UNDERESTIMATE_EXT);
     state.cullMode = reader.U32();
-    state.polygonMode = static_cast<VkPolygonMode>(reader.U32());
+    state.polygonMode = reader.Enum(VK_POLYGON_MODE_POINT);
     state.lineWidth = std::bit_cast<float>(reader.U32());
-    state.frontFace = static_cast<VkFrontFace>(reader.U32());
-    state.provokingVertexMode = static_cast<VkProvokingVertexModeEXT>(reader.U32());
+    state.frontFace = reader.Enum(VK_FRONT_FACE_CLOCKWISE);
+    state.provokingVertexMode = reader.Enum(VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT);
     state.samples = reader.U32();
     for (auto& value : state.sampleLocations) value = reader.Raw<std::uint8_t>();
     state.customSampleLocations = reader.Bool();
@@ -354,20 +387,28 @@ void encodeRecipe(Writer& writer, const GraphicsPipelineRecipe& recipe) {
 
 bool decodeRecipe(Reader& reader, GraphicsPipelineRecipe& recipe) {
     recipe = GraphicsPipelineRecipe{};
-    recipe.attachmentLayout = static_cast<VkImageLayout>(reader.U32());
+    const auto layout = reader.U32();
+    if (layout != VK_IMAGE_LAYOUT_GENERAL && layout != VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL) return false;
+    recipe.attachmentLayout = static_cast<VkImageLayout>(layout);
     const auto stages = reader.U64();
     if (!reader.Ok() || stages > 8u) return false;
     for (std::uint64_t index = 0; index < stages; ++index) {
         GraphicsPipelineRecipe::Stage stage{};
-        stage.stage = static_cast<ShaderRecompiler::ShaderStage>(reader.U32());
+        stage.stage = reader.Enum(ShaderRecompiler::ShaderStage::Mesh);
         stage.identity.low = reader.U64();
         stage.identity.high = reader.U64();
         stage.pushConstantOffset = reader.U32();
         stage.generated = reader.Bool();
         recipe.stages.push_back(stage);
     }
-    reader.Raws(recipe.vertexInput.bindings, 64u);
-    reader.Raws(recipe.vertexInput.attributes, 64u);
+    reader.List(recipe.vertexInput.bindings, 64u, [](Reader& in) {
+        static_assert(sizeof(VkVertexInputBindingDescription) == 3 * sizeof(std::uint32_t));
+        return VkVertexInputBindingDescription{in.U32(), in.U32(), in.Enum(VK_VERTEX_INPUT_RATE_INSTANCE)};
+    });
+    reader.List(recipe.vertexInput.attributes, 64u, [](Reader& in) {
+        static_assert(sizeof(VkVertexInputAttributeDescription) == 4 * sizeof(std::uint32_t));
+        return VkVertexInputAttributeDescription{in.U32(), in.U32(), in.Enum(VK_FORMAT_ASTC_12x12_SRGB_BLOCK), in.U32()};
+    });
     reader.Raws(recipe.mainLayoutKey, 4096u);
     reader.Raws(recipe.fragmentLayoutKey, 4096u);
     recipe.splitSets = reader.Bool();
@@ -960,11 +1001,12 @@ private:
                     std::memcpy(&identity.high, payload.data() + 8, sizeof(identity.high));
                     std::uint32_t stage = 0;
                     std::memcpy(&stage, payload.data() + 16, sizeof(stage));
-                    bool decoded = !decode;
+                    const bool validStage = stage <= static_cast<std::uint32_t>(ShaderRecompiler::ShaderStage::Mesh);
+                    bool decoded = !decode && validStage;
                     if (decode && !loaded.indexModules.contains(identity)) {
                         ShaderRecompiler::RecompileResult result;
                         std::vector<std::byte> module;
-                        decoded = expandModule(payload, module) && ShaderRecompiler::ShaderDiskCache::DecodeResult(module, result) && (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(result) : result.Identity()) == identity;
+                        decoded = validStage && expandModule(payload, module) && ShaderRecompiler::ShaderDiskCache::DecodeResult(module, result) && (static_cast<ShaderRecompiler::ShaderStage>(stage) == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(result) : result.Identity()) == identity;
                         if (decoded) loaded.modules.emplace(identity, LoadedModule{static_cast<ShaderRecompiler::ShaderStage>(stage), payloadOffset, record.payloadBytes, record.payloadHash, static_cast<std::uint32_t>(module.size())});
                         else ++dropped;
                     }
@@ -1382,7 +1424,7 @@ public:
     // The context keeps the device's buffer pool: a store entry is alive for a draw only while its
     // pool is the draw's (the pool tells device instances apart), so the entries built here must
     // name it. The pool is released with the replay, before the device's teardown resets it.
-    Replay(Context context, PipelineJournalHooks hooks, unsigned threads) : context(std::move(context)), hooks(std::move(hooks)), active(threads) {
+    Replay(Context context, PipelineJournalHooks hooks, bool nonConstantImageOffsets, unsigned threads) : context(std::move(context)), hooks(std::move(hooks)), nonConstantImageOffsets(nonConstantImageOffsets), active(threads) {
         started = std::chrono::steady_clock::now();
         replayCounters().threads.store(threads, std::memory_order_relaxed);
         replayCounters().heldPeak.store(0, std::memory_order_relaxed);
@@ -1469,6 +1511,7 @@ private:
         if (!expandModule(payload, *bytes)) return nullptr;
         auto result = std::make_shared<ShaderRecompiler::RecompileResult>();
         if (!ShaderRecompiler::ShaderDiskCache::DecodeResult(*bytes, *result, bytes) || !((module.stage == ShaderRecompiler::ShaderStage::Compute ? DescribedPipelineIdentity(*result) : result->Identity()) == identity)) return nullptr;
+        if (!ShaderRecompiler::ShaderDiskCache::ValidateCachedSpirv(result->spirv.Words(), nonConstantImageOffsets)) return nullptr;
         return result;
     }
 
@@ -1550,6 +1593,7 @@ private:
 
     Context context;
     PipelineJournalHooks hooks;
+    const bool nonConstantImageOffsets;
     std::vector<std::thread> workers;
     std::once_flag loadOnce;
     LoadedJournal loaded;
@@ -1727,11 +1771,11 @@ std::uint64_t PipelineJournalDeviceFingerprint(const VkPhysicalDeviceProperties&
     return ShaderRecompiler::HashSpirvWords(words, 0x6a6f75726e616c01ull);
 }
 
-std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks) {
+std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context& context, std::uint64_t deviceFingerprint, PipelineJournalHooks hooks, bool nonConstantImageOffsets) {
     if (!Journal::Instance().Enabled() || !Journal::Instance().Bind(deviceFingerprint)) return nullptr;
     const auto threads = static_cast<unsigned>(configured("APS5_PIPELINE_JOURNAL_THREADS", std::max(1u, std::thread::hardware_concurrency() / 2u), std::numeric_limits<unsigned>::max()));
     if (threads == 0) return nullptr;
-    return std::make_shared<Replay>(context, std::move(hooks), threads);
+    return std::make_shared<Replay>(context, std::move(hooks), nonConstantImageOffsets, threads);
 }
 
 }
