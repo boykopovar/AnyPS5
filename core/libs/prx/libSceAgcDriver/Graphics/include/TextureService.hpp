@@ -249,7 +249,7 @@ private:
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void prepareServedTable(Tracked& table, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
-    void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock);
+    void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool deferFull = false);
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);

@@ -223,7 +223,8 @@ std::uint32_t DescriptorHeap::allocate(Array array, const VkDescriptorImageInfo&
         slots.free.pop_back();
         slots.entries[slot] = entry;
     } else {
-        Require(slot < slots.capacity, std::string("the descriptor heap has no free ") + ArrayNames[static_cast<std::size_t>(array)] + " slot: " + std::to_string(slots.capacity) + " are live or retiring");
+        if (slot >= slots.capacity)
+            throw DescriptorHeapExhausted(std::string("AGC graphics: the descriptor heap has no free ") + ArrayNames[static_cast<std::size_t>(array)] + " slot: " + std::to_string(slots.capacity) + " are live or retiring");
         const auto needed = slots.entries.size() + 1u;
         const auto reserve = [&](auto& storage) {
             if (needed <= storage.capacity()) return;

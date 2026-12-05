@@ -712,8 +712,9 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     releaseResolution(old, recorder);
 }
 
-void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock) {
+void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock, bool deferFull) {
     std::size_t index = 0;
+    std::size_t deferred = 0;
     try {
         for (; index < prepared.size(); ++index) {
             auto& item = prepared[index];
@@ -747,14 +748,25 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 Require(permanent || refusalSerial == memory->MappingSerial(), "the texture mapping changed during bindless key resolution");
                 resolution.value.fault = refuse(item.key, refusal, permanent);
             }
-            install(item.key, std::move(resolution), recorder);
+            const auto retry = [&] {
+                if (!deferFull) throw;
+                if (deferred != index) prepared[deferred] = std::move(item);
+                ++deferred;
+            };
+            try {
+                install(item.key, std::move(resolution), recorder);
+            } catch (const BindlessKeyTableFull&) {
+                retry();
+            } catch (const DescriptorHeapExhausted&) {
+                retry();
+            }
         }
     } catch (...) {
         if (!lock.owns_lock()) lock.lock();
-        prepared.erase(prepared.begin(), prepared.begin() + static_cast<std::ptrdiff_t>(index));
+        prepared.erase(prepared.begin() + static_cast<std::ptrdiff_t>(deferred), prepared.begin() + static_cast<std::ptrdiff_t>(index));
         throw;
     }
-    prepared.clear();
+    prepared.resize(deferred);
 }
 
 void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& lock, std::size_t limit) {
@@ -993,7 +1005,7 @@ void TextureService::commitMisses(Recorder& recorder, Lock& lock, bool backgroun
             if (background) totals.workerCommitted += done;
         };
         try {
-            commitPrepared(*batch, recorder, lock);
+            commitPrepared(*batch, recorder, lock, true);
         } catch (...) {
             account();
             throw;
