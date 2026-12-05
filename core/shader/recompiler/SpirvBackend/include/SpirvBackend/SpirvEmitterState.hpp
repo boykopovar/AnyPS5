@@ -94,7 +94,6 @@ struct SpirvBindlessProbe {
     std::uint32_t samplerWords = 0;
     std::uint32_t extra = 0;
     std::uint32_t result = 0;
-    std::uint32_t uniform = 0;
     std::uint32_t invalid = 0;
     std::uint32_t base = 0;
     std::uint32_t unreadable = 0;
@@ -293,7 +292,6 @@ struct SpirvEmitterState {
     std::uint32_t bindlessHeaderVariable = 0;
     std::array<std::uint32_t, 2> bindlessProbeFunctions {};
     std::array<std::uint32_t, 2> bindlessLookupFunctions {};
-    bool bindlessWaveUniform = false;
     bool bindlessQuadUniform = false;
     bool bindlessHoistPlanned = false;
     std::unordered_map<const IrBlock*, const IrBlock*> bindlessDominators;
