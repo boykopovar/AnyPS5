@@ -152,8 +152,8 @@ static thread_local bool brokenPipeWrite = false;
 void File::NoteBrokenPipeWrite() {
     brokenPipeWrite = true;
 }
-void File::RaiseBrokenPipeAfterWrite() {
-    if (std::exchange(brokenPipeWrite, false)) RaiseBrokenPipeSignal_nid_no_patch();
+void File::RaiseBrokenPipeAfterWrite(bool failed) {
+    if (std::exchange(brokenPipeWrite, false) && failed) RaiseBrokenPipeSignal_nid_no_patch();
 }
 static std::int64_t NativeWrite(int fd, const void* buf, std::size_t n) {
     const auto positioned = File::LockPositionedTransfer(fd);

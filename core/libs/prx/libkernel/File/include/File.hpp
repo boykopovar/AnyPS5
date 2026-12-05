@@ -49,14 +49,14 @@ inline std::int64_t KernelFileResult(int saved, std::int64_t result) {
 }
 #ifdef _WIN32
 void NoteBrokenPipeWrite();
-void RaiseBrokenPipeAfterWrite();
+void RaiseBrokenPipeAfterWrite(bool failed);
 #endif
 template <typename TCall>
 auto RunKernelFileCall(TCall call) {
     const int saved = *__error_nid_postfix();
     const auto result = call();
 #ifdef _WIN32
-    RaiseBrokenPipeAfterWrite();
+    RaiseBrokenPipeAfterWrite(result < 0);
 #endif
     return KernelFileResult(saved, result);
 }
