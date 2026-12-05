@@ -3891,7 +3891,8 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         const bool derivatives = inst.Opcode() == IrOpcode::ImageQueryLod ||
             ((inst.Opcode() == IrOpcode::ImageSampleRaw || inst.Opcode() == IrOpcode::ImageGatherRaw) &&
              !ImageSampleExplicitLod(memory.imageSampleFlags, state.program.Resources().stage));
-        if (state.bindlessQuadUniform && derivatives) {
+        if (derivatives && state.program.Resources().stage == IrShaderStage::Pixel) {
+            if (!state.bindlessQuadUniform) FailEmit("bindless fragment image derivatives require quad-uniform sampling");
             EmitBindlessQuadSamples(ctx, inst, base, modes, access);
             return;
         }
