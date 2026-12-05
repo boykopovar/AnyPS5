@@ -646,6 +646,8 @@ public:
         return (state.load() & (UcrtReading | UcrtUpdate)) != 0;
 #elif defined(__GLIBC__)
         return ::__freadable(GetHandle()) != 0;
+#elif defined(__APPLE__)
+        return (GetHandle()->_flags & (__SRD | __SRW)) != 0;
 #else
         return true;
 #endif
@@ -659,6 +661,8 @@ public:
         return (state.load() & (UcrtWriting | UcrtUpdate)) != 0;
 #elif defined(__GLIBC__)
         return ::__fwritable(GetHandle()) != 0;
+#elif defined(__APPLE__)
+        return (GetHandle()->_flags & (__SWR | __SRW)) != 0;
 #else
         return true;
 #endif
@@ -697,6 +701,14 @@ public:
         const bool switched = ::_IO_switch_to_get_mode(native) == 0;
         SyncUnlockedStatus();
         return switched;
+#elif defined(__APPLE__)
+        if (!OpenForReading()) {
+            if (reportMode) errno = 9;
+            guestError = true;
+            SyncUnlockedStatus();
+            return false;
+        }
+        return true;
 #else
         return true;
 #endif

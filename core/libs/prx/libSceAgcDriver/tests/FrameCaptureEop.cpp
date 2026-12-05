@@ -154,23 +154,36 @@ void submitRewindFrame(std::byte* block, std::size_t frame, const Output& output
     waitPresented(output, presented + 1);
 }
 
-const char* captureDirectory() {
+std::filesystem::path captureDirectory() {
+#ifdef _WIN32
+    const wchar_t* directory = _wgetenv(L"APS5_FRAME_CAPTURE");
+#else
     const char* directory = std::getenv("APS5_FRAME_CAPTURE");
-    check(directory != nullptr && *directory != '\0', "APS5_FRAME_CAPTURE is not set");
+#endif
+    check(directory != nullptr && *directory != 0, "APS5_FRAME_CAPTURE is not set");
     return directory;
 }
 
-std::filesystem::path clearCaptureAndTrigger() {
+std::filesystem::path triggerPath() {
+#ifdef _WIN32
+    const wchar_t* trigger = _wgetenv(L"APS5_FRAME_CAPTURE_TRIGGER");
+#else
     const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
-    check(trigger != nullptr && *trigger != '\0', "the test needs APS5_FRAME_CAPTURE_TRIGGER");
+#endif
+    return trigger == nullptr ? std::filesystem::path() : std::filesystem::path(trigger);
+}
+
+std::filesystem::path clearCaptureAndTrigger() {
+    const auto trigger = triggerPath();
+    check(!trigger.empty(), "the test needs APS5_FRAME_CAPTURE_TRIGGER");
     const std::filesystem::path directory(captureDirectory());
     std::filesystem::remove(trigger);
     std::filesystem::remove_all(directory);
     return directory;
 }
 
-void checkCapturedFrames(const char* directory) {
-    const FrameCaptureReader reader{std::filesystem::path(directory)};
+void checkCapturedFrames(const std::filesystem::path& directory) {
+    const FrameCaptureReader reader{directory};
     check(!reader.Truncated(), "the capture is truncated");
     check(reader.Header().find("\"frames\":" + std::to_string(CapturedFrames)) != std::string::npos, "the capture header does not record " + std::to_string(CapturedFrames) + " frames: " + reader.Header());
     const auto& calls = reader.Calls();
@@ -191,7 +204,7 @@ void checkCapturedFrames(const char* directory) {
 }
 
 void testEopFramesCountOnce() {
-    const char* directory = captureDirectory();
+    const auto directory = captureDirectory();
     auto* const block = allocate();
     auto output = std::make_shared<Output>();
     AgcDriverRegisterVideoOutput_nid_postfix(Handle, output);
@@ -202,7 +215,7 @@ void testEopFramesCountOnce() {
 }
 
 void testRewindTailFramesCount() {
-    const char* directory = captureDirectory();
+    const auto directory = captureDirectory();
     std::filesystem::remove_all(directory);
     auto* const block = allocate();
     auto output = std::make_shared<Output>();
@@ -214,7 +227,7 @@ void testRewindTailFramesCount() {
 }
 
 void testRewindReleasedAfterCall() {
-    const char* directory = captureDirectory();
+    const auto directory = captureDirectory();
     std::filesystem::remove_all(directory);
     auto* const block = allocate();
     auto output = std::make_shared<Output>();
@@ -412,8 +425,8 @@ void testRecorderBeforeFirstSubmission(const std::string& mode) {
     check(recorder != nullptr, "the frame recorder is not active");
     const std::filesystem::path directory(captureDirectory());
     std::filesystem::remove_all(directory);
-    const char* const trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
-    if (trigger != nullptr) std::filesystem::remove(trigger);
+    const auto trigger = triggerPath();
+    if (!trigger.empty()) std::filesystem::remove(trigger);
     auto& driver = AgcDriver::DriverDetail::Driver::Get();
     auto* const block = allocate();
     auto* const label = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
@@ -434,7 +447,7 @@ void testRecorderBeforeFirstSubmission(const std::string& mode) {
     });
     AgcDriverWaitIdle_nid_postfix();
     check(*label == 1, "the submission did not write its label");
-    if (trigger != nullptr) { std::ofstream(trigger) << 1; }
+    if (!trigger.empty()) { std::ofstream(trigger) << 1; }
     recorder->FrameBoundary();
     if (!early) recorder->FrameBoundary();
     const FrameCaptureReader reader(directory);
@@ -458,7 +471,7 @@ void testRecorderStartsAfterAdmittedCalls() {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
     const auto directory = clearCaptureAndTrigger();
-    const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
+    const auto trigger = triggerPath();
     const auto started = [&] { return std::filesystem::exists(directory / FrameCaptureWriter::MemoryName); };
     std::atomic<bool> holding{false};
     std::atomic<std::uint64_t> waits{0};
@@ -571,8 +584,8 @@ std::size_t occurrences(const std::string& text, const std::string& needle) {
 void testWaitingRecorderReportsProgress() {
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
-    const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
-    const bool triggerFile = trigger != nullptr && *trigger != '\0';
+    const auto trigger = triggerPath();
+    const bool triggerFile = !trigger.empty();
     const char* scheduled = std::getenv("APS5_FRAME_CAPTURE_AT_FLIP");
     check(triggerFile != (scheduled != nullptr && *scheduled != '\0'), "the waiting log test needs exactly one of APS5_FRAME_CAPTURE_TRIGGER and APS5_FRAME_CAPTURE_AT_FLIP");
     const std::filesystem::path directory(captureDirectory());
