@@ -1787,7 +1787,7 @@ void materializeSingleTexelSamplers(const IrResourcePlan& plan, ResourceSnapshot
     constexpr std::uint32_t KeptDegammaBits = 0x80100000u;
     for (std::uint32_t index = 0; index < plan.info.samplers.size() && index < snapshot.samplers.size(); ++index) {
         auto& sampler = snapshot.samplers[index];
-        if (plan.info.samplers[index].table != NoTable || sampler.dwordCount != 4u) continue;
+        if (plan.info.samplers[index].table != NoTable || plan.info.samplers[index].foldTexelOffsetsOnly || sampler.dwordCount != 4u) continue;
         if ((sampler.dwords[0] & 7u) > 3u || ((sampler.dwords[0] >> 3u) & 7u) > 3u) continue;
         bool paired = false;
         bool singleTexel = true;
