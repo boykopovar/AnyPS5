@@ -298,6 +298,7 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
 
 int ReadGuestAddress(const void* address, std::uint32_t length,
                      std::array<std::uint8_t, sizeof(sockaddr_storage)>& snapshot) {
+    if (length > 255) return NET_ENAMETOOLONG;
     if (!address || length < 2) return NET_EINVAL;
     if (!GuestSocketReadGuest_nid_no_patch(snapshot.data(), address, std::min<std::size_t>(length, snapshot.size())))
         return NET_EFAULT;
@@ -1589,6 +1590,9 @@ int APS5_VABI sceNetListen(int s, int backlog) {
 }
 
 int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
+    std::uint32_t capacity = 0;
+    if (addr && (!GuestCopyIn_nid_no_patch(&capacity, addrlen, sizeof(capacity)) ||
+        !GuestCopyOut_nid_no_patch(addrlen, &capacity, sizeof(capacity)))) return fail(NET_EFAULT);
     Sock listener;
     {
         std::lock_guard lk(g_mutex);
@@ -1598,10 +1602,6 @@ int APS5_VABI sceNetAccept(int s, void* addr, uint32_t* addrlen) {
     }
     if (IsPeerSocket(listener)) NotImplemented_nid_no_patch(__func__);
     if (!listener.listening) return fail(NET_EINVAL);
-    if (addr && !addrlen) return fail(NET_EINVAL);
-    std::uint32_t capacity = 0;
-    if (addr && (!GuestCopyIn_nid_no_patch(&capacity, addrlen, sizeof(capacity)) ||
-        !GuestCopyOut_nid_no_patch(addrlen, &capacity, sizeof(capacity)))) return fail(NET_EFAULT);
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
     const NativeSocket accepted = native_transfer(*listener.native, 0, false, [&](int) {
@@ -2161,6 +2161,7 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
         }, true, static_cast<int>(len));
 #endif
     } else {
+        if (tolen > 255) return fail(NET_ENAMETOOLONG);
         std::array<std::uint8_t, sizeof(sockaddr_storage)> address{};
         const auto address_length = std::min<std::uint32_t>(tolen, address.size());
         if (address_length && !GuestSocketReadGuest_nid_no_patch(address.data(), to, address_length)) return fail(NET_EFAULT);
@@ -2318,7 +2319,6 @@ int64_t APS5_VABI sceNetRecvmsg(int s, NetMsghdr* msg, int flags) {
 }
 
 int APS5_VABI sceNetShutdown(int s, int how) {
-    if (how < 0 || how > 2) return fail(NET_EINVAL);
     Sock socket;
     {
         std::lock_guard lk(g_mutex);
@@ -2326,6 +2326,7 @@ int APS5_VABI sceNetShutdown(int s, int how) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         socket = it->second;
     }
+    if (how < 0 || how > 2) return fail(NET_EINVAL);
     if (::shutdown(socket.native->value, how) != 0) {
         const int error = native_error();
 #if defined(_WIN32) || defined(__APPLE__)
