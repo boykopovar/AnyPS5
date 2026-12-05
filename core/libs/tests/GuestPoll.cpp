@@ -418,6 +418,38 @@ static void PollsAResetStream() {
     for (const int descriptor : {server, listener}) Require(close_nid_postfix(descriptor) == 0);
 }
 
+#ifdef __linux__
+static void PollsANeverConnectedStream() {
+    constexpr short IgnoreEof = 0x2000;
+    for (const int family : {2, 28}) {
+        const int stream = socket_nid_postfix(family, 1, 0);
+        Require(stream >= 0);
+        for (const short events : {In, Out, static_cast<short>(In | Out), static_cast<short>(In | Out | IgnoreEof), short{0}}) {
+            GuestPollDescriptor wait{stream, events, 0};
+            Require(poll_nid_postfix(&wait, 1, 0) == 0 && wait.revents == 0);
+        }
+        GuestPollDescriptor waited{stream, static_cast<short>(In | Out), 0};
+        const auto start = std::chrono::steady_clock::now();
+        Require(poll_nid_postfix(&waited, 1, 100) == 0 && waited.revents == 0);
+        Require(std::chrono::steady_clock::now() - start >= std::chrono::milliseconds(90));
+        int pipe[2];
+        Require(pipe_nid_postfix(pipe) == 0);
+        std::thread writer([&] {
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+            const char byte = 'p';
+            Require(write_nid_postfix(pipe[1], &byte, 1) == 1);
+        });
+        GuestPollDescriptor mixed[2]{{stream, static_cast<short>(In | Out), 0}, {pipe[0], In, 0}};
+        const auto mixedStart = std::chrono::steady_clock::now();
+        Require(poll_nid_postfix(mixed, 2, 5000) == 1 && mixed[0].revents == 0 && mixed[1].revents == In);
+        Require(std::chrono::steady_clock::now() - mixedStart >= std::chrono::milliseconds(40));
+        writer.join();
+        Require(close_nid_postfix(pipe[0]) == 0 && close_nid_postfix(pipe[1]) == 0);
+        Require(close_nid_postfix(stream) == 0);
+    }
+}
+#endif
+
 static void PollsAHungUpSocketWithoutPollout() {
     const int listener = socket_nid_postfix(2, 1, 0);
     Require(listener >= 0);
@@ -745,6 +777,7 @@ int main() {
     PollsAPipeClosedDuringTheWait();
 #ifdef __linux__
     PollsAPipeClosedBeforeItsStatusQuery();
+    PollsANeverConnectedStream();
 #endif
     PollsAHungUpSocketWithoutPollout();
     IgnoresEventBitsSocketsPipesAndKqueuesDoNotKnow();
