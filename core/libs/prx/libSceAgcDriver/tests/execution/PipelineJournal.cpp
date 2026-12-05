@@ -1010,6 +1010,12 @@ void CompileOnlyReplayTests() {
         const auto after = Snapshot();
         Require(after.journal.replaySkipped == before.journal.replaySkipped + 1 && after.journal.replayFailed == before.journal.replayFailed && after.journal.replayRejected == before.journal.replayRejected, "compile-only replay did not skip exactly the graphics record");
         Require(warm.ComputePipelinesCreated() == 1, "the compile-only device did not count its compute pipeline");
+        const auto code = ComputeCode(0);
+        const auto shader = CompileCompute(warm, code, AddressWords(compute), 32);
+        const std::array<AgcDriver::Graphics::CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
+        const bool push = AgcDriver::Graphics::PushConstantStages(stages) != 0;
+        Require(warm.ReplayComputePipeline(shader, push) == AgcDriver::Graphics::ComputePipelineReplayStatus::Built &&
+                warm.HasComputePipeline(shader), "compile-only replay did not retain the compute pipeline for teardown");
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
