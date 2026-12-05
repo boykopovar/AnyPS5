@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "uresimp.h"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,10 @@ std::int8_t NativeHasNext(const UResourceBundle* bundle) {
 
 void NativeInit(UResourceBundle* bundle) {
     ures_initStackObject(bundle);
+}
+
+std::int32_t NativeType(const UResourceBundle* bundle) {
+    return ures_getType(bundle);
 }
 
 }
@@ -122,6 +127,61 @@ using LocaleGetter = const char* (APS5_VABI*)(const UResourceBundle*, std::int32
 static_assert(std::is_same_v<decltype(&ures_getLocale_nid_postfix), LocaleGetter>);
 static_assert(std::is_same_v<decltype(&ures_getLocaleInternal_nid_postfix), LocaleGetter>);
 
+void CheckCppBundleType() {
+    using TypeGetter = std::int32_t (APS5_VABI*)(const void*);
+    static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle7getTypeEv_nid_postfix), TypeGetter>);
+    struct alignas(8) GuestTypeBundle {
+        std::array<std::byte, 172> prefix;
+        std::uint32_t resource;
+        std::array<std::byte, 24> suffix;
+    };
+    static_assert(sizeof(GuestTypeBundle) == 200);
+    static_assert(offsetof(GuestTypeBundle, resource) == 172);
+    struct TypeObject {
+        std::uintptr_t vtable;
+        const UResourceBundle* resource;
+        std::uintptr_t locale;
+    };
+    static_assert(offsetof(TypeObject, resource) == 8);
+    constexpr TypeGetter getType = _ZNK6icu_6814ResourceBundle7getTypeEv_nid_postfix;
+    constexpr std::array<std::int32_t, 16> publicTypes{0, 1, 2, 3, 2, 2, 0, 7, 8, 8, -1, -1, -1, -1, 14, -1};
+    UResourceBundle native{};
+    NativeInit(&native);
+    GuestTypeBundle guest{};
+    guest.prefix.fill(std::byte{0x5a});
+    guest.suffix.fill(std::byte{0xa5});
+    const auto* guestResource = reinterpret_cast<const UResourceBundle*>(&guest);
+    TypeObject object{1, guestResource, 1};
+    for (std::uint32_t type = 0; type < publicTypes.size(); ++type) {
+        for (const auto offset : {0u, 1u, 0x0fffffffu}) {
+            guest.resource = (type << 28) | offset;
+            native.fRes = guest.resource;
+            const auto before = guest;
+            errno = 73;
+            Require(getType(&object) == publicTypes[type]);
+            Require(getType(&object) == NativeType(&native));
+            Require(errno == 73);
+            Require(guest.prefix == before.prefix && guest.resource == before.resource && guest.suffix == before.suffix);
+            Require(object.vtable == 1 && object.resource == guestResource && object.locale == 1);
+        }
+    }
+    object.resource = nullptr;
+    Require(getType(&object) == -1 && getType(&object) == NativeType(nullptr));
+    const auto* resourceField = guestResource;
+    const auto* partialObject = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(&resourceField) - 8);
+    Require(getType(partialObject) == NativeType(&native));
+    const std::uint32_t isolatedResource = 0x9fffffff;
+    object.resource = reinterpret_cast<const UResourceBundle*>(reinterpret_cast<std::uintptr_t>(&isolatedResource) - 172);
+    Require(getType(&object) == 8);
+    RequireThrows([&] { getType(nullptr); });
+    RequireThrows([&] { getType(reinterpret_cast<const void*>(std::uintptr_t{1})); });
+    RequireThrows([&] { getType(reinterpret_cast<const void*>(UINTPTR_MAX - 4)); });
+    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 100}) {
+        object.resource = reinterpret_cast<const UResourceBundle*>(address);
+        RequireThrows([&] { getType(&object); });
+    }
+}
+
 void CheckLocaleGetters() {
     const char name[] = "fr_FR";
     const char* entry = name;
@@ -156,5 +216,6 @@ void CheckLocaleGetters() {
 void CheckIcuResourceBundle() {
     UresClose::Run();
     UresHasNext::Run();
+    CheckCppBundleType();
     CheckLocaleGetters();
 }
