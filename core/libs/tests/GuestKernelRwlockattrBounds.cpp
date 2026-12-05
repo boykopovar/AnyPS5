@@ -92,8 +92,8 @@ void TestPsharedPrecedenceOverAttribute() {
 }
 
 void TestNullAndUninitializedAttributeHandling() {
-    Require(Throws([&] { pthread_rwlockattr_init_nid_postfix(nullptr); }));
-    Require(Throws([&] { pthread_rwlockattr_destroy_nid_postfix(nullptr); }));
+    Require(pthread_rwlockattr_init_nid_postfix(nullptr) == PosixEinval);
+    Require(pthread_rwlockattr_destroy_nid_postfix(nullptr) == PosixEinval);
 
     int pshared = -1;
     Require(Throws([&] { pthread_rwlockattr_getpshared_nid_postfix(nullptr, &pshared); }));
