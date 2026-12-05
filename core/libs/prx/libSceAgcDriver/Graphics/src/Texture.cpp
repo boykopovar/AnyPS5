@@ -6407,7 +6407,7 @@ void StorageTexture::cancelStoredSaves() {
 }
 
 void StorageTexture::releaseUnheldOriginal() {
-    if (original.capacity() == 0 || std::any_of(layerOriginal.begin(), layerOriginal.end(), [](bool held) { return held; })) return;
+    if (original.capacity() == 0 || std::any_of(layerOriginal.begin(), layerOriginal.end(), [](bool held) { return held; }) || std::any_of(savedTicket.begin(), savedTicket.end(), [](std::uint64_t t) { return t != 0; })) return;
     std::vector<std::byte>().swap(original);
     comparedRanges = {};
 }
@@ -8973,6 +8973,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     };
     bool unsavedOutsideWatch = false;
     std::string unsavedCause;
+    const bool surfaceWatched = GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
         if (!layers[layer]) continue;
         const auto begin = layerBegin(layer);
@@ -8991,9 +8992,10 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
             if (from >= to) continue;
             const bool edge = from != at || to != at + block;
             const auto index = static_cast<std::size_t>((at - spanBegin) / block);
-            const bool kept = keptAtUnwatchHolds(from, layer);
+            const bool isFirstStoreOnUnwatched = !surfaceWatched && !layerOriginal[layer];
+            const bool kept = isFirstStoreOnUnwatched ? false : keptAtUnwatchHolds(from, layer);
             const bool written = kept || unknown || (changedBlocks[index] == GuestMemory::BlockWritten && (compared[layer] || !edge || GuestMemory::StoredOver(from, static_cast<std::size_t>(to - from), unitBlockGeneration(layer, at))) && !cpuLeftUnchanged(layer, from, to, edge));
-            if (written && (!drawn.rect || (layerTracked && !kept && !unknown && cpuBlocks[index] == 0))) {
+            if (written && !isFirstStoreOnUnwatched && (!drawn.rect || (layerTracked && !kept && !unknown && cpuBlocks[index] == 0))) {
                 skippedAny = true;
                 skippedLayer[layer] = true;
                 keptBlocks.emplace_back(from, layer);
@@ -9084,7 +9086,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     if (!segments.empty()) {
         Require(!unsavedOutsideWatch, unsavedCause);
         // Outside the write watch the stored bytes are what the next store compares with.
-        const auto saveUnits = GuestMemory::Watched(firstStored, static_cast<std::size_t>(lastStored - firstStored)) ? std::vector<std::uint32_t>{} : prepareStoredSave(layers, skippedLayer);
+        const auto saveUnits = tracked ? std::vector<std::uint32_t>{} : prepareStoredSave(layers, skippedLayer);
         if (blockUnits) {
             if (guestBytes <= SmallStoreBytes) PublishShadow(firstStored, static_cast<std::size_t>(lastStored - firstStored), PublishScope::PartialUnits, PublishReason::Upload);
             // The kept blocks alone pass through the retiler (windows of their slices).
