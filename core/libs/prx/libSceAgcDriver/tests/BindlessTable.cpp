@@ -960,7 +960,9 @@ double Benchmark(const Device& device, std::uint32_t records, std::uint32_t work
             Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle benchmark");
             std::array<std::uint64_t, 2> stamps{};
             Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, queries, 0, 2, sizeof(stamps), stamps.data(), sizeof(std::uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults");
-            const auto nanoseconds = static_cast<double>(stamps[1] - stamps[0]) * period;
+            const auto width = device.TimestampBits();
+            const auto mask = ~std::uint64_t{0} >> (64u - width);
+            const auto nanoseconds = static_cast<double>((stamps[1] - stamps[0]) & mask) * period;
             best[mode] = std::min(best[mode], nanoseconds);
         }
         const auto samples = static_cast<double>(Threads) * Iterations;
