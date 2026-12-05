@@ -341,18 +341,22 @@ void TextureService::workerLoop() {
         if (!queue.empty()) {
             const auto id = queue.front();
             queue.pop_front();
-            auto found = tables.find(id);
-            if (found == tables.end() || found->second.state != TableState::Queued) continue;
-            std::optional<TableReadJob> job;
-            try {
-                job.emplace(beginRead(found->second));
-                lock.unlock();
-                const bool published = readTable(*job);
-                lock.lock();
-                if (published) ++totals.workerPrepared;
-            } catch (const std::exception&) {
-                if (!lock.owns_lock()) lock.lock();
-                if (job.has_value()) failRead(*job);
+            for (std::uint32_t attempt = 0; attempt < 2u; ++attempt) {
+                auto found = tables.find(id);
+                if (found == tables.end() || found->second.state != TableState::Queued) break;
+                std::optional<TableReadJob> job;
+                try {
+                    job.emplace(beginRead(found->second));
+                    lock.unlock();
+                    const bool published = readTable(*job);
+                    lock.lock();
+                    if (published) ++totals.workerPrepared;
+                    break;
+                } catch (const std::exception&) {
+                    if (!lock.owns_lock()) lock.lock();
+                    if (job.has_value()) failRead(*job);
+                    if (attempt == 0u && changed.wait_for(lock, std::chrono::milliseconds(4), [&] { return stopping; })) return;
+                }
             }
             continue;
         }
