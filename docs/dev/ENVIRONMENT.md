@@ -741,6 +741,7 @@ The code reads environment names through `getenv`, `IsEnvironmentSet`, `kibSetti
 | `ANYPS5_VOLUME` | string | `core/libs/prx/libScePad/src/HostVolumeState.cpp` | 100 | initial host output volume, a whole number from 0 to 100, changed afterwards by the volume keys; 100 leaves the audio bit-identical to the title's output; any other value, including an empty one, stops the game with an error naming the variable |
 | `APS5_TRACE_AUDIOOUT` | presence | `core/libs/prx/libSceAudioOut/src/AudioOut.cpp` |  | logs each audio-out port opened with its type, sample count, frequency and format |
 | `APS5_TRACE_AUDIOOUT2` | presence | `core/libs/prx/libSceAudioOut/src/AudioOut2Context.cpp` |  | prints the title's AudioOut2 context and port parameters and stream activity |
+| `APS5_TRACE_AUDIOOUT2_PCM_FILE` | string | `core/libs/prx/libSceAudioOut/src/AudioOut2PcmTrace.cpp`, `core/libs/prx/libSceAudioOut/tests/AudioOut2PortBuffers.cpp` |  | appends peak, RMS and nonfinite counts for submitted and mixed AudioOut2 port grains to the specified host file; the writer stops at 1 MiB or on a file error and drops new records if 64 KiB are waiting |
 
 ### libSceFiber
 
