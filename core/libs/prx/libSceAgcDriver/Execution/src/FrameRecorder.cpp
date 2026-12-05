@@ -4,9 +4,11 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
+#include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -128,6 +130,30 @@ std::uint64_t fileBackedEnd(const HostMapping::Mapping& mapping) {
 }
 #endif
 
+std::atomic<FrameRecorder*> activeRecorder{nullptr};
+thread_local bool holdsRecorder = false;
+constexpr auto FailLockLimit = std::chrono::seconds(2);
+
+struct RecorderLockScope {
+    const bool previous = std::exchange(holdsRecorder, true);
+    ~RecorderLockScope() { Reset(); }
+    void Reset() const { holdsRecorder = previous; }
+};
+
+std::string failureReason(std::exception_ptr error) {
+    if (error == nullptr) return "stopped: the process terminated";
+    std::string what = "a non-standard exception";
+    try {
+        std::rethrow_exception(error);
+    } catch (const std::exception& cause) {
+        what = cause.what();
+    } catch (const ProcessShutdown&) {
+        what = "the driver shut down";
+    } catch (...) {
+    }
+    return (DriverDetail::Driver::Get().Failed() ? "stopped: driver failure: " : "stopped: ") + what;
+}
+
 std::uint64_t contentHash(std::span<const std::byte> bytes) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     for (const auto value : bytes) hash = (hash ^ static_cast<std::uint64_t>(value)) * 0x100000001b3ull;
@@ -149,7 +175,11 @@ FrameRecorder* FrameRecorder::Active() {
         const auto atBoundary = readNumber(std::getenv("APS5_FRAME_CAPTURE_AT_FLIP"), 0);
         const auto frames = readNumber(std::getenv("APS5_FRAME_CAPTURE_FRAMES"), DefaultFrames);
         if (frames == 0) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_FRAMES must be at least 1");
-        return new FrameRecorder(directory, trigger != nullptr ? std::filesystem::path(trigger) : std::filesystem::path(), atBoundary, frames);
+        std::unique_ptr<FrameRecorder> created(new FrameRecorder(directory, trigger != nullptr ? std::filesystem::path(trigger) : std::filesystem::path(), atBoundary, frames));
+        LibcRegisterFailureReport_nid_no_patch([]() noexcept { ReportCaptureFailure(nullptr); });
+        auto* const instance = created.release();
+        activeRecorder.store(instance, std::memory_order_release);
+        return instance;
     }();
     return recorder;
 }
@@ -227,6 +257,7 @@ void FrameRecorder::Flip(const FlipInfo& info, const std::function<void()>& acce
 void FrameRecorder::ReserveEopFlip(const FlipInfo& info, std::uint32_t token) {
     auto call = make(FrameCallKind::ReserveEopFlip);
     call.values = {info.handle, flipValue(info.index), info.mode, flipValue(info.argument), token};
+    const RecorderLockScope held;
     std::lock_guard lock(mutex);
     if (state == State::Waiting) {
         call.ordinal = ++ordinal;
@@ -235,12 +266,14 @@ void FrameRecorder::ReserveEopFlip(const FlipInfo& info, std::uint32_t token) {
         return;
     }
     if (state != State::Recording) return;
-    emitDelta();
-    if (state != State::Recording) return;
-    call.ordinal = ++ordinal;
-    std::tie(call.accepted, call.completed) = DriverDetail::Driver::Get().SerialProgress();
-    writer->WriteCall(call);
-    ++recordedCalls;
+    guarded([&] {
+        emitDelta();
+        if (state != State::Recording) return;
+        call.ordinal = ++ordinal;
+        std::tie(call.accepted, call.completed) = DriverDetail::Driver::Get().SerialProgress();
+        writer->WriteCall(call);
+        ++recordedCalls;
+    });
 }
 
 void FrameRecorder::Suspend(const std::function<void()>& accept) {
@@ -282,13 +315,17 @@ void FrameRecorder::writeReferenceFrames() {
 }
 
 void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept) {
+    const RecorderLockScope held;
     std::unique_lock lock(mutex);
     if (accept && state == State::Waiting && beforeFirstSubmit && call.kind == FrameCallKind::Submit &&
         boundaries == 0 && atBoundary == 0 && unrecordedAccepts.load(std::memory_order_acquire) == 0 &&
-        DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) start();
+        DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) {
+        guarded([&] { start(); });
+    }
     if (accept && !prologueCall && state != State::Recording) {
         unrecordedAccepts.fetch_add(1, std::memory_order_relaxed);
         lock.unlock();
+        held.Reset();
         struct Accepted {
             std::atomic<std::uint64_t>& count;
             ~Accepted() { count.fetch_sub(1, std::memory_order_release); }
@@ -296,8 +333,51 @@ void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Sh
         accept();
         return;
     }
-    recordLocked(std::move(call), prologueCall, shaders);
-    if (accept) accept();
+    guarded([&] {
+        recordLocked(std::move(call), prologueCall, shaders);
+        if (accept) accept();
+    });
+}
+
+template <typename Body> void FrameRecorder::guarded(Body&& body) {
+    try {
+        body();
+    } catch (...) {
+        stopAfterFailure(std::current_exception());
+        throw;
+    }
+}
+
+void FrameRecorder::ReportCaptureFailure(std::exception_ptr error) noexcept {
+    auto* const recorder = activeRecorder.load(std::memory_order_acquire);
+    if (recorder == nullptr || holdsRecorder) return;
+    try {
+        const RecorderLockScope held;
+        std::unique_lock lock(recorder->mutex, std::defer_lock);
+        const auto deadline = std::chrono::steady_clock::now() + FailLockLimit;
+        while (!lock.try_lock()) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                std::fprintf(stderr, "[frame-capture] the capture was left unfinished: a recorded call still held the recorder %lld s after the failure\n", static_cast<long long>(FailLockLimit.count()));
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        recorder->stopAfterFailure(error);
+    } catch (...) {
+    }
+}
+
+void FrameRecorder::stopAfterFailure(std::exception_ptr error) noexcept {
+    try {
+        if (state == State::Waiting) {
+            GuestMemory::SetOwnStoreCompare(false);
+            GuestMemory::SetLeftWatchCompare(false);
+        }
+        if (writer != nullptr) stop(failureReason(error).c_str());
+    } catch (const std::exception& failure) {
+        std::fprintf(stderr, "[frame-capture] %s\n", failure.what());
+    } catch (...) {
+    }
 }
 
 void FrameRecorder::recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders) {
@@ -320,8 +400,9 @@ void FrameRecorder::recordLocked(FrameCall call, bool prologueCall, std::span<co
 }
 
 void FrameRecorder::FrameBoundary() {
+    const RecorderLockScope held;
     std::lock_guard lock(mutex);
-    frameBoundaryLocked();
+    guarded([&] { frameBoundaryLocked(); });
 }
 
 void FrameRecorder::frameBoundaryLocked() {
@@ -334,11 +415,14 @@ void FrameRecorder::frameBoundaryLocked() {
 }
 
 void FrameRecorder::RewindTailFlips(std::uint64_t flips) {
+    const RecorderLockScope held;
     std::lock_guard lock(mutex);
-    while (rewindTailFlips < flips) {
-        ++rewindTailFlips;
-        frameBoundaryLocked();
-    }
+    guarded([&] {
+        while (rewindTailFlips < flips) {
+            ++rewindTailFlips;
+            frameBoundaryLocked();
+        }
+    });
 }
 
 bool FrameRecorder::triggered() {
