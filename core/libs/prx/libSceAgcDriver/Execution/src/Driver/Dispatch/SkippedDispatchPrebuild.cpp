@@ -287,7 +287,7 @@ void Driver::prebuildSkippedDispatch(const QueueState& queue, std::uint32_t init
     GuestMemory::RefuseWaits refuse;
     try {
         if (submission.shaders != nullptr) shader = RegisteredProgram(*submission.shaders, address, {0});
-        gate = mixDispatchKey(gate, reinterpret_cast<std::uintptr_t>(shader.get()));
+        gate = mixDispatchKey(gate, shader ? shader->prepared->id : 0);
         if (!shader) {
             shader = ReadRawShader(address);
             for (const auto word : shader->code) gate = mixDispatchKey(gate, word);

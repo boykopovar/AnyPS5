@@ -177,6 +177,8 @@ struct PreparedShaderState {
     bool deferred = false;
 };
 struct PreparedShaders : PreparedShaderState {
+    static inline std::atomic<std::uint64_t> nextId{1};
+    const std::uint64_t id = nextId.fetch_add(1, std::memory_order_relaxed);
     struct DeferredAbi {
         std::vector<std::uint64_t> key;
         std::vector<std::pair<std::uint32_t, std::uint32_t>> context;
