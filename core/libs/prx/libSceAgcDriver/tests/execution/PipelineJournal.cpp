@@ -50,6 +50,14 @@
 #include <thread>
 #include <vector>
 
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
 namespace {
 
 using AgcDriver::Graphics::ColorTargetLayout;
@@ -959,6 +967,9 @@ void CompileOnlyReplayTests() {
         {
             const auto device = OpenVulkanTestDevice();
             Require(device != nullptr, "a cache lock open failure prevented device creation");
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            Require((context.hostImportAlignment != 0) == (context.hostPointerImport || context.dmaBufImport),
+                "the graphics context lost its host-import alignment");
             const auto code = ComputeCode(0);
             std::memset(compute.data, Fill, compute.bytes);
             device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
