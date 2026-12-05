@@ -268,6 +268,7 @@ private:
     void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
+    void checkRefusalMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
     std::size_t queueDepth() const;
     void hostBytes(Counts& counts) const;
@@ -299,6 +300,7 @@ private:
     std::uint64_t evictionEpoch = 0;
     std::uint64_t perUseEpoch = 0;
     std::uint64_t mappingSerial = 0;
+    std::uint64_t refusalMappingSerial = 0;
     std::uint64_t surfaceEpoch = 0;
     std::uint64_t pinnedBytes = 0;
     std::uint64_t budgetBytes = 0;

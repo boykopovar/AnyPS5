@@ -158,6 +158,7 @@ TextureService::Options TextureService::OptionsFromEnvironment(std::uint64_t def
 TextureService::TextureService(BindlessTable& table, std::shared_ptr<BindlessResolver> resolver, std::shared_ptr<BindlessMemory> memory, Options options) : table(table), resolver(std::move(resolver)), memory(std::move(memory)), options(options) {
     Require(this->resolver != nullptr && this->memory != nullptr, "the texture service needs a resolver and a guest memory view");
     mappingSerial = this->memory->MappingSerial();
+    refusalMappingSerial = mappingSerial;
     budgetBytes = this->options.budgetBytes;
     if (options.worker) worker = std::thread([this] { workerLoop(); });
 }
@@ -1096,10 +1097,26 @@ void TextureService::retireNow(Recorder& recorder) {
     ++evictionEpoch;
 }
 
+void TextureService::checkRefusalMapping(Recorder& recorder) {
+    const auto serial = memory->MappingSerial();
+    if (serial == refusalMappingSerial) return;
+    decltype(retiring) invalidated;
+    std::uint64_t keptRefusals = 0;
+    for (const auto& [key, entry] : entries) {
+        if (entry.value.fault == 0u) continue;
+        if (permanentRefusals.contains(key)) ++keptRefusals;
+        else invalidated.insert(key);
+    }
+    retiring.merge(invalidated);
+    retireNow(recorder);
+    totals.keptRefusals += keptRefusals;
+    refusalMappingSerial = serial;
+}
+
 void TextureService::checkMapping(Recorder& recorder) {
+    checkRefusalMapping(recorder);
     const auto serial = memory->MappingSerial();
     if (serial == mappingSerial) return;
-    mappingSerial = serial;
     bool woke = false;
     for (auto it = tables.begin(); it != tables.end();) {
         auto& tracked = it->second;
@@ -1112,9 +1129,9 @@ void TextureService::checkMapping(Recorder& recorder) {
                 continue;
             }
             if (tracked.unmapped && !options.lazy) {
+                queue.push_back(it->first);
                 tracked.unmapped = false;
                 tracked.state = TableState::Queued;
-                queue.push_back(it->first);
                 woke = true;
             }
         }
@@ -1122,16 +1139,12 @@ void TextureService::checkMapping(Recorder& recorder) {
     }
     if (woke) changed.notify_all();
     for (const auto& [key, entry] : entries) {
-        if (entry.value.fault != 0u) {
-            if (permanentRefusals.contains(key)) ++totals.keptRefusals;
-            else retiring.insert(key);
-            continue;
-        }
-        if (entry.resolution.bytes == 0 || memory->Mapped(entry.resolution.address, 1u)) continue;
+        if (entry.value.fault != 0u || entry.resolution.bytes == 0 || memory->Mapped(entry.resolution.address, 1u)) continue;
         retiring.insert(key);
         ++totals.unmapped;
     }
     retireNow(recorder);
+    mappingSerial = serial;
 }
 
 void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& recorder) {
@@ -1139,6 +1152,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
     const auto started = std::chrono::steady_clock::now();
     {
         Lock lock(mutex);
+        checkRefusalMapping(recorder);
         const auto serial = recorder.OpenSerial();
         for (const auto id : served) {
             auto found = tables.find(id);
