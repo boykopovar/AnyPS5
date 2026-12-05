@@ -1,6 +1,9 @@
 #include "prx/libSceAgc/Acb/include/Control.hpp"
 
 #include "prx/libSceAgc/Command/include/Control.hpp"
+#include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
+#include "prx/libSceAgcDriver/include/AgcDriver.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libSceAgc/Command/include/Memory.hpp"
 #include "prx/libSceAgc/Command/include/Packet.hpp"
 #include "prx/libSceAgc/DcbState/include/Marker.hpp"
@@ -52,16 +55,38 @@ uint32_t APS5_VABI sceAgcAcbJumpGetSize(void) {
     return 16;
 }
 
-// Encoded as the custom DISPATCH_RESET NOP packet the driver consumes on compute queues.
-uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, uint32_t op, uint32_t value) {
-    (void)value;
+std::uint32_t* APS5_VABI sceAgcAcbResetQueue(CommandBuffer* buf, std::uint32_t flags, std::uint32_t instance) {
     Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
-    constexpr std::uint32_t OpcodeNop = 0x10;
-    constexpr std::uint32_t CustomDispatchReset = 0x09;
-    auto* packet = Agc::Command::Allocate(buf, 2, __func__);
-    packet[0] = Agc::Command::Header(OpcodeNop, 2, CustomDispatchReset << 2);
-    packet[1] = op;
-    return packet;
+    flags &= 0xffffu;
+    if ((flags & 0x400u) != 0 || ((flags & 0x8000u) == 0 && instance >= 2)) NotImplemented_nid_no_patch(__func__);
+    const auto state = Agc::Command::GetQueueResetState(instance, (flags & 0x8000u) != 0);
+    const auto marker = 0xce000000u | (!state.external ? 0x200000u : 0u) | flags;
+    const auto prefixWords = sceAgcDriverUserDataGetPacketSize(4);
+    auto* result = Agc::Command::TryAllocate(buf, prefixWords, __func__, false);
+    if (result == nullptr) return nullptr;
+    sceAgcDriverUserDataWritePacket(result, 1, marker, &state.version, sizeof(state.version));
+    if ((flags & 0x80u) != 0) {
+        auto* event = Agc::Command::TryAllocate(buf, 2, __func__);
+        if (event == nullptr) return nullptr;
+        event[0] = Agc::Command::Header(0x46u, 2);
+        event[1] = 0x407u;
+    }
+    if ((flags & 2u) != 0) {
+        const auto commands = state.commands;
+        if (commands.empty()) return nullptr;
+        auto* restore = Agc::Command::TryAllocate(buf, static_cast<std::uint32_t>(commands.size()), __func__);
+        if (restore == nullptr) return nullptr;
+        std::memcpy(restore, commands.data(), commands.size() * sizeof(std::uint32_t));
+    }
+    if ((flags & 0x140u) != 0) {
+        const auto cache = (flags & 0x100u) != 0 ? 0xc3a1u : 0xc1u;
+        if (Agc::Command::WriteAcquireMem(buf, 0, 0, cache, nullptr, 0, 0, __func__, true) == nullptr) return nullptr;
+    }
+    const auto suffixWords = sceAgcDriverUserDataGetPacketSize(0);
+    auto* suffix = Agc::Command::TryAllocate(buf, suffixWords, __func__, false);
+    if (suffix == nullptr) return nullptr;
+    sceAgcDriverUserDataWritePacket(suffix, 1, (marker & 0xcf600000u) | 0x800000u, nullptr, 0);
+    return result;
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbRewind(CommandBuffer* buf, std::uint32_t initialState) {
