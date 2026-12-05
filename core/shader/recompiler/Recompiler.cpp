@@ -194,7 +194,15 @@ std::uint32_t NarrowReadFirstLaneExchangeBytes(const RecompileRequest& request, 
 }
 
 bool BindlessLowering(const RecompileRequest& request) {
-    return request.target.bindlessImages && !(request.graphics && request.graphics->mesh);
+    if (!request.target.bindlessImages || (request.graphics && request.graphics->mesh)) return false;
+    if (request.shader.stage != ShaderStage::Fragment) return true;
+    const auto& capabilities = request.target.supportedCapabilities;
+    const auto supports = [&](std::uint32_t capability) { return std::ranges::find(capabilities, capability) != capabilities.end(); };
+    if (request.target.bindlessFragmentSubgroups && request.target.subgroupSize >= 4u &&
+        supports(spv::CapabilityGroupNonUniformQuad) && supports(spv::CapabilityGroupNonUniformBallot)) return true;
+    static std::atomic_flag logged;
+    if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("ShaderRecompiler: bindless fragment sampling falls back to conventional image tables without fragment quad operations\n", stderr);
+    return false;
 }
 
 bool HardwareFloat32Flush(const RecompileRequest& request) {
