@@ -321,7 +321,7 @@ int ParseLongOptions(
     return matchedOption.value;
 }
 
-int GetoptInternal(
+int ParseNext(
     int count, char* const* arguments, const char* options, const GuestOption* longOptions, int* index, int flags
 ) {
     if (!options) return -1;
@@ -455,6 +455,32 @@ int GetoptInternal(
         ++optind_nid_postfix;
     }
     return character;
+}
+
+int GetoptInternal(
+    int count, char* const* arguments, const char* options, const GuestOption* longOptions, int* index, int flags
+) {
+    const auto savedOptind = optind_nid_postfix;
+    const auto savedOptopt = optopt_nid_postfix;
+    const auto savedOptreset = optreset_nid_postfix;
+    auto* const savedOptarg = optarg_nid_postfix;
+    auto* const savedPlace = g_longPlace;
+    const auto savedNonOptionStart = g_nonOptionStart;
+    const auto savedNonOptionEnd = g_nonOptionEnd;
+    const auto savedPosixlyCorrect = g_posixlyCorrect;
+    try {
+        return ParseNext(count, arguments, options, longOptions, index, flags);
+    } catch (...) {
+        optind_nid_postfix = savedOptind;
+        optopt_nid_postfix = savedOptopt;
+        optreset_nid_postfix = savedOptreset;
+        optarg_nid_postfix = savedOptarg;
+        g_longPlace = savedPlace;
+        g_nonOptionStart = savedNonOptionStart;
+        g_nonOptionEnd = savedNonOptionEnd;
+        g_posixlyCorrect = savedPosixlyCorrect;
+        throw;
+    }
 }
 
 } // namespace

@@ -4,12 +4,14 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -622,26 +624,25 @@ struct AccessHookState {
     int hits = 0;
 };
 
-AccessHookState* activeWriteHook = nullptr;
+std::span<AccessHookState> activeWriteHooks;
 
 void TestWriteHook(std::uintptr_t address, std::size_t bytes) {
-    if (!activeWriteHook || bytes == 0) return;
+    if (bytes == 0) return;
     const std::uintptr_t spanEnd = address + bytes;
-    if (address < activeWriteHook->end && spanEnd > activeWriteHook->start) {
-        ++activeWriteHook->hits;
+    for (auto& hook : activeWriteHooks) {
+        if (address >= hook.end || spanEnd <= hook.start) continue;
+        ++hook.hits;
 #ifdef _WIN32
         DWORD oldProtect = 0;
-        Expect(VirtualProtect(activeWriteHook->page, activeWriteHook->pageSize, PAGE_READWRITE, &oldProtect) != 0,
-               "write hook VirtualProtect");
+        Expect(VirtualProtect(hook.page, hook.pageSize, PAGE_READWRITE, &oldProtect) != 0, "write hook VirtualProtect");
 #else
-        Expect(mprotect(activeWriteHook->page, activeWriteHook->pageSize, PROT_READ | PROT_WRITE) == 0,
-               "write hook mprotect");
+        Expect(mprotect(hook.page, hook.pageSize, PROT_READ | PROT_WRITE) == 0, "write hook mprotect");
 #endif
     }
 }
 
 void GuestPointerHardening() {
-    ProtectedPages pages(5);
+    ProtectedPages pages(9);
     pages.ProtectNoAccess(1);
     pages.ProtectReadOnly(2);
 
@@ -788,18 +789,18 @@ void GuestPointerHardening() {
 
     {
         int* watchedFlag = reinterpret_cast<int*>(pages.Page(4));
-        int* watchedIndex = reinterpret_cast<int*>(pages.Page(4) + sizeof(int));
+        int* watchedIndex = reinterpret_cast<int*>(pages.Page(5));
         *watchedFlag = 0;
         *watchedIndex = -1;
         pages.ProtectReadOnly(4);
-        AccessHookState writeState{
-            reinterpret_cast<std::uintptr_t>(pages.Page(4)),
-            reinterpret_cast<std::uintptr_t>(pages.Page(4)) + 2 * sizeof(int),
-            pages.Page(4),
-            pages.pageSize,
-            0,
-        };
-        activeWriteHook = &writeState;
+        pages.ProtectReadOnly(5);
+        std::array<AccessHookState, 2> writeStates{{
+            {reinterpret_cast<std::uintptr_t>(watchedFlag), reinterpret_cast<std::uintptr_t>(watchedFlag + 1),
+             pages.Page(4), pages.pageSize, 0},
+            {reinterpret_cast<std::uintptr_t>(watchedIndex), reinterpret_cast<std::uintptr_t>(watchedIndex + 1),
+             pages.Page(5), pages.pageSize, 0},
+        }};
+        activeWriteHooks = writeStates;
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
         const GuestOption watchedOptions[] = {
             {"alpha", 0, watchedFlag, 77},
@@ -809,9 +810,57 @@ void GuestPointerHardening() {
         Reset();
         const int result = getopt_long_nid_postfix(args.Count(), args.Values(), "", watchedOptions, watchedIndex);
         GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
-        activeWriteHook = nullptr;
-        Expect(result == 0 && writeState.hits >= 1 && *watchedFlag == 77 && *watchedIndex == 0,
-               "write-watched index and flag succeed");
+        activeWriteHooks = {};
+        Expect(result == 0 && writeStates[0].hits >= 1 && writeStates[1].hits >= 1 && *watchedFlag == 77 &&
+               *watchedIndex == 0, "write-watched index and flag each notify the hook and succeed");
+    }
+
+    {
+        int* lockedFlag = reinterpret_cast<int*>(pages.Page(6));
+        *lockedFlag = 0;
+        pages.ProtectReadOnly(6);
+        const GuestOption retryOptions[] = {
+            {"required", 1, nullptr, 'r'},
+            {"alpha", 0, lockedFlag, 77},
+            {nullptr, 0, nullptr, 0},
+        };
+        ArgumentVector args("foo --required=one --alpha");
+        Reset();
+        Expect(getopt_long_nid_postfix(args.Count(), args.Values(), "", retryOptions, nullptr) == 'r',
+               "getopt_long parses the option before the locked flag");
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), "", retryOptions, nullptr); }),
+               "getopt_long rejects an unwritable flag output");
+        Expect(optind_nid_postfix == 2 && optarg_nid_postfix != nullptr && std::string(optarg_nid_postfix) == "one",
+               "a rejected flag output leaves the parser before the option");
+        pages.ProtectReadWrite(6);
+        Expect(getopt_long_nid_postfix(args.Count(), args.Values(), "", retryOptions, nullptr) == 0 &&
+                   *lockedFlag == 77 && optind_nid_postfix == 3,
+               "getopt_long retries the long option after the flag becomes writable");
+    }
+
+    {
+        char arg0[] = "foo";
+        char arg1[] = "operand";
+        char arg2[] = "-b";
+        char arg3[] = "--";
+        char arg4[] = "-c";
+        auto** roArgv = reinterpret_cast<char**>(pages.Page(7));
+        roArgv[0] = arg0;
+        roArgv[1] = arg1;
+        roArgv[2] = arg2;
+        roArgv[3] = arg3;
+        roArgv[4] = arg4;
+        roArgv[5] = nullptr;
+        pages.ProtectReadOnly(7);
+        Reset();
+        Expect(getopt_long_nid_postfix(5, roArgv, "bc", nullptr, nullptr) == 'b',
+               "getopt_long parses -b before the terminator");
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(5, roArgv, "bc", nullptr, nullptr); }),
+               "getopt_long rejects a read-only permutation at the terminator");
+        pages.ProtectReadWrite(7);
+        Expect(getopt_long_nid_postfix(5, roArgv, "bc", nullptr, nullptr) == -1 && optind_nid_postfix == 3 &&
+                   roArgv[3] == arg1 && roArgv[4] == arg4,
+               "getopt_long stops at the terminator after the retry permutes argv");
     }
 }
 
