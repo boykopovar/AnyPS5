@@ -78,6 +78,10 @@ std::uint64_t GuestBindlessMemory::Collect(std::uint64_t address, std::size_t by
     return GuestMemory::CollectWrites(address, bytes);
 }
 
+void GuestBindlessMemory::CollectForPresent(std::uint64_t address, std::size_t bytes) {
+    GuestMemory::CollectWritesUncached(address, bytes);
+}
+
 bool GuestBindlessMemory::Unchanged(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
     return generation != 0 && GuestMemory::UnchangedSince(address, bytes, generation);
 }
