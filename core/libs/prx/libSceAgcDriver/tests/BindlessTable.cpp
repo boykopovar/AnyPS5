@@ -732,7 +732,7 @@ void discardTests(const Device& device) {
     Require(Mismatches(initial->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "initial lookup before discard") == 0u, "initial lookup before discard failed");
     Require(!table.TakeMisses().empty(), "missing keys were not reported before ForgetReportedMisses");
     table.ForgetReportedMisses();
-    const auto changed = std::ranges::find_if(fixture.order, [&](std::uint32_t key) { return key < Present; });
+    const auto changed = std::ranges::find_if(fixture.order, [](std::uint32_t key) { return key < Records; });
     Require(changed != fixture.order.end(), "the discard fixture does not sample a resident key");
     const auto updated = *changed;
     ++modeOf[updated];
