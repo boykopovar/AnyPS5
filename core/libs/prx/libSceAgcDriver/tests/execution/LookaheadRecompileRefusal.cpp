@@ -129,8 +129,9 @@ void Submit(std::vector<std::uint32_t>& packet) {
     packet.clear();
 }
 
-void Check(std::uint32_t* values, const char* what, auto expected) {
-    AgcDriver::GuestMemory::Read(Address(values), std::as_writable_bytes(std::span(values, Lanes * Groups)));
+void Check(const std::uint32_t* output, const char* what, auto expected) {
+    std::array<std::uint32_t, Lanes * Groups> values{};
+    AgcDriver::GuestMemory::Read(Address(output), std::as_writable_bytes(std::span(values)));
     for (std::uint32_t index = 0; index < Lanes * Groups; ++index) {
         if (values[index] != expected(index)) {
             char text[160];
