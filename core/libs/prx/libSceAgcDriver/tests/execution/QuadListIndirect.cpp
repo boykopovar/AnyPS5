@@ -174,8 +174,8 @@ void IndirectQuadListsDrawAsDirectOnes() {
         paths += std::to_string(counts[path]) + " " + AgcDriver::Graphics::IndirectDrawPathName(static_cast<AgcDriver::Graphics::IndirectDrawPath>(path));
     }
     const auto skipped = AgcDriver::Graphics::EmptyIndirectDrawCount();
-    const auto expected = std::to_string(3u - std::min<std::uint64_t>(skipped, 3u)) + " " + AgcDriver::Graphics::IndirectDrawPathName(AgcDriver::Graphics::IndirectDrawPath::QuadList);
-    Require(skipped <= 1 && paths == expected, "the indirect quad-list draws took the paths " + paths + " with " + std::to_string(skipped) + " skipped as empty, expected " + expected + " (records read on the CPU) with at most the empty record skipped");
+    const auto expected = std::string("3 ") + AgcDriver::Graphics::IndirectDrawPathName(AgcDriver::Graphics::IndirectDrawPath::QuadList);
+    Require(skipped == 0 && paths == expected, "the indirect quad-list draws took the paths " + paths + " with " + std::to_string(skipped) + " skipped as empty, expected " + expected + " (records read on the CPU) and none skipped, as a quad list alone must not mark its vertex program for the empty-record skip");
 }
 
 }
