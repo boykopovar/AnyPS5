@@ -131,8 +131,20 @@ void presentationUploadAccounting(const Context& base) {
 }
 
 PFN_vkGetDeviceProcAddr realDeviceProc = nullptr;
+std::uint32_t meshWindowMemoryTypes = 0;
 const VkPhysicalDeviceMemoryProperties* refusedMemory = nullptr;
 std::uint32_t refusedAllocations = 0;
+
+VKAPI_ATTR void VKAPI_CALL recordBufferMemoryRequirements(VkDevice device, VkBuffer buffer, VkMemoryRequirements* requirements) {
+    const auto getRequirements = reinterpret_cast<PFN_vkGetBufferMemoryRequirements>(realDeviceProc(device, "vkGetBufferMemoryRequirements"));
+    getRequirements(device, buffer, requirements);
+    meshWindowMemoryTypes = requirements->memoryTypeBits;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL recordingDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkGetBufferMemoryRequirements") == 0) return reinterpret_cast<PFN_vkVoidFunction>(recordBufferMemoryRequirements);
+    return realDeviceProc(device, name);
+}
 
 VKAPI_ATTR VkResult VKAPI_CALL refuseDeviceLocal(VkDevice device, const VkMemoryAllocateInfo* info, const VkAllocationCallbacks* allocator, VkDeviceMemory* memory) {
     const auto heap = refusedMemory->memoryTypes[info->memoryTypeIndex].heapIndex;
@@ -148,9 +160,9 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL refusingDeviceProc(VkDevice device, con
     return realDeviceProc(device, name);
 }
 
-void meshWindowHostFallback(const Context& context) {
-    if (!context.HostMemoryType(~0u)) {
-        std::puts("mesh window host-memory placement skipped: the device has no host memory type");
+void meshWindowHostFallback(const Context& context, std::uint32_t memoryTypes) {
+    if (!context.HostMemoryType(memoryTypes)) {
+        std::puts("mesh window host-memory placement skipped: the mesh window buffer has no compatible host memory type");
         return;
     }
     drain(context);
@@ -174,14 +186,19 @@ void meshWindowHostFallback(const Context& context) {
     std::puts("mesh window host-memory placement when device-local memory is full passed");
 }
 
-void meshWindowAccounting(const Context& context) {
+std::uint32_t meshWindowAccounting(const Context& context) {
     drain(context);
     const auto baseline = MemoryAccounting::Read(context.device).allocations.size();
     const auto bytes = (static_cast<std::uint64_t>(ShaderRecompiler::MeshWindowHeaderDwords) + static_cast<std::uint64_t>(ShaderRecompiler::MeshWindowSlots) * ShaderRecompiler::MeshWindowSlotDwords) * 4ull;
-    MeshWindowSetLayout(context);
+    auto recording = context;
+    recording.functions = nullptr;
+    realDeviceProc = context.deviceProc;
+    meshWindowMemoryTypes = 0;
+    recording.deviceProc = recordingDeviceProc;
+    MeshWindowSetLayout(recording);
     VkDeviceMemory memory = VK_NULL_HANDLE;
     for (int cycle = 0; cycle < 2; ++cycle) {
-        PrepareMeshWindow(context);
+        PrepareMeshWindow(recording);
         const auto snapshot = MemoryAccounting::Read(context.device);
         Require(snapshot.complete && snapshot.allocations.size() == baseline + 1, "mesh window allocation was not counted exactly once");
         const auto found = std::find_if(snapshot.allocations.begin(), snapshot.allocations.end(), [](const auto& allocation) { return allocation.category == "mesh window"; });
@@ -193,7 +210,9 @@ void meshWindowAccounting(const Context& context) {
     drain(context);
     const auto released = MemoryAccounting::Read(context.device);
     Require(released.complete && released.allocations.size() == baseline, "mesh window destruction left an allocation counted");
+    Require(meshWindowMemoryTypes != 0, "mesh window memory requirements were not recorded");
     std::puts("mesh window allocation, repeated preparation and cleanup accounting passed");
+    return meshWindowMemoryTypes;
 }
 
 }
@@ -227,8 +246,8 @@ int main() {
             std::puts("pixel function LDS allocation accounting and cleanup passed");
         }
         if (TargetHasCapability(device->Target(), spv::CapabilityMeshShadingEXT)) {
-            meshWindowAccounting(context);
-            meshWindowHostFallback(context);
+            const auto memoryTypes = meshWindowAccounting(context);
+            meshWindowHostFallback(context, memoryTypes);
         }
         presentationAccounting(context);
         presentationUploadAccounting(context);
