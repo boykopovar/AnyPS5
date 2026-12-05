@@ -1943,10 +1943,11 @@ bool firstStoreUse(std::uint64_t hash, std::optional<std::uint64_t> folded) noex
     }
 }
 
-bool firstGraphicsUse(const PipelineIdText& id) {
+void traceFirstGraphicsUse(const PipelineIdText& id, const char* result) {
+    if (deferredBuildWorker) return;
     auto& uses = pipelineIdUses();
     std::lock_guard lock(uses.mutex);
-    return uses.ids.insert(std::string(id.data())).second;
+    if (uses.ids.insert(std::string(id.data())).second) TracePipelineId("first-use", id.data(), result);
 }
 
 }
@@ -1970,7 +1971,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         try {
             if (!recipe.has_value()) recipe = MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout);
             const auto id = GraphicsPipelineId(*recipe);
-            if (!deferredBuildWorker && firstGraphicsUse(id)) TracePipelineId("first-use", id.data(), firstUse);
+            if (firstUse != nullptr) traceFirstGraphicsUse(id, firstUse);
             if (how == nullptr) return;
             char detail[96];
             std::snprintf(detail, sizeof(detail), "(in game, %s%s, %.0f ms)", deferredBuildWorker ? "deferred worker, " : "", how, milliseconds);
@@ -1982,9 +1983,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
     };
     if (disabled) {
+        if (traced) traceUse("create", nullptr, 0.0);
         const auto started = std::chrono::steady_clock::now();
         auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-        if (traced) traceUse("create", "store off", since(started));
+        if (traced) traceUse(nullptr, "store off", since(started));
         return pipeline;
     }
     auto& store = Pipelines();
@@ -2000,11 +2002,12 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             std::lock_guard lock(store.mutex);
             ++store.uncached;
             ++store.totals.uncached;
+            if (traced) traceUse("create", nullptr, 0.0);
             const auto started = std::chrono::steady_clock::now();
             uncached = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
             milliseconds = since(started);
         }
-        if (traced) traceUse("create", "uncached", milliseconds);
+        if (traced) traceUse(nullptr, "uncached", milliseconds);
         return uncached;
     }
     const auto hash = hashKey(key);
@@ -2046,6 +2049,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             // A different configuration with the same hash keeps the resident entry; this one stays private.
             ++store.uncached;
             ++store.totals.uncached;
+            if (traced) traceUse("create", nullptr, 0.0);
             const auto started = std::chrono::steady_clock::now();
             privateBuild = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
             privateMilliseconds = since(started);
@@ -2059,7 +2063,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         }
     }
     if (privateBuild != nullptr) {
-        if (traced) traceUse("create", "private", privateMilliseconds);
+        if (traced) traceUse(nullptr, "private", privateMilliseconds);
         return privateBuild;
     }
     const auto serveResident = [&] {
@@ -2097,13 +2101,13 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     // Built outside the mutex: a draw that finds its pipeline resident is not held behind another
     // thread's build (the journal replay builds here too), and a device's driver compiles in
     // parallel when several threads build at once.
-    const auto started = std::chrono::steady_clock::now();
-    auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
-    const auto milliseconds = since(started);
     if (traced) {
         if (!deferredBuildWorker) static_cast<void>(firstStoreUse(hash, GraphicsRecipeStateDigest(state, shaders, resources.split)));
-        traceUse("create", "store miss", milliseconds);
+        traceUse("create", nullptr, 0.0);
     }
+    const auto started = std::chrono::steady_clock::now();
+    auto pipeline = std::make_shared<Pipeline>(context, state, vertexInput, resources, shaders, attachmentLayout);
+    if (traced) traceUse(nullptr, "store miss", since(started));
     const bool replaying = PipelineJournalReplaying();
     {
         std::lock_guard lock(store.mutex);
@@ -2326,10 +2330,21 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
         const auto found = store.index.find(hash);
         synchronous = found != store.index.end() && (found->second->key.size() != key.size() || std::memcmp(found->second->key.data(), key.data(), key.size()) != 0 || alive(*found->second, context));
     }
+    const auto traceDeferredUse = [&](const char* result) noexcept {
+        if (!PipelineIdsTraced() || PipelineJournalReplaying() || deferredBuildWorker) return;
+        try {
+            const auto recipe = MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout);
+            traceFirstGraphicsUse(GraphicsPipelineId(recipe), result);
+        } catch (...) {
+        }
+    };
     auto& builds = deferredBuilds();
     if (!synchronous) {
         std::lock_guard lock(builds.mutex);
-        if (builds.pending.contains(hash)) return nullptr;
+        if (builds.pending.contains(hash)) {
+            traceDeferredUse("wait");
+            return nullptr;
+        }
         synchronous = builds.failed.erase(hash) != 0;
     }
     if (synchronous) return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout, nullptr, storeHash);
@@ -2352,8 +2367,12 @@ std::shared_ptr<Pipeline> ResidentPipelineOrDeferredBuild(const Context& context
     }
     {
         std::lock_guard lock(builds.mutex);
-        if (!builds.pending.insert(hash).second) return nullptr;
+        if (!builds.pending.insert(hash).second) {
+            traceDeferredUse("wait");
+            return nullptr;
+        }
         builds.queue.push_back(std::move(job));
+        traceDeferredUse("create");
         if (!builds.started) {
             builds.started = true;
             const auto workers = std::max(2u, std::thread::hardware_concurrency() / 4u);

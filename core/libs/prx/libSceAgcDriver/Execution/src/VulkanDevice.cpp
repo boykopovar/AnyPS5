@@ -7297,7 +7297,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     if (Graphics::PipelineIdsTraced()) {
         char builder[128];
         std::snprintf(builder, sizeof(builder), "in game, variant: workgroup offset %u %u %u, store pages %u", base[0], base[1], base[2], storePages ? 1u : 0u);
-        TraceComputeCreate(ComputePipelineKey::Of(shader, objects.pushConstants), builder, start, shader.spirv.size(), 0);
+        TraceComputeCreate(ComputePipelineKey::Of(shader, objects.pushConstants), builder, start, shader.spirv.size(), programAddress);
     }
     return pipeline;
 }
