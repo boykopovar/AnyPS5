@@ -898,13 +898,16 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         if (!ProvidesInactiveImages(bindings.layout, limits)) return "the run-time layout has an image heap whose inactive elements the device can fill with neither a null descriptor nor a placeholder image";
         return nullptr;
     };
-    if (const char* refusal = !registration && bindings.layout.runtimeImageCount != 0u && request.target.descriptorLimits.has_value() ? runtimeLayoutRefusal() : nullptr; refusal != nullptr) {
-        static std::mutex mutex;
-        static std::set<std::uint64_t> logged;
-        if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
-        program.Metadata().bindingLayoutComplete = false;
-        bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false);
-    }
+    const auto specializeUnfitLayout = [&] {
+        if (const char* refusal = !registration && bindings.layout.runtimeImageCount != 0u && request.target.descriptorLimits.has_value() ? runtimeLayoutRefusal() : nullptr; refusal != nullptr) {
+            static std::mutex mutex;
+            static std::set<std::uint64_t> logged;
+            if (std::lock_guard lock(mutex); logged.insert(request.shader.codeAddress).second) std::fprintf(stderr, "[runtime-descriptor-fields] 0x%llx specializes its image and sampler heaps: %s\n", static_cast<unsigned long long>(request.shader.codeAddress), refusal);
+            program.Metadata().bindingLayoutComplete = false;
+            bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay, false);
+        }
+    };
+    specializeUnfitLayout();
 
     SpirvTargetOptions targetOptions {};
     targetOptions.vulkanVersion = request.target.vulkanVersion;
@@ -996,6 +999,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
         registration = false;
         program.Metadata().bindingLayoutComplete = false;
         bindings = bindingAllocator.Allocate(program, request.layout, false, stencilReplay);
+        specializeUnfitLayout();
         targetOptions.registrationModules = false;
         result.spirv = spirvEmitter.Emit(program, inputInfo, bindings, targetOptions, &emitted);
     }

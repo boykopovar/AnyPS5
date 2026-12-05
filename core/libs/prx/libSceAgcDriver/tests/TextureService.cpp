@@ -94,7 +94,7 @@ public:
 #else
         library = SDL_LoadObject("libvulkan.so.1");
 #endif
-        Require(library != nullptr, "cannot load Vulkan");
+        if (library == nullptr) throw AgcDriver::VulkanUnavailable("cannot load Vulkan");
         try {
             instanceProc = reinterpret_cast<PFN_vkGetInstanceProcAddr>(SDL_LoadFunction(library, "vkGetInstanceProcAddr"));
             Require(instanceProc != nullptr, "missing Vulkan instance resolver");
@@ -102,11 +102,13 @@ public:
             application.apiVersion = VK_API_VERSION_1_2;
             VkInstanceCreateInfo info{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
             info.pApplicationInfo = &application;
-            Check(function<PFN_vkCreateInstance>("vkCreateInstance")(&info, nullptr, &instance), "vkCreateInstance");
+            const auto created = function<PFN_vkCreateInstance>("vkCreateInstance")(&info, nullptr, &instance);
+            if (created == VK_ERROR_INCOMPATIBLE_DRIVER) throw AgcDriver::VulkanUnavailable("no compatible Vulkan driver");
+            Check(created, "vkCreateInstance");
             std::uint32_t count = 0;
             const auto enumerate = function<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
             Check(enumerate(instance, &count, nullptr), "vkEnumeratePhysicalDevices");
-            Require(count != 0, "no Vulkan device");
+            if (count == 0) throw AgcDriver::VulkanUnavailable("no Vulkan device");
             std::vector<VkPhysicalDevice> devices(count);
             Check(enumerate(instance, &count, devices.data()), "vkEnumeratePhysicalDevices");
             const auto physicalProperties = function<PFN_vkGetPhysicalDeviceProperties>("vkGetPhysicalDeviceProperties");
@@ -158,7 +160,7 @@ public:
                 family = candidateFamily;
                 selectedRank = rank;
             }
-            Require(context.physical != VK_NULL_HANDLE, "no Vulkan 1.2 device supports the bindless heap requirements and subgroup ballot");
+            if (context.physical == VK_NULL_HANDLE) throw AgcDriver::VulkanUnavailable("no Vulkan 1.2 device supports the bindless heap requirements and subgroup ballot");
             const auto hasExtension = [&](const char* name) { return std::any_of(available.begin(), available.end(), [&](const VkExtensionProperties& item) { return std::strcmp(item.extensionName, name) == 0; }); };
             VkPhysicalDeviceRobustness2FeaturesEXT enabledRobustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
             enabledRobustness.nullDescriptor = VK_TRUE;
@@ -171,7 +173,7 @@ public:
             enabled12.descriptorBindingSampledImageUpdateAfterBind = VK_TRUE;
             enabled12.descriptorBindingStorageImageUpdateAfterBind = VK_TRUE;
             enabled12.descriptorBindingUpdateUnusedWhilePending = VK_TRUE;
-            enabled12.timelineSemaphore = supported12.timelineSemaphore;
+            enabled12.timelineSemaphore = hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME) ? supported12.timelineSemaphore : VK_FALSE;
             enabled12.storageBuffer8BitAccess = supported12.storageBuffer8BitAccess;
             enabled12.uniformAndStorageBuffer8BitAccess = supported12.uniformAndStorageBuffer8BitAccess;
             enabled12.shaderInt8 = supported12.shaderInt8;
@@ -1302,6 +1304,7 @@ void driverTests(const Device& device) {
 void oneDimensionalArrayTests(const Device& device) {
     using ShaderRecompiler::ResourceMaterializer;
     auto context = device.GetContext();
+    context.limits.maxImageArrayLayers = std::min(context.limits.maxImageArrayLayers, GuestBlock::Surfaces);
     AgcDriver::Graphics::TextureDetiler detiler(context);
     context.detiler = &detiler;
     GuestBlock block;
@@ -1315,10 +1318,15 @@ void oneDimensionalArrayTests(const Device& device) {
     std::vector<std::uint32_t> words(8u, 0u);
     auto descriptor = GuestDescriptor(block.Surface(0), 64u);
     descriptor[2] = (64u - 1u) >> 2u;
-    descriptor[3] = (descriptor[3] & 0x0fffffffu) | (12u << 28u);
-    descriptor[4] = 1u;
+    descriptor[3] = (descriptor[3] & ~(0x1fu << 20u) & 0x0fffffffu) | (12u << 28u);
+    descriptor[4] = GuestBlock::Surfaces * 2u - 1u;
     std::copy(descriptor.begin(), descriptor.end(), words.begin());
-    Require(AgcDriver::Graphics::DecodeTextureResource(descriptor).dimension == AgcDriver::Graphics::TextureDimension::k1DArray, "the test T# does not decode as a 1D array");
+    const auto decoded = AgcDriver::Graphics::DecodeTextureResource(descriptor);
+    Require(decoded.dimension == AgcDriver::Graphics::TextureDimension::k1DArray, "the test T# does not decode as a 1D array");
+    const auto completeBytes = 2u * AgcDriver::Graphics::DescribeSurface(decoded).layerBytes;
+    Require(completeBytes != 0u && completeBytes <= GuestBlock::Bytes, "the fixture cannot hold two complete layers");
+    GuestAllocations::Mutation().Remove(block.memory);
+    GuestAllocations::Mutation().Add(block.memory, completeBytes, true, true, true);
     struct ClearTextures {
         VkDevice device;
         ~ClearTextures() { AgcDriver::Graphics::ClearCachedTextures(device); }
@@ -1330,7 +1338,8 @@ void oneDimensionalArrayTests(const Device& device) {
     std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     TextureService::Options options;
     options.worker = false;
-    TextureService service(table, std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context), std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
+    auto resolver = std::make_shared<AgcDriver::Graphics::DriverBindlessResolver>(context);
+    TextureService service(table, resolver, std::make_shared<AgcDriver::Graphics::GuestBindlessMemory>(), options);
     auto serving = context;
     serving.textureService = &service;
     const std::array<BindlessTableRegistration, 1> tables{BindlessTableRegistration{reinterpret_cast<std::uint64_t>(words.data()), 1u, 32u, {BindlessUse{Interface, 0u, {}}}}};
@@ -1341,6 +1350,9 @@ void oneDimensionalArrayTests(const Device& device) {
     Require(value.has_value(), "the 1D-array record was not primed");
     Require(value->fault == 0u, "a 1D read of a 1D-array T# was refused: " + service.Rejection(value->fault).value_or(""));
     Require(value->slot != 0u && service.Owner(key) != nullptr, "a 1D read of a 1D-array T# did not get a texture slot");
+    const auto resolved = resolver->Commit(resolver->Prepare(key));
+    const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(resolved.owner);
+    Require(resolved.view == texture->FirstLayerView() && resolved.view != texture->View(), "the oversized 1D-array descriptor did not select its first-layer view");
     recorder.Submit();
     recorder.Sync();
     std::cout << "1D array: a 1D read of a 1D-array T# is served from its first layer\n";
@@ -1373,8 +1385,7 @@ void r128Tests(const Device& device) {
             const auto rebuiltModes = ResourceMaterializer::RuntimeImageModes(variant);
             if (!rebuiltModes.empty()) {
                 const auto rebuiltId = ResourceMaterializer::RegisterBindlessInterface(variant, rebuiltModes);
-                Require(rebuiltId != WideInterface, std::string("bindless interface id collided across ") + label + " with rebuilt modes");
-                seen.insert(rebuiltId);
+                if (rebuiltId != sameModesId) Require(seen.insert(rebuiltId).second, std::string("bindless interface id collided across ") + label + " with rebuilt modes");
             }
         };
         checkDistinct([](ShaderRecompiler::ImageResource& v) { v.gathered = true; }, "gathered");
@@ -1440,7 +1451,7 @@ int flagTests(bool on) {
     const auto device = [] {
         try {
             return std::make_unique<AgcDriver::VulkanDevice>();
-        } catch (const std::exception& error) {
+        } catch (const AgcDriver::VulkanUnavailable& error) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::cout << "skipped, no usable Vulkan device: " << error.what() << '\n';
             return std::unique_ptr<AgcDriver::VulkanDevice>{};
@@ -1708,7 +1719,7 @@ int main(int argc, char** argv) {
         std::unique_ptr<Device> device;
         try {
             device = std::make_unique<Device>();
-        } catch (const std::exception& error) {
+        } catch (const AgcDriver::VulkanUnavailable& error) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::cout << "skipped, no usable bindless Vulkan device: " << error.what() << '\n';
             return Skipped;

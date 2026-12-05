@@ -8,4 +8,5 @@ if(BUILD_TESTING)
         set_tests_properties(agc_shader_disk_cache_runtime_image_fields agc_driver_nested_image_table_runtime_fields PROPERTIES
                 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_driver_nested_image_table_runtime_fields APPEND PROPERTY ENVIRONMENT_MODIFICATION "APS5_BINDLESS_IMAGES=unset:")
 endif()
