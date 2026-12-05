@@ -1552,6 +1552,19 @@ int main(int argc, char** argv) {
                         "retranslation did not restore the request fields or disable the shader disk cache");
                 const auto translated = AgcDriver::Tools::RetranslatePrepared(restored.decoded.request, input.imageViews);
                 Require(DescribedPipelineIdentity(translated) == input.output, "the restored request did not translate to the recorded compute identity");
+                const auto path = PipelineInputsPath();
+                {
+                    std::ofstream torn(path, std::ios::binary | std::ios::app);
+                    torn.put('x');
+                    torn.close();
+                    Require(torn.good(), "could not append an incomplete pipeline input record");
+                }
+                static_cast<void>(CompileCompute(*device, code, words, 32, nullptr, true));
+                FlushPipelineInputs();
+                const auto recovered = ReadPipelineInputs(path);
+                Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
+                        recovered.requests.size() == 1 && recovered.compute.size() == 1,
+                        "an identical compute input did not repair the incomplete tail");
                 if (externalDirectory) {
                     device->WaitForPipelineJournalReplay();
                     device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
