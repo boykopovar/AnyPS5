@@ -276,6 +276,7 @@ if(BUILD_TESTING)
         if(downloadDataName STREQUAL "blocked")
             file(WRITE ${downloadDataRun}/download0 "")
             file(WRITE ${downloadDataRun}/data "")
+            file(WRITE ${downloadDataRun}/devlog "")
         endif()
         add_test(NAME download_data_mount_${downloadDataName} COMMAND download_data_mount_tests ${downloadDataName}
             WORKING_DIRECTORY ${downloadDataRun})
@@ -2175,6 +2176,16 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_kernel_sigpending_mask PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test_executable(guest_kernel_sigprocmask_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSigprocmaskBounds.cpp)
+    target_include_directories(guest_kernel_sigprocmask_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_kernel_sigprocmask_bounds_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_kernel_sigprocmask_bounds_tests)
+    add_test(NAME guest_kernel_sigprocmask_bounds COMMAND guest_kernel_sigprocmask_bounds_tests)
+    set_tests_properties(guest_kernel_sigprocmask_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_kernel_sigprocmask_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_kernel_socket_creation_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSocketCreationBounds.cpp)
     target_include_directories(guest_kernel_socket_creation_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_kernel_socket_creation_bounds_tests PRIVATE libkernel libc)
@@ -3630,6 +3641,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_kernel_socket_type_error_readonly_bounds PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_kernel_socket_type_error_readonly_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+
+    add_test_executable(guest_kernel_socket_listen_backlog_state_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSocketListenBacklogStateBounds.cpp)
+    target_include_directories(guest_kernel_socket_listen_backlog_state_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_kernel_socket_listen_backlog_state_bounds_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_kernel_socket_listen_backlog_state_bounds_tests)
+    add_test(NAME guest_kernel_socket_listen_backlog_state_bounds COMMAND guest_kernel_socket_listen_backlog_state_bounds_tests)
+    set_tests_properties(guest_kernel_socket_listen_backlog_state_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_kernel_socket_listen_backlog_state_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 
