@@ -427,6 +427,7 @@ public:
         OVERLAPPED overlapped{};
         const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0);
         if (!LockFileEx(handle, flags, 0, 1, 0, &overlapped)) {
+            contended = GetLastError() == ERROR_LOCK_VIOLATION;
             CloseHandle(handle);
             handle = INVALID_HANDLE_VALUE;
         }
@@ -434,6 +435,7 @@ public:
         descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
         const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0);
         if (descriptor >= 0 && ::flock(descriptor, flags) != 0) {
+            contended = errno == EWOULDBLOCK;
             ::close(descriptor);
             descriptor = -1;
         }
@@ -462,7 +464,10 @@ public:
     bool Held() const { return descriptor >= 0; }
 #endif
 
+    bool Contended() const { return contended; }
+
 private:
+    bool contended = false;
 #ifdef _WIN32
     HANDLE handle = INVALID_HANDLE_VALUE;
 #else
@@ -1755,9 +1760,12 @@ struct PipelineJournalUse::Lock {
 
 PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::move(lock)) {}
 
-std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode) {
+std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure) {
     auto lock = std::make_unique<Lock>(directory, mode);
-    if (!lock->file.Held()) return nullptr;
+    if (!lock->file.Held()) {
+        if (failure != nullptr) *failure = lock->file.Contended() ? Failure::Contended : Failure::Io;
+        return nullptr;
+    }
     return std::unique_ptr<PipelineJournalUse>(new PipelineJournalUse(std::move(lock)));
 }
 

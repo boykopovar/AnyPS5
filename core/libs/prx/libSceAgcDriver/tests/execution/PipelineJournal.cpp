@@ -881,6 +881,28 @@ void CompileOnlyReplayTests() {
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
     {
+        const auto lockPath = directory / "pipelines.journal.users";
+        std::filesystem::remove(lockPath);
+        Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock open failure");
+        const auto before = Snapshot();
+        const auto device = OpenVulkanTestDevice();
+        Require(device != nullptr, "a cache lock open failure prevented device creation");
+        const auto code = ComputeCode(0);
+        std::memset(compute.data, Fill, compute.bytes);
+        device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+        Draw(*device, DecodeTarget(target), Program(red));
+        device->WaitIdle();
+        device->SavePipelineCache();
+        ExpectConstantStore(compute, "compute without a writable cache lock");
+        AgcDriver::Graphics::FlushPipelineJournal();
+        const auto after = Snapshot();
+        Require(after.journal.recordedCompute == before.journal.recordedCompute && after.journal.recordedGraphics == before.journal.recordedGraphics, "a device without a writable cache claim wrote a journal");
+        for (const auto& entry : std::filesystem::directory_iterator(directory)) {
+            Require(!entry.path().filename().string().starts_with("vk-pipelines-"), "a device without a writable cache claim wrote a pipeline cache");
+        }
+        std::filesystem::remove(lockPath);
+    }
+    {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the journal recording device could not be opened");
         Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm can claim the cache during device use");
