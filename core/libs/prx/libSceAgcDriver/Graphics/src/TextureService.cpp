@@ -88,7 +88,7 @@ std::string NormalizedReason(std::string_view reason) {
 bool KeyMatchesUse(const DeviceImageKeys::Key& key, const BindlessUse& use) {
     const auto interfaceId = static_cast<std::uint64_t>(key[Abi::InterfaceWord]) | (static_cast<std::uint64_t>(key[Abi::InterfaceWord + 1u]) << 32u);
     if (interfaceId != use.interfaceId || key[Abi::SamplerClassWord] != use.samplerClass) return false;
-    return std::equal(use.sampler.begin(), use.sampler.end(), key.begin() + Abi::SamplerWord);
+    return use.samplerClass == Heap::TableSamplerClass || std::equal(use.sampler.begin(), use.sampler.end(), key.begin() + Abi::SamplerWord);
 }
 
 }
@@ -984,10 +984,17 @@ void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Record
             }
             if (tracked.perUseEpoch != perUseEpoch) {
                 tracked.perUse.clear();
+                const auto imageUse = [](DeviceImageKeys::Key key) {
+                    if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass)
+                        std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
+                    return key;
+                };
+                std::set<DeviceImageKeys::Key> selected;
                 for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
-                    for (const auto& key : recordKeys(tracked, record)) {
-                        if (perUseKeys.contains(key)) tracked.perUse.push_back(key);
-                    }
+                    for (const auto& key : recordKeys(tracked, record)) selected.insert(imageUse(key));
+                }
+                for (const auto& key : perUseKeys) {
+                    if (selected.contains(imageUse(key))) tracked.perUse.push_back(key);
                 }
                 tracked.perUseEpoch = perUseEpoch;
             }
