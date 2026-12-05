@@ -276,7 +276,9 @@ int Run(const Options& options) {
     const auto blobBefore = BlobBytes(directory);
     const auto started = std::chrono::steady_clock::now();
     AgcDriver::VulkanDevice::PipelineWarmTotals totals;
+    using AgcDriver::Graphics::PipelineCacheSaveOutcome;
     AgcDriver::Tools::RetranslateReport retranslated;
+    std::optional<PipelineCacheSaveOutcome> publication;
     bool probing = false;
     bool stopped = false;
     std::uint64_t lowest = available;
@@ -294,14 +296,21 @@ int Run(const Options& options) {
             stopped = watchdog.Stopped();
             lowest = std::min(lowest, watchdog.LowestBytes());
         }
+        if (!stopped && !options.dryRun) publication = device.PublishPipelineCache();
     }
     AgcDriver::StopProfileOutput_nid_no_patch();
+    const bool published = !publication || *publication == PipelineCacheSaveOutcome::Saved || *publication == PipelineCacheSaveOutcome::Unchanged;
+    if (publication) {
+        const char* outcome = *publication == PipelineCacheSaveOutcome::Saved ? "saved" : published ? "unchanged" : "failed";
+        std::fprintf(stdout, "[pipeline-warm] cache publication %s\n", outcome);
+    }
     if (captured) {
         std::fprintf(stdout, "[pipeline-retranslate] compute records: %zu verified, %zu deferred, %zu uncovered; %zu build jobs\n",
                      retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
         std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
                      retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
         if (stopped) return Memory;
+        if (!published) return Uncovered;
         if (retranslated.uncovered != 0 || retranslated.graphicsUncovered != 0) return Uncovered;
         return retranslated.deferred == 0 && retranslated.graphicsDeferred == 0 && retranslated.graphicsSubstituted == 0 ? Done : Deferred;
     }
@@ -318,7 +327,7 @@ int Run(const Options& options) {
                  static_cast<unsigned long long>(blobBefore), static_cast<unsigned long long>(BlobBytes(directory)), seconds, static_cast<unsigned long long>(bounds.PeakBytes() / MiB), static_cast<unsigned long long>(lowest / MiB), static_cast<unsigned long long>(cap / MiB), stopped ? "true" : "false");
     std::fflush(stdout);
     if (stopped) return Memory;
-    return journal.replayFailed != 0 ? Failed : Done;
+    return !published || journal.replayFailed != 0 ? Failed : Done;
 }
 
 }

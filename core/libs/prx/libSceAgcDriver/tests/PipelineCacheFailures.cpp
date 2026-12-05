@@ -475,11 +475,13 @@ int main(int argc, char** argv) {
     }
     if (mode == "read-retry") initialBytes = 32768;
     auto cache = std::make_unique<PipelineCache>(context, properties);
-    cache->SaveNow();
+    using SaveOutcome = AgcDriver::Graphics::PipelineCacheSaveOutcome;
+    Check(cache->Publish() == SaveOutcome::Saved, "the initial cache was not reported saved");
     std::filesystem::path file;
     for (const auto& entry : std::filesystem::recursive_directory_iterator(root)) if (entry.path().extension() == ".bin") file = entry.path();
     Check(!file.empty(), "initial save created no cache file");
     if (mode == "first-save") {
+        Check(cache->Publish() == SaveOutcome::Unchanged, "a valid existing cache was not reported unchanged");
         Grow(cache->Handle());
         const auto before = creations.load();
         cache->SaveNow();
@@ -600,7 +602,7 @@ int main(int argc, char** argv) {
         std::unique_lock lock(mutex);
         Check(changed.wait_for(lock, 14s, [] { return faults == 1; }), "background save did not reach the allocation failure");
     } else if (mode == "busy") cache->SaveUnlessBusy();
-    else cache->SaveNow();
+    else Check(cache->Publish() == SaveOutcome::Failed, "a failed cache publication reported success");
     Check(faults == 1 && !armed, "the snapshot allocation was not exercised");
     Check(creations == created + 1, "the failed snapshot did not merge the other writer's file");
     Check(Read(file) == original, "a failed snapshot replaced the previous cache file");

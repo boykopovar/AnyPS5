@@ -16,6 +16,8 @@
 
 namespace AgcDriver::Graphics {
 
+enum class PipelineCacheSaveOutcome { Saved, Unchanged, Failed, Busy };
+
 class PipelineCache {
 public:
     static constexpr int SaveIntervalSeconds = 10;
@@ -30,6 +32,7 @@ public:
     VkPipelineCache Handle() const { return cache; }
     PipelineCacheSynchronization& Synchronization() { return synchronization; }
     void SaveNow();
+    [[nodiscard]] PipelineCacheSaveOutcome Publish();
     void SaveUnlessBusy();
     static std::uint64_t MappedSaves();
     static std::uint64_t MappedSaveWindows();
@@ -59,7 +62,7 @@ private:
     File readFile() const;
     std::optional<FileHeader> readHeader() const;
     void load(std::vector<std::byte>& initialData);
-    void save(bool final, bool waitForPipelines);
+    PipelineCacheSaveOutcome save(bool final, bool waitForPipelines, bool verifyUnchanged = false);
     void run();
 
     Context context;
