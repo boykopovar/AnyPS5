@@ -501,7 +501,7 @@ bool DroppedTcpConnection(const Socket& socket) {
     return dropped;
 }
 #endif
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__APPLE__)
 void LoopbackForUnspecifiedInet(sockaddr_storage& native) {
     if (native.ss_family == AF_INET) {
         auto& inet = reinterpret_cast<sockaddr_in&>(native);
@@ -2776,6 +2776,8 @@ std::int64_t APS5_VABI sendto_nid_postfix(int descriptor, const void* buffer, st
 #ifdef _WIN32
         LoopbackForUnspecifiedInet(native);
         if (SourceFaults(buffer, length)) return Fail(14);
+#elif defined(__APPLE__)
+        LoopbackForUnspecifiedInet(native);
 #endif
         result = static_cast<int>(::sendto(socket->value, static_cast<const char*>(buffer), static_cast<int>(length), SocketSendFlags(*socket, flags),
             reinterpret_cast<sockaddr*>(&native), size));
@@ -3384,8 +3386,10 @@ static int SendAll(Socket& socket, const void* data, std::uint64_t length, std::
     return 0;
 }
 static int SendIovecs(Socket& socket, const KernelIovec* iov, int count, std::int64_t& sent) {
-    for (int i = 0; iov && i < count; ++i)
+    for (int i = 0; iov && i < count; ++i) {
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(iov[i].base, iov[i].length);
         if (const int error = SendAll(socket, iov[i].base, iov[i].length, sent)) return error;
+    }
     return 0;
 }
 int APS5_VABI sendfile_nid_postfix(int file, int descriptor, std::int64_t offset, std::uint64_t length,
