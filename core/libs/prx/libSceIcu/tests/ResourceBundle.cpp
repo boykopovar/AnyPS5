@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "uresimp.h"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -18,6 +19,10 @@ std::int8_t NativeHasNext(const UResourceBundle* bundle) {
 
 void NativeInit(UResourceBundle* bundle) {
     ures_initStackObject(bundle);
+}
+
+std::uint32_t NativeCppBundleUInt(const UResourceBundle* bundle, UErrorCode* status) {
+    return ures_getUInt(bundle, status);
 }
 
 }
@@ -151,10 +156,95 @@ void CheckLocaleGetters() {
     }
 }
 
+void CheckCppBundleUInt() {
+    using Getter = std::uint32_t (APS5_VABI*)(const void*, std::int32_t*);
+    static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle7getUIntER10UErrorCode_nid_postfix), Getter>);
+    struct alignas(8) GuestUIntResource {
+        std::array<std::byte, 172> prefix;
+        std::uint32_t resource;
+        std::array<std::byte, 24> suffix;
+    };
+    struct CppUIntObject {
+        std::uintptr_t vtable;
+        const UResourceBundle* resource;
+        std::uintptr_t locale;
+    };
+    static_assert(sizeof(GuestUIntResource) == 200);
+    static_assert(offsetof(GuestUIntResource, resource) == 172);
+    static_assert(offsetof(CppUIntObject, resource) == 8);
+    const Getter getUInt = _ZNK6icu_6814ResourceBundle7getUIntER10UErrorCode_nid_postfix;
+    GuestUIntResource guest{};
+    guest.prefix.fill(std::byte{0xa5});
+    guest.suffix.fill(std::byte{0x5a});
+    const auto* guestResource = reinterpret_cast<const UResourceBundle*>(&guest);
+    CppUIntObject object{1, guestResource, 1};
+    UResourceBundle native{};
+    NativeInit(&native);
+    for (std::uint32_t type = 0; type < 16; ++type) {
+        for (const auto payload : {0u, 1u, 0x07ffffffu, 0x08000000u, 0x0fffffffu}) {
+            guest.resource = (type << 28) | payload;
+            native.fRes = guest.resource;
+            for (const auto incoming : {U_ZERO_ERROR, U_USING_FALLBACK_WARNING, U_USING_DEFAULT_WARNING,
+                                       U_ILLEGAL_ARGUMENT_ERROR, U_INVALID_CHAR_FOUND}) {
+                auto nativeStatus = incoming;
+                const auto expected = NativeCppBundleUInt(&native, &nativeStatus);
+                struct Status {
+                    std::uint32_t before;
+                    std::int32_t value;
+                    std::uint32_t after;
+                } status{0xa5a5a5a5, incoming, 0x5a5a5a5a};
+                const auto before = guest;
+                errno = 73;
+                Require(getUInt(&object, &status.value) == expected);
+                Require(status.value == nativeStatus && status.before == 0xa5a5a5a5 && status.after == 0x5a5a5a5a);
+                Require(errno == 73);
+                Require(guest.prefix == before.prefix && guest.resource == before.resource && guest.suffix == before.suffix);
+                Require(object.vtable == 1 && object.resource == guestResource && object.locale == 1);
+            }
+        }
+    }
+    for (const auto incoming : {U_ZERO_ERROR, U_USING_DEFAULT_WARNING, U_INVALID_CHAR_FOUND}) {
+        object.resource = nullptr;
+        std::int32_t status = incoming;
+        auto nativeStatus = incoming;
+        Require(getUInt(&object, &status) == NativeCppBundleUInt(nullptr, &nativeStatus));
+        Require(status == nativeStatus);
+    }
+    guest.resource = 0x7abcdef0;
+    object.resource = guestResource;
+    const UResourceBundle* isolatedObjectField = guestResource;
+    const auto* partialObject = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(&isolatedObjectField) - 8);
+    std::int32_t status = 0;
+    Require(getUInt(partialObject, &status) == 0x0abcdef0 && status == 0);
+    const std::uint32_t isolatedResource = 0x70000035;
+    object.resource = reinterpret_cast<const UResourceBundle*>(reinterpret_cast<std::uintptr_t>(&isolatedResource) - 172);
+    Require(getUInt(&object, &status) == 53 && status == 0);
+    for (const auto address : {std::uintptr_t{1}, UINTPTR_MAX - 100}) {
+        object.resource = reinterpret_cast<const UResourceBundle*>(address);
+        status = U_INVALID_CHAR_FOUND;
+        Require(getUInt(&object, &status) == UINT32_MAX && status == U_INVALID_CHAR_FOUND);
+        Require(getUInt(&object, nullptr) == NativeCppBundleUInt(nullptr, nullptr));
+        for (const auto incoming : {U_ZERO_ERROR, U_USING_DEFAULT_WARNING}) {
+            status = incoming;
+            RequireThrows([&] { getUInt(&object, &status); });
+            Require(status == incoming);
+        }
+    }
+    object.resource = guestResource;
+    static const std::int32_t readOnlyStatus = 0;
+    Require(getUInt(&object, const_cast<std::int32_t*>(&readOnlyStatus)) == 0x0abcdef0);
+    Require(readOnlyStatus == 0);
+    RequireThrows([&] { getUInt(nullptr, &status); });
+    RequireThrows([&] { getUInt(reinterpret_cast<const void*>(std::uintptr_t{1}), &status); });
+    RequireThrows([&] { getUInt(reinterpret_cast<const void*>(UINTPTR_MAX - 4), &status); });
+    RequireThrows([&] { getUInt(&object, reinterpret_cast<std::int32_t*>(std::uintptr_t{1})); });
+}
+
 }
 
 void CheckIcuResourceBundle() {
     UresClose::Run();
     UresHasNext::Run();
     CheckLocaleGetters();
+    CheckCppBundleUInt();
 }
