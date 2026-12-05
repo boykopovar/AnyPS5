@@ -11,8 +11,10 @@
 namespace AgcDriver::DriverDetail {
 
 void Driver::noteLabelStore(std::uint64_t address, std::span<const std::byte> bytes, std::uint64_t stamp, std::uint32_t queue, bool ordered) {
+    if (address % sizeof(std::uint32_t) == 0 && !bytes.empty() && bytes.size() % sizeof(std::uint32_t) == 0) {
+        if (auto* writers = TracedLabelWriters()) writers->Note(address, bytes, queue);
+    }
     if (!KeepsLabelStore(address, bytes.size())) return;
-    if (auto* writers = TracedLabelWriters()) writers->Note(address, bytes, queue);
     const auto generation = GuestMemory::TrackerGeneration();
     std::lock_guard lock(labelStoresMutex);
     for (std::size_t offset = 0; offset < bytes.size(); offset += 4) {

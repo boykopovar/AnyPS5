@@ -1,8 +1,29 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelWriters.hpp"
 #include <array>
 #include <cstdio>
 
+namespace AgcDriver::DriverDetail {
+struct DriverTestAccess {
+    static void NoteStore(std::uint64_t address, std::span<const std::byte> bytes, std::uint32_t queue) {
+        Driver::Get().noteLabelStore(address, bytes, 1, queue);
+    }
+};
+}
+
 int main() {
+    constexpr std::uint64_t address = 0x10000;
+    constexpr std::uint32_t queue = 0x20;
+    std::array<std::uint32_t, 17> words{};
+    words.back() = 0x11223344;
+    AgcDriver::DriverDetail::DriverTestAccess::NoteStore(address, std::as_bytes(std::span(words)), queue);
+    const auto* traced = AgcDriver::DriverDetail::TracedLabelWriters();
+    const auto last = traced != nullptr ? traced->Find(address + (words.size() - 1) * sizeof(words.front())) : std::nullopt;
+    if (!last || last->value != words.back() || last->queue != queue) {
+        std::fputs("A store larger than the label history limit must still record its last word.\n", stderr);
+        return 1;
+    }
+
     using AgcDriver::DriverDetail::LabelWriters;
     LabelWriters writers;
     std::array<std::uint64_t, LabelWriters::Ways + 1> addresses{};
