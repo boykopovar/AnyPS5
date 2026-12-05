@@ -866,6 +866,21 @@ void prepareInterface(const RecompileRequest& request, IrProgram& program) {
     constexpr ResourceMaterializer resourceMaterializer;
     const bool nativeSampleOffsets = request.target.nonConstantImageOffsets && std::find(request.target.supportedCapabilities.begin(), request.target.supportedCapabilities.end(), spv::CapabilityImageGatherExtended) != request.target.supportedCapabilities.end();
     resourceMaterializer.ApplyStaticInterface(program, nativeSampleOffsets);
+    const auto& resources = program.Resources();
+    const auto dynamic = [&](std::uint32_t source) {
+        return source < resources.descriptorSources.size() && resources.descriptorSources[source].tableColumn &&
+            resources.descriptorSources[source].tableColumn->dynamic;
+    };
+    for (std::uint32_t image = 0; image < resources.info.images.size(); ++image) {
+        if (dynamic(resources.info.images[image].source) && !ResourceMaterializer::BindlessImage(resources.info, resources.stage, image)) {
+            throw std::runtime_error("ShaderRecompiler: a runtime image address has no supported bindless image mode");
+        }
+    }
+    for (const auto& pair : resources.info.sampledPairs) {
+        if (dynamic(resources.info.samplers.at(pair.sampler).source) && !ResourceMaterializer::BindlessImage(resources.info, resources.stage, pair.image)) {
+            throw std::runtime_error("ShaderRecompiler: a runtime sampler address has no supported bindless image mode");
+        }
+    }
 
     constexpr ConstantFolder constantFolder;
     if (request.shader.stage == ShaderStage::Vertex && constantFolder.FoldVertexLaneBounds(program, HostSubgroupSize(request), request.target.spirvVersion)) {

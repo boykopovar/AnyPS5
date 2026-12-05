@@ -2459,7 +2459,9 @@ private:
                 }
                 const auto memory = m_program.Resources().memoryInfo[flags.index];
                 IrValue& image = *inst->Argument(0)->Resolve();
-                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled;
+                const auto stage = m_program.Resources().stage;
+                const bool dynamic = m_bindlessHandles && imageInfo.resourceClass == ImageResourceClass::Sampled &&
+                    stage != IrShaderStage::Unknown && stage != IrShaderStage::Fetch && stage != IrShaderStage::Mesh;
                 if (std::ranges::none_of(directImages, [&](const IrValue* handle) { return SameHandle(*handle, image); })) {
                     static_cast<void>(PlanTableColumn(image, false, memory.imageR128, dynamic));
                 }
