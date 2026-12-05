@@ -1,4 +1,5 @@
 if(BUILD_TESTING)
+    set_target_properties(agc_driver_submit_cause_summary_tests PROPERTIES EXCLUDE_FROM_ALL OFF)
     add_test(NAME agc_driver_submit_cause_summary_window COMMAND agc_driver_submit_cause_summary_tests window)
     add_test(NAME agc_driver_submit_cause_summary_interval COMMAND agc_driver_submit_cause_summary_tests interval)
     set(agcSubmitCauseTests agc_driver_submit_cause_summary_window agc_driver_submit_cause_summary_interval)
