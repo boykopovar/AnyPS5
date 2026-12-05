@@ -198,10 +198,12 @@ void APS5_VABI _ZNSt3__114basic_ofstreamIcNS_11char_traitsIcEEE4openEPKcj_nid_po
     constexpr std::uint32_t Out = 0x10;
     constexpr std::uint32_t FailBit = 0x4;
     constexpr std::ptrdiff_t FilebufOffset = 0x08;
-    if (self == nullptr) Inaccessible("libc++ ofstream: null object");
+    auto* const ios = IosOf(self);
+    (void)Read(&ios->base.buffer);
+    (void)Read(&ios->base.exceptions);
+    Write(&ios->base.state, Read(&ios->base.state));
     auto* const filebuf = static_cast<std::byte*>(self) + FilebufOffset;
     const bool opened = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix(filebuf, path, mode | Out) != nullptr;
-    auto* const ios = IosOf(self);
     if (opened) Clear(&ios->base, 0);
     else SetState(ios, FailBit);
 }

@@ -485,6 +485,7 @@ void TestOfstreamOpen() {
         FileStream* file;
         std::byte state[0x108];
         std::uint32_t mode;
+        std::byte tail[8];
     };
     struct Ofstream {
         const std::ptrdiff_t* vtable;
@@ -493,6 +494,7 @@ void TestOfstreamOpen() {
     };
     static_assert(offsetof(Ofstream, buffer) == 0x08);
     static_assert(offsetof(Filebuf, mode) == 0x188);
+    static_assert(offsetof(Ofstream, ios) == 0x1a0);
     const std::ptrdiff_t vtable[]{offsetof(Ofstream, ios), 0, 0, 0};
     Ofstream stream{};
     stream.vtable = vtable + 3;
@@ -518,6 +520,10 @@ void TestOfstreamOpen() {
     RequireFailure([&] { open(&stream, Path, Binary | NoReplace); });
     Require(stream.buffer.file == nullptr && stream.ios.state == (EofBit | FailBit));
     Require(std::remove(Path) == 0);
+
+    Ofstream invalid{};
+    RequireInvalid([&] { open(&invalid, Path, Binary | NoReplace); });
+    Require(invalid.buffer.file == nullptr && std::remove(Path) != 0);
 }
 
 }
