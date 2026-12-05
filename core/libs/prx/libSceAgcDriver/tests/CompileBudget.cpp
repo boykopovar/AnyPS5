@@ -443,7 +443,7 @@ const std::uint64_t ModuleCost = CompileMemory::EstimateHostBytes(Module);
 
 void CheckUnknownHeadroomUsesWorkerLimit() {
     CompileBudget budget(std::nullopt, 1);
-    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms, ModuleCost);
     std::thread second;
     bool secondAdmitted = false;
     bool secondWaited = false;
@@ -505,9 +505,9 @@ void CheckBackgroundLeavesTheReserve() {
     const CompileMemory::Background admitted(exact, Module);
     Require(admitted.Admitted(), "a background compile that leaves exactly the reserve was held");
     const auto unavailable = [] { return std::optional<std::uint64_t>{}; };
-    CompileMemory unverified(unavailable, 1ms, reserve);
-    const CompileMemory::Background refused(unverified, Module);
-    Require(!refused.Admitted(), "background compilation used an unverified reserve");
+    CompileMemory unknown(unavailable, 1ms, reserve);
+    const CompileMemory::Background admittedWithoutMeasurement(unknown, Module);
+    Require(admittedWithoutMeasurement.Admitted(), "background compilation with a reserve needed a host measurement");
     CompileMemory noReserve(unavailable, 1ms);
     const CompileMemory::Background allowed(noReserve, Module);
     Require(allowed.Admitted(), "background compilation with no reserve needed a host measurement");
@@ -750,7 +750,7 @@ void CheckJobLimitDoesNotConsumeTheHostReserve() {
 
 void CheckUnknownHostHeadroomStillHonorsTheJobLimit() {
     auto jobRoom = ModuleCost * 2 - 1;
-    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms, 0, [&] { return std::optional<std::uint64_t>{jobRoom}; });
+    CompileMemory memory([] { return std::optional<std::uint64_t>{}; }, 1ms, ModuleCost, [&] { return std::optional<std::uint64_t>{jobRoom}; });
     {
         const CompileMemory::Background admission(memory, Module);
         Require(!admission.Admitted(), "unknown host headroom bypassed a measured job allowance");
