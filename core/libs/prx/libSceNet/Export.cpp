@@ -1536,7 +1536,7 @@ int APS5_VABI sceNetListen(int s, int backlog) {
             else error = native_error();
         }
 #endif
-        if (error != 0) return fail(error);
+        if (error != 0) return fail(error == NET_EISCONN ? NET_EINVAL : error);
     }
     std::lock_guard lk(g_mutex);
     auto it = g_socks.find(s);
