@@ -1,8 +1,20 @@
 #include "prx/libSceIcu/ScriptCode.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -168,6 +180,78 @@ void CheckUnresolvedNames() {
     ExpectInt(buffer[0], Sentinel, "unresolved output untouched");
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Expect(base != nullptr, "VirtualAlloc");
+        DWORD previous = 0;
+        Expect(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0, "VirtualProtect readonly");
+        Expect(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0, "VirtualProtect guard");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Expect(mapped != MAP_FAILED, "mmap");
+        base = static_cast<unsigned char*>(mapped);
+        Expect(mprotect(base, pageSize, PROT_READ) == 0, "mprotect readonly");
+        Expect(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0, "mprotect guard");
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void CheckGuardedPointers() {
+    GuardedPages pages;
+    auto* guardText = reinterpret_cast<const char*>(pages.Guard());
+    auto* guardInt = reinterpret_cast<std::int32_t*>(pages.Guard());
+    auto* roInt = reinterpret_cast<std::int32_t*>(pages.ReadOnly());
+    auto* straddlingInt = reinterpret_cast<std::int32_t*>(pages.Guard() - 2);
+    unsigned char* unterminated = pages.Guard() - 4;
+    std::memcpy(unterminated, "Latn", 4);
+
+    std::int32_t buffer[4] = {Sentinel, Sentinel, Sentinel, Sentinel};
+    std::int32_t status = Success;
+
+    errno = EAGAIN;
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix(guardText, buffer, 4, &status); }, "guard name");
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix(reinterpret_cast<const char*>(unterminated), buffer, 4, &status); }, "unterminated name");
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix("Latn", buffer, 4, guardInt); }, "guard error");
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix("Latn", buffer, 4, straddlingInt); }, "straddling error");
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix("Latn", guardInt, 1, &status); }, "guard fillIn");
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix("Latn", roInt, 1, &status); }, "readonly fillIn");
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix("Latn", straddlingInt, 1, &status); }, "straddling fillIn");
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix(nullptr, buffer, 1, roInt); }, "readonly error on illegal argument");
+    ExpectThrow<std::invalid_argument>([&] { uscript_getCode_nid_postfix("Latn", buffer, 0, roInt); }, "readonly error on overflow");
+    Expect(errno == EAGAIN, "guarded rejections preserve errno");
+    ExpectInt(status, Success, "guarded rejections preserve status");
+    ExpectInt(buffer[0], Sentinel, "guarded rejections leave buffer untouched");
+
+    unsigned char* boundaryLatn = pages.Guard() - 5;
+    std::memcpy(boundaryLatn, "Latn", 5);
+    ExpectInt(uscript_getCode_nid_postfix(reinterpret_cast<const char*>(boundaryLatn), buffer, 1, &status), 1, "boundary-terminated Latn");
+    ExpectInt(status, Success, "boundary-terminated status");
+    ExpectInt(buffer[0], Latin, "boundary-terminated code");
+    Expect(errno == EAGAIN, "boundary-terminated preserves errno");
+}
+
 }
 
 int main() {
@@ -175,5 +259,6 @@ int main() {
     CheckLocaleNames();
     CheckArgumentErrors();
     CheckUnresolvedNames();
+    CheckGuardedPointers();
     return 0;
 }
