@@ -109,6 +109,7 @@ void reportFailure(const char* detail) {
 struct RegisteredInput {
     std::weak_ptr<const ShaderRecompiler::RecompileResult> object;
     PipelineInputId request;
+    std::shared_ptr<std::atomic<std::uint64_t>> publication;
 };
 
 struct InputStoreStamp {
@@ -120,6 +121,13 @@ struct InputStoreStamp {
 
 constexpr std::uint64_t GraphicsWritePending = 0;
 constexpr std::uint64_t GraphicsWriteFailed = 1;
+
+std::shared_ptr<std::atomic<std::uint64_t>> pendingInputWrite(const std::shared_ptr<std::atomic<std::uint64_t>>& publication) {
+    return std::shared_ptr<std::atomic<std::uint64_t>>(publication.get(), [publication](auto*) {
+        auto expected = GraphicsWritePending;
+        publication->compare_exchange_strong(expected, GraphicsWriteFailed, std::memory_order_release, std::memory_order_relaxed);
+    });
+}
 
 using GraphicsInputRequests = std::array<std::optional<PipelineInputId>, static_cast<std::size_t>(ShaderRecompiler::ShaderStage::Mesh) + 1u>;
 struct GraphicsInputKey {
@@ -334,19 +342,23 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
         std::lock_guard lock(registered.mutex);
         const auto found = registered.entries.find(result.get());
         const bool present = found != registered.entries.end() && !found->second.object.expired();
-        if (present && found->second.request == input.id) return result;
-        const auto recorded = present ? std::make_shared<const ShaderRecompiler::RecompileResult>(*result) : result;
+        const bool same = present && found->second.request == input.id;
+        if (same) {
+            const auto generation = found->second.publication->load(std::memory_order_acquire);
+            if (generation == GraphicsWritePending || generation == registered.storeGeneration) return result;
+        }
+        const auto recorded = present && !same ? std::make_shared<const ShaderRecompiler::RecompileResult>(*result) : result;
         const auto id = input.id;
         const auto bytes = input.request.size() + input.imageViews.size() * sizeof(PipelineInputImageView) + sizeof(PipelineInputRequest);
-        if (!RunOnPipelineJournalWriter([input = std::move(input)] { writeInputs(&input, nullptr, nullptr); }, bytes)) {
-            reportFailure("the pipeline input writer was unavailable or its queue was full");
-            return recorded;
-        }
+        const auto publication = std::make_shared<std::atomic<std::uint64_t>>(GraphicsWritePending);
+        if (!RunOnPipelineJournalWriter([input = std::move(input), pending = pendingInputWrite(publication)] {
+            pending->store(writeInputs(&input, nullptr, nullptr), std::memory_order_release);
+        }, bytes)) reportFailure("the pipeline input writer was unavailable or its queue was full");
         if (registered.entries.size() >= registered.pruneAt) {
             std::erase_if(registered.entries, [](const auto& entry) { return entry.second.object.expired(); });
             registered.pruneAt = std::max<std::size_t>(4096u, registered.entries.size() * 2u);
         }
-        registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, id});
+        registered.entries.insert_or_assign(recorded.get(), RegisteredInput{recorded, id, publication});
         return recorded;
     } catch (const std::exception& error) {
         reportFailure(error.what());
@@ -413,10 +425,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 input.stages.push_back(std::move(stage));
             }
             const auto publication = std::make_shared<std::atomic<std::uint64_t>>(GraphicsWritePending);
-            pending = std::shared_ptr<std::atomic<std::uint64_t>>(publication.get(), [publication](auto*) {
-                auto expected = GraphicsWritePending;
-                publication->compare_exchange_strong(expected, GraphicsWriteFailed, std::memory_order_release, std::memory_order_relaxed);
-            });
+            pending = pendingInputWrite(publication);
             recorded.insert_or_assign(key, publication);
         }
         auto recipe = MakeGraphicsPipelineRecipe(state, vertexInput, layouts, shaders, attachmentLayout);
