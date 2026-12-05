@@ -152,7 +152,25 @@ std::uint64_t BlobBytes(const std::filesystem::path& directory) {
 
 class Watchdog {
 public:
-    Watchdog(const Options& options, const ProcessBounds& bounds, AgcDriver::VulkanDevice& device) : options(options), bounds(bounds), device(device), thread([this] { run(); }) {}
+    Watchdog(const Options& options, const ProcessBounds& bounds) : options(options), bounds(bounds), thread([this] { run(); }) {}
+
+    class DeviceUse {
+    public:
+        DeviceUse(Watchdog& watchdog, AgcDriver::VulkanDevice& device) : watchdog(watchdog) {
+            std::lock_guard lock(watchdog.mutex);
+            if (watchdog.Stopped()) device.CancelPipelineWarm();
+            watchdog.device = &device;
+        }
+        ~DeviceUse() {
+            std::lock_guard lock(watchdog.mutex);
+            watchdog.device = nullptr;
+        }
+        DeviceUse(const DeviceUse&) = delete;
+        DeviceUse& operator=(const DeviceUse&) = delete;
+
+    private:
+        Watchdog& watchdog;
+    };
 
     ~Watchdog() { Finish(); }
 
@@ -174,6 +192,11 @@ public:
     bool SamplingFailed() const { return samplingFailed; }
 
 private:
+    void cancelDevice() {
+        std::lock_guard lock(mutex);
+        if (device != nullptr) device->CancelPipelineWarm();
+    }
+
     void run() {
         std::unique_lock lock(mutex);
         while (!finished) {
@@ -185,7 +208,7 @@ private:
                 std::fprintf(stderr, "pipeline warm: memory sampling failed: %s\n", error.what());
                 samplingFailed = true;
                 stopped.store(true, std::memory_order_release);
-                device.CancelPipelineWarm();
+                cancelDevice();
                 return;
             }
             if (available < lowest.load(std::memory_order_relaxed)) lowest.store(available, std::memory_order_release);
@@ -197,7 +220,7 @@ private:
                     if (!stopped.exchange(true, std::memory_order_acq_rel)) {
                         std::fprintf(stdout, "[pipeline-warm] %llu MiB free is under --stop-free-mib %llu: no new pipelines start; the ones being built finish and the cache is saved\n", static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(options.stopMiB));
                         std::fflush(stdout);
-                        device.CancelPipelineWarm();
+                        cancelDevice();
                     }
                     break;
                 case AgcDriver::PipelineWarm::MemoryAction::Continue: break;
@@ -209,7 +232,7 @@ private:
 
     const Options& options;
     const ProcessBounds& bounds;
-    AgcDriver::VulkanDevice& device;
+    AgcDriver::VulkanDevice* device = nullptr;
     std::mutex mutex;
     std::condition_variable wake;
     bool finished = false;
@@ -265,31 +288,27 @@ int Run(const Options& options) {
         std::fprintf(stderr, "pipeline warm: another process (a title or a warm) uses %s; not starting\n", directory.string().c_str());
         return InUse;
     }
+    Watchdog watchdog(options, bounds);
     std::fprintf(stdout, "[pipeline-warm] key %s root %s mode %s workers %u free %llu MiB memory cap %llu MiB\n", Hex(key).c_str(), options.cacheRoot.string().c_str(), options.probe ? "probe" : options.dryRun ? "dry-run" : "build", options.workers, static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(cap / MiB));
     std::fflush(stdout);
     const auto blobBefore = BlobBytes(directory);
     const auto started = std::chrono::steady_clock::now();
     AgcDriver::VulkanDevice::PipelineWarmTotals totals;
     bool probing = false;
-    bool stopped = false;
-    bool samplingFailed = false;
-    std::uint64_t lowest = available;
     {
         AgcDriver::VulkanDevice::CompileOnly mode;
         mode.warm = options.dryRun ? AgcDriver::VulkanDevice::CompileOnly::Warm::DryRun : AgcDriver::VulkanDevice::CompileOnly::Warm::Build;
         mode.probe = options.probe;
         AgcDriver::VulkanDevice device(mode);
+        const Watchdog::DeviceUse watchDevice(watchdog, device);
         probing = device.ProbesPipelineCompiles();
         if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
-        {
-            Watchdog watchdog(options, bounds, device);
-            totals = device.WarmPipelineJournal();
-            watchdog.Finish();
-            stopped = watchdog.Stopped();
-            lowest = std::min(lowest, watchdog.LowestBytes());
-            samplingFailed = watchdog.SamplingFailed();
-        }
+        if (!watchdog.Stopped()) totals = device.WarmPipelineJournal();
     }
+    watchdog.Finish();
+    const bool stopped = watchdog.Stopped();
+    const bool samplingFailed = watchdog.SamplingFailed();
+    const auto lowest = std::min(available, watchdog.LowestBytes());
     AgcDriver::StopProfileOutput_nid_no_patch();
     const auto journal = AgcDriver::Graphics::PipelineJournalTotals();
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
