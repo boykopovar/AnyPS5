@@ -965,6 +965,27 @@ int GuestCounted(bool verifyReplay) {
 
 }
 
+void SplitCountRefusal(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    State state{};
+    state.colors.resize(1);
+    state.colors.front().componentMapping = 0xecu;
+    state.blends.resize(1);
+    state.blends.front().blendEnable = VK_TRUE;
+    state.blends.front().srcAlphaBlendFactor = VK_BLEND_FACTOR_ONE;
+    Require(SplitsAlternateAlpha(state), "the counter fixture did not select the split second color channel");
+    ShaderRecompiler::RecompileResult pixel;
+    pixel.specialization.push_back({ShaderRecompiler::PipelineSpecialization::SampleCounterBase, 0u});
+    const std::array shaders{CompiledShader{ShaderRecompiler::ShaderStage::Fragment, &pixel, 0u}};
+    try {
+        Pipeline pipeline(device.graphicsContext(), state, {}, PipelineSetLayouts{}, shaders);
+    } catch (const std::runtime_error& error) {
+        Require(std::string_view(error.what()).find("shader sample counting with a split second color channel") != std::string_view::npos, error.what());
+        return;
+    }
+    throw std::runtime_error("a split second color channel accepted a sample-counting fragment shader");
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2 && std::strcmp(argv[1], "guest-counted") == 0) return GuestCounted(false);
@@ -1058,6 +1079,7 @@ int main(int argc, char** argv) {
         SameDrawOverdraw(*device, block, layout, color, 0.2f, 0.8f, 401u);
         SameDrawOverdraw(*device, block, layout, color, 0.8f, 0.2f, 402u);
         DepthRejection(*device, block, layout, color);
+        SplitCountRefusal(*device);
         const auto dumped = CountedKill(*device, block, countedDepth, layout, color, true);
         const auto totalled = CountedKill(*device, block, countedDepth, layout, color, false);
         const auto red = Float32Program({1.0f, 0.0f, 0.0f, 0.0f});
