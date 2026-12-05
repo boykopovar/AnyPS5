@@ -108,16 +108,17 @@ static void ClockStaysMonotonicWhileToggled() {
 static void ProcessElapsedClockFollowsThePause() {
     KernelPauseGuestClock_nid_no_patch();
     const auto elapsed = ProcessElapsedNanos();
-    const auto origin = MonotonicNanos() - elapsed;
+    Require(sceKernelGetProcessTime() == elapsed / 1000);
     std::this_thread::sleep_for(std::chrono::milliseconds(50));
     Require(ProcessElapsedNanos() == elapsed);
     KernelResumeGuestClock_nid_no_patch();
     std::this_thread::sleep_for(std::chrono::milliseconds(20));
-    const auto before = MonotonicNanos();
+    const auto before = sceKernelGetProcessTime();
     const auto resumed = ProcessElapsedNanos();
-    const auto after = MonotonicNanos();
+    const auto after = sceKernelGetProcessTime();
     Require(resumed > elapsed);
-    if (SameMonotonicTimeDomain()) Require(before <= origin + resumed && origin + resumed <= after);
+    const auto resumedMicros = resumed / 1000;
+    Require(before <= resumedMicros && resumedMicros <= after);
 }
 
 static void SleepWithoutPauseTakesRealTime() {
