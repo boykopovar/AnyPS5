@@ -958,7 +958,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     std::string buffer;
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
-    writer.WriteU32(67u);
+    writer.WriteU32(70u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1013,6 +1013,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     writer.WriteBool(request.target.fixedPushSlots);
     writer.WriteBool(request.target.spannedAnySubgroup);
     writer.WriteU32Span(request.context.splitState);
+    writer.WriteBool(request.target.windowSelects);
     if (request.graphics && request.graphics->tessellation) writer.WriteBool(request.graphics->tessellation->onChip);
     if (request.graphics && request.graphics->tessellation) {
         const auto& constants = request.graphics->tessellationConstants;
@@ -1031,7 +1032,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || version > 67u || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || version > 70u || version == 50u || (version >= 58u && version <= 61u) || version == 66u || version == 67u) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);
@@ -1111,12 +1112,13 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.splitState = reader.ReadU32Vector();
         result.request.context.splitState = result.splitState;
     }
-    if (version >= 65u && result.request.graphics && result.request.graphics->tessellation) result.request.graphics->tessellation->onChip = reader.ReadBool();
-    if (version >= 66u && result.request.graphics && result.request.graphics->tessellation && reader.ReadBool()) {
+    if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
+    if (version >= 68u && result.request.graphics && result.request.graphics->tessellation) result.request.graphics->tessellation->onChip = reader.ReadBool();
+    if (version >= 69u && result.request.graphics && result.request.graphics->tessellation && reader.ReadBool()) {
         auto& constants = result.request.graphics->tessellationConstants.emplace();
         for (auto& word : constants) word = reader.ReadU32();
     }
-    if (version >= 67u && result.request.graphics.has_value()) {
+    if (version >= 70u && result.request.graphics.has_value()) {
         result.graphicsStorage->geometry = readGeometryConfiguration(reader);
         result.request.graphics->geometry = result.graphicsStorage->geometry;
     }

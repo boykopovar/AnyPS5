@@ -183,6 +183,10 @@ void SlotDoneWithDriver(
         }
     }
     Free(memory, internal, function);
+    void* clearedInternal = nullptr;
+    const int writeErrno = errno;
+    GuestCopyOut_nid_no_patch(&slot->internal, &clearedInternal, sizeof(clearedInternal));
+    errno = writeErrno;
 }
 
 void RollbackSlot(
@@ -337,23 +341,29 @@ int APS5_VABI ft_glyphslot_alloc_bitmap_nid_postfix(GuestGlyphSlotRec* slot, std
     if (!guestSlot.internal) NotImplemented_nid_no_patch(function);
     GuestMemoryRec* memory = FaceMemory(guestSlot, function);
     GuestSlotInternalRec* internal = Internal(guestSlot);
-    if (internal->flags & GlyphOwnBitmap) {
+    const bool owned = (internal->flags & GlyphOwnBitmap) != 0;
+    if (owned) {
         if (!FreeOwned(memory, slot, guestSlot, function)) return InvalidArgument;
     } else {
         internal->flags |= GlyphOwnBitmap;
     }
-    const auto bytes = static_cast<std::int64_t>(size);
-    if (bytes > 0 && !memory) NotImplemented_nid_no_patch(function);
-    std::int32_t error = 0;
-    auto* allocated = static_cast<std::uint8_t*>(OtMemAlloc(memory, bytes, &error));
-    const int writeErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &allocated, sizeof(allocated));
-    errno = writeErrno;
-    if (!written) {
-        if (allocated) OtMemFree(memory, allocated);
-        return InvalidArgument;
+    try {
+        const auto bytes = static_cast<std::int64_t>(size);
+        if (bytes > 0 && !memory) NotImplemented_nid_no_patch(function);
+        std::int32_t error = 0;
+        auto* allocated = static_cast<std::uint8_t*>(OtMemAlloc(memory, bytes, &error));
+        const int writeErrno = errno;
+        const bool written = GuestCopyOut_nid_no_patch(&slot->bitmap.buffer, &allocated, sizeof(allocated));
+        errno = writeErrno;
+        if (!written) {
+            if (allocated) OtMemFree(memory, allocated);
+            return InvalidArgument;
+        }
+        return error;
+    } catch (...) {
+        if (!owned) internal->flags &= ~GlyphOwnBitmap;
+        throw;
     }
-    return error;
 }
 
 }

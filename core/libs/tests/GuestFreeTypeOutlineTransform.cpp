@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -5,6 +6,7 @@
 #include FT_OUTLINE_H
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -275,6 +277,112 @@ static bool OrientationThrows(GuestOutline outline) {
     return false;
 }
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+template <typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+static void TestCopyHostWriteGuard() {
+    MappedObject<std::array<GuestVector, 4>> srcPointsObj;
+    srcPointsObj.ref() = {{{0, 0}, {640, 0}, {640, 640}, {0, 640}}};
+    MappedObject<std::array<unsigned char, 4>> srcTagsObj;
+    srcTagsObj.ref() = {1, 1, 1, 1};
+    MappedObject<std::uint16_t> srcContourObj;
+    srcContourObj.ref() = 3;
+    MappedObject<GuestOutline> srcObj;
+    srcObj.ref() = {1, 4, srcPointsObj.ref().data(), srcTagsObj.ref().data(), srcContourObj.get(), 0};
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* roPage = static_cast<unsigned char*>(VirtualAlloc(nullptr, page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(roPage != nullptr);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* roPage = static_cast<unsigned char*>(mmap(nullptr, page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roPage != MAP_FAILED);
+#endif
+    MappedObject<std::array<GuestVector, 4>> dstPointsObj;
+    MappedObject<std::array<unsigned char, 4>> dstTagsObj;
+    MappedObject<std::uint16_t> dstContourObj;
+    auto* roTarget = reinterpret_cast<GuestOutline*>(roPage);
+    *roTarget = {1, 4, dstPointsObj.ref().data(), dstTagsObj.ref().data(), dstContourObj.get(), 0};
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(roPage, page, PAGE_READONLY, &previous) != 0);
+#else
+    Require(mprotect(roPage, page, PROT_READ) == 0);
+#endif
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roTarget);
+        g_expectedHostWriteSize = sizeof(GuestOutline);
+        g_expectedHostWriteHits = 0;
+        errno = 0x51;
+        Require(FT_Outline_Copy_nid_postfix(srcObj.get(), roTarget) == FT_Err_Invalid_Outline);
+        Require(g_expectedHostWriteHits == 1 && errno == 0x51);
+    }
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, page) == 0);
+#endif
+}
+
 static void TestHugeCountsRejectedBeforeAllocation() {
     constexpr std::uint16_t huge = 0xFFFF;
     OutlineGuardPage guard;
@@ -308,12 +416,15 @@ static void TestHugeCountsRejectedBeforeAllocation() {
             return true;
         });
         if (outline.tags != shortTags) RequireNoLargeAllocation([&] { return OrientationThrows(outline); });
-        GuestOutline target{outline.n_contours, outline.n_points, bigTargetPoints.data(), bigTargetTags.data(), bigTargetContours.data(), 0};
-        RequireNoLargeAllocation([&] { return FT_Outline_Copy_nid_postfix(&outline, &target) == FT_Err_Invalid_Outline; });
+        MappedObject<GuestOutline> targetObj;
+        targetObj.ref() = {outline.n_contours, outline.n_points, bigTargetPoints.data(), bigTargetTags.data(), bigTargetContours.data(), 0};
+        RequireNoLargeAllocation([&] { return FT_Outline_Copy_nid_postfix(&outline, targetObj.get()) == FT_Err_Invalid_Outline; });
     }
     for (int field = 0; field < 3; ++field) {
         GuestOutline source{huge, huge, bigPoints.data(), bigTags.data(), bigContours.data(), 0};
-        GuestOutline target{huge, huge, bigTargetPoints.data(), bigTargetTags.data(), bigTargetContours.data(), 0};
+        MappedObject<GuestOutline> targetObj;
+        auto& target = targetObj.ref();
+        target = {huge, huge, bigTargetPoints.data(), bigTargetTags.data(), bigTargetContours.data(), 0};
         if (field == 0) target.points = shortPoints;
         if (field == 1) target.tags = shortTags;
         if (field == 2) target.contours = shortContours;
@@ -323,7 +434,9 @@ static void TestHugeCountsRejectedBeforeAllocation() {
     GuestOutline valid{1, huge, bigPoints.data(), bigTags.data(), &end, 0};
     FT_Outline_Transform_nid_postfix(&valid, &scale);
     for (std::uint16_t index = 0; index < huge; ++index) Require(bigPoints[index].x == 2 * index && bigPoints[index].y == 2);
-    GuestOutline target{1, huge, bigTargetPoints.data(), bigTargetTags.data(), bigTargetContours.data(), 0};
+    MappedObject<GuestOutline> targetObj;
+    auto& target = targetObj.ref();
+    target = {1, huge, bigTargetPoints.data(), bigTargetTags.data(), bigTargetContours.data(), 0};
     Require(FT_Outline_Copy_nid_postfix(&valid, &target) == FT_Err_Ok);
     for (std::uint16_t index = 0; index < huge; ++index) Require(bigTargetPoints[index].x == 2 * index && bigTargetTags[index] == 1);
     Require(bigTargetContours[0] == huge - 1);
@@ -337,4 +450,5 @@ int main() {
     TestWideTransformSums();
     TestUnreadable();
     TestHugeCountsRejectedBeforeAllocation();
+    TestCopyHostWriteGuard();
 }

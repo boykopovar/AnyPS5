@@ -164,6 +164,12 @@ int main() {
     Save(image, WithChunks(png, {large, oldTitle}));
     Require(write("wide", "") == 0 && Read(image) == WithChunks(png, {Text("iTXt", "Title", "wide"), large}),
             "large ancillary chunk");
+    metadata.keys.clear();
+    metadata.title = "wrapper";
+    metadata.comment = "<absent>";
+    Require(_ZN23sceMetadataReaderWriter9pngParser22pngParserWriteMetadataERKSsRKNS_8MetadataE(&path, &metadata) == 0,
+            "3.20 write wrapper");
+    Require(Read(image) == WithChunks(png, {Text("iTXt", "Title", "wrapper"), large}), "3.20 write wrapper bytes");
     std::filesystem::remove(image);
     Require(write("more", "") == static_cast<int>(0x809D4038u), "missing file");
     Require(_ZN23sceMetadataReaderWriter9pngParser17pngParserFinalizeEv() == 0, "finalize");

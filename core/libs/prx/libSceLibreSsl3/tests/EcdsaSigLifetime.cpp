@@ -5,6 +5,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -13,6 +14,12 @@
 #include <source_location>
 #include <stdexcept>
 #include <unordered_map>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -189,6 +196,61 @@ void SignatureSet() {
     ECDSA_SIG_free_nid_postfix(signature);
     Require(allocations.empty());
     ECDSA_SIG_free_nid_postfix(nullptr);
+
+    auto* badSig = reinterpret_cast<LibreSsl3EcdsaSig*>(0x10);
+    Bignum* keepR = OwnedBignum();
+    Bignum* keepS = OwnedBignum();
+    threw = false;
+    errno = 71;
+    try {
+        ECDSA_SIG_set0_nid_postfix(badSig, keepR, keepS);
+    } catch (const std::invalid_argument&) {
+        threw = errno == 71;
+    }
+    Require(threw);
+    threw = false;
+    errno = 71;
+    try {
+        ECDSA_SIG_free_nid_postfix(badSig);
+    } catch (const std::invalid_argument&) {
+        threw = errno == 71;
+    }
+    Require(threw);
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize;
+    auto* roPage = static_cast<LibreSsl3EcdsaSig*>(VirtualAlloc(nullptr, pageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(roPage != nullptr);
+    *roPage = {keepR, keepS};
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long hostPage = sysconf(_SC_PAGESIZE);
+    Require(hostPage > 0);
+    const std::size_t pageSize = static_cast<std::size_t>(hostPage);
+    auto* roPage = static_cast<LibreSsl3EcdsaSig*>(mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roPage != MAP_FAILED);
+    *roPage = {keepR, keepS};
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0);
+#endif
+    threw = false;
+    errno = 71;
+    try {
+        ECDSA_SIG_set0_nid_postfix(roPage, keepR, keepS);
+    } catch (const std::invalid_argument&) {
+        threw = errno == 71;
+    }
+    Require(threw && roPage->r == keepR && roPage->s == keepS);
+#ifdef _WIN32
+    VirtualFree(roPage, 0, MEM_RELEASE);
+#else
+    munmap(roPage, pageSize);
+#endif
+    BN_free_nid_postfix(keepR);
+    BN_free_nid_postfix(keepS);
+    Require(allocations.empty());
 }
 
 void TypeFree() {
