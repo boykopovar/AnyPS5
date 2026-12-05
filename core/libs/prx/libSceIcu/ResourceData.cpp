@@ -78,12 +78,16 @@ std::string ReadGuestCString(const char* source, const char* caller) {
     }
 }
 
-std::vector<char16_t> ReadGuestU16String(const char16_t* source, const char* caller) {
+std::vector<char16_t> ReadGuestU16String(const char16_t* source, char16_t first, const char* caller) {
     if (!source) {
         GuestFault_nid_no_patch(caller);
     }
     std::vector<char16_t> result;
-    for (std::size_t offset = 0;; ++offset) {
+    result.push_back(first);
+    if (first == 0) {
+        return result;
+    }
+    for (std::size_t offset = 1;; ++offset) {
         const char16_t unit = ReadValue<char16_t>(source + offset, caller);
         result.push_back(unit);
         if (unit == 0) {
@@ -371,7 +375,7 @@ const char16_t* APS5_VABI res_getStringNoTrace_nid_postfix(
         const char16_t first = ReadValue<char16_t>(guestPtr, __func__);
         std::vector<char16_t> hostUnits;
         if (!U16_IS_TRAIL(first)) {
-            hostUnits = ReadGuestU16String(guestPtr, __func__);
+            hostUnits = ReadGuestU16String(guestPtr, first, __func__);
         } else if (first < 0xdfef) {
             hostUnits = {first};
         } else if (first < 0xdfff) {

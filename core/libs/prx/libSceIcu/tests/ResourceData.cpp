@@ -608,13 +608,27 @@ void TestBoundaryPageFaults() {
         res_getResource_nid_postfix(fx.resData, unterminatedKey);
     }, "res_getResource faults on unterminated guest key at guard page");
 
-    *badData = *fx.resData;
+    auto* poolTable16 = fx.page.At<std::uint16_t>(2816);
+    poolTable16[0] = 1;
+    poolTable16[1] = 0;
+    poolTable16[2] = 1;
+    *badData = Icu::ResourceData{};
+    badData->p16BitUnits = poolTable16;
     badData->poolBundleKeys = unterminatedKey;
     badData->localKeyLimit = 0;
+    badData->useNativeStrcmp = 1;
     *fx.keyOut = "alpha";
     RequireThrows([&] {
-        res_getTableItemByKey_nid_postfix(badData, fx.resTable, fx.indexOut, fx.keyOut);
-    }, "res_getTableItemByKey faults on unterminated table pool key at guard page");
+        res_getTableItemByKey_nid_postfix(badData, MakeRes(5, 0), fx.indexOut, fx.keyOut);
+    }, "res_getTableItemByKey faults when pool key scan crosses into guard page");
+
+    unterminatedKey[3] = '\0';
+    *fx.keyOut = "alp";
+    *fx.indexOut = -1;
+    Require(res_getTableItemByKey_nid_postfix(badData, MakeRes(5, 0), fx.indexOut, fx.keyOut) == MakeRes(6, 1),
+        "terminated pool key at end of readable page succeeds");
+    Require(*fx.indexOut == 0 && *fx.keyOut == unterminatedKey,
+        "terminated pool key returns borrowed guest pointer");
 }
 
 } // namespace
