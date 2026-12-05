@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -82,7 +83,8 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 const auto stamp = ++eventSerial;
                 if (localDevice != nullptr && submission.queue == 0 && Graphics::StorageTexture::StoreDrawnLinear("label") != 0) workOpen = true;
                 reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, stamp, submission.queue) : 4;
-                if (reason == 1 || reason == 7) GuestMemory::Write(label->address, bytes, 4);
+                if (reason == 1 || reason == 7) FrameRecorder::StoreGpuBytes(label->address, bytes, 4);
+                else if (reason == 0 || reason == 5) FrameRecorder::NoteGpuStore(label->address, bytes);
                 if (reason == 0 || reason == 1 || reason == 5 || reason == 7) {
                     noteLabelStore(label->address, bytes, stamp, submission.queue);
                     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
@@ -140,9 +142,10 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 const auto stamp = ++eventSerial;
                 const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(label->address, bytes, stamp, submission.queue) : 4;
                 wroteOnGpu = reason == 0 || reason == 5;
+                if (wroteOnGpu) FrameRecorder::NoteGpuStore(label->address, bytes);
                 if (reason == 1 || reason == 7) {
 
-                    GuestMemory::Write(label->address, bytes, 4);
+                    FrameRecorder::StoreGpuBytes(label->address, bytes, 4);
                     wroteOnGpu = true;
                 }
                 if (wroteOnGpu) noteLabelStore(label->address, bytes, stamp, submission.queue);
@@ -195,12 +198,13 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 const auto reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(store->address, bytes, stamp, submission.queue) : 4;
                 if (reason == 0 || reason == 1 || reason == 5 || reason == 7) noteLabelStore(store->address, bytes, stamp, submission.queue, false);
                 if (reason == 0 || reason == 5) {
+                    FrameRecorder::NoteGpuStore(store->address, bytes);
                     if (reason == 0) ++storesOnGpu;
                     else ++storesBehindCompletions;
                     wroteOnGpu = true;
                     drained = false;
                 } else if (reason == 1 || reason == 7 || (reason == 3 && opcode == 0x40 && Pm4::CopyDataSource(packet) == Pm4::CopyDataGpuClockSource && !localDevice->StoresPendingOver(store->address, bytes.size()))) {
-                    GuestMemory::Write(store->address, bytes, 1);
+                    FrameRecorder::StoreGpuBytes(store->address, bytes);
                     if (reason == 7) ++storesSyncedUnimported;
                     else ++storesOnCpu;
                     wroteOnGpu = true;
@@ -336,7 +340,8 @@ void Driver::dumpSampleCounters(std::uint64_t address, std::uint32_t blocks) {
     for (std::uint64_t db = 0; db < Pm4::SampleDumpBlocks; ++db) {
         if (((blocks >> db) & 1u) == 0) continue;
         const std::uint64_t value = ready | (db == first ? samples : 0u);
-        GuestMemory::Write(address + db * Pm4::SampleDumpStride, std::as_bytes(std::span(&value, 1)).first(Pm4::SampleDumpBlockBytes), 8);
+        const auto bytes = std::as_bytes(std::span(&value, 1)).first(Pm4::SampleDumpBlockBytes);
+        FrameRecorder::StoreGpuBytes(address + db * Pm4::SampleDumpStride, bytes, 8);
     }
 }
 
@@ -417,7 +422,7 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
         DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaWrite, [this, queue, address, bytes = std::move(bytes), gds, metadataFill, fillAddress, fillBytes, pattern] {
             GuestMemory::SetCurrentPacket(0x50, queue);
             if (gds) {
-                GuestMemory::Write(address, bytes, 1);
+                FrameRecorder::StoreGpuBytes(address, bytes);
                 return;
             }
             if (metadataFill) {
@@ -493,12 +498,13 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
         reason = localDevice->WriteLabelOnGpu(address, bytes, stamp, queue);
     }
     if (reason == 0 || reason == 5 || reason == 6) {
+        FrameRecorder::NoteGpuStore(address, bytes);
         noteLabelStore(address, bytes, stamp, queue, false);
         if (reason == 0) ++storesOnGpu;
         else ++storesBehindCompletions;
     } else {
         if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-        GuestMemory::Write(address, bytes, 1);
+        FrameRecorder::StoreGpuBytes(address, bytes);
         noteLabelStore(address, bytes, stamp != 0 ? stamp : ++eventSerial, queue, false);
         if (reason == 7) ++storesSyncedUnimported;
         else ++storesOnCpu;
@@ -576,8 +582,10 @@ void Driver::commitLabel(std::uint32_t queue, std::uint64_t address, std::span<c
         reason = localDevice != nullptr ? localDevice->WriteLabelOnGpu(address, bytes, stamp, queue) : 4;
         if (reason != 0 && reason != 5 && reason != 6) {
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
-            GuestMemory::Write(address, bytes, 4);
+            FrameRecorder::StoreGpuBytes(address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();
+        } else {
+            FrameRecorder::NoteGpuStore(address, bytes);
         }
         noteLabelStore(address, bytes, stamp, queue);
         Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());

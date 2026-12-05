@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include <algorithm>
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
@@ -428,8 +429,13 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         const auto chunk = std::min<std::size_t>(bytes, 1u << 20u);
         block.resize(chunk);
         for (std::size_t at = 0; at < chunk; at += 16) std::memcpy(block.data() + at, pattern.data(), 16);
-        for (std::size_t done = 0; done < bytes; done += chunk) GuestMemory::Write(base + done, std::span<const std::byte>(block).first(std::min(chunk, bytes - done)), 16);
+        for (std::size_t done = 0; done < bytes; done += chunk) {
+            const auto piece = std::min<std::size_t>(chunk, bytes - done);
+            GuestMemory::Write(base + done, std::span<const std::byte>(block).first(piece), 16, [&] { FrameRecorder::NoteGpuFill(base + done, piece, pattern); });
+        }
         phase(FillCpu);
+    } else {
+        FrameRecorder::NoteGpuFill(base, bytes, pattern);
     }
     if (noteMetadata && uniform) {
         Graphics::NoteDepthMetadataFill(base, bytes, pattern[0]);
