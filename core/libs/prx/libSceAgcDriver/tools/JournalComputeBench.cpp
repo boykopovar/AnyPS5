@@ -153,9 +153,29 @@ AgcDriver::Graphics::JournalComputePipeline Find(std::span<const AgcDriver::Grap
     return *std::ranges::find(entries, identity, &AgcDriver::Graphics::JournalComputePipeline::identity);
 }
 
+std::string JsonString(std::string_view value) {
+    constexpr std::string_view digits = "0123456789abcdef";
+    std::string out(1, '"');
+    for (const char character : value) {
+        const auto byte = static_cast<unsigned char>(character);
+        if (character == '"' || character == '\\') {
+            out.push_back('\\');
+            out.push_back(character);
+        } else if (byte < 0x20u) {
+            out += "\\u00";
+            out.push_back(digits[byte >> 4u]);
+            out.push_back(digits[byte & 0x0fu]);
+        } else {
+            out.push_back(character);
+        }
+    }
+    out.push_back('"');
+    return out;
+}
+
 std::string List(const Options& options, std::span<const AgcDriver::Graphics::JournalComputePipeline> entries) {
     std::ostringstream output;
-    output << "{\"journal\":" << std::quoted(options.journal.string()) << ",\"compute_pipelines\":" << entries.size() << ",\"min_module_bytes\":" << options.minimumBytes << ",\"listed\":[\n";
+    output << "{\"journal\":" << JsonString(options.journal.string()) << ",\"compute_pipelines\":" << entries.size() << ",\"min_module_bytes\":" << options.minimumBytes << ",\"listed\":[\n";
     bool first = true;
     for (const auto& entry : entries) {
         if (entry.moduleBytes < options.minimumBytes) continue;
@@ -218,9 +238,9 @@ std::string Bench(const Options& options, std::span<const AgcDriver::Graphics::J
     }
     std::ostringstream output;
     output.precision(12);
-    output << "{\"schema_version\":1,\"journal\":" << std::quoted(options.journal.string()) << ",\"device\":" << std::quoted(builds.front().result.deviceName)
+    output << "{\"schema_version\":1,\"journal\":" << JsonString(options.journal.string()) << ",\"device\":" << JsonString(builds.front().result.deviceName)
            << ",\"driver_version_raw\":" << builds.front().result.driverVersion << ",\"application_cache_policy\":\"fresh\",\"driver_cache_policy\":" << (options.salted ? "\"salted\"" : "\"uncontrolled\"")
-           << ",\"spirv_source\":" << std::quoted(options.spirv.empty() ? std::string("journal") : options.spirv.string()) << ",\"in_flight\":" << builds.size() << ",\"wall_seconds\":" << wall << ",\"cpu_seconds\":" << after.cpuSeconds - before.cpuSeconds << ",\"cpu_threads_mean\":" << (after.cpuSeconds - before.cpuSeconds) / wall
+           << ",\"spirv_source\":" << JsonString(options.spirv.empty() ? std::string("journal") : options.spirv.string()) << ",\"in_flight\":" << builds.size() << ",\"wall_seconds\":" << wall << ",\"cpu_seconds\":" << after.cpuSeconds - before.cpuSeconds << ",\"cpu_threads_mean\":" << (after.cpuSeconds - before.cpuSeconds) / wall
            << ",\"private_mib_before\":" << before.privateMib << ",\"process_peak_private_mib_before\":" << before.peakPrivateMib << ",\"process_peak_private_mib\":" << after.peakPrivateMib << ",\"working_set_mib_before\":" << before.workingSetMib << ",\"process_peak_working_set_mib_before\":" << before.peakWorkingSetMib << ",\"process_peak_working_set_mib\":" << after.peakWorkingSetMib << ",\"builds\":[\n";
     for (std::size_t index = 0; index < builds.size(); ++index) {
         const auto& build = builds[index];
