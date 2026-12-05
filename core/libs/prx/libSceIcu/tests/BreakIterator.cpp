@@ -74,6 +74,16 @@ void Check(void* iterator, const std::u16string& text, const std::vector<std::in
     }
 }
 
+template <typename Call>
+bool Faults(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()).find("faults on") != std::string::npos;
+    }
+    return false;
+}
+
 void* Open(std::int32_t type, const char* locale = "en") {
     std::int32_t status = 0;
     auto* iterator = ubrk_open(type, locale, nullptr, 0, &status);
@@ -229,14 +239,10 @@ void Api() {
     const auto count = ubrk_countAvailable();
     Expect(count > 100, "locale availability");
     for (const auto index : {-1, count}) {
-        bool threw = false;
-        try {
-            ubrk_getAvailable(index);
-        } catch (const std::invalid_argument&) {
-            threw = true;
-        }
-        Expect(threw, "locale bounds throw where ICU reads outside its array");
+        Expect(Faults([index] { ubrk_getAvailable(index); }), "locale bounds fault where ICU reads outside its array");
     }
+    Expect(Faults([] { ubrk_first(nullptr); }), "null iterator faults");
+    Expect(Faults([] { ubrk_open(0, "en", nullptr, 0, nullptr); }), "null open status faults");
     Expect(!ubrk_getAvailable(count + 1), "locale index beyond count returns null");
     bool en = false;
     bool th = false;
