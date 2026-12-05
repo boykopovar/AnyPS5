@@ -171,32 +171,54 @@ char* ConversionEnd(Filebuf* buffer, const Filebuf& state) {
     return end;
 }
 
-bool WriteBytes(FileStream* file, const char* first, const char* last) {
+char* WriteBytes(FileStream* file, char* first, const char* last) {
     const auto bytes = static_cast<std::size_t>(ByteCount(first, last));
     if (bytes != 0 && !GuestReadable_nid_no_patch(first, bytes))
         throw std::invalid_argument("libc++ filebuf: unreadable output buffer");
-    return fwrite_nid_postfix(first, 1, bytes, file) == bytes;
+    return Advance(first, fwrite_nid_postfix(first, 1, bytes, file));
+}
+
+BufferArea EmptyPutArea(const Filebuf& state) {
+    if (state.externalSize <= sizeof(state.smallBuffer)) return {};
+    auto* const storage = state.alwaysNoconv ? state.external : state.internal;
+    const auto capacity = state.alwaysNoconv ? state.externalSize : state.internalSize;
+    if (storage == nullptr || capacity == 0)
+        throw std::invalid_argument("libc++ filebuf: missing output buffer");
+    return {storage, storage, Advance(storage, capacity - 1)};
 }
 
 void EnterWriteMode(Filebuf* buffer, Filebuf& state) {
     if (state.currentMode & Out) return;
-    BufferArea put{};
-    if (state.externalSize > sizeof(state.smallBuffer)) {
-        auto* const storage = state.alwaysNoconv ? state.external : state.internal;
-        const auto capacity = state.alwaysNoconv ? state.externalSize : state.internalSize;
-        if (storage == nullptr || capacity == 0)
-            throw std::invalid_argument("libc++ filebuf: missing output buffer");
-        put = {storage, storage, Advance(storage, capacity - 1)};
-    }
+    const auto put = EmptyPutArea(state);
     Write(&buffer->get, BufferArea{});
     Write(&buffer->put, put);
+    Write(&buffer->externalWindow, BufferWindow{});
     Write(&buffer->currentMode, Out);
     state.put = put;
+    state.externalWindow = {};
+}
+
+bool DrainConvertedOutput(Filebuf* buffer, const Filebuf& state, BufferWindow pending) {
+    if (pending.current == pending.end) return true;
+    if (static_cast<std::size_t>(ByteCount(state.external, pending.end)) > state.externalSize)
+        throw std::invalid_argument("libc++ filebuf: invalid pending output");
+    static_cast<void>(ByteCount(state.external, pending.current));
+    pending.current = WriteBytes(state.file, pending.current, pending.end);
+    const bool empty = pending.current == pending.end;
+    Write(&buffer->externalWindow, empty ? BufferWindow{} : pending);
+    return empty;
+}
+
+bool FlushRawOutput(Filebuf* buffer, FileStream* file, BufferArea put, bool buffered) {
+    put.begin = WriteBytes(file, put.begin, put.current);
+    if (put.begin == put.current) return true;
+    if (buffered) Write(&buffer->put, BufferArea{put.begin, put.current, put.current});
+    return false;
 }
 
 bool FlushPutArea(Filebuf* buffer, const Filebuf& state, BufferArea put, bool buffered) {
     if (put.begin == put.current) return true;
-    if (state.alwaysNoconv) return WriteBytes(state.file, put.begin, put.current);
+    if (state.alwaysNoconv) return FlushRawOutput(buffer, state.file, put, buffered);
 
     int result;
     do {
@@ -219,15 +241,17 @@ bool FlushPutArea(Filebuf* buffer, const Filebuf& state, BufferArea put, bool bu
         if (consumed == 0) return false;
         if (consumed > remaining)
             throw std::invalid_argument("libc++ filebuf: invalid conversion input cursor");
-        if (result == ConversionNoconv) return WriteBytes(state.file, put.begin, put.current);
+        if (result == ConversionNoconv) return FlushRawOutput(buffer, state.file, put, buffered);
         if (result != ConversionOk && result != ConversionPartial) return false;
         if (static_cast<std::size_t>(ByteCount(current.external, written)) > current.externalSize)
             throw std::invalid_argument("libc++ filebuf: invalid conversion output cursor");
-        if (!WriteBytes(state.file, current.external, written)) return false;
-        if (result == ConversionPartial) {
-            put.begin = const_cast<char*>(next);
-            put.end = put.current;
-            if (buffered) Write(&buffer->put, put);
+        put.begin = const_cast<char*>(next);
+        put.end = put.current;
+        if (buffered) Write(&buffer->put, put);
+        if (current.external != written) {
+            const BufferWindow pending{current.external, written};
+            Write(&buffer->externalWindow, pending);
+            if (!DrainConvertedOutput(buffer, current, pending)) return false;
         }
     } while (result == ConversionPartial);
     return true;
@@ -235,7 +259,8 @@ bool FlushPutArea(Filebuf* buffer, const Filebuf& state, BufferArea put, bool bu
 
 int SyncOutput(Filebuf* buffer, Filebuf state) {
     auto* const file = state.file;
-    if (state.put.current != state.put.begin) {
+    if (state.put.current != state.put.begin ||
+        (!state.alwaysNoconv && state.externalWindow.current != state.externalWindow.end)) {
         const auto overflow = Callable(Read(state.vtable).overflow);
         if (overflow(buffer, EOF) == EOF) return -1;
     }
@@ -256,7 +281,7 @@ int SyncOutput(Filebuf* buffer, Filebuf state) {
         if (bytes > state.externalSize)
             throw std::invalid_argument("libc++ filebuf: invalid conversion output range");
         if (result == ConversionPartial && bytes == 0 && Read(&buffer->conversion) == before) return -1;
-        if (!WriteBytes(state.file, state.external, end)) return -1;
+        if (WriteBytes(state.file, state.external, end) != end) return -1;
     } while (result == ConversionPartial);
     return result == ConversionError || fflush_nid_postfix(state.file) != 0 ? -1 : 0;
 }
@@ -314,14 +339,17 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
 
     const auto result = character == EOF ? 0 : character;
     auto put = state.put;
+    if (!state.alwaysNoconv && !DrainConvertedOutput(buffer, state, state.externalWindow)) return EOF;
+    if (put.current != nullptr && put.current == put.end) {
+        if (!FlushPutArea(buffer, state, put, true)) return EOF;
+        put = EmptyPutArea(state);
+        Write(&buffer->put, put);
+    }
     if (character != EOF) {
         char value = static_cast<char>(character);
         if (put.current == nullptr)
             return FlushPutArea(buffer, state, {&value, &value + 1, &value + 1}, false) ? result : EOF;
-        auto* const storage = state.alwaysNoconv ? state.external : state.internal;
-        const auto capacity = state.alwaysNoconv ? state.externalSize : state.internalSize;
-        if (reinterpret_cast<std::uintptr_t>(put.current) > reinterpret_cast<std::uintptr_t>(put.end) ||
-            (storage != nullptr && capacity != 0 && put.current == Advance(storage, capacity)))
+        if (reinterpret_cast<std::uintptr_t>(put.current) >= reinterpret_cast<std::uintptr_t>(put.end))
             return EOF;
         Write(put.current, value);
         put.current = Advance(put.current, 1);
@@ -329,7 +357,7 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
     }
     if (put.begin == put.current) return result;
     if (!FlushPutArea(buffer, state, put, true)) return EOF;
-    Write(&buffer->put, BufferArea{state.put.begin, state.put.begin, state.put.end});
+    Write(&buffer->put, EmptyPutArea(state));
     return result;
 }
 
