@@ -1211,6 +1211,10 @@ bool resolveBackingRuns(const HostImport& entry, int& file, std::array<GuestAren
     return resolveBackingRuns(entry.base, entry.bytes, file, runs, count);
 }
 
+bool sharedBackingAllowsHostFallback(const Context& context, std::uint64_t base, std::uint64_t bytes) {
+    return context.dmaBufImport && GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
+}
+
 bool sharedBacked(const Context& context, std::uint64_t base, std::uint64_t bytes) {
     if (!context.dmaBufImport) return false;
     int file = -1;
@@ -1770,7 +1774,8 @@ bool importStaysWatched(const Context& context, HostImports& state, const Import
     return importWatching(context, state, !pages.writable, pages.writable, run.bytes).hostPointer;
 #else
     const auto watching = importWatching(context, state, false, true, run.bytes);
-    return sharedBacked(context, run.base, run.bytes) ? watching.dmaBuf && (watching.hostPointer || state.dmaBufSelected) : watching.hostPointer;
+    const bool hasBacking = sharedBackingAllowsHostFallback(context, run.base, run.bytes) || sharedBacked(context, run.base, run.bytes);
+    return hasBacking ? watching.dmaBuf && (watching.hostPointer || state.dmaBufSelected) : watching.hostPointer;
 #endif
 }
 
@@ -2685,7 +2690,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     const bool watchedHostPointer = watching.hostPointer;
     const bool watchedDmaBuf = watching.dmaBuf;
 #ifndef _WIN32
-    const bool hostFallback = state.dmaBufSelected && context.dmaBufImport && GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
+    const bool hostFallback = state.dmaBufSelected && sharedBackingAllowsHostFallback(context, base, bytes);
     const bool dmaBufOnly = hostFallback || (state.dmaBufSelected && sharedBacked(context, base, bytes));
 #else
     constexpr bool dmaBufOnly = false;
