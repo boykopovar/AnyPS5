@@ -122,33 +122,6 @@ std::string markReason(const IncompleteMark& mark) {
     return std::string(ShutdownIncomplete) + " (" + mark.detail + unresolved + ")";
 }
 
-struct TargetFlag {
-    const char* name;
-    bool ShaderRecompiler::SpirvTarget::*member;
-};
-
-constexpr std::array<TargetFlag, 13> targetFlags{{
-    {"pixelWave32Subgroups", &ShaderRecompiler::SpirvTarget::pixelWave32Subgroups},
-    {"robustBufferAccess2", &ShaderRecompiler::SpirvTarget::robustBufferAccess2},
-    {"exactRobustLoads", &ShaderRecompiler::SpirvTarget::exactRobustLoads},
-    {"waveLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::waveLdsMemoryBarriers},
-    {"deviceScopeLdsMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceScopeLdsMemoryBarriers},
-    {"ldsLockFences", &ShaderRecompiler::SpirvTarget::ldsLockFences},
-    {"deviceAtomicWorkgroupMemoryBarriers", &ShaderRecompiler::SpirvTarget::deviceAtomicWorkgroupMemoryBarriers},
-    {"meshWindowBuffer", &ShaderRecompiler::SpirvTarget::meshWindowBuffer},
-    {"float16HostNans", &ShaderRecompiler::SpirvTarget::float16HostNans},
-    {"meshInlineFunctions", &ShaderRecompiler::SpirvTarget::meshInlineFunctions},
-    {"spannedShuffleThroughMemory", &ShaderRecompiler::SpirvTarget::spannedShuffleThroughMemory},
-    {"spannedUnreachableStays", &ShaderRecompiler::SpirvTarget::spannedUnreachableStays},
-    {"spannedUnreachableVerify", &ShaderRecompiler::SpirvTarget::spannedUnreachableVerify},
-}};
-
-constexpr std::array<const char*, 2> storageReadFormatNames{"storageReadFormats0", "storageReadFormats1"};
-constexpr const char* BindlessImagesName = "bindlessImages";
-constexpr const char* GcnGuestShadersName = "gcnGuestShaders";
-constexpr const char* ConvertedSamplesName = "convertedSamples";
-constexpr const char* LayerRowSamplesName = "layerRowSamples";
-
 struct FileHeader {
     std::uint32_t magic;
     std::uint32_t format;
