@@ -150,6 +150,7 @@ struct PipelineInputsContents {
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::uint32_t version, std::span<const std::pair<std::uint32_t, std::vector<std::byte>>> fields);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputRequest(const PipelineInputRequest& request);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& compute);
+[[nodiscard]] std::vector<std::byte> EncodePipelineInputRecipeKey(GraphicsPipelineRecipe recipe);
 [[nodiscard]] PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe);
 [[nodiscard]] PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe);
 [[nodiscard]] std::vector<std::byte> EncodePipelineInputGraphics(const PipelineInputGraphics& graphics);
@@ -163,6 +164,7 @@ void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
     const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
     const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, const ShaderRecompiler::ResourceCapture* capture);
+[[nodiscard]] std::size_t GraphicsPipelineStageInputBytes(const ShaderRecompiler::RecompileResult& result);
 void RecordGraphicsPipelineInputs(const Context& context, const State& state, const VertexInputLayout& vertexInput,
                                   const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders,
                                   VkImageLayout attachmentLayout, const std::shared_ptr<Pipeline>& pipeline);

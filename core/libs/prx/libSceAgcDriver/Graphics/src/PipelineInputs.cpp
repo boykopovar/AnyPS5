@@ -636,8 +636,16 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
     return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
+std::vector<std::byte> EncodePipelineInputRecipeKey(GraphicsPipelineRecipe recipe) {
+    auto& state = recipe.state;
+    state.depthBiasClamp = state.depth && state.depthBias && state.depthBiasClamp != 0.0f ? 1.0f : 0.0f;
+    return EncodeGraphicsPipelineRecipe(recipe);
+}
+
 PipelineInputId PipelineInputRecipeId(std::span<const std::byte> recipe) {
-    return hashId(recipe, 0x5049475243ull);
+    GraphicsPipelineRecipe decoded;
+    if (!DecodeGraphicsPipelineRecipe(recipe, decoded)) throw std::invalid_argument("invalid graphics pipeline recipe");
+    return hashId(EncodePipelineInputRecipeKey(std::move(decoded)), 0x5049475243ull);
 }
 
 PipelineInputId GraphicsPipelineInputId(std::span<const PipelineInputStage> stages, std::span<const std::byte> canonicalRecipe) {
