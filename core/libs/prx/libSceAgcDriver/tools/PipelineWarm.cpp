@@ -289,7 +289,7 @@ int Run(const Options& options) {
         if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
         {
             const Watchdog watchdog(options, bounds, device);
-            if (captured) retranslated = AgcDriver::Tools::RetranslateComputeInputs(*captured, device, options.workers, [&] { return watchdog.Stopped(); });
+            if (captured) retranslated = AgcDriver::Tools::RetranslatePipelineInputs(*captured, device, options.workers, [&] { return watchdog.Stopped(); });
             else totals = device.WarmPipelineJournal();
             stopped = watchdog.Stopped();
             lowest = std::min(lowest, watchdog.LowestBytes());
@@ -299,9 +299,11 @@ int Run(const Options& options) {
     if (captured) {
         std::fprintf(stdout, "[pipeline-retranslate] compute records: %zu verified, %zu deferred, %zu uncovered; %zu build jobs\n",
                      retranslated.verified, retranslated.deferred, retranslated.uncovered, retranslated.builds);
+        std::fprintf(stdout, "[pipeline-retranslate] graphics records: %zu verified, %zu substituted, %zu deferred, %zu uncovered\n",
+                     retranslated.graphicsVerified, retranslated.graphicsSubstituted, retranslated.graphicsDeferred, retranslated.graphicsUncovered);
         if (stopped) return Memory;
-        if (retranslated.uncovered != 0) return Uncovered;
-        return retranslated.deferred == 0 ? Done : Deferred;
+        if (retranslated.uncovered != 0 || retranslated.graphicsUncovered != 0) return Uncovered;
+        return retranslated.deferred == 0 && retranslated.graphicsDeferred == 0 && retranslated.graphicsSubstituted == 0 ? Done : Deferred;
     }
     const auto journal = AgcDriver::Graphics::PipelineJournalTotals();
     const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
@@ -328,7 +330,7 @@ int main(int argc, char** argv) {
         if (options.help) {
             std::cout << "agc_pipeline_warm --cache-root DIRECTORY [--key HEX] [--workers N] [--dry-run] [--probe] [--stop-free-mib M] [--kill-free-mib M] [--reserve-mib M] [--memory-cap-mib M] [--cpu-percent P] [--no-job]\n"
                          "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
-                         "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute requests into the current key.\n"
+                         "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs, 6 deferred inputs.\n";
             return Done;
