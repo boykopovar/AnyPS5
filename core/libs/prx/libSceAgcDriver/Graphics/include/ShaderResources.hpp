@@ -228,6 +228,7 @@ struct TableVramImage {
     bool depthCopy = false;
     bool depthCompare = false;
     bool residentLevels = false;
+    std::uint32_t viewedLevels = 0;
 };
 TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& other);
 struct TableVramSummary {

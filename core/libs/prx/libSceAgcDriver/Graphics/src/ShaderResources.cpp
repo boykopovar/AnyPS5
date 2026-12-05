@@ -7112,20 +7112,23 @@ bool BlockCompressedView(VkFormat format) {
     return format >= VK_FORMAT_BC1_RGB_UNORM_BLOCK && format <= VK_FORMAT_BC7_SRGB_BLOCK;
 }
 
+std::uint64_t viewedTableGuestBytes(const SurfaceGeometry& geometry, std::uint64_t bytes, std::uint32_t levels) {
+    std::uint64_t total = 0, viewed = 0;
+    for (std::size_t level = 0; level < geometry.mips.size(); ++level) {
+        total += geometry.mips[level].tiledSize;
+        if ((levels & (1u << level)) != 0) viewed += geometry.mips[level].tiledSize;
+    }
+    return total == 0 ? bytes : static_cast<std::uint64_t>(static_cast<double>(bytes) * static_cast<double>(viewed) / static_cast<double>(total));
+}
+
 TableVramImage tableVramImage(const Context& context, const Texture& texture, const GuestTextureResource& resource, bool depthCompare) {
     TableVramImage image;
     image.base = resource.baseAddress;
     image.format = resource.format;
     const auto geometry = DescribeSurface(resource);
     image.guestBytes = geometry.guestBytes;
-    std::uint64_t levels = 0;
-    std::uint64_t viewed = 0;
-    const auto last = std::min(resource.lastLevel, resource.mipCount - 1u);
-    for (std::uint32_t level = 0; level < geometry.mips.size(); ++level) {
-        levels += geometry.mips[level].tiledSize;
-        if (level >= resource.baseLevel && level <= last) viewed += geometry.mips[level].tiledSize;
-    }
-    image.viewedGuestBytes = levels == 0 ? image.guestBytes : static_cast<std::uint64_t>(static_cast<double>(image.guestBytes) * static_cast<double>(viewed) / static_cast<double>(levels));
+    for (std::uint32_t level = resource.baseLevel; level < resource.mipCount && level <= resource.lastLevel; ++level) image.viewedLevels |= 1u << level;
+    image.viewedGuestBytes = viewedTableGuestBytes(geometry, image.guestBytes, image.viewedLevels);
     image.width = resource.width;
     image.height = resource.height;
     image.layers = (resource.depthOrLastArray << 16u) | (resource.baseArray << 4u) | static_cast<std::uint32_t>(resource.dimension);
@@ -7139,10 +7142,16 @@ TableVramImage tableVramImage(const Context& context, const Texture& texture, co
     image.residentLevels = residency.has_value() && residency->bytes < image.guestBytes;
     image.surface = resource;
     if (owner == nullptr && texture.StorageSource() != nullptr) {
-        image.surface = texture.StorageSource()->Descriptor();
-        image.identity = texture.StorageSource();
+        const auto& storage = *texture.StorageSource();
+        image.surface = storage.Descriptor();
+        image.base = image.surface.baseAddress;
+        image.guestBytes = storage.GuestBytes();
+        image.viewedGuestBytes = viewedTableGuestBytes(DescribeSurface(image.surface), image.guestBytes, image.viewedLevels);
+        image.identity = &storage;
         image.kind = TableVramClass::StorageView;
-        image.required = image.allocated = texture.StorageSource()->AllocationBytes();
+        image.required = storage.AllocationBytes();
+        image.allocated = storage.AllocationFootprint();
+        image.standalone = storage.StandaloneAllocation();
         return image;
     }
     image.identity = owner != nullptr ? static_cast<const void*>(owner) : &texture;
@@ -7330,10 +7339,11 @@ void ShaderResources::resolveImageTables() {
                 const auto index = table.elementTextures[element];
                 if (index == std::numeric_limits<std::size_t>::max() || textures[index] == nullptr) continue;
                 ++bound;
+                const auto source = table.representatives.empty() || table.representatives[element] == NoRepresentative ? element : table.representatives[element];
                 std::array<std::uint32_t, 8> narrowed{};
-                const auto words = firstLayerWords(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(element) * 8u, 8u), binding.imageShapes.at(element), narrowed, false);
+                const auto words = firstLayerWords(std::span<const std::uint32_t>(binding.guestDescriptor).subspan(static_cast<std::size_t>(source) * 8u, 8u), binding.imageShapes.at(source), narrowed, false);
                 try {
-                    images.push_back(tableVramImage(context, *textures[index], DecodeTextureResource(words), binding.imageDepthCompare.at(element)));
+                    images.push_back(tableVramImage(context, *textures[index], DecodeTextureResource(words), binding.imageDepthCompare.at(source)));
                 } catch (const std::runtime_error&) {
                 }
             }
@@ -7657,7 +7667,20 @@ TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& 
 
 TableVramSummary SummarizeTableVram(std::vector<TableVramImage> images) {
     std::sort(images.begin(), images.end(), [](const TableVramImage& left, const TableVramImage& right) { return std::less<const void*>{}(left.identity, right.identity); });
-    images.erase(std::unique(images.begin(), images.end(), [](const TableVramImage& left, const TableVramImage& right) { return left.identity == right.identity; }), images.end());
+    auto unique = images.begin();
+    for (auto first = images.begin(); first != images.end();) {
+        auto after = std::next(first);
+        auto levels = first->viewedLevels;
+        while (after != images.end() && after->identity == first->identity) levels |= (after++)->viewedLevels;
+        if (levels != first->viewedLevels) {
+            first->viewedLevels = levels;
+            first->viewedGuestBytes = viewedTableGuestBytes(DescribeSurface(first->surface), first->guestBytes, levels);
+        }
+        if (unique != first) *unique = std::move(*first);
+        ++unique;
+        first = after;
+    }
+    images.erase(unique, images.end());
     std::sort(images.begin(), images.end(), [](const TableVramImage& left, const TableVramImage& right) { return left.base != right.base ? left.base < right.base : left.guestBytes > right.guestBytes; });
     TableVramSummary summary;
     summary.images = images.size();
