@@ -719,6 +719,10 @@ ImageAllocation& ImageAllocation::operator=(ImageAllocation&& other) noexcept {
     return *this;
 }
 
+VkDeviceSize ImageAllocation::Footprint() const noexcept {
+    return slab ? (bytes + BufferPool::imageUnitBytes - 1u) / BufferPool::imageUnitBytes * BufferPool::imageUnitBytes : bytes;
+}
+
 void ImageAllocation::Reset() noexcept {
     auto pool = std::move(owner);
     if (memory != VK_NULL_HANDLE) pool->releaseImageAllocation(*this);

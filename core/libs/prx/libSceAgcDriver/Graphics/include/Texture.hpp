@@ -143,6 +143,7 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
     // the source image's own (snapshots, views over other metadata); one per cache entry, so every
@@ -660,6 +661,8 @@ public:
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
     VkDeviceSize AllocationBytes() const { return memoryBytes; }
+    VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
+    bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
     bool AnyLayerPending() const;
 
 private:
