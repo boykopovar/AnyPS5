@@ -64,21 +64,19 @@ int RunMappedOrphan(const std::filesystem::path& root) {
 
 int RunMappedSweep(const std::filesystem::path& root) {
     const auto destination = root / "cache.bin";
-    const auto abandoned = root / "cache.bin.tmp.map.4294967001.7.18446744073709551615";
-    const auto own = root / ("cache.bin.tmp.map." + std::to_string(GetCurrentProcessId()) + ".7.3");
-    const auto other = root / "other.bin.tmp.map.4294967001.7.4";
-    const auto malformed = root / "cache.bin.tmp.map.4294967001.7.18446744073709551616";
-    const auto live = StartMappedChild(root, CREATE_SUSPENDED);
-    const auto liveFile = root / ("cache.bin.tmp.map." + std::to_string(live.dwProcessId) + ".7.5");
-    for (const auto& file : {abandoned, own, other, malformed, liveFile}) std::ofstream(file, std::ios::binary) << 'x';
-    const auto removed = MappedCacheFile::RemoveOrphans(destination);
-    const bool liveKept = std::filesystem::exists(liveFile);
-    TerminateProcess(live.hProcess, 5);
-    FinishMappedChild(live, 5);
-    Check(removed == 1 && !std::filesystem::exists(abandoned), "the abandoned mapped save file was not removed");
-    Check(liveKept, "a live process lost its closed mapped save file");
-    Check(std::filesystem::exists(own) && std::filesystem::exists(other) && std::filesystem::exists(malformed), "the sweep removed an unrelated file");
-    Check(MappedCacheFile::RemoveOrphans(destination) == 1 && !std::filesystem::exists(liveFile), "a closed file survived after its owner exited");
+    const auto abandoned = root / "cache.bin.tmp.map.guarded.4294967001.7.18446744073709551615";
+    const auto legacy = root / "cache.bin.tmp.map.4294967001.7.3";
+    const auto other = root / "other.bin.tmp.map.guarded.4294967001.7.4";
+    const auto malformed = root / "cache.bin.tmp.map.guarded.4294967001.7.18446744073709551616";
+    for (const auto& file : {abandoned, legacy, other, malformed}) std::ofstream(file, std::ios::binary) << 'x';
+    auto writer = MappedCacheFile::Create(destination, 8192, 4096, {});
+    Check(writer != nullptr, "could not start a mapped save");
+    Check(MappedCacheFile::RemoveOrphans(destination) == 0 && std::filesystem::exists(abandoned), "a sweep ran while a mapped writer held the guard");
+    std::memset(writer->Data(), 0x5a, 8192);
+    Check(writer->Commit(8192), "could not commit while the writer held the guard");
+    writer.reset();
+    Check(MappedCacheFile::RemoveOrphans(destination) == 1 && !std::filesystem::exists(abandoned), "the abandoned mapped save file was not removed");
+    Check(std::filesystem::exists(legacy) && std::filesystem::exists(other) && std::filesystem::exists(malformed), "the sweep removed an unrelated file");
     return 0;
 }
 

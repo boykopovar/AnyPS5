@@ -12,7 +12,6 @@
 #include <functional>
 #include <limits>
 #include <memory>
-#include <optional>
 #include <string>
 #include <string_view>
 #include <system_error>
@@ -29,6 +28,8 @@ public:
     static constexpr std::size_t TrimmedFromBytes = std::size_t{64} << 20u;
 
     static std::size_t RemoveOrphans(const std::filesystem::path& destination) {
+        const SaveGuard guard(destination);
+        if (!guard.Acquired()) return 0;
         const auto prefix = destination.filename().native() + std::wstring(TemporaryInfix);
         const auto directory = destination.parent_path();
         WIN32_FIND_DATAW entry{};
@@ -41,23 +42,27 @@ public:
         std::size_t removed = 0;
         do {
             if ((entry.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) != 0) continue;
-            const auto pid = temporaryOwner(entry.cFileName, prefix);
-            if (pid && !processLive(*pid) && DeleteFileW((directory / entry.cFileName).c_str())) ++removed;
+            if (isMappedTemporary(entry.cFileName, prefix) && DeleteFileW((directory / entry.cFileName).c_str())) ++removed;
         } while (FindNextFileW(found, &entry));
         return removed;
     }
 
     static std::unique_ptr<MappedCacheFile> Create(const std::filesystem::path& destination, std::size_t bytes, std::size_t window, const std::function<std::thread(std::function<void()>)>& startThread) {
         if (bytes == 0) return nullptr;
-        std::unique_ptr<MappedCacheFile> created(new MappedCacheFile());
         std::error_code error;
         std::filesystem::create_directories(destination.parent_path(), error);
+        if (error) return nullptr;
+        std::unique_ptr<MappedCacheFile> created(new MappedCacheFile(destination));
+        if (!created->guard.Acquired()) return nullptr;
         static std::atomic<std::uint64_t> serial{0};
-        created->destination = destination;
         created->temporary = destination;
         created->temporary += std::wstring(TemporaryInfix) + std::to_wstring(GetCurrentProcessId()) + L"." + std::to_wstring(GetCurrentThreadId()) + L"." + std::to_wstring(serial.fetch_add(1, std::memory_order_relaxed));
-        created->file = CreateFileW(created->temporary.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
-        if (created->file == INVALID_HANDLE_VALUE || !deleteOnClose(created->file, true)) return nullptr;
+        created->file = CreateFileW(created->temporary.c_str(), GENERIC_READ | GENERIC_WRITE | DELETE, FILE_SHARE_READ, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (created->file == INVALID_HANDLE_VALUE) {
+            created->temporary.clear();
+            return nullptr;
+        }
+        if (!deleteOnClose(created->file, true)) return nullptr;
         created->mapping = CreateFileMappingW(created->file, nullptr, PAGE_READWRITE, static_cast<DWORD>(static_cast<std::uint64_t>(bytes) >> 32u), static_cast<DWORD>(bytes & 0xffffffffu), nullptr);
         if (created->mapping == nullptr) return nullptr;
         created->view = static_cast<std::byte*>(MapViewOfFile(created->mapping, FILE_MAP_WRITE | FILE_MAP_READ, 0, 0, bytes));
@@ -144,39 +149,46 @@ public:
     friend struct MappedCacheFileTestAccess;
 
 private:
-    MappedCacheFile() = default;
+    class SaveGuard {
+    public:
+        explicit SaveGuard(const std::filesystem::path& destination) {
+            auto path = destination;
+            path += L".tmp.map.lock";
+            file = CreateFileW(path.c_str(), GENERIC_READ | DELETE, 0, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+        }
 
-    static constexpr std::wstring_view TemporaryInfix = L".tmp.map.";
+        ~SaveGuard() { if (Acquired()) CloseHandle(file); }
+        SaveGuard(const SaveGuard&) = delete;
+        SaveGuard& operator=(const SaveGuard&) = delete;
+        bool Acquired() const { return file != INVALID_HANDLE_VALUE; }
 
-    static std::optional<DWORD> temporaryOwner(std::wstring_view name, std::wstring_view prefix) {
-        if (!name.starts_with(prefix)) return std::nullopt;
+    private:
+        HANDLE file = INVALID_HANDLE_VALUE;
+    };
+
+    explicit MappedCacheFile(const std::filesystem::path& path) : destination(path), guard(path) {}
+
+    static constexpr std::wstring_view TemporaryInfix = L".tmp.map.guarded.";
+
+    static bool isMappedTemporary(std::wstring_view name, std::wstring_view prefix) {
+        if (!name.starts_with(prefix)) return false;
         name.remove_prefix(prefix.size());
         std::array<std::uint64_t, 3> fields{};
         for (std::size_t index = 0; index < fields.size(); ++index) {
             const auto separator = name.find(L'.');
-            if ((separator == name.npos) != (index + 1 == fields.size())) return std::nullopt;
+            if ((separator == name.npos) != (index + 1 == fields.size())) return false;
             const auto digits = name.substr(0, separator);
-            if (digits.empty() || (digits.size() > 1 && digits.front() == L'0')) return std::nullopt;
+            if (digits.empty() || (digits.size() > 1 && digits.front() == L'0')) return false;
             auto& value = fields[index];
             for (const auto digit : digits) {
-                if (digit < L'0' || digit > L'9') return std::nullopt;
+                if (digit < L'0' || digit > L'9') return false;
                 const auto part = static_cast<std::uint64_t>(digit - L'0');
-                if (value > (std::numeric_limits<std::uint64_t>::max() - part) / 10u) return std::nullopt;
+                if (value > (std::numeric_limits<std::uint64_t>::max() - part) / 10u) return false;
                 value = value * 10u + part;
             }
             if (separator != name.npos) name.remove_prefix(separator + 1);
         }
-        if (fields[0] == 0 || fields[0] > MAXDWORD || fields[1] == 0 || fields[1] > MAXDWORD) return std::nullopt;
-        return static_cast<DWORD>(fields[0]);
-    }
-
-    static bool processLive(DWORD pid) {
-        if (pid == GetCurrentProcessId()) return true;
-        const HANDLE process = OpenProcess(SYNCHRONIZE, FALSE, pid);
-        if (process == nullptr) return GetLastError() != ERROR_INVALID_PARAMETER;
-        const auto status = WaitForSingleObject(process, 0);
-        CloseHandle(process);
-        return status != WAIT_OBJECT_0;
+        return fields[0] != 0 && fields[0] <= MAXDWORD && fields[1] != 0 && fields[1] <= MAXDWORD;
     }
 
     static bool deleteOnClose(HANDLE handle, bool remove) {
@@ -317,6 +329,7 @@ private:
     }
 
     std::filesystem::path destination;
+    const SaveGuard guard;
     std::filesystem::path temporary;
     HANDLE file = INVALID_HANDLE_VALUE;
     HANDLE mapping = nullptr;
