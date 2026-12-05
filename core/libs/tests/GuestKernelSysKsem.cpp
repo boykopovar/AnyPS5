@@ -4,6 +4,7 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/KernelStatfs.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
 #include <array>
 #include <atomic>
@@ -31,6 +32,7 @@ namespace {
 constexpr int Efault = 14;
 constexpr int Ebusy = 16;
 constexpr int Einval = 22;
+constexpr int Enotty = 25;
 constexpr int Enospc = 28;
 constexpr int Espipe = 29;
 constexpr int Eagain = 35;
@@ -395,6 +397,26 @@ private:
     std::size_t size = 0;
 };
 
+void Controls() {
+    std::intptr_t id = -1;
+    Require(ksem_init_nid_postfix(&id, 2) == 0 && id >= 0);
+    const int d = static_cast<int>(id);
+    for (const std::uint64_t request : {0x4004667full, 0x4004667aull, 0x8004667eull, 0x8004667dull, 0xc0047801ull}) {
+        int value = 1;
+        Require(ioctl_nid_postfix(d, request, &value) == -1 && Error() == Enotty && value == 1);
+        Require(_ioctl_nid_postfix(d, request, &value) == -1 && Error() == Enotty && value == 1);
+    }
+    UnreadablePage page;
+    for (const std::uint64_t request : {0x8004667eull, 0x8004667dull, 0x80047801ull}) {
+        Require(ioctl_nid_postfix(d, request, page.Address()) == -1 && Error() == Efault);
+        Require(ioctl_nid_postfix(d, request, nullptr) == -1 && Error() == Efault);
+    }
+    Require(ioctl_nid_postfix(d, 0x20006601, nullptr) == 0 && fcntl_nid_postfix(d, 1) == 1);
+    Require(ioctl_nid_postfix(d, 0x20006602, nullptr) == 0 && fcntl_nid_postfix(d, 1) == 0);
+    Require(Value(id) == 2);
+    Require(ksem_destroy_nid_postfix(id) == 0);
+}
+
 void BadPointers() {
     UnreadablePage page;
     void* const bad[] = {reinterpret_cast<void*>(0x10), page.Address()};
@@ -463,6 +485,27 @@ void Transfers() {
     Require(ksem_destroy_nid_postfix(id) == 0);
 }
 
+void VnodeCalls() {
+    std::intptr_t id = -1;
+    Require(ksem_init_nid_postfix(&id, 1) == 0 && id >= 0);
+    const int d = static_cast<int>(id);
+    Require(fsync_nid_postfix(d) == -1 && Error() == Einval);
+    Require(fdatasync_nid_postfix(d) == -1 && Error() == Einval);
+    Require(sceKernelFsync(d) == SceKernelError(Einval));
+    Require(sceKernelFdatasync(d) == SceKernelError(Einval));
+    KernelStatfs statistics{};
+    Require(_fstatfs_nid_postfix(d, &statistics) == -1 && Error() == Einval);
+    for (const std::uint64_t flags : {std::uint64_t{0}, std::uint64_t{1}, ~std::uint64_t{0}})
+        Require(fchflags_nid_postfix(d, flags) == -1 && Error() == Einval);
+    for (const int operation : {1, 2, 8, 0})
+        Require(flock_nid_postfix(d, operation) == -1 && Error() == Eopnotsupp);
+    Require(futimes_nid_postfix(d, nullptr) == -1 && Error() == Einval);
+    const KernelTimeval times[2] = {{1, 0}, {2, 0}};
+    Require(sceKernelFutimes(d, times) == SceKernelError(Einval));
+    Require(Value(id) == 1);
+    Require(ksem_destroy_nid_postfix(id) == 0);
+}
+
 int main() {
     BadPointers();
     Counting();
@@ -476,7 +519,9 @@ int main() {
     DestroyedAfterLookup();
     DuplicatesCountOnce();
     Transfers();
+    VnodeCalls();
     Limit();
+    Controls();
     std::puts("ksem unnamed semaphores passed");
     return 0;
 }

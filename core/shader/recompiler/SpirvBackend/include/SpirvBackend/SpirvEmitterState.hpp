@@ -106,6 +106,9 @@ struct SpirvEmitterState {
     bool spannedWave = false;
     bool spannedAnySubgroup = false;
     bool spannedShuffleThroughMemory = false;
+    bool narrowReadFirstLaneExchange = false;
+    bool usedNarrowReadFirstLaneExchange = false;
+    std::uint32_t narrowReadFirstLaneVariable = 0;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -183,6 +186,8 @@ struct SpirvEmitterState {
     std::uint32_t bdaWriteProbeFunction = 0;
     std::uint32_t bdaAtomicPointerFunction = 0;
     std::uint32_t bdaNoteWriteFunction = 0;
+    std::uint32_t bdaStorePageFunction = 0;
+    std::uint32_t bdaStorePageSpecialization = 0;
     std::array<std::uint32_t, 2> bdaByteWriteFunctions {};
     std::uint32_t bdaFaultFunction = 0;
     bool nativeF16ModesEmitted = false;
@@ -252,6 +257,8 @@ struct SpirvEmitterState {
     std::uint32_t scratchPoolReturns = 0;
     std::array<std::uint32_t, 2> vectorWindowVariable {};
     std::uint32_t vectorWindowIndexed = 0;
+    bool windowSelectsRequested = false;
+    bool vectorWindowSelects = false;
     std::array<std::vector<std::uint32_t>, 2> vectorWindowSlots {};
     bool meshWindowBuffer = false;
     bool splitState = false;
