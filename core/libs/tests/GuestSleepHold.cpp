@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <functional>
+#include <string_view>
 #include <thread>
 
 static void Require(bool value) { if (!value) std::abort(); }
@@ -188,16 +189,21 @@ static Outcome PausedSleepHoldsAStallBeforeItsGuestDeadline(std::function<void()
     return HeldGuestSleepsForTesting() > heldBefore && sleeper.ended >= ended ? Outcome::Held : Outcome::Released;
 }
 
-int main() {
-    if (std::getenv("APS5_SLEEP_HOLD") == nullptr) {
+int main(int argc, char** argv) {
+    Require(argc == 2);
+    const std::string_view mode = argv[1];
+    Require((std::getenv("APS5_SLEEP_HOLD") == nullptr) == (mode == "default"));
+    if (mode == "default") {
         LongSleepReturnsDuringAStallByDefault();
         return 0;
     }
-    if (KernelGuestClockPauseEnabled_nid_no_patch()) {
+    Require(KernelGuestClockPauseEnabled_nid_no_patch() == (mode == "paused"));
+    if (mode == "paused") {
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Usleep500, milliseconds(500)); });
         RequireHeld([] { return PausedSleepHoldsAStallBeforeItsGuestDeadline(Nanosleep600, milliseconds(600)); });
         return 0;
     }
+    Require(mode == "ordinary");
     RequireHeld([] { return LongSleepWaitsForTheStall(Usleep500, milliseconds(500)); });
     RequireHeld(NestedStallsHoldUntilTheLastEnds);
     RequireHeld(SleepEndsWithTheStallOpenAtItsDeadline);
