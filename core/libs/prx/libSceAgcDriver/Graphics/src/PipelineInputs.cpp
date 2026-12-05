@@ -112,12 +112,14 @@ IncompleteMark readIncompleteMark(const std::filesystem::path& store) {
 }
 
 bool markBinds(const IncompleteMark& mark, std::optional<std::uint64_t> generation) {
-    if (!generation || !mark.readable || (mark.generations.empty() && !mark.unknownGeneration)) return true;
+    if (!generation || !mark.readable || mark.unknownGeneration || mark.generations.empty()) return true;
     return std::ranges::find(mark.generations, *generation) != mark.generations.end();
 }
 
 std::string markReason(const IncompleteMark& mark) {
-    return std::string(ShutdownIncomplete) + (mark.readable ? " (" + mark.detail + ")" : std::string(" (the mark beside the store cannot be read)"));
+    if (!mark.readable) return std::string(ShutdownIncomplete) + " (the mark beside the store cannot be read)";
+    const auto unresolved = mark.unknownGeneration ? ", unresolved store generation" : "";
+    return std::string(ShutdownIncomplete) + " (" + mark.detail + unresolved + ")";
 }
 
 struct FileHeader {
@@ -591,13 +593,13 @@ std::uint64_t NewPipelineInputStoreGeneration() {
 }
 
 bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs,
-                                  std::span<const std::uint64_t> lostGenerations) {
+                                  std::span<const std::uint64_t> lostGenerations, bool unresolvedGeneration) {
     const auto previous = readIncompleteMark(path);
     if (previous.present && (!previous.readable || (previous.generations.empty() && !previous.unknownGeneration))) return true;
     std::set<std::uint64_t> generations(previous.generations.begin(), previous.generations.end());
     generations.insert(lostGenerations.begin(), lostGenerations.end());
     auto text = std::to_string(pendingJobs) + " input writes failed or remained pending at shutdown\n";
-    if (generations.empty()) text += "unknown generation\n";
+    if (unresolvedGeneration || lostGenerations.empty() || previous.unknownGeneration) text += "unknown generation\n";
     for (const auto generation : generations) {
         std::array<char, 16> digits{};
         const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), generation, 16);

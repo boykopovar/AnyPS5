@@ -428,23 +428,32 @@ std::atomic<bool>& exclusiveUseHere() {
 
 class FileLock {
 public:
-    explicit FileLock(const std::filesystem::path& path, bool exclusive = true, bool nonblocking = false) {
+    explicit FileLock(const std::filesystem::path& path, bool exclusive = true, bool nonblocking = false, const std::atomic<bool>* cancelled = nullptr) {
+        const auto active = [&] { return cancelled == nullptr || !cancelled->load(std::memory_order_relaxed); };
+        const bool immediate = nonblocking || cancelled != nullptr;
 #ifdef _WIN32
         handle = CreateFileW(path.c_str(), GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return;
         OVERLAPPED overlapped{};
-        const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0) | (nonblocking ? LOCKFILE_FAIL_IMMEDIATELY : 0);
-        if (!LockFileEx(handle, flags, 0, 1, 0, &overlapped)) {
-            CloseHandle(handle);
-            handle = INVALID_HANDLE_VALUE;
+        const DWORD flags = (exclusive ? LOCKFILE_EXCLUSIVE_LOCK : 0u) | (immediate ? LOCKFILE_FAIL_IMMEDIATELY : 0u);
+        while (active()) {
+            if (LockFileEx(handle, flags, 0, 1, 0, &overlapped)) return;
+            if (nonblocking || cancelled == nullptr || GetLastError() != ERROR_LOCK_VIOLATION) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
 #else
         descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (nonblocking ? LOCK_NB : 0);
-        if (descriptor >= 0 && ::flock(descriptor, flags) != 0) {
-            ::close(descriptor);
-            descriptor = -1;
+        if (descriptor < 0) return;
+        const int flags = (exclusive ? LOCK_EX : LOCK_SH) | (immediate ? LOCK_NB : 0);
+        while (active()) {
+            if (::flock(descriptor, flags) == 0) return;
+            if (nonblocking || cancelled == nullptr || (errno != EWOULDBLOCK && errno != EAGAIN && errno != EINTR)) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
         }
+        ::close(descriptor);
+        descriptor = -1;
 #endif
     }
 
@@ -760,13 +769,14 @@ public:
 
     // Parses the file a record at a time and keeps it open for the replay, fills the dedupe index,
     // and remembers how many bytes parsed so a torn tail is cut before the next append.
-    LoadedJournal Load() {
+    LoadedJournal Load(const std::atomic<bool>& cancelled) {
         LoadedJournal loaded;
-        if (!Enabled() || !bound.load(std::memory_order_acquire)) return loaded;
+        if (cancelled.load(std::memory_order_relaxed) || !Enabled() || !bound.load(std::memory_order_acquire)) return loaded;
         const auto started = std::chrono::steady_clock::now();
         bool read = false;
         {
-            FileLock fileLock(lockPath);
+            FileLock fileLock(lockPath, true, false, &cancelled);
+            if (!fileLock.Held() || cancelled.load(std::memory_order_relaxed)) return loaded;
             auto file = std::make_shared<const JournalFile>(path);
             read = file->Open() && parse(*file, loaded, true);
             if (read) loaded.file = std::move(file);
@@ -824,11 +834,14 @@ public:
         {
             std::lock_guard lock(mutex);
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
-            if (bytes > MaxInputBytes - queuedInputBytes) return false;
+            if (bytes > MaxInputBytes - queuedInputBytes) {
+                ++failedInputJobs;
+                failedInputWithoutGeneration = true;
+                return false;
+            }
             Pending pending;
             pending.input = std::move(work);
             pending.inputBytes = bytes;
-            pending.inputGeneration = inputGeneration;
             queue.push_back(std::move(pending));
             queuedInputBytes += bytes;
             ++pendingInputJobs;
@@ -851,25 +864,23 @@ public:
         if (pendingInputJobs == 0 && failedInputJobs == 0) idle.wait_until(lock, deadline, idleWriter);
         const auto inputJobs = pendingInputJobs + failedInputJobs;
         const auto journalJobs = queue.size() + static_cast<std::size_t>(writing) - pendingInputJobs;
+        const bool unresolvedGeneration = failedInputWithoutGeneration || pendingInputJobs > static_cast<std::size_t>(activeInputGeneration.has_value());
         try {
             std::set<std::uint64_t> generations;
             if (inputJobs != 0) {
                 generations = failedInputGenerations;
                 if (activeInputGeneration) generations.insert(*activeInputGeneration);
-                for (const auto& pending : queue) {
-                    if (pending.inputGeneration) generations.insert(*pending.inputGeneration);
-                }
             }
             lock.unlock();
             if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
             if (inputJobs == 0) return;
-            std::packaged_task<bool()> publish([inputs = PipelineInputsPath(), inputJobs,
+            std::packaged_task<bool()> publish([inputs = PipelineInputsPath(), inputJobs, unresolvedGeneration,
                                                 targets = std::vector(generations.begin(), generations.end())] {
                 std::filesystem::create_directories(inputs.parent_path());
                 auto markerLockPath = inputs;
                 markerLockPath += ".incomplete.lock";
                 FileLock markerLock(markerLockPath);
-                return markerLock.Held() && MarkPipelineInputsIncomplete(inputs, inputJobs, targets);
+                return markerLock.Held() && MarkPipelineInputsIncomplete(inputs, inputJobs, targets, unresolvedGeneration);
             });
             auto result = publish.get_future();
             Libc::StartHostThread(std::move(publish)).detach();
@@ -922,7 +933,6 @@ private:
         std::vector<std::byte> payload;
         std::function<void(const SetPipelineInputGeneration&)> input;
         std::size_t inputBytes = 0;
-        std::optional<std::uint64_t> inputGeneration;
     };
 
     static std::atomic<Journal*>& created() {
@@ -1110,7 +1120,6 @@ private:
                 wake.wait(lock, [&] { return !queue.empty(); });
                 pending = std::move(queue.front());
                 queue.pop_front();
-                activeInputGeneration = pending.inputGeneration;
                 writing = true;
             }
             bool failed = false;
@@ -1122,7 +1131,6 @@ private:
                     pending.input([this](std::uint64_t generation) {
                         std::lock_guard lock(mutex);
                         activeInputGeneration = generation;
-                        inputGeneration = generation;
                     });
                 } else {
                     write(pending);
@@ -1143,7 +1151,10 @@ private:
                             try {
                                 failedInputGenerations.insert(*activeInputGeneration);
                             } catch (const std::bad_alloc&) {
+                                failedInputWithoutGeneration = true;
                             }
+                        } else {
+                            failedInputWithoutGeneration = true;
                         }
                     }
                 }
@@ -1387,7 +1398,7 @@ private:
     std::size_t queuedInputBytes = 0;
     std::size_t pendingInputJobs = 0;
     std::size_t failedInputJobs = 0;
-    std::optional<std::uint64_t> inputGeneration;
+    bool failedInputWithoutGeneration = false;
     std::optional<std::uint64_t> activeInputGeneration;
     std::set<std::uint64_t> failedInputGenerations;
     bool writing = false;
@@ -1478,7 +1489,7 @@ private:
 #endif
         std::call_once(loadOnce, [&] {
             try {
-                auto journal = Journal::Instance().Load();
+                auto journal = Journal::Instance().Load(cancelled);
                 const auto graphicsLimit = configured("APS5_PIPELINE_JOURNAL_ENTRIES", 4096u);
                 const auto computeLimit = configured("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", 1024u);
                 const auto compute = static_cast<std::uint64_t>(std::ranges::count_if(journal.entries, [](const LoadedEntry& entry) { return entry.kind == ComputeRecord; }));

@@ -49,6 +49,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -968,6 +969,11 @@ void ComputeInputIdentityTests() {
     Require(!check().readable, "a marker for this store generation was ignored");
     writeMark("shutdown timed out\ngeneration 000000000000002b\n");
     Require(check().matched == 1, "a stale marker hid the replacement store");
+    writeMark("shutdown timed out\nunknown generation\n");
+    Require(!check().readable, "a marker with an unresolved generation was ignored");
+    const std::array<std::uint64_t, 1> staleGeneration{43u};
+    Require(Inputs::MarkPipelineInputsIncomplete(inputsPath, 1u, staleGeneration), "could not merge the shutdown marker");
+    Require(!check().readable, "merging a stale generation erased unresolved input loss");
     const auto hasIncompleteMark = [&] {
         const auto contents = Inputs::ReadPipelineInputs(inputsPath);
         return std::ranges::any_of(contents.skipped, [](const auto& entry) {
@@ -991,16 +997,32 @@ void ComputeInputIdentityTests() {
     std::promise<void> release;
     std::promise<void> active;
     const auto wait = release.get_future().share();
+    std::array<std::uint64_t, JournalHeaderBytes / sizeof(std::uint64_t)> header{};
+    std::ifstream journalFile(journalPath, std::ios::binary);
+    journalFile.read(reinterpret_cast<char*>(header.data()), sizeof(header));
+    Require(static_cast<bool>(journalFile), "could not read the replay fixture's device fingerprint");
+    journalFile.close();
     const bool submitted = Inputs::RunOnPipelineJournalWriter([wait, &active](const Inputs::SetPipelineInputGeneration& setTarget) {
-        setTarget(42u);
+        setTarget(43u);
         active.set_value();
         wait.wait();
     }, 1u);
     const bool started = submitted && active.get_future().wait_for(std::chrono::seconds(2)) == std::future_status::ready;
-    if (started) Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    const bool queued = started && Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
+    auto replay = started ? Inputs::StartPipelineJournalReplay({}, header.back(), {}) : nullptr;
+    if (replay) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(25));
+        replay->Cancel();
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+        while (!replay->Done() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    const bool cancelled = replay && replay->Done();
+    if (queued) Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
     release.set_value();
+    if (replay) replay->Wait();
     Inputs::FlushPipelineJournal();
-    Require(started && !check().readable, "a timed-out input write did not prevent verification");
+    Require(cancelled, "journal replay cancellation waited for a stalled writer");
+    Require(queued && !check().readable, "an unverified queued write inherited the active job's stale generation");
     Require(std::filesystem::remove(marker), "the shutdown marker was not retained");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
@@ -1061,6 +1083,14 @@ void ComputeInputIdentityTests() {
     Require(check().matched == 1, "shutdown marked the replacement store incomplete");
     writeStore(true);
     Require(!check().readable && std::filesystem::exists(marker), "shutdown treated a failed input write as complete");
+    Require(std::filesystem::remove(marker), "the known-generation marker was not retained");
+    writeStore(true, false, 43u);
+    constexpr std::size_t queueBytes = std::size_t{64} << 20u;
+    Require(!Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, queueBytes + 1u),
+            "the input writer accepted a job over its byte limit");
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
+    Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
 }
 
 std::uint64_t PipelineBlobBytes(const std::filesystem::path& directory) {
