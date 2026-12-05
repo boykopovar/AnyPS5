@@ -1126,9 +1126,17 @@ bool readFileState(const std::filesystem::path& path, JournalFileState& state) {
     struct stat info{};
     if (::stat(path.c_str(), &info) != 0) return errno == ENOENT;
     if (!S_ISREG(info.st_mode)) return false;
+#if defined(__APPLE__)
+    const auto& mtime = info.st_mtimespec;
+    const auto& ctime = info.st_ctimespec;
+#else
+    const auto& mtime = info.st_mtim;
+    const auto& ctime = info.st_ctim;
+#endif
     state = {true, static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino),
              static_cast<std::uint64_t>(info.st_size),
-             {info.st_mtim.tv_sec, info.st_mtim.tv_nsec, info.st_ctim.tv_sec, info.st_ctim.tv_nsec}};
+             {static_cast<std::int64_t>(mtime.tv_sec), static_cast<std::int64_t>(mtime.tv_nsec),
+              static_cast<std::int64_t>(ctime.tv_sec), static_cast<std::int64_t>(ctime.tv_nsec)}};
 #endif
     return true;
 }
