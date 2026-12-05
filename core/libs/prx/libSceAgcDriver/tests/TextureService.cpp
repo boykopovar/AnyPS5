@@ -466,6 +466,7 @@ public:
     bool Read(std::uint64_t address, std::span<std::uint32_t> words) override {
         std::lock_guard lock(mutex);
         reads += words.size();
+        if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
         if (!mappedLocked(address, words.size() * 4u)) return false;
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
         return true;
@@ -510,6 +511,10 @@ public:
         holes.clear();
         ++mapping;
     }
+    void FailNextRead() {
+        std::lock_guard lock(mutex);
+        failRead = true;
+    }
     std::uint64_t Reads() {
         std::lock_guard lock(mutex);
         return reads;
@@ -526,6 +531,7 @@ private:
     std::uint64_t generation = 1;
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
+    bool failRead = false;
 };
 
 class TestResolver final : public BindlessResolver {
@@ -618,7 +624,7 @@ struct Fixture {
         descriptors = std::make_shared<Buffer>(context, static_cast<std::size_t>(Records) * 32u, AddressUsage);
         slotList = std::make_shared<Buffer>(context, static_cast<std::size_t>(Records) * 4u, AddressUsage);
         indices = std::make_shared<Buffer>(context, static_cast<std::size_t>(Records) * 4u, AddressUsage);
-        results = std::make_shared<Buffer>(context, static_cast<std::size_t>(Records) * 4u, AddressUsage);
+        results = std::make_shared<Buffer>(context, static_cast<std::size_t>(Records) * 8u, AddressUsage);
         std::memset(slotList->Bytes().data(), 0, slotList->Bytes().size());
         auto* order = reinterpret_cast<std::uint32_t*>(indices->Bytes().data());
         for (std::uint32_t index = 0; index < Records; ++index) order[index] = index;
@@ -647,8 +653,8 @@ struct Fixture {
         else std::memcpy(reinterpret_cast<void*>(Address(record)), words.data(), sizeof(words));
     }
 
-    void Dispatch(Recorder& recorder, std::uint32_t pc) {
-        const Push push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results->DeviceAddress(), slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), 2u, 1u, mask, pc};
+    void Dispatch(Recorder& recorder, std::uint32_t pc, std::uint32_t resultOffset = 0) {
+        const Push push{table->HeaderAddress(), descriptors->DeviceAddress(), indices->DeviceAddress(), results->DeviceAddress() + resultOffset, slotList->DeviceAddress(), static_cast<std::uint32_t>(InterfaceId), static_cast<std::uint32_t>(InterfaceId >> 32u), 2u, 1u, mask, pc};
         pipeline->Record(recorder.Commands(), table->Heap(), push, Groups);
     }
 
@@ -712,7 +718,7 @@ void serviceTests(const Device& device) {
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
     const auto id = service.Register(fixture.Registration());
     Require(service.Register(fixture.Registration()) == id, "registering the same table twice made two tables");
-    Require(service.WaitPrimed(id, 60000u), "the service worker did not prime the table off the GPU lock");
+    Require(service.WaitPrimed(id, 10000u), "the service worker did not prime the table off the GPU lock");
     const auto primed = service.Totals();
     Require(primed.primed == 1u && primed.workerPrepared == 1u && primed.workerCommitted == Fixture::Records && primed.created == Fixture::Records && primed.refused == 8u && primed.refusals[static_cast<std::size_t>(AgcDriver::Graphics::BindlessRefusalKind::Other)] == 8u, "the worker primer did not create every table entry off the GPU lock: created " + std::to_string(primed.created) + ", worker committed " + std::to_string(primed.workerCommitted) + ", refused " + std::to_string(primed.refused));
     Require(primed.imageSlots == DistinctImages, "the heap slots were not shared per image view: " + std::to_string(primed.imageSlots));
@@ -769,7 +775,12 @@ void serviceTests(const Device& device) {
     const auto afterMiss = service.Totals();
     Require(afterMiss.misses - beforeMiss.misses == 1u && afterMiss.created - beforeMiss.created == 1u && service.Find(Abi::MakeKey(gpuWords, InterfaceId, 0u)).has_value(), "the miss ring did not bring the GPU-written T# into the table at the present");
     Require(line.find("misses 1 ") != std::string::npos, "the frame line does not report the miss: " + line);
+    const auto gpuKey = Abi::MakeKey(gpuWords, InterfaceId, 0u);
+    const auto oldView = service.Find(gpuKey)->slot;
+    fixture.resolver->reused.insert(77u);
+    fixture.memory->Touch(fixture.resolver->Surface(77u), TextureService::PageBytes);
     service.Serve(served, recorder);
+    Require(service.Find(gpuKey)->slot != oldView, "Serve reused a GPU-derived entry after its texture changed");
     fixture.Dispatch(recorder, 0x301u);
     recorder.Submit();
     recorder.Sync();
@@ -915,7 +926,7 @@ void stormTests(const Device& device) {
         const auto before = fixture.table->Totals();
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x800u);
-        fixture.Dispatch(recorder, 0x801u);
+        fixture.Dispatch(recorder, 0x801u, Fixture::Records * sizeof(std::uint32_t));
         Present(service, recorder);
         const auto ring = fixture.table->Totals();
         Require(ring.misses - before.misses == 16u && ring.dropped == before.dropped, "few keys: " + std::to_string(Fixture::Records * 2u) + " invocations missing 16 keys appended " + std::to_string(ring.misses - before.misses) + " ring records (" + std::to_string(ring.dropped - before.dropped) + " dropped), expected each key once");
@@ -945,7 +956,7 @@ void stormTests(const Device& device) {
         const auto createdBefore = service.Totals().created;
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x900u + frames * 2u);
-        fixture.Dispatch(recorder, 0x901u + frames * 2u);
+        fixture.Dispatch(recorder, 0x901u + frames * 2u, Fixture::Records * sizeof(std::uint32_t));
         Present(service, recorder);
         const auto after = fixture.table->Totals();
         const auto created = service.Totals().created - createdBefore;
@@ -1568,7 +1579,7 @@ void rejectionCapTests(const Device& device) {
     }
     TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
     const auto id = service.Register(fixture.Registration(0u, RefusedCount));
-    Require(service.WaitPrimed(id, 60000u), "the rejection cap table was not primed");
+    Require(service.WaitPrimed(id, 10000u), "the rejection cap table was not primed");
     const auto totals = service.Totals();
     Require(totals.refused == RefusedCount, "expected " + std::to_string(RefusedCount) + " refused keys, got " + std::to_string(totals.refused));
     Require(totals.rejections == TextureService::MaxRejectionDetails + 1u, "expected " + std::to_string(TextureService::MaxRejectionDetails + 1u) + " retained rejection strings, got " + std::to_string(totals.rejections));
@@ -1585,6 +1596,86 @@ void rejectionCapTests(const Device& device) {
 }
 
 void stateConsistencyTests(const Device& device) {
+    {
+        Fixture fixture(device);
+        BindlessTable tiny(fixture.context, DescriptorHeap::Capacities{4u, 2u, 2u});
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(tiny, fixture.resolver, fixture.memory, options);
+        const std::array first{service.Register(fixture.Registration(0u, 1u))};
+        const std::array second{service.Register(fixture.Registration(1u, 1u))};
+        service.Serve(first, recorder);
+        const auto firstSlot = service.Find(fixture.Key(0u));
+        Require(firstSlot.has_value() && firstSlot->slot != 0u, "the initial view filled no slot");
+        const std::array both{first.front(), second.front()};
+        std::string refusal;
+        try {
+            service.Serve(both, recorder);
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        Require(refusal.find("sampled-image heap exhausted with no reclaimable slot") != std::string::npos, "a full active heap did not report why the draw could not proceed: " + refusal);
+        Require(service.Find(fixture.Key(0u)) == firstSlot && !service.Find(fixture.Key(1u)).has_value(), "a full active heap published a replacement over a live view");
+        Advance(recorder);
+        service.Serve(second, recorder);
+        const auto replacement = service.Find(fixture.Key(1u));
+        Require(replacement.has_value() && replacement->slot != 0u && replacement->slot != firstSlot->slot, "the pending view did not reuse the completed idle slot in a new generation");
+        Require(!service.Find(fixture.Key(0u)).has_value() && service.Totals().imageSlots == 1u, "the full heap kept the old idle view");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    for (const bool worker : {false, true}) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        TextureService::Options options;
+        options.worker = worker;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        fixture.memory->FailNextRead();
+        const std::array served{service.Register(fixture.Registration(0u, 1u))};
+        if (worker) {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+            while (service.Totals().workerPrepared == 0u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(fixture.memory->Reads() >= 2u && service.Totals().workerPrepared != 0u && service.WorkerRunning(), "the worker did not retry after a transient table read failure");
+        } else {
+            bool failed = false;
+            try {
+                service.Serve(served, recorder);
+            } catch (const std::runtime_error& error) {
+                failed = std::string_view(error.what()) == "injected texture table read failure";
+            }
+            Require(failed, "Serve did not propagate the table read failure");
+        }
+        service.Serve(served, recorder);
+        Require(service.Primed(served[0]) && service.Find(fixture.Key(0u)).has_value(), "Serve did not retry the failed table read");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    for (const bool descriptorTable : {false, true}) {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto address = descriptorTable ? fixture.Address(0u) : fixture.resolver->Surface(fixture.records[0].image);
+        const auto bytes = descriptorTable ? 32u : TextureService::PageBytes;
+        fixture.memory->Unmap(address, bytes);
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        const std::array served{service.Register(fixture.Registration(0u, 1u))};
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (service.Totals().workerPrepared == 0u && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        Require(service.Totals().workerPrepared != 0u, "the worker did not prepare before the mapping changed");
+        fixture.memory->Remap();
+        service.Revalidate(recorder);
+        service.Serve(served, recorder);
+        const auto entry = service.Find(fixture.Key(0u));
+        Require(entry.has_value() && entry->fault == 0u && entry->slot != 0u, "Serve published a stale snapshot after remapping");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
     {
         Fixture fixture(device);
         Recorder recorder(fixture.context, device.Timeline());
@@ -1651,7 +1742,7 @@ void stateConsistencyTests(const Device& device) {
         try {
             service.Revalidate(recorder);
         } catch (const std::runtime_error& error) {
-            exhausted = std::string(error.what()).find("no free sampled image slot") != std::string::npos;
+            exhausted = std::string(error.what()).find("sampled-image heap exhausted with no reclaimable slot") != std::string::npos;
         }
         Require(exhausted, "replacing an entry in a 1-slot heap did not report slot exhaustion");
         const auto after = service.Totals();
@@ -1666,7 +1757,7 @@ void stateConsistencyTests(const Device& device) {
         fixture.memory->Unmap(fixture.Address(0u), 8u * 32u);
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
         const auto id = service.Register(fixture.Registration(0u, 8u));
-        Require(service.WaitPrimed(id, 60000u) && !service.Find(fixture.Key(0u)).has_value(), "unmapped table did not finish initial empty read");
+        Require(service.WaitPrimed(id, 10000u) && !service.Find(fixture.Key(0u)).has_value(), "unmapped table did not finish initial empty read");
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
         fixture.memory->Remap();
         service.Revalidate(recorder);

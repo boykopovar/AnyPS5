@@ -21,6 +21,7 @@
 #include <stdexcept>
 #include <functional>
 #include <utility>
+#include <string>
 #include <string_view>
 #include <vector>
 
@@ -352,6 +353,36 @@ struct TessellationTargetLimits {
     std::uint32_t maxEvaluationOutputComponents;
 };
 
+struct DescriptorTargetLimits {
+    std::uint32_t stageResources = 0;
+    std::uint32_t stageStorageBuffers = 0;
+    std::uint32_t stageSampledImages = 0;
+    std::uint32_t stageStorageImages = 0;
+    std::uint32_t stageSamplers = 0;
+    std::uint32_t setStorageBuffers = 0;
+    std::uint32_t setSampledImages = 0;
+    std::uint32_t setStorageImages = 0;
+    std::uint32_t setSamplers = 0;
+    std::uint32_t imageTable = 0;
+    std::uint32_t storageTable = 0;
+    std::uint32_t samplerTable = 0;
+    std::uint32_t heapSamplers = 0;
+    std::uint32_t heapSampledImages = 0;
+    std::uint32_t heapStorageImages = 0;
+    std::uint32_t afterBindStageResources = 0;
+    std::uint32_t afterBindStageStorageBuffers = 0;
+    std::uint32_t afterBindStageSampledImages = 0;
+    std::uint32_t afterBindStageStorageImages = 0;
+    std::uint32_t afterBindStageSamplers = 0;
+    std::uint32_t afterBindSetStorageBuffers = 0;
+    std::uint32_t afterBindSetSampledImages = 0;
+    std::uint32_t afterBindSetStorageImages = 0;
+    std::uint32_t afterBindSetSamplers = 0;
+    std::uint64_t missingPlaceholderHeaps = 0;
+
+    bool operator==(const DescriptorTargetLimits& other) const = default;
+};
+
 struct SpirvTarget {
     std::uint32_t vulkanVersion;
     std::uint32_t spirvVersion;
@@ -408,6 +439,7 @@ struct SpirvTarget {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool bindlessImages = false;
+    std::optional<DescriptorTargetLimits> descriptorLimits;
 };
 
 struct BindingLayout {
@@ -1060,6 +1092,7 @@ struct MeshOutputBudget {
 [[nodiscard]] MeshOutputBudget MeshBarycentricOutputBudget(const MeshConfiguration& mesh, const MeshTargetLimits& limits, const MeshOutputUse& use);
 
 [[nodiscard]] RecompileResult Recompile(const RecompileRequest& request);
+[[nodiscard]] std::string SpecializationConstantName(std::uint32_t id);
 
 struct ResourceCapture;
 [[nodiscard]] std::shared_ptr<const RecompileResult> Recompile(const RecompileRequest& request, const ResourceCapture& capture, bool* memoHit = nullptr);

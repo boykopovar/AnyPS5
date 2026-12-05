@@ -3,6 +3,7 @@
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameDumpIo.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineSpecialization.hpp"
+#include "PipelineSpecialization.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
@@ -697,6 +698,7 @@ struct VulkanDevice::State {
     bool updateUnusedWhilePending = false;
     bool bindlessImages = false;
     std::string bindlessUnsupported;
+    bool nullDescriptor = false;
     std::unique_ptr<Graphics::BindlessTable> bindlessTable;
     std::unique_ptr<Graphics::DescriptorHeap> heapLayouts;
     Graphics::DescriptorHeap* LayoutHeap() const { return bindlessTable ? &bindlessTable->Heap() : heapLayouts.get(); }
@@ -743,6 +745,7 @@ struct VulkanDevice::State {
     bool drawInputsInPlace = true;
     bool hostPointerImport = false;
     std::size_t drawInputsInPlaceBelow = 0;
+    bool earlyLabelReapOwed = false;
     bool dmaBufImport = false;
     bool readTrapsOverHostPointerImports = false;
     bool sparseBinding = false;
@@ -1333,8 +1336,10 @@ struct VulkanDevice::State {
                 }
             }
             Graphics::DestroyShadows(device);
-            textureService.reset();
+            if (textureService) textureService->StopWorker(true);
             recorder.reset();
+            textureService.reset();
+            context.textureService = nullptr;
             // Cached graphics pipelines (with their framebuffers, modules, render passes and layouts)
             // belong to this device and must be destroyed while it lives.
             Graphics::ClearCachedPipelines(device);
@@ -2776,8 +2781,9 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->probeCompiles = true;
         }
     }
+    state->nullDescriptor = robustness2.nullDescriptor == VK_TRUE;
     if (Graphics::BindlessImagesRequested()) {
-        const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, state->properties.limits.maxBoundDescriptorSets};
+        const Graphics::BindlessFeatureSupport support{true, state->nullDescriptor, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, state->properties.limits.maxBoundDescriptorSets};
         Graphics::Context limits{};
         limits.limits = state->properties.limits;
         limits.descriptorIndexing = state->descriptorIndexing;
@@ -2802,9 +2808,23 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         }
     }
     deviceInfo.pNext = &bdaFeatures;
-    auto shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
     check(state->InstanceFunction<PFN_vkCreateDevice>("vkCreateDevice")(selected, &deviceInfo, nullptr, &state->device), "vkCreateDevice");
-    state->shaderProfile = std::move(shaderProfile);
+    if (state->bindlessImages) {
+        Graphics::Context heapContext{};
+        heapContext.device = state->device;
+        heapContext.deviceProc = state->deviceProc;
+        heapContext.limits = state->properties.limits;
+        describeDescriptorIndexing(heapContext);
+        const auto capacities = Graphics::DescriptorHeap::DeviceCapacities(heapContext);
+        const VkShaderStageFlags graphicsStages = VK_SHADER_STAGE_ALL_GRAPHICS | (state->meshShader ? VK_SHADER_STAGE_MESH_BIT_EXT : 0u);
+        if (!Graphics::DescriptorHeap::SupportsLayout(heapContext, capacities, VK_SHADER_STAGE_COMPUTE_BIT) ||
+            !Graphics::DescriptorHeap::SupportsLayout(heapContext, capacities, graphicsStages)) {
+            state->bindlessUnsupported = "support for the bindless descriptor set layout";
+            state->bindlessImages = false;
+            std::fprintf(stderr, "[bindless] APS5_BINDLESS_IMAGES=1 is ignored: the device lacks %s\n", state->bindlessUnsupported.c_str());
+        }
+    }
+    state->shaderProfile = std::make_unique<const ShaderDeviceProfile>(buildTarget(), deviceInfo, state->properties.limits);
     if (compileOnly) {
         if (state->warm == CompileOnly::Warm::None) {
             state->bufferPool = std::make_shared<Graphics::BufferPool>(graphicsContext());
@@ -3664,6 +3684,19 @@ bool LabelMappingSettled(const GuestAllocations::Range& range) {
     return flip - entry->second.flip >= SettledLabelFlips;
 }
 
+void countEarlyLabel(Graphics::Recorder::GuestTouch touch) {
+    static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    if (!profile) return;
+    constexpr std::size_t kinds = static_cast<std::size_t>(Graphics::Recorder::GuestTouch::Count) + 1;
+    static std::array<std::uint64_t, kinds> counts{};
+    static auto lastReport = std::chrono::steady_clock::now();
+    ++counts[static_cast<std::size_t>(touch)];
+    const auto now = std::chrono::steady_clock::now();
+    if (now - lastReport < std::chrono::seconds(10)) return;
+    lastReport = now;
+    AgcDriver::ProfilePrint_nid_no_patch("[early-labels] unimported queue-0 labels (cumulative): %llu stored at once; waited because unfinished work still %llu read guest memory in place, %llu wrote it, %llu had stores to record, %llu had completion actions; %llu waited with early labels off\n", static_cast<unsigned long long>(counts[0]), static_cast<unsigned long long>(counts[1]), static_cast<unsigned long long>(counts[2]), static_cast<unsigned long long>(counts[3]), static_cast<unsigned long long>(counts[4]), static_cast<unsigned long long>(counts[5]));
+}
+
 }
 
 bool VulkanDevice::StoreIdleResults(bool reapFirst, const std::function<bool()>& stop) {
@@ -3771,22 +3804,53 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     // Debug aid: APS5_LABEL_REAP_ALL_QUEUES=1 reaps on every queue as before.
     static const bool reapAllQueues = std::getenv("APS5_LABEL_REAP_ALL_QUEUES") != nullptr;
     static const bool gateAll = std::getenv("APS5_LABEL_GATE_ALL") != nullptr;
-    const bool needReap = !recorder.Recording() || !state->copiedWriters->empty() || !Graphics::DrawCopiedWriters()->empty() || Graphics::Recorder::PendingCompletionStores() != 0 || (gateAll && recorder.HasCompletions());
-    if (reapFirst && needReap && (queue == 0 || reapAllQueues) && OpportunisticReap()) recorder.Reap();
-    if (recorder.Idle()) return 1;
+    const auto hasCopiedWriters = [&] {
+        return !state->copiedWriters->empty() || !Graphics::DrawCopiedWriters()->empty();
+    };
+    const bool needReap = !recorder.Recording() || hasCopiedWriters() || Graphics::Recorder::PendingCompletionStores() != 0 || (gateAll && recorder.HasCompletions());
+    const bool reap = reapFirst && needReap && (queue == 0 || reapAllQueues) && OpportunisticReap();
     static const bool drain = std::getenv("APS5_DRAIN_COMPLETION_LABELS") != nullptr;
     const auto context = graphicsContext();
     const bool syncUnimported = queue == 0 && !recorder.SubmitHeld();
     const auto behindCompletions = [&] {
-        const bool listed = !state->copiedWriters->empty() || !Graphics::DrawCopiedWriters()->empty();
+        const bool listed = hasCopiedWriters();
         if (drain) return listed ? 2 : 0;
         const bool storesPending = Graphics::Recorder::PendingCompletionStores() != 0;
         if (bytes.size() <= 8 ? !(listed || storesPending) : !(storesPending && recorder.CompletionLabelIn(address, bytes.size()))) return 0;
         recorder.AfterCompletions(address, bytes, stamp, queue, false);
         return 5;
     };
+    static const bool earlyLabels = std::getenv("APS5_NO_EARLY_LABELS") == nullptr;
+    const auto unfinishedTouch = [&] {
+        if (!earlyLabels) return Graphics::Recorder::GuestTouch::Count;
+        if (hasCopiedWriters() || Graphics::Recorder::PendingCompletionStores() != 0) return Graphics::Recorder::GuestTouch::Completions;
+        return recorder.UnfinishedGuestTouch();
+    };
+    const auto submitForEarlyLabel = [&](bool reapAfter) {
+        if (recorder.Recording()) {
+            recorder.Submit();
+            reapAfter |= OpportunisticReap();
+        }
+        state->earlyLabelReapOwed |= reapAfter;
+        countEarlyLabel(Graphics::Recorder::GuestTouch::None);
+        return 7;
+    };
+    if (earlyLabels && syncUnimported && !recorder.Idle() && context.hostImportAlignment == 0) {
+        const auto earlyRange = GuestAllocations::GuestAllocationsLookup_nid_postfix(static_cast<std::uintptr_t>(address), true);
+        const bool tracked = earlyRange != nullptr && earlyRange->address < address + bytes.size();
+        if (tracked && unfinishedTouch() == Graphics::Recorder::GuestTouch::None) {
+            return submitForEarlyLabel(reap);
+        }
+    }
+    if (reap) recorder.Reap();
+    if (recorder.Idle()) return 1;
     const auto unimported = [&] {
         if (const int reason = behindCompletions()) return reason;
+        const auto touch = unfinishedTouch();
+        if (touch == Graphics::Recorder::GuestTouch::None) {
+            return submitForEarlyLabel(false);
+        }
+        countEarlyLabel(touch);
         recorder.Sync();
         return 7;
     };
@@ -3803,7 +3867,7 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
             if (import == nullptr) return unimported();
         }
         if (import == nullptr) import = Graphics::HostImportFor(context, address, bytes.size());
-        const bool listed = !state->copiedWriters->empty() || !Graphics::DrawCopiedWriters()->empty();
+        const bool listed = hasCopiedWriters();
         const bool storesPending = Graphics::Recorder::PendingCompletionStores() != 0;
         unregistered = import == nullptr && !listed && !storesPending ? Graphics::UnregisteredHostImport(context, address, bytes.size()) : nullptr;
         if (unregistered != nullptr) import = unregistered.get();
@@ -3876,6 +3940,19 @@ int VulkanDevice::WriteLabelOnGpu(std::uint64_t address, std::span<const std::by
     static const bool submitNow = std::getenv("APS5_LABEL_SUBMIT_NOW") != nullptr;
     if (submitNow) recorder.Submit();
     return 0;
+}
+
+void VulkanDevice::ReapAfterEarlyLabel(std::uint32_t queue) {
+    if (queue != 0) {
+        return;
+    }
+    if (std::exchange(state->earlyLabelReapOwed, false)) {
+        ReapRecorded();
+    }
+}
+
+void VulkanDevice::DropEarlyLabelReap() {
+    state->earlyLabelReapOwed = false;
 }
 
 bool VulkanDevice::AfterRecordedWork(std::function<void()> action, bool reapFirst) {
@@ -5531,6 +5608,20 @@ ShaderRecompiler::SpirvTarget VulkanDevice::buildTarget() const {
     target.srgbDecodeFormats = state->srgbDecodeFormats & ~state->srgbCopyFormats;
     target.storageReadFormats = state->storageReadFormats;
     target.maxImageArrayLayers = limits.maxImageArrayLayers;
+    if (ShaderRecompiler::PipelineSpecialization::RuntimeDescriptorFields(true)) {
+        Graphics::Context tables{};
+        tables.physical = state->physical;
+        tables.formatProperties = state->InstanceFunction<PFN_vkGetPhysicalDeviceFormatProperties>("vkGetPhysicalDeviceFormatProperties");
+        tables.imageFormatProperties = state->InstanceFunction<PFN_vkGetPhysicalDeviceImageFormatProperties>("vkGetPhysicalDeviceImageFormatProperties");
+        tables.limits = limits;
+        describeDescriptorIndexing(tables);
+        const auto heap = state->bindlessImages ? Graphics::DescriptorHeap::DeviceCapacities(tables) : Graphics::DescriptorHeap::Capacities{};
+        const auto& afterBind = state->descriptorIndexingProperties;
+        const auto missingPlaceholders = Graphics::MissingPlaceholderHeaps(state->nullDescriptor, state->storageImageMultisample, state->imageInt64Atomics, [&](const Graphics::PlaceholderImageShape& shape) { return Graphics::PlaceholderImageSupported(tables, shape); });
+        target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{limits.maxPerStageResources, limits.maxPerStageDescriptorStorageBuffers, limits.maxPerStageDescriptorSampledImages, limits.maxPerStageDescriptorStorageImages, limits.maxPerStageDescriptorSamplers, limits.maxDescriptorSetStorageBuffers, limits.maxDescriptorSetSampledImages, limits.maxDescriptorSetStorageImages, limits.maxDescriptorSetSamplers, tables.imageTableCapacity, Graphics::StorageTableCapacity(tables), tables.samplerTableCapacity,
+            heap.samplers, heap.sampledImages, heap.storageImages, afterBind.maxPerStageUpdateAfterBindResources, afterBind.maxPerStageDescriptorUpdateAfterBindStorageBuffers, afterBind.maxPerStageDescriptorUpdateAfterBindSampledImages, afterBind.maxPerStageDescriptorUpdateAfterBindStorageImages, afterBind.maxPerStageDescriptorUpdateAfterBindSamplers,
+            afterBind.maxDescriptorSetUpdateAfterBindStorageBuffers, afterBind.maxDescriptorSetUpdateAfterBindSampledImages, afterBind.maxDescriptorSetUpdateAfterBindStorageImages, afterBind.maxDescriptorSetUpdateAfterBindSamplers, missingPlaceholders};
+    }
     target.vertexSubgroups = (state->subgroup.supportedStages & VK_SHADER_STAGE_VERTEX_BIT) != 0;
     target.tessellationEvaluationSubgroups = (state->subgroup.supportedStages & VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT) != 0;
     target.pixelWave32Subgroups = state->pixelWave32;
@@ -5599,6 +5690,20 @@ Graphics::Context VulkanDevice::graphicsContext() const {
     static const bool noCache = std::getenv("APS5_NO_CONTEXT_CACHE") != nullptr;
     if (state->contextReady && !noCache) return state->context;
     return buildContext();
+}
+
+void VulkanDevice::describeDescriptorIndexing(Graphics::Context& context) const {
+    context.descriptorIndexing = state->descriptorIndexing;
+    context.descriptorIndexingLimits = state->descriptorIndexingProperties;
+    context.runtimeDescriptorArray = state->runtimeDescriptorArray;
+    context.partiallyBound = state->descriptorBindingPartiallyBound;
+    context.variableDescriptorCount = state->descriptorBindingVariableDescriptorCount;
+    context.sampledImageUpdateAfterBind = state->sampledImageUpdateAfterBind;
+    context.storageBufferUpdateAfterBind = state->storageBufferUpdateAfterBind;
+    context.imageTableCapacity = Graphics::ImageTableCapacity(context);
+    context.samplerTableCapacity = Graphics::SamplerTableCapacity(context);
+    context.imageTableUpdateAfterBind = Graphics::ImageTableUpdateAfterBind(context);
+    context.samplerTableUpdateAfterBind = Graphics::SamplerTableUpdateAfterBind(context);
 }
 
 Graphics::Context VulkanDevice::buildContext() const {
@@ -5695,18 +5800,8 @@ Graphics::Context VulkanDevice::buildContext() const {
     context.exactRobustLoads = state->exactRobustLoads;
     context.copiedWriters = state->copiedWriters.get();
     context.functions = state->functionsReady ? &state->deviceFunctions : nullptr;
-    context.descriptorIndexing = state->descriptorIndexing;
-    context.descriptorIndexingLimits = state->descriptorIndexingProperties;
     context.imageInt64Atomics = state->imageInt64Atomics;
-    context.runtimeDescriptorArray = state->runtimeDescriptorArray;
-    context.partiallyBound = state->descriptorBindingPartiallyBound;
-    context.variableDescriptorCount = state->descriptorBindingVariableDescriptorCount;
-    context.sampledImageUpdateAfterBind = state->sampledImageUpdateAfterBind;
-    context.storageBufferUpdateAfterBind = state->storageBufferUpdateAfterBind;
-    context.imageTableCapacity = ImageTableCapacity(context);
-    context.samplerTableCapacity = SamplerTableCapacity(context);
-    context.imageTableUpdateAfterBind = ImageTableUpdateAfterBind(context);
-    context.samplerTableUpdateAfterBind = SamplerTableUpdateAfterBind(context);
+    describeDescriptorIndexing(context);
     context.geometryShader = state->geometryShader;
     context.multiViewport = state->multiViewport;
     context.largePoints = state->largePoints;

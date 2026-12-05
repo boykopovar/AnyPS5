@@ -8,6 +8,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <deque>
 #include <map>
 #include <optional>
 #include <span>
@@ -119,6 +120,9 @@ struct SpirvEmitterState {
     bool spannedWave = false;
     bool spannedAnySubgroup = false;
     bool spannedShuffleThroughMemory = false;
+    bool narrowReadFirstLaneExchange = false;
+    bool usedNarrowReadFirstLaneExchange = false;
+    std::uint32_t narrowReadFirstLaneVariable = 0;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -185,6 +189,9 @@ struct SpirvEmitterState {
         std::uint32_t length = 0;
     };
     std::vector<BufferLengthCacheEntry> bufferLengths;
+    std::uint32_t bufferMisalignmentOverride = 0;
+    std::uint32_t nestedRegionDepth = 0;
+    std::unordered_set<const IrBlock*> programBlocks;
     std::uint32_t bufferFormatTable = 0;
     std::uint32_t bdaPagetableVariable = 0;
     std::uint32_t faultBufferVariable = 0;
@@ -390,6 +397,25 @@ private:
     std::vector<const IrValue*>* added = nullptr;
 };
 
+struct RuntimeBufferFields {
+    std::uint32_t word1 = 0;
+    std::uint32_t stride = 0;
+    std::uint32_t swizzle = 0;
+    std::uint32_t hasRecords = 0;
+    std::uint32_t present = 0;
+    std::uint32_t misalignment = 0;
+    std::uint32_t word3 = 0;
+    std::uint32_t invalid = 0;
+    std::uint32_t addTid = 0;
+    std::uint32_t indexShift = 0;
+    std::uint32_t indices = 0;
+    std::uint32_t indexMask = 0;
+    std::uint32_t modeZero = 0;
+    std::uint32_t modeBelowTwo = 0;
+    std::uint32_t modeTwo = 0;
+    std::uint32_t formatPresent = 0;
+};
+
 struct SpirvValueEmitContext {
     explicit SpirvValueEmitContext(SpirvEmitterState& state);
 
@@ -412,6 +438,7 @@ struct SpirvValueEmitContext {
 
     SpirvEmitterState& state;
     SpirvDefinitionTable definitions;
+    std::map<std::array<std::uint32_t, 4>, std::deque<std::pair<const IrBlock*, RuntimeBufferFields>>> bufferFields;
     std::uint32_t scratchU32Variable = 0;
     SpirvValueEmitContext* otherHalf = nullptr;
     std::uint32_t half = 0;

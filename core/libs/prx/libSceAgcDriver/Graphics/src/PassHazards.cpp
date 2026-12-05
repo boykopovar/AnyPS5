@@ -52,11 +52,13 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
     };
     for (const auto& [image, written] : access.images) {
         if (image == VK_NULL_HANDLE) continue;
+        if (bindlessImageReads && written) return PassHazard::Image;
         if (std::any_of(images.begin(), images.end(), [&](const auto& seen) { return seen.first == image && conflicts(seen.second, written); })) return PassHazard::Image;
         if (std::any_of(attachments.begin(), attachments.end(), [&](const Attachment& seen) { return seen.image == image && conflicts(seen.written, written); })) return PassHazard::Image;
     }
     for (const auto& incoming : access.attachments) {
         if (incoming.image == VK_NULL_HANDLE) continue;
+        if (bindlessImageReads && incoming.written) return PassHazard::Image;
         if (std::any_of(images.begin(), images.end(), [&](const auto& seen) { return seen.first == incoming.image && conflicts(seen.second, incoming.written); })) return PassHazard::Image;
         if (std::any_of(attachments.begin(), attachments.end(), [&](const Attachment& seen) { return attachmentsOverlap(seen, incoming) && !(samePass && seen.pass == pass) && conflicts(seen.written, incoming.written); })) return PassHazard::Image;
     }
@@ -81,6 +83,7 @@ void PassHazards::Add(const PassAccess& access) {
     }
     anyReads = anyReads || access.anyReads;
     anyWrites = anyWrites || access.anyWrites;
+    bindlessImageReads = bindlessImageReads || access.bindlessImageReads;
 }
 
 void PassHazards::SealWriteOnly() {
@@ -94,11 +97,11 @@ void PassHazards::Clear() {
     writeOnly.Clear();
     images.clear();
     attachments.clear();
-    anyReads = anyWrites = false;
+    anyReads = anyWrites = bindlessImageReads = false;
 }
 
 bool PassHazards::Empty() const {
-    return reads.Empty() && writes.Empty() && writeOnly.Empty() && images.empty() && attachments.empty() && !anyReads && !anyWrites;
+    return reads.Empty() && writes.Empty() && writeOnly.Empty() && images.empty() && attachments.empty() && !anyReads && !anyWrites && !bindlessImageReads;
 }
 
 }
