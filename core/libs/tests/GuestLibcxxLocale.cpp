@@ -170,9 +170,29 @@ char APS5_VABI NarrowMarker(const GuestLocale::LibcxxFacet*, char value, char) {
     return value == '@' ? '%' : value;
 }
 
+struct RecordingTimePut {
+    GuestLocale::LibcxxFacet base;
+    char calls[4]{};
+    std::size_t count{};
+};
+
+void* APS5_VABI RecordTimePut(const GuestLocale::LibcxxFacet* self, void* output, void*, char,
+                             const GuestTm*, char conversion, char modifier) {
+    auto& recording = *const_cast<RecordingTimePut*>(reinterpret_cast<const RecordingTimePut*>(self));
+    REQUIRE(recording.count + 2 <= sizeof(recording.calls));
+    recording.calls[recording.count++] = modifier;
+    recording.calls[recording.count++] = conversion;
+    return output;
+}
+
 void CheckTimePut() {
     const auto put = _ZNKSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE3putES4_RNS_8ios_baseEcPK2tmPKcSC__nid_postfix;
     const auto* const facet = UseFacet(Classic(), _ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+    const auto* const addressPoint = reinterpret_cast<const std::byte*>(facet->vtable);
+    const LibcException::TypeRecord* type;
+    std::memcpy(&type, addressPoint - sizeof(void*), sizeof(type));
+    REQUIRE(type != nullptr && type->base == &_ZTINSt3__16locale5facetE_nid_postfix);
+    REQUIRE(std::strcmp(type->name, "NSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEEE") == 0);
     const struct {
         std::uintptr_t beforeOverflow[13];
         int (APS5_VABI* overflow)(void*, int);
@@ -189,6 +209,15 @@ void CheckTimePut() {
     REQUIRE((std::string_view{text, output.current} == "date 2026-04-07 % %"));
     REQUIRE(format("%E", &output) == &output);
     REQUIRE((std::string_view{text, output.current} == "date 2026-04-07 % %%E"));
+
+    const struct {
+        GuestLocale::LibcxxFacetVtable facet;
+        decltype(&RecordTimePut) put;
+    } recordingMethods{guestFacetVtable, RecordTimePut};
+    RecordingTimePut recording{{&recordingMethods.facet, 0}};
+    constexpr std::string_view modifiers = "%Od%EY";
+    REQUIRE(put(&recording.base, &output, stream, ' ', &time, modifiers.data(), modifiers.data() + modifiers.size()) == &output);
+    REQUIRE((std::string_view{recording.calls, recording.count} == "OdEY"));
 
     output.end = output.current + 1;
     REQUIRE(format("XY%Y", &output) == nullptr);

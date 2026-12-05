@@ -161,7 +161,7 @@ void* APS5_VABI FormatClassicTime(const LibcxxFacet*, void* output, void*, char,
 LibcxxFacet* ClassicTimePut() {
     static const LibcException::TypeRecord type{
         _ZTINSt3__16locale5facetE_nid_postfix.vtable,
-        "NSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEE",
+        "NSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEEE",
         &_ZTINSt3__16locale5facetE_nid_postfix,
     };
     struct Vtable {

@@ -20,6 +20,9 @@ namespace {
 using GuestLocale::LibcxxFacet;
 using GuestLocale::LibcxxIosBase;
 using GuestLocale::LibcxxLocale;
+using GuestLocale::LibcxxNumPutVtable;
+using GuestLocale::LibcxxPutMethod;
+using GuestLocale::LibcxxStreambuf;
 
 constexpr std::uint32_t BoolAlpha = 0x1;
 constexpr std::uint32_t Dec = 0x2;
@@ -48,15 +51,9 @@ void RequireText(const std::string& actual, const char* expected, std::source_lo
     std::abort();
 }
 
-struct Buffer {
-    const void* const* vtable{};
-    void* locale{};
-    char* getStart{};
-    char* getCurrent{};
-    char* getEnd{};
-    char* putStart{};
-    char* putCurrent{};
-    char* putEnd{};
+struct Buffer : LibcxxStreambuf {
+    Buffer() : LibcxxStreambuf{} {}
+
     std::int64_t budget{std::numeric_limits<std::int64_t>::max()};
     int xsputnCalls{};
     int overflowCalls{};
@@ -64,14 +61,14 @@ struct Buffer {
     std::string sent;
 };
 
-static_assert(offsetof(Buffer, putCurrent) == 0x30 && offsetof(Buffer, putEnd) == 0x38);
-
-int APS5_VABI Sync(Buffer* buffer) {
+int APS5_VABI Sync(GuestLocale::LibcxxStreambuf* self) {
+    auto* const buffer = static_cast<Buffer*>(self);
     ++buffer->syncCalls;
     return 0;
 }
 
-std::int64_t APS5_VABI Xsputn(Buffer* buffer, const char* data, std::int64_t count) {
+std::int64_t APS5_VABI Xsputn(GuestLocale::LibcxxStreambuf* self, const char* data, std::int64_t count) {
+    auto* const buffer = static_cast<Buffer*>(self);
     ++buffer->xsputnCalls;
     const auto accepted = std::min(count, buffer->budget);
     buffer->budget -= accepted;
@@ -79,7 +76,8 @@ std::int64_t APS5_VABI Xsputn(Buffer* buffer, const char* data, std::int64_t cou
     return accepted;
 }
 
-int APS5_VABI Overflow(Buffer* buffer, int value) {
+int APS5_VABI Overflow(GuestLocale::LibcxxStreambuf* self, int value) {
+    auto* const buffer = static_cast<Buffer*>(self);
     ++buffer->overflowCalls;
     if (buffer->budget == 0) return Eof;
     --buffer->budget;
@@ -87,30 +85,10 @@ int APS5_VABI Overflow(Buffer* buffer, int value) {
     return value;
 }
 
-const void* const bufferVtable[14]{
-    nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<const void*>(&Sync),
-    nullptr, nullptr, nullptr, nullptr, nullptr, reinterpret_cast<const void*>(&Xsputn), reinterpret_cast<const void*>(&Overflow),
-};
+const GuestLocale::LibcxxStreambufVtable bufferVtable{{}, Sync, {}, Xsputn, Overflow};
 
-template <typename TValue>
-using PutMethod = void* (APS5_VABI*)(const LibcxxFacet*, void*, LibcxxIosBase*, char, TValue);
-
-struct NumPutVtable {
-    GuestLocale::LibcxxFacetVtable facet;
-    PutMethod<bool> putBool;
-    PutMethod<std::int64_t> putLong;
-    PutMethod<std::int64_t> putLongLong;
-    PutMethod<std::uint64_t> putUnsignedLong;
-    PutMethod<std::uint64_t> putUnsignedLongLong;
-    PutMethod<double> putDouble;
-    PutMethod<long double> putLongDouble;
-    PutMethod<const void*> putPointer;
-};
-
-static_assert(offsetof(NumPutVtable, putBool) == 0x18 && sizeof(NumPutVtable) == 0x58);
-
-const NumPutVtable& LibcVtable() {
-    return *reinterpret_cast<const NumPutVtable*>(LibcxxNumPutFacet_nid_no_patch()->vtable);
+const LibcxxNumPutVtable& LibcVtable() {
+    return *reinterpret_cast<const LibcxxNumPutVtable*>(LibcxxNumPutFacet_nid_no_patch()->vtable);
 }
 
 void APS5_VABI FailFacetCall(LibcxxFacet*) {
@@ -250,7 +228,7 @@ struct Output {
 const LibcxxLocale* currentLocale = nullptr;
 
 void InitBuffer(Buffer& buffer) {
-    buffer.vtable = bufferVtable;
+    buffer.vtable = &bufferVtable;
 }
 
 LibcxxIosBase MakeIos(Buffer* buffer, std::uint32_t flags, std::int64_t width, std::int64_t precision) {
@@ -258,24 +236,24 @@ LibcxxIosBase MakeIos(Buffer* buffer, std::uint32_t flags, std::int64_t width, s
     ios.flags = flags;
     ios.width = width;
     ios.precision = precision;
-    ios.buffer = buffer;
+    ios.buffer = static_cast<LibcxxStreambuf*>(buffer);
     ios.locale = currentLocale != nullptr ? *currentLocale : Classic();
     return ios;
 }
 
 template <typename TValue>
-Output Put(PutMethod<TValue> NumPutVtable::*slot, TValue value, std::uint32_t flags, std::int64_t width = 0, char fill = '*', std::int64_t precision = 6) {
+Output Put(LibcxxPutMethod<TValue> LibcxxNumPutVtable::*slot, TValue value, std::uint32_t flags, std::int64_t width = 0, char fill = '*', std::int64_t precision = 6) {
     Buffer buffer;
     InitBuffer(buffer);
     auto ios = MakeIos(&buffer, flags, width, precision);
     const LibcxxFacet* facet = LibcxxNumPutFacet_nid_no_patch();
-    void* const out = (LibcVtable().*slot)(facet, &buffer, &ios, fill, value);
+    LibcxxStreambuf* const out = (LibcVtable().*slot)(facet, &buffer, &ios, fill, value);
     Require(out == nullptr || out == &buffer);
     return {buffer.sent, ios.width, out == nullptr};
 }
 
 template <typename TValue>
-void Expect(PutMethod<TValue> NumPutVtable::*slot, TValue value, std::uint32_t flags, const char* expected, std::int64_t width = 0, char fill = '*', std::int64_t precision = 6,
+void Expect(LibcxxPutMethod<TValue> LibcxxNumPutVtable::*slot, TValue value, std::uint32_t flags, const char* expected, std::int64_t width = 0, char fill = '*', std::int64_t precision = 6,
     std::source_location location = std::source_location::current()) {
     const auto output = Put(slot, value, flags, width, fill, precision);
     RequireText(output.text, expected, location);
@@ -283,12 +261,12 @@ void Expect(PutMethod<TValue> NumPutVtable::*slot, TValue value, std::uint32_t f
 }
 
 void ExpectLong(std::int64_t value, std::uint32_t flags, const char* expected, std::int64_t width = 0, std::source_location location = std::source_location::current()) {
-    Expect(&NumPutVtable::putLong, value, flags, expected, width, '*', 6, location);
+    Expect(&LibcxxNumPutVtable::putLong, value, flags, expected, width, '*', 6, location);
 }
 
 void ExpectDouble(double value, std::uint32_t flags, const char* expected, std::int64_t precision = 6, std::int64_t width = 0,
     std::source_location location = std::source_location::current()) {
-    Expect(&NumPutVtable::putDouble, value, flags, expected, width, '*', precision, location);
+    Expect(&LibcxxNumPutVtable::putDouble, value, flags, expected, width, '*', precision, location);
 }
 
 void TestIntegers() {
@@ -308,12 +286,12 @@ void TestIntegers() {
     ExpectLong(-1, Hex, "ffffffffffffffff");
     ExpectLong(-1, Hex | Oct, "-1");
     ExpectLong(-1, Hex | Dec, "-1");
-    Expect(&NumPutVtable::putLongLong, std::int64_t{-5}, Dec | ShowPos, "-5");
-    Expect(&NumPutVtable::putLongLong, std::int64_t{5}, Dec | ShowPos, "+5");
-    Expect(&NumPutVtable::putUnsignedLong, std::numeric_limits<std::uint64_t>::max(), Dec, "18446744073709551615");
-    Expect(&NumPutVtable::putUnsignedLong, std::uint64_t{5}, Dec | ShowPos, "5");
-    Expect(&NumPutVtable::putUnsignedLong, std::numeric_limits<std::uint64_t>::max(), Oct | ShowBase, "01777777777777777777777");
-    Expect(&NumPutVtable::putUnsignedLongLong, std::uint64_t{0xbeef}, Hex | Uppercase, "BEEF");
+    Expect(&LibcxxNumPutVtable::putLongLong, std::int64_t{-5}, Dec | ShowPos, "-5");
+    Expect(&LibcxxNumPutVtable::putLongLong, std::int64_t{5}, Dec | ShowPos, "+5");
+    Expect(&LibcxxNumPutVtable::putUnsignedLong, std::numeric_limits<std::uint64_t>::max(), Dec, "18446744073709551615");
+    Expect(&LibcxxNumPutVtable::putUnsignedLong, std::uint64_t{5}, Dec | ShowPos, "5");
+    Expect(&LibcxxNumPutVtable::putUnsignedLong, std::numeric_limits<std::uint64_t>::max(), Oct | ShowBase, "01777777777777777777777");
+    Expect(&LibcxxNumPutVtable::putUnsignedLongLong, std::uint64_t{0xbeef}, Hex | Uppercase, "BEEF");
 }
 
 void TestPadding() {
@@ -329,38 +307,38 @@ void TestPadding() {
     ExpectLong(12345, Dec, "12345", 2);
     ExpectLong(12345, Dec, "12345", 5);
     ExpectLong(12345, Dec, "12345", -3);
-    Expect(&NumPutVtable::putLong, std::int64_t{7}, Dec, "  7", 3, ' ');
+    Expect(&LibcxxNumPutVtable::putLong, std::int64_t{7}, Dec, "  7", 3, ' ');
     ExpectDouble(-1.5, Internal, "-****1.5", 6, 8);
     ExpectDouble(1.5, Left, "1.5***", 6, 6);
     ExpectDouble(1.0, Fixed | Scientific | Internal, "0x****1p+0", 6, 10);
-    Expect(&NumPutVtable::putPointer, reinterpret_cast<const void*>(std::uintptr_t{0x1234}), 0, "******1234", 10);
-    Expect(&NumPutVtable::putPointer, reinterpret_cast<const void*>(std::uintptr_t{0x1234}), Left, "1234******", 10);
+    Expect(&LibcxxNumPutVtable::putPointer, reinterpret_cast<const void*>(std::uintptr_t{0x1234}), 0, "******1234", 10);
+    Expect(&LibcxxNumPutVtable::putPointer, reinterpret_cast<const void*>(std::uintptr_t{0x1234}), Left, "1234******", 10);
 }
 
 std::uint64_t recordedValue = 0;
 int recordedCalls = 0;
 
-void* APS5_VABI RecordUnsignedLong(const LibcxxFacet*, void* out, LibcxxIosBase*, char fill, std::uint64_t value) {
+LibcxxStreambuf* APS5_VABI RecordUnsignedLong(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase*, char fill, std::uint64_t value) {
     ++recordedCalls;
     recordedValue = value * 100 + static_cast<unsigned char>(fill);
     return out;
 }
 
 void TestBool() {
-    Expect(&NumPutVtable::putBool, true, Dec, "1");
-    Expect(&NumPutVtable::putBool, false, Dec, "0");
-    Expect(&NumPutVtable::putBool, true, Dec, "**1", 3);
-    Expect(&NumPutVtable::putBool, true, Dec | ShowPos, "1");
+    Expect(&LibcxxNumPutVtable::putBool, true, Dec, "1");
+    Expect(&LibcxxNumPutVtable::putBool, false, Dec, "0");
+    Expect(&LibcxxNumPutVtable::putBool, true, Dec, "**1", 3);
+    Expect(&LibcxxNumPutVtable::putBool, true, Dec | ShowPos, "1");
 
-    auto output = Put(&NumPutVtable::putBool, true, BoolAlpha);
+    auto output = Put(&LibcxxNumPutVtable::putBool, true, BoolAlpha);
     RequireText(output.text, "true");
-    output = Put(&NumPutVtable::putBool, false, BoolAlpha | Uppercase);
+    output = Put(&LibcxxNumPutVtable::putBool, false, BoolAlpha | Uppercase);
     RequireText(output.text, "false");
-    output = Put(&NumPutVtable::putBool, true, BoolAlpha | Right, 8);
+    output = Put(&LibcxxNumPutVtable::putBool, true, BoolAlpha | Right, 8);
     RequireText(output.text, "true");
     Require(output.width == 8 && !output.failed);
 
-    NumPutVtable vtable = LibcVtable();
+    LibcxxNumPutVtable vtable = LibcVtable();
     vtable.putUnsignedLong = RecordUnsignedLong;
     const LibcxxFacet derived{&vtable.facet, 0};
     Buffer buffer;
@@ -405,8 +383,8 @@ void TestFloating() {
     ExpectDouble(std::numeric_limits<double>::infinity(), Fixed | Uppercase, "INF");
     ExpectDouble(-std::numeric_limits<double>::infinity(), 0, "-inf");
     ExpectDouble(std::numeric_limits<double>::quiet_NaN(), 0, "nan");
-    Expect(&NumPutVtable::putLongDouble, 1.5L, 0, "1.5");
-    Expect(&NumPutVtable::putLongDouble, 2.25L, Fixed, "2.250", 0, '*', 3);
+    Expect(&LibcxxNumPutVtable::putLongDouble, 1.5L, 0, "1.5");
+    Expect(&LibcxxNumPutVtable::putLongDouble, 2.25L, Fixed, "2.250", 0, '*', 3);
 }
 
 void TestPunctuation() {
@@ -425,9 +403,9 @@ void TestPunctuation() {
     ExpectDouble(1e20, 0, "1e+20");
     ExpectDouble(12345.0, Fixed | Scientific, "0x1,81c8p+13");
 
-    auto output = Put(&NumPutVtable::putBool, true, BoolAlpha);
+    auto output = Put(&LibcxxNumPutVtable::putBool, true, BoolAlpha);
     RequireText(output.text, "oui");
-    output = Put(&NumPutVtable::putBool, false, BoolAlpha);
+    output = Put(&LibcxxNumPutVtable::putBool, false, BoolAlpha);
     RequireText(output.text, "a falsename longer than twenty-two");
 
     punctuated.numpunct.grouping = "\1\2";
@@ -445,7 +423,7 @@ void TestPunctuation() {
 
     punctuated.ctype.from = 'a';
     punctuated.ctype.to = 'A';
-    Expect(&NumPutVtable::putPointer, reinterpret_cast<const void*>(std::uintptr_t{0xab}), 0, "Ab");
+    Expect(&LibcxxNumPutVtable::putPointer, reinterpret_cast<const void*>(std::uintptr_t{0xab}), 0, "Ab");
     currentLocale = nullptr;
 }
 
@@ -506,7 +484,7 @@ void TestLocaleHeldWhileFormatting() {
     auto ios = MakeIos(&buffer, Dec, 0, 6);
     ios.locale = Install(Classic(), &facet.punct.base, _ZNSt3__18numpunctIcE2idE_nid_postfix);
     facet.ios = &ios;
-    void* const out = LibcVtable().putLong(LibcxxNumPutFacet_nid_no_patch(), &buffer, &ios, '*', 1234567);
+    LibcxxStreambuf* const out = LibcVtable().putLong(LibcxxNumPutFacet_nid_no_patch(), &buffer, &ios, '*', 1234567);
     Require(out == &buffer && !facet.usedAfterRelease && facet.released);
     RequireText(buffer.sent, "1.234.567");
     _ZNSt3__16localeD1Ev_nid_postfix(&ios.locale);
@@ -543,6 +521,13 @@ void TestFailures() {
 void TestFacetObject() {
     auto* const facet = LibcxxNumPutFacet_nid_no_patch();
     Require(facet == LibcxxNumPutFacet_nid_no_patch());
+    const auto* const addressPoint = reinterpret_cast<const std::byte*>(facet->vtable);
+    std::ptrdiff_t offsetToTop;
+    const LibcException::TypeRecord* type;
+    std::memcpy(&offsetToTop, addressPoint - 2 * sizeof(void*), sizeof(offsetToTop));
+    std::memcpy(&type, addressPoint - sizeof(void*), sizeof(type));
+    Require(offsetToTop == 0 && type != nullptr && type->base == &_ZTINSt3__16locale5facetE_nid_postfix);
+    Require(std::strcmp(type->name, "NSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEEE") == 0);
     facet->vtable->destroy(facet);
     for (const auto release : {facet->vtable->deleteObject, facet->vtable->onZeroShared}) {
         bool thrown = false;
@@ -580,7 +565,7 @@ void InitStream(Stream& stream, Buffer* buffer, const LibcxxLocale& locale) {
     stream.vptr = stream.vtable + 3;
     stream.ios.base.flags = Dec;
     stream.ios.base.precision = 6;
-    stream.ios.base.buffer = buffer;
+    stream.ios.base.buffer = static_cast<LibcxxStreambuf*>(buffer);
     stream.ios.base.locale = locale;
     stream.ios.fill = Eof;
 }
@@ -749,14 +734,16 @@ struct RecordingNumPut {
     std::uint64_t integer;
     double floating;
     char fill;
-    void* out;
+    LibcxxStreambuf* out;
     void* ios;
     bool fail;
     bool throwGuest;
+    bool released{};
 };
 
-void* Record(const LibcxxFacet* self, int slot, void* out, LibcxxIosBase* ios, char fill, std::uint64_t integer, double floating) {
+LibcxxStreambuf* Record(const LibcxxFacet* self, int slot, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, std::uint64_t integer, double floating) {
     auto* const recording = const_cast<RecordingNumPut*>(reinterpret_cast<const RecordingNumPut*>(self));
+    Require(!recording->released);
     ++recording->calls;
     recording->slot = slot;
     recording->out = out;
@@ -768,30 +755,75 @@ void* Record(const LibcxxFacet* self, int slot, void* out, LibcxxIosBase* ios, c
     return recording->fail ? nullptr : out;
 }
 
-void* APS5_VABI RecordBool(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, bool value) {
+LibcxxStreambuf* APS5_VABI RecordBool(const LibcxxFacet* self, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, bool value) {
     return Record(self, 3, out, ios, fill, value, 0);
 }
 
-void* APS5_VABI RecordLong(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, std::int64_t value) {
+LibcxxStreambuf* APS5_VABI RecordLong(const LibcxxFacet* self, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, std::int64_t value) {
     return Record(self, 4, out, ios, fill, static_cast<std::uint64_t>(value), 0);
 }
 
-void* APS5_VABI RecordUnsigned(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, std::uint64_t value) {
+LibcxxStreambuf* APS5_VABI RecordUnsigned(const LibcxxFacet* self, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, std::uint64_t value) {
     return Record(self, 6, out, ios, fill, value, 0);
 }
 
-void* APS5_VABI RecordDouble(const LibcxxFacet* self, void* out, LibcxxIosBase* ios, char fill, double value) {
+LibcxxStreambuf* APS5_VABI RecordDouble(const LibcxxFacet* self, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, double value) {
     return Record(self, 8, out, ios, fill, 0, value);
 }
 
-const void* const recordingVtable[11]{
-    reinterpret_cast<const void*>(&FailFacetCall), reinterpret_cast<const void*>(&FailFacetCall), reinterpret_cast<const void*>(&KeepFacet),
-    reinterpret_cast<const void*>(&RecordBool), reinterpret_cast<const void*>(&RecordLong), nullptr,
-    reinterpret_cast<const void*>(&RecordUnsigned), nullptr, reinterpret_cast<const void*>(&RecordDouble), nullptr, nullptr,
+const LibcxxNumPutVtable recordingVtable{
+    {FailFacetCall, FailFacetCall, KeepFacet},
+    RecordBool, RecordLong, nullptr, RecordUnsigned, nullptr, RecordDouble, nullptr, nullptr,
 };
 
+void APS5_VABI MarkNumPutReleased(LibcxxFacet* self) {
+    reinterpret_cast<RecordingNumPut*>(self)->released = true;
+}
+
+struct ReplacingCtype {
+    LibcxxFacet base;
+    LibcxxIosBase* ios;
+    LibcxxStreambuf* buffer;
+};
+
+char APS5_VABI ReplaceStreamContext(const LibcxxFacet* self, char value) {
+    const auto& facet = *reinterpret_cast<const ReplacingCtype*>(self);
+    LibcxxLocale previous{};
+    _ZNSt3__18ios_base5imbueERKNS_6localeE_nid_postfix(&previous, facet.ios, &Classic());
+    _ZNSt3__16localeD1Ev_nid_postfix(&previous);
+    facet.ios->buffer = facet.buffer;
+    return value;
+}
+
+void TestFillKeepsSelectedFacet() {
+    auto methods = recordingVtable;
+    methods.facet.onZeroShared = MarkNumPutReleased;
+    RecordingNumPut recording{{&methods.facet, -1}};
+    const struct {
+        GuestLocale::LibcxxFacetVtable facet;
+        std::uintptr_t beforeWiden[4];
+        char (APS5_VABI* widen)(const LibcxxFacet*, char);
+    } ctypeMethods{{FailFacetCall, FailFacetCall, KeepFacet}, {}, ReplaceStreamContext};
+
+    Buffer original;
+    Buffer replacement;
+    InitBuffer(original);
+    InitBuffer(replacement);
+    Stream stream;
+    ReplacingCtype ctype{{&ctypeMethods.facet, -1}, &stream.ios.base, &replacement};
+    auto withCtype = Install(Classic(), &ctype.base, _ZNSt3__15ctypeIcE2idE_nid_postfix);
+    const auto locale = Install(withCtype, &recording.base, _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix);
+    _ZNSt3__16localeD1Ev_nid_postfix(&withCtype);
+    InitStream(stream, &original, locale);
+
+    InsertInt(stream, 17);
+    Require(recording.calls == 1 && recording.released && recording.integer == 17);
+    Require(recording.out == &replacement && stream.ios.base.state == 0);
+    _ZNSt3__16localeD1Ev_nid_postfix(&stream.ios.base.locale);
+}
+
 void TestGuestFacet() {
-    RecordingNumPut recording{{reinterpret_cast<const GuestLocale::LibcxxFacetVtable*>(recordingVtable), -1}, 0, 0, 0, 0, 0, nullptr, nullptr, false, false};
+    RecordingNumPut recording{{&recordingVtable.facet, -1}, 0, 0, 0, 0, 0, nullptr, nullptr, false, false};
     StreamLocale locale(&recording.base);
     Buffer buffer;
     InitBuffer(buffer);
@@ -903,7 +935,7 @@ void TestClassicLocale() {
     InitBuffer(buffer);
     Stream stream;
     InitStream(stream, &buffer, Classic());
-    _ZNSt3__18ios_base4initEPv_nid_postfix(&stream.ios, &buffer);
+    _ZNSt3__18ios_base4initEPv_nid_postfix(&stream.ios, static_cast<LibcxxStreambuf*>(&buffer));
     stream.ios.fill = Eof;
     stream.ios.base.width = 5;
     InsertInt(stream, -42);
@@ -933,6 +965,7 @@ int main() {
     TestFacetObject();
     TestInserters();
     TestGuestFacet();
+    TestFillKeepsSelectedFacet();
     TestStreamFailures();
     TestClassicLocale();
     std::puts("libc++ num_put tests passed");
