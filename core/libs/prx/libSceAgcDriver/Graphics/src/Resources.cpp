@@ -33,6 +33,11 @@ void ClearPooledTail(void* mapping, std::size_t size, VkDeviceSize mappedBytes, 
 }
 
 #endif
+VkResult NoteLoss(const Context& context, VkResult result) {
+    if (result == VK_ERROR_DEVICE_LOST && context.recorder != nullptr) context.recorder->NoteDeviceLost();
+    return result;
+}
+
 VkDeviceSize ClassAllocationBytes(const VkMemoryRequirements& requirements, std::size_t capacity) {
     const auto alignment = std::max<VkDeviceSize>(requirements.alignment, 1);
     return std::max<VkDeviceSize>(requirements.size, (static_cast<VkDeviceSize>(capacity) + alignment - 1) / alignment * alignment);
@@ -473,8 +478,8 @@ void CommandBatch::Submit() {
     submission.commandBufferCount = 1;
     submission.pCommandBuffers = &commands;
     timing.Mark("command_end");
-    DestroyDeferredAtIdle(context);
-    Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence), "vkQueueSubmit graphics");
+    NoteLoss(context, DestroyDeferredAtIdle(context));
+    Check(NoteLoss(context, context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submission, fence)), "vkQueueSubmit graphics");
     pending = true;
     submitted = true;
     timing.Mark("queue_submit");
@@ -498,7 +503,7 @@ void CommandBatch::Wait() {
     }
     timing.Mark("fence_wait");
     if (result == VK_SUCCESS || result == VK_ERROR_DEVICE_LOST) pending = false;
-    Check(result, "vkWaitForFences graphics");
+    Check(NoteLoss(context, result), "vkWaitForFences graphics");
     ReleaseStandalone();
     if (!validationChecked) {
         validationChecked = true;

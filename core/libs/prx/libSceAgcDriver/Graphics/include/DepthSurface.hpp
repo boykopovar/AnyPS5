@@ -16,6 +16,7 @@
 
 namespace AgcDriver::Graphics {
 
+class DeviceBuffer;
 class Texture;
 class StorageTexture;
 
@@ -51,6 +52,8 @@ bool DepthUploadImage(const Context& context);
 void SetDepthUploadImage(bool enabled);
 std::uint64_t DepthUploadCount();
 std::uint64_t DirectDepthCopyCount();
+std::uint64_t DepthSurfaceSeedCount();
+std::uint64_t DepthSurfaceSeedsSkippedUnderMultisampleTarget();
 void SetDepthTransferPasses(bool enabled);
 std::uint64_t DepthTransferPassCount();
 std::uint64_t MultisampledDepthBytes_nid_no_patch(VkExtent2D extent, std::uint32_t bytesPerTexel, std::uint32_t samples);
@@ -58,7 +61,7 @@ enum class DepthReadCause { Access, Reuse, Attachment, Write };
 void RequireNoResidentDepthRead_nid_no_patch(std::uint64_t address, std::size_t bytes, std::optional<std::pair<std::uint64_t, std::size_t>> htileClear = std::nullopt, bool allowPublication = true, DepthReadCause cause = DepthReadCause::Access);
 void AppendHostWrittenDepthRanges(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
 void AppendStaleDepthPlanes(std::uint64_t address, std::size_t bytes, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges);
-enum class DepthPublicationStage { ReadCaptured, GuestCopied, BeforeCommit, PlaneCommitted, StencilPlaneRead };
+enum class DepthPublicationStage { ReadCaptured, GuestCopied, BeforeCommit, PlaneCommitted, StencilPlaneRead, SeedBaselineTaken, GuestPlaneSeeded, SeedRecorded, UnitsCollected };
 void SetDepthPublicationHookForTest(void (*hook)(DepthPublicationStage));
 bool HasResidentDepthGuards_nid_no_patch();
 bool ResidentDepthGuardOverlaps_nid_no_patch(std::uint64_t address, std::size_t bytes);
@@ -83,6 +86,8 @@ struct WrittenStorageExtent {
 };
 void RetireCoveredDepthSurfaces(VkDevice device, std::span<const std::pair<std::uint64_t, std::uint64_t>> written, std::span<const WrittenStorageExtent> extents);
 bool DepthSurfaceAt(std::uint64_t address);
+VkImage DepthSurfaceImageForTest(VkDevice device, const DepthTarget& target);
+std::weak_ptr<DeviceBuffer> DepthMirrorStagingForTest(VkDevice device, const DepthTarget& target);
 bool DepthSurfaceOverlaps(VkDevice device, std::uint64_t address, std::uint64_t bytes);
 bool DepthSurfaceAt(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource);
 std::uint64_t HtileDepthClearAddress(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, const std::array<std::uint32_t, 3>& numThreads);
