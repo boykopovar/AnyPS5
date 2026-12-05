@@ -1195,7 +1195,7 @@ int main(int argc, char** argv) {
                 const auto code = Program(red);
                 const auto color = DecodeTarget(target);
                 for (std::uint32_t input = 0; input < 3; ++input) {
-                    Draw(*device, color, code, false, true, input, false, false, input == 0);
+                    Draw(*device, color, code, false, true, input, input == 2, false, input == 0);
                     FlushPipelineInputs();
                 }
                 const auto limited = ReadPipelineInputs(PipelineInputsPath());
