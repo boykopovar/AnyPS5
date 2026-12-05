@@ -104,7 +104,7 @@ public:
     void CancelPipelineWarm();
     bool ProbesPipelineCompiles() const;
     struct RetranslatedBuild {
-        enum class Outcome { Created, Journaled, Refused, Cancelled };
+        enum class Outcome { Created, Journaled, FirstDraw, Refused, Cancelled };
         Outcome outcome;
         std::string reason;
         double milliseconds = 0;

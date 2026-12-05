@@ -1600,6 +1600,10 @@ private:
             counters.memoryRefused.fetch_add(1, std::memory_order_relaxed);
             return;
         }
+        if (!AttachmentSetLayoutRefusal(context, shaders, static_cast<std::uint32_t>(entry.graphics.state.colors.size())).empty()) {
+            counters.rejected.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
         const auto layouts = DescribeSetLayouts(context, shaders);
         if (!std::ranges::equal(layouts.mainKey, entry.graphics.mainLayoutKey) || !std::ranges::equal(layouts.fragmentKey, entry.graphics.fragmentLayoutKey) || layouts.layouts.split != entry.graphics.splitSets) {
             counters.rejected.fetch_add(1, std::memory_order_relaxed);
