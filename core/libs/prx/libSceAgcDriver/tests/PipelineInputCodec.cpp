@@ -53,7 +53,7 @@ int main() {
     Require(contents.headerValid && contents.format == PipelineInputsFormat && contents.records == 4, "could not read the supported record framing");
     Require(contents.validBytes == goodBytes && contents.bytes == goodBytes + 1 && contents.skipped.contains("unreadable: torn tail"), "the reader did not preserve the valid prefix of a torn store");
     Require(contents.skipped.contains("duplicate: record held twice"), "the reader did not reject a duplicate record");
-    Require(contents.skipped.size() == 3, "the reader did not count the unsupported record version");
+    Require(contents.recordErrors && contents.skipped.size() == 3, "the reader did not flag the unsupported record version");
     Require(contents.compute.size() == 1 && contents.compute.front().id == compute.id && contents.compute.front().pushConstants, "compute record did not round-trip");
     Require(contents.requests.size() == 1, "request record did not round-trip");
     unsigned streamedRequests = 0;
