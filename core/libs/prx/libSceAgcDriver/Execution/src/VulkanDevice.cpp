@@ -3282,7 +3282,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
 VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Graphics::State& pipelineState, std::span<const Graphics::CompiledShader> shaders, VkImageLayout attachmentLayout) {
     using Outcome = RetranslatedBuild::Outcome;
     require(state->compileOnly && state->warm == CompileOnly::Warm::Build, "a retranslated pipeline needs a compile-only device that builds");
-    require(!shaders.empty() && shaders.front().stage == ShaderRecompiler::ShaderStage::Vertex, "a retranslated graphics pipeline has no vertex stage");
+    require(!shaders.empty(), "a retranslated graphics pipeline has no shader stages");
     std::size_t spirvBytes = 0;
     for (const auto& shader : shaders) {
         require(shader.program != nullptr, "a retranslated graphics stage has no program");
