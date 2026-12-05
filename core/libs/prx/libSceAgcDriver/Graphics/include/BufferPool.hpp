@@ -162,9 +162,12 @@ private:
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.
     void evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted);
+    void evictImageSlot(std::list<Slot*>::iterator order, std::vector<BufferAllocation>& evicted);
     bool evictOldestImage(std::vector<BufferAllocation>& evicted);
     bool imagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const;
-    bool heapOverBudget();
+    bool hostImagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const;
+    static VkDeviceSize HostImageBudget();
+    bool heapOverBudget(std::uint32_t memoryType);
     // The retained-slot bound of each tier (APS5_BUFFER_POOL_SLOTS, default `defaultSlots`), read once.
     static std::size_t MaxSlots();
     std::size_t maxSlots;
@@ -184,8 +187,10 @@ private:
     Tier largeTier;
     Tier deviceTier;
     Tier smallDeviceTier;
+    Tier hostImageTier;
+    std::list<Slot*> hostImageOrder;
     std::chrono::steady_clock::time_point heapRead{};
-    bool heapOver = false;
+    std::uint32_t heapOver = 0;
     VkDeviceSize imageBudget = 0;
     VkDeviceSize imageBytes = 0;
     std::size_t imageSlots = 0;
