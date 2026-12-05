@@ -616,9 +616,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_owned_draw_inputs agc_owned_draw_inputs_verify agc_owned_draw_inputs_trace agc_owned_draw_inputs_trace_unbound agc_owned_draw_inputs_trace_eviction PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     set_tests_properties(agc_owned_draw_inputs_verify PROPERTIES ENVIRONMENT "APS5_VERIFY_OWNED_DRAW_INPUTS=1")
     add_test(NAME agc_draw_index_flush COMMAND agc_driver_recorder_tests --draw-index-flush-only)
-    set_tests_properties(agc_draw_index_flush PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_driver_index_wait_resume COMMAND agc_driver_index_behind_writer_vertex_attributes_tests --wait-resume)
+    set_tests_properties(agc_draw_index_flush agc_driver_index_wait_resume PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     if(WIN32)
-        set_tests_properties(agc_draw_index_flush PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_draw_index_flush agc_driver_index_wait_resume PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_draw_inputs_in_place COMMAND agc_driver_recorder_tests --draw-inputs-in-place-only)
