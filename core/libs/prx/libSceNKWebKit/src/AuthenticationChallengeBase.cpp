@@ -29,6 +29,7 @@
 #include "prx/libSceNKWebKit/include/AuthenticationChallengeExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <cerrno>
 #include <stdexcept>
@@ -53,7 +54,8 @@ bool APS5_VABI _ZNK7WebCore27AuthenticationChallengeBase6isNullEv(const Authenti
 void APS5_VABI _ZN7WebCore27AuthenticationChallengeBase7nullifyEv(AuthenticationChallenge* self) {
     if (!self) throw std::invalid_argument("null WebCore::AuthenticationChallenge");
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(self, sizeof(*self));
+    const GuestArena::HostWrite guard(self, sizeof(*self));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(self, sizeof(*self));
     errno = savedErrno;
     if (!writable) throw std::invalid_argument("unwritable WebCore::AuthenticationChallenge");
     self->isNull = 1;
