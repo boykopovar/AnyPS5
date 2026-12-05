@@ -235,24 +235,31 @@ static void LibcxxSleepForSpanningPauseWaitsOutThePause() {
 static void SleepStartedInNestedPauseWaitsForTheOuterResume() {
     KernelPauseGuestClock_nid_no_patch();
     KernelPauseGuestClock_nid_no_patch();
-    std::atomic<bool> sleeping{false};
+    const auto held = GuestNanos();
+    sleepEntry.store(NotSleeping);
+    wokeAfterPause.store(false);
+    KernelSetGuestSleepObserverForTests_nid_no_patch(&ObserveSleep);
     std::uint64_t guestStart = 0;
     std::uint64_t guestEnd = 0;
     Clock::time_point end;
     std::thread sleeper([&] {
         guestStart = GuestNanos();
-        sleeping.store(true);
         Require(usleep_nid_postfix(20000) == 0);
         end = Clock::now();
         guestEnd = GuestNanos();
     });
-    while (!sleeping.load()) std::this_thread::yield();
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    const auto timeout = Clock::now() + std::chrono::seconds(5);
+    while (sleepEntry.load() == NotSleeping || !wokeAfterPause.load()) {
+        Require(Clock::now() < timeout);
+        std::this_thread::yield();
+    }
+    Require(sleepEntry.load() == held);
     KernelResumeGuestClock_nid_no_patch();
-    std::this_thread::sleep_for(std::chrono::milliseconds(60));
+    Require(GuestNanos() == held);
     const auto resumingAt = Clock::now();
     KernelResumeGuestClock_nid_no_patch();
     sleeper.join();
+    KernelSetGuestSleepObserverForTests_nid_no_patch(nullptr);
     Require(end > resumingAt);
     Require(RealNanos(end - resumingAt) >= 20 * Millisecond);
     Require(guestEnd - guestStart >= 20 * Millisecond);
