@@ -161,7 +161,7 @@ void testRing() {
     ring[Abi::RingCountWord] = 3u;
     const auto decoded = DecodeDeviceImageRing(ring, capacity);
     Expect(decoded.written == 3u && decoded.dropped == 0u && decoded.misses.size() == 3u, "a ring within its capacity decodes every record");
-    Expect(decoded.misses[1].key == MakeKey(2u) && decoded.misses[1].pc == 0x44u, "a record carries its key and program counter");
+    Expect(decoded.misses.size() >= 2u && decoded.misses[1].key == MakeKey(2u) && decoded.misses[1].pc == 0x44u, "a record carries its key and program counter");
     const auto distinct = DistinctDeviceImageMisses(decoded.misses);
     Expect(distinct.size() == 2u && distinct[0].key == MakeKey(1u) && distinct[0].pc == 0x40u && distinct[1].key == MakeKey(2u), "the drain keeps the first record of every key in ring order");
     write(3, MakeKey(3u), 0x4cu);
