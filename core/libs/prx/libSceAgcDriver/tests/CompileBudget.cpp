@@ -382,6 +382,29 @@ void CheckLargerHoldRunsAlone() {
     Require(most == 500 && budget.Peak() == 500, "a 500-byte hold under a 100-byte budget did not run alone: " + std::to_string(most) + " bytes were held at once");
 }
 
+void CheckCancelledBudgetWait() {
+    CompileBudget budget(100);
+    std::atomic<bool> done{false};
+    bool admitted = false;
+    bool waited = false;
+    bool cancelledWhileHeld = false;
+    std::jthread waiter;
+    {
+        const CompileBudget::Hold running(budget, 100);
+        waiter = std::jthread([&](std::stop_token stop) {
+            const CompileBudget::Hold hold(budget, 10, stop);
+            admitted = hold.Admitted();
+            done = true;
+        });
+        waited = Eventually([&] { return budget.Waiting() == 1; });
+        waiter.request_stop();
+        cancelledWhileHeld = Eventually([&] { return done.load(); });
+    }
+    waiter.join();
+    Require(waited && cancelledWhileHeld && !admitted, "a cancelled compiler waited for the active budget holder");
+    Require(budget.Waiting() == 0 && budget.Running() == 0, "a cancelled compiler left budget accounting behind");
+}
+
 void CheckWaitingLargerHoldKeepsNewHoldsOut() {
     CompileBudget budget(100);
     std::atomic<bool> firstHeld{false};
@@ -780,6 +803,7 @@ int main() {
         CheckZeroLimitRunsOneAtATime();
         CheckLargerHoldRunsAlone();
         CheckWaitingLargerHoldKeepsNewHoldsOut();
+        CheckCancelledBudgetWait();
         CheckUnknownHeadroomUsesWorkerLimit();
         CheckBackgroundThatFitsAlonePasses();
         CheckBackgroundThatNeverFitsIsSkipped();
