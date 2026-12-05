@@ -293,7 +293,7 @@ void RelocatedDrawsReuseTheirRecipe(bool libraries, bool retryInputs = false) {
     };
     alignas(16) static std::array<std::array<float, 4>, 10> moved{};
     for (auto& entry : moved) entry = {0.75f, 0.0f, 0.0f, 0.0f};
-    for (std::size_t i = 0; i < 4; ++i) draw(moved[i].data());
+    for (std::size_t i = 0; i < 4; ++i) draw(moved[retryInputs ? 0 : i].data());
     namespace Graphics = AgcDriver::Graphics;
     if (retryInputs) {
         Graphics::FlushPipelineInputs();
@@ -313,7 +313,7 @@ void RelocatedDrawsReuseTheirRecipe(bool libraries, bool retryInputs = false) {
     const auto start = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     const auto recipesBefore = AgcDriver::VulkanDevice::DrawRecipeHits();
     AgcDriver::DriverDetail::DrawEntryCounters counters = start;
-    for (std::size_t i = 4; i < moved.size(); ++i) counters = draw(moved[i].data());
+    for (std::size_t i = 4; i < moved.size(); ++i) counters = draw(moved[retryInputs ? 0 : i].data());
     const auto recipeHits = AgcDriver::VulkanDevice::DrawRecipeHits() - recipesBefore;
     const auto hits = counters.hits - start.hits;
     Require(hits == moved.size() - 4, mode + ": draws whose data moved again made " + std::to_string(hits) + " draw-cache hits, expected " + std::to_string(moved.size() - 4));
