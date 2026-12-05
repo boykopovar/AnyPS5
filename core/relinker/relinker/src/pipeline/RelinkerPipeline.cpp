@@ -1,6 +1,6 @@
 #include <relinker/pipeline/RelinkerPipeline.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
-#include <relinker/analysis/PathconfImport.hpp>
+#include <relinker/analysis/SdkSyscallRouteImport.hpp>
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
@@ -12,6 +12,7 @@
 #include <cstring>
 #include <limits>
 #include <map>
+#include <optional>
 #include <set>
 #include <tuple>
 #include <utility>
@@ -30,15 +31,15 @@ constexpr std::uint16_t kEtCore = 4;
 constexpr std::uint16_t kEtSceDynExec = 0xfe10;
 constexpr std::uint16_t kEtSceDynamic = 0xfe18;
 
-const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs) {
+const NidReference* FindRouteImport(const std::vector<NidReference>& nidRefs, const SdkSyscallRoute& route, const VirtualAddress rip) {
     const NidReference* candidate = nullptr;
     for (const auto& ref : nidRefs) {
-        if (ref.Addend != 0 || !IsPathconfImportLibrary(ref.Library) || !IsPathconfImportSymbolType(ref.SymbolType) || !IsPathconfImportName(ref.Nid))
+        if (ref.Addend != 0 || !IsSdkSyscallRouteLibrary(ref.Library) || !IsSdkSyscallRouteSymbolType(ref.SymbolType) || !IsSdkSyscallRouteName(route, ref.Nid) || !IsSdkSyscallRouteReachable(ref.RelocationAddress, rip))
             continue;
-        const unsigned rank = PathconfRelocationRank(ref.RelocationTypeValue);
+        const unsigned rank = SdkSyscallRouteRelocationRank(ref.RelocationTypeValue);
         if (rank == 0)
             continue;
-        if (!candidate || rank > PathconfRelocationRank(candidate->RelocationTypeValue))
+        if (!candidate || rank > SdkSyscallRouteRelocationRank(candidate->RelocationTypeValue))
             candidate = &ref;
     }
     return candidate;
@@ -584,6 +585,7 @@ RelinkResult RelinkerPipeline::Relink() {
     }
 
     std::vector<RelinkPatch> syscallPatches;
+    std::vector<NidReference> routedImports;
     for (std::size_t index = 0; index < executableSegments.size(); ++index) {
         auto& [segment, segmentVAddr, segmentFileOffset] = executableSegments[index];
         auto& scanSegment = scanSegments[index];
@@ -608,13 +610,23 @@ RelinkResult RelinkerPipeline::Relink() {
         }
 
         for (const auto& routed : segmentRoutedStubs) {
-            if (routed.SyscallNumber == 191) {
-                const auto* pathconfRef = FindPathconfImport(nidRefs);
-                if (pathconfRef != nullptr) {
-                    const VirtualAddress stubVAddr = segmentVAddr + routed.StubOffset;
+            if (const auto* route = FindSdkSyscallRoute(routed.SyscallNumber)) {
+                const VirtualAddress stubVAddr = segmentVAddr + routed.StubOffset;
+                std::optional<VirtualAddress> routeTarget;
+                if (const auto* imported = FindRouteImport(nidRefs, *route, stubVAddr + 6))
+                    routeTarget = imported->RelocationAddress;
+                else if (const auto* added = FindRouteImport(routedImports, *route, stubVAddr + 6))
+                    routeTarget = added->RelocationAddress;
+                else if (const auto slot = FindSdkSyscallRouteSlot(programHeaders, stubVAddr + 6)) {
+                    auto& load = programHeaders[slot->Header];
+                    load.MemorySize = slot->Address + 8 - load.MappedAddress;
+                    routedImports.push_back({std::string(route->Nid), SdkSyscallRouteNeededLibrary(neededLibraries), R_X86_64_GLOB_DAT, 0, slot->Address, 0, false, true, STT_FUNC});
+                    routeTarget = slot->Address;
+                }
+                if (routeTarget) {
                     if (routed.StubOffset + routed.StubLength > segment.size())
                         throw RelinkerException("Syscall route patch exceeds executable segment", stubVAddr);
-                    const VirtualAddress targetAddr = pathconfRef->RelocationAddress;
+                    const VirtualAddress targetAddr = *routeTarget;
                     const VirtualAddress ripAfterDisp = stubVAddr + 6;
                     const std::int64_t disp = static_cast<std::int64_t>(targetAddr) - static_cast<std::int64_t>(ripAfterDisp);
                     if (disp < std::numeric_limits<std::int32_t>::min() || disp > std::numeric_limits<std::int32_t>::max())
@@ -645,7 +657,7 @@ RelinkResult RelinkerPipeline::Relink() {
                     }
                     syscallPatches.push_back({segmentFileOffset + opcodeOffset, {0x0F, 0x0B}});
                 } else {
-                    throw RelinkerException("Homebrew ps5-payload-dev syscall stub 191 cannot be routed: missing libkernel pathconf import", segmentVAddr + routed.StubOffset);
+                    throw RelinkerException(SdkSyscallRouteFailure(*route), stubVAddr);
                 }
             }
         }
@@ -769,6 +781,8 @@ RelinkResult RelinkerPipeline::Relink() {
         { std::ostringstream message; message << "PLT compaction: " << pltCount << " -> " << compacted.SlotCount << "\n"; progress.Message(message.str()); }
         pltCount = compacted.SlotCount;
     }
+    nidRefs.insert(nidRefs.end(), routedImports.begin(), routedImports.end());
+    dynamicRefs.insert(dynamicRefs.end(), routedImports.begin(), routedImports.end());
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
     for (const auto& ref : dynamicRefs) {
         if (!ref.Library.empty()) continue;

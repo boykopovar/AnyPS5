@@ -1,5 +1,5 @@
 #include <relinker/guest/GuestImage.hpp>
-#include <relinker/analysis/PathconfImport.hpp>
+#include <relinker/analysis/SdkSyscallRouteImport.hpp>
 #include <relinker/analysis/ReplacedPltStubs.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
@@ -26,12 +26,12 @@ namespace Relinker {
 
 namespace {
 
-std::optional<Domain::VirtualAddress> FindGuestPathconfImportAddress(const GuestImage& image) {
+std::optional<Domain::VirtualAddress> FindGuestRouteImportAddress(const GuestImage& image, const SdkSyscallRoute& route, const Domain::VirtualAddress rip) {
     std::optional<Domain::VirtualAddress> candidate;
     for (const auto* table : {&image.Dynamic.RelaPltData, &image.Dynamic.RelaData}) {
         for (std::size_t position = 0; position + 24 <= table->size(); position += 24) {
             const auto info = Io::ReadU64(*table, position + 8);
-            const unsigned rank = PathconfRelocationRank(static_cast<std::uint32_t>(info));
+            const unsigned rank = SdkSyscallRouteRelocationRank(static_cast<std::uint32_t>(info));
             if (rank == 0) {
                 continue;
             }
@@ -44,10 +44,13 @@ std::optional<Domain::VirtualAddress> FindGuestPathconfImportAddress(const Guest
                 continue;
             }
             const auto& symbol = image.Symbols[symbolIndex];
-            if (symbol.Section != 0 || !IsPathconfImportSymbolType(symbol.Info & 0x0F) || !IsPathconfImportLibrary(symbol.Library) || !IsPathconfImportName(symbol.Name)) {
+            if (symbol.Section != 0 || !IsSdkSyscallRouteSymbolType(symbol.Info & 0x0F) || !IsSdkSyscallRouteLibrary(symbol.Library) || !IsSdkSyscallRouteName(route, symbol.Name)) {
                 continue;
             }
             const auto target = Io::ReadU64(*table, position);
+            if (!IsSdkSyscallRouteReachable(target, rip)) {
+                continue;
+            }
             if (rank == 3) {
                 return target;
             }
@@ -656,14 +659,45 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             }
 
             for (const auto& routed : routedStubs) {
-                if (routed.SyscallNumber == 191) {
-                    const auto pathconfTarget = FindGuestPathconfImportAddress(image);
-                    if (pathconfTarget.has_value()) {
-                        const Domain::VirtualAddress stubVAddr = header.MappedAddress + routed.StubOffset;
+                if (const auto* route = FindSdkSyscallRoute(routed.SyscallNumber)) {
+                    const Domain::VirtualAddress stubVAddr = header.MappedAddress + routed.StubOffset;
+                    auto routeTarget = FindGuestRouteImportAddress(image, *route, stubVAddr + 6);
+                    auto bundled = findGuest(SdkSyscallRouteLibraryName(image.Dependencies));
+                    if (bundled == guestNames.end())
+                        bundled = std::find_if(guestNames.begin(), guestNames.end(), [&](const auto& entry) { return ModuleStem(entry.first, windows) == ModuleStem(std::string(SdkSyscallRouteLibrary), false); });
+                    const bool bundledLibrary = bundled != guestNames.end();
+                    if (!routeTarget && !bundledLibrary) {
+                        if (const auto slot = FindSdkSyscallRouteSlot(image.Headers, stubVAddr + 6)) {
+                            auto& load = image.Headers[slot->Header];
+                            load.MemorySize = slot->Address + 8 - load.MappedAddress;
+                            const auto libraryName = SdkSyscallRouteNeededLibrary(image.Dependencies);
+                            const auto host = hostLibrary(libraryName);
+                            if (std::find(moduleHostLibraries[index].begin(), moduleHostLibraries[index].end(), host) == moduleHostLibraries[index].end()) moduleHostLibraries[index].push_back(host);
+                            if (windows && uniqueHosts.insert(host).second) {
+                                hostLibraries.push_back(host);
+                                dynamic.NeededLibraries.push_back(host);
+                                addNeeded(host);
+                            }
+                            if (image.Dynamic.DynStrData.size() > std::numeric_limits<std::uint32_t>::max()) throw Domain::RelinkerException("Guest string table too large");
+                            const auto symbol = image.Symbols.size();
+                            image.Symbols.push_back({std::string(route->Nid), 0x12, 0, 0, 0, 0, libraryName, std::string(route->Nid)});
+                            const auto entry = image.Dynamic.DynSymData.size();
+                            image.Dynamic.DynSymData.resize(entry + 24, 0);
+                            Io::WriteU32(image.Dynamic.DynSymData, entry, static_cast<std::uint32_t>(image.Dynamic.DynStrData.size()));
+                            image.Dynamic.DynSymData[entry + 4] = 0x12;
+                            Io::AppendString(image.Dynamic.DynStrData, std::string(route->Nid));
+                            Io::AppendU64(image.Dynamic.RelaData, slot->Address);
+                            Io::AppendU64(image.Dynamic.RelaData, (static_cast<std::uint64_t>(symbol) << 32) | 6);
+                            Io::AppendU64(image.Dynamic.RelaData, 0);
+                            systemImports[index].insert(symbol);
+                            routeTarget = slot->Address;
+                        }
+                    }
+                    if (routeTarget.has_value()) {
                         if (routed.StubOffset + routed.StubLength > code.size())
                             throw Domain::RelinkerException("Syscall route patch exceeds guest executable segment", stubVAddr);
                         const Domain::VirtualAddress ripAfterDisp = stubVAddr + 6;
-                        const std::int64_t disp = static_cast<std::int64_t>(*pathconfTarget) - static_cast<std::int64_t>(ripAfterDisp);
+                        const std::int64_t disp = static_cast<std::int64_t>(*routeTarget) - static_cast<std::int64_t>(ripAfterDisp);
                         if (disp < std::numeric_limits<std::int32_t>::min() || disp > std::numeric_limits<std::int32_t>::max())
                             throw Domain::RelinkerException("Syscall stub relocation distance exceeds 32-bit displacement", stubVAddr);
                         const auto disp32 = static_cast<std::uint32_t>(static_cast<std::int32_t>(disp));
@@ -691,7 +725,8 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                         image.Bytes[header.Offset + opcodeOffset] = 0x0F;
                         image.Bytes[header.Offset + opcodeOffset + 1] = 0x0B;
                     } else {
-                        throw Domain::RelinkerException("Homebrew ps5-payload-dev syscall stub 191 cannot be routed: missing libkernel pathconf import in " + Io::Utf8Path(image.SourcePath), header.MappedAddress + routed.StubOffset);
+                        const auto where = " in " + Io::Utf8Path(image.SourcePath);
+                        throw Domain::RelinkerException(bundledLibrary ? SdkSyscallRouteFailure(*route, where, bundled->first + " is a bundled module, so no import of it is added") : SdkSyscallRouteFailure(*route, where), stubVAddr);
                     }
                 }
             }
