@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
@@ -275,7 +276,24 @@ void CheckHeld(std::uint64_t before, std::uint64_t written, const std::string& s
     Require(held == written, "resident heap mirror: " + step + ": the heap mirrors of two " + std::to_string(HeapBytes >> 10u) + " KiB heaps hold " + std::to_string(held >> 10u) + " KiB of device memory; the guest and the GPU wrote " + std::to_string(written >> 10u) + " KiB of them");
 }
 
+struct TransferRecording {
+    TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(true); }
+    ~TransferRecording() { AgcDriver::PerformanceTrace::SetOverlayTotals(false); }
+    TransferRecording(const TransferRecording&) = delete;
+    TransferRecording& operator=(const TransferRecording&) = delete;
+};
+
+void CheckResidentBytes(const AgcDriver::TransferBytes& before, std::uint64_t expected, const std::string& step) {
+#ifndef _WIN32
+    expected = 0;
+#endif
+    const auto index = static_cast<std::size_t>(AgcDriver::TransferReason::ResidentMirror);
+    const auto counted = AgcDriver::PerformanceTrace::TransferredBytes()[index] - before[index];
+    Require(counted == expected, "resident heap mirror: " + step + ": resident_mirror counted " + std::to_string(counted) + " bytes, expected " + std::to_string(expected) + " (each refreshed block once, when it reaches the device)");
+}
+
 void ResidentTests(AgcDriver::VulkanDevice& device) {
+    const TransferRecording recording;
     GuestHeap read(false);
     GuestHeap written(true);
     const OutputBlock output;
@@ -283,7 +301,9 @@ void ResidentTests(AgcDriver::VulkanDevice& device) {
     written.Store(16, 0x77u);
     const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + Block);
     const auto before = AgcDriver::Graphics::MirrorCounters();
+    auto transfers = AgcDriver::PerformanceTrace::TransferredBytes();
     Dispatch(device, read, written, output);
+    CheckResidentBytes(transfers, 3 * Block, "first dispatch");
     const auto made = AgcDriver::Graphics::MirrorCounters();
     Require(made.heapMirrors == before.heapMirrors + 2, "resident heap mirror: the two heaps were not heap mirrored (" + std::to_string(made.heapMirrors - before.heapMirrors) + " mirrors made)");
     CheckHeld(before.heapBytes, 3 * Block, "first dispatch");
@@ -292,18 +312,24 @@ void ResidentTests(AgcDriver::VulkanDevice& device) {
     Require(written.Load(16) == 0x77u, "resident heap mirror: the written heap's guest bytes changed");
     read.Store(LateThread * ThreadStride, Pattern(LateThread));
     std::memset(read.Data() + ZeroedBlock, 0, Block);
+    transfers = AgcDriver::PerformanceTrace::TransferredBytes();
     Dispatch(device, read, written, output);
+    CheckResidentBytes(transfers, Block, "after a guest write into a never-written block and zeros written into another");
     CheckHeld(before.heapBytes, 4 * Block, "after a guest write into a never-written block and zeros written into another");
     CheckReads(output, "after a guest write into a never-written block", true);
     const auto steady = AgcDriver::Graphics::MirrorCounters();
+    transfers = AgcDriver::PerformanceTrace::TransferredBytes();
     Dispatch(device, read, written, output);
+    CheckResidentBytes(transfers, 0, "unchanged dispatch");
     const auto again = AgcDriver::Graphics::MirrorCounters();
     Require(again.rebuilds == steady.rebuilds && again.heapBytes == steady.heapBytes, "resident heap mirror: an unchanged dispatch rebuilt or grew the heap mirrors");
     CheckReads(output, "unchanged dispatch", true);
     CheckStores(written, "unchanged dispatch");
     const auto settled = AgcDriver::Graphics::MirrorCounters();
     AgcDriver::GuestMemory::MarkWritten(read.Address() + 8, 16);
+    transfers = AgcDriver::PerformanceTrace::TransferredBytes();
     Dispatch(device, read, written, output);
+    CheckResidentBytes(transfers, 0, "a stamped block that did not change");
     Require(AgcDriver::Graphics::MirrorCounters().blocksCopied == settled.blocksCopied, "resident heap mirror: a block stamped without a byte change was copied into its mirror again");
     CheckReads(output, "a stamped block that did not change", true);
     CheckStores(written, "a stamped block that did not change");

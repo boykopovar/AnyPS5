@@ -116,7 +116,7 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 ## CSV exports
 
 - `tools/performance_csv.py <baseline> <candidate>` exports a performance comparison as CSV. Empty metric cells mean the value was not reported. `--require-matching-context` rejects differences in recorded configuration and machine or title metadata. Verify scene and input separately. `--spreadsheet-safe` modifies formula-like text cells for spreadsheet import.
-- `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV. `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
+- `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV, with the MiB moved per present in total (`transfer_mib_per_present`) and by reason (`<reason>_mib_per_present`, empty for a line without `transfer_bytes`, as on Linux and macOS). `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
   Without this option, a file with no interval rows produces only the CSV header. Use `--require-complete` in scripts
   that need a usable capture. It requires an explicit `trace_dropped: false` in each interval.
   Use `--spreadsheet-safe` when importing the output into a spreadsheet. It changes formula-like worker and phase
