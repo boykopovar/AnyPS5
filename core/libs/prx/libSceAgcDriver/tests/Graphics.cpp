@@ -15709,7 +15709,7 @@ void pipelineLibraryPathFailureTests() {
     Require(mock.live == 0, "the library path failure tests leaked Vulkan objects");
 }
 
-void pipelineDeferredBuildTests() {
+void pipelineDeferredBuildTests(bool refuseBackground) {
     using namespace AgcDriver::Graphics;
     mock = MockVulkan{};
     auto context = mockContext();
@@ -15730,10 +15730,19 @@ void pipelineDeferredBuildTests() {
     const auto fragmentLayout = makeHandle<VkDescriptorSetLayout>();
     Require(DefersPipelineBuild(shaders), "APS5_ASYNC_PIPELINE_WORDS=1 did not defer a pipeline with SPIR-V");
     const auto created = mock.pipelineCreateCount;
+    const auto skipped = AgcDriver::PipelineCompileMemory().Skipped();
     std::uint64_t hash = 1;
     {
         const PipelineSetLayouts resources{mainLayout, fragmentLayout, true, *mainKey, fragmentKey};
         Require(ResidentPipelineOrDeferredBuild(context, State{}, VertexInputLayout{}, resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, &hash) == nullptr && hash == 0, "a cold deferred pipeline was returned before its build");
+    }
+    if (refuseBackground) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (AgcDriver::PipelineCompileMemory().Skipped() == skipped) {
+            Require(std::chrono::steady_clock::now() < deadline, "the deferred pipeline did not honor the compile reserve");
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        Require(mock.pipelineCreateCount == created, "Vulkan built the deferred pipeline despite the compile reserve");
     }
     const auto copiedVertex = *vertex;
     vertex.reset();
@@ -17275,8 +17284,9 @@ int main(int argc, char** argv) {
             std::cout << "a graphics pipeline is counted under its library path only once it is created\n";
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build") {
-            pipelineDeferredBuildTests();
+        if (argc == 2 && (std::string_view(argv[1]) == "--pipeline-deferred-build" ||
+                          std::string_view(argv[1]) == "--pipeline-deferred-build-reserve")) {
+            pipelineDeferredBuildTests(std::string_view(argv[1]) == "--pipeline-deferred-build-reserve");
             std::cout << "deferred pipeline builds skip cold draws and store the draw's pipeline\n";
             return 0;
         }

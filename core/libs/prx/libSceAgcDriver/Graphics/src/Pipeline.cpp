@@ -2175,8 +2175,14 @@ void runDeferredBuilds() {
         bool failed = false;
         const auto started = std::chrono::steady_clock::now();
         try {
-            const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
-            static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
+            std::uint64_t spirvBytes = 0;
+            for (const auto& program : job->programs) spirvBytes += program.spirv.size() * sizeof(std::uint32_t);
+            const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
+            failed = !admission.Admitted();
+            if (!failed) {
+                const PipelineSetLayouts layouts{job->mainLayout, job->fragmentLayout, job->split, job->mainKey, job->fragmentKey};
+                static_cast<void>(CachedPipeline(job->context, job->state, job->vertexInput, layouts, job->shaders, job->attachmentLayout));
+            }
         } catch (const std::exception& error) {
             failed = true;
             if (profileDeferredBuilds()) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] deferred build 0x%016llx failed: %s\n", static_cast<unsigned long long>(job->hash), error.what());
