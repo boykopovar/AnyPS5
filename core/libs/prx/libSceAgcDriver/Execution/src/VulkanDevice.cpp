@@ -3197,7 +3197,7 @@ void VulkanDevice::CancelPipelineWarm() {
 namespace {
 
 bool NeedsLivePipelineAddress(const ShaderRecompiler::RecompileResult& shader) {
-    return std::ranges::any_of(shader.specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id); });
+    return std::ranges::any_of(shader.specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsPipelineAddress(constant.id); });
 }
 
 }
@@ -3223,7 +3223,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
     }
     if (NeedsLivePipelineAddress(shader)) {
         counters.skipped.fetch_add(1, std::memory_order_relaxed);
-        report("skipped-atomic-lock-table", 0);
+        report("skipped-pipeline-address", 0);
         return Outcome::Skipped;
     }
     const bool dryRun = state->warm == CompileOnly::Warm::DryRun;
@@ -3279,7 +3279,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const Sha
     if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};
     if (NeedsLivePipelineAddress(shader)) {
         Graphics::RecordComputePipeline(shader, pushConstants);
-        return {Outcome::Journaled, "the atomic lock table address is provided by the live device"};
+        return {Outcome::Journaled, "an atomic lock table or shader sample counter address is provided by the live device"};
     }
     const auto start = std::chrono::steady_clock::now();
     const auto replay = warmComputePipeline(shader, pushConstants);
@@ -3315,7 +3315,10 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     for (std::size_t index = 0; index < masked.blends.size(); ++index) {
         if (!outputs.contains(static_cast<std::uint32_t>(index))) {
             masked.blends[index].colorWriteMask = 0;
-        } else if (masked.blends[index].colorWriteMask == 0) {
+        } else if (masked.blends[index].colorWriteMask == 0 &&
+                   std::ranges::none_of(masked.colors, [&](const auto& color) {
+                       return color.exportIndex == index && color.partialWriteMask != 0u;
+                   })) {
             return {Outcome::Refused, "the fragment stage writes an attachment whose original colour write mask was not recorded"};
         }
     }
@@ -3323,7 +3326,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     auto encoded = Graphics::EncodeGraphicsPipelineRecipe(recipe);
     if (std::ranges::any_of(shaders, [](const auto& shader) { return NeedsLivePipelineAddress(*shader.program); })) {
         Graphics::RecordGraphicsPipeline(recipe, shaders);
-        return {Outcome::Journaled, "a shader embeds a live device address", 0, std::move(encoded)};
+        return {Outcome::Journaled, "an atomic lock table or shader sample counter address is provided by the live device", 0, std::move(encoded)};
     }
     const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
     const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
