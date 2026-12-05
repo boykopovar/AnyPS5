@@ -427,7 +427,7 @@ public:
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
     void AllowAddressStores() { addressStores = true; }
-    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages);
+    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::vector<std::pair<std::uint64_t, std::uint64_t>> coarse = {});
     struct StoreSpan {
         std::uint64_t begin = 0;
         std::uint64_t end = 0;
@@ -692,6 +692,7 @@ private:
     bool addressStores = false;
     std::size_t declaredWrites = 0;
     std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> coarseStoredPages;
     std::vector<StorePage> storePageEntries;
     GuestAllocations::Lease lease;
     // The cached address space this build maps through (its lease pins the ranges); `regions` then
