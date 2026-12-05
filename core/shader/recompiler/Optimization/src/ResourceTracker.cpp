@@ -841,8 +841,8 @@ private:
         return true;
     }
 
-    bool SameFirstLaneOffset(const FirstLaneOffset& left, const FirstLaneOffset& right) const {
-        return left.shift == right.shift && EquivalentValue(m_program.Resources(), left.mask, right.mask) && EquivalentValue(m_program.Resources(), left.lane, right.lane);
+    bool SameFirstLaneOffset(const FirstLaneOffset& left, const FirstLaneOffset& right, RuntimeReadComparison reads = RuntimeReadComparison::ByOperands) const {
+        return left.shift == right.shift && EquivalentValue(m_program.Resources(), left.mask, right.mask, reads) && EquivalentValue(m_program.Resources(), left.lane, right.lane, reads);
     }
 
     bool TryMakeTableColumn(IrValue& handle, bool sampler, bool r128, TableColumnPlan& plan, bool buffer = false) {
@@ -1116,7 +1116,16 @@ private:
             const MemoryInfo* rightMemory = LeafMemory(*right);
             constexpr auto sameRead = RuntimeReadComparison::SameInstruction;
             if (leftMemory == nullptr || rightMemory == nullptr || !EquivalentValue(m_program.Resources(), left->Argument(0), right->Argument(0), sameRead)) return false;
-            return EquivalentValue(m_program.Resources(), leftBase, rightBase, sameRead) && static_cast<std::uint64_t>(rightMemory->offset) + rightAddend == static_cast<std::uint64_t>(leftMemory->offset) + leftAddend + dword * sizeof(std::uint32_t);
+            if (!EquivalentValue(m_program.Resources(), leftBase, rightBase, sameRead)) {
+                FirstLaneOffset leftLane;
+                FirstLaneOffset rightLane;
+                if (!ParseFirstLaneOffset(left->Argument(1)->Resolve(), nullptr, leftLane, phiSearchDepth) ||
+                    !ParseFirstLaneOffset(right->Argument(1)->Resolve(), nullptr, rightLane, phiSearchDepth) ||
+                    !SameFirstLaneOffset(leftLane, rightLane, sameRead)) return false;
+                leftAddend = leftLane.addend;
+                rightAddend = rightLane.addend;
+            }
+            return static_cast<std::uint64_t>(rightMemory->offset) + rightAddend == static_cast<std::uint64_t>(leftMemory->offset) + leftAddend + dword * sizeof(std::uint32_t);
         }
         if (std::ranges::find(visited, std::pair<const IrValue*, const IrValue*>{left, right}) != visited.end()) return true;
         visited.emplace_back(left, right);
