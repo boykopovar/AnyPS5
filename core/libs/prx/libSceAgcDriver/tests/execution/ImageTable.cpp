@@ -3385,14 +3385,20 @@ PixelDraw DrawPixelTable(AgcDriver::VulkanDevice& device, std::span<const std::u
     return result;
 }
 
+bool FragmentHeap(const ShaderRecompiler::SpirvTarget& target) {
+    constexpr std::uint32_t ballot = 64u;
+    return target.bindlessImages && target.bindlessFragmentSubgroups && target.subgroupSize >= 4u &&
+           std::ranges::find(target.supportedCapabilities, SpirvGroupNonUniformQuad) != target.supportedCapabilities.end() &&
+           std::ranges::find(target.supportedCapabilities, ballot) != target.supportedCapabilities.end();
+}
+
 void RequirePixelHeap(const PixelDraw& drawn, const std::string& what, AgcDriver::VulkanDevice& device) {
-    const auto capabilities = device.Target().supportedCapabilities;
-    const bool quad = std::find(capabilities.begin(), capabilities.end(), SpirvGroupNonUniformQuad) != capabilities.end();
-    Require((drawn.quadBroadcasts != 0u) == (BindlessHeap() && quad), what + ": the implicit-LOD heap sample has " + std::to_string(drawn.quadBroadcasts) + " quad broadcasts");
+    const bool heap = FragmentHeap(device.Target());
+    Require((drawn.quadBroadcasts != 0u) == heap, what + ": the implicit-LOD heap sample has " + std::to_string(drawn.quadBroadcasts) + " quad broadcasts");
     Require(drawn.quadBroadcasts == 0u || (drawn.quadBroadcasts >= 8u && drawn.quadBroadcasts % 4u == 0u), what + ": the quad fallback broadcasts " + std::to_string(drawn.quadBroadcasts) + " values, not the mode and the image slot (and the sampler slot) of the chosen lane from each of the 4 lanes");
-    Require(drawn.pixelHeap == BindlessHeap(), what + ": the pixel shader was " + (drawn.pixelHeap ? "" : "not ") + "lowered to the descriptor heap");
+    Require(drawn.pixelHeap == heap, what + ": the pixel shader was " + (drawn.pixelHeap ? "" : "not ") + "lowered to the descriptor heap");
     Require(!drawn.vertexHeap, what + ": the table-free vertex shader was lowered to the descriptor heap");
-    Require(!BindlessHeap() || !drawn.pixelTableBinding, what + ": the heap-served pixel table kept its image table binding");
+    Require(!heap || !drawn.pixelTableBinding, what + ": the heap-served pixel table kept its image table binding");
 }
 
 std::array<std::uint32_t, 4> PixelAt(std::uint32_t x, std::uint32_t y) {
@@ -3690,6 +3696,7 @@ void RunBindlessTableSamplerTests(AgcDriver::VulkanDevice& device) {
     Keys[6] = 1u;
     Keys[7] = 0u;
     const auto paired = Run(device, pairCode, 4, Lanes, 64);
+    Require(paired.bindlessHeap == BindlessHeap(), "independent sampler pairs used the wrong image lowering");
     Require(!Faulted(paired), "bindless table sampler: correlated and independent pairs faulted:\n" + paired.log);
     for (std::uint32_t x = 0; x + 1u < Width; ++x) {
         const auto p00 = std::bit_cast<float>(paired.words[x * 4u]);
@@ -3827,7 +3834,8 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-address") == 0) {
             RunRuntimeAddressTests(*device);
-            RunPixelRuntimeAddressTests(*device);
+            if (FragmentHeap(device->Target())) RunPixelRuntimeAddressTests(*device);
+            else std::cout << "runtime image address pixel coverage needs fragment ballot and quad support\n";
             return 0;
         }
         RunTests(*device);
