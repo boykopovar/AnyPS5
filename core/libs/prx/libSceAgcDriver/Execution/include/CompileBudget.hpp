@@ -114,10 +114,9 @@ public:
                     const auto available = memory.headroom();
                     const auto job = memory.jobHeadroom ? memory.jobHeadroom() : std::nullopt;
                     const auto unlimited = std::numeric_limits<std::uint64_t>::max();
-                    const bool reserveVerified = available ? *available >= memory.reserve : memory.reserve == 0;
-                    const auto host = available ? *available - std::min(*available, memory.reserve) : (reserveVerified ? unlimited : 0);
+                    const auto host = available ? *available - std::min(*available, memory.reserve) : unlimited;
                     const auto usable = std::min(host, job.value_or(unlimited));
-                    if (reserveVerified && bytes + memory.backgroundBytes + memory.foregroundBytes <= usable) break;
+                    if ((!available || *available >= memory.reserve) && bytes + memory.backgroundBytes + memory.foregroundBytes <= usable) break;
                     if (memory.background == 0 && memory.foreground == 0) {
                         if (++memory.skipped <= ReportedSkips) std::fprintf(stderr, "[pipeline-compile] background compile skipped: it needs about %llu MiB of host memory and %llu MiB are usable after reserve and job limits\n", static_cast<unsigned long long>(bytes >> 20u), static_cast<unsigned long long>(usable >> 20u));
                         return;
