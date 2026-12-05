@@ -442,6 +442,7 @@ void RunAliases(std::string_view mode) {
     }
     GuestArena::GuestArenaReset_nid_postfix(memory, 5 * Bytes);
     GuestArena::GuestArenaRelease_nid_postfix(memory, 5 * Bytes);
+    GuestArena::GuestArenaForgetSection_nid_postfix(section);
     CloseHandle(section);
     std::printf("%s", GuestMemory::DigestMemoReport().c_str());
 }
