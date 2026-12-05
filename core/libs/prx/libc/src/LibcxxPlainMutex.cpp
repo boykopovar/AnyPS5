@@ -1,14 +1,25 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/LibcxxPlainMutexForwards.hpp"
 
 #include <atomic>
+#include <cerrno>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
 #include <system_error>
 
 namespace {
+
+class PreservedErrno {
+public:
+    PreservedErrno() : value(errno) {}
+    ~PreservedErrno() { errno = value; }
+
+private:
+    int value;
+};
 
 using DestroyFn = int (APS5_VABI*)(PthreadMutex*);
 using LockFn = int (APS5_VABI*)(PthreadMutex*);
@@ -30,8 +41,11 @@ Fn RequireForward(const std::atomic<Fn>& slot, const char* function) {
 }
 
 PthreadMutex* CheckedMutex(PthreadMutex* self, const char* function) {
-    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0 ||
-        !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
+    if (reinterpret_cast<std::uintptr_t>(self) % alignof(PthreadMutex) != 0)
+        throw std::invalid_argument(std::string(function) + ": invalid mutex address");
+    PreservedErrno savedErrno;
+    const GuestArena::HostWrite write(self, sizeof(PthreadMutex));
+    if (!write.Open() || !GuestWritable_nid_no_patch(self, sizeof(PthreadMutex)))
         throw std::invalid_argument(std::string(function) + ": invalid mutex address");
     return self;
 }
