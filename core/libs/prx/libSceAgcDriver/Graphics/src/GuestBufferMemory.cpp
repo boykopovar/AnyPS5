@@ -482,7 +482,7 @@ struct HostImports {
 };
 
 HostImports& Imports() {
-    static HostImports imports;
+    static auto& imports = *new HostImports;
     return imports;
 }
 
@@ -2181,9 +2181,7 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
     if (context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) {
         const auto now = std::chrono::steady_clock::now();
         if (state.reportedDevice != context.physical || now - state.reportedAt >= std::chrono::seconds(1)) {
-            VkPhysicalDeviceMemoryBudgetPropertiesEXT report{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-            VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &report};
-            context.memoryProperties2(context.physical, &properties);
+            const auto report = context.ReportedBudget();
             state.reportedBudget = HostImportBudgetFor(context.memory, &report, std::numeric_limits<std::uint64_t>::max(), importedTotal(state));
             const auto heap = hostHeapIndex(context.memory);
             state.reportedHeap = heap.value_or(0);
@@ -2689,6 +2687,8 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #else
     constexpr bool dmaBufOnly = false;
 #endif
+    static constexpr const char* readTrapped = "read-trapped pages";
+    if (!dmaBufOnly) step = readTrapped;
     if (!dmaBufOnly) GuestMemory::ImportWatched(base, bytes, [&] {
         step = watchedDmaBuf == watchedHostPointer ? createImport(context, entry, result, state.dmaBufImportsCoherent) : createHostPointerImport(context, entry, result);
 #ifdef _WIN32
@@ -2700,6 +2700,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #endif
         return step == nullptr;
     }, watchedHostPointer);
+    if (step == readTrapped) return nullptr;
 #ifndef _WIN32
     if (dmaBufOnly) {
         const bool hostFallback = GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
@@ -3407,7 +3408,7 @@ std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const Upload
         const auto found = copies.entries.find(key);
         if (found == copies.entries.end() || !found->second.sparseSpans || found->second.pieces != pieces) return nullptr;
         spans = *found->second.sparseSpans;
-        exclusive = found->second.buffer.use_count() == 1;
+        exclusive = (std::get<2>(key) & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) == 0 && found->second.buffer.use_count() == 1;
         buffer = found->second.buffer;
         if (exclusive) {
             copies.bytes -= std::get<1>(key);
@@ -6566,6 +6567,10 @@ bool GuestBufferMemory::RetakeSpace() {
     }
     spaces.hits.fetch_add(1, std::memory_order_relaxed);
     space = std::move(current);
+    if (!space->base.empty()) {
+        const auto begin = space->base.front().begin;
+        StorageTexture::PublishShadowsOnly(begin, static_cast<std::size_t>(space->base.back().end - begin), PublishScope::Whole, "address-based heaps");
+    }
     std::vector<RefreshBlock> blocks;
     const auto epoch = GuestMemory::CollectEpoch();
     const auto proof = GuestMemory::ProofSerial();
@@ -6873,8 +6878,7 @@ bool deviceLocalHasRoom(const Context& context, std::size_t bytes) {
     if (const auto last = checkedMs.load(std::memory_order_relaxed); last == std::numeric_limits<std::int64_t>::min() || nowMs - last >= 250 || checkedDevice.load(std::memory_order_relaxed) != context.device) {
         checkedDevice.store(context.device, std::memory_order_relaxed);
         VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        if (context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) context.memoryProperties2(context.physical, &properties);
+        if (context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) reported = context.ReportedBudget();
         std::optional<std::uint32_t> deviceHeap;
         for (std::uint32_t index = 0; index < context.memory.memoryTypeCount && !deviceHeap; ++index) {
             if ((context.memory.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) deviceHeap = context.memory.memoryTypes[index].heapIndex;
@@ -6887,7 +6891,7 @@ bool deviceLocalHasRoom(const Context& context, std::size_t bytes) {
             const auto budget = reported.heapBudget[heap];
             const auto usage = reported.heapUsage[heap];
             room.store(budget == 0 ? std::numeric_limits<std::uint64_t>::max() : usage + budget / 8u < budget ? budget - budget / 8u - usage : 0u, std::memory_order_relaxed);
-            liveShadowLimit.store(shadowBytesLimit(budget != 0 ? budget : context.memory.memoryHeaps[heap].size), std::memory_order_relaxed);
+            liveShadowLimit.store(shadowBytesLimit(budget != 0 ? budget : context.BudgetMemory().memoryHeaps[heap].size), std::memory_order_relaxed);
         }
         checkedMs.store(nowMs, std::memory_order_relaxed);
     }
@@ -7624,8 +7628,10 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         forgetUploaded(context, region.begin, static_cast<std::size_t>(allocated), usage);
     }
     static const bool compareSparse = std::getenv("APS5_COMPARE_SPARSE_UPLOADS") != nullptr;
+    const bool fullyBacked = region.backed.size() == 1 && region.backed.front().first == region.begin && region.backed.front().second == region.begin + allocated;
     std::shared_ptr<UploadCopies::Spans> sparseSpans;
-    if (compareSparse && cacheable && !addressable && region.sparse && !region.backed.empty() && !uploadGeneration && allocated <= uploadCacheBudget()) {
+    if (compareSparse && cacheable && region.sparse && !region.backed.empty() && !uploadGeneration && allocated <= uploadCacheBudget() &&
+        (!addressable || (!fullyBacked && !addressWritable(region) && !WritesOverlap(region.begin, static_cast<std::size_t>(bytes))))) {
         sparseSpans = std::make_shared<UploadCopies::Spans>();
         if (auto cached = refreshSparseUpload(context, {region.begin, allocated, usage}, region.backed, *sparseSpans)) {
             region.buffer = std::move(cached);

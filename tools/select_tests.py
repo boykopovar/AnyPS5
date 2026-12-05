@@ -51,12 +51,16 @@ class Build:
         self.ctest = ctest_program(cache)
         self.encoding = "utf-8"
         if sys.platform == "win32":
-            codepage = self.run("-t", "wincodepage").strip()
+            try:
+                codepage = self.run("-t", "wincodepage", errors="replace").strip()
+            except subprocess.CalledProcessError as error:
+                detail = (error.stderr or "").strip() or error
+                raise ValueError(f"{self.program} -t wincodepage failed; select_tests needs a build directory generated for Ninja 1.11 or newer: {detail}") from error
             self.encoding = {"Build file encoding: UTF-8": "utf-8", "Build file encoding: ANSI": "mbcs"}[codepage]
 
-    def run(self, *args):
+    def run(self, *args, errors="strict"):
         return subprocess.run([self.program, "-C", self.path, *args], capture_output=True, text=True,
-                              encoding=self.encoding, check=True).stdout
+                              encoding=self.encoding, errors=errors, check=True).stdout
 
     def absolute(self, path):
         absolute = os.path.normpath(path if os.path.isabs(path) else os.path.join(self.path, path))
@@ -471,9 +475,13 @@ def main(argv=None):
         try:
             selection = read_test_selection(selected)
         except FileNotFoundError:
-            return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
+            selection = None
         except (OSError, ValueError, RecursionError) as error:
             parser.error(f"{selected}: {error}. Run select again to regenerate the test selection")
+        if not shutil.which(command[0]):
+            parser.error(f"ctest not found: {command[0]}")
+        if selection is None:
+            return subprocess.run([*command, "--no-tests=error", *args.arguments]).returncode
         indices = CTEST_INDEX_PREFIX + ",".join(selection)
         if selection:
             command.append("--no-tests=error")
