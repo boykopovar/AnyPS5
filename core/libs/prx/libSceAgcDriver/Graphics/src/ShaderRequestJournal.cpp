@@ -7,6 +7,7 @@
 #include <atomic>
 #include <bit>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cstddef>
 #include <cstdint>
@@ -198,6 +199,15 @@ std::uint64_t configured(const char* name, std::uint64_t fallback, std::uint64_t
     return value;
 }
 
+using LockClock = std::chrono::steady_clock;
+using LockDeadline = std::atomic<LockClock::time_point>;
+
+bool waitForLockRetry(const LockDeadline* deadline) {
+    if (LockClock::now() >= deadline->load(std::memory_order_acquire)) return false;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    return LockClock::now() < deadline->load(std::memory_order_acquire);
+}
+
 class FileLock {
 public:
     enum class Mode {
@@ -205,32 +215,30 @@ public:
         SharedExisting,
     };
 
-    explicit FileLock(const std::filesystem::path& path, Mode mode = Mode::ExclusiveCreate) {
+    explicit FileLock(const std::filesystem::path& path, Mode mode = Mode::ExclusiveCreate, const LockDeadline* deadline = nullptr) {
 #ifdef _WIN32
         const DWORD access = mode == Mode::ExclusiveCreate ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ;
         const DWORD creation = mode == Mode::ExclusiveCreate ? OPEN_ALWAYS : OPEN_EXISTING;
-        const DWORD lockFlags = mode == Mode::ExclusiveCreate ? LOCKFILE_EXCLUSIVE_LOCK : 0u;
+        const DWORD lockFlags = (mode == Mode::ExclusiveCreate ? LOCKFILE_EXCLUSIVE_LOCK : 0u) |
+                                (deadline != nullptr ? LOCKFILE_FAIL_IMMEDIATELY : 0u);
         handle = CreateFileW(path.c_str(), access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, creation, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (handle == INVALID_HANDLE_VALUE) return;
         OVERLAPPED overlapped{};
-        if (!LockFileEx(handle, lockFlags, 0, 1, 0, &overlapped)) {
-            CloseHandle(handle);
-            handle = INVALID_HANDLE_VALUE;
-        }
+        do {
+            if (LockFileEx(handle, lockFlags, 0, 1, 0, &overlapped)) return;
+        } while (deadline != nullptr && GetLastError() == ERROR_LOCK_VIOLATION && waitForLockRetry(deadline));
+        CloseHandle(handle);
+        handle = INVALID_HANDLE_VALUE;
 #else
-        if (mode == Mode::ExclusiveCreate) {
-            descriptor = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-            if (descriptor >= 0 && ::flock(descriptor, LOCK_EX) != 0) {
-                ::close(descriptor);
-                descriptor = -1;
-            }
-        } else {
-            descriptor = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
-            if (descriptor >= 0 && ::flock(descriptor, LOCK_SH) != 0) {
-                ::close(descriptor);
-                descriptor = -1;
-            }
-        }
+        const int flags = mode == Mode::ExclusiveCreate ? O_RDWR | O_CREAT : O_RDONLY;
+        descriptor = ::open(path.c_str(), flags | O_CLOEXEC, 0644);
+        if (descriptor < 0) return;
+        const int operation = (mode == Mode::ExclusiveCreate ? LOCK_EX : LOCK_SH) | (deadline != nullptr ? LOCK_NB : 0);
+        do {
+            if (::flock(descriptor, operation) == 0) return;
+        } while (deadline != nullptr && errno == EWOULDBLOCK && waitForLockRetry(deadline));
+        ::close(descriptor);
+        descriptor = -1;
 #endif
     }
 
@@ -1084,16 +1092,43 @@ bool indexFile(const std::filesystem::path& path, IndexScan& out) {
     return scanIndexRange(file, start, fileSize, out);
 }
 
-bool validTail(const std::filesystem::path& path, std::uint64_t from, std::uint64_t size, std::uint64_t& tailOut, std::set<Hash128>& discoveredCodes, std::set<Hash128>& discoveredRequests) {
-    tailOut = from;
-    if (size <= from) return true;
-    std::ifstream file(path, std::ios::binary);
-    if (!file) return false;
-    IndexScan scan;
-    if (!scanIndexRange(file, from, size, scan)) return false;
-    discoveredCodes.merge(scan.codes);
-    discoveredRequests.merge(scan.requests);
-    tailOut = scan.validBytes;
+struct JournalFileState {
+    bool exists = false;
+    std::uint64_t volume = 0;
+    std::uint64_t file = 0;
+    std::uint64_t bytes = 0;
+    std::array<std::int64_t, 4> timestamps{};
+
+    bool operator==(const JournalFileState&) const = default;
+};
+
+bool readFileState(const std::filesystem::path& path, JournalFileState& state) {
+    state = {};
+#ifdef _WIN32
+    const HANDLE handle = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                      nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (handle == INVALID_HANDLE_VALUE) {
+        const auto error = GetLastError();
+        return error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND;
+    }
+    BY_HANDLE_FILE_INFORMATION info{};
+    FILE_BASIC_INFO times{};
+    const bool success = GetFileInformationByHandle(handle, &info) &&
+                         GetFileInformationByHandleEx(handle, FileBasicInfo, &times, sizeof(times));
+    CloseHandle(handle);
+    if (!success || (info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+    state = {true, info.dwVolumeSerialNumber,
+             (std::uint64_t{info.nFileIndexHigh} << 32u) | info.nFileIndexLow,
+             (std::uint64_t{info.nFileSizeHigh} << 32u) | info.nFileSizeLow,
+             {times.LastWriteTime.QuadPart, times.ChangeTime.QuadPart}};
+#else
+    struct stat info{};
+    if (::stat(path.c_str(), &info) != 0) return errno == ENOENT;
+    if (!S_ISREG(info.st_mode)) return false;
+    state = {true, static_cast<std::uint64_t>(info.st_dev), static_cast<std::uint64_t>(info.st_ino),
+             static_cast<std::uint64_t>(info.st_size),
+             {info.st_mtim.tv_sec, info.st_mtim.tv_nsec, info.st_ctim.tv_sec, info.st_ctim.tv_nsec}};
+#endif
     return true;
 }
 
@@ -1105,251 +1140,111 @@ struct JournalStore {
         lockPath += ".lock";
     }
 
-    bool indexLocked() {
-        IndexScan scan;
-        if (!indexFile(path, scan)) return false;
-        std::lock_guard lock(mutex);
-        indexed = true;
-        headerValid = scan.headerValid;
-        validBytes = scan.validBytes;
-        writtenCodes = std::move(scan.codes);
-        writtenRequests = std::move(scan.requests);
-        indexEpoch.fetch_add(1u, std::memory_order_release);
-        return true;
-    }
-
-    bool ensureIndexed() {
-        {
-            std::lock_guard lock(mutex);
-            if (indexed) return true;
-        }
-        std::error_code error;
-        if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), error);
-        FileLock fileLock(lockPath);
-        if (!fileLock.Held()) return false;
-        {
-            std::lock_guard lock(mutex);
-            if (indexed) return true;
-        }
-        return indexLocked();
-    }
-
-    std::uint64_t snapshotIndex(std::set<Hash128>& codesOut, std::set<Hash128>& requestsOut) {
-        std::lock_guard lock(mutex);
-        codesOut = writtenCodes;
-        requestsOut = writtenRequests;
-        return indexEpoch.load(std::memory_order_relaxed);
-    }
-
     enum class AppendResult {
         Written,
         Duplicate,
         CapStopped,
         Failed,
+        ShutdownExpired,
     };
 
-    AppendResult appendPrepared(const PreparedRecord& prepared, std::span<const std::uint32_t> code) {
-        if (!ensureIndexed()) {
+    AppendResult appendPrepared(const PreparedRecord& prepared, std::span<const std::uint32_t> code,
+                                const LockDeadline* deadline = nullptr) {
+        const auto fail = [&] {
             writeFailures.fetch_add(1, std::memory_order_relaxed);
             return AppendResult::Failed;
+        };
+        std::error_code error;
+        if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), error);
+        FileLock fileLock(lockPath, FileLock::Mode::ExclusiveCreate, deadline);
+        if (!fileLock.Held()) {
+            if (deadline != nullptr && LockClock::now() >= deadline->load(std::memory_order_acquire)) {
+                return AppendResult::ShutdownExpired;
+            }
+            if (!lockFailureReported.exchange(true, std::memory_order_relaxed)) {
+                std::fprintf(stderr, "[shader-request-journal] cannot lock %s; requests are not recorded while it cannot be locked\n", lockPath.string().c_str());
+            }
+            return fail();
         }
-        for (unsigned attempt = 0; attempt < 3u; ++attempt) {
-            bool needCode = false;
-            {
-                std::lock_guard lock(mutex);
-                if (capReached.load(std::memory_order_relaxed)) {
-                    capStopped.fetch_add(1, std::memory_order_relaxed);
-                    return AppendResult::CapStopped;
-                }
-                if (writtenRequests.contains(prepared.requestId)) {
-                    duplicateRequests.fetch_add(1, std::memory_order_relaxed);
-                    return AppendResult::Duplicate;
-                }
-                needCode = !writtenCodes.contains(prepared.codeId);
-            }
 
-            std::vector<std::byte> codePayload;
-            if (needCode) {
-                if (code.empty()) {
-                    writeFailures.fetch_add(1, std::memory_order_relaxed);
-                    return AppendResult::Failed;
-                }
-                codePayload = encodeCodeRecordPayload(prepared.codeId, code);
-            }
-
-            std::error_code error;
-            if (path.has_parent_path()) std::filesystem::create_directories(path.parent_path(), error);
-            FileLock fileLock(lockPath);
-            if (!fileLock.Held()) {
-                if (!lockFailureReported.exchange(true, std::memory_order_relaxed)) {
-                    std::fprintf(stderr, "[shader-request-journal] cannot lock %s; requests are not recorded while it cannot be locked\n", lockPath.string().c_str());
-                }
-                writeFailures.fetch_add(1, std::memory_order_relaxed);
-                return AppendResult::Failed;
-            }
-
-            bool fresh = false;
-            bool retry = false;
-            bool reencode = false;
-            bool failed = false;
-            bool alreadyPresent = false;
-            {
-                std::lock_guard lock(mutex);
-                if (writtenRequests.contains(prepared.requestId)) {
-                    alreadyPresent = true;
-                } else {
-                    fresh = !headerValid;
-                    const bool exists = std::filesystem::exists(path, error);
-                    if (error) {
-                        failed = true;
-                    } else if (fresh) {
-                        if (exists) {
-                            const auto size = std::filesystem::file_size(path, error);
-                            if (error) {
-                                failed = true;
-                            } else if (size >= sizeof(FileHeader)) {
-                                std::ifstream existing(path, std::ios::binary);
-                                FileHeader existingHeader{};
-                                if (!existing || !existing.read(reinterpret_cast<char*>(&existingHeader), sizeof(existingHeader)) ||
-                                    existing.gcount() != sizeof(existingHeader)) {
-                                    failed = true;
-                                } else if (validFileHeader(existingHeader)) {
-                                    retry = true;
-                                    fresh = false;
-                                }
-                            }
-                        }
-                        if (fresh && !failed) {
-                            validBytes = 0u;
-                            if (!writtenCodes.empty() || !writtenRequests.empty()) {
-                                writtenCodes.clear();
-                                writtenRequests.clear();
-                                indexEpoch.fetch_add(1u, std::memory_order_release);
-                            }
-                        }
-                    } else if (!exists) {
-                        retry = true;
-                    } else {
-                        const auto size = std::filesystem::file_size(path, error);
-                        if (error) {
-                            failed = true;
-                        } else if (size < validBytes) {
-                            retry = true;
-                        } else if (size > validBytes) {
-                            std::set<Hash128> extraCodes;
-                            std::set<Hash128> extraRequests;
-                            std::uint64_t tail = validBytes;
-                            if (!validTail(path, validBytes, size, tail, extraCodes, extraRequests)) {
-                                failed = true;
-                            } else {
-                                if (tail < size) {
-                                    if (failResizeForTest.load(std::memory_order_acquire)) {
-                                        failed = true;
-                                    } else {
-                                        std::error_code resizeError;
-                                        std::filesystem::resize_file(path, tail, resizeError);
-                                        if (resizeError) failed = true;
-                                    }
-                                }
-                                if (!failed) {
-                                    writtenCodes.merge(extraCodes);
-                                    writtenRequests.merge(extraRequests);
-                                    validBytes = tail;
-                                    if (writtenRequests.contains(prepared.requestId)) alreadyPresent = true;
-                                    if (needCode && writtenCodes.contains(prepared.codeId)) {
-                                        needCode = false;
-                                        codePayload.clear();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if (!failed && !retry && !alreadyPresent && !needCode && !writtenCodes.contains(prepared.codeId)) {
-                        reencode = true;
-                    }
-                }
-            }
-            if (failed) {
-                writeFailures.fetch_add(1, std::memory_order_relaxed);
-                return AppendResult::Failed;
-            }
-            if (alreadyPresent) {
-                duplicateRequests.fetch_add(1, std::memory_order_relaxed);
-                return AppendResult::Duplicate;
-            }
-            if (retry) {
-                if (!indexLocked()) {
-                    writeFailures.fetch_add(1, std::memory_order_relaxed);
-                    return AppendResult::Failed;
-                }
-                continue;
-            }
-            if (reencode) {
-                continue;
-            }
-
-            const std::uint64_t batchSize = (needCode ? recordBytes(codePayload.size()) : 0u) + recordBytes(prepared.requestPayload.size());
-            std::uint64_t baseBytes = 0u;
-            {
-                std::lock_guard lock(mutex);
-                baseBytes = fresh ? padded(sizeof(FileHeader)) : validBytes;
-                if (batchSize > maxBytes || baseBytes > maxBytes - batchSize) {
-                    capReached.store(true, std::memory_order_relaxed);
-                    capStopped.fetch_add(1, std::memory_order_relaxed);
-                    if (!capReported.exchange(true, std::memory_order_relaxed)) {
-                        std::fprintf(stderr, "[shader-request-journal] %s reached APS5_SHADER_REQUEST_JOURNAL_MAX_MIB; further requests are not recorded\n", path.string().c_str());
-                    }
-                    return AppendResult::CapStopped;
-                }
-            }
-
-            std::vector<std::byte> batch;
-            batch.reserve(static_cast<std::size_t>(batchSize));
-            const auto appendRecord = [&](std::uint32_t kind, std::span<const std::byte> payload) {
-                const RecordHeader header{kind, 0u, payload.size(), ShaderRecompiler::HashBytes(payload)};
-                Writer writer(batch);
-                writer.Raw(header);
-                batch.insert(batch.end(), payload.begin(), payload.end());
-                batch.resize(static_cast<std::size_t>(padded(batch.size())));
-            };
-            if (needCode) appendRecord(CodeRecordKind, codePayload);
-            appendRecord(RequestRecordKind, prepared.requestPayload);
-
-            std::vector<std::byte> prefix;
-            if (fresh) {
-                const FileHeader header{FileMagic, FileFormat, 0u, 0u, {0u, 0u}};
-                Writer writer(prefix);
-                writer.Raw(header);
-                prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
-            }
-
-            std::ofstream file(path, fresh ? std::ios::binary | std::ios::trunc : std::ios::binary | std::ios::app);
-            if (!file) {
-                writeFailures.fetch_add(1, std::memory_order_relaxed);
-                return AppendResult::Failed;
-            }
-            if (!prefix.empty()) file.write(reinterpret_cast<const char*>(prefix.data()), static_cast<std::streamsize>(prefix.size()));
-            file.write(reinterpret_cast<const char*>(batch.data()), static_cast<std::streamsize>(batch.size()));
-            file.flush();
-            if (file.fail()) {
-                writeFailures.fetch_add(1, std::memory_order_relaxed);
-                return AppendResult::Failed;
-            }
-
-            {
-                std::lock_guard lock(mutex);
-                headerValid = true;
-                validBytes = baseBytes + batch.size();
-                if (needCode) writtenCodes.insert(prepared.codeId);
-                writtenRequests.insert(prepared.requestId);
-            }
-            if (needCode) recordedCodes.fetch_add(1, std::memory_order_relaxed);
-            recordedRequests.fetch_add(1, std::memory_order_relaxed);
-            writtenBytes.fetch_add(prefix.size() + batch.size(), std::memory_order_relaxed);
-            return AppendResult::Written;
+        std::lock_guard lock(mutex);
+        if (capReached.load(std::memory_order_relaxed)) {
+            capStopped.fetch_add(1, std::memory_order_relaxed);
+            return AppendResult::CapStopped;
         }
-        writeFailures.fetch_add(1, std::memory_order_relaxed);
-        return AppendResult::Failed;
+        JournalFileState current;
+        if (!readFileState(path, current)) return fail();
+        if (indexedFile != current) {
+            IndexScan scan;
+            if (current.exists && !indexFile(path, scan)) return fail();
+            indexedFile = current;
+            headerValid = scan.headerValid;
+            validBytes = scan.validBytes;
+            writtenCodes = std::move(scan.codes);
+            writtenRequests = std::move(scan.requests);
+        }
+        if (writtenRequests.contains(prepared.requestId)) {
+            duplicateRequests.fetch_add(1, std::memory_order_relaxed);
+            return AppendResult::Duplicate;
+        }
+        const bool needCode = !writtenCodes.contains(prepared.codeId);
+        if (needCode && code.empty()) return fail();
+        const auto codePayload = needCode ? encodeCodeRecordPayload(prepared.codeId, code) : std::vector<std::byte>{};
+        const auto batchSize = (needCode ? recordBytes(codePayload.size()) : 0u) + recordBytes(prepared.requestPayload.size());
+        const bool fresh = !headerValid;
+        const auto baseBytes = fresh ? padded(sizeof(FileHeader)) : validBytes;
+        if (batchSize > maxBytes || baseBytes > maxBytes - batchSize) {
+            capReached.store(true, std::memory_order_relaxed);
+            capStopped.fetch_add(1, std::memory_order_relaxed);
+            std::fprintf(stderr, "[shader-request-journal] %s reached APS5_SHADER_REQUEST_JOURNAL_MAX_MIB; further requests are not recorded\n", path.string().c_str());
+            return AppendResult::CapStopped;
+        }
+        if (!fresh && current.bytes > validBytes) {
+            if (failResizeForTest.load(std::memory_order_acquire)) return fail();
+            std::filesystem::resize_file(path, validBytes, error);
+            if (error) return fail();
+        }
+
+        std::vector<std::byte> batch;
+        batch.reserve(static_cast<std::size_t>(batchSize));
+        const auto appendRecord = [&](std::uint32_t kind, std::span<const std::byte> payload) {
+            const RecordHeader header{kind, 0u, payload.size(), ShaderRecompiler::HashBytes(payload)};
+            Writer writer(batch);
+            writer.Raw(header);
+            batch.insert(batch.end(), payload.begin(), payload.end());
+            batch.resize(static_cast<std::size_t>(padded(batch.size())));
+        };
+        if (needCode) appendRecord(CodeRecordKind, codePayload);
+        appendRecord(RequestRecordKind, prepared.requestPayload);
+
+        std::vector<std::byte> prefix;
+        if (fresh) {
+            const FileHeader header{FileMagic, FileFormat, 0u, 0u, {0u, 0u}};
+            Writer writer(prefix);
+            writer.Raw(header);
+            prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
+        }
+
+        indexedFile.reset();
+        std::ofstream file(path, fresh ? std::ios::binary | std::ios::trunc : std::ios::binary | std::ios::app);
+        if (!file) return fail();
+        if (!prefix.empty()) file.write(reinterpret_cast<const char*>(prefix.data()), static_cast<std::streamsize>(prefix.size()));
+        file.write(reinterpret_cast<const char*>(batch.data()), static_cast<std::streamsize>(batch.size()));
+        file.close();
+        if (file.fail()) return fail();
+
+        JournalFileState saved;
+        if (readFileState(path, saved) && saved.exists && saved.bytes == baseBytes + batch.size()) {
+            headerValid = true;
+            validBytes = saved.bytes;
+            if (needCode) writtenCodes.insert(prepared.codeId);
+            writtenRequests.insert(prepared.requestId);
+            indexedFile = saved;
+        }
+        if (needCode) recordedCodes.fetch_add(1, std::memory_order_relaxed);
+        recordedRequests.fetch_add(1, std::memory_order_relaxed);
+        writtenBytes.fetch_add(prefix.size() + batch.size(), std::memory_order_relaxed);
+        return AppendResult::Written;
     }
 
     ShaderRequestJournalCounters totals() const {
@@ -1367,13 +1262,12 @@ struct JournalStore {
     std::filesystem::path lockPath;
     std::uint64_t maxBytes = 0u;
     std::mutex mutex;
-    bool indexed = false;
+    std::optional<JournalFileState> indexedFile;
     bool headerValid = false;
     std::atomic<bool> capReached{false};
     std::uint64_t validBytes = 0u;
     std::set<Hash128> writtenCodes;
     std::set<Hash128> writtenRequests;
-    std::atomic<std::uint64_t> indexEpoch{0u};
     std::atomic<std::uint64_t> recordedCodes{0u};
     std::atomic<std::uint64_t> recordedRequests{0u};
     std::atomic<std::uint64_t> duplicateRequests{0u};
@@ -1381,7 +1275,6 @@ struct JournalStore {
     std::atomic<std::uint64_t> writeFailures{0u};
     std::atomic<std::uint64_t> capStopped{0u};
     std::atomic<bool> lockFailureReported{false};
-    std::atomic<bool> capReported{false};
 };
 
 } // namespace
@@ -1453,31 +1346,16 @@ public:
             if (stopping) return;
             const Hash128 requestId = pending.prepared.requestId;
             const Hash128 codeId = pending.prepared.codeId;
-            if (seenRequests.contains(requestId)) {
+            if (pendingRequests.contains(requestId)) {
                 fastDuplicates.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
             std::shared_ptr<const std::vector<std::uint32_t>> codeToAttach;
-            std::size_t codeBytes = 0u;
-            bool tracksInflightCode = false;
-            bool needNewCode = false;
-            bool codeChargeNeeded = false;
-            if (!confirmedCodes.contains(codeId)) {
-                auto found = inflightCodes.find(codeId);
-                if (found != inflightCodes.end()) {
-                    codeToAttach = found->second.code.lock();
-                    if (codeToAttach != nullptr) {
-                        codeBytes = codeToAttach->size() * sizeof(std::uint32_t);
-                        codeChargeNeeded = found->second.queuedCount == 0u;
-                    }
-                }
-                if (codeToAttach == nullptr) {
-                    needNewCode = true;
-                    codeBytes = request.shader.code.size() * sizeof(std::uint32_t);
-                    codeChargeNeeded = true;
-                }
-                tracksInflightCode = true;
-            }
+            const auto found = inflightCodes.find(codeId);
+            if (found != inflightCodes.end()) codeToAttach = found->second.code.lock();
+            const bool needNewCode = codeToAttach == nullptr;
+            const std::size_t codeBytes = request.shader.code.size() * sizeof(std::uint32_t);
+            const bool codeChargeNeeded = needNewCode || found->second.queuedCount == 0u;
             const std::size_t requestBytes = pending.prepared.requestPayload.size();
             const std::size_t addedBytes = requestBytes + (codeChargeNeeded ? codeBytes : 0u);
             if (!queue.empty() && (addedBytes > MaxQueuedBytes || queuedBytes > MaxQueuedBytes - addedBytes)) {
@@ -1492,29 +1370,24 @@ public:
             }
             pending.code = std::move(codeToAttach);
             pending.requestBytes = requestBytes;
-            pending.tracksInflightCode = tracksInflightCode;
 
             auto inflightIt = inflightCodes.end();
             bool insertedInflight = false;
             bool insertedSeen = false;
             try {
-                if (tracksInflightCode) {
-                    auto [it, inserted] = inflightCodes.try_emplace(codeId);
-                    inflightIt = it;
-                    insertedInflight = inserted;
-                }
-                insertedSeen = seenRequests.insert(requestId).second;
+                auto [it, inserted] = inflightCodes.try_emplace(codeId);
+                inflightIt = it;
+                insertedInflight = inserted;
+                insertedSeen = pendingRequests.insert(requestId).second;
                 queue.push_back(std::move(pending));
             } catch (...) {
-                if (insertedSeen) seenRequests.erase(requestId);
+                if (insertedSeen) pendingRequests.erase(requestId);
                 if (insertedInflight) inflightCodes.erase(inflightIt);
                 throw;
             }
-            if (tracksInflightCode) {
-                inflightIt->second.code = queue.back().code;
-                inflightIt->second.bytes = codeBytes;
-                ++inflightIt->second.queuedCount;
-            }
+            inflightIt->second.code = queue.back().code;
+            inflightIt->second.bytes = codeBytes;
+            ++inflightIt->second.queuedCount;
             queuedBytes += addedBytes;
         }
         wake.notify_one();
@@ -1523,7 +1396,7 @@ public:
     void Flush() {
         if (!enabled) return;
         std::unique_lock lock(mutex);
-        idle.wait(lock, [&] { return startupDone && queue.empty() && !writing; });
+        idle.wait(lock, [&] { return queue.empty() && !writing; });
     }
 
     void Shutdown() {
@@ -1531,8 +1404,7 @@ public:
         if (workerId != std::thread::id{} && workerId == std::this_thread::get_id()) {
             {
                 std::lock_guard lock(mutex);
-                stopping = true;
-                stopped.store(true, std::memory_order_release);
+                requestStop();
                 if (worker.joinable()) worker.detach();
             }
             wake.notify_all();
@@ -1543,16 +1415,11 @@ public:
         std::thread toJoin;
         {
             std::lock_guard lock(mutex);
-            stopping = true;
-            stopped.store(true, std::memory_order_release);
+            requestStop();
             toJoin = std::move(worker);
         }
         wake.notify_all();
         if (toJoin.joinable()) toJoin.join();
-        {
-            std::lock_guard lock(mutex);
-            startupDone = true;
-        }
         idle.notify_all();
     }
 
@@ -1574,7 +1441,6 @@ private:
         PreparedRecord prepared;
         std::shared_ptr<const std::vector<std::uint32_t>> code;
         std::size_t requestBytes = 0u;
-        bool tracksInflightCode = false;
     };
 
     struct InflightCode {
@@ -1613,10 +1479,7 @@ private:
         enabled = true;
         stopping = preStopped;
         stopped.store(preStopped, std::memory_order_release);
-        if (stopping) {
-            startupDone = true;
-            return;
-        }
+        if (stopping) return;
         runningWorkers.fetch_add(1u, std::memory_order_acq_rel);
         try {
             worker = Libc::StartHostThread([this] { run(); });
@@ -1625,9 +1488,15 @@ private:
             runningWorkers.fetch_sub(1u, std::memory_order_acq_rel);
             stopping = true;
             stopped.store(true, std::memory_order_release);
-            startupDone = true;
             throw;
         }
+    }
+
+    void requestStop() {
+        if (stopping) return;
+        lockDeadline.store(LockClock::now() + std::chrono::milliseconds(500), std::memory_order_release);
+        stopping = true;
+        stopped.store(true, std::memory_order_release);
     }
 
     void run() {
@@ -1636,7 +1505,6 @@ private:
             ~ExitGuard() {
                 {
                     std::lock_guard lock(self.mutex);
-                    self.startupDone = true;
                     self.writing = false;
                 }
                 self.idle.notify_all();
@@ -1644,36 +1512,6 @@ private:
             }
         } exitGuard{*this};
 
-        bool skipIndex = false;
-        {
-            std::lock_guard lock(mutex);
-            skipIndex = stopping && queue.empty();
-        }
-        if (!skipIndex) {
-            try {
-                if (writer->ensureIndexed()) {
-                    std::set<Hash128> diskCodes;
-                    std::set<Hash128> diskRequests;
-                    const auto epoch = writer->snapshotIndex(diskCodes, diskRequests);
-                    std::lock_guard lock(mutex);
-                    syncedEpoch = epoch;
-                    for (const auto& codeId : diskCodes) {
-                        confirmedCodes.insert(codeId);
-                        if (auto it = inflightCodes.find(codeId); it != inflightCodes.end() && it->second.queuedCount == 0u) {
-                            inflightCodes.erase(it);
-                        }
-                    }
-                    seenRequests.merge(diskRequests);
-                }
-            } catch (const std::exception& error) {
-                std::fprintf(stderr, "[shader-request-journal] initial index of %s failed: %s\n", path.string().c_str(), error.what());
-            }
-        }
-        {
-            std::lock_guard lock(mutex);
-            startupDone = true;
-            if (queue.empty()) idle.notify_all();
-        }
         for (;;) {
             Pending pending;
             {
@@ -1685,21 +1523,15 @@ private:
                 }
                 pending = std::move(queue.front());
                 queue.pop_front();
-                queuedBytes = queuedBytes >= pending.requestBytes ? queuedBytes - pending.requestBytes : 0u;
-                if (pending.tracksInflightCode) {
-                    if (auto it = inflightCodes.find(pending.prepared.codeId); it != inflightCodes.end()) {
-                        if (it->second.queuedCount > 0u) --it->second.queuedCount;
-                        if (it->second.queuedCount == 0u) {
-                            queuedBytes = queuedBytes >= it->second.bytes ? queuedBytes - it->second.bytes : 0u;
-                        }
-                    }
-                }
+                pendingRequests.erase(pending.prepared.requestId);
+                queuedBytes -= pending.requestBytes;
+                auto& inflight = inflightCodes.at(pending.prepared.codeId);
+                if (--inflight.queuedCount == 0u) queuedBytes -= inflight.bytes;
                 writing = true;
             }
             auto result = JournalStore::AppendResult::Failed;
             try {
-                const std::span<const std::uint32_t> codeSpan = pending.code != nullptr ? std::span<const std::uint32_t>(*pending.code) : std::span<const std::uint32_t>{};
-                result = writer->appendPrepared(pending.prepared, codeSpan);
+                result = writer->appendPrepared(pending.prepared, *pending.code, &lockDeadline);
             } catch (const std::exception& error) {
                 writer->writeFailures.fetch_add(1, std::memory_order_relaxed);
                 static std::atomic<std::uint64_t> reported{0u};
@@ -1707,37 +1539,21 @@ private:
                     std::fprintf(stderr, "[shader-request-journal] cannot write %s: %s\n", path.string().c_str(), error.what());
                 }
             }
-            pending.code.reset();
-            std::set<Hash128> diskCodes;
-            std::set<Hash128> diskRequests;
-            bool resynced = false;
-            std::uint64_t currentEpoch = writer->indexEpoch.load(std::memory_order_acquire);
             {
                 std::lock_guard lock(mutex);
-                resynced = currentEpoch != syncedEpoch;
-            }
-            if (resynced) {
-                currentEpoch = writer->snapshotIndex(diskCodes, diskRequests);
-            }
-            {
-                std::lock_guard lock(mutex);
-                if (resynced) {
-                    syncedEpoch = currentEpoch;
-                    confirmedCodes = std::move(diskCodes);
-                    seenRequests = std::move(diskRequests);
-                    for (const auto& entry : queue) {
-                        seenRequests.insert(entry.prepared.requestId);
-                    }
+                if (result == JournalStore::AppendResult::ShutdownExpired) {
+                    const auto unwritten = queue.size() + 1u;
+                    writer->writeFailures.fetch_add(unwritten, std::memory_order_relaxed);
+                    std::fprintf(stderr, "[shader-request-journal] shutdown deadline expired waiting for %s; %zu captures were not written\n",
+                                 writer->lockPath.string().c_str(), unwritten);
+                    queue.clear();
+                    pendingRequests.clear();
+                    inflightCodes.clear();
+                    queuedBytes = 0u;
+                    break;
                 }
-                if (result == JournalStore::AppendResult::Written) {
-                    confirmedCodes.insert(pending.prepared.codeId);
-                } else if (result == JournalStore::AppendResult::Failed) {
-                    seenRequests.erase(pending.prepared.requestId);
-                }
-                if (auto it = inflightCodes.find(pending.prepared.codeId); it != inflightCodes.end()) {
-                    if (it->second.queuedCount == 0u && (confirmedCodes.contains(pending.prepared.codeId) || it->second.code.expired())) {
-                        inflightCodes.erase(it);
-                    }
+                if (auto it = inflightCodes.find(pending.prepared.codeId); it->second.queuedCount == 0u) {
+                    inflightCodes.erase(it);
                 }
                 writing = false;
                 if (queue.empty()) idle.notify_all();
@@ -1754,11 +1570,9 @@ private:
     std::condition_variable idle;
     std::deque<Pending> queue;
     std::size_t queuedBytes = 0u;
-    std::uint64_t syncedEpoch = 0u;
-    std::set<Hash128> confirmedCodes;
     std::map<Hash128, InflightCode> inflightCodes;
-    std::set<Hash128> seenRequests;
-    bool startupDone = false;
+    std::set<Hash128> pendingRequests;
+    LockDeadline lockDeadline{LockClock::time_point::max()};
     bool writing = false;
     bool stopping = false;
     std::atomic<bool> stopped{false};
