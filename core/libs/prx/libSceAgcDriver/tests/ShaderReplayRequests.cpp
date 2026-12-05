@@ -113,7 +113,7 @@ int main(int argc, char** argv) try {
         auto captured = request;
         captured.target.descriptorLimits = DescriptorTargetLimits{1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u, 1u << 20u};
         const auto text = RequestSerializer{}.Serialize(captured);
-        if (RequestSerializer::Version(text) != DescriptorLimitsRequestVersion || RequestSerializer::Version(RequestSerializer{}.Serialize(request)) != DescriptorLimitsRequestVersion - 1u) throw std::runtime_error("a request with descriptor limits and one without did not take the two request versions");
+        if (RequestSerializer::Version(text) != DescriptorLimitsRequestVersion || RequestSerializer::Version(RequestSerializer{}.Serialize(request)) != ReplayOptionsRequestVersion) throw std::runtime_error("a request with descriptor limits and one without did not take the two request versions");
         std::ofstream file(directory / "runtime_fields.req", std::ios::binary);
         file << text;
         if (!file) throw std::runtime_error("cannot write synthetic replay request");
