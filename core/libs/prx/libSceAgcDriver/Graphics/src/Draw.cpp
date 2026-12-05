@@ -4569,7 +4569,10 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         if (stop == 1) return false;
         if (stop == 2) throw std::runtime_error("injected failure after the draw's resources were resolved");
     }
-    if (state.depth && writesDepthTarget(state)) NoteDepthSurfaceWrite(context, *state.depth);
+    if (state.depth && writesDepthTarget(state)) {
+        NoteDepthSurfaceWrite(context, *state.depth);
+        if (prepared.anchor && prepared.anchor->sourceRendered) NoteDepthSurfaceRendered(context, *state.depth, *prepared.anchor->sourceRendered);
+    }
     auto& resources = resolved.resources;
     for (std::size_t index = 0; index < targets.size(); ++index) {
         auto& binding = targets[index];
@@ -4843,10 +4846,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         anchor.sourcePass = DepthAnchorSourcePass(anchor.sourceRendered, anchor.source.samples, anchor.region);
         anchor.twinPass = {SampleOrder{}, anchor.region, SampleLocations(pipelineState), pipeline->SampleLocationsEnabled()};
         anchor.collapse = writesDepthTarget(state);
-        if (anchor.collapse) {
-            Require(anchor.sourcePass.grid.width == 1u && anchor.sourcePass.grid.height == 1u, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write stencil when its stored samples were rendered at sample locations that vary between pixels: they are written back at one pixel's locations");
-            NoteDepthSurfaceRendered(context, *state.depth, *anchor.sourceRendered);
-        }
+        if (anchor.collapse) Require(anchor.sourcePass.grid.width == 1u && anchor.sourcePass.grid.height == 1u, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write stencil when its stored samples were rendered at sample locations that vary between pixels: they are written back at one pixel's locations");
     }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
     noteDepthRendered(context, pipelineState, *pipeline);
