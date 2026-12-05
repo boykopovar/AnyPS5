@@ -134,7 +134,8 @@ struct PipelineJournalHooks {
 class PipelineJournalUse {
 public:
     enum class Mode { Shared, Exclusive };
-    [[nodiscard]] static std::unique_ptr<PipelineJournalUse> TryAcquire(const std::filesystem::path& directory, Mode mode);
+    enum class Failure { Io, Contended };
+    [[nodiscard]] static std::unique_ptr<PipelineJournalUse> TryAcquire(const std::filesystem::path& directory, Mode mode, Failure* failure = nullptr);
     ~PipelineJournalUse();
     PipelineJournalUse(const PipelineJournalUse&) = delete;
     PipelineJournalUse& operator=(const PipelineJournalUse&) = delete;
