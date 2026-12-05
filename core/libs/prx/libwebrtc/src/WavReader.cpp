@@ -65,6 +65,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
@@ -108,8 +109,11 @@ WebRtcWavReader CopyInReader(const WebRtcWavReader* reader, const char* function
 }
 
 bool WritableReader(WebRtcWavReader* reader) {
+    if (!reader)
+        return false;
     ErrnoGuard errnoGuard;
-    return reader != nullptr && GuestWritable_nid_no_patch(reader, sizeof(*reader));
+    const GuestArena::HostWrite hostWrite(reader, sizeof(*reader));
+    return hostWrite.Open() && GuestWritable_nid_no_patch(reader, sizeof(*reader));
 }
 
 void CopyOutReader(WebRtcWavReader* reader, const WebRtcWavReader& local, const char* function) {
@@ -153,7 +157,9 @@ std::size_t APS5_VABI _ZN6webrtc9WavReader11ReadSamplesEmPs_nid_postfix(WebRtcWa
         if (plannedSamples > std::numeric_limits<std::size_t>::max() / sizeof(std::int16_t))
             throw std::invalid_argument("WavReader::ReadSamples requires a writable sample buffer");
         ErrnoGuard errnoGuard;
-        if (!GuestWritable_nid_no_patch(samples, plannedSamples * sizeof(std::int16_t)))
+        const std::size_t sampleBytes = plannedSamples * sizeof(std::int16_t);
+        const GuestArena::HostWrite hostWrite(samples, sampleBytes);
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(samples, sampleBytes))
             throw std::invalid_argument("WavReader::ReadSamples requires a writable sample buffer");
     }
     const bool isFloat = local.format == FormatIeeeFloat;
