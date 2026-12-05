@@ -115,6 +115,9 @@ constexpr int NET_EBUSY = 16;
 constexpr int NET_EINVAL = 22;
 constexpr int NET_ENOTTY = 25;
 constexpr int NET_ENOSPC = 28;
+#ifndef _WIN32
+constexpr int NET_EPIPE = 32;
+#endif
 constexpr int NET_EDOM = 33;
 constexpr int NET_EAGAIN = 35;
 constexpr int NET_EINPROGRESS = 36;
@@ -264,6 +267,8 @@ struct NativeSocketHandle : KernelSocketPoll::NativeOwner {
     const bool stream;
 #ifdef _WIN32
     GuestSockets::LingerValue udpLinger;
+#else
+    std::atomic<int> datagramAbortError{0};
 #endif
     std::atomic<bool> nonblock{false};
     std::atomic<int> receiveTimeout{0};
@@ -888,8 +893,7 @@ int native_message_flags(int flags) {
     return native;
 }
 
-#if defined(_WIN32) || defined(__APPLE__)
-#ifdef __APPLE__
+#ifndef _WIN32
 bool has_local_address(NativeSocket native) {
     sockaddr_storage local{};
     NativeLength local_length = sizeof(local);
@@ -906,6 +910,7 @@ bool has_local_address(NativeSocket native) {
 }
 #endif
 
+#if defined(_WIN32) || defined(__APPLE__)
 void note_local_address(int s, const Sock& socket) {
     if (socket.type == NET_SOCK_STREAM || socket.bound || !has_local_address(socket.native->value)) return;
     std::lock_guard lk(g_mutex);
@@ -1427,6 +1432,10 @@ int APS5_VABI sceNetSocketAbort(int s, int flags) {
         it->second.aborted = true;
         native = it->second.native;
         type = it->second.type;
+#ifndef _WIN32
+        if (type == NET_SOCK_DGRAM && !native->datagramAbortError)
+            native->datagramAbortError = has_local_address(native->value) ? NET_EPIPE : NET_EINVAL;
+#endif
     }
     ShutdownSocket_nid_no_patch(native, type);
     g_cv.NotifyAll();
@@ -1738,6 +1747,9 @@ int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
         if (it == g_socks.end()) return fail(NET_EBADF);
         socket = it->second;
     }
+#ifndef _WIN32
+    if (const int error = socket.native->datagramAbortError) return fail(error);
+#endif
 #if defined(_WIN32) || defined(__APPLE__)
     if (const int wait = wait_for_local_address(s, socket, len == 0, flags)) return wait == RECEIVE_NOTHING ? 0 : fail(wait);
 #endif
@@ -1749,6 +1761,8 @@ int64_t APS5_VABI sceNetRecv(int s, void* buf, size_t len, int flags) {
     });
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) return static_cast<int64_t>(len);
+#else
+    if (const int error = socket.native->datagramAbortError) return fail(error);
 #endif
     return result >= 0 ? result : fail(native_error());
 }
@@ -1772,6 +1786,9 @@ int64_t APS5_VABI sceNetRecvfrom(int s, void* buf, size_t len, int flags, void* 
     std::uint32_t capacity = 0;
     if (from && (!GuestCopyIn_nid_no_patch(&capacity, fromlen, sizeof(capacity)) ||
         !GuestCopyOut_nid_no_patch(fromlen, &capacity, sizeof(capacity)))) return fail(NET_EFAULT);
+#ifndef _WIN32
+    if (const int error = socket.native->datagramAbortError) return fail(error);
+#endif
 #if defined(_WIN32) || defined(__APPLE__)
     if (const int wait = wait_for_local_address(s, socket, len == 0, flags)) {
         if (wait != RECEIVE_NOTHING) return fail(wait);
@@ -1797,6 +1814,8 @@ int64_t APS5_VABI sceNetRecvfrom(int s, void* buf, size_t len, int flags, void* 
     });
 #ifdef _WIN32
     if (result < 0 && socket.type == NET_SOCK_DGRAM && WSAGetLastError() == WSAEMSGSIZE) result = static_cast<int>(len);
+#else
+    if (const int error = socket.native->datagramAbortError) return fail(error);
 #endif
     if (result < 0) return fail(native_error());
     if (from) {

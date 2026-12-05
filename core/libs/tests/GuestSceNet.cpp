@@ -37,6 +37,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 extern "C" {
@@ -783,55 +784,59 @@ static void CheckUnboundDatagramReceive() {
     Require(reply.wait_for(std::chrono::seconds(1)) == std::future_status::ready && reply.get());
     Require(Failed(sceNetBind_nid_postfix(waiting, address.data(), address.size()), 22));
     for (const int descriptor : {waiting, peer}) Require(sceNetSocketClose(descriptor) == 0);
-#if defined(_WIN32) || defined(__APPLE__)
+    bool abortResultsMatch = true;
     for (const int family : {2, 28}) {
         const std::uint32_t addressSize = family == 2 ? 16 : 28;
         bool unavailable = false;
-        for (const bool abort : {true, false}) {
-            const int socket = sceNetSocket("bound-abort", family, 2, 17);
-            if (socket < 0 && family == 28 && *sceNetErrnoLoc() == 47) {
-                unavailable = true;
-                break;
-            }
-            Require(socket >= 0);
-            std::array<std::uint8_t, 28> address{};
-            address[0] = static_cast<std::uint8_t>(addressSize);
-            address[1] = static_cast<std::uint8_t>(family);
-            if (family == 2) { address[4] = 127; address[7] = 1; }
-            else address[23] = 1;
-            Require(sceNetBind_nid_postfix(socket, address.data(), addressSize) == 0);
-            auto waiter = std::async(std::launch::async, [socket] {
-                char ignored[4];
-                return sceNetRecvfrom(socket, ignored, sizeof(ignored), 0, nullptr, nullptr);
-            });
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            Require(waiter.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
-            Require((abort ? sceNetSocketAbort(socket, 0) : sceNetSocketClose(socket)) == 0);
-            Require(waiter.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
-            if (abort) Require(sceNetSocketClose(socket) == 0);
-        }
-        if (unavailable) continue;
-        for (const bool abort : {true, false}) {
-            const int socket = sceNetSocket("unbound-abort", family, 2, 17);
-            Require(socket >= 0);
-            auto waiter = std::async(std::launch::async, [socket] {
-                char ignored[4];
-                return sceNetRecvfrom(socket, ignored, sizeof(ignored), 0, nullptr, nullptr);
-            });
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-            Require(waiter.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
-            Require((abort ? sceNetSocketAbort(socket, 0) : sceNetSocketClose(socket)) == 0);
-            Require(waiter.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
-            const auto result = waiter.get();
+        for (const bool bound : {true, false}) {
+            if (unavailable) break;
+            for (const auto [abort, viaRecvfrom] : {std::pair{true, true}, {true, false}, {false, true}}) {
+                const int socket = sceNetSocket("datagram-abort-close", family, 2, 17);
+                if (socket < 0 && family == 28 && *sceNetErrnoLoc() == 47) {
+                    unavailable = true;
+                    break;
+                }
+                Require(socket >= 0);
+                if (bound) {
+                    std::array<std::uint8_t, 28> local{};
+                    local[0] = static_cast<std::uint8_t>(addressSize);
+                    local[1] = static_cast<std::uint8_t>(family);
+                    if (family == 2) { local[4] = 127; local[7] = 1; }
+                    else local[23] = 1;
+                    Require(sceNetBind_nid_postfix(socket, local.data(), addressSize) == 0);
+                }
+                const auto receiveDatagram = [socket, viaRecvfrom] {
+                    char ignored[4];
+                    const auto result = viaRecvfrom ? sceNetRecvfrom(socket, ignored, sizeof(ignored), 0, nullptr, nullptr)
+                                                    : sceNetRecv(socket, ignored, sizeof(ignored), 0);
+                    return std::pair{result, *sceNetErrnoLoc()};
+                };
+                auto waiter = std::async(std::launch::async, receiveDatagram);
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                Require(waiter.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+                Require((abort ? sceNetSocketAbort(socket, 0) : sceNetSocketClose(socket)) == 0);
+                Require(waiter.wait_for(std::chrono::seconds(1)) == std::future_status::ready);
+                const auto blocked = waiter.get();
+                if (abort) {
+                    const auto later = receiveDatagram();
+                    const int error = bound ? 32 : 22;
+                    const auto expected = std::pair{static_cast<std::int64_t>(static_cast<int>(0x80410100u | error)), error};
+                    if (blocked != expected || later != expected) {
+                        std::fprintf(stderr, "%s family=%d bound=%d: blocked=%lld/%d, later=%lld/%d, expected errno=%d\n",
+                            viaRecvfrom ? "sceNetRecvfrom" : "sceNetRecv", family, bound,
+                            static_cast<long long>(blocked.first), blocked.second,
+                            static_cast<long long>(later.first), later.second, error);
+                        abortResultsMatch = false;
+                    }
+                    Require(sceNetSocketClose(socket) == 0);
+                }
 #ifdef _WIN32
-            Require(result < 0);
-#else
-            (void)result;
+                else Require(blocked.first < 0);
 #endif
-            if (abort) Require(sceNetSocketClose(socket) == 0);
+            }
         }
     }
-#endif
+    Require(abortResultsMatch);
 }
 
 static void CheckUnboundDatagramShutdown() {
