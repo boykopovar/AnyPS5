@@ -1,6 +1,7 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include FT_BITMAP_H
@@ -62,7 +63,8 @@ GuestBitmap ReadGuestBitmap(const GuestBitmap* bitmap, const char* function) {
 
 void RequireWritableBitmap(GuestBitmap* bitmap, const char* function) {
     const int saved = errno;
-    const bool writable = GuestWritable_nid_no_patch(bitmap, sizeof(*bitmap));
+    const GuestArena::HostWrite guard(bitmap, sizeof(*bitmap));
+    const bool writable = guard.Open() && GuestWritable_nid_no_patch(bitmap, sizeof(*bitmap));
     errno = saved;
     if (!writable) throw std::invalid_argument(std::string(function) + ": unwritable bitmap");
 }
