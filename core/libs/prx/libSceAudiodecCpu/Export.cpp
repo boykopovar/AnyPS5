@@ -95,8 +95,11 @@ void EnsureWritable(void* destination, std::size_t bytes, const char* message) {
     if (bytes == 0) return;
     if (!ValidGuestRange(destination, bytes)) throw std::runtime_error(message);
     const int savedErrno = errno;
-    const GuestArena::HostWrite guard(destination, bytes);
-    const bool writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
     errno = savedErrno;
     if (!writable) throw std::runtime_error(message);
 }
