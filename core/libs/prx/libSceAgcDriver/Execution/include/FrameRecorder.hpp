@@ -47,7 +47,7 @@ public:
     void FrameBoundary();
     void RewindTailFlips(std::uint64_t flips);
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
-    static void SetBeforeSnapshotValidationForTest(std::function<void()> action);
+    static void SetBeforeSnapshotValidationForTest(std::function<void()> action, std::function<void()> before = {});
 
 private:
     enum class State { Waiting, Recording, Done };
@@ -127,6 +127,7 @@ private:
     std::atomic<std::uint64_t> unrecordedAccepts{0};
     inline static std::function<bool()> startIdleWaitForTest;
     inline static std::function<void()> beforeSnapshotValidationForTest;
+    inline static std::function<void()> beforeSnapshotForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t allocationsGeneration = 0;

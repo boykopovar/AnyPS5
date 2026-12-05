@@ -588,8 +588,9 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
 }
 
-void FrameRecorder::SetBeforeSnapshotValidationForTest(std::function<void()> action) {
+void FrameRecorder::SetBeforeSnapshotValidationForTest(std::function<void()> action, std::function<void()> before) {
     beforeSnapshotValidationForTest = std::move(action);
+    beforeSnapshotForTest = std::move(before);
 }
 
 std::pair<std::uint64_t, std::uint64_t> FrameRecorder::progress() const {
@@ -651,6 +652,16 @@ void FrameRecorder::start() {
             return;
         }
     }
+    const auto commandOrdinal = ordinal;
+    const auto discardStart = [&] {
+        writer.reset();
+        GuestMemory::SetOwnStoreCompare(false);
+        GuestMemory::SetLeftWatchCompare(false);
+        ranges.clear();
+        finishedBeforeStart.clear();
+        inFlightAtStart = snapshotBytes = unreadableBytes = hostOnlySampleBytes = 0;
+        ordinal = commandOrdinal;
+    };
     finishedBeforeStart = std::move(finished);
     inFlightAtStart = parked.size();
     rewindTailFlips = std::max(rewindTailFlips, driver.RewindTailFlips());
@@ -686,6 +697,7 @@ void FrameRecorder::start() {
             range.read += piece.size();
         }
     };
+    if (busy && beforeSnapshotForTest) beforeSnapshotForTest();
     for (const auto& range : ranges) {
         snapshot(range, inspect);
         if (!writer) return;
@@ -713,19 +725,12 @@ void FrameRecorder::start() {
             return range.read == range.expected.bytes && range.hash == range.expected.hash;
         });
         if (!resumable || still != parked || finished != finishedBeforeStart || !commandsMatch) {
-            writer.reset();
-            GuestMemory::SetOwnStoreCompare(false);
-            GuestMemory::SetLeftWatchCompare(false);
-            ranges.clear();
-            finishedBeforeStart.clear();
-            inFlightAtStart = snapshotBytes = unreadableBytes = hostOnlySampleBytes = 0;
-            if (resumable) refusal = commandsMatch ? "the parked queues hold other submissions than before it" : "the snapshot does not contain the accepted indirect command words";
+            discardStart();
+            if (resumable) refusal = commandsMatch ? "the parked queues hold other submissions than before it" : "the snapshot does not contain the accepted command words";
             refuseStart(StartRefusal::ChangedDuringSnapshot, "a submission in flight changed while the snapshot was read: " + refusal);
             return;
         }
     }
-    writer->Publish();
-    prologueHostPages.clear();
     for (const auto& call : prologue) writer->WriteCall(call);
     std::uintptr_t ringBase = 0;
     std::uint32_t ringSize = 0;
@@ -754,6 +759,13 @@ void FrameRecorder::start() {
     std::tie(begin.accepted, begin.completed) = progress();
     begin.values = {boundaries};
     writer->WriteCall(begin);
+    try {
+        writer->Publish();
+    } catch (...) {
+        discardStart();
+        throw;
+    }
+    prologueHostPages.clear();
     state = State::Recording;
     recordedFrames = 0;
     std::fprintf(stderr, "[frame-capture] started at frame boundary %llu: %zu ranges, %.1f MiB snapshot in %.1f s, %zu submissions in flight resumed at their waits\n", static_cast<unsigned long long>(boundaries),

@@ -811,6 +811,13 @@ void testParkRefusals() {
         check(!driver.ParkedSubmissions(still, finished, refusal) && refusal == expected, "a REWIND the title released while the hold was taken still reads as parked: " + refusal);
     }
     ran(labels + 10, "the REWIND released under the hold did not run its tail");
+
+    control = submitParkedRewind(block + 45056, labels + 49);
+    const std::array<std::uint32_t, 5> cachedRegisters{0xc0039f00u, low(registers), high(registers), 0x80000000u, 1u};
+    submitWords(cachedRegisters, block + 49152);
+    refused(behind, "cached indirect register list", "a queued submission with a cached register list was accepted");
+    release(control);
+    ran(labels + 49, "the REWIND ahead of the cached register list did not run");
 }
 
 void testRefusalNamesTheFailedCheck() {
@@ -849,7 +856,6 @@ void testBusyStartBesideHeldWriter() {
     const auto directory = clearCaptureAndTrigger();
     const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
     const auto started = [&] { return std::filesystem::exists(directory / FrameCaptureWriter::MemoryName); };
-    auto& driver = AgcDriver::DriverDetail::Driver::Get();
     auto* const block = allocate();
     auto* const done = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
     auto* const control = submitParkedRewind(block, done);
@@ -883,10 +889,8 @@ void testBusyStartBesideHeldWriter() {
     const Packet ahead{reinterpret_cast<std::uint32_t*>(block + 6144), static_cast<std::uint32_t>(nop.size()), 0, {}};
     check(sceAgcDriverSubmitAcb(ComputeQueue, &ahead) == 0, "the compute submission was refused");
     waitUntil([&] {
-        std::vector<AgcDriver::DriverDetail::ParkedSubmission> resumable;
-        std::vector<std::uint64_t> finished;
-        std::string refusal;
-        return driver.ParkedSubmissions(resumable, finished, refusal) && finished.size() == 1;
+        const auto state = parkedSubmissions();
+        return state.resumable && state.finished.size() == 1;
     }, "the compute submission did not finish ahead of the parked graphics submissions");
     const auto startedLog = capturedStandardError([&] { finishedWithin([&] { recorder->FrameBoundary(); }, "a frame boundary with a queue parked on a REWIND the title stores"); });
     check(started() && startedLog.find("2 submissions in flight resumed at their waits") != std::string::npos, "the capture did not start with the queue parked on a REWIND only the title stores:\n" + startedLog);
@@ -1001,8 +1005,43 @@ void testSnapshotRefusesReleasedWait() {
     check(refused, "the capture started although the title released the parked REWIND while the snapshot was read:\n" + refusedLog);
     const FrameCaptureReader previous(directory);
     check(!previous.Truncated() && previous.Header().find("\"previous\":true") != std::string::npos, "a refused start discarded the previous capture");
+    check(previous.Calls().size() == 1 && previous.Calls().front().kind == AgcDriver::FrameCallKind::End, "a refused start lost the previous End call");
     check(std::distance(std::filesystem::directory_iterator(directory), {}) == 3, "a refused start left staging files behind");
     check(std::atomic_ref<std::uint32_t>(*done).load() == 1, "the REWIND tail released during the snapshot did not run");
+
+    auto* const held = submitParkedRewind(block, done + 1);
+    const std::array<std::uint32_t, 5> write{0xc0033700u, 0x00100200u, low(done + 2), high(done + 2), 1u};
+    auto* const queued = reinterpret_cast<std::uint32_t*>(block + 1024);
+    submitWords(write, reinterpret_cast<std::byte*>(queued));
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([&] { queued[4] = 1u; }, [&] { queued[4] = 2u; });
+    boundaryLog(*recorder, "a frame boundary whose queued write changes during the snapshot");
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
+    release(held);
+    AgcDriverWaitIdle_nid_postfix();
+    const FrameCaptureReader afterDrift(directory);
+    check(afterDrift.Header().find("\"previous\":true") != std::string::npos, "a queued write changed during the snapshot and was accepted");
+    check(std::atomic_ref<std::uint32_t>(done[2]).load() == 1, "the queue did not retain the accepted write");
+
+    const auto header = directory / FrameCaptureWriter::HeaderName;
+    const auto savedHeader = directory / "previous.json";
+    std::filesystem::rename(header, savedHeader);
+    std::filesystem::create_directory(header);
+    const char* const trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
+    { std::ofstream(trigger) << 1; }
+    bool publishFailed = false;
+    try {
+        recorder->FrameBoundary();
+    } catch (const std::runtime_error& failure) {
+        publishFailed = std::string_view(failure.what()).find("cannot replace") != std::string_view::npos;
+    }
+    std::filesystem::remove(trigger);
+    check(publishFailed, "the recorder accepted a directory in place of its capture header");
+    check(std::distance(std::filesystem::directory_iterator(directory), {}) == 4, "a failed publish left staging files behind");
+    std::filesystem::remove(header);
+    std::filesystem::rename(savedHeader, header);
+    const FrameCaptureReader afterFailure(directory);
+    check(!afterFailure.Truncated() && afterFailure.Calls().size() == 1 && afterFailure.Calls().front().kind == AgcDriver::FrameCallKind::End,
+          "a failed publish lost the previous End call");
 
     const auto startedLog = boundaryLog(*recorder, "the frame boundary after the abandoned start");
     check(std::filesystem::exists(memory) && startedLog.find("0 submissions in flight resumed at their waits") != std::string::npos, "the capture did not start at the frame boundary after the abandoned one:\n" + startedLog);

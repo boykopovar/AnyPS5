@@ -151,9 +151,7 @@ void writeCaptured(Driver& driver, SubmissionCapture& capture, const CapturedSub
 }
 
 std::uint64_t WordsHash(std::span<const std::uint32_t> words) {
-    std::uint64_t hash = 0xcbf29ce484222325ull;
-    for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
-    return hash;
+    return CaptureCommandRange::Hash(std::as_bytes(words));
 }
 
 bool KeepsQueueState(std::span<const std::uint32_t> commands) {
@@ -304,7 +302,22 @@ bool Driver::copyLink(Submission& submission, const std::uint32_t* guest, std::s
     if (submission.captureCommands != nullptr && words != 0) {
         const auto bytes = words * sizeof(std::uint32_t);
         require(GuestMemory::Accessible(guest, bytes), "cannot inspect a copied command buffer");
-        copiedCommands.assign(guest, guest + words);
+        copiedCommands.reserve(words);
+        for (std::size_t cursor = 0; cursor < words;) {
+            const auto header = guest[cursor];
+            const auto count = Pm4::FillerPacket(header) ? std::size_t{1} : Pm4::PacketWords(header);
+            require(count != 0 && count <= words - cursor, "cannot inspect a truncated copied packet");
+            if ((header >> 30u) == 3u && ((header >> 8u) & 0xffu) == 0x59u) {
+                require(count == 2, "a REWIND packet must be two dwords");
+                const auto control = std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(guest + cursor + 1)).load(std::memory_order_acquire);
+                require((control & Pm4::RewindValid) != 0, "cannot inspect a queued indirect buffer with an unreleased REWIND");
+                copiedCommands.push_back(header);
+                copiedCommands.push_back(control);
+            } else {
+                copiedCommands.insert(copiedCommands.end(), guest + cursor, guest + cursor + count);
+            }
+            cursor += count;
+        }
         submission.captureCommands->push_back({reinterpret_cast<std::uint64_t>(source), bytes, CaptureCommandRange::Hash(std::as_bytes(std::span(copiedCommands)))});
         guest = copiedCommands.data();
     }
@@ -801,7 +814,9 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
         const auto resume = point.rewind ? resumeAtRewind(*point.submission) : resumeAt(*point.submission, point.cursor);
         if (resume.address == 0) return refuse(queue, awaited, resume.words, "the submission");
         if (changed(resume)) return refuse(queue, awaited, ParkWordsChanged, "the submission");
-        ordered.push_back({queue, resume.address, resume.words, resume.serial, fields->generation, {}});
+        ParkedSubmission item{queue, resume.address, resume.words, resume.serial, fields->generation, {}};
+        if (resume.copied != 0) item.commands.push_back({resume.address, resume.copied * sizeof(std::uint32_t), resume.hash});
+        ordered.push_back(std::move(item));
         for (const auto& pending : worker.pending) {
             const auto queued = resumeAt(pending, std::nullopt);
             if (queued.address == 0) return refuse(queue, awaited, queued.words, "a submission queued behind the one");
@@ -825,6 +840,8 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
                 } catch (const std::exception&) {
                     return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
                 }
+            } else if (queued.copied != 0) {
+                item.commands.push_back({queued.address, queued.copied * sizeof(std::uint32_t), queued.hash});
             }
             ordered.push_back(std::move(item));
         }
