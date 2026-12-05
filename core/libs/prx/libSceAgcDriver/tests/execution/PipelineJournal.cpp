@@ -46,11 +46,21 @@
 #include <fstream>
 #include <future>
 #include <iostream>
+#include <iterator>
+#include <map>
 #include <random>
 #include <span>
 #include <string>
 #include <thread>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -1086,32 +1096,86 @@ void ComputeInputIdentityTests() {
     Require(std::filesystem::remove(marker), "the known-generation marker was not retained");
     writeStore(true, false, 43u);
     constexpr std::size_t queueBytes = std::size_t{64} << 20u;
-    Require(!Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, queueBytes + 1u),
-            "the input writer accepted a job over its byte limit");
-    Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(500));
+    std::promise<void> releaseQueue;
+    const auto waitQueue = releaseQueue.get_future().share();
+    const bool full = Inputs::RunOnPipelineJournalWriter([waitQueue](const Inputs::SetPipelineInputGeneration&) {
+        waitQueue.wait();
+    }, queueBytes);
+    const bool refused = full && !Inputs::RunOnPipelineJournalWriter([](const Inputs::SetPipelineInputGeneration&) {}, 1u);
+    releaseQueue.set_value();
+    Inputs::FlushPipelineJournal();
+    Require(full && refused, "a full input writer queue accepted another job");
+    Inputs::FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
     Require(!check().readable, "an input queue refusal was omitted from shutdown loss");
     Require(std::filesystem::remove(marker), "the queue refusal marker was not retained");
 }
 
-std::uint64_t PipelineBlobBytes(const std::filesystem::path& directory) {
-    std::uint64_t total = 0;
+std::string ReadFileBytes(const std::filesystem::path& path) {
+    std::ifstream input(path, std::ios::binary);
+    Require(input.is_open(), "could not open " + path.string());
+    return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
+}
+
+std::map<std::filesystem::path, std::string> PipelineBlobs(const std::filesystem::path& directory) {
+    std::map<std::filesystem::path, std::string> blobs;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
-        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) total += entry.file_size();
+        if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) blobs.emplace(entry.path().filename(), ReadFileBytes(entry.path()));
     }
-    return total;
+    return blobs;
 }
 
 void CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+    using Use = AgcDriver::Graphics::PipelineJournalUse;
     const auto journalPath = AgcDriver::Graphics::PipelineJournalPath();
+    const auto directory = journalPath.parent_path();
+    {
+        const auto use = Use::TryAcquire(directory, Use::Mode::Exclusive);
+        Require(use != nullptr, "the warmer could not claim the unused cache");
+        bool refused = false;
+        try {
+            AgcDriver::VulkanDevice device;
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).starts_with("could not claim the shared pipeline cache");
+        }
+        Require(refused, "a device opened the pipeline cache while the warmer held it");
+    }
     Block compute(BlockBytes);
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
     {
+        const auto lockPath = directory / "pipelines.journal.users";
+        std::filesystem::remove(lockPath);
+        Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock open failure");
+        const auto before = Snapshot();
+        const auto previousBlobs = PipelineBlobs(directory);
+        {
+            const auto device = OpenVulkanTestDevice();
+            Require(device != nullptr, "a cache lock open failure prevented device creation");
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            Require((context.hostImportAlignment != 0) == (context.hostPointerImport || context.dmaBufImport),
+                "the graphics context lost its host-import alignment");
+            const auto code = ComputeCode(0);
+            std::memset(compute.data, Fill, compute.bytes);
+            device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+            Draw(*device, DecodeTarget(target), Program(red));
+            device->WaitIdle();
+            device->SavePipelineCache();
+            ExpectConstantStore(compute, "compute without a writable cache lock");
+            ExpectTexel(*device, target, 0x801f, "graphics without a writable cache lock");
+        }
+        AgcDriver::Graphics::FlushPipelineJournal();
+        const auto after = Snapshot();
+        Require(after.journal.recordedCompute == before.journal.recordedCompute && after.journal.recordedGraphics == before.journal.recordedGraphics, "a device without a writable cache claim wrote a journal");
+        Require(PipelineBlobs(directory) == previousBlobs, "a device without a writable cache claim changed the pipeline cache");
+        std::filesystem::remove(lockPath);
+    }
+    {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the journal recording device could not be opened");
+        Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm can claim the cache during device use");
         device->WaitForPipelineJournalReplay();
         const auto code = ComputeCode(0);
         device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
@@ -1119,12 +1183,12 @@ void CompileOnlyReplayTests() {
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
     }
-    const auto directory = journalPath.parent_path();
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
         if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());
     }
-    const auto journalBytes = std::filesystem::file_size(journalPath);
+    const auto journalBytes = ReadFileBytes(journalPath);
     const auto before = Snapshot();
     {
         AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
@@ -1134,14 +1198,17 @@ void CompileOnlyReplayTests() {
         Require(after.journal.replaySkipped == before.journal.replaySkipped + 1 && after.journal.replayFailed == before.journal.replayFailed && after.journal.replayRejected == before.journal.replayRejected, "compile-only replay did not skip exactly the graphics record");
         Require(warm.ComputePipelinesCreated() == 1, "the compile-only device did not count its compute pipeline");
     }
-    const auto blobBytes = PipelineBlobBytes(directory);
-    Require(blobBytes != 0, "the compile-only device did not save its pipeline cache");
+    Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
+    const auto blobs = PipelineBlobs(directory);
+    Require(!blobs.empty() && std::ranges::any_of(blobs, [](const auto& blob) { return !blob.second.empty(); }), "the compile-only device did not save its pipeline cache");
     {
         AgcDriver::VulkanDevice dryRun(CompileOnly{CompileOnly::Warm::DryRun});
         const auto totals = dryRun.WarmPipelineJournal();
         Require(totals.needed == 1 && totals.created == 0 && totals.unprobed == 1, "the dry run did not list its one compute pipeline without creating it");
         Require(dryRun.ComputePipelinesCreated() == 0, "the dry run counted a created pipeline");
     }
+    Require(ReadFileBytes(journalPath) == journalBytes, "dry-run changed the journal");
+    Require(PipelineBlobs(directory) == blobs, "dry-run changed the pipeline cache");
     {
         AgcDriver::VulkanDevice probe(CompileOnly{CompileOnly::Warm::DryRun, true});
         const auto totals = probe.WarmPipelineJournal();
@@ -1150,8 +1217,8 @@ void CompileOnlyReplayTests() {
         else Require(totals.unprobed == 1, "the probe did not report unknown residency");
         Require(probe.ComputePipelinesCreated() == 0, "the probe counted a created pipeline");
     }
-    Require(std::filesystem::file_size(journalPath) == journalBytes, "compile-only replay changed the journal");
-    Require(PipelineBlobBytes(directory) == blobBytes, "the dry run changed the pipeline cache");
+    Require(ReadFileBytes(journalPath) == journalBytes, "probe changed the journal");
+    Require(PipelineBlobs(directory) == blobs, "probe changed the pipeline cache");
 }
 
 std::uint64_t PeakResidentBytes() {
@@ -1318,7 +1385,7 @@ int main(int argc, char** argv) {
                 const auto code = Program(red);
                 const auto color = DecodeTarget(target);
                 for (std::uint32_t input = 0; input < 3; ++input) {
-                    Draw(*device, color, code, false, true, input, false, false, input == 0);
+                    Draw(*device, color, code, false, true, input, input == 2, false, input == 0);
                     FlushPipelineInputs();
                 }
                 const auto limited = ReadPipelineInputs(PipelineInputsPath());
@@ -1331,7 +1398,7 @@ int main(int argc, char** argv) {
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
                         "the already capped module lost the first exact input of a new pipeline");
-                FlushPipelineJournalAtShutdown(std::chrono::milliseconds(100));
+                FlushPipelineJournalAtShutdown(std::chrono::seconds(10));
                 auto marker = PipelineInputsPath();
                 marker += ".incomplete";
                 Require(std::filesystem::exists(marker), "the refused draw did not produce a shutdown marker");
