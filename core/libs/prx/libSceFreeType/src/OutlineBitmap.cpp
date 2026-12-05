@@ -6,6 +6,7 @@
 
 #include FT_OUTLINE_H
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -23,12 +24,22 @@ FT_Pos HostCoordinate(std::int64_t value) {
     return static_cast<FT_Pos>(value);
 }
 
+bool ReadHostLibrary(GuestLibrary* library, FT_Library& host) {
+    host = nullptr;
+    if (!library) return true;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host));
+    errno = savedErrno;
+    return copied;
+}
+
 }
 
 extern "C" {
 
 int APS5_VABI FreeTypeOutlineGetBitmap_nid_no_patch(GuestLibrary* library, GuestOutline* outline, const GuestBitmap* bitmap) {
-    FT_Library host = library ? library->host : nullptr;
+    FT_Library host = nullptr;
+    if (!ReadHostLibrary(library, host)) return FT_Outline_Get_Bitmap(nullptr, nullptr, nullptr);
     GuestBitmap source{};
     if (!bitmap || !GuestCopyIn_nid_no_patch(&source, bitmap, sizeof(source))) return FT_Outline_Get_Bitmap(host, nullptr, nullptr);
     const FT_Bitmap target{source.rows, source.width, source.pitch, source.buffer, source.num_grays, source.pixel_mode, source.palette_mode, source.palette};
@@ -47,8 +58,11 @@ int APS5_VABI FreeTypeOutlineGetBitmap_nid_no_patch(GuestLibrary* library, Guest
     for (const GuestVector& point : guestPoints) points.push_back({HostCoordinate(point.x), HostCoordinate(point.y)});
     FT_Outline native{header.n_contours, header.n_points, points.data(), tags.data(), contours.data(), header.flags};
     const RasterTargetSpan written = RasterTargetSpan_nid_no_patch(source);
+    const int savedErrno = errno;
     GuestArena::HostWrite write(written.begin, written.bytes);
-    if (written.bytes != 0 && (!write.Open() || !GuestWritable_nid_no_patch(written.begin, written.bytes))) return FT_Err_Invalid_Argument;
+    const bool writable = written.bytes == 0 || (write.Open() && GuestWritable_nid_no_patch(written.begin, written.bytes));
+    errno = savedErrno;
+    if (!writable) return FT_Err_Invalid_Argument;
     return FT_Outline_Get_Bitmap(host, &native, &target);
 }
 
