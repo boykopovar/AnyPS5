@@ -1,0 +1,311 @@
+#include "PipelineWarmPolicy.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "ShaderDiskCache.hpp"
+#include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#include <psapi.h>
+#else
+#include <sys/resource.h>
+#endif
+
+namespace {
+
+using AgcDriver::PipelineWarm::MiB;
+using AgcDriver::PipelineWarm::Options;
+
+enum ExitCode { Done = 0, Failed = 1, NothingToWarm = 2, Memory = 3, InUse = 4 };
+
+void SetEnvironment(const char* name, const std::string& value, bool keepExisting) {
+    if (keepExisting && std::getenv(name) != nullptr) return;
+#ifdef _WIN32
+    _putenv_s(name, value.c_str());
+#else
+    setenv(name, value.c_str(), 1);
+#endif
+}
+
+std::uint64_t AvailableBytes() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) == 0) throw std::runtime_error("GlobalMemoryStatusEx failed");
+    return status.ullAvailPhys;
+#else
+    std::ifstream meminfo("/proc/meminfo");
+    std::string name;
+    std::uint64_t kilobytes = 0;
+    while (meminfo >> name >> kilobytes) {
+        if (name == "MemAvailable:") return kilobytes * 1024u;
+        meminfo.ignore(64, '\n');
+    }
+    throw std::runtime_error("/proc/meminfo has no MemAvailable line");
+#endif
+}
+
+class ProcessBounds {
+public:
+    ProcessBounds(const Options& options, std::uint64_t capBytes) {
+#ifdef _WIN32
+        if (SetPriorityClass(GetCurrentProcess(), BELOW_NORMAL_PRIORITY_CLASS) == 0) throw std::runtime_error("SetPriorityClass failed with error " + std::to_string(GetLastError()));
+        if (!options.job) return;
+        job = CreateJobObjectW(nullptr, nullptr);
+        if (job == nullptr) throw std::runtime_error("CreateJobObjectW failed with error " + std::to_string(GetLastError()));
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        limits.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_DIE_ON_UNHANDLED_EXCEPTION | JOB_OBJECT_LIMIT_PRIORITY_CLASS;
+        limits.BasicLimitInformation.PriorityClass = BELOW_NORMAL_PRIORITY_CLASS;
+        if (capBytes != 0) {
+            limits.BasicLimitInformation.LimitFlags |= JOB_OBJECT_LIMIT_JOB_MEMORY;
+            limits.JobMemoryLimit = static_cast<SIZE_T>(capBytes);
+        }
+        if (SetInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits)) == 0) throw std::runtime_error("SetInformationJobObject limits failed with error " + std::to_string(GetLastError()));
+        JOBOBJECT_CPU_RATE_CONTROL_INFORMATION rate{};
+        rate.ControlFlags = JOB_OBJECT_CPU_RATE_CONTROL_ENABLE | JOB_OBJECT_CPU_RATE_CONTROL_HARD_CAP;
+        rate.CpuRate = options.cpuPercent * 100u;
+        if (SetInformationJobObject(job, JobObjectCpuRateControlInformation, &rate, sizeof(rate)) == 0) throw std::runtime_error("SetInformationJobObject CPU rate failed with error " + std::to_string(GetLastError()));
+        if (AssignProcessToJobObject(job, GetCurrentProcess()) == 0) throw std::runtime_error("AssignProcessToJobObject failed with error " + std::to_string(GetLastError()));
+#else
+        if (setpriority(PRIO_PROCESS, 0, 10) != 0) throw std::runtime_error("setpriority failed");
+        static_cast<void>(options);
+        if (capBytes == 0) return;
+        rlimit limit{};
+        if (getrlimit(RLIMIT_DATA, &limit) != 0) throw std::runtime_error("getrlimit RLIMIT_DATA failed");
+        limit.rlim_cur = static_cast<rlim_t>(capBytes);
+        if (limit.rlim_max != RLIM_INFINITY && limit.rlim_cur > limit.rlim_max) limit.rlim_cur = limit.rlim_max;
+        if (setrlimit(RLIMIT_DATA, &limit) != 0) throw std::runtime_error("setrlimit RLIMIT_DATA failed");
+#endif
+    }
+
+    ~ProcessBounds() {
+#ifdef _WIN32
+        if (job != nullptr) CloseHandle(job);
+#endif
+    }
+
+    ProcessBounds(const ProcessBounds&) = delete;
+    ProcessBounds& operator=(const ProcessBounds&) = delete;
+
+    [[noreturn]] void Kill() const {
+        std::fflush(stdout);
+#ifdef _WIN32
+        if (job != nullptr) TerminateJobObject(job, Memory);
+        TerminateProcess(GetCurrentProcess(), Memory);
+#endif
+        std::_Exit(Memory);
+    }
+
+    std::uint64_t PeakBytes() const {
+#ifdef _WIN32
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+        if (job != nullptr && QueryInformationJobObject(job, JobObjectExtendedLimitInformation, &limits, sizeof(limits), nullptr) != 0) return limits.PeakJobMemoryUsed;
+        PROCESS_MEMORY_COUNTERS counters{};
+        counters.cb = sizeof(counters);
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &counters, sizeof(counters)) != 0) return counters.PeakPagefileUsage;
+        return 0;
+#else
+        rusage usage{};
+        if (getrusage(RUSAGE_SELF, &usage) != 0) return 0;
+        return static_cast<std::uint64_t>(usage.ru_maxrss) * 1024u;
+#endif
+    }
+
+private:
+#ifdef _WIN32
+    HANDLE job = nullptr;
+#endif
+};
+
+std::uint64_t BlobBytes(const std::filesystem::path& directory) {
+    std::uint64_t total = 0;
+    std::error_code error;
+    for (std::filesystem::directory_iterator it(directory, error), end; !error && it != end; it.increment(error)) {
+        const auto name = it->path().filename().string();
+        if (!name.starts_with("vk-pipelines-") || !name.ends_with(".bin")) continue;
+        std::error_code sizeError;
+        const auto bytes = std::filesystem::file_size(it->path(), sizeError);
+        if (!sizeError) total += bytes;
+    }
+    return total;
+}
+
+class Watchdog {
+public:
+    Watchdog(const Options& options, const ProcessBounds& bounds, AgcDriver::VulkanDevice& device) : options(options), bounds(bounds), device(device), thread([this] { run(); }) {}
+
+    ~Watchdog() {
+        {
+            std::lock_guard lock(mutex);
+            finished = true;
+        }
+        wake.notify_all();
+        thread.join();
+    }
+
+    Watchdog(const Watchdog&) = delete;
+    Watchdog& operator=(const Watchdog&) = delete;
+
+    bool Stopped() const { return stopped.load(std::memory_order_acquire); }
+    std::uint64_t LowestBytes() const { return lowest.load(std::memory_order_acquire); }
+
+private:
+    void run() {
+        std::unique_lock lock(mutex);
+        while (!finished) {
+            lock.unlock();
+            const auto available = AvailableBytes();
+            if (available < lowest.load(std::memory_order_relaxed)) lowest.store(available, std::memory_order_release);
+            switch (AgcDriver::PipelineWarm::Judge(available, options)) {
+                case AgcDriver::PipelineWarm::MemoryAction::Kill:
+                    std::fprintf(stdout, "[pipeline-warm] %llu MiB free is under --kill-free-mib %llu: terminating\n", static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(options.killMiB));
+                    bounds.Kill();
+                case AgcDriver::PipelineWarm::MemoryAction::Stop:
+                    if (!stopped.exchange(true, std::memory_order_acq_rel)) {
+                        std::fprintf(stdout, "[pipeline-warm] %llu MiB free is under --stop-free-mib %llu: no new pipelines start; the ones being built finish and the cache is saved\n", static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(options.stopMiB));
+                        std::fflush(stdout);
+                        device.CancelPipelineWarm();
+                    }
+                    break;
+                case AgcDriver::PipelineWarm::MemoryAction::Continue: break;
+            }
+            lock.lock();
+            wake.wait_for(lock, std::chrono::milliseconds(200), [&] { return finished; });
+        }
+    }
+
+    const Options& options;
+    const ProcessBounds& bounds;
+    AgcDriver::VulkanDevice& device;
+    std::mutex mutex;
+    std::condition_variable wake;
+    bool finished = false;
+    std::atomic<bool> stopped{false};
+    std::atomic<std::uint64_t> lowest{UINT64_MAX};
+    std::thread thread;
+};
+
+std::string Hex(std::uint64_t value) {
+    char text[17];
+    std::snprintf(text, sizeof(text), "%016llx", static_cast<unsigned long long>(value));
+    return text;
+}
+
+std::string Quote(const std::string& text) {
+    constexpr char hex[] = "0123456789abcdef";
+    std::string result = "\"";
+    for (const unsigned char character : text) {
+        if (character < 0x20u) {
+            result += "\\u00";
+            result += hex[character >> 4u];
+            result += hex[character & 0x0fu];
+        } else {
+            if (character == '\\' || character == '"') result += '\\';
+            result += static_cast<char>(character);
+        }
+    }
+    return result + "\"";
+}
+
+int Run(const Options& options) {
+    const auto key = ShaderRecompiler::ShaderDiskCache::SourceVersion();
+    if (options.key && *options.key != key) {
+        std::fprintf(stderr, "pipeline warm: this build's shader cache key is %s, not %s; run the tool built with the title's libraries\n", Hex(key).c_str(), Hex(*options.key).c_str());
+        return Failed;
+    }
+    const auto directory = AgcDriver::Graphics::PipelineJournalDirectory();
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(directory / "pipelines.journal", error)) {
+        std::fprintf(stderr, "pipeline warm: %s has no pipeline journal; nothing to warm\n", directory.string().c_str());
+        return NothingToWarm;
+    }
+    const auto available = AvailableBytes();
+    if (!AgcDriver::PipelineWarm::MayStart(available, options)) {
+        std::fprintf(stderr, "pipeline warm: %llu MiB free is not above --reserve-mib %llu; not starting\n", static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(options.reserveMiB));
+        return Memory;
+    }
+    const auto cap = options.dryRun ? 0 : AgcDriver::PipelineWarm::MemoryCapBytes(available, options);
+    const ProcessBounds bounds(options, cap);
+    const auto use = AgcDriver::Graphics::PipelineJournalUse::TryAcquire(directory, AgcDriver::Graphics::PipelineJournalUse::Mode::Exclusive);
+    if (use == nullptr) {
+        std::fprintf(stderr, "pipeline warm: another process (a title or a warm) uses %s; not starting\n", directory.string().c_str());
+        return InUse;
+    }
+    std::fprintf(stdout, "[pipeline-warm] key %s root %s mode %s workers %u free %llu MiB memory cap %llu MiB\n", Hex(key).c_str(), options.cacheRoot.string().c_str(), options.probe ? "probe" : options.dryRun ? "dry-run" : "build", options.workers, static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(cap / MiB));
+    std::fflush(stdout);
+    const auto blobBefore = BlobBytes(directory);
+    const auto started = std::chrono::steady_clock::now();
+    AgcDriver::VulkanDevice::PipelineWarmTotals totals;
+    bool probing = false;
+    bool stopped = false;
+    std::uint64_t lowest = available;
+    {
+        AgcDriver::VulkanDevice::CompileOnly mode;
+        mode.warm = options.dryRun ? AgcDriver::VulkanDevice::CompileOnly::Warm::DryRun : AgcDriver::VulkanDevice::CompileOnly::Warm::Build;
+        mode.probe = options.probe;
+        AgcDriver::VulkanDevice device(mode);
+        probing = device.ProbesPipelineCompiles();
+        if (options.probe && !probing) std::fprintf(stdout, "[pipeline-warm] the device lacks pipelineCreationCacheControl; residency is reported as unknown\n");
+        {
+            const Watchdog watchdog(options, bounds, device);
+            totals = device.WarmPipelineJournal();
+            stopped = watchdog.Stopped();
+            lowest = std::min(lowest, watchdog.LowestBytes());
+        }
+    }
+    AgcDriver::StopProfileOutput_nid_no_patch();
+    const auto journal = AgcDriver::Graphics::PipelineJournalTotals();
+    const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - started).count();
+    std::fprintf(stdout,
+                 "{\"key\":%s,\"root\":%s,\"mode\":%s,\"workers\":%u,\"probe\":%s,"
+                 "\"journal\":{\"records\":%llu,\"modules\":%llu,\"rejected\":%llu,\"failed\":%llu,\"skipped\":%llu},"
+                 "\"compute\":{\"needed\":%llu,\"created\":%llu,\"resident\":%llu,\"would_compile\":%llu,\"unprobed\":%llu,\"skipped\":%llu,\"refused\":%llu,\"cancelled\":%llu,\"longest_ms\":%.1f},"
+                 "\"blob_bytes\":{\"before\":%llu,\"after\":%llu},\"seconds\":%.1f,\"peak_mib\":%llu,\"lowest_free_mib\":%llu,\"memory_cap_mib\":%llu,\"stopped_for_memory\":%s}\n",
+                 Quote(Hex(key)).c_str(), Quote(options.cacheRoot.string()).c_str(), Quote(options.probe ? "probe" : options.dryRun ? "dry-run" : "build").c_str(), options.workers, probing ? "true" : "false",
+                 static_cast<unsigned long long>(journal.loadedRecipes), static_cast<unsigned long long>(journal.loadedModules), static_cast<unsigned long long>(journal.replayRejected), static_cast<unsigned long long>(journal.replayFailed), static_cast<unsigned long long>(journal.replaySkipped),
+                 static_cast<unsigned long long>(totals.needed), static_cast<unsigned long long>(totals.created), static_cast<unsigned long long>(totals.resident), static_cast<unsigned long long>(totals.wouldCompile), static_cast<unsigned long long>(totals.unprobed), static_cast<unsigned long long>(totals.skipped), static_cast<unsigned long long>(totals.refused), static_cast<unsigned long long>(totals.cancelled), totals.longestMilliseconds,
+                 static_cast<unsigned long long>(blobBefore), static_cast<unsigned long long>(BlobBytes(directory)), seconds, static_cast<unsigned long long>(bounds.PeakBytes() / MiB), static_cast<unsigned long long>(lowest / MiB), static_cast<unsigned long long>(cap / MiB), stopped ? "true" : "false");
+    std::fflush(stdout);
+    if (stopped || journal.replayMemoryRefused != 0) return Memory;
+    return journal.replayFailed != 0 ? Failed : Done;
+}
+
+}
+
+int main(int argc, char** argv) {
+    try {
+        std::vector<std::string_view> arguments(argv + 1, argv + argc);
+        const auto options = AgcDriver::PipelineWarm::Parse(arguments);
+        if (options.help) {
+            std::cout << "agc_pipeline_warm --cache-root DIRECTORY [--key HEX] [--workers N] [--dry-run] [--probe] [--stop-free-mib M] [--kill-free-mib M] [--reserve-mib M] [--memory-cap-mib M] [--cpu-percent P] [--no-job]\n"
+                         "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
+                         "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
+                         "Exit codes: 0 done, 1 failed, 2 no journal, 3 stopped or refused for memory, 4 the cache is in use.\n";
+            return Done;
+        }
+        SetEnvironment("ANYPS5_SHADER_CACHE_DIR", options.cacheRoot.string(), false);
+        SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0", false);
+        SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0", false);
+        SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", std::to_string(options.workers), false);
+        SetEnvironment("APS5_PIPELINE_JOURNAL_COMPUTE_ENTRIES", std::to_string(UINT32_MAX), false);
+        SetEnvironment("APS5_COMPILE_RESERVE_MB", std::to_string(options.reserveMiB), false);
+        SetEnvironment("APS5_PROFILE_DRAW", "1", true);
+        return Run(options);
+    } catch (const std::exception& error) {
+        std::cerr << "pipeline warm: " << error.what() << '\n';
+        return Failed;
+    }
+}
