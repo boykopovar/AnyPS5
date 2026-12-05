@@ -623,6 +623,10 @@ public:
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
     std::set<std::uint32_t> dcc;
+    std::weak_ptr<void> ReleaseFixtureOwner(std::uint32_t image) {
+        auto owner = std::move(owners.at(image));
+        return owner;
+    }
 
 private:
     const Images& images;
@@ -1271,9 +1275,33 @@ void transactionalRetirementTests(const Device& device) {
         }
         Require(!service.Find(fixture.Key(lateRecord)).has_value(), "a refused key entered the table");
     }
+    std::vector<std::weak_ptr<void>> owners;
+    owners.reserve(lateRecord);
+    for (std::uint32_t record = 0u; record < lateRecord; ++record) {
+        owners.push_back(fixture.resolver->ReleaseFixtureOwner(fixture.records[record].image));
+        Require(!owners.back().expired(), "the resident key did not hold its fixture owner");
+    }
     const std::array<std::uint64_t, 1> retry{late};
     service.Serve(retry, recorder);
     Require(service.Find(fixture.Key(lateRecord)).has_value(), "admission did not retry after dropping the protection");
+    std::size_t victims = 0u;
+    for (std::uint32_t record = 0u; record < lateRecord; ++record) {
+        if (!service.Find(fixture.Key(record)).has_value()) ++victims;
+    }
+    Require(victims != 0u, "the submitted-owner fixture did not evict any previous key");
+    Recorder::FailNextSubmitsForTest(1u);
+    bool failed = false;
+    try {
+        recorder.Submit();
+    } catch (const std::exception&) {
+        failed = true;
+    }
+    Recorder::FailNextSubmitsForTest(0u);
+    Require(failed, "the eviction batch was not discarded");
+    for (std::uint32_t record = 0u; record < lateRecord; ++record) {
+        if (!service.Find(fixture.Key(record)).has_value())
+            Require(!owners[record].expired(), "discarding the eviction batch released a submitted texture owner");
+    }
     recorder.Sync();
 }
 
