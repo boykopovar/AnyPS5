@@ -1220,7 +1220,6 @@ void pendingProducerTests(const Device& device) {
     service.Revalidate(recorder);
     Require(fixture.resolver->commits.load() == commits, "a present retried a heap entry while its producer still blocked access");
     fixture.resolver->producer.reset();
-    ++fixture.resolver->producerSerial;
     fixture.resolver->reused.insert(0u);
     service.Revalidate(recorder);
     const auto recovered = service.Find(key);

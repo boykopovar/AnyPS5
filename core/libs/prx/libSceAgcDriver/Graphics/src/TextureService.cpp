@@ -926,7 +926,7 @@ void TextureService::scanProducers(std::span<const DeviceImageKeys::Key> keys) {
         if (found == entries.end()) continue;
         auto& entry = found->second;
         const auto& resolution = entry.resolution;
-        if (resolution.bytes == 0u || (serial && entry.producerSerial == serial)) continue;
+        if (resolution.bytes == 0u || (!entry.producerPending && serial && entry.producerSerial == serial)) continue;
         queries.push_back({&resolution, resolution.address, resolution.address + resolution.bytes});
         selected.push_back(&entry);
     }
