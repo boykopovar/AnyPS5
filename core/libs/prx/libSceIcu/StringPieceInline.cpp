@@ -1,0 +1,118 @@
+// Derived from icu4c/source/common/unicode/stringpiece.h and stringpiece.cpp@84e1f26ea77152936e70d53178a816dbfbf69989 (ICU 68.2):
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/unicode/stringpiece.h
+// https://github.com/unicode-org/icu/blob/84e1f26ea77152936e70d53178a816dbfbf69989/icu4c/source/common/stringpiece.cpp
+//
+// The upstream stringpiece.h notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 2009-2013, International Business Machines
+//   Corporation and others. All Rights Reserved.
+//
+//   Copyright 2001 and onwards Google Inc.
+//   Author: Sanjay Ghemawat
+//
+// The upstream stringpiece.cpp notice, verbatim:
+//   © 2016 and later: Unicode, Inc. and others.
+//   License & terms of use: http://www.unicode.org/copyright.html
+//   Copyright (C) 2009-2013, International Business Machines
+//   Corporation and others. All Rights Reserved.
+//
+//   Copyright 2004 and onwards Google Inc.
+//
+//   Author: wilsonh@google.com (Wilson Hsieh)
+
+#include "prx/libSceIcu/include/StringPieceInline.hpp"
+#include "prx/libc/include/General.hpp"
+#include <stdexcept>
+
+namespace {
+
+constexpr auto Fields = offsetof(Icu::StringPiece, length) + sizeof(Icu::StringPiece::length);
+static_assert(Fields == 12);
+
+Icu::StringPiece Load(const Icu::StringPiece* self) {
+    Icu::StringPiece value{};
+    if (!GuestCopyIn_nid_no_patch(&value, self, Fields)) throw std::invalid_argument("ICU StringPiece: unreadable input");
+    return value;
+}
+
+void Store(Icu::StringPiece* self, const char* data, std::int32_t length) {
+    const Icu::StringPiece value{data, length};
+    if (!GuestCopyOut_nid_no_patch(self, &value, Fields)) throw std::invalid_argument("ICU StringPiece: unwritable output");
+}
+
+const char* Advance(const char* data, std::int32_t count) {
+    return reinterpret_cast<const char*>(reinterpret_cast<std::uintptr_t>(data) + static_cast<std::uintptr_t>(static_cast<std::intptr_t>(count)));
+}
+
+}
+
+extern "C" {
+
+void APS5_VABI _ZN6icu_6811StringPieceC1Ev_nid_postfix(Icu::StringPiece* self) {
+    Store(self, nullptr, 0);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC2Ev_nid_postfix(Icu::StringPiece* self) {
+    Store(self, nullptr, 0);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC1EPKci_nid_postfix(Icu::StringPiece* self, const char* data, std::int32_t length) {
+    Store(self, data, length);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC2EPKci_nid_postfix(Icu::StringPiece* self, const char* data, std::int32_t length) {
+    Store(self, data, length);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC1EDn_nid_postfix(Icu::StringPiece* self, std::nullptr_t) {
+    Store(self, nullptr, 0);
+}
+
+void APS5_VABI _ZN6icu_6811StringPieceC2EDn_nid_postfix(Icu::StringPiece* self, std::nullptr_t) {
+    Store(self, nullptr, 0);
+}
+
+void APS5_VABI _ZN6icu_6811StringPiece5clearEv_nid_postfix(Icu::StringPiece* self) {
+    Store(self, nullptr, 0);
+}
+
+const char* APS5_VABI _ZNK6icu_6811StringPiece4dataEv_nid_postfix(const Icu::StringPiece* self) {
+    return Load(self).data;
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6811StringPiece6lengthEv_nid_postfix(const Icu::StringPiece* self) {
+    return Load(self).length;
+}
+
+std::int32_t APS5_VABI _ZNK6icu_6811StringPiece4sizeEv_nid_postfix(const Icu::StringPiece* self) {
+    return Load(self).length;
+}
+
+void APS5_VABI _ZN6icu_6811StringPiece13remove_prefixEi_nid_postfix(Icu::StringPiece* self, std::int32_t count) {
+    if (count < 0) return;
+    const auto value = Load(self);
+    if (count > value.length) count = value.length;
+    Store(self, Advance(value.data, count), value.length - count);
+}
+
+void APS5_VABI _ZN6icu_6811StringPiece3setEPKci_nid_postfix(Icu::StringPiece* self, const char* data, std::int32_t length) {
+    Store(self, data, length);
+}
+
+Icu::StringPiece APS5_VABI _ZNK6icu_6811StringPiece6substrEii_nid_postfix(const Icu::StringPiece* self, std::int32_t position, std::int32_t length) {
+    const auto value = Load(self);
+    if (position < 0) {
+        position = 0;
+    } else if (position > value.length) {
+        position = value.length;
+    }
+    if (length < 0) {
+        length = 0;
+    } else if (length > value.length - position) {
+        length = value.length - position;
+    }
+    return {Advance(value.data, position), length};
+}
+
+}
