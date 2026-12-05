@@ -1538,6 +1538,7 @@ public:
     bool replacedHtile = false;
     VkImageAspectFlags replacementClear = 0;
     std::uint64_t replacementDepthGeneration = 0;
+    std::uint64_t replacementStencilGeneration = 0;
 
     bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
         const auto end = address + bytes;
@@ -1743,7 +1744,7 @@ public:
         for (const bool stencil : {false, true}) {
             if (!CoversPlane(candidate, stencil)) continue;
             const auto aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
-            if (keepClear && (pendingClear & aspect) != 0u) return false;
+            if (keepClear && ((pendingClear | replacementClear) & aspect) != 0u) return false;
             auto& plane = stencil ? stencilPlane : depthPlane;
             const auto source = std::const_pointer_cast<StorageTexture>(candidate.shared_from_this());
             copyPlane(plane, source, stencil, false);
@@ -4732,6 +4733,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
             if (other.htileAddress == target.htileAddress && other.htileStencil == target.htileStencil && HtileMetadataBytes(other.extent) == HtileMetadataBytes(target.extent)) {
                 candidate->replacementClear |= htileCleared;
                 if ((htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && mirrorable(other)) candidate->replacementDepthGeneration = GuestMemory::TrackerGeneration();
+                if ((htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && candidate->StencilMirrorable()) candidate->replacementStencilGeneration = GuestMemory::TrackerGeneration();
             }
         }
     }
@@ -4740,6 +4742,10 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         if ((savedClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && surface->replacementDepthGeneration != 0u &&
             GuestMemory::StoredAllSince_nid_no_patch(surface->target.address, static_cast<std::size_t>(surface->MirrorBytes()), surface->replacementDepthGeneration)) {
             savedClear &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        if ((savedClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && surface->replacementStencilGeneration != 0u &&
+            GuestMemory::StoredAllSince_nid_no_patch(surface->target.stencilAddress, static_cast<std::size_t>(surface->StencilMirrorBytes()), surface->replacementStencilGeneration)) {
+            savedClear &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
         }
         htileCleared |= savedClear;
         surface->replacedHtile = false;
