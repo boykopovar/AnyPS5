@@ -345,19 +345,12 @@ void TextureService::workerLoop() {
             ++totals.workerPrepared;
             continue;
         }
-        takingMisses = true;
-        lock.unlock();
-        auto misses = table.TakeMisses();
-        lock.lock();
-        const auto fresh = unresolved(misses);
-        lock.unlock();
-        std::vector<BindlessPrepared> prepared;
-        for (const auto& miss : fresh) prepared.push_back(prepare(miss.key));
-        lock.lock();
-        totals.misses += misses.size();
-        missPending.insert(missPending.end(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
-        takingMisses = false;
-        changed.notify_all();
+        try {
+            stageMisses(lock);
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[bindless] texture service miss preparation: %s\n", error.what());
+            continue;
+        }
         const bool work = !missPending.empty() || preparedTables != 0;
         lock.unlock();
         if (!work) continue;
@@ -916,19 +909,38 @@ std::vector<DeviceImageMiss> TextureService::unresolved(std::span<const DeviceIm
     return fresh;
 }
 
-void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
+void TextureService::stageMisses(Lock& lock) {
     changed.wait(lock, [&] { return !takingMisses; });
-    lock.unlock();
-    const auto misses = table.TakeMisses();
-    lock.lock();
-    const auto fresh = unresolved(misses);
-    lock.unlock();
-    std::vector<BindlessPrepared> prepared;
-    for (const auto& miss : fresh) prepared.push_back(prepare(miss.key));
-    lock.lock();
-    totals.misses += misses.size();
-    prepared.insert(prepared.end(), std::make_move_iterator(missPending.begin()), std::make_move_iterator(missPending.end()));
-    missPending.clear();
+    takingMisses = true;
+    try {
+        if (unpreparedMisses.empty()) {
+            lock.unlock();
+            auto misses = table.TakeMisses();
+            lock.lock();
+            unpreparedMisses = std::move(misses);
+        }
+        const auto fresh = unresolved(unpreparedMisses);
+        lock.unlock();
+        std::vector<BindlessPrepared> prepared;
+        prepared.reserve(fresh.size());
+        for (const auto& miss : fresh) prepared.push_back(prepare(miss.key));
+        lock.lock();
+        missPending.insert(missPending.end(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
+        totals.misses += unpreparedMisses.size();
+        unpreparedMisses.clear();
+    } catch (...) {
+        if (!lock.owns_lock()) lock.lock();
+        takingMisses = false;
+        changed.notify_all();
+        throw;
+    }
+    takingMisses = false;
+    changed.notify_all();
+}
+
+void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
+    stageMisses(lock);
+    auto prepared = std::exchange(missPending, {});
     const auto before = prepared.size();
     try {
         commitPrepared(prepared, recorder, lock);

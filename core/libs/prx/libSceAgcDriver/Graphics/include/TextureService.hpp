@@ -254,6 +254,7 @@ private:
     void revalidateServed(Tracked& table, Recorder& recorder, Lock& lock);
     void resolveMisses(Recorder& recorder, Lock& lock);
     std::vector<DeviceImageMiss> unresolved(std::span<const DeviceImageMiss> misses) const;
+    void stageMisses(Lock& lock);
     void refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock);
     void checkMapping(Recorder& recorder);
     void retireNow(Recorder& recorder);
@@ -270,6 +271,7 @@ private:
     std::size_t preparedTables = 0;
     std::map<BindlessTableRegistration, std::uint64_t> ids;
     std::deque<std::uint64_t> queue;
+    std::vector<DeviceImageMiss> unpreparedMisses;
     std::vector<BindlessPrepared> missPending;
     std::unordered_map<DeviceImageKeys::Key, Entry, KeyHash> entries;
     std::map<VkImageView, SlotRef> imageSlots;
