@@ -7,6 +7,7 @@
 #include <new>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #ifdef __GLIBC__
 #include "prx/libc/include/FileStream.hpp"
 #include <algorithm>
@@ -441,8 +442,18 @@ void CheckSetbufOwnership() {
     Filebuf buffer{.noConversion = 1};
     Require(Setbuf(&buffer, nullptr, 32) == &buffer && buffer.ownsExternal, "allocate a reusable buffer");
     auto* const owned = buffer.external;
-    Require(Setbuf(&buffer, owned, 24) == &buffer && buffer.external == owned &&
-            buffer.externalSize == 24 && buffer.ownsExternal, "retain ownership when reusing a complete allocation");
+    Require(Setbuf(&buffer, owned, 32) == &buffer && buffer.external == owned &&
+            buffer.externalSize == 32 && buffer.ownsExternal, "retain ownership when reusing a complete allocation");
+    for (const auto& [offset, size] : {std::pair{0, 24}, std::pair{24, 16}, std::pair{8, 16}}) {
+        bool aliased = false;
+        try {
+            Setbuf(&buffer, owned + offset, size);
+        } catch (const std::invalid_argument&) {
+            aliased = true;
+        }
+        Require(aliased && buffer.external == owned && buffer.externalSize == 32 && buffer.ownsExternal,
+                "reject a partial alias of an owned allocation");
+    }
 
     bool rejected = false;
     try {
@@ -450,7 +461,7 @@ void CheckSetbufOwnership() {
     } catch (const std::bad_alloc&) {
         rejected = true;
     }
-    Require(rejected && buffer.external == owned && buffer.externalSize == 24 && buffer.ownsExternal,
+    Require(rejected && buffer.external == owned && buffer.externalSize == 32 && buffer.ownsExternal,
             "preserve the owned buffer when the requested capacity cannot be allocated");
     Require(Setbuf(&buffer, nullptr, 0) == &buffer && !buffer.ownsExternal, "release the retained allocation");
 }
