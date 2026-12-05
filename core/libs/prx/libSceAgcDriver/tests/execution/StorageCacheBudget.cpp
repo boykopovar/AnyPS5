@@ -131,13 +131,16 @@ int RetainedBatch() {
         const auto retainedBytes = retained->BudgetBytes();
         auto* recorder = Recorder::Active();
         Require(recorder != nullptr && recorder->Recording(), "the surface dispatch was not left in an open batch");
-        const auto beforeEviction = recorder->OpenKeptBytes();
         const auto capacity = static_cast<std::uint32_t>(TestBudget / retainedBytes);
         Require(capacity + 1u < MaxSurfaces, "the eviction set exceeds the test storage");
         retained.reset();
         for (std::uint32_t surface = 1; surface <= capacity; ++surface) Record(*device, base + surface * Stride);
-        Require(StorageTexture::FindLive(base, SurfaceBytes) == nullptr, "surface 0 remained cached after the storage budget was exceeded");
-        Require(recorder->OpenKeptBytes() >= beforeEviction + retainedBytes, "an evicted storage image held by a batch without a shared resource-cache entry was not charged to that batch");
+        Require(StorageTexture::FindLive(base, SurfaceBytes) != nullptr, "storage admission evicted an image held by an open batch");
+        Require(StorageTexture::LiveBudgetBytes() > TestBudget, "storage admission did not count the open batch's images over budget");
+        Require(recorder->Recording(), "the stores did not leave a batch open under storage pressure");
+        device->WaitIdle();
+        Require(Store(*device, base, capacity + 1u) != nullptr, "admission failed after the batch released its images");
+        Require(StorageTexture::LiveBudgetBytes() <= TestBudget, "admission did not recover the budget after the batch completed");
     } catch (...) {
         release();
         throw;

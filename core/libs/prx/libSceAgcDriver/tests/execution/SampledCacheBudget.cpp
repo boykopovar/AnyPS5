@@ -499,9 +499,11 @@ void recorderEvictionTests(const Context& context, const Block& block) {
         recorder.Activate();
         recorder.Commands();
         for (std::size_t surface = 1; surface < Surfaces; ++surface) CachedStorageSurface(context, Resource(block.Surface(surface)));
-        Require(cache.Find({1}) == nullptr, "storage eviction left the recorded descriptor set cached");
+        Require(cache.Find({1}) != nullptr, "storage admission evicted the recorded descriptor set");
+        Require(image.lock() != nullptr && image.lock()->Cached(), "storage admission evicted the recorded storage image");
         Require(!resources.expired() && !view.expired() && !image.expired(), "eviction destroyed the recorder's descriptor set, view or image");
-        Require(!image.lock()->Cached(), "the recorder fixture did not evict the source image");
+        ClearCachedTextures(context.device);
+        Require(cache.Find({1}) == nullptr && !image.lock()->Cached(), "the explicit cache clear did not evict the source image");
         const auto commands = recorder.Commands();
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
         VkBufferImageCopy copy{};

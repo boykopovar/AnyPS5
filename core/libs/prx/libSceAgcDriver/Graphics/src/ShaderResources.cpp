@@ -806,8 +806,8 @@ bool demandBudget() {
 std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, std::optional<std::chrono::steady_clock::time_point>* calculatedAt = nullptr) {
     if (calculatedAt != nullptr) calculatedAt->reset();
     const auto forced = forcedCacheBudget();
-    if (forced != 0) return forced;
-    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return TextureCacheBudget(context.memory);
+    if (forced != 0 && !MemoryAccounting::Enabled()) return forced;
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return forced != 0 ? forced : TextureCacheBudget(context.memory);
     static struct {
         AgcDriver::Mutex mutex;
         VkPhysicalDevice device{VK_NULL_HANDLE};
@@ -840,8 +840,9 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
         };
         if (cached.device != context.physical || now - cached.read >= std::chrono::seconds(1)) read();
         const auto needed = std::min(required, cached.ceiling);
-        if (needed > cached.budget && context.bufferPool != nullptr && context.bufferPool->ReclaimIdleDevice(needed - cached.budget, now) != 0) read();
-        budget = cached.budget;
+        if (forced == 0 && needed > cached.budget && context.bufferPool != nullptr && context.bufferPool->ReclaimIdleDevice(needed - cached.budget, now) != 0) read();
+        budget = forced != 0 ? forced : cached.budget;
+        if (reported) snapshot.selectedBudget = budget;
         if (calculatedAt != nullptr) *calculatedAt = cached.calculatedAt;
     }
     if (reported) MemoryAccounting::Report(context, *reported, snapshot);
@@ -1862,7 +1863,8 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
     }
     if (disabled) return StorageTexture::Create(context, *context.detiler, viewed, mip);
     static_cast<void>(words);
-    if (auto* recorder = Recorder::Active(); recorder != nullptr) recorder->BoundKeptBytes();
+    auto* recorder = Recorder::Active();
+    if (recorder != nullptr) recorder->BoundKeptBytes();
     const bool profile = LookupOutcomes::Profiled();
     auto start = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto& counters = TextureCounts();
@@ -1901,6 +1903,8 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             if (TextureCountersReported()) counters.storageHits.fetch_add(1, std::memory_order_relaxed);
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageHit, start);
         } else {
+            const bool hasRecordedWork = recorder != nullptr && (recorder->Recording() ||
+                (GuestMemory::GpuMutex().HeldByThisThread() && recorder->InFlightBatches() != 0));
             if (guestBytes == 0) guestBytes = SurfaceGuestBytes(resource);
             bool flushed = false;
             auto handOver = StorageTexture::PrepareCreation(context, resource, guestBytes, std::move(detached), flushed);
@@ -1929,7 +1933,8 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             const auto present = Recorder::Presents();
             std::size_t capped = 0;
             std::uint64_t releasing = 0;
-            while (!cache.entries.empty()) {
+            auto scan = cache.entries.end();
+            while (scan != cache.entries.begin()) {
                 const auto cachedAndNew = cache.bytes + entry.accounted;
                 const auto live = StorageTexture::LiveBudgetBytes();
                 const auto required = std::max(cachedAndNew, live - std::min(live, releasing));
@@ -1938,7 +1943,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                 const auto budget = totalBudget - std::min(totalBudget, uncached);
                 const bool overBudget = cache.bytes + entry.accounted > budget;
                 if (!overBudget && (cache.entries.size() < storageEntries() || capped == StorageCapEvictionsPerSurface)) break;
-                const auto back = std::prev(cache.entries.end());
+                const auto back = std::prev(scan);
                 if (!overBudget && present != 0u) {
                     if (back->lastPresent + StorageTexture::CapIdlePresents >= present) break;
                     if (back->texture->ProvedPresent() + StorageTexture::CapIdlePresents >= present) {
@@ -1948,12 +1953,16 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                         continue;
                     }
                 }
+                if (overBudget && hasRecordedWork && (back->texture.use_count() > 1 || back->texture->Dirty())) {
+                    scan = back;
+                    continue;
+                }
                 if (back->texture->TakeUsed()) {
                     cache.entries.splice(cache.entries.begin(), cache.entries, back);
                 } else {
                     const bool clean = !back->texture->Dirty();
                     auto& eviction = evicted.emplace_back(evictStorage(cache, back, true, overBudget ? "cache eviction" : "entry cap"));
-                    if (clean && eviction.image.use_count() > 1) {
+                    if (clean && !hasRecordedWork && eviction.image.use_count() > 1) {
                         const auto first = evictedResources.size();
                         eviction.resourcesRemoved = SharedResourceCache().TryRemoveImage(eviction.image.get(), &evictedResources);
                         const auto unused = std::remove_if(evictedResources.begin() + first, evictedResources.end(), [](const auto& resource) { return resource.use_count() == 1; });
@@ -1973,7 +1982,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
             if (profile) LookupOutcomes::Add(LookupOutcomes::StorageMade, start);
         }
     }
-    auto* recorder = Recorder::Active();
+    recorder = Recorder::Active();
     const bool recording = recorder != nullptr && recorder->Recording();
     for (const auto& eviction : evicted) {
         const auto& image = eviction.image;
