@@ -1980,6 +1980,18 @@ int64_t APS5_VABI sceNetSendto(int s, const void* buf, size_t len, int flags, co
 #else
     int result;
 #endif
+    if (to && socket.type == NET_SOCK_STREAM) {
+        sockaddr_storage peer{};
+        NativeLength peerLength = sizeof(peer);
+        if (::getpeername(socket.native->value, reinterpret_cast<sockaddr*>(&peer), &peerLength) == 0) {
+            if (tolen > 255) return fail(NET_ENAMETOOLONG);
+            if (tolen < 2) return fail(NET_EINVAL);
+            std::array<std::uint8_t, 255> ignored{};
+            if (!GuestSocketReadGuest_nid_no_patch(ignored.data(), to, tolen)) return fail(NET_EFAULT);
+            to = nullptr;
+            tolen = 0;
+        }
+    }
     if (!to) {
         if (tolen != 0) return fail(NET_EINVAL);
 #ifdef __APPLE__

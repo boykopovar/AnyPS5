@@ -2231,6 +2231,39 @@ static void CheckEpollIdent() {
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
 }
 
+static void CheckConnectedStreamSendto() {
+    const int listener = sceNetSocket("ignored-listener", 2, 1, 6);
+    const int client = sceNetSocket("ignored-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    std::array<std::uint8_t, 28> other{28, 28};
+    other[23] = 1;
+    const std::array<std::uint8_t, 16> elsewhere{16, 2, 0, 9, 10, 0, 0, 1};
+    Require(sceNetSendto(client, "ab", 2, 0, other.data(), other.size()) == 2);
+    Require(sceNetSendto(client, "cd", 2, 0, elsewhere.data(), elsewhere.size()) == 2);
+    char tail[] = "ef";
+    NetIovec vector{tail, 2};
+    NetMsghdr message{other.data(), static_cast<std::uint32_t>(other.size()), &vector, 1, nullptr, 0, 0};
+    Require(sceNetSendmsg(client, &message, 0) == 2);
+    Require(Failed(sceNetSendto(client, "x", 1, 0, other.data(), 1), 22));
+    Require(Failed(sceNetSendto(client, "x", 1, 0, other.data(), 256), 63));
+    Require(Failed(sceNetSendto(client, "x", 1, 0, reinterpret_cast<const void*>(0x10), 16), 14));
+    char received[7]{};
+    std::size_t total = 0;
+    while (total < 6) {
+        const auto count = sceNetRecv(accepted, received + total, 6 - total, 0);
+        Require(count > 0);
+        total += static_cast<std::size_t>(count);
+    }
+    Require(std::memcmp(received, "abcdef", 6) == 0);
+    for (const int socket : {accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
+}
+
 static void CheckEpollClosedStream() {
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
     const int listener = sceNetSocket("closed-stream-listener", 2, 1, 6);
@@ -3317,6 +3350,7 @@ int main(int argc, char** argv) {
     CheckSystemTime();
     CheckEpollIdent();
     CheckEpollClosedStream();
+    CheckConnectedStreamSendto();
     CheckTcpNoDelay();
     CheckLinkLocalAllNodesIpv6();
     CheckUnboundSocketName();
