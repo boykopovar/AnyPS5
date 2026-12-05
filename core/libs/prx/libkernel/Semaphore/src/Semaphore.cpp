@@ -3,6 +3,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -102,10 +103,19 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
  if (need <= 0 || need > sem->maxCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
+ KernelUseconds requestedTimeout = 0;
+ if (time != nullptr) {
+  const int savedErrno = errno;
+  const bool readable = GuestCopyIn_nid_no_patch(&requestedTimeout, time, sizeof(requestedTimeout));
+  errno = savedErrno;
+  if (!readable) {
+   return SCE_KERNEL_ERROR_EFAULT;
+  }
+ }
 
  std::unique_lock<std::mutex> lock(sem->mutex);
  const void* caller = __builtin_return_address(0);
- if (TraceSync()) std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), need, sem->tokenCount, time ? static_cast<long long>(*time) : -1LL, caller);
+ if (TraceSync()) std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), need, sem->tokenCount, time ? static_cast<long long>(requestedTimeout) : -1LL, caller);
  const auto traceSyncWaitEnd = [&](int result) {
   if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x have=%d caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), result, sem->tokenCount, caller);
  };
@@ -118,7 +128,7 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
   traceSyncWaitEnd(KERNEL_SEMA_OK);
   return KERNEL_SEMA_OK;
  }
- if (time != nullptr && *time == 0) {
+ if (time != nullptr && requestedTimeout == 0) {
   if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("sema", caller, 0, true);
   traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
   return SCE_KERNEL_ERROR_ETIMEDOUT;
@@ -154,9 +164,17 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
  if (time == nullptr) {
   sem->condition.Wait(lock, released);
  } else {
-  const std::uint64_t deadline = TimedWait::DeadlineNanos(*time);
+  const std::uint64_t deadline = TimedWait::DeadlineNanos(requestedTimeout);
   acquired = sem->condition.WaitUntil(lock, deadline, released);
-  *time = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+  const auto remainingTimeout = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+  const int savedErrno = errno;
+  const bool copied = GuestCopyOut_nid_no_patch(time, &remainingTimeout, sizeof(remainingTimeout));
+  errno = savedErrno;
+  if (!copied) {
+   traceWait(!acquired);
+   traceSyncWaitEnd(SCE_KERNEL_ERROR_EFAULT);
+   return SCE_KERNEL_ERROR_EFAULT;
+  }
  }
  traceWait(!acquired);
  if (waiter.released) {
