@@ -574,6 +574,7 @@ struct JournalRecordHeader {
 static_assert(sizeof(JournalRecordHeader) == 24);
 
 constexpr std::uint32_t JournalModuleRecord = 1u;
+constexpr std::uint32_t JournalGraphicsRecord = 2u;
 constexpr std::uint32_t JournalComputeRecord = 3u;
 constexpr std::uint32_t JournalHeaderBytes = 32u;
 
@@ -1166,6 +1167,52 @@ int main(int argc, char** argv) {
                 const auto strict = check();
                 Require(strict.readable && strict.graphics == 1 && strict.graphicsMatched == 1 && strict.graphicsSubstituted == 0,
                         "the recorded graphics pipeline was not verified");
+                {
+                    auto legacyRecipe = recipe;
+                    legacyRecipe.state.depth.emplace();
+                    legacyRecipe.state.depthBias = true;
+                    legacyRecipe.state.depthBiasClamp = 2.0f;
+                    auto barycentric = graphics;
+                    const std::array<ShaderStage, 2> generated{ShaderStage::TessellationControl, ShaderStage::TessellationEvaluation};
+                    for (std::size_t index = 0; index < generated.size(); ++index) {
+                        PipelineInputStage stage;
+                        stage.stage = generated[index];
+                        stage.output = {17u + index, 21u + index};
+                        stage.generator = PipelineInputGenerator::BarycentricTessellation;
+                        stage.parameters.resize(static_cast<std::size_t>(PipelineInputGeneratorParameter::Count));
+                        barycentric.stages.insert(barycentric.stages.begin() + 1 + index, stage);
+                        legacyRecipe.stages.insert(legacyRecipe.stages.begin() + 1 + index, {stage.stage, stage.output, 0, false});
+                    }
+                    const auto previous = directory / "legacy-pipelines.journal";
+                    std::vector<std::byte> file(JournalHeaderBytes);
+                    std::ifstream source(journal, std::ios::binary);
+                    source.read(reinterpret_cast<char*>(file.data()), file.size());
+                    Require(static_cast<bool>(source), "could not read the journal header for the coverage fixture");
+                    source.close();
+                    AppendJournalRecord(file, JournalGraphicsRecord, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                    std::ofstream out(previous, std::ios::binary);
+                    out.write(reinterpret_cast<const char*>(file.data()), file.size());
+                    out.close();
+                    Require(out.good(), "could not write the legacy barycentric journal");
+                    for (std::size_t index = 1; index <= generated.size(); ++index) legacyRecipe.stages[index].generated = true;
+                    legacyRecipe.state.depthBiasClamp = 1.0f;
+                    barycentric.recipe = EncodeGraphicsPipelineRecipe(legacyRecipe);
+                    for (auto& stage : legacyRecipe.stages) stage.identity = {};
+                    barycentric.id = GraphicsPipelineInputId(barycentric.stages, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                    const auto capture = directory / "barycentric.inputs";
+                    std::ofstream store(capture, std::ios::binary);
+                    const auto write = [&](const std::vector<std::byte>& bytes) {
+                        store.write(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(barycentric));
+                    store.close();
+                    Require(store.good(), "could not write the barycentric coverage fixture");
+                    const auto checked = AgcDriver::Tools::CheckPipelineInputs({capture, previous});
+                    Require(checked.readable && checked.graphics == 1 && checked.graphicsMatched == 1,
+                            "format-20 coverage missed equivalent depth clamps or a legacy barycentric pair");
+                }
                 auto substituted = graphics;
                 substituted.stages.front().substitution = PipelineInputSubstitution::StandIn;
                 for (auto& stage : recipe.stages) stage.identity = {};
