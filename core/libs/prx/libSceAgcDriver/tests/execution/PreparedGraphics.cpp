@@ -64,6 +64,12 @@ void RuntimeImageTableLimits() {
     check(Kind::SampledImage, Role::ImageTable, Role::GuestImages, ShaderRecompiler::RuntimeAbi::ImageTableBinding, 1u);
     check(Kind::StorageImage, Role::ImageStorageTable, Role::GuestImages, ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding, 12u);
     check(Kind::Sampler, Role::SamplerTable, Role::GuestSamplers, 1u, 1u);
+    context.limits.maxPerStageResources = 4u;
+    context.descriptorIndexingLimits.maxPerStageUpdateAfterBindResources = 64u;
+    context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindSampledImages = 16u;
+    context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindSampledImages = 16u;
+    pixel.bindings = {{Kind::SampledImage, Role::GuestImages, 0u, ShaderRecompiler::RuntimeAbi::FirstImageBinding, 6u, {}}};
+    Require(!AgcDriver::Graphics::DrawDescriptorsFit(context, stages, 1u), "an image binding beyond the builder's regular limit fitted in an update-after-bind pool");
 }
 
 struct Fixture {

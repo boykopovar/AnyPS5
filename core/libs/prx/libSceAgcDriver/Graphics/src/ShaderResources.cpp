@@ -3204,11 +3204,16 @@ bool SplitsSets(const Context& context, std::span<const CompiledShader> shaders)
 
 namespace {
 
+std::uint32_t ResourceBindingSet(bool split, std::uint32_t binding) {
+    constexpr auto count = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Count);
+    return split && binding / count == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Stage::Fragment) ? 1u : 0u;
+}
+
 struct SetLayoutPlan {
     bool split = false;
     std::array<std::vector<VkDescriptorSetLayoutBinding>, 2> descriptions;
     std::array<std::vector<VkDescriptorBindingFlags>, 2> bindingFlags;
-    bool storageUpdateAfterBind = false;
+    bool builderFits = true;
     bool updateAfterBind = false;
     std::uint64_t storageBuffers = 0;
     std::uint64_t maxPipelineStorageBuffers = 0;
@@ -3225,13 +3230,17 @@ SetLayoutPlan PlanSetLayouts(const Context& context, std::span<const CompiledSha
     bool updateAfterBind = false;
     bool tablesUpdateAfterBind = false;
     std::uint64_t storageBuffers = 0;
+    std::uint64_t samplers = 0;
+    std::uint64_t sampledImages = 0;
+    const auto& limits = context.limits;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
         const VkShaderStageFlags flags = VulkanStage(shader.stage);
         std::uint64_t stageStorageBuffers = 0;
         std::uint64_t stageResources = shader.stage == ShaderRecompiler::ShaderStage::Fragment ? colorAttachments : 0u;
+        plan.builderFits &= stageResources <= limits.maxPerStageResources;
         for (const auto& binding : shader.program->bindings) {
-            const auto set = binding.descriptorSet == ShaderRecompiler::RuntimeAbi::FragmentDescriptorSet ? 1 : 0;
+            const auto set = ResourceBindingSet(split, binding.binding);
             if (binding.role == ShaderRecompiler::DescriptorRole::ImageTable) {
                 tableFlags[split && shader.stage == ShaderRecompiler::ShaderStage::Fragment ? 1 : 0] |= flags;
                 continue;
@@ -3248,15 +3257,26 @@ SetLayoutPlan PlanSetLayouts(const Context& context, std::span<const CompiledSha
             }
             const bool image = binding.role == ShaderRecompiler::DescriptorRole::GuestImages || binding.role == ShaderRecompiler::DescriptorRole::GuestSamplers;
             const auto type = !image ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER : binding.kind == ShaderRecompiler::DescriptorKind::StorageImage ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : binding.kind == ShaderRecompiler::DescriptorKind::SampledImage ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_SAMPLER;
-            if (type != VK_DESCRIPTOR_TYPE_SAMPLER) stageResources += binding.count;
+            if (type == VK_DESCRIPTOR_TYPE_SAMPLER) {
+                samplers += binding.count;
+                plan.builderFits &= binding.count <= limits.maxPerStageDescriptorSamplers && samplers <= limits.maxDescriptorSetSamplers;
+            } else {
+                stageResources += binding.count;
+            }
+            if (type == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
+                sampledImages += binding.count;
+                plan.builderFits &= binding.count <= limits.maxPerStageDescriptorSampledImages && sampledImages <= limits.maxDescriptorSetSampledImages;
+            }
+            if (type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE) plan.builderFits &= binding.count <= limits.maxPerStageDescriptorStorageImages;
             if (type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) {
                 stageStorageBuffers += binding.count;
                 storageBuffers += binding.count;
             }
-            if (stageStorageBuffers > context.limits.maxPerStageDescriptorStorageBuffers || stageResources > context.limits.maxPerStageResources) updateAfterBind = true;
+            if (stageStorageBuffers > limits.maxPerStageDescriptorStorageBuffers || stageResources > limits.maxPerStageResources) updateAfterBind = true;
             descriptions[set].push_back({binding.binding, type, binding.count, flags, nullptr});
             bindingFlags[set].push_back(0);
         }
+        if (!context.storageBufferUpdateAfterBind) plan.builderFits &= stageStorageBuffers <= limits.maxPerStageDescriptorStorageBuffers;
     }
     for (std::size_t set = 0; set < storageTableFlags.size(); ++set) {
         if (storageTableFlags[set] == 0) continue;
@@ -3272,7 +3292,6 @@ SetLayoutPlan PlanSetLayouts(const Context& context, std::span<const CompiledSha
     if (storageBuffers > context.limits.maxDescriptorSetStorageBuffers) updateAfterBind = true;
     plan.storageBuffers = storageBuffers;
     plan.maxPipelineStorageBuffers = (context.storageBufferUpdateAfterBind && updateAfterBind) ? UpdateAfterBindPoolLimit(context.limits.maxDescriptorSetStorageBuffers, context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers) : context.limits.maxDescriptorSetStorageBuffers;
-    plan.storageUpdateAfterBind = updateAfterBind;
     for (std::size_t set = 0; set < descriptions.size(); ++set) {
         for (std::size_t index = 0; index < descriptions[set].size(); ++index) {
             if (updateAfterBind && context.storageBufferUpdateAfterBind && descriptions[set][index].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER) bindingFlags[set][index] |= VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT;
@@ -3293,8 +3312,7 @@ struct LayoutDescriptors {
 
 bool DrawDescriptorsFit(const Context& context, std::span<const CompiledShader> shaders, std::uint32_t colorAttachments) {
     const auto plan = PlanSetLayouts(context, shaders, colorAttachments);
-    if (plan.storageBuffers > plan.maxPipelineStorageBuffers) return false;
-    if (plan.storageUpdateAfterBind && plan.storageBuffers != 0u && !context.storageBufferUpdateAfterBind) return false;
+    if (!plan.builderFits || plan.storageBuffers > plan.maxPipelineStorageBuffers) return false;
     std::vector<LayoutDescriptors> layout;
     for (std::size_t set = 0; set < plan.descriptions.size(); ++set) {
         if (set == 1u && !plan.split) continue;
@@ -7831,9 +7849,8 @@ void ShaderResources::release() noexcept {
 }
 
 std::uint32_t ShaderResources::setOf(const Binding& binding) const {
-    constexpr auto count = static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Binding::Count);
     if (binding.set >= 0) return static_cast<std::uint32_t>(binding.set);
-    return splitSets && binding.layout.binding / count == static_cast<std::uint32_t>(ShaderRecompiler::RuntimeAbi::Stage::Fragment) ? 1u : 0u;
+    return ResourceBindingSet(splitSets, binding.layout.binding);
 }
 
 VkDescriptorSetLayout ShaderResources::Layout() const {

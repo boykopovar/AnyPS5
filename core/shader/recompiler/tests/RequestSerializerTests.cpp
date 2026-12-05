@@ -1273,15 +1273,20 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{68u, 3u}}) {
-        auto invalid = first;
-        invalid[4] = version;
-        invalid[ditherByte] = dither;
+    request.target.bindlessImages = true;
+    request.context.pixel->ditheredAlphaSamples = 1u;
+    request.context.pixel->singleSampleDither = ShaderRecompiler::SingleSampleDither::E701;
+    const auto bindless = DecodeBase64(serializer.Serialize(request));
+    const auto replay = serializer.Deserialize(EncodeBase64(bindless));
+    Require(bindless[4] == 68u && replay.request.target.bindlessImages && replay.runtimeGraphicsFields == ShaderRecompiler::RuntimeGraphicsFieldsOff);
+    Require(bindless.at(ditherByte) == 3u && replay.request.context.pixel->singleSampleDither == ShaderRecompiler::SingleSampleDither::E701);
+    for (auto invalid : {first, bindless}) {
+        invalid[ditherByte] = 5u;
         bool rejected = false;
         try {
             static_cast<void>(serializer.Deserialize(EncodeBase64(invalid)));
-        } catch (const std::runtime_error&) {
-            rejected = true;
+        } catch (const std::runtime_error& error) {
+            rejected = std::string_view(error.what()) == "RequestSerializer: invalid alpha-to-coverage dither value";
         }
         Require(rejected);
     }

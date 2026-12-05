@@ -1123,6 +1123,8 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
             if (!result.request.graphics.has_value()) throw std::runtime_error("RequestSerializer: specialized image selectors without a graphics context");
             result.request.graphics->specializedImageSelectors = true;
         }
+    } else if (version == BindlessImagesRequestVersion && result.request.shader.stage != ShaderStage::Compute) {
+        result.runtimeGraphicsFields = RuntimeGraphicsFieldsOff;
     }
     if (version >= 63u && reader.Remaining() != 0u) {
         if (!reader.ReadBool()) throw std::runtime_error("RequestSerializer: a written emulated barycentrics flag is clear");
