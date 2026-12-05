@@ -495,6 +495,7 @@ struct ComputePipelineObjects {
     VkPipeline pipeline = VK_NULL_HANDLE;
     VkDescriptorSetLayout resourcesLayout = VK_NULL_HANDLE;
     bool storePages = false;
+    bool pushConstants = false;
     std::mutex splitMutex;
     std::map<std::array<std::uint32_t, 4>, VkPipeline> splitPipelines;
     ~ComputePipelineObjects() {
@@ -514,6 +515,66 @@ struct ComputePipelineKey {
     auto operator<=>(const ComputePipelineKey&) const = default;
     static ComputePipelineKey Of(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return {Graphics::DescribedPipelineIdentity(shader), pushConstants}; }
 };
+
+namespace {
+
+thread_local bool buildingAhead = false;
+
+const char* ComputeBuilderName(ComputeBuildOrigin origin) noexcept {
+    switch (origin) {
+        case ComputeBuildOrigin::JournalReplay: return "boot replay";
+        case ComputeBuildOrigin::Ahead: return "in game, ahead";
+        case ComputeBuildOrigin::AtUse: return "in game";
+    }
+    return "in game";
+}
+
+Graphics::PipelineIdText ComputePipelineIdOf(const ComputePipelineKey& key) noexcept {
+    return Graphics::ComputePipelineId(key.identity.high, key.identity.low, key.pushConstants);
+}
+
+const char* ComputeFirstUse(std::set<ComputePipelineKey>& used, const ComputePipelineKey& key, const char* outcome) noexcept {
+    if (!Graphics::PipelineIdsTraced() || key.identity.Empty() || buildingAhead) return nullptr;
+    try {
+        return used.insert(key).second ? outcome : nullptr;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void TraceComputeFirstUse(const ComputePipelineKey& key, const char* outcome) noexcept {
+    if (outcome != nullptr) Graphics::TracePipelineId("first-use", ComputePipelineIdOf(key).data(), outcome);
+}
+
+void TraceComputeLoad(const ComputePipelineKey& key, const char* outcome, const char* detail) noexcept {
+    if (Graphics::PipelineIdsTraced() && !key.identity.Empty()) Graphics::TracePipelineId("load", ComputePipelineIdOf(key).data(), outcome, detail);
+}
+
+void JoinComputeBuild(std::set<ComputePipelineKey>& joins, const ComputePipelineKey& key) noexcept {
+    if (!Graphics::PipelineIdsTraced()) return;
+    try {
+        joins.insert(key);
+    } catch (...) {
+        return;
+    }
+    TraceComputeLoad(key, "pending", "(another thread is building it)");
+}
+
+void TraceComputeJoinEnd(const ComputePipelineKey& key, bool joined, bool built, const char* builder) noexcept {
+    if (!joined) return;
+    char detail[96];
+    std::snprintf(detail, sizeof(detail), "(joined the %s build)", builder);
+    TraceComputeLoad(key, built ? "built" : "failed", detail);
+}
+
+void TraceComputeCreate(const ComputePipelineKey& key, const char* builder, std::chrono::steady_clock::time_point start, std::size_t words, std::uint64_t programAddress) noexcept {
+    if (!Graphics::PipelineIdsTraced() || key.identity.Empty()) return;
+    char detail[256];
+    std::snprintf(detail, sizeof(detail), "(%s, %.0f ms, %zu SPIR-V words, program 0x%llx)", builder, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), words, static_cast<unsigned long long>(programAddress));
+    Graphics::TracePipelineId("create", ComputePipelineIdOf(key).data(), "built", detail);
+}
+
+}
 
 constexpr std::uint64_t WorkgroupMemoryGranule = 1u << 20u;
 
@@ -804,6 +865,8 @@ struct VulkanDevice::State {
     std::map<ComputePipelineKey, std::shared_future<std::shared_ptr<ComputePipelineObjects>>> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
     std::set<ComputePipelineKey> computePipelinesFailed;
+    std::set<ComputePipelineKey> computeFirstUses;
+    std::set<ComputePipelineKey> computeReplayJoins;
     std::mutex prebuiltGraphicsKeysMutex;
     std::unordered_set<std::uint64_t> prebuiltGraphicsKeys;
     // The journal replay building this device's pipelines on its own threads; drained first at teardown.
@@ -3080,19 +3143,30 @@ std::uint64_t VulkanDevice::ComputePipelinesCreated() const {
     return state->computePipelinesCreated.load(std::memory_order_relaxed);
 }
 
-bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+Graphics::PipelineReplayOutcome VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     const auto key = ComputePipelineKey::Of(shader, pushConstants);
-    if (key.identity.Empty()) return false;
+    if (key.identity.Empty()) return Graphics::PipelineReplayOutcome::Empty;
+    const auto resident = [&] {
+        if (state->computePipelines.contains(key)) return Graphics::PipelineReplayOutcome::Present;
+        if (state->computePipelinesBuilding.contains(key)) return Graphics::PipelineReplayOutcome::Building;
+        return Graphics::PipelineReplayOutcome::Built;
+    };
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
-        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
+        if (const auto found = resident(); found != Graphics::PipelineReplayOutcome::Built) {
+            if (found == Graphics::PipelineReplayOutcome::Building) JoinComputeBuild(state->computeReplayJoins, key);
+            return found;
+        }
     }
     const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
-        if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
+        if (const auto found = resident(); found != Graphics::PipelineReplayOutcome::Built) {
+            if (found == Graphics::PipelineReplayOutcome::Building) JoinComputeBuild(state->computeReplayJoins, key);
+            return found;
+        }
         state->computePipelinesBuilding.emplace(key, building.get_future().share());
     }
     std::shared_ptr<ComputePipelineObjects> objects;
@@ -3105,17 +3179,20 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
     } catch (...) {
         error = std::current_exception();
     }
+    bool joined = false;
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (objects != nullptr) state->computePipelines.try_emplace(key, objects);
         state->computePipelinesBuilding.erase(key);
+        joined = state->computeReplayJoins.erase(key) != 0;
     }
+    TraceComputeJoinEnd(key, joined, objects != nullptr, "boot replay");
     if (error != nullptr) {
         building.set_exception(error);
         std::rethrow_exception(error);
     }
     building.set_value(std::move(objects));
-    return true;
+    return Graphics::PipelineReplayOutcome::Built;
 }
 
 bool VulkanDevice::HasComputePipeline(const ShaderRecompiler::RecompileResult& shader) const {
@@ -3133,8 +3210,6 @@ bool VulkanDevice::ComputePipelineReady(const ShaderRecompiler::RecompileResult&
 }
 
 namespace {
-thread_local bool buildingAhead = false;
-
 bool PauseClockForPipelines() {
     static const bool enabled = [] {
         const auto* value = std::getenv("APS5_PAUSE_CLOCK_FOR_PIPELINES");
@@ -3238,12 +3313,18 @@ VulkanDevice::PipelineAhead VulkanDevice::ComputePipelineAhead(const ShaderRecom
     if (graphicsContext().descriptorCache == nullptr) return PipelineAhead::Unavailable;
     const auto key = ComputePipelineKey::Of(shader, pushStages != 0);
     if (key.identity.Empty()) return PipelineAhead::Unavailable;
-    std::lock_guard pipelines(state->computePipelinesMutex);
-    if (state->computePipelines.contains(key)) return PipelineAhead::Built;
-    if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
-    if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key)) return PipelineAhead::Building;
-    state->computePipelinesQueued.insert(key);
-    return PipelineAhead::Start;
+    auto ahead = PipelineAhead::Start;
+    const char* firstUse = nullptr;
+    {
+        std::lock_guard pipelines(state->computePipelinesMutex);
+        if (state->computePipelines.contains(key)) ahead = PipelineAhead::Built;
+        else if (state->computePipelinesFailed.contains(key)) return PipelineAhead::Unavailable;
+        else if (state->computePipelinesBuilding.contains(key) || state->computePipelinesQueued.contains(key)) ahead = PipelineAhead::Building;
+        else state->computePipelinesQueued.insert(key);
+        firstUse = ComputeFirstUse(state->computeFirstUses, key, ahead == PipelineAhead::Built ? "hit" : ahead == PipelineAhead::Building ? "wait" : "create");
+    }
+    TraceComputeFirstUse(key, firstUse);
+    return ahead;
 }
 
 bool VulkanDevice::ImportGuestMemory(const GuestAllocations::Mapped& ranges, std::uint64_t generation, bool adoptDevice) {
@@ -6799,6 +6880,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     objects->destroyPipeline = state->DeviceFunction<PFN_vkDestroyPipeline>("vkDestroyPipeline");
     objects->module = Graphics::CreateShaderModule(state->DeviceFunction<PFN_vkCreateShaderModule>("vkCreateShaderModule"), state->device, state->graphicsPipelineLibrary, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule");
     objects->resourcesLayout = setLayout;
+    objects->pushConstants = pushStages != 0;
     const auto words = shader.spirv.Words();
     for (std::size_t cursor = 5; cursor < words.size() && (words[cursor] >> 16u) != 0u && (words[cursor] & 0xffffu) != spv::OpFunction; cursor += words[cursor] >> 16u) {
         if ((words[cursor] & 0xffffu) == spv::OpDecorate && (words[cursor] >> 16u) == 4u && cursor + 3u < words.size() && words[cursor + 2u] == spv::DecorationSpecId && words[cursor + 3u] == ShaderRecompiler::PipelineSpecialization::StorePages) objects->storePages = true;
@@ -6857,6 +6939,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         if (buildingAhead) computePipelinesCreatedAhead.fetch_add(1, std::memory_order_relaxed);
     }
     Graphics::LogPipelineStatistics_nid_no_patch(context, objects->pipeline);
+    if (!state->probingFloatControls) TraceComputeCreate(ComputePipelineKey::Of(shader, pushStages != 0), ComputeBuilderName(origin), start, shader.spirv.size(), programAddress);
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline for %zu SPIR-V words in %.0f ms (%s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), ComputePipelineBuildDetails(programAddress, origin, DescribeSpirvShape(shader.spirv.Words())).c_str());
     return objects;
 }
@@ -6888,6 +6971,11 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     if (GuestMemory::GpuMutex().HeldByThisThread()) computePipelinesCreatedLocked.fetch_add(1, std::memory_order_relaxed);
     if (reported) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] created a pipeline variant for %zu SPIR-V words in %.0f ms (workgroup base %u %u %u%s, %s)\n", shader.spirv.size(), std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count(), base[0], base[1], base[2], storePages ? ", store pages" : "", ComputePipelineBuildDetails(programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse, DescribeSpirvShape(shader.spirv.Words())).c_str());
     objects.splitPipelines.emplace(key, pipeline);
+    if (Graphics::PipelineIdsTraced()) {
+        char builder[128];
+        std::snprintf(builder, sizeof(builder), "in game, variant: workgroup offset %u %u %u, store pages %u", base[0], base[1], base[2], storePages ? 1u : 0u);
+        TraceComputeCreate(ComputePipelineKey::Of(shader, objects.pushConstants), builder, start, shader.spirv.size(), programAddress);
+    }
     return pipeline;
 }
 
@@ -6895,23 +6983,31 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     std::shared_future<std::shared_ptr<ComputePipelineObjects>> other;
+    std::shared_ptr<ComputePipelineObjects> resident;
+    const char* firstUse = nullptr;
     if (!pipelineKey.identity.Empty()) {
         std::lock_guard pipelines(state->computePipelinesMutex);
-        if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
-        if (const auto pending = state->computePipelinesBuilding.find(pipelineKey); pending != state->computePipelinesBuilding.end()) other = pending->second;
+        if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) resident = found->second;
+        else if (const auto pending = state->computePipelinesBuilding.find(pipelineKey); pending != state->computePipelinesBuilding.end()) other = pending->second;
         else state->computePipelinesBuilding.emplace(pipelineKey, building.get_future().share());
+        firstUse = ComputeFirstUse(state->computeFirstUses, pipelineKey, resident != nullptr ? "hit" : other.valid() ? "wait" : "create");
     }
+    TraceComputeFirstUse(pipelineKey, firstUse);
+    if (resident != nullptr) return resident;
     const PipelineWaitClockPause pause;
     if (other.valid()) return other.get();
     const auto finish = [&](std::shared_ptr<ComputePipelineObjects> built, std::exception_ptr error) {
         if (pipelineKey.identity.Empty()) return built;
+        bool joined = false;
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
             if (built != nullptr) built = state->computePipelines.try_emplace(pipelineKey, built).first->second;
             state->computePipelinesBuilding.erase(pipelineKey);
+            joined = state->computeReplayJoins.erase(pipelineKey) != 0;
         }
         if (error != nullptr) building.set_exception(error);
         else building.set_value(built);
+        TraceComputeJoinEnd(pipelineKey, joined, error == nullptr && built != nullptr, ComputeBuilderName(buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse));
         return built;
     };
     std::shared_ptr<ComputePipelineObjects> objects;
@@ -6960,8 +7056,15 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::shared_ptr<ComputePipelineObjects> objects = prepared != nullptr ? prepared->objects : nullptr;
     if (objects == nullptr && !pipelineKey.identity.Empty()) {
-        std::lock_guard pipelines(state->computePipelinesMutex);
-        if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) objects = found->second;
+        const char* firstUse = nullptr;
+        {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) {
+                objects = found->second;
+                firstUse = ComputeFirstUse(state->computeFirstUses, pipelineKey, "hit");
+            }
+        }
+        TraceComputeFirstUse(pipelineKey, firstUse);
     }
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     auto& d = Dispatches();
