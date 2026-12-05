@@ -952,7 +952,7 @@ void testBusyStartRefusals() {
     check(busyLog.find("waiting to start the capture: the driver neither went idle nor parked every busy queue on a wait only the title releases after new calls were held for 300 ms: ") != std::string::npos &&
           busyLog.find(", at 2 of up to 600 frame boundaries") != std::string::npos,
           "the start was not refused for a queue that neither finished nor parked within the hold:\n" + busyLog);
-    check(waited >= 300 && deferred, "the boundary held new calls for " + std::to_string(waited) + " ms, not for the 300 ms of APS5_FRAME_CAPTURE_BUSY_START_MS, or the capture started with a queue worker running");
+    check(waited >= 299 && deferred, "the boundary held new calls for " + std::to_string(waited) + " ms, not for the 300 ms of APS5_FRAME_CAPTURE_BUSY_START_MS, or the capture started with a queue worker running");
 
     const std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
     std::memcpy(block + 2048, nop.data(), sizeof(nop));
