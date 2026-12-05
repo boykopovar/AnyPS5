@@ -370,8 +370,11 @@ void SharedReplacementClear(AgcDriver::VulkanDevice& device, const DepthFastClea
     std::memset(metadata, 0xff, DepthFastClearHarness::HtileBytes);
     Fill(first, VK_FORMAT_D32_SFLOAT);
     Fill(second, VK_FORMAT_D32_SFLOAT);
-    const auto a = Plane(first, VK_FORMAT_D32_SFLOAT, htile);
-    const auto b = Plane(second, VK_FORMAT_D32_SFLOAT, htile);
+    auto a = Plane(first, VK_FORMAT_D32_SFLOAT, htile);
+    auto b = Plane(second, VK_FORMAT_D32_SFLOAT, htile);
+    if (write == ReplacementWrite::Cpu || write == ReplacementWrite::PartialCpu) {
+        a.swizzle = b.swizzle = XorSwizzleMode(TextureTileMode::kZ64KBX);
+    }
     const DepthFastClearHarness::DrawOptions initialize{.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS};
     static_cast<void>(DepthFastClearHarness::Draw(device, shaders, a, initialize));
     static_cast<void>(DepthFastClearHarness::Draw(device, shaders, b, initialize));
