@@ -1313,6 +1313,23 @@ void driverTests(const Device& device) {
         recorder.Sync();
         std::cout << "driver table S#: " << samplerTotals.imageSlots << " image slot, " << samplerTotals.samplerSlots << " sampler slots (filter + LOD bias), 2 sampler refusals\n";
     }
+    {
+        constexpr std::uint32_t Format8888Unorm = 56u;
+        const auto descriptor = GuestDescriptor(block.Surface(3u), GuestBlock::SurfaceSide, Format8888Unorm);
+        const std::array<std::uint32_t, 4> normal{0x92u, 0u, 0u, 0u};
+        auto forceDegamma = normal;
+        forceDegamma[0] |= 1u << 20u;
+        AgcDriver::Graphics::DriverBindlessResolver resolver(context);
+        const auto resolve = [&](const auto& sampler) {
+            return resolver.Commit(resolver.Prepare(Abi::MakeKey(descriptor, Interface, Abi::DirectSamplerClass, sampler)));
+        };
+        const auto linear = resolve(normal);
+        const auto srgb = resolve(forceDegamma);
+        const auto texture = std::static_pointer_cast<AgcDriver::Graphics::Texture>(srgb.owner);
+        Require(texture != nullptr && texture->HasSrgbView(), "the test image has no sRGB view");
+        Require(linear.view != srgb.view && srgb.view == texture->SrgbView(false, false),
+            "the force-degamma sampler did not resolve to the texture's sRGB view");
+    }
     recorder.Sync();
     recorder.FlushDeferredReleases();
 }
