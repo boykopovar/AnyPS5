@@ -68,7 +68,7 @@ void APS5_VABI _ZN6webrtc18callback_list_impl21CallbackListReceiversC1Ev_nid_pos
     host.begin = nullptr;
     host.end = nullptr;
     host.capacity = nullptr;
-    host.sendInProgress = false;
+    host.sendInProgress = 0;
     if (!GuestPtr<WebRtcCallbackListReceivers>(receivers).CopyOut(host))
         throw std::invalid_argument("CallbackListReceivers requires an object");
 }
