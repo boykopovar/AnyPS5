@@ -1,4 +1,4 @@
-if(BUILD_TESTING)
+if(BUILD_TESTING AND Python3_Interpreter_FOUND)
     add_test_executable(guest_libc_abort_tests ${LIBS_INCLUDE_DIR}/tests/GuestLibcAbort.cpp)
     target_include_directories(guest_libc_abort_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_libc_abort_tests PRIVATE libc)
