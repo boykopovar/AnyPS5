@@ -432,11 +432,12 @@ std::uint32_t TextureService::refuse(const DeviceImageKeys::Key& key, const std:
     return cappedRejection;
 }
 
-std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layout) {
+std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder) {
     if (view == VK_NULL_HANDLE) return 0u;
     auto& ref = imageSlots[view];
     if (ref.references++ == 0u) {
         try {
+            table.Heap().Collect(recorder.CompletedThrough());
             ref.slot = table.Heap().AllocateImage(DescriptorHeap::Array::SampledImages, view, layout);
         } catch (...) {
             imageSlots.erase(view);
@@ -446,11 +447,12 @@ std::uint32_t TextureService::acquireImage(VkImageView view, VkImageLayout layou
     return ref.slot;
 }
 
-std::uint32_t TextureService::acquireSampler(VkSampler sampler) {
+std::uint32_t TextureService::acquireSampler(VkSampler sampler, Recorder& recorder) {
     if (sampler == VK_NULL_HANDLE) return 0u;
     auto& ref = samplerSlots[sampler];
     if (ref.references++ == 0u) {
         try {
+            table.Heap().Collect(recorder.CompletedThrough());
             ref.slot = table.Heap().AllocateSampler(sampler);
         } catch (...) {
             samplerSlots.erase(sampler);
@@ -505,9 +507,9 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
 
 void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed) {
     auto value = resolution.value;
-    value.slot = acquireImage(resolution.view, resolution.layout);
+    value.slot = acquireImage(resolution.view, resolution.layout, recorder);
     try {
-        value.samplerSlot = acquireSampler(resolution.sampler);
+        value.samplerSlot = acquireSampler(resolution.sampler, recorder);
     } catch (...) {
         auto partial = resolution;
         partial.sampler = VK_NULL_HANDLE;
@@ -605,14 +607,14 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     }
     auto value = fresh.value;
     try {
-        value.slot = acquireImage(fresh.view, fresh.layout);
+        value.slot = acquireImage(fresh.view, fresh.layout, recorder);
     } catch (...) {
         found->second.lastUsed = lastUsed;
         discard(fresh, recorder);
         throw;
     }
     try {
-        value.samplerSlot = acquireSampler(fresh.sampler);
+        value.samplerSlot = acquireSampler(fresh.sampler, recorder);
     } catch (...) {
         found->second.lastUsed = lastUsed;
         auto partial = fresh;

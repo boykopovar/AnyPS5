@@ -241,8 +241,8 @@ private:
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
-    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout);
-    std::uint32_t acquireSampler(VkSampler sampler);
+    std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder);
+    std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder);
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
