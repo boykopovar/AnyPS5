@@ -407,24 +407,26 @@ std::filesystem::path PipelineInputsPath() {
     return path;
 }
 
-void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
+bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture) {
     try {
-        if (!PipelineInputsEnabled() || translated.shader.stage != ShaderRecompiler::ShaderStage::Compute) return;
+        if (!PipelineInputsEnabled() || translated.shader.stage != ShaderRecompiler::ShaderStage::Compute) return true;
         const auto identity = DescribedPipelineIdentity(result);
-        if (identity.Empty()) return;
+        if (identity.Empty()) return true;
         auto input = materializedInput(translated, memory, identity, capture);
         const std::array<CompiledShader, 1> stages{{{ShaderRecompiler::ShaderStage::Compute, &result, 0}}};
         const PipelineInputCompute compute{ComputePipelineInputId(input.id), input.id, PushConstantStages(stages) != 0, identity};
         const auto bytes = requestBytes(input);
         const std::array<InputRequest, 1> requests{std::make_shared<const PipelineInputRequest>(std::move(input))};
-        if (!RunOnPipelineJournalWriter([requests, compute] {
+        if (RunOnPipelineJournalWriter([requests, compute] {
             const auto result = writeInputs(requests, &compute, nullptr);
             if (result.refusal) reportFailure(result.refusal);
-        }, bytes)) reportFailure("the pipeline input writer was unavailable or its queue was full");
+        }, bytes)) return true;
+        reportFailure("the pipeline input writer was unavailable or its queue was full");
     } catch (const std::exception& error) {
         reportFailure(error.what());
     }
+    return false;
 }
 
 std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
