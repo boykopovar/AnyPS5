@@ -373,17 +373,15 @@ int main(int argc, char** argv) {
                          "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs, 6 deferred inputs.\n";
             return Done;
         }
-        if (!options.dryRun) {
-            const auto* launchRoot = std::getenv("ANYPS5_SHADER_CACHE_DIR");
-            if (launchRoot != nullptr && *launchRoot != '\0' && !SameCacheDirectory(launchRoot, options.cacheRoot)) {
-                std::fputs("pipeline warm: ANYPS5_SHADER_CACHE_DIR and --cache-root resolve to different directories\n", stderr);
-                return Failed;
-            }
-            if (LaunchDisables("ANYPS5_NO_SHADER_CACHE") || LaunchDisables("APS5_NO_PIPELINE_JOURNAL") ||
-                LaunchDisables("APS5_NO_PIPELINE_CACHE") || AgcDriver::Graphics::PipelineSwitch("APS5_PIPELINE_JOURNAL_THREADS", 1u) == 0) {
-                std::fputs("pipeline warm: the launch settings disable the shader cache, the pipeline cache, or journal replay\n", stderr);
-                return Uncovered;
-            }
+        const auto* launchRoot = std::getenv("ANYPS5_SHADER_CACHE_DIR");
+        if (launchRoot != nullptr && *launchRoot != '\0' && !SameCacheDirectory(launchRoot, options.cacheRoot)) {
+            std::fputs("pipeline warm: ANYPS5_SHADER_CACHE_DIR and --cache-root resolve to different directories\n", stderr);
+            return Failed;
+        }
+        if (LaunchDisables("ANYPS5_NO_SHADER_CACHE") || LaunchDisables("APS5_NO_PIPELINE_JOURNAL") ||
+            LaunchDisables("APS5_NO_PIPELINE_CACHE") || AgcDriver::Graphics::PipelineSwitch("APS5_PIPELINE_JOURNAL_THREADS", 1u) == 0) {
+            std::fputs("pipeline warm: the launch settings disable the shader cache, the pipeline cache, or journal replay\n", stderr);
+            return Uncovered;
         }
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", options.cacheRoot.string(), false);
         SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0", false);
