@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <stdexcept>
 #include <string>
 #include <vector>
 #ifdef _WIN32
@@ -44,6 +45,16 @@ bool Throws(Function function) {
     try {
         function();
     } catch (const std::exception&) {
+        return true;
+    }
+    return false;
+}
+
+template <typename Function>
+bool ThrowsInvalidArgument(Function function) {
+    try {
+        function();
+    } catch (const std::invalid_argument&) {
         return true;
     }
     return false;
@@ -306,7 +317,7 @@ void CheckGuardedGuestPointers() {
         "_Iput rejects guard stream locale pointer");
     Require(Throws([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &validStream, ' ', reinterpret_cast<char*>(pages.Guard()), 2); }),
         "_Iput rejects guard digits");
-    Require(Throws([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &validStream, ' ', reinterpret_cast<char*>(pages.Guard()), std::size_t{1} << 40); }),
+    Require(ThrowsInvalidArgument([&] { IntegerPut(nullptr, GuestLocale::OutputIterator{false, &narrow.buffer}, &validStream, ' ', reinterpret_cast<char*>(pages.Guard()), std::size_t{1} << 40); }),
         "_Iput rejects huge unreadable digits without OOM");
 
     Require(Throws([&] { WidePut(nullptr, GuestLocale::OutputIterator{false, &wide.buffer}, reinterpret_cast<const std::uint16_t*>(pages.Guard()), 4); }),
