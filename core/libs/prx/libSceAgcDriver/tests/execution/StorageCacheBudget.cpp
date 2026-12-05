@@ -182,7 +182,7 @@ void SharedImageReclaim(AgcDriver::VulkanDevice& device, std::uint64_t base) {
     Require(*reinterpret_cast<const std::uint32_t*>(base) == 0x3f800000u, "reclaim lost the completed shader store");
 }
 
-enum class RetainedBatchCase { Budget, ReleaseOpen, ReleaseSubmitted, EvictSubmitted, ClearSubmitted };
+enum class RetainedBatchCase { Budget, ReleaseOpen, ReleaseSubmitted, EvictSubmitted, ClearSubmitted, WrapperSubmitted };
 
 void CheckReleasedUpload(AgcDriver::VulkanDevice& device, Recorder& recorder, std::uint64_t address, RetainedBatchCase scenario) {
     const bool submitted = scenario != RetainedBatchCase::ReleaseOpen;
@@ -216,6 +216,27 @@ void CheckReleasedUpload(AgcDriver::VulkanDevice& device, Recorder& recorder, st
     }
     device.WaitIdle();
     Require(uploaded.expired(), "the evicted upload survived completion of its batch");
+}
+
+void CheckWrapperHeld(AgcDriver::VulkanDevice& device, Recorder& recorder, std::uint64_t base, std::uint32_t surface) {
+    auto image = Store(device, base, surface);
+    Require(image && image->Cached(), "the stored surface has no cached storage image");
+    const auto bytes = image->BudgetBytes();
+    const std::weak_ptr<StorageTexture> used = image;
+    image.reset();
+    Record(device, base + surface * Stride);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(recorder.Recording(), "the dispatch over the cached image was not left in an open batch");
+        recorder.Submit();
+        const auto before = recorder.InFlightKeptBytes();
+        AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        const auto held = used.lock();
+        Require(held && !held->Cached(), "clearing the cache did not evict the image the submitted dispatch uses");
+        Require(recorder.InFlightKeptBytes() == before + bytes, "an evicted image held by a submitted batch only through its shader resources was not charged to that batch");
+    }
+    device.WaitIdle();
+    Require(used.expired(), "the evicted image survived completion of its batch");
 }
 
 int RetainedBatch(RetainedBatchCase scenario) {
@@ -267,6 +288,10 @@ int RetainedBatch(RetainedBatchCase scenario) {
             device->WaitIdle();
             Require(Store(*device, base, capacity + 1u) != nullptr, "admission failed after the batch released its images");
             Require(StorageTexture::LiveBudgetBytes() <= TestBudget, "admission did not recover the budget after the batch completed");
+        } else if (scenario == RetainedBatchCase::WrapperSubmitted) {
+            retained.reset();
+            device->WaitIdle();
+            CheckWrapperHeld(*device, *recorder, base, MaxSurfaces - 1u);
         } else {
             CheckReleasedUpload(*device, *recorder, base + (MaxSurfaces - 1u) * Stride, scenario);
         }
@@ -394,6 +419,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--release-submitted") return RetainedBatch(RetainedBatchCase::ReleaseSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--evict-submitted") return RetainedBatch(RetainedBatchCase::EvictSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--clear-submitted") return RetainedBatch(RetainedBatchCase::ClearSubmitted);
+        if (argc == 2 && std::string(argv[1]) == "--wrapper-submitted") return RetainedBatch(RetainedBatchCase::WrapperSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--stalled") return Stalled(true);
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";

@@ -2884,7 +2884,9 @@ ShaderResources::ShaderResources(const Context& context, const ShaderRecompiler:
 void ShaderResources::KeepStorageImageBytes(Recorder& recorder) const {
     if (bda != nullptr) bda->KeepBytes(recorder);
     const auto keep = [&](const std::shared_ptr<StorageTexture>& image) {
-        if (image != nullptr && !image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
+        if (image == nullptr) return;
+        recorder.Retain(image);
+        if (!image->Cached()) recorder.KeepBytes(image.get(), static_cast<std::size_t>(image->BudgetBytes()));
     };
     for (const auto& image : storageTextures) keep(image);
     for (const auto& texture : textures) {
@@ -5453,6 +5455,7 @@ bool ShaderResources::reresolveElements(const std::vector<std::size_t>& elements
     for (auto& [i, texture] : replaced) {
         replacedElements.push_back(i);
         recorder->Keep(textures[i]);
+        recorder->Retain(textures[i]->SharedStorageSource());
         textures[i] = std::move(texture);
         depthCopyTextures.erase(std::remove(depthCopyTextures.begin(), depthCopyTextures.end(), i), depthCopyTextures.end());
         if (textures[i]->IsDepthCopy() || textures[i]->HasReuseLookup()) depthCopyTextures.insert(std::lower_bound(depthCopyTextures.begin(), depthCopyTextures.end(), i), i);
