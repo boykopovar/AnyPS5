@@ -305,6 +305,61 @@ void submitWords(std::span<const std::uint32_t> words, std::byte* at) {
     check(sceAgcDriverSubmitDcb(&packet) == 0, "a submission was refused");
 }
 
+void testParkedResumesRefuseUnsavedState() {
+    using namespace AgcDriver::DriverDetail;
+    auto& driver = Driver::Get();
+    auto* const block = allocate();
+    auto* const label = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
+    auto gate = std::atomic_ref<std::uint32_t>(*label);
+    const auto address = reinterpret_cast<std::uintptr_t>(label);
+    const std::array<std::uint32_t, 7> wait{0xc0053c00u, 0x13u, static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u), 1u, 0xffffffffu, 0u};
+    const std::array<std::uint32_t, 5> writeRegister{0xc0033700u, 0u, 0xc340u, 0u, 74u};
+    const auto refusal = [&] {
+        std::string reason;
+        if (!driver.WaitSettledFor(std::chrono::seconds(2))) return std::string("the driver did not settle");
+        std::vector<ParkedSubmission> parked;
+        std::vector<std::uint64_t> finished;
+        const bool resumable = driver.ParkedSubmissions(parked, finished, reason);
+        driver.ReleaseSettled();
+        return resumable ? std::string("the snapshot would resume it") : reason;
+    };
+
+    std::array<std::uint32_t, writeRegister.size() + wait.size()> local{};
+    std::ranges::copy(writeRegister, local.begin());
+    std::ranges::copy(wait, local.begin() + writeRegister.size());
+    submitWords(local, block);
+    const auto localRefusal = refusal();
+    gate.store(1, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(localRefusal.find("after packets of its submission that set queue state") != std::string::npos, "capturing after a local register WRITE_DATA: " + localRefusal);
+
+    const std::array<std::uint32_t, 4> twoRewinds{0xc0005900u, 0u, 0xc0005900u, 0u};
+    std::array<std::uint32_t, writeRegister.size() + twoRewinds.size()> ancestor{};
+    std::ranges::copy(writeRegister, ancestor.begin());
+    std::ranges::copy(twoRewinds, ancestor.begin() + writeRegister.size());
+    auto* const chained = reinterpret_cast<std::uint32_t*>(block + 1024);
+    submitWords(ancestor, block + 1024);
+    const auto firstRefusal = refusal();
+    release(chained + 6);
+    const auto ancestorRefusal = refusal();
+    release(chained + 8);
+    AgcDriverWaitIdle_nid_postfix();
+    check(firstRefusal.find("after packets of its submission that set queue state") != std::string::npos, "capturing at the REWIND after a register WRITE_DATA: " + firstRefusal);
+    check(ancestorRefusal.find("after packets of its submission that set queue state") != std::string::npos, "capturing with a register WRITE_DATA in a REWIND ancestor: " + ancestorRefusal);
+
+    const std::array<std::uint32_t, 4> rewind{0xc0005900u, 0u, 0xc0001000u, 0u};
+    submitWords(rewind, block + 2048);
+    submitWords(wait, block + 3072);
+    gate.store(0, std::memory_order_release);
+    const auto queuedRefusal = refusal();
+    release(reinterpret_cast<std::uint32_t*>(block + 2048) + 1);
+    const bool liveFinished = driver.WaitIdleFor(std::chrono::seconds(2));
+    gate.store(1, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(liveFinished, "the live queue did not honor the wait decision it made at acceptance");
+    check(queuedRefusal.find("with a wait already satisfied when the submission was accepted") != std::string::npos, "capturing a queued wait with an acceptance decision: " + queuedRefusal);
+}
+
 void testWaitingRecorderAdmitsBesideBlockedFlip() {
     const auto directory = clearCaptureAndTrigger();
     auto* const block = allocate();
@@ -648,6 +703,7 @@ int main(int argc, char** argv) {
         testEopFramesCountOnce();
         testFlipsCountPerThread();
         testSettledHoldsAdmissions();
+        testParkedResumesRefuseUnsavedState();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAILED: %s\n", error.what());
         return 1;

@@ -98,6 +98,10 @@ struct Submission {
         const std::uint32_t* origin = nullptr;
     };
     std::vector<RewindReturn> rewindReturns;
+    const std::uint32_t* source = nullptr;
+    std::size_t sourceWords = 0;
+    std::size_t directWords = 0;
+    const Submission* rewindParent = nullptr;
     using PreparedWaits = std::map<std::pair<std::uint32_t, std::uint32_t>, std::shared_ptr<IRenderingWait>>;
     struct IndirectSegment {
         std::size_t start;

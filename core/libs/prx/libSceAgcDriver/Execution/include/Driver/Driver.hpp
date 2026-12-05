@@ -63,6 +63,15 @@ struct PrecheckMemoCounts {
     std::uint64_t records = 0;
 };
 
+struct ParkedSubmission {
+    std::uint32_t queue = 0;
+    std::uint64_t address = 0;
+    std::uint64_t words = 0;
+    std::uint64_t serial = 0;
+    std::uint64_t park = 0;
+    bool operator==(const ParkedSubmission&) const = default;
+};
+
 class Driver {
 public:
     static Driver& Get();
@@ -90,12 +99,14 @@ public:
     bool RewindTailsUnread();
     void WaitForPipelineJournal();
     bool WaitIdleFor(std::chrono::milliseconds timeout);
-    bool WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout);
+    bool WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout, bool* titleWaited = nullptr);
     bool WaitSubmissionPacedFor(std::chrono::milliseconds timeout);
     bool WaitSettledFor(std::chrono::milliseconds timeout);
     void ReleaseSettled();
     bool SettledHeld();
     bool Settled();
+    std::string DescribeBusy();
+    bool ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vector<std::uint64_t>& finishedAhead, std::string& refusal);
     void RegisterVideoOutput(std::uint32_t handle, const std::shared_ptr<IVideoOutput>& output);
     void UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<IVideoOutput>& output);
     bool VideoOutputRegistered(std::uint32_t handle);
@@ -178,6 +189,35 @@ private:
     bool awaitsTitle(std::uint64_t awaited) const;
     bool parkedOnTitle() const;
     bool submissionPaced() const;
+    struct ParkResume {
+        std::uint64_t address = 0;
+        std::uint64_t words = 0;
+        std::uint64_t serial = 0;
+        std::uint64_t copied = 0;
+        std::uint64_t hash = 0;
+    };
+    struct ParkPoint {
+        const Submission* submission = nullptr;
+        std::size_t cursor = 0;
+        bool rewind = false;
+    };
+    static constexpr std::uint64_t ParkInsideIndirect = 1;
+    static constexpr std::uint64_t ParkBeforeReservedFlip = 2;
+    static constexpr std::uint64_t ParkWithoutGuestCommands = 3;
+    static constexpr std::uint64_t ParkAfterQueueState = 4;
+    static constexpr std::uint64_t ParkWordsChanged = 5;
+    static constexpr std::uint64_t ParkWithRegisterLists = 6;
+    static constexpr std::uint64_t ParkWithAcceptedWait = 7;
+    static ParkPoint& parkPoint();
+    static ParkResume resumeAt(const Submission& submission, std::optional<std::size_t> parked);
+    static ParkResume resumeAtRewind(const Submission& stalled);
+    static const char* describeParkRefusal(std::uint64_t reason);
+    struct ParkPointScope {
+        explicit ParkPointScope(const ParkPoint& point) { parkPoint() = point; }
+        ~ParkPointScope() { parkPoint() = {}; }
+        ParkPointScope(const ParkPointScope&) = delete;
+        ParkPointScope& operator=(const ParkPointScope&) = delete;
+    };
     void noteAwaitingTitle(std::uint32_t queue, std::uint64_t awaited);
     void releaseFlipHold();
     void beginFlipReady(std::uint32_t handle);
@@ -477,6 +517,7 @@ private:
         std::atomic<std::uint64_t> mask{0};
         std::atomic<std::uint64_t> shape{0};
         std::atomic<std::uint64_t> generation{0};
+        ParkPoint park;
     };
     struct AwaitedFields {
         std::uint64_t address;

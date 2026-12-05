@@ -155,7 +155,8 @@ FrameRecorder* FrameRecorder::Active() {
 }
 
 FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
-    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()) {}
+    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0),
+      busyStart(std::chrono::milliseconds(readNumber(std::getenv("APS5_FRAME_CAPTURE_BUSY_START_MS"), 0))), origin(std::chrono::steady_clock::now()) {}
 
 FrameCall FrameRecorder::make(FrameCallKind kind) {
     FrameCall call;
@@ -238,7 +239,7 @@ void FrameRecorder::ReserveEopFlip(const FlipInfo& info, std::uint32_t token) {
     emitDelta();
     if (state != State::Recording) return;
     call.ordinal = ++ordinal;
-    std::tie(call.accepted, call.completed) = DriverDetail::Driver::Get().SerialProgress();
+    std::tie(call.accepted, call.completed) = progress();
     writer->WriteCall(call);
     ++recordedCalls;
 }
@@ -314,7 +315,7 @@ void FrameRecorder::recordLocked(FrameCall call, bool prologueCall, std::span<co
     else emitDelta();
     if (state != State::Recording) return;
     call.ordinal = ++ordinal;
-    std::tie(call.accepted, call.completed) = DriverDetail::Driver::Get().SerialProgress();
+    std::tie(call.accepted, call.completed) = progress();
     writer->WriteCall(call);
     ++recordedCalls;
 }
@@ -324,20 +325,23 @@ void FrameRecorder::FrameBoundary() {
     frameBoundaryLocked();
 }
 
-void FrameRecorder::frameBoundaryLocked() {
+bool FrameRecorder::frameBoundaryLocked(bool mayStart) {
     ++boundaries;
     if (state == State::Recording) {
         if (++recordedFrames >= frames) finish();
-        return;
+        return false;
     }
-    if (state == State::Waiting && triggered()) start();
+    if (state != State::Waiting || !mayStart || !triggered()) return false;
+    start();
+    return true;
 }
 
 void FrameRecorder::RewindTailFlips(std::uint64_t flips) {
     std::lock_guard lock(mutex);
+    bool held = false;
     while (rewindTailFlips < flips) {
         ++rewindTailFlips;
-        frameBoundaryLocked();
+        if (frameBoundaryLocked(!held)) held = busyStart.count() != 0;
     }
 }
 
@@ -473,13 +477,13 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         DriverDetail::Driver& driver;
         ~Hold() { driver.ReleaseSettled(); }
     } hold{driver};
-    auto [accepted, completed] = driver.SerialProgress();
+    auto [accepted, completed] = progress();
     if (completed < accepted && (!added.empty() || !blocks.empty())) {
         if (!driver.WaitSettledFor(std::chrono::seconds(10))) {
             stop("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within 10 s");
             return;
         }
-        std::tie(accepted, completed) = driver.SerialProgress();
+        std::tie(accepted, completed) = progress();
     }
     std::vector<std::uint64_t> parked;
     for (const auto& wait : driver.AwaitedWaits()) parked.push_back(wait.address);
@@ -588,21 +592,67 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
 }
 
-void FrameRecorder::start() {
+std::pair<std::uint64_t, std::uint64_t> FrameRecorder::progress() const {
+    auto [accepted, completed] = DriverDetail::Driver::Get().SerialProgress();
+    accepted -= static_cast<std::uint64_t>(finishedBeforeStart.end() - std::ranges::upper_bound(finishedBeforeStart, completed));
+    return {accepted, completed};
+}
+
+void FrameRecorder::refuseStart(StartRefusal kind, const std::string& reason) {
     constexpr std::uint64_t MaxStartAttempts = 600;
     constexpr std::uint64_t WaitingReportEvery = 50;
+    if (startAttempts >= MaxStartAttempts) {
+        std::fprintf(stderr, "[frame-capture] giving up: %s, at all of %llu frame boundaries\n", reason.c_str(), static_cast<unsigned long long>(startAttempts));
+        state = State::Done;
+    } else if (startAttempts == 1 || startAttempts % WaitingReportEvery == 0 || kind != reportedRefusal) {
+        std::fprintf(stderr, "[frame-capture] waiting to start the capture: %s, at %llu of up to %llu frame boundaries\n", reason.c_str(), static_cast<unsigned long long>(startAttempts),
+                     static_cast<unsigned long long>(MaxStartAttempts));
+    }
+    reportedRefusal = kind;
+}
+
+void FrameRecorder::start() {
     ++startAttempts;
     auto& driver = DriverDetail::Driver::Get();
-    if (unrecordedAccepts.load(std::memory_order_acquire) != 0 || !(startIdleWaitForTest ? startIdleWaitForTest() : driver.WaitIdleUnlessTitleWaitsFor(std::chrono::seconds(10)))) {
-        if (startAttempts >= MaxStartAttempts) {
-            std::fprintf(stderr, "[frame-capture] giving up: the driver was not idle, or a guest call was still being accepted, at all of %llu frame boundaries\n", static_cast<unsigned long long>(startAttempts));
-            state = State::Done;
-        } else if (startAttempts == 1 || startAttempts % WaitingReportEvery == 0) {
-            std::fprintf(stderr, "[frame-capture] waiting to start the capture: the driver was not idle, or a guest call was still being accepted, at %llu of up to %llu frame boundaries\n",
-                    static_cast<unsigned long long>(startAttempts), static_cast<unsigned long long>(MaxStartAttempts));
-        }
+    const bool busy = busyStart.count() != 0;
+    const auto deadline = std::chrono::steady_clock::now() + busyStart;
+    const auto held = " after new calls were held for " + std::to_string(busyStart.count()) + " ms";
+    while (busy && unrecordedAccepts.load(std::memory_order_acquire) != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    if (const auto accepting = unrecordedAccepts.load(std::memory_order_acquire); accepting != 0) {
+        refuseStart(StartRefusal::Accepting, "a guest call was still being accepted (" + std::to_string(accepting) + " in progress)" + (busy ? held : ""));
         return;
     }
+    const struct Hold {
+        DriverDetail::Driver& driver;
+        bool taken;
+        ~Hold() {
+            if (taken) driver.ReleaseSettled();
+        }
+    } hold{driver, busy};
+    std::vector<DriverDetail::ParkedSubmission> parked;
+    std::vector<std::uint64_t> finished;
+    if (!busy) {
+        bool titleWaited = false;
+        if (!(startIdleWaitForTest ? startIdleWaitForTest() : driver.WaitIdleUnlessTitleWaitsFor(std::chrono::seconds(10), &titleWaited))) {
+            const auto described = driver.DescribeBusy();
+            if (titleWaited) refuseStart(StartRefusal::TitleWait, "a queue was parked on a wait only the title releases: " + described);
+            else refuseStart(StartRefusal::NotIdle, "the driver was not idle within 10 s: " + described);
+            return;
+        }
+    } else {
+        const auto remaining = std::max(std::chrono::milliseconds(0), std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
+        if (!driver.WaitSettledFor(remaining)) {
+            refuseStart(StartRefusal::NotSettled, "the driver neither went idle nor parked every busy queue on a wait only the title releases" + held + ": " + driver.DescribeBusy());
+            return;
+        }
+        std::string refusal;
+        if (!driver.ParkedSubmissions(parked, finished, refusal)) {
+            refuseStart(StartRefusal::NotResumable, refusal);
+            return;
+        }
+    }
+    finishedBeforeStart = std::move(finished);
+    inFlightAtStart = parked.size();
     rewindTailFlips = std::max(rewindTailFlips, driver.RewindTailFlips());
     if (!GuestMemory::WriteWatched()) throw std::runtime_error("frame capture: the guest write watch is unavailable, so CPU stores during the frames cannot be recorded");
     GuestMemory::SetOwnStoreCompare(true);
@@ -611,7 +661,7 @@ void FrameRecorder::start() {
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     ranges = committedRanges();
-    writer = std::make_unique<FrameCaptureWriter>(directory);
+    writer = std::make_unique<FrameCaptureWriter>(directory, 1, parked.empty() ? 2u : FrameCaptureWriter::CallsVersionResumed);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
     for (auto& range : ranges) {
         if (range.kind == FrameRangeKind::Watched || range.kind == FrameRangeKind::Unwatched) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
@@ -635,6 +685,24 @@ void FrameRecorder::start() {
         if (!writer) return;
         ranges.push_back(range);
     }
+    if (busy) {
+        std::vector<DriverDetail::ParkedSubmission> still;
+        std::string refusal;
+        const bool resumable = driver.ParkedSubmissions(still, finished, refusal);
+        if (!resumable || still != parked || finished != finishedBeforeStart) {
+            writer.reset();
+            std::error_code error;
+            for (const auto name : {FrameCaptureWriter::CallsName, FrameCaptureWriter::MemoryName}) std::filesystem::remove(directory / name, error);
+            std::filesystem::remove(directory, error);
+            GuestMemory::SetOwnStoreCompare(false);
+            GuestMemory::SetLeftWatchCompare(false);
+            ranges.clear();
+            finishedBeforeStart.clear();
+            inFlightAtStart = snapshotBytes = unreadableBytes = hostOnlySampleBytes = 0;
+            refuseStart(StartRefusal::ChangedDuringSnapshot, "a submission in flight changed while the snapshot was read: " + (resumable ? std::string("the parked queues hold other submissions than before it") : refusal));
+            return;
+        }
+    }
     prologueHostPages.clear();
     for (const auto& call : prologue) writer->WriteCall(call);
     std::uintptr_t ringBase = 0;
@@ -650,15 +718,24 @@ void FrameRecorder::start() {
     for (const auto& call : reservations) {
         if (open.contains(call.values.back())) writer->WriteCall(call);
     }
+    for (std::size_t index = 0; index < parked.size(); ++index) {
+        auto resumed = make(FrameCallKind::Submit);
+        resumed.ordinal = ++ordinal;
+        resumed.accepted = index;
+        resumed.queue = parked[index].queue;
+        resumed.address = parked[index].address;
+        resumed.size = parked[index].words;
+        writer->WriteCall(resumed);
+    }
     auto begin = make(FrameCallKind::FrameStart);
     begin.ordinal = ++ordinal;
-    std::tie(begin.accepted, begin.completed) = driver.SerialProgress();
+    std::tie(begin.accepted, begin.completed) = progress();
     begin.values = {boundaries};
     writer->WriteCall(begin);
     state = State::Recording;
     recordedFrames = 0;
-    std::fprintf(stderr, "[frame-capture] started at frame boundary %llu: %zu ranges, %.1f MiB snapshot in %.1f s\n", static_cast<unsigned long long>(boundaries), ranges.size(),
-                 static_cast<double>(snapshotBytes) / (1024.0 * 1024.0), std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count());
+    std::fprintf(stderr, "[frame-capture] started at frame boundary %llu: %zu ranges, %.1f MiB snapshot in %.1f s, %zu submissions in flight resumed at their waits\n", static_cast<unsigned long long>(boundaries),
+                 ranges.size(), static_cast<double>(snapshotBytes) / (1024.0 * 1024.0), std::chrono::duration<double>(std::chrono::steady_clock::now() - startedAt).count(), parked.size());
 }
 
 void FrameRecorder::finish() {
@@ -668,7 +745,7 @@ void FrameRecorder::finish() {
     if (!writer) return;
     auto end = make(FrameCallKind::End);
     end.ordinal = ++ordinal;
-    std::tie(end.accepted, end.completed) = DriverDetail::Driver::Get().SerialProgress();
+    std::tie(end.accepted, end.completed) = progress();
     writer->WriteCall(end);
     writeReferenceFrames();
     writer->Finish(header());
@@ -687,7 +764,7 @@ std::string FrameRecorder::header() const {
     text += ",\"commit\":" + jsonString(APS5_TRACE_COMMIT);
     text += std::string(",\"dirty\":") + (APS5_TRACE_DIRTY < 0 ? "null" : APS5_TRACE_DIRTY != 0 ? "true" : "false");
     text += ",\"arena_base\":" + std::to_string(arenaBase) + ",\"arena_bytes\":" + std::to_string(arenaBytes);
-    text += ",\"start_boundary\":" + std::to_string(startBoundary) + ",\"frames\":" + std::to_string(recordedFrames);
+    text += ",\"start_boundary\":" + std::to_string(startBoundary) + ",\"in_flight_at_start\":" + std::to_string(inFlightAtStart) + ",\"frames\":" + std::to_string(recordedFrames);
     text += ",\"calls\":" + std::to_string(recordedCalls) + ",\"prologue_calls\":" + std::to_string(prologue.size());
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
     text += ",\"memory_groups\":" + std::to_string(deltaGroups) + ",\"delta_bytes\":" + std::to_string(deltaBytes);

@@ -18,6 +18,7 @@
 #include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -49,6 +50,7 @@ public:
 
 private:
     enum class State { Waiting, Recording, Done };
+    enum class StartRefusal { None, Accepting, NotIdle, TitleWait, NotSettled, NotResumable, ChangedDuringSnapshot };
 
     struct Range {
         std::uint64_t address = 0;
@@ -74,7 +76,9 @@ private:
     static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages);
     void emitShaderDelta(std::span<const Shader* const> shaders);
     void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {});
-    void frameBoundaryLocked();
+    void refuseStart(StartRefusal kind, const std::string& reason);
+    std::pair<std::uint64_t, std::uint64_t> progress() const;
+    bool frameBoundaryLocked(bool mayStart = true);
     bool triggered();
     void start();
     void finish();
@@ -93,6 +97,7 @@ private:
     std::uint64_t atBoundary = 0;
     std::uint64_t frames = DefaultFrames;
     bool beforeFirstSubmit = false;
+    std::chrono::milliseconds busyStart{0};
     std::mutex mutex;
     State state = State::Waiting;
     std::unique_ptr<FrameCaptureWriter> writer;
@@ -115,6 +120,9 @@ private:
     std::uint64_t snapshotBytes = 0;
     std::uint64_t recordedCalls = 0;
     std::uint64_t startAttempts = 0;
+    StartRefusal reportedRefusal = StartRefusal::None;
+    std::vector<std::uint64_t> finishedBeforeStart;
+    std::uint64_t inFlightAtStart = 0;
     std::atomic<std::uint64_t> unrecordedAccepts{0};
     inline static std::function<bool()> startIdleWaitForTest;
     std::uint64_t unreadableBytes = 0;

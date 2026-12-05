@@ -1713,7 +1713,7 @@ int run(const Options& options) {
                 replay.outputs.emplace(handle, std::move(output));
             }
             for (auto call = calls.begin(); call != frameStart; ++call) {
-                if (call->kind == FrameCallKind::ReserveEopFlip) replay.execute(*call);
+                if (call->kind == FrameCallKind::ReserveEopFlip || (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed && call->kind == FrameCallKind::Submit)) replay.execute(*call);
             }
         }
         Pass measured{replay.frames.Times().size(), 0, 0.0, replay.paceTimeouts.load(), replay.syntheticReleases.load(), reset.rewritten, reset.rewrittenOwned, reset.compared, reset.flushed, reset.rangeBytes, resetSeconds, reset.verifySeconds, reset.workers, reset.retired};
