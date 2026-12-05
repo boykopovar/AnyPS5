@@ -215,7 +215,28 @@ constexpr std::uint32_t DumpFoldCapacity = 1024;
 constexpr std::uint32_t SampleDumpBytes = 15 * 16 + 8;
 constexpr VkDeviceSize DumpListOffset = 16 + 8 * SegmentFoldCapacity;
 constexpr std::uint32_t SampleDumpPushBytes = 40;
+constexpr std::uint32_t ShaderSampleSlots = 256;
+constexpr std::size_t ShaderSampleTracePrograms = 8;
 std::atomic<std::uint64_t> dumpsQueued{0}, dumpsQueuedInPass{0}, dumpsAtOnce{0}, segmentsClosed{0}, dumpFolds{0}, capacityFolds{0};
+std::atomic<std::int64_t> traceShaderSamplesLeft{[] {
+    const char* text = std::getenv("APS5_TRACE_SHADER_SAMPLES");
+    return text != nullptr ? static_cast<std::int64_t>(std::strtoll(text, nullptr, 10)) : std::int64_t{0};
+}()};
+
+bool TracingShaderSamples() {
+    return traceShaderSamplesLeft.load(std::memory_order_relaxed) > 0;
+}
+
+std::string CountedProgramList(std::span<const std::uint64_t> programs) {
+    if (programs.empty()) return " none";
+    std::string text;
+    for (const auto program : programs) {
+        char entry[24];
+        std::snprintf(entry, sizeof(entry), " 0x%llx", static_cast<unsigned long long>(program));
+        text += entry;
+    }
+    return text;
+}
 
 struct SamplePoolCache {
     VkDevice device;
@@ -591,6 +612,7 @@ bool ProcTable() {
 AgcDriver::Mutex labelTableMutex;
 std::atomic<unsigned> injectedSubmitFailures{0};
 std::atomic<unsigned> injectedDiscardRegistrationFailures{0};
+std::atomic<bool> refusedGpuSampleCounter{false};
 Recorder* labelTableOwner = nullptr;
 // The ranges of the calling worker's queued labels (NoteQueuedLabel, cleared by
 // ForgetQueuedLabels): the flush hook, on the same thread, has them recorded before an access that
@@ -3057,7 +3079,7 @@ void Recorder::KeepStorePagePool(std::unique_ptr<Buffer> pool) {
 void Recorder::CountSamples() {
     GuestMemory::AssertGpuLockHeld("Recorder::CountSamples");
     gpuSampleCounter();
-    countingSamples = true;
+    startCounting();
     if (segmentMode() || open == nullptr || open->samples != VK_NULL_HANDLE) return;
     if (open->renderPass.open) endOpenRenderPass(PassBreak::Samples);
     beginSamples(*open);
@@ -3068,14 +3090,72 @@ std::uint64_t Recorder::SamplesTotal() {
     if (segmentMode() && !Idle()) Sync();
     std::uint64_t total = 0;
     std::memcpy(&total, sampleCounter->Bytes().data(), sizeof(total));
+    std::uint64_t hardware = 0, shader = 0;
+    std::size_t hardwareSegments = 0, shaderReads = 0;
     for (const auto& segment : pendingSamples) {
-        std::uint64_t samples = 0;
-        Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, segment.handle, segment.slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
-        total += samples;
+        const bool counted = segment.counted != VK_NULL_HANDLE;
+        (counted ? shader : hardware) += segmentSamples(segment);
+        ++(counted ? shaderReads : hardwareSegments);
     }
     pendingSamples.clear();
+    if (shaderSamplesDirty && context.shaderSampleCounter != nullptr) {
+        const auto counted = context.shaderSampleCounter->Bytes().first(sizeof(std::uint64_t));
+        std::uint64_t samples = 0;
+        std::memcpy(&samples, counted.data(), sizeof(samples));
+        if (countingSamples) {
+            shader += samples;
+            ++shaderReads;
+        }
+        std::memset(counted.data(), 0, counted.size());
+        shaderSamplesDirty = false;
+    }
+    total += hardware + shader;
     std::memcpy(sampleCounter->Bytes().data(), &total, sizeof(total));
+    const auto dump = sampleDumps++;
+    if (TracingShaderSamples()) {
+        if (shaderReads != 0 && traceShaderSamplesLeft.fetch_sub(1, std::memory_order_relaxed) > 0) {
+            std::fprintf(stderr, "[shader samples] dump %llu (CPU total): occlusion query segments %llu samples in %zu, shader counter %llu samples in %zu reads, total %llu, counted programs%s\n", static_cast<unsigned long long>(dump), static_cast<unsigned long long>(hardware), hardwareSegments, static_cast<unsigned long long>(shader), shaderReads, static_cast<unsigned long long>(total), CountedProgramList(shaderCountedPrograms).c_str());
+        }
+        shaderCountedPrograms.clear();
+    }
     return total;
+}
+
+std::uint64_t Recorder::segmentSamples(const SampleSegment& segment) {
+    std::uint64_t samples = 0;
+    if (segment.counted != VK_NULL_HANDLE) {
+        const auto slots = static_cast<Buffer*>(segment.pool.get())->Bytes();
+        std::memcpy(&samples, slots.data() + sizeof(samples) * segment.slot, sizeof(samples));
+        return samples;
+    }
+    Check(context.Function<PFN_vkGetQueryPoolResults>("vkGetQueryPoolResults")(context.device, segment.handle, segment.slot, 1, sizeof(samples), &samples, sizeof(samples), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT), "vkGetQueryPoolResults occlusion");
+    return samples;
+}
+
+void Recorder::traceShaderSamples(std::uint64_t dump, VkDeviceAddress target, std::uint64_t address, std::uint32_t blocks, std::size_t first) {
+    auto programs = std::move(shaderCountedPrograms);
+    shaderCountedPrograms.clear();
+    const auto begin = pendingSamples.begin() + static_cast<std::ptrdiff_t>(std::min(first, pendingSamples.size()));
+    if (std::none_of(begin, pendingSamples.end(), [](const SampleSegment& segment) { return segment.counted != VK_NULL_HANDLE; })) return;
+    if (traceShaderSamplesLeft.fetch_sub(1, std::memory_order_relaxed) <= 0) return;
+    const auto enabled = blocks & 0xffffu;
+    const auto word = address != 0 && enabled != 0u ? address + 16u * static_cast<std::uint64_t>(std::countr_zero(enabled)) : 0u;
+    open->completions.push_back([this, dump, target, address, word, segments = std::vector<SampleSegment>(begin, pendingSamples.end()), programs = std::move(programs)] {
+        std::uint64_t hardware = 0, shader = 0;
+        std::size_t hardwareSegments = 0, shaderReads = 0;
+        for (const auto& segment : segments) {
+            const bool counted = segment.counted != VK_NULL_HANDLE;
+            (counted ? shader : hardware) += segmentSamples(segment);
+            ++(counted ? shaderReads : hardwareSegments);
+        }
+        char written[48] = "unreadable";
+        if (word != 0 && GuestMemory::Accessible(reinterpret_cast<const void*>(word), 2 * sizeof(std::uint32_t))) {
+            std::array<std::uint32_t, 2> value{};
+            std::memcpy(value.data(), reinterpret_cast<const void*>(word), sizeof(value));
+            std::snprintf(written, sizeof(written), "%llu%s", static_cast<unsigned long long>(value[0] | (static_cast<std::uint64_t>(value[1] & 0x7fffffffu) << 32u)), (value[1] & 0x80000000u) != 0u ? "" : " (not ready)");
+        }
+        std::fprintf(stderr, "[shader samples] dump %llu (GPU) to 0x%llx (device 0x%llx): occlusion query segments %llu samples in %zu, shader counter %llu samples in %zu reads, total written %s, counted programs%s\n", static_cast<unsigned long long>(dump), static_cast<unsigned long long>(address), static_cast<unsigned long long>(target), static_cast<unsigned long long>(hardware), hardwareSegments, static_cast<unsigned long long>(shader), shaderReads, written, CountedProgramList(programs).c_str());
+    });
 }
 
 void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
@@ -3085,6 +3165,54 @@ void Recorder::NoteSampledDraw(VkCommandBuffer commands) {
         return;
     }
     if (open->sampleActive) open->samplesDrawn = true;
+}
+
+void Recorder::NoteShaderCountedDraw(VkCommandBuffer commands, std::uint64_t program) {
+    if (context.shaderSampleCounter == nullptr) return;
+    shaderSamplesDirty = true;
+    if (TracingShaderSamples() && shaderCountedPrograms.size() < ShaderSampleTracePrograms && std::ranges::find(shaderCountedPrograms, program) == shaderCountedPrograms.end()) shaderCountedPrograms.push_back(program);
+    if (open == nullptr) return;
+    open->shaderSamples = true;
+    if (countingSamples && segmentMode() && commands == open->commands && open->segmentActive) endSegment(*open);
+}
+
+bool Recorder::CountsShaderSamples() const {
+    return context.shaderSampleCounter != nullptr && segmentMode();
+}
+
+void Recorder::startCounting() {
+    if (!countingSamples) {
+        settleShaderSamples();
+        shaderCountedPrograms.clear();
+    }
+    countingSamples = true;
+}
+
+void Recorder::settleShaderSamples() {
+    if (!shaderSamplesDirty || context.shaderSampleCounter == nullptr || !segmentMode()) return;
+    const auto commands = Commands();
+    const auto counter = context.shaderSampleCounter->Handle();
+    recordBarrier(commands, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
+    std::uint32_t barriers = 2;
+    if (countingSamples) {
+        if (shaderSlots == nullptr || shaderSlotNext == ShaderSampleSlots) {
+            shaderSlots = std::make_shared<Buffer>(context, sizeof(std::uint64_t) * ShaderSampleSlots, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT);
+            shaderSlotNext = 0;
+        }
+        const auto slot = shaderSlotNext++;
+        const VkBufferCopy region{0, sizeof(std::uint64_t) * static_cast<VkDeviceSize>(slot), sizeof(std::uint64_t)};
+        context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, counter, shaderSlots->Handle(), 1, &region);
+        recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0);
+        ++barriers;
+        reserveSampleRestore(*open);
+        pendingSamples.push_back({shaderSlots, VK_NULL_HANDLE, slot, open->sampleBatch, shaderSlots->Handle()});
+    }
+    context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, counter, 0, sizeof(std::uint64_t), 0u);
+    recordBarrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_HOST_READ_BIT);
+    CountBarriers(CommandClass::Copy, barriers);
+    open->shaderSamples = true;
+    if (!countingSamples) open->countingStarted = true;
+    shaderSamplesDirty = false;
 }
 
 void Recorder::NoteDrawTraceToken(std::uint64_t token) noexcept {
@@ -3112,7 +3240,7 @@ void Recorder::NoteFaultToken(AgcDriver::FaultToken token) noexcept {
 bool Recorder::gpuSampleCounter() {
     if (sampleCounterState != 0) return sampleCounterState > 0;
     sampleCounterState = -1;
-    if (!context.bufferDeviceAddress) return false;
+    if (!context.bufferDeviceAddress || refusedGpuSampleCounter.load(std::memory_order_relaxed)) return false;
     VkShaderModule module = VK_NULL_HANDLE;
     try {
         sampleCounter = std::make_unique<Buffer>(context, DumpListOffset + 16 * DumpFoldCapacity, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
@@ -3322,14 +3450,23 @@ void Recorder::endSegment(Batch& batch) {
 
 void Recorder::copySegments(VkCommandBuffer commands, std::uint32_t count) {
     Require(count <= pendingSamples.size() && count <= SegmentFoldCapacity, "occlusion segments exceed the fold capacity");
-    const auto copy = function(cmdCopyQueryPoolResults, "vkCmdCopyQueryPoolResults");
     for (std::uint32_t i = 0; i < count;) {
         const auto& first = pendingSamples[i];
         std::uint32_t run = 1;
-        while (i + run < count && pendingSamples[i + run].handle == first.handle && pendingSamples[i + run].slot == first.slot + run) ++run;
-        copy(commands, first.handle, first.slot, run, sampleCounter->Handle(), 16 + 8 * static_cast<VkDeviceSize>(i), 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+        while (first.counted == VK_NULL_HANDLE && i + run < count && pendingSamples[i + run].handle == first.handle && pendingSamples[i + run].slot == first.slot + run) ++run;
+        copySegment(commands, first, i, run);
         i += run;
     }
+}
+
+void Recorder::copySegment(VkCommandBuffer commands, const SampleSegment& segment, std::uint32_t index, std::uint32_t run) {
+    const auto target = 16 + 8 * static_cast<VkDeviceSize>(index);
+    if (segment.counted != VK_NULL_HANDLE) {
+        const VkBufferCopy region{sizeof(std::uint64_t) * static_cast<VkDeviceSize>(segment.slot), target, sizeof(std::uint64_t)};
+        context.Function<PFN_vkCmdCopyBuffer>("vkCmdCopyBuffer")(commands, segment.counted, sampleCounter->Handle(), 1, &region);
+        return;
+    }
+    function(cmdCopyQueryPoolResults, "vkCmdCopyQueryPoolResults")(commands, segment.handle, segment.slot, run, sampleCounter->Handle(), target, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
 }
 
 void Recorder::reserveSampleRestore(const Batch& batch) {
@@ -3421,7 +3558,6 @@ void Recorder::endSamples(Batch& batch) {
 
 void Recorder::foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t blocks) {
     const auto commands = batch.commands;
-    const auto copy = function(cmdCopyQueryPoolResults, "vkCmdCopyQueryPoolResults");
     const auto push = function(cmdPushConstants, "vkCmdPushConstants");
     const auto dispatch = function(cmdDispatch, "vkCmdDispatch");
     const auto bindCompute = context.ComputeBinding();
@@ -3431,7 +3567,7 @@ void Recorder::foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t b
         if (done != 0) recordBarrier(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
         for (std::uint32_t i = 0; i < count; ++i) {
             const auto& segment = pendingSamples[done + i];
-            copy(commands, segment.handle, segment.slot, 1, sampleCounter->Handle(), 16 + 8 * i, 8, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT);
+            copySegment(commands, segment, i);
             if (segment.pool != nullptr) batch.kept.push_back(segment.pool);
         }
         done += count;
@@ -3468,12 +3604,21 @@ void Recorder::foldSamples(Batch& batch, VkDeviceAddress target, std::uint32_t b
 bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::uint32_t blocks) {
     GuestMemory::AssertGpuLockHeld("Recorder::DumpSamples");
     if (target == 0 || !gpuSampleCounter()) return false;
-    countingSamples = true;
+    startCounting();
     flushDeferredDispatch();
+    const auto dump = sampleDumps++;
     if (segmentMode()) {
         ensureOpen();
+        settleShaderSamples();
         if (address != 0 && LabelRunsPerBatch() && pendingSamples.size() < SegmentFoldCapacity && open->queuedDumps < DumpFoldCapacity) {
             if (open->segmentActive) endSegment(*open);
+            if (TracingShaderSamples()) {
+                std::size_t first = 0;
+                for (const auto& earlier : open->run.queued) {
+                    if (earlier.dumpTarget != 0) first = earlier.dumpSegments;
+                }
+                traceShaderSamples(dump, target, address, blocks, first);
+            }
             if (open->renderPass.open) dumpsQueuedInPass.fetch_add(1, std::memory_order_relaxed);
             if (open->run.queued.empty()) storeRuns.fetch_add(1, std::memory_order_relaxed);
             auto& queued = open->run.queued.emplace_back();
@@ -3487,6 +3632,7 @@ bool Recorder::DumpSamples(VkDeviceAddress target, std::uint64_t address, std::u
         }
         FlushStores();
         Commands();
+        if (TracingShaderSamples()) traceShaderSamples(dump, target, address, blocks, 0);
         foldSamples(*open, target, blocks);
         dumpsAtOnce.fetch_add(1, std::memory_order_relaxed);
         return true;
@@ -5140,6 +5286,10 @@ bool Recorder::SubmitHeld() const {
     return submitHold != VK_NULL_HANDLE || (heldSerial != 0 && unsignaled(heldSerial));
 }
 
+void Recorder::RefuseGpuSampleCounterForTest(bool refuse) {
+    refusedGpuSampleCounter.store(refuse, std::memory_order_relaxed);
+}
+
 void Recorder::FailNextSubmitsForTest(unsigned count) {
     injectedSubmitFailures.store(count, std::memory_order_relaxed);
 }
@@ -5931,6 +6081,8 @@ void Recorder::finish(std::unique_ptr<Batch> batch, bool wait, int source, bool 
 }
 
 void Recorder::discard(std::unique_ptr<Batch> batch) noexcept {
+    if (batch->shaderSamples) shaderSamplesDirty = true;
+    if (batch->countingStarted) countingSamples = false;
     std::erase_if(pendingSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     std::erase_if(batch->foldedSamples, [&](const SampleSegment& sample) { return sample.batch == batch->sampleBatch; });
     if (pendingSamples.size() + batch->foldedSamples.size() <= pendingSamples.capacity()) {
