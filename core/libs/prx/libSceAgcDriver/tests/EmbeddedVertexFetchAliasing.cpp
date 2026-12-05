@@ -27,5 +27,20 @@ int main() {
             }
         }
     }
+    for (const bool glc : {false, true}) {
+        const std::array<std::uint32_t, 10> code{
+            0xf4000004u, 0xfa00000cu,
+            0xf4080005u, 0u,
+            glc ? 0xf6010006u : 0xf6000006u, 0xfa000000u,
+            0x02140b08u,
+            0xe00c2000u, 0x80000b0au,
+            0xbf810000u,
+        };
+        const auto plan = EmbeddedVertexFetchAnalyzer{}.Analyze(RdnaInstructionDecoder{}.Decode(code), 0, 2, 0, 16, 64u);
+        if (plan.loads.size() != (glc ? 0u : 1u)) {
+            std::fprintf(stderr, "s_atomic_swap glc=%d into the descriptor left %zu planned loads\n", glc, plan.loads.size());
+            ++failures;
+        }
+    }
     return failures == 0 ? 0 : 1;
 }
