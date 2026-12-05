@@ -969,52 +969,32 @@ void testBusyStartRefusals() {
 }
 
 void testSnapshotRefusesReleasedWait() {
-    constexpr std::size_t BulkBytes = 256u << 20;
     auto* const recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "the frame recorder is not active");
     const auto directory = clearCaptureAndTrigger();
     const auto memory = directory / FrameCaptureWriter::MemoryName;
-    auto* const bulk = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(BulkBytes, 65536));
-    check(bulk != nullptr, "cannot allocate guest memory");
-    GuestArena::GuestArenaCommit_nid_postfix(bulk, BulkBytes, 0x04, BulkBytes);
     {
-        GuestAllocations::Mutation mutation;
-        mutation.Add(bulk, BulkBytes, true, true, true);
+        FrameCaptureWriter previous(directory);
+        FrameCall end{};
+        end.kind = FrameCallKind::End;
+        previous.WriteCall(end);
+        previous.Finish(R"({"previous":true})");
     }
-    for (std::size_t index = 0; index < BulkBytes; ++index) bulk[index] = static_cast<std::byte>((index * 13 + 5) & 0xff);
     auto* const block = allocate();
     auto* const done = reinterpret_cast<std::uint32_t*>(block + BlockBytes / 2);
     auto* const control = submitParkedRewind(block, done);
-    std::atomic<bool> abandoned{false};
-    std::atomic<bool> released{false};
-    std::thread title([&] {
-        std::error_code error;
-        while (!abandoned.load() && !std::filesystem::exists(memory, error)) std::this_thread::yield();
-        if (abandoned.load()) return;
-        release(control);
-        released.store(true);
-    });
-    const struct Joined {
-        std::atomic<bool>& abandoned;
-        std::thread& thread;
-        ~Joined() {
-            abandoned.store(true);
-            if (thread.joinable()) thread.join();
-        }
-    } joined{abandoned, title};
-    const auto refusedLog = boundaryLog(*recorder, "a frame boundary whose parked REWIND the title releases while the snapshot is read");
-    const bool during = released.load();
-    abandoned.store(true);
-    title.join();
-    if (!released.load()) release(control);
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([&] { release(control); });
+    const auto refusedLog = boundaryLog(*recorder, "a frame boundary whose parked REWIND is released during snapshot startup");
+    AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
     AgcDriverWaitIdle_nid_postfix();
     char expected[256];
     std::snprintf(expected, sizeof(expected), "waiting to start the capture: a submission in flight changed while the snapshot was read: the wait of queue 0x0 at 0x%llx was released or satisfied, at 1 of up to 600 frame boundaries",
                   static_cast<unsigned long long>(addressOf(control)));
     const bool refused = refusedLog.find(expected) != std::string::npos;
-    if (!refused && !during) throw Inconclusive("the title thread did not release the REWIND before the snapshot was read");
     check(refused, "the capture started although the title released the parked REWIND while the snapshot was read:\n" + refusedLog);
-    check(!std::filesystem::exists(directory), "the start abandoned after its snapshot left capture files behind");
+    const FrameCaptureReader previous(directory);
+    check(!previous.Truncated() && previous.Header().find("\"previous\":true") != std::string::npos, "a refused start discarded the previous capture");
+    check(std::distance(std::filesystem::directory_iterator(directory), {}) == 3, "a refused start left staging files behind");
     check(std::atomic_ref<std::uint32_t>(*done).load() == 1, "the REWIND tail released during the snapshot did not run");
 
     const auto startedLog = boundaryLog(*recorder, "the frame boundary after the abandoned start");

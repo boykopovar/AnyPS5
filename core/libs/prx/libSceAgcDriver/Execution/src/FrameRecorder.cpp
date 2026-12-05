@@ -587,6 +587,10 @@ void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {
     startIdleWaitForTest = std::move(wait);
 }
 
+void FrameRecorder::SetBeforeSnapshotValidationForTest(std::function<void()> action) {
+    beforeSnapshotValidationForTest = std::move(action);
+}
+
 std::pair<std::uint64_t, std::uint64_t> FrameRecorder::progress() const {
     auto [accepted, completed] = DriverDetail::Driver::Get().SerialProgress();
     accepted -= static_cast<std::uint64_t>(finishedBeforeStart.end() - std::ranges::upper_bound(finishedBeforeStart, completed));
@@ -656,7 +660,7 @@ void FrameRecorder::start() {
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     ranges = committedRanges();
-    writer = std::make_unique<FrameCaptureWriter>(directory, 1, parked.empty() ? 2u : FrameCaptureWriter::CallsVersionResumed);
+    writer = std::make_unique<FrameCaptureWriter>(directory, 1, parked.empty() ? 2u : FrameCaptureWriter::CallsVersionResumed, busy);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
     for (auto& range : ranges) {
         if (range.kind == FrameRangeKind::Watched || range.kind == FrameRangeKind::Unwatched) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
@@ -681,14 +685,12 @@ void FrameRecorder::start() {
         ranges.push_back(range);
     }
     if (busy) {
+        if (beforeSnapshotValidationForTest) beforeSnapshotValidationForTest();
         std::vector<DriverDetail::ParkedSubmission> still;
         std::string refusal;
         const bool resumable = driver.ParkedSubmissions(still, finished, refusal);
         if (!resumable || still != parked || finished != finishedBeforeStart) {
             writer.reset();
-            std::error_code error;
-            for (const auto name : {FrameCaptureWriter::CallsName, FrameCaptureWriter::MemoryName}) std::filesystem::remove(directory / name, error);
-            std::filesystem::remove(directory, error);
             GuestMemory::SetOwnStoreCompare(false);
             GuestMemory::SetLeftWatchCompare(false);
             ranges.clear();
@@ -698,6 +700,7 @@ void FrameRecorder::start() {
             return;
         }
     }
+    writer->Publish();
     prologueHostPages.clear();
     for (const auto& call : prologue) writer->WriteCall(call);
     std::uintptr_t ringBase = 0;
