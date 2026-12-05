@@ -13404,6 +13404,11 @@ void unorm4_4_4_4TargetTests() {
         const auto proxy = AgcDriver::Graphics::DecodeState(blending);
         Require(proxy.color.dccAddress == keyed.color.dccAddress && proxy.color.blendProxy && proxy.blend.blendEnable && proxy.blend.colorBlendOp == VK_BLEND_OP_MAX && proxy.blend.alphaBlendOp == VK_BLEND_OP_MAX, "a MAX blend into a DCC 4_4_4_4 unorm target did not use an unpacked attachment");
         Require(AgcDriver::Graphics::ExportPackings(proxy)[0] == ColorExportPacking::None && AgcDriver::Graphics::ExportMappings(proxy)[0] == 0xe4u, "the DCC blend proxy received packed or component-swapped fragment output");
+        auto partial = blending;
+        partial.context[0x1e0] = 0x40000161u;
+        partial.context[0x8e] = 7u;
+        const auto masked = AgcDriver::Graphics::DecodeState(partial);
+        Require(masked.color.blendProxy && masked.blend.colorWriteMask == 7u && masked.blend.colorBlendOp == VK_BLEND_OP_MAX, "an equal MAX equation was refused for a partial DCC blend");
         struct NibbleClear {
             AgcDriver::Graphics::DccKeys keys;
             std::uint16_t word;

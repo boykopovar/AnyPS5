@@ -2227,6 +2227,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             }
         }
         if (color.blendProxy && state.blendEnable) {
+            const bool split = state.srcColorBlendFactor != state.srcAlphaBlendFactor || state.dstColorBlendFactor != state.dstAlphaBlendFactor || state.colorBlendOp != state.alphaBlendOp;
             if ((state.colorWriteMask & 7u) == 0u) {
                 state.srcColorBlendFactor = VK_BLEND_FACTOR_ONE;
                 state.dstColorBlendFactor = VK_BLEND_FACTOR_ZERO;
@@ -2237,7 +2238,6 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 state.dstAlphaBlendFactor = VK_BLEND_FACTOR_ZERO;
                 state.alphaBlendOp = VK_BLEND_OP_ADD;
             }
-            const bool split = state.srcColorBlendFactor != state.srcAlphaBlendFactor || state.dstColorBlendFactor != state.dstAlphaBlendFactor || state.colorBlendOp != state.alphaBlendOp;
             if ((color.componentMapping == 0x1bu || color.componentMapping == 0x93u) && split) {
                 char detail[96];
                 std::snprintf(detail, sizeof(detail), " (CB_BLEND_CONTROL 0x%08x, exported mask 0x%x, component mapping 0x%02x)", blend, exportedMask, color.componentMapping);

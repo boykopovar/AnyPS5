@@ -7,6 +7,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
@@ -35,6 +36,14 @@
 #include <string>
 #include <utility>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
 
 namespace {
 
@@ -368,7 +377,20 @@ void BlendTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std:
         std::memset(keys.data, 0x40, KeyBytes);
         const auto clear = ClearWord(DccKeys::Clear0001, swap);
         const std::string what = "a MAX blend over DCC clear keys with component swap " + std::to_string(swap);
-        Draw(device, color, Float32Export, distinctChannels);
+        if (swap == swaps.front().first) {
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+            std::shared_ptr<AgcDriver::Graphics::StorageTexture> resident;
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                resident = AgcDriver::Graphics::CachedStorageSurface(context, AgcDriver::Graphics::SurfaceForTarget(color));
+            }
+            const auto imageBytes = resident->BudgetBytes();
+            const auto cachedBytes = AgcDriver::Graphics::TextureCacheUsage().storageBytes;
+            Draw(device, color, Float32Export, distinctChannels);
+            Require(resident->BudgetBytes() > imageBytes && AgcDriver::Graphics::TextureCacheUsage().storageBytes - cachedBytes == resident->BudgetBytes() - imageBytes, "the storage cache did not charge the blend proxy allocation");
+        } else {
+            Draw(device, color, Float32Export, distinctChannels);
+        }
         ExpectSurface(device, block, layout, std::vector<std::uint16_t>(block.bytes / 2u, clear), drawn | clear, what);
         RequireUncompressedKeys(keys, what);
     }

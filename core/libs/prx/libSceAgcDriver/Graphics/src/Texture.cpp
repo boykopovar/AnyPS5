@@ -2748,6 +2748,7 @@ VkImageView StorageTexture::blendProxyView(std::uint8_t mapping) {
             proxyImage = VK_NULL_HANDLE;
             throw;
         }
+        if (Cached()) UpdateStorageImageBudget(*this);
     }
     if (blendProxyPool == VK_NULL_HANDLE) blendProxyPool = CreateBlendProxyPool(context);
     const auto packed = StorageView(0, false, true);
