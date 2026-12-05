@@ -225,21 +225,27 @@ void Run(const std::string& mode, std::string_view watch) {
     request.target.spirvVersion = 0x00010300u;
     request.target.subgroupSize = 32u;
     if (mode == "busy-preparation") {
-        std::unique_lock lock(shader->prepared->mutex);
-        auto speculative = std::async(std::launch::async, [&] {
-            using namespace AgcDriver::GuestMemory;
-            const RefuseWaits refusal;
-            try {
-                static_cast<void>(InvocationFor(*shader, 0, request));
-            } catch (const WouldWait& error) {
-                return error.Reason() == WaitRefusal::Preparation;
-            }
-            return false;
-        });
-        const auto ready = speculative.wait_for(std::chrono::seconds(2));
-        lock.unlock();
-        const bool refused = speculative.get();
-        Require(ready == std::future_status::ready && refused, "a speculative invocation waited for a busy preparation mutex");
+        const auto check = [&] {
+            std::unique_lock lock(shader->prepared->mutex);
+            auto speculative = std::async(std::launch::async, [&] {
+                using namespace AgcDriver::GuestMemory;
+                const RefuseWaits refusal;
+                try {
+                    static_cast<void>(InvocationFor(*shader, 0, request));
+                } catch (const WouldWait& error) {
+                    return error.Reason() == WaitRefusal::Preparation;
+                }
+                return false;
+            });
+            const auto ready = speculative.wait_for(std::chrono::seconds(2));
+            lock.unlock();
+            const bool refused = speculative.get();
+            Require(ready == std::future_status::ready && refused, "a speculative invocation waited for a busy preparation mutex");
+        };
+        check();
+        std::ranges::fill(shader->code.Mutable(), 0xbf810000u);
+        request.shader.code = shader->code;
+        check();
         return;
     }
     if (mode == "disabled") {
