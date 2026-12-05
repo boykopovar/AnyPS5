@@ -285,6 +285,9 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
     if (!in) throw std::runtime_error("cannot open " + path.string());
     FileHeader header{};
     in.read(reinterpret_cast<char*>(&header), sizeof(header));
+    if (in.bad() || (scan.size >= sizeof(header) && in.gcount() != sizeof(header))) {
+        throw std::runtime_error("cannot read the pipeline input store header");
+    }
     if (in.gcount() != sizeof(header)) return scan;
     scan.format = header.format;
     scan.headerValid = header.magic == PipelineInputsMagic && header.format == PipelineInputsFormat;
@@ -298,7 +301,7 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         in.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
         RecordHeader record{};
         in.read(reinterpret_cast<char*>(&record), sizeof(record));
-        if (in.gcount() != sizeof(record)) break;
+        if (in.gcount() != sizeof(record)) throw std::runtime_error("cannot read a pipeline input record header");
         if (record.payloadBytes > MaxEncodedRecordBytes) {
             scan.oversizedRecord = true;
             break;
@@ -313,7 +316,8 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         if (end > scan.size) break;
         payload.resize(static_cast<std::size_t>(record.payloadBytes));
         in.read(reinterpret_cast<char*>(payload.data()), static_cast<std::streamsize>(payload.size()));
-        if (in.gcount() != static_cast<std::streamsize>(payload.size()) || ShaderRecompiler::HashBytes(payload) != record.payloadHash) break;
+        if (in.gcount() != static_cast<std::streamsize>(payload.size())) throw std::runtime_error("cannot read a pipeline input record");
+        if (ShaderRecompiler::HashBytes(payload) != record.payloadHash) break;
         visit({cursor, record, payload});
         cursor = end;
         scan.validBytes = cursor;
@@ -462,7 +466,8 @@ std::vector<std::byte> EncodePipelineInputCompute(const PipelineInputCompute& co
     return EncodePipelineInputRecord(PipelineInputKind::Compute, PipelineInputsRecordVersion, fields);
 }
 
-PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
+PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
+    const std::function<void(const PipelineInputRequest&)>& visitRequest) {
     PipelineInputsContents contents;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>> seenRequests;
     std::set<std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>> seenCompute;
@@ -497,6 +502,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
                 if (!build.Done()) return skipped("unreadable: malformed build");
                 if (PipelineRequestInputId(request) != id) return skipped("unreadable: input id mismatch");
                 if (!seenRequests.emplace(id, request.stage, request.sourceVersion).second) return skipped("duplicate: record held twice");
+                if (visitRequest) return visitRequest(request);
                 if (request.request.size() > MaxRetainedRequestBytes - retainedRequestBytes) {
                     return skipped("unreadable: decoded pipeline input requests exceed 512 MiB");
                 }

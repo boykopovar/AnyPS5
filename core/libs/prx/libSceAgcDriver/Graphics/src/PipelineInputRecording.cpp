@@ -118,10 +118,13 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
     const auto size = present ? std::filesystem::file_size(path) : 0;
     const auto stamp = present ? std::optional(std::filesystem::last_write_time(path)) : std::nullopt;
     if (index.size != size || index.stamp != stamp) {
-        const auto previous = ReadPipelineInputs(path);
-        if (previous.present && !previous.headerValid) throw std::runtime_error("incompatible pipeline input store");
         Index current;
-        for (const auto& entry : previous.requests) current.requests.insert(entry.id);
+        const auto previous = ReadPipelineInputs(path, [&](const PipelineInputRequest& entry) {
+            current.requests.insert(entry.id);
+        });
+        if (previous.present && !previous.headerValid && !previous.skipped.contains("unreadable: file header missing")) {
+            throw std::runtime_error("could not read a compatible pipeline input store");
+        }
         for (const auto& entry : previous.compute) current.compute.insert(entry.id);
         current.size = size;
         current.validBytes = previous.validBytes;
@@ -132,7 +135,7 @@ void writeComputeInput(const PipelineInputRequest& request, const PipelineInputC
     const bool addRequest = !index.requests.contains(request.id);
     const bool addCompute = !index.compute.contains(compute.id);
     if (!addRequest && !addCompute) return;
-    const auto header = present ? std::vector<std::byte>{} : EncodePipelineInputsHeader();
+    const auto header = index.validBytes == 0 ? EncodePipelineInputsHeader() : std::vector<std::byte>{};
     const auto requestBytes = addRequest ? EncodePipelineInputRequest(request) : std::vector<std::byte>{};
     const auto computeBytes = addCompute ? EncodePipelineInputCompute(compute) : std::vector<std::byte>{};
     const auto bytesToWrite = header.size() + requestBytes.size() + computeBytes.size();

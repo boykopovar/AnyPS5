@@ -1204,7 +1204,8 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
         const bool cacheSwitches = argc >= 2 && std::string(argv[1]) == "--cache-switches";
         if (cacheSwitches) SetEnvironment("APS5_HEADLESS_PIPELINE_CACHE", "1");
-        const bool computeInput = argc == 2 && std::string_view(argv[1]) == "--compute-input";
+        const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
+        const bool computeInput = recoverInputHeader || (argc == 2 && std::string_view(argv[1]) == "--compute-input");
         if (computeInput) SetEnvironment("APS5_PIPELINE_INPUTS", "1");
         struct Cleanup {
             std::filesystem::path directory;
@@ -1219,6 +1220,12 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             if (computeInput) {
                 using namespace AgcDriver::Graphics;
+                if (recoverInputHeader) {
+                    const auto path = PipelineInputsPath();
+                    std::filesystem::create_directories(path.parent_path());
+                    std::ofstream partialHeader(path, std::ios::binary);
+                    Require(static_cast<bool>(partialHeader.put('x')), "could not seed the incomplete input store header");
+                }
                 Block block(BlockBytes);
                 const auto words = AddressWords(block);
                 const auto code = ComputeCode(0);

@@ -68,6 +68,13 @@ int main() try {
             contents.compute.back().id == compute.id && !contents.compute.back().pushConstants, "one push-constant mode was removed as a duplicate");
     Require(contents.requests.size() == 2 && contents.requests.back().id == request.id &&
             contents.requests.back().sourceVersion == laterRequest.sourceVersion, "one source version was removed as a duplicate");
+    unsigned streamedRequests = 0;
+    const auto streamed = ReadPipelineInputs(file, [&](const PipelineInputRequest& entry) {
+        Require(entry.id == request.id && entry.request == request.request, "streamed input did not preserve the request");
+        ++streamedRequests;
+    });
+    Require(streamedRequests == 2 && streamed.requests.empty() && streamed.validBytes == contents.validBytes,
+            "streaming the requests changed the valid prefix or retained the decoded body");
     const auto& decoded = contents.requests.front();
     Require(decoded.id == request.id && decoded.request == request.request && decoded.switches == request.switches &&
             decoded.target == request.target && decoded.context == request.context && decoded.imageViews == request.imageViews,
