@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -236,7 +237,11 @@ public:
     };
 
     void assign(std::size_t size, bool flag) {
-        words.assign((size + WordBits - 1u) / WordBits, flag ? ~std::uint64_t{0} : 0u);
+        const auto wordCount = (size + WordBits - 1u) / WordBits;
+        const auto retainedWords = std::min(words.size(), wordCount);
+        const auto fillWord = flag ? ~std::uint64_t{0} : 0u;
+        words.resize(wordCount, fillWord);
+        std::fill_n(words.begin(), retainedWords, fillWord);
         if (flag && size % WordBits != 0u) words.back() &= (std::uint64_t{1} << (size % WordBits)) - 1u;
         count = size;
     }
