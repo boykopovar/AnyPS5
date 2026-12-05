@@ -9,6 +9,7 @@
 #include "prx/libc/include/HostThreadSlot.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ThreadScratch.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/CommandCheckpoints.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DrawStageTimingKeys.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ReferenceStorage.hpp"
@@ -67,6 +68,7 @@ namespace AgcDriver::Graphics {
 namespace {
 
 Recorder* activeRecorder = nullptr;
+std::atomic<unsigned> writeOnlyHazardRecorders{0};
 
 bool DrawProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -818,8 +820,32 @@ std::size_t SizeBucket(std::uint64_t bytes) {
     return 5;
 }
 
+struct ReachWriterKey {
+    std::uint64_t program;
+    bool indirect;
+    std::uint32_t writer;
+    std::uint32_t reader;
+    GuestMemory::ReadSite site;
+    bool operator<(const ReachWriterKey& other) const {
+        return std::tie(program, indirect, writer, reader, site) < std::tie(other.program, other.indirect, other.writer, other.reader, other.site);
+    }
+};
+
+struct ReachWriterTotals {
+    std::uint64_t count = 0;
+    double waitedMs = 0;
+    HookSyncOutcomes outcomes;
+    std::uint64_t reachBytes = 0;
+};
+
+constexpr std::size_t MaxReachWriters = 256;
+
 struct HookSyncStats {
     std::map<HookSyncKey, HookSyncTotals> byKey;
+    std::map<ReachWriterKey, ReachWriterTotals> byWriter;
+    ReachWriterTotals writerOverflow{};
+    std::uint64_t reachCount = 0, storeCount = 0;
+    double reachMs = 0, storeMs = 0;
     std::uint64_t count = 0, openTargets = 0, signaledTargets = 0, batchesFinished = 0;
     HookSyncOutcomes outcomes;
     double waitedMs = 0;
@@ -836,6 +862,44 @@ HookSyncStats& HookSyncs() {
 bool HookSyncProfiled() {
     static const bool profiled = std::getenv("APS5_PROFILE_DRAW") != nullptr && std::getenv("APS5_NO_HOOKSYNC_PROFILE") == nullptr;
     return profiled;
+}
+
+thread_local Recorder::WriteSource currentWriter{};
+
+Recorder::WriteSource NotedWriteSource() {
+    auto source = currentWriter;
+    source.queue = GuestMemory::CurrentPacket().queue;
+    return source;
+}
+
+void ReportReachWriters(const HookSyncStats& stats) {
+    std::vector<std::pair<const ReachWriterKey*, const ReachWriterTotals*>> hot;
+    hot.reserve(stats.byWriter.size());
+    for (const auto& [key, totals] : stats.byWriter) hot.emplace_back(&key, &totals);
+    const auto shown = std::min<std::size_t>(hot.size(), 16);
+    std::partial_sort(hot.begin(), hot.begin() + static_cast<std::ptrdiff_t>(shown), hot.end(), [](const auto& a, const auto& b) { return a.second->waitedMs > b.second->waitedMs; });
+    const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
+    std::string report;
+    char text[256];
+    std::snprintf(text, sizeof(text), "[reach-writers] (10 s) reach-only syncs %llu/%.0fms, store syncs %llu/%.0fms; top reach-only by wait (program writer->reader site: count/ms, unchanged open/unsignaled, changed, largest range MiB):", count(stats.reachCount), stats.reachMs, count(stats.storeCount), stats.storeMs);
+    report += text;
+    for (std::size_t i = 0; i < shown; ++i) {
+        const auto& key = *hot[i].first;
+        const auto& totals = *hot[i].second;
+        const auto& k = totals.outcomes;
+        char program[32];
+        if (key.program != 0) std::snprintf(program, sizeof(program), "0x%llx%s", static_cast<unsigned long long>(key.program), key.indirect ? " indirect" : "");
+        else std::snprintf(program, sizeof(program), "other");
+        std::snprintf(text, sizeof(text), " [%s 0x%x->0x%x %s: %llu/%.0fms u%llu/%llu c%llu %.0f]", program, key.writer, key.reader, GuestMemory::ReadSiteName(key.site), count(totals.count), totals.waitedMs, count(k.unchangedOpen), count(k.unchangedPending), count(k.changed), static_cast<double>(totals.reachBytes) / (1024.0 * 1024.0));
+        report += text;
+    }
+    if (stats.writerOverflow.count != 0) {
+        const auto& totals = stats.writerOverflow;
+        const auto& k = totals.outcomes;
+        std::snprintf(text, sizeof(text), " [overflow: %llu/%.0fms u%llu/%llu c%llu %.0f]", count(totals.count), totals.waitedMs, count(k.unchangedOpen), count(k.unchangedPending), count(k.changed), static_cast<double>(totals.reachBytes) / (1024.0 * 1024.0));
+        report += text;
+    }
+    AgcDriver::ProfilePrint_nid_no_patch("%s\n", report.c_str());
 }
 
 std::string PacketName(std::uint32_t opcode) {
@@ -883,6 +947,7 @@ void ReportHookSyncs(HookSyncStats& stats) {
         report += text;
     }
     AgcDriver::ProfilePrint_nid_no_patch("%s\n", report.c_str());
+    ReportReachWriters(stats);
     stats = HookSyncStats{};
 }
 
@@ -892,7 +957,7 @@ class HookSyncScope {
 public:
     HookSyncScope(const Recorder& recorder, std::uint64_t address, std::size_t bytes) : enabled(HookSyncProfiled()), address(address), bytes(bytes) {
         if (!enabled) return;
-        info = recorder.DescribePendingWrite(address, bytes);
+        info = recorder.DescribePendingWrite(address, bytes, true);
         const auto packet = GuestMemory::CurrentPacket();
         key = HookSyncKey{packet.queue, packet.opcode, GuestMemory::CurrentReadSite(), {}};
         // Frame 0 is the hook's caller (the GuestMemory entry, or the driver code when the entry
@@ -939,6 +1004,20 @@ public:
         }();
         ++(totals.outcomes.*outcome);
         ++(stats.outcomes.*outcome);
+        if (info.has_value()) {
+            (info->reachOnly ? stats.reachCount : stats.storeCount) += 1;
+            (info->reachOnly ? stats.reachMs : stats.storeMs) += ms;
+            if (info->reachOnly) {
+                const ReachWriterKey writerKey{info->writer.program, info->writer.indirect, info->writer.queue, key.queue, key.site};
+                auto it = stats.byWriter.find(writerKey);
+                if (it == stats.byWriter.end() && stats.byWriter.size() < MaxReachWriters) it = stats.byWriter.emplace(writerKey, ReachWriterTotals{}).first;
+                auto& writer = it != stats.byWriter.end() ? it->second : stats.writerOverflow;
+                ++writer.count;
+                writer.waitedMs += ms;
+                ++(writer.outcomes.*outcome);
+                writer.reachBytes = std::max(writer.reachBytes, info->reachBytes);
+            }
+        }
         if (now - stats.lastReport > std::chrono::seconds(10)) ReportHookSyncs(stats);
     }
     HookSyncScope(const HookSyncScope&) = delete;
@@ -1293,6 +1372,7 @@ void WriteNvCheckpointToken(const Context& context, VkCommandBuffer commands, st
         auto setCheckpoint = reinterpret_cast<PFN_vkCmdSetCheckpointNV>(context.deviceProc(context.device, "vkCmdSetCheckpointNV"));
         if (setCheckpoint == nullptr) return;
         EmitNvCheckpointToken(commands, static_cast<AgcDriver::FaultToken>(token), setCheckpoint);
+        NoteRecordedCheckpoint(commands, static_cast<AgcDriver::FaultToken>(token));
     } catch (...) {
     }
 }
@@ -1454,6 +1534,7 @@ Recorder::~Recorder() {
     } catch (const std::exception& error) {
         std::fprintf(stderr, "[gpu] recorder teardown: %s\n", error.what());
     }
+    setWriteOnlyHazards(false);
     if (open != nullptr) discard(std::move(open));
     ForgetHtileMasks_nid_no_patch(id);
     progressWatcher.reset();
@@ -1687,6 +1768,7 @@ void CommandState::SetViewports(const Context& context, std::span<const VkViewpo
 
 void CommandState::ExecuteCommands(const Context& context, std::uint32_t count, const VkCommandBuffer* buffers) {
     context.tracked(&DeviceFunctions::cmdExecuteCommands, "vkCmdExecuteCommands")(commands, count, buffers);
+    Invalidate();
 }
 
 void CommandState::SetDepthBias(const Context& context, float constant, float clamp, float slope) {
@@ -2123,6 +2205,7 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
         const auto reason = !pass.open ? pass.closedBy : forced || contentsDiffer ? PassBreak::Forced : PassBreak::Segment;
         const auto commands = Commands();
         open->passHazards.Clear();
+        setWriteOnlyHazards(false);
         open->passHazards.BeginPass();
         return {commands, false, true, reason};
     }
@@ -2136,7 +2219,10 @@ Recorder::DrawPassStart Recorder::StartDrawPass(std::uint64_t key, bool forced, 
     const bool elide = merge && hazard == PassHazard::None;
     endOpenRenderPass(reason, !merge);
     const auto commands = Commands();
-    if (!elide) open->passHazards.Clear();
+    if (!elide) {
+        open->passHazards.Clear();
+        setWriteOnlyHazards(false);
+    }
     open->passHazards.BeginPass();
     return {commands, false, !elide, reason};
 }
@@ -2153,6 +2239,7 @@ void Recorder::LeaveRenderPassOpen(std::uint64_t key, std::uint32_t timing, bool
     pass.key = key;
     pass.fenced = pass.fenced || fenced;
     open->passHazards.Add(access);
+    if (open->passHazards.HasWriteOnly()) setWriteOnlyHazards(true);
 }
 
 void Recorder::AfterRenderPass(std::function<void(Recorder&)> work) {
@@ -2162,6 +2249,18 @@ void Recorder::AfterRenderPass(std::function<void(Recorder&)> work) {
 
 void Recorder::SealPassWriteOnly() {
     if (open != nullptr) open->passHazards.SealWriteOnly();
+    setWriteOnlyHazards(false);
+}
+
+bool Recorder::HasWriteOnlyHazards() {
+    return writeOnlyHazardRecorders.load(std::memory_order_relaxed) != 0;
+}
+
+void Recorder::setWriteOnlyHazards(bool present) {
+    if (hasWriteOnlyHazards == present) return;
+    hasWriteOnlyHazards = present;
+    if (present) writeOnlyHazardRecorders.fetch_add(1, std::memory_order_relaxed);
+    else writeOnlyHazardRecorders.fetch_sub(1, std::memory_order_relaxed);
 }
 
 bool Recorder::RenderPassOpen() const {
@@ -4245,6 +4344,7 @@ bool Recorder::noteWrite(std::uint64_t address, std::size_t bytes, bool ownLabel
     if (published != nullptr && !SnapshotCovers(published.get(), address, end)) published = nullptr;
     open->writeValues.push_back(static_cast<std::int16_t>(value));
     open->writeWords.push_back(word);
+    if (HookSyncProfiled()) open->writeSources.push_back(NotedWriteSource());
     if (!ownLabel) markOverwritten(address, end);
     // A poller waiting on this range learns that the open batch may now hold its producer.
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
@@ -4275,6 +4375,7 @@ void Recorder::noteWriteOn(Batch& batch, std::uint64_t address, std::size_t byte
     if (published != nullptr && !SnapshotCovers(published.get(), address, address + bytes)) published = nullptr;
     batch.writeValues.push_back(-1);
     batch.writeWords.push_back(-1);
+    if (HookSyncProfiled()) batch.writeSources.push_back(NotedWriteSource());
     if (!ownLabel) markOverwritten(address, address + bytes);
     if (activeRecorder == this) writeGeneration.fetch_add(1, std::memory_order_release);
     if (!SnapshotCovers(address, address + bytes)) {
@@ -4666,6 +4767,27 @@ bool Recorder::PendingReadOverlaps(std::uint64_t address, std::size_t bytes, boo
     return false;
 }
 
+Recorder::GuestTouch Recorder::UnfinishedGuestTouch() const {
+    const auto touch = [](const Batch& batch) {
+        if (!batch.completions.empty() || !batch.validations.empty()) return GuestTouch::Completions;
+        if (!batch.writes.empty() || !batch.labelDwords.empty()) return GuestTouch::Writes;
+        if (batch.run.open || !batch.run.queued.empty() || !batch.keyStores.empty() || batch.queuedDumps != 0) return GuestTouch::Stores;
+        if (!batch.reads.empty() || !batch.readLists.empty()) return GuestTouch::Reads;
+        return GuestTouch::None;
+    };
+    if (!finishing.empty()) return GuestTouch::Completions;
+    if (open != nullptr) {
+        if (const auto found = touch(*open); found != GuestTouch::None) return found;
+    }
+    for (const auto& batch : inFlight) {
+        const auto found = touch(*batch);
+        if (found == GuestTouch::None || (found != GuestTouch::Completions && signaled(*batch))) continue;
+        return found;
+    }
+    if (!ReadTrackingEnabled() && !Idle()) return GuestTouch::Reads;
+    return GuestTouch::None;
+}
+
 std::optional<Recorder::PendingReadInfo> Recorder::DescribePendingRead(std::uint64_t address, std::size_t bytes) const {
     if (bytes == 0) return std::nullopt;
     const auto end = address + bytes;
@@ -4684,7 +4806,7 @@ Recorder::ReadStatistics Recorder::ReadCounts() {
     return counts;
 }
 
-std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::uint64_t address, std::size_t bytes) const {
+std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::uint64_t address, std::size_t bytes, bool classifyReach) const {
     if (bytes == 0) return std::nullopt;
     const auto end = address + bytes;
     // The same choice SyncThrough makes: the open batch forces a full Sync, otherwise the newest
@@ -4696,12 +4818,35 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
         }
         return nullptr;
     };
+    const auto hasStore = [&](const Batch& batch) {
+        for (std::size_t i = 0; i < batch.writes.size(); ++i) {
+            if (batch.writeValues[i] != ReachValue && address < batch.writes[i].second && batch.writes[i].first < end) return true;
+        }
+        return false;
+    };
+    const auto classify = [&](const Batch& batch, auto olderBegin, PendingWriteInfo info) {
+        if (!classifyReach) return info;
+        std::optional<std::size_t> firstReach;
+        for (std::size_t i = 0; i < batch.writes.size(); ++i) {
+            if (!(address < batch.writes[i].second && batch.writes[i].first < end)) continue;
+            if (batch.writeValues[i] != ReachValue) return info;
+            if (!firstReach.has_value()) firstReach = i;
+        }
+        if (!firstReach.has_value()) return info;
+        for (auto older = olderBegin; older != inFlight.rend(); ++older) {
+            if (hasStore(**older)) return info;
+        }
+        info.reachOnly = true;
+        info.reachBytes = batch.writes[*firstReach].second - batch.writes[*firstReach].first;
+        if (*firstReach < batch.writeSources.size()) info.writer = batch.writeSources[*firstReach];
+        return info;
+    };
     // With SyncThrough disabled every hit is a full Sync: the open batch (if any) is submitted and
     // everything in flight finishes, whichever batch noted the range.
     const bool syncAll = !SyncThroughEnabled();
     const auto allBatches = inFlight.size() + (open != nullptr ? 1 : 0);
     if (open != nullptr) {
-        if (const auto* range = firstOverlap(*open)) return PendingWriteInfo{submissions + 1, true, false, range->first, range->second, inFlight.size() + 1};
+        if (const auto* range = firstOverlap(*open)) return classify(*open, inFlight.rbegin(), PendingWriteInfo{submissions + 1, true, false, range->first, range->second, inFlight.size() + 1});
     }
     std::size_t finished = inFlight.size();
     for (auto it = inFlight.rbegin(); it != inFlight.rend(); ++it, --finished) {
@@ -4709,10 +4854,20 @@ std::optional<Recorder::PendingWriteInfo> Recorder::DescribePendingWrite(std::ui
         if (range == nullptr) continue;
         // In flight means submitted, so the fence is live; signaled = the GPU already ran it.
         const bool signaled = gpuDone(**it);
-        if (syncAll) return PendingWriteInfo{submissions + (open != nullptr ? 1 : 0), open != nullptr, signaled, range->first, range->second, allBatches};
-        return PendingWriteInfo{(*it)->serial, false, signaled, range->first, range->second, finished};
+        if (syncAll) return classify(**it, std::next(it), PendingWriteInfo{submissions + (open != nullptr ? 1 : 0), open != nullptr, signaled, range->first, range->second, allBatches});
+        return classify(**it, std::next(it), PendingWriteInfo{(*it)->serial, false, signaled, range->first, range->second, finished});
     }
     return std::nullopt;
+}
+
+Recorder::WriterProgramScope::WriterProgramScope(std::uint64_t program, bool indirect) : previousProgram(currentWriter.program), previousIndirect(currentWriter.indirect) {
+    currentWriter.program = program;
+    currentWriter.indirect = indirect;
+}
+
+Recorder::WriterProgramScope::~WriterProgramScope() {
+    currentWriter.program = previousProgram;
+    currentWriter.indirect = previousIndirect;
 }
 
 bool Recorder::HasCompletions() const {
@@ -5030,6 +5185,7 @@ void Recorder::Submit() {
         for (const auto& [begin, end] : notedReads(*open)) open->readGeneration = std::max(open->readGeneration, GuestMemory::CollectWrites(begin, end - begin));
     }
     auto batch = std::move(open);
+    setWriteOnlyHazards(false);
     struct DiscardUnsubmitted {
         Recorder& recorder;
         std::unique_ptr<Batch>& batch;

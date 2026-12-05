@@ -8,6 +8,7 @@
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/HostStreams.hpp"
 #include "prx/libkernel/File/include/RandomDevice.hpp"
+#include "prx/libkernel/Semaphore/include/Ksem.hpp"
 #include "prx/libkernel/Socket/include/SocketPoll.hpp"
 #include "prx/libkernel/Socket/include/SocketRuntime.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -73,8 +74,16 @@ constexpr std::uint32_t NOTE_TIMER_PRECMASK = NOTE_SECONDS | NOTE_MSECONDS | NOT
 constexpr std::uint16_t KNOTE_CLEARED_FLAGS = EV_ADD | EV_DELETE | EV_ENABLE | EV_DISABLE | EV_FORCEONESHOT;
 constexpr std::uint64_t ZERO_TIMER_CHANGE_INTERVAL_NS = 100'000;
 
-std::mutex g_kqueueMutex;
-std::unordered_map<int, KernelEqueueRef> g_kqueues;
+struct KqueueRegistry {
+    std::mutex mutex;
+    std::unordered_map<int, KernelEqueueRef> queues;
+};
+
+KqueueRegistry& Kqueues() {
+    static auto* registry = new KqueueRegistry();
+    return *registry;
+}
+
 std::mutex g_kqueueWatchMutex;
 
 int PosixFailure(int error) {
@@ -87,9 +96,9 @@ int GuestErrno(int sceError) {
 }
 
 KernelEqueueRef FindKqueue(int descriptor) {
-    std::lock_guard lock(g_kqueueMutex);
-    const auto found = g_kqueues.find(descriptor);
-    return found != g_kqueues.end() ? found->second : KernelEqueueRef{};
+    std::lock_guard lock(Kqueues().mutex);
+    const auto found = Kqueues().queues.find(descriptor);
+    return found != Kqueues().queues.end() ? found->second : KernelEqueueRef{};
 }
 
 int ReserveDescriptor() {
@@ -173,9 +182,6 @@ std::int64_t DescriptorLowWater(const KernelEvent& change) {
     if ((change.fflags & NOTE_LOWAT) == 0 || !GuestSockets::IsOpen(static_cast<int>(change.ident))) {
         return 0;
     }
-    if (change.data < 1 && change.filter == EVFILT_WRITE) {
-        NotImplemented_nid_no_patch("kevent: EVFILT_WRITE with NOTE_LOWAT below 1 on a socket");
-    }
     if (change.data > 1 && GuestSockets::Type(static_cast<int>(change.ident)) != 1) {
         NotImplemented_nid_no_patch("kevent: NOTE_LOWAT above 1 on a socket that is not a stream");
     }
@@ -193,7 +199,7 @@ void RejectEdgeWriteMark(const KernelEvent& change, std::int64_t lowWater) {
 }
 
 bool LowWaterAlwaysMet(const KernelEvent& change) {
-    return change.filter == EVFILT_READ && (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsOpen(static_cast<int>(change.ident));
+    return (change.fflags & NOTE_LOWAT) != 0 && change.data < 1 && GuestSockets::IsOpen(static_cast<int>(change.ident));
 }
 
 int AddStandardInputKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
@@ -218,7 +224,7 @@ bool PollEdge(KernelEqueueEvent* e) {
     std::int64_t data = 0;
     bool eof = false;
     if (!GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof)) {
-        if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident))) {
+        if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident)) || (e->event.filter == EVFILT_WRITE && !GuestSockets::Sendable(static_cast<int>(e->event.ident)))) {
             watch.armed = false;
             return false;
         }
@@ -329,6 +335,11 @@ int AddKqueueKnote(const KernelEqueueRef& queue, const KernelEqueueRef& watched,
 
 int AddDescriptorKnote(const KernelEqueueRef& queue, KernelEvent& change, std::uint16_t flags) {
     const int descriptor = static_cast<int>(change.ident);
+    if (IsKsemDescriptor(descriptor)) {
+        change.fflags = 0;
+        change.data = 0;
+        return GUEST_EINVAL;
+    }
     if (const auto watched = FindKqueue(descriptor)) {
         if (change.filter != EVFILT_READ) {
             return GUEST_EINVAL;
@@ -469,7 +480,7 @@ void TouchUserKnote(KernelEqueueEvent& event, KernelEvent& change) {
     }
     event.event.data = change.data;
     if ((change.flags & EV_CLEAR) != 0) {
-        event.triggered = false;
+        event.triggered = event.forcedOneshot;
     }
 }
 
@@ -565,6 +576,7 @@ int ModifyKnote(const KernelEqueueRef& queue, KernelEvent& change, bool setDefau
         if ((change.flags & EV_FORCEONESHOT) != 0) {
             event.event.flags = static_cast<std::uint16_t>(event.event.flags | EV_ONESHOT);
             event.triggered = true;
+            event.forcedOneshot = true;
         }
         if (event.enabled && event.filter.pollFunc == PollEdge) {
             static_cast<EdgeWatch::Watch*>(event.filter.data)->armed = true;
@@ -682,8 +694,8 @@ int ReserveKqueueDescriptor() {
 }
 
 void RegisterKqueueDescriptor(int descriptor, KernelEqueueRef queue) {
-    std::lock_guard lock(g_kqueueMutex);
-    g_kqueues[descriptor] = std::move(queue);
+    std::lock_guard lock(Kqueues().mutex);
+    Kqueues().queues[descriptor] = std::move(queue);
 }
 
 KernelEqueueRef FindKqueueDescriptor(int descriptor) {
@@ -700,13 +712,13 @@ void KqueueDescriptorClosed(int descriptor) {
     KernelEqueueRef closed;
     std::vector<KernelEqueueRef> queues;
     {
-        std::lock_guard lock(g_kqueueMutex);
-        const auto found = g_kqueues.find(descriptor);
-        if (found != g_kqueues.end()) {
+        std::lock_guard lock(Kqueues().mutex);
+        const auto found = Kqueues().queues.find(descriptor);
+        if (found != Kqueues().queues.end()) {
             closed = std::move(found->second);
-            g_kqueues.erase(found);
+            Kqueues().queues.erase(found);
         }
-        for (const auto& [kqueueDescriptor, queue] : g_kqueues) {
+        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
             queues.push_back(queue);
         }
     }
@@ -721,8 +733,8 @@ void KqueueDescriptorClosed(int descriptor) {
 void KqueueSignalSent(int guest) {
     std::vector<KernelEqueueRef> queues;
     {
-        std::lock_guard lock(g_kqueueMutex);
-        for (const auto& [kqueueDescriptor, queue] : g_kqueues) {
+        std::lock_guard lock(Kqueues().mutex);
+        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
             queues.push_back(queue);
         }
     }
@@ -736,8 +748,8 @@ void KqueueSignalSent(int guest) {
 
 static std::vector<KernelEqueueRef> AllKqueues() {
     std::vector<KernelEqueueRef> queues;
-    std::lock_guard lock(g_kqueueMutex);
-    for (const auto& [kqueueDescriptor, queue] : g_kqueues) {
+    std::lock_guard lock(Kqueues().mutex);
+    for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
         queues.push_back(queue);
     }
     return queues;
@@ -792,8 +804,8 @@ void KqueueAioFree_nid_no_patch(std::uintptr_t ident, std::uint64_t token) {
 void KqueueDescriptorReadShut(int descriptor) {
     std::vector<KernelEqueueRef> queues;
     {
-        std::lock_guard lock(g_kqueueMutex);
-        for (const auto& [kqueueDescriptor, queue] : g_kqueues) {
+        std::lock_guard lock(Kqueues().mutex);
+        for (const auto& [kqueueDescriptor, queue] : Kqueues().queues) {
             queues.push_back(queue);
         }
     }
@@ -813,8 +825,8 @@ int APS5_VABI kqueue_nid_postfix() {
     }
     auto queue = std::make_shared<KernelEqueuePrivate>(static_cast<KernelEqueue>(descriptor), true);
     queue->SetName("kqueue");
-    std::lock_guard lock(g_kqueueMutex);
-    g_kqueues[descriptor] = std::move(queue);
+    std::lock_guard lock(Kqueues().mutex);
+    Kqueues().queues[descriptor] = std::move(queue);
     return descriptor;
 }
 

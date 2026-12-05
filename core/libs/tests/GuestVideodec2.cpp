@@ -834,23 +834,40 @@ void testAvcPictureMetadata() {
     check(idr[10] == 0x67 && idr[35] == 0x68 && idr[43] == 0x65, "the IPPP fixture's IDR does not follow its SPS and PPS");
     idr.erase(idr.begin() + 6, idr.begin() + 40);
     idr.insert(idr.begin() + 6, wideSpsAndPps.begin(), wideSpsAndPps.end());
-    auto sequenceSwitches = ippp;
-    sequenceSwitches.insert(sequenceSwitches.end(), newSequence.begin(), newSequence.end());
-    sequenceSwitches.insert(sequenceSwitches.end(), ippp.begin(), ippp.end());
-    check(decodeAll(66, sequenceSwitches, [&](const OutputInfo& output, std::size_t picture) {
-        const auto unit = picture % ippp.size();
-        auto expected = plain[unit];
-        expected.ptsData = 1000 + picture;
-        expected.dtsData = picture;
-        expected.attachedData = 0xa0 + picture;
-        if (picture / ippp.size() == 1) {
-            expected.aspectRatioIdc = 14;
-            expected.sarWidth = 4;
-            expected.sarHeight = 3;
-        }
-        check(hash(output) == hashes[unit], "decoded AVC pixels changed across a sequence switch");
-        check(avcFields(queryAvc(output)) == avcFields(expected), "AVC picture " + std::to_string(picture) + " reports the wrong sequence metadata");
-    }) == sequenceSwitches.size(), "AVC pictures are missing across sequence switches");
+    auto reusedIdSequence = ippp;
+    auto& reusedIdr = reusedIdSequence.front();
+    check(reusedIdr[10] == 0x67 && reusedIdr[17] == 0x04 && reusedIdr[35] == 0x68, "the IPPP fixture does not have the expected SPS");
+    reusedIdr[17] = 14 << 2;
+    for (const auto* sequence : {&newSequence, &reusedIdSequence}) {
+        auto sequenceSwitches = ippp;
+        sequenceSwitches.insert(sequenceSwitches.end(), sequence->begin(), sequence->end());
+        sequenceSwitches.insert(sequenceSwitches.end(), ippp.begin(), ippp.end());
+        check(decodeAll(66, sequenceSwitches, [&](const OutputInfo& output, std::size_t picture) {
+            const auto unit = picture % ippp.size();
+            auto expected = plain[unit];
+            expected.ptsData = 1000 + picture;
+            expected.dtsData = picture;
+            expected.attachedData = 0xa0 + picture;
+            if (picture / ippp.size() == 1) {
+                expected.aspectRatioIdc = 14;
+                expected.sarWidth = 4;
+                expected.sarHeight = 3;
+            }
+            check(hash(output) == hashes[unit], "decoded AVC pixels changed across a sequence switch");
+            check(avcFields(queryAvc(output)) == avcFields(expected), "AVC picture " + std::to_string(picture) + " reports the wrong sequence metadata");
+        }) == sequenceSwitches.size(), "AVC pictures are missing across sequence switches");
+    }
+
+    auto changedBetweenIdrs = ippp;
+    std::vector<std::uint8_t> changedHeader(ippp.front().begin() + 6, ippp.front().begin() + 40);
+    check(changedHeader[7] == 10, "the IPPP fixture does not have AVC level 1.0");
+    changedHeader[7] = 11;
+    changedBetweenIdrs[2].insert(changedBetweenIdrs[2].begin() + 6, changedHeader.begin(), changedHeader.end());
+    check(decodeAll(66, changedBetweenIdrs, [&](const OutputInfo& output, std::size_t picture) {
+        check(hash(output) == hashes[picture], "decoded AVC pixels changed after replacing an active SPS between IDRs");
+        if (picture < 2) check(avcFields(queryAvc(output)) == avcFields(plain[picture]), "AVC metadata changed before the SPS replacement");
+        else checkUnprojected(output, sizeof(AvcPictureInfo));
+    }) == ippp.size(), "AVC pictures are missing after replacing an active SPS between IDRs");
 }
 
 void testEmptyAccessUnit() {
