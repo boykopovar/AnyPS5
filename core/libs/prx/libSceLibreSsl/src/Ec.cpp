@@ -797,11 +797,11 @@ Bignum* APS5_VABI EC_KEY_get0_private_key_nid_postfix(const EcKey* key) {
 
 int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* privateKey) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
-    if (key->extraData) {
-        BN_free_nid_postfix(static_cast<Bignum*>(key->extraData));
-        key->extraData = nullptr;
-    }
     if (!privateKey) {
+        if (key->extraData) {
+            BN_free_nid_postfix(static_cast<Bignum*>(key->extraData));
+            key->extraData = nullptr;
+        }
         delete key->privateKey;
         key->privateKey = nullptr;
         return 1;
@@ -816,6 +816,10 @@ int APS5_VABI EC_KEY_set_private_key_nid_postfix(EcKey* key, const Bignum* priva
     if (mbedtls_mpi_read_binary(&replacement->value, bytes.data(), bytes.size()) != 0) {
         delete replacement;
         return 0;
+    }
+    if (key->extraData) {
+        BN_free_nid_postfix(static_cast<Bignum*>(key->extraData));
+        key->extraData = nullptr;
     }
     delete key->privateKey;
     key->privateKey = replacement;
@@ -864,6 +868,10 @@ int APS5_VABI EC_KEY_generate_key_nid_postfix(EcKey* key) {
     EcGroup& group = *key->group;
     if (!key->privateKey) key->privateKey = new EcPrivateKey(group.curve);
     if (!key->publicKey) key->publicKey = new EcPoint(group.curve);
+    if (key->extraData) {
+        BN_free_nid_postfix(static_cast<Bignum*>(key->extraData));
+        key->extraData = nullptr;
+    }
     Check(mbedtls_ecp_gen_keypair(&group.group, &key->privateKey->value, &key->publicKey->point, HostRandom, nullptr), __func__);
     return 1;
 }

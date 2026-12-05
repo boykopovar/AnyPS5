@@ -58,13 +58,24 @@ void Run() {
     Require(mbedtls_mpi_write_binary(&key->privateKey->value, expected.data(), expected.size()) == 0, "mpi conversion");
     Require(exposed == expected, "the exposed value matches the key");
 
+    Require(EC_KEY_generate_key_nid_postfix(key) == 1, "key regeneration");
+    const Bignum* regenerated = EC_KEY_get0_private_key_nid_postfix(key);
+    Require(regenerated != nullptr, "the regenerated private key is exposed");
+    std::vector<unsigned char> regeneratedExpected(mbedtls_mpi_size(&key->privateKey->value));
+    Require(mbedtls_mpi_write_binary(&key->privateKey->value, regeneratedExpected.data(), regeneratedExpected.size()) == 0, "mpi conversion");
+    Require(Magnitude(regenerated) == regeneratedExpected, "the exposed value follows the regenerated key");
+
     const unsigned char one = 1;
     Bignum* scalar = BN_bin2bn_nid_postfix(&one, 1, nullptr);
     Require(scalar != nullptr, "scalar");
     Require(EC_KEY_set_private_key_nid_postfix(key, scalar) == 1, "the private key is set");
     const Bignum* replaced = EC_KEY_get0_private_key_nid_postfix(key);
-    Require(replaced != nullptr && replaced != number, "a new value replaces the old one");
+    Require(replaced != nullptr, "a new value replaces the old one");
     Require(Magnitude(replaced) == std::vector<unsigned char>{1}, "the replaced value is 1");
+    Require(EC_KEY_set_private_key_nid_postfix(key, EC_KEY_get0_private_key_nid_postfix(key)) == 1, "the exposed value is accepted back");
+    const Bignum* roundTrip = EC_KEY_get0_private_key_nid_postfix(key);
+    Require(roundTrip != nullptr, "the aliased value is exposed");
+    Require(Magnitude(roundTrip) == std::vector<unsigned char>{1}, "the aliased value survives the round trip");
     Require(EC_KEY_set_private_key_nid_postfix(key, nullptr) == 1, "the private key is cleared");
     Require(EC_KEY_get0_private_key_nid_postfix(key) == nullptr, "a cleared key has no private key");
     BN_free_nid_postfix(scalar);
