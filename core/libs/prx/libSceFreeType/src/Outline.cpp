@@ -115,7 +115,14 @@ void APS5_VABI FT_Outline_Reverse_nid_postfix(GuestOutline* outline) {
     std::vector<unsigned char> tags = ReadGuestArray(guest.tags, extent, __func__);
     first = 0;
     for (const std::size_t last : contours) {
-        for (std::size_t left = first, right = last; left < right; ++left, --right) {
+        if (first >= last) {
+            first = last + 1;
+            continue;
+        }
+        bool onCurveOnly = true;
+        for (std::size_t index = first; index <= last; ++index) onCurveOnly = onCurveOnly && (tags[index] & 3) == FT_CURVE_TAG_ON;
+        const std::size_t begin = !onCurveOnly && (tags[first] & 3) != FT_CURVE_TAG_CUBIC ? first + 1 : first;
+        for (std::size_t left = begin, right = last; left < right; ++left, --right) {
             std::swap(points[left], points[right]);
             std::swap(tags[left], tags[right]);
         }
