@@ -221,6 +221,10 @@ void TestHeaps() {
     Require(allocatorEx.allocator.context == &memoryHeap && allocatorEx.outOfMemoryError == 0x1234,
         "the extended allocator carries the caller's error code");
     UseAllocator(allocatorEx.allocator);
+    NpAllocator memoryAllocator {};
+    sceNpMemoryHeapGetAllocator(&memoryHeap, &memoryAllocator);
+    Require(memoryAllocator.context == &memoryHeap && memoryAllocator.allocate == allocatorEx.allocator.allocate,
+        "the memory heap allocator getter writes the allocator");
     sceNpMemoryHeapDestroy(&memoryHeap);
 
     Require(memoryHeap.memory.address == nullptr && memoryHeap.heap.mspace == nullptr, "destroying clears the memory heap");
@@ -239,6 +243,13 @@ void TestHeaps() {
 
     Require(allocator.context == &heap, "the heap allocator uses the heap as its context");
     UseAllocator(allocator);
+    errno = 71;
+    sceNpHeapGetAllocator(&heap, reinterpret_cast<NpAllocator*>(0x10));
+    sceNpMemoryHeapGetAllocator(&memoryHeap, reinterpret_cast<NpAllocator*>(0x10));
+    sceNpMemoryHeapGetAllocatorEx(&memoryHeap, 0x1234, reinterpret_cast<NpAllocatorEx*>(0x10));
+    sceNpGlobalHeapGetAllocator(reinterpret_cast<NpAllocator*>(0x10));
+    sceNpGlobalHeapGetAllocatorEx(reinterpret_cast<NpAllocatorEx*>(0x10));
+    Require(errno == 71, "unwritable allocator outputs are skipped and errno is kept");
     NpHeapStat stat {};
     Require(sceNpHeapGetStat(&heap, &stat) == 0 && stat.maxInuseSize >= stat.currentInuseSize, "heap statistics are reported");
     errno = 71;
@@ -260,12 +271,32 @@ void TestHeaps() {
     Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-test", nullptr, &memory) == 0 && memory.address != nullptr,
         "kernel memory allocation accepts a null address output");
     Require(sceNpFreeKernelMemory(&memory) == 0 && memory.address == nullptr, "kernel memory is released");
+    errno = 71;
+    Require(sceNpAllocateKernelMemoryNoAlignment(0x4000, "np-test", reinterpret_cast<void**>(std::uintptr_t{0x10}), &memory) == NpInvalidArgument && errno == 71,
+        "kernel memory allocation fails on unwritable address pointer");
+    Require(sceNpFreeKernelMemory(&memory) == 0 && memory.address == nullptr, "kernel memory is released");
 
     Require(sceNpArchInit() == 0 && sceNpArchInit() == 0, "the library initialises more than once");
     NpAllocatorEx* global = sceNpGlobalHeapGetAllocatorExPtr();
     Require(global->outOfMemoryError == NpOutOfMemory, "the global allocator reports the library's out-of-memory error");
+    NpAllocator globalAllocator {};
+    sceNpGlobalHeapGetAllocator(&globalAllocator);
+    NpAllocatorEx globalAllocatorEx {};
+    sceNpGlobalHeapGetAllocatorEx(&globalAllocatorEx);
+    Require(globalAllocator.context == global->allocator.context && globalAllocator.allocate == global->allocator.allocate
+            && globalAllocatorEx.allocator.context == global->allocator.context && globalAllocatorEx.outOfMemoryError == NpOutOfMemory,
+        "the global allocator getters write the global heap allocator");
+    NpAllocator* globalPointer = sceNpGlobalHeapGetAllocatorPtr();
+    Require(globalPointer != nullptr && globalPointer->context == global->allocator.context && globalPointer->allocate == global->allocator.allocate,
+        "sceNpGlobalHeapGetAllocatorPtr returns the global heap allocator");
+    UseAllocator(*globalPointer);
     UseAllocator(global->allocator);
     sceNpArchTerm();
+
+    std::array<std::uint32_t, 16> randoms {};
+    for (auto& value : randoms) value = sceNpGetRandom();
+    Require(std::any_of(randoms.begin() + 1, randoms.end(), [&](std::uint32_t value) { return value != randoms[0]; }),
+        "sceNpGetRandom returns varying values");
 
     UseAllocator(sceNpGlobalHeapGetAllocatorExPtr()->allocator);
     sceNpArchTerm();
@@ -394,6 +425,37 @@ void TestObjectsThroughStoredAllocator() {
     record.fail = true;
     Require(_ZN3sce2np6ObjectnaEmR14SceNpAllocator(8, &allocator) == nullptr && _ZN3sce2np6ObjectnaEmR16SceNpAllocatorEx(8, &allocatorEx) == nullptr,
         "a failed array allocation returns null");
+}
+
+template <typename Call>
+bool RefusedUnmapped(Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
+}
+
+void TestAllocatorGuestPointers() {
+    auto* unmapped = reinterpret_cast<NpAllocatorEx*>(std::uintptr_t{0x10});
+    AllocatorRecord record {};
+    NpAllocatorEx allocatorEx {{RecordAllocate, nullptr, RecordRelease, &record}, 0};
+    errno = 71;
+    Require(RefusedUnmapped([&] { _sceNpAllocatorExMalloc(unmapped, 8); }) && RefusedUnmapped([&] { _sceNpAllocatorExRealloc(unmapped, nullptr, 8); }) &&
+                RefusedUnmapped([&] { _sceNpAllocatorExFree(unmapped, record.block.data()); }) && record.size == 0 && record.released == nullptr,
+        "an unmapped extended allocator is refused before any callback");
+    Require(RefusedUnmapped([&] { _ZN3sce2np6ObjectnwEmR14SceNpAllocator(8, &unmapped->allocator); }) &&
+                RefusedUnmapped([&] { _ZN3sce2np6ObjectnaEmR16SceNpAllocatorEx(8, unmapped); }),
+        "allocating an object through an unmapped allocator is refused");
+    Require(RefusedUnmapped([&] { _ZN3sce2np6ObjectdlEPv(reinterpret_cast<void*>(std::uintptr_t{0x20})); }),
+        "freeing an object whose header is unmapped is refused");
+    void* object = _ZN3sce2np6ObjectnwEmR16SceNpAllocatorEx(8, &allocatorEx);
+    auto* stale = reinterpret_cast<NpAllocator*>(std::uintptr_t{0x10});
+    std::memcpy(record.block.data(), &stale, sizeof(stale));
+    Require(RefusedUnmapped([&] { _ZN3sce2np6ObjectdaEPv(object); }) && record.released == nullptr,
+        "freeing an object whose stored allocator is unmapped is refused");
+    Require(errno == 71, "refused allocator calls keep errno");
 }
 
 struct SemaphoreWaiter {
@@ -715,6 +777,78 @@ void TestRingBuf() {
     sceNpMemoryHeapDestroy(&memoryHeap);
 }
 
+template <typename Call>
+bool RefusesGuestMemory(Call call) {
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+void TestRingBufGuestPointers() {
+    auto* const ring = reinterpret_cast<NpRingBuf*>(0x10);
+    auto* const memory = reinterpret_cast<NpRingBufMemory*>(0x10);
+    auto* const bytes = reinterpret_cast<std::uint8_t*>(0x10);
+    auto* const size = reinterpret_cast<std::size_t*>(0x10);
+    std::size_t blockSize = 0;
+    char out[8] = {};
+    errno = 71;
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBufC1Ev(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBufD1Ev(ring); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ctorEv(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf7DestroyEv(ring); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5ClearEv(ring); }) && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4InitEPvm(ring, out, sizeof(out)); }),
+        "an unmapped ring buffer is refused by its lifecycle members");
+    Require(RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf7IsEmptyEv(ring); }) && RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf11GetDataSizeEv(ring); })
+            && RefusesGuestMemory([&] { _ZNK3sce2np7RingBuf11GetFreeSizeEv(ring); }),
+        "an unmapped ring buffer is refused by its queries");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(ring, &blockSize); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckinForWriteEm(ring, 1); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(ring, &blockSize); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf14CheckinForReadEm(ring, 1); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(ring, "a", 1); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(ring, out, 1); })
+            && RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(ring, 0, out, 1); }),
+        "an unmapped ring buffer is refused by its data members");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(memory, nullptr); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemoryD1Ev(memory); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4dtorEv(memory); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(memory, 4); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory7DestroyEv(memory); })
+            && RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory6ExpandEm(memory, 4); }),
+        "an unmapped memory ring buffer is refused");
+    Require(errno == 71, "refusing unmapped ring buffers keeps errno");
+
+    std::uint8_t storage[8] = {};
+    NpRingBuf local {};
+    _ZN3sce2np7RingBufC1Ev(&local);
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&local, storage, sizeof(storage)) == 0, "a ring buffer takes host storage");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&local, bytes, 3); }) && _ZNK3sce2np7RingBuf7IsEmptyEv(&local),
+        "an unmapped source is refused before anything is queued");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf16CheckoutForWriteEPm(&local, size); }),
+        "an unmapped write block size is refused");
+    Require(_ZN3sce2np7RingBuf5WriteEPKvm(&local, "abc", 3) == 0, "a ring buffer queues three bytes");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4ReadEPvm(&local, bytes, 2); }) && _ZNK3sce2np7RingBuf11GetDataSizeEv(&local) == 3,
+        "an unmapped destination is refused before anything is consumed");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf4PeekEmPvm(&local, 0, bytes, 2); }), "an unmapped peek destination is refused");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf15CheckoutForReadEPm(&local, size); }),
+        "an unmapped read block size is refused");
+    Require(_ZN3sce2np7RingBuf4ReadEPvm(&local, out, 3) == 0 && std::memcmp(out, "abc", 3) == 0, "the refused calls left the data in place");
+
+    NpRingBuf unmappedStorage {};
+    _ZN3sce2np7RingBufC1Ev(&unmappedStorage);
+    Require(_ZN3sce2np7RingBuf4InitEPvm(&unmappedStorage, bytes, 8) == 0, "a ring buffer records storage without touching it");
+    Require(RefusesGuestMemory([&] { _ZN3sce2np7RingBuf5WriteEPKvm(&unmappedStorage, "abc", 3); })
+            && _ZNK3sce2np7RingBuf7IsEmptyEv(&unmappedStorage),
+        "unmapped storage is refused before anything is queued");
+
+    NpRingBufMemory unmappedAllocator {};
+    _ZN3sce2np13RingBufMemoryC1EP16SceNpAllocatorEx(&unmappedAllocator, reinterpret_cast<NpAllocatorEx*>(0x10));
+    Require(RefusesGuestMemory([&] { _ZN3sce2np13RingBufMemory4InitEm(&unmappedAllocator, 4); }) && unmappedAllocator.ringBuf.buf == nullptr,
+        "an unmapped allocator is refused");
+    Require(errno == 71, "refusing unmapped guest memory keeps errno");
+}
+
 void TestRingBufBounds() {
     constexpr int NoSpace = static_cast<int>(0x80559E0A);
     std::uint8_t storage[8];
@@ -1007,6 +1141,9 @@ void TestCallouts() {
         "a queued callout cannot be queued again");
     Require(sceNpCalloutStopOnCtx(&context, &stopped, &wasPending) == 0 && wasPending == 1, "a queued callout is removed");
     Require(sceNpCalloutStopOnCtx(&context, &stopped, &wasPending) == 0 && wasPending == 0, "removing twice reports nothing pending");
+    Require(sceNpCalloutStartOnCtx(&context, &stopped, 60000000, RecordUnexpected, nullptr) == 0, "a stopped callout can be queued again");
+    Require(sceNpCalloutStopOnCtx(&context, &stopped, reinterpret_cast<int*>(0x10)) == NpInvalidArgument, "an unwritable pending flag is refused");
+    Require(sceNpCalloutStopOnCtx(&context, &stopped, &wasPending) == 0 && wasPending == 1, "a refused stop leaves the callout queued");
 
     NpCallout queuedFirst {};
     NpCallout queuedSecond {};
@@ -1102,6 +1239,19 @@ void TestCalloutSelfTermination() {
     sceNpCalloutTermCtx(&context);
 
     Require(context.initialized == 0, "the restarted context terminates from another thread");
+}
+
+void TestCalloutFarDeadline() {
+    NpCalloutContext context {};
+    NpCallout callout {};
+    Require(sceNpCalloutInitCtx(&context, "np-far", 0x4000, 0, 0) == 0, "a callout context starts for a far deadline");
+    Require(sceNpCalloutStartOnCtx64(&context, &callout, UINT64_MAX, RecordUnexpected, nullptr) == 0,
+        "a callout with the largest delay is queued");
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    int wasPending = 0;
+    Require(sceNpCalloutStopOnCtx(&context, &callout, &wasPending) == 0 && wasPending == 1,
+        "a callout whose deadline would overflow is not run at once");
+    sceNpCalloutTermCtx(&context);
 }
 
 bool Equals(const char* actual, const char* expected) {
@@ -1444,6 +1594,19 @@ void TestJsonParser() {
     const std::size_t cut = escaped.find("\\n") + 1;
     Require(ParseJson(&strings, escaped, {cut, 2, escaped.size() - cut - 2}) == 0 && joined() == decoded,
         "an escape and a UTF-8 sequence split between calls still decode");
+    const std::string stray = "{\"s\":\"\xE6" "A\"}";
+    const std::string strayDecoded = "5 0 0 s - -1|6 0 0 s 4:\xE6" "A -1";
+    Require(ParseJson(&strings, stray) == 0 && joined() == strayDecoded, "a lead byte that the next byte does not continue is decoded alone");
+    Require(ParseJson(&strings, stray, {7, 2, 1}) == 0 && joined() == strayDecoded,
+        "a lead byte split from the bytes that do not continue it keeps the bytes after it");
+    const std::string strayThree = "{\"s\":\"\xF0" "AB\"}";
+    const std::string strayThreeDecoded = "5 0 0 s - -1|6 0 0 s 4:\xF0" "AB -1";
+    Require(ParseJson(&strings, strayThree, {7, 1, 2, 1}) == 0 && joined() == strayThreeDecoded,
+        "a lead byte split across three calls keeps every byte after it");
+    const std::string partial = "{\"s\":\"\xF0\x90" "AB\"}";
+    const std::string partialDecoded = "5 0 0 s - -1|6 0 0 s 4:\xF0\x90" "AB -1";
+    Require(ParseJson(&strings, partial, {8, 1, 2, 1}) == 0 && joined() == partialDecoded,
+        "a partial multi-byte prefix split across three calls keeps its buffered continuation byte");
 
     const NpJsonRule anyElement[] = {{2, nullptr, 1}, {0, "", 0}};
     const NpJsonRule* deepLevels[] = {anyElement};
@@ -2180,6 +2343,45 @@ void TestStreamHelpers() {
         "WriteFilledData refuses a callback that reports more bytes than it was given");
 }
 
+void TestValueObjectsUnmapped() {
+    const auto throws = [](auto call) {
+        try {
+            call();
+        } catch (const std::exception&) {
+            return true;
+        }
+        return false;
+    };
+    const std::uintptr_t unmapped = 0x10;
+    auto* const unmappedTitleId = reinterpret_cast<NpTitleIdObject*>(unmapped);
+    NpTitleIdObject titleId {};
+    _ZN3sce2np9NpTitleIdC1Ev(&titleId);
+    Require(_ZNK3sce2np9NpTitleId7IsEmptyEv(&titleId), "a default title id object is empty");
+    Require(throws([&] { _ZN3sce2np9NpTitleIdC1Ev(unmappedTitleId); }), "constructing an unmapped title id object throws");
+    Require(throws([&] { _ZN3sce2np9NpTitleIdC1ERKS1_(&titleId, unmappedTitleId); }), "copying an unmapped title id object throws");
+    Require(throws([&] { _ZN3sce2np9NpTitleIdaSERKS1_(&titleId, unmappedTitleId); }), "assigning from an unmapped title id object throws");
+    Require(throws([&] { _ZNK3sce2np9NpTitleId7IsEmptyEv(unmappedTitleId); }), "IsEmpty on an unmapped title id object throws");
+    Require(throws([&] { _ZNK3sce2np9NpTitleId6EqualsEPKc(&titleId, reinterpret_cast<const char*>(unmapped)); }), "comparing with an unmapped title id string throws");
+    Require(throws([&] { _ZN3sce2npeqERKNS0_9NpTitleIdES3_(&titleId, unmappedTitleId); }), "== with an unmapped title id object throws");
+    Require(_ZNK3sce2np9NpTitleId7IsEmptyEv(&titleId), "a failed copy leaves the title id object as it was");
+    auto* const unmappedSecret = reinterpret_cast<NpTitleSecretObject*>(unmapped);
+    NpTitleSecretObject secret {};
+    _ZN3sce2np13NpTitleSecretC1Ev(&secret);
+    Require(throws([&] { _ZN3sce2np13NpTitleSecretC1Ev(unmappedSecret); }), "constructing an unmapped title secret object throws");
+    Require(throws([&] { _ZN3sce2np13NpTitleSecret13SetSecretDataEPvm(&secret, reinterpret_cast<void*>(unmapped), 128); }), "setting secret data from an unmapped buffer throws");
+    Require(throws([&] { _ZNK3sce2np13NpTitleSecret6EqualsEPvm(&secret, reinterpret_cast<void*>(unmapped), 128); }), "comparing with unmapped secret data throws");
+    Require(throws([&] { _ZN3sce2npeqERKNS0_13NpTitleSecretES3_(&secret, unmappedSecret); }), "== with an unmapped title secret object throws");
+    Require(_ZNK3sce2np13NpTitleSecret7IsEmptyEv(&secret), "a failed copy leaves the title secret object as it was");
+    auto* const unmappedCommId = reinterpret_cast<NpCommIdObject*>(unmapped);
+    NpCommIdObject commId {};
+    _ZN3sce2np8NpCommIdC1Ev(&commId);
+    Require(throws([&] { _ZN3sce2np8NpCommIdC1Ev(unmappedCommId); }), "constructing an unmapped communication id object throws");
+    Require(throws([&] { _ZNK3sce2np8NpCommId7IsEmptyEv(unmappedCommId); }), "IsEmpty on an unmapped communication id object throws");
+    Require(throws([&] { _ZNK3sce2np8NpCommId6EqualsERKS1_(&commId, unmappedCommId); }), "comparing with an unmapped communication id object throws");
+    Require(throws([&] { _ZN3sce2npneERKNS0_8NpCommIdES3_(unmappedCommId, &commId); }), "!= with an unmapped communication id object throws");
+    Require(_ZNK3sce2np8NpCommId7IsEmptyEv(&commId), "a failed copy leaves the communication id object as it was");
+}
+
 void TestRefObjects() {
     NpRefObject object {};
     std::memset(&object, 0x77, sizeof(object));
@@ -2283,6 +2485,73 @@ void TestCommIdGuestPointers() {
         "a counted communication id that ends at the last mapped byte is parsed");
 }
 
+void TestGetNthCharGuestPointers() {
+    const auto* unmapped = reinterpret_cast<const char*>(std::uintptr_t{0x10});
+    const char* const sentinel = "sentinel";
+    const char* character = sentinel;
+    errno = 71;
+    Require(sceNpUtilGetNthChar(1, unmapped, &character) == NpUtilInvalid && character == sentinel && errno == 71,
+        "an unmapped source text with non-zero index is refused without touching output or errno");
+    errno = 71;
+    Require(sceNpUtilGetNthChar(0, "a", reinterpret_cast<const char**>(std::uintptr_t{0x10})) == NpUtilInvalid && errno == 71,
+        "an unmapped character destination is refused and keeps errno");
+
+    GuardedPage page;
+    page.End()[-1] = 'a';
+    character = sentinel;
+    errno = 71;
+    Require(sceNpUtilGetNthChar(1, page.End() - 1, &character) == 0 && character == page.End() && errno == 71,
+        "advancing past the last mapped byte stops before touching the guard page");
+
+    character = sentinel;
+    errno = 71;
+    Require(sceNpUtilGetNthChar(2, page.End() - 1, &character) == NpUtilInvalid && character == sentinel && errno == 71,
+        "an unterminated string reaching into the guard page is refused");
+
+    std::memcpy(page.End() - 2, "\xE6\x97", 2);
+    character = sentinel;
+    errno = 71;
+    Require(sceNpUtilGetNthChar(1, page.End() - 2, &character) == NpUtilInvalid && character == sentinel && errno == 71,
+        "a multi-byte UTF-8 character split by a guard page reports invalid argument");
+
+    std::memcpy(page.End() - 2, "\xE6\x41", 2);
+    character = sentinel;
+    errno = 71;
+    Require(sceNpUtilGetNthChar(1, page.End() - 2, &character) == NpUtilInvalidCharacter && character == sentinel,
+        "an invalid UTF-8 continuation before a guard page reports invalid character");
+
+    page.End()[-1] = '\x01';
+    character = sentinel;
+    Require(sceNpUtilGetNthChar(1, page.End() - 1, &character) == NpUtilInvalidCharacter && character == sentinel,
+        "a control character at the last mapped byte reports invalid character");
+
+    const std::array<std::uint8_t, 4> partial {0x11, 0x22, 0x33, 0x44};
+    std::memcpy(page.End() - 4, partial.data(), partial.size());
+    errno = 71;
+    Require(sceNpUtilGetNthChar(0, "a", reinterpret_cast<const char**>(page.End() - 4)) == NpUtilInvalid && errno == 71
+            && std::memcmp(page.End() - 4, partial.data(), partial.size()) == 0,
+        "a destination crossing into a guard page is refused without partial write");
+
+    GuardedPage readOnly;
+    std::memset(readOnly.End() - sizeof(const char*), 0x5A, sizeof(const char*));
+    std::array<std::uint8_t, sizeof(const char*)> expectedReadOnly {};
+    expectedReadOnly.fill(0x5A);
+    readOnly.ReadOnly();
+    errno = 71;
+    Require(sceNpUtilGetNthChar(0, "a", reinterpret_cast<const char**>(readOnly.End() - sizeof(const char*))) == NpUtilInvalid
+            && errno == 71 && std::memcmp(readOnly.End() - sizeof(const char*), expectedReadOnly.data(), sizeof(const char*)) == 0,
+        "a read-only destination is refused and keeps errno");
+
+    alignas(4096) std::array<char, 8192> crossed {};
+    std::memcpy(crossed.data() + 4094, "\xE6\x97\xA5" "a", 5);
+    Require(sceNpUtilGetNthChar(1, crossed.data() + 4094, &character) == 0 && character == crossed.data() + 4097,
+        "a valid UTF-8 sequence crossing a chunk boundary is counted cleanly");
+
+    const std::string longText = std::string(4200, 'a') + "Z";
+    Require(sceNpUtilGetNthChar(4200, longText.c_str(), &character) == 0 && character == longText.c_str() + 4200 && *character == 'Z',
+        "long text spanning multiple chunks locates the target character");
+}
+
 int main() {
     TestAtomics();
     TestSemaphoresAndFlags();
@@ -2294,23 +2563,28 @@ int main() {
     TestObjects();
     TestAllocatorEx();
     TestObjectsThroughStoredAllocator();
+    TestAllocatorGuestPointers();
     TestSemaphoreObjects();
     TestMutexAndCondObjects();
     TestAllocatorExRecorded();
     TestRingBuf();
     TestRingBufBounds();
+    TestRingBufGuestPointers();
     TestMemoryStreams();
     TestTitleIdObjects();
     TestTitleSecretObjects();
+    TestValueObjectsUnmapped();
     TestStreamHelpers();
     TestRefObjects();
     TestCommIdObjects();
     TestCommIdGuestPointers();
+    TestGetNthCharGuestPointers();
     TestBase64();
     TestNumbers();
     TestHexAndCopies();
     TestCallouts();
     TestCalloutSelfTermination();
+    TestCalloutFarDeadline();
     TestIds();
     TestUtilGuestPointers();
     TestJid();

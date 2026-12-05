@@ -43,6 +43,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <array>
 #include <cerrno>
@@ -60,15 +61,9 @@ constexpr std::size_t ReleaseSlot = 1;
 using DeletingDestructor = void(APS5_VABI*)(void*);
 using ReleaseFunction = std::int32_t(APS5_VABI*)(const void*);
 
-struct ErrnoGuard {
-    int savedErrno = errno;
-    ~ErrnoGuard() { errno = savedErrno; }
-};
-
 void CopyInChecked(void* destination, const void* source, std::size_t bytes, const char* message) {
     if (!source)
         throw std::invalid_argument(message);
-    ErrnoGuard guard;
     if (!GuestCopyIn_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument(message);
 }
@@ -76,16 +71,21 @@ void CopyInChecked(void* destination, const void* source, std::size_t bytes, con
 void CopyOutChecked(void* destination, const void* source, std::size_t bytes, const char* message) {
     if (!destination)
         throw std::invalid_argument(message);
-    ErrnoGuard guard;
     if (!GuestCopyOut_nid_no_patch(destination, source, bytes))
         throw std::invalid_argument(message);
 }
+
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
 
 void RequireWritable(void* address, std::size_t bytes, const char* message) {
     if (!address)
         throw std::invalid_argument(message);
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(address, bytes))
+    const GuestArena::HostWrite hostWrite(address, bytes);
+    if (!hostWrite.Open() || !GuestWritable_nid_no_patch(address, bytes))
         throw std::invalid_argument(message);
 }
 

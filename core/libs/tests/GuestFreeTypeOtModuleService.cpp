@@ -2,16 +2,20 @@
 
 #include <array>
 #include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <limits>
 #include <vector>
 #ifdef _WIN32
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -68,9 +72,11 @@ void* Lookup(GuestServiceModuleRec* module, const char* id) {
 
 template <typename TCall>
 void RequireThrows(TCall call) {
+    errno = 73;
     try {
         call();
     } catch (const std::exception&) {
+        Require(errno == 73, "rejected lookup changed errno");
         return;
     }
     Require(false, "inaccessible or malformed record was accepted");
@@ -143,12 +149,19 @@ void FullLibrary() {
 }
 
 void InvalidRecords() {
+    static_assert(alignof(GuestServiceModuleRec) == 8);
+    static_assert(alignof(GuestModuleClass) == 8);
+    static_assert(alignof(GuestServiceLibraryRec) == 8);
     Module own;
     GuestServiceLibraryRec library{};
     own.record.library = &library;
     own.clazz.get_interface = nullptr;
     RequireThrows([&] { Lookup(reinterpret_cast<GuestServiceModuleRec*>(1), nullptr); });
     own.record.clazz = nullptr;
+    RequireThrows([&] { Lookup(&own.record, nullptr); });
+    alignas(8) unsigned char shiftedClass[sizeof(GuestModuleClass) + 4];
+    std::memcpy(shiftedClass + 4, &own.clazz, sizeof(own.clazz));
+    own.record.clazz = reinterpret_cast<GuestModuleClass*>(shiftedClass + 4);
     RequireThrows([&] { Lookup(&own.record, nullptr); });
     own.record.clazz = reinterpret_cast<GuestModuleClass*>(1);
     RequireThrows([&] { Lookup(&own.record, nullptr); });
@@ -158,12 +171,72 @@ void InvalidRecords() {
     own.record.library = reinterpret_cast<GuestServiceLibraryRec*>(1);
     RequireThrows([&] { Lookup(&own.record, nullptr); });
     own.record.library = &library;
+    alignas(8) unsigned char shiftedLibrary[sizeof(GuestServiceLibraryRec) + 4];
+    std::memcpy(shiftedLibrary + 4, &library, sizeof(library));
+    own.record.library = reinterpret_cast<GuestServiceLibraryRec*>(shiftedLibrary + 4);
+    RequireThrows([&] { Lookup(&own.record, nullptr); });
+    own.record.library = &library;
+    alignas(8) unsigned char shiftedModule[sizeof(GuestServiceModuleRec) + 4];
+    std::memcpy(shiftedModule + 4, &own.record, sizeof(own.record));
+    RequireThrows([&] { Lookup(reinterpret_cast<GuestServiceModuleRec*>(shiftedModule + 4), nullptr); });
     library.numModules = 1;
+    RequireThrows([&] { Lookup(&own.record, nullptr); });
+    library.modules[0] = reinterpret_cast<GuestServiceModuleRec*>(shiftedModule + 4);
     RequireThrows([&] { Lookup(&own.record, nullptr); });
     library.modules[0] = reinterpret_cast<GuestServiceModuleRec*>(1);
     RequireThrows([&] { Lookup(&own.record, nullptr); });
     library.numModules = 33;
     RequireThrows([&] { Lookup(&own.record, nullptr); });
+
+    const auto nearMax = std::numeric_limits<std::uintptr_t>::max() - 7;
+    RequireThrows([&] { Lookup(reinterpret_cast<GuestServiceModuleRec*>(nearMax), nullptr); });
+
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = static_cast<std::size_t>(info.dwPageSize);
+    auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, page * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(region != nullptr, "cannot allocate test pages");
+    DWORD previous = 0;
+    Require(VirtualProtect(region, page, PAGE_READONLY, &previous) != 0, "cannot mark readonly page");
+    Require(VirtualProtect(region + page, page, PAGE_NOACCESS, &previous) != 0, "cannot mark guard page");
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* region = static_cast<unsigned char*>(mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(region != MAP_FAILED, "cannot allocate test pages");
+    Require(mprotect(region, page, PROT_READ) == 0, "cannot mark readonly page");
+    Require(mprotect(region + page, page, PROT_NONE) == 0, "cannot mark guard page");
+#endif
+    auto* guard = region + page;
+    RequireThrows([&] { Lookup(reinterpret_cast<GuestServiceModuleRec*>(guard), "local"); });
+    RequireThrows([&] { Lookup(reinterpret_cast<GuestServiceModuleRec*>(guard - 8), "local"); });
+
+    own.record.clazz = reinterpret_cast<GuestModuleClass*>(guard);
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+    own.record.clazz = &own.clazz;
+    own.clazz.get_interface = region;
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+    own.clazz.get_interface = nullptr;
+    own.record.library = reinterpret_cast<GuestServiceLibraryRec*>(guard);
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+    Module badCandidate;
+    badCandidate.clazz.get_interface = region;
+    own.record.library = &library;
+    library.numModules = 1;
+    library.modules[0] = &badCandidate.record;
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+    library.modules[0] = reinterpret_cast<GuestServiceModuleRec*>(guard);
+    RequireThrows([&] { Lookup(&own.record, "local"); });
+
+#ifdef _WIN32
+    Require(VirtualFree(region, 0, MEM_RELEASE) != 0, "cannot release test pages");
+#else
+    Require(munmap(region, page * 2) == 0, "cannot release test pages");
+#endif
 }
 
 }

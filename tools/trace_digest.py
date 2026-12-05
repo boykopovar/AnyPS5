@@ -160,12 +160,12 @@ class Trace:
         starts = [ts for ts, _ in self.presents]
         if end is None:
             end = starts[-1] if starts else 0.0
-        bounds = starts + ([end] if not starts or end > starts[-1] else [])
+        bounds = [start for start in starts if start < end] + [end]
         return [(index, bounds[index], bounds[index + 1], self.presents[index][1]) for index in range(len(bounds) - 1)]
 
 
 def load_trace(path):
-    opener = gzip.open if str(path).endswith(".gz") else open
+    opener = gzip.open if str(path).lower().endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8-sig") as handle:
         try:
             document = json.load(handle, object_pairs_hook=unique_json_object)
@@ -191,8 +191,12 @@ def resolve_summary_path(path):
 
 def load_summary_lines(path, numbered=False, label=None):
     display = label if label is not None else path
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{display}: {error}") from error
     records = []
-    for number, line in enumerate(Path(path).read_text(encoding="utf-8-sig").split("\n"), 1):
+    for number, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -220,7 +224,7 @@ def load_summary(path, trace_path):
     label = Path(path) if path else hint
     lines = load_summary_lines(candidate, label=label)
     name = Path(trace_path).name
-    alternate = name[:-3] if name.endswith(".gz") else name + ".gz"
+    alternate = name[:-3] if name.lower().endswith(".gz") else name + ".gz"
     for filename in (name, alternate):
         for line in reversed(lines):
             if line.get("trace") == filename:
@@ -304,6 +308,36 @@ def recorded_span(trace, tid, frames, full_at):
             "top": [{"name": name, "ms_per_frame": us / 1000.0 / count} for name, us in leaders.most_common(2)]}
 
 
+def slowest_frames(trace, frames, worst):
+    ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]
+    if not ranked:
+        return []
+    chronological = sorted(ranked)
+    slices_by_frame = {index: collections.Counter() for index, _, _, _ in ranked}
+    for tid, slices in trace.slices.items():
+        thread = trace.name(tid)
+        first = 0
+        for ts, dur, name, _, _ in slices:
+            while first < len(chronological) and chronological[first][2] <= ts:
+                first += 1
+            if first == len(chronological):
+                break
+            finish = ts + dur
+            candidate = first
+            while candidate < len(chronological):
+                index, begin, end, _ = chronological[candidate]
+                if begin >= finish:
+                    break
+                overlap = min(finish, end) - max(ts, begin)
+                if overlap > 0:
+                    slices_by_frame[index][(name, thread)] += overlap
+                candidate += 1
+    return [{"present": present, "ms": (end - begin) / 1000.0, "at_ms": begin / 1000.0,
+             "slices": [{"name": name, "thread": thread, "ms": us / 1000.0}
+                        for (name, thread), us in slices_by_frame[index].most_common(4)]}
+            for index, begin, end, present in ranked]
+
+
 def digest(trace, summary=None, stacks=None, worst=5, top=10):
     window_end = None
     if summary:
@@ -322,17 +356,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         result["event_loss"] = [{"thread": trace.name(tid), "at_ms": ts / 1000.0, "events_lost": lost, **recorded_span(trace, tid, frames, ts)}
                                 for tid, ts, lost in trace.losses]
 
-    slowest = []
-    for index, begin, end, present in sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]:
-        inside = collections.Counter()
-        for tid, slices in trace.slices.items():
-            for ts, dur, name, _, _ in slices:
-                overlap = min(ts + dur, end) - max(ts, begin)
-                if overlap > 0:
-                    inside[(name, trace.name(tid))] += overlap
-        slowest.append({"present": present, "ms": (end - begin) / 1000.0, "at_ms": begin / 1000.0,
-                        "slices": [{"name": name, "thread": thread, "ms": us / 1000.0} for (name, thread), us in inside.most_common(4)]})
-    result["slowest_frames"] = slowest
+    result["slowest_frames"] = slowest_frames(trace, frames, worst)
 
     durations = [(end - begin) / 1000.0 for _, begin, end, _ in frames]
     result["persistent_spikes"] = [{"present": frames[index][3], "ms": durations[index], "at_ms": frames[index][1] / 1000.0, "persistence_ms": persistence}
@@ -671,6 +695,9 @@ def main(arguments=None):
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
     options = parser.parse_args(arguments)
+    interval_input = options.trace.endswith(".jsonl")
+    if options.summary and interval_input:
+        parser.error("--summary requires an event trace, not interval summaries")
     if options.summary:
         try:
             summary_path = resolve_summary_path(options.summary)
@@ -678,11 +705,11 @@ def main(arguments=None):
             parser.error(str(error))
         if not summary_path.is_file():
             parser.error(f"summary file not found: {options.summary}")
-    if options.thread and options.trace.endswith(".jsonl"):
+    if options.thread and interval_input:
         parser.error("--thread requires an event trace, not interval summaries")
-    if options.stacks and options.trace.endswith(".jsonl"):
+    if options.stacks and interval_input:
         parser.error("--stacks requires an event trace, not interval summaries")
-    if options.trace.endswith(".jsonl"):
+    if interval_input:
         try:
             intervals_path = resolve_summary_path(options.trace)
         except ValueError as error:
@@ -690,8 +717,6 @@ def main(arguments=None):
         if not intervals_path.is_file():
             parser.error(f"summary file not found: {options.trace}")
         result = digest_intervals(load_intervals(options.trace))
-        if options.summary:
-            parser.error("--summary requires an event trace, not interval summaries")
         sys.stdout.write(json.dumps(result, indent=1) + "\n" if options.json else markdown_intervals(result))
         return 0
     try:

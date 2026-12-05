@@ -3,6 +3,7 @@
 #include "prx/libSceJsc/include/Api.hpp"
 #include "prx/libSceNKWebKit/src/NavigationData.hpp"
 #include "prx/libSceNKWebKit/src/BackForwardList.hpp"
+#include "prx/libSceNKWebKit/src/BundleBackForwardList.hpp"
 #include "prx/libSceNKWebKit/src/ProtectionSpace.hpp"
 #include "prx/libSceNKWebKit/src/FrameHandle.hpp"
 #include "prx/libSceNKWebKit/src/OpenPanelParameters.hpp"
@@ -56,7 +57,8 @@ static void TestTypeIDs() {
     Require(WKRectGetTypeID() == 36);
     Require(WKCertificateInfoGetTypeID() == 0);
     Require(WKApplicationCacheManagerGetTypeID() == 0);
-    Require(WKBundleBackForwardListGetTypeID() == 0);
+    Require(WKBundleBackForwardListGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardList));
+    Require(WKBundleBackForwardListItemGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundleBackForwardListItem));
     Require(WKContextMenuItemGetTypeID() == 0);
     Require(WKUserContentExtensionStoreGetTypeID() == 0);
     Require(WKAXObjectGetTypeID() == 132);
@@ -1323,6 +1325,177 @@ static void TestBackForwardList() {
     WKRelease(notList);
 }
 
+static NKWebKit::Retained<NKWebKit::BundleBackForwardListItem> MakeBundleBackForwardItem(
+    const char* url, const char* title, const char* originalURL, const char* target = nullptr,
+    bool isTargetItem = false, std::vector<NKWebKit::Retained<NKWebKit::BundleBackForwardListItem>> children = {},
+    bool inBackForwardCache = false, bool hasCachedPageExpired = false, std::uint64_t identifier = 0) {
+    return NKWebKit::Make<NKWebKit::BundleBackForwardListItem>(
+        url ? std::optional<std::string>(url) : std::nullopt,
+        title ? NKWebKit::String::FromUtf8(title) : nullptr,
+        originalURL ? std::optional<std::string>(originalURL) : std::nullopt,
+        target ? NKWebKit::String::FromUtf8(target) : nullptr,
+        isTargetItem,
+        std::move(children),
+        inBackForwardCache,
+        hasCachedPageExpired,
+        identifier);
+}
+
+static void TestBundleBackForwardList() {
+    using ItemList = std::vector<NKWebKit::Retained<NKWebKit::BundleBackForwardListItem>>;
+    ItemList entries;
+    for (int index = 0; index < 5; ++index) {
+        std::string url = "https://example.com/" + std::to_string(index);
+        std::string target = "target_" + std::to_string(index);
+        entries.push_back(MakeBundleBackForwardItem(url.c_str(), url.c_str(), url.c_str(), target.c_str(), index == 2, {}, index % 2 == 1, index % 2 == 0, 100 + index));
+    }
+    const void* items[5];
+    for (int index = 0; index < 5; ++index) items[index] = entries[index].Get();
+
+    auto* list = NKWebKit::ToRef(NKWebKit::Make<NKWebKit::BundleBackForwardList>(entries, 2));
+    Require(WKGetTypeID(list) == WKBundleBackForwardListGetTypeID());
+    Require(WKBundleBackForwardListGetBackListCount(list) == 2);
+    Require(WKBundleBackForwardListGetForwardListCount(list) == 2);
+
+    auto* item0 = WKBundleBackForwardListCopyItemAtIndex(list, -2);
+    Require(item0 == items[0]);
+    WKRelease(item0);
+    auto* item2 = WKBundleBackForwardListCopyItemAtIndex(list, 0);
+    Require(item2 == items[2]);
+    WKRelease(item2);
+    auto* item4 = WKBundleBackForwardListCopyItemAtIndex(list, 2);
+    Require(item4 == items[4]);
+    WKRelease(item4);
+
+    Require(WKBundleBackForwardListCopyItemAtIndex(list, -3) == nullptr);
+    Require(WKBundleBackForwardListCopyItemAtIndex(list, 3) == nullptr);
+    Require(WKBundleBackForwardListCopyItemAtIndex(list, INT32_MIN) == nullptr);
+    Require(WKBundleBackForwardListCopyItemAtIndex(list, INT32_MAX) == nullptr);
+
+    Require(WKGetTypeID(items[1]) == WKBundleBackForwardListItemGetTypeID());
+    auto* url = WKBundleBackForwardListItemCopyURL(items[1]);
+    auto* urlString = WKURLCopyString(url);
+    Require(WKStringIsEqualToUTF8CString(urlString, "https://example.com/1"));
+    WKRelease(urlString);
+    WKRelease(url);
+
+    auto* orig = WKBundleBackForwardListItemCopyOriginalURL(items[1]);
+    auto* origString = WKURLCopyString(orig);
+    Require(WKStringIsEqualToUTF8CString(origString, "https://example.com/1"));
+    WKRelease(origString);
+    WKRelease(orig);
+
+    auto* title = WKBundleBackForwardListItemCopyTitle(items[1]);
+    Require(WKStringIsEqualToUTF8CString(title, "https://example.com/1"));
+    WKRelease(title);
+
+    auto* target = WKBundleBackForwardListItemCopyTarget(items[1]);
+    Require(WKStringIsEqualToUTF8CString(target, "target_1"));
+    WKRelease(target);
+
+    Require(WKBundleBackForwardListItemIsTargetItem(items[2]) == true);
+    Require(WKBundleBackForwardListItemIsTargetItem(items[1]) == false);
+    Require(WKBundleBackForwardListItemIsInBackForwardCache(items[1]) == true);
+    Require(WKBundleBackForwardListItemIsInBackForwardCache(items[0]) == false);
+    Require(WKBundleBackForwardListItemHasCachedPageExpired(items[0]) == true);
+    Require(WKBundleBackForwardListItemHasCachedPageExpired(items[1]) == false);
+
+    Require(WKBundleBackForwardListItemIsSame(items[1], items[1]) == true);
+    Require(WKBundleBackForwardListItemIsSame(items[1], items[2]) == false);
+    auto sameIdItem = MakeBundleBackForwardItem("https://example.com/1", "title", "orig", nullptr, false, {}, false, false, 101);
+    Require(WKBundleBackForwardListItemIsSame(items[1], sameIdItem.Get()) == true);
+
+    auto* children = WKBundleBackForwardListItemCopyChildren(items[0]);
+    Require(WKArrayGetSize(children) == 0);
+    WKRelease(children);
+
+    ItemList childList{entries[0], entries[1]};
+    auto itemWithChildren = MakeBundleBackForwardItem("https://example.com/parent", "parent", "orig", nullptr, false, childList);
+    auto* childrenArr = WKBundleBackForwardListItemCopyChildren(itemWithChildren.Get());
+    Require(WKArrayGetSize(childrenArr) == 2);
+    Require(WKArrayGetItemAtIndex(childrenArr, 0) == items[0]);
+    Require(WKArrayGetItemAtIndex(childrenArr, 1) == items[1]);
+    WKRelease(childrenArr);
+
+    WKBundleBackForwardListClear(list);
+    Require(WKBundleBackForwardListGetBackListCount(list) == 0);
+    Require(WKBundleBackForwardListGetForwardListCount(list) == 0);
+    auto* currentAfterClear = WKBundleBackForwardListCopyItemAtIndex(list, 0);
+    Require(currentAfterClear == items[2]);
+    WKRelease(currentAfterClear);
+    Require(WKBundleBackForwardListCopyItemAtIndex(list, -1) == nullptr);
+    Require(WKBundleBackForwardListCopyItemAtIndex(list, 1) == nullptr);
+    WKRelease(list);
+
+    ItemList pair{entries[0], entries[1]};
+    auto* noCurrent = NKWebKit::ToRef(NKWebKit::Make<NKWebKit::BundleBackForwardList>(pair, std::nullopt));
+    Require(WKBundleBackForwardListGetBackListCount(noCurrent) == 0);
+    Require(WKBundleBackForwardListGetForwardListCount(noCurrent) == 0);
+    Require(WKBundleBackForwardListCopyItemAtIndex(noCurrent, 0) == nullptr);
+    WKBundleBackForwardListClear(noCurrent);
+    Require(NKWebKit::Cast<NKWebKit::BundleBackForwardList>(noCurrent, "test")->entries.empty());
+    WKRelease(noCurrent);
+
+    auto* single = NKWebKit::ToRef(NKWebKit::Make<NKWebKit::BundleBackForwardList>(ItemList{entries[0]}, 0));
+    WKBundleBackForwardListClear(single);
+    auto* singleItem = WKBundleBackForwardListCopyItemAtIndex(single, 0);
+    Require(singleItem == items[0]);
+    WKRelease(singleItem);
+    WKRelease(single);
+
+    auto detached = NKWebKit::Make<NKWebKit::BundleBackForwardList>(entries, 2);
+    detached->attached = false;
+    auto* detachedRef = NKWebKit::ToRef(std::move(detached));
+    Require(WKBundleBackForwardListGetBackListCount(detachedRef) == 0);
+    Require(WKBundleBackForwardListGetForwardListCount(detachedRef) == 0);
+    Require(WKBundleBackForwardListCopyItemAtIndex(detachedRef, 0) == nullptr);
+    WKBundleBackForwardListClear(detachedRef);
+    Require(NKWebKit::Cast<NKWebKit::BundleBackForwardList>(detachedRef, "test")->entries.size() == 5);
+    WKRelease(detachedRef);
+
+    auto* empty = NKWebKit::ToRef(NKWebKit::Make<NKWebKit::BundleBackForwardList>());
+    Require(WKBundleBackForwardListGetBackListCount(empty) == 0);
+    Require(WKBundleBackForwardListGetForwardListCount(empty) == 0);
+    Require(WKBundleBackForwardListCopyItemAtIndex(empty, 0) == nullptr);
+    WKRelease(empty);
+
+    auto* bare = NKWebKit::ToRef(NKWebKit::Make<NKWebKit::BundleBackForwardListItem>());
+    Require(WKBundleBackForwardListItemCopyURL(bare) == nullptr);
+    Require(WKBundleBackForwardListItemCopyOriginalURL(bare) == nullptr);
+    auto* bareTitle = WKBundleBackForwardListItemCopyTitle(bare);
+    Require(WKStringIsEmpty(bareTitle));
+    WKRelease(bareTitle);
+    auto* bareTarget = WKBundleBackForwardListItemCopyTarget(bare);
+    Require(WKStringIsEmpty(bareTarget));
+    WKRelease(bareTarget);
+    Require(WKBundleBackForwardListItemIsTargetItem(bare) == false);
+    Require(WKBundleBackForwardListItemIsInBackForwardCache(bare) == false);
+    Require(WKBundleBackForwardListItemHasCachedPageExpired(bare) == false);
+    WKRelease(bare);
+
+    auto* notList = NKWebKit::ToRef(NKWebKit::String::FromUtf8("not a list"));
+    Require(Throws(WKBundleBackForwardListGetBackListCount, notList));
+    Require(Throws(WKBundleBackForwardListGetForwardListCount, notList));
+    Require(Throws(WKBundleBackForwardListClear, notList));
+    Require(Throws(WKBundleBackForwardListItemCopyChildren, notList));
+    Require(Throws(WKBundleBackForwardListItemCopyURL, notList));
+    Require(Throws(WKBundleBackForwardListItemCopyOriginalURL, notList));
+    Require(Throws(WKBundleBackForwardListItemCopyTitle, notList));
+    Require(Throws(WKBundleBackForwardListItemCopyTarget, notList));
+    Require(Throws(WKBundleBackForwardListItemHasCachedPageExpired, notList));
+    Require(Throws(WKBundleBackForwardListItemIsInBackForwardCache, notList));
+    Require(Throws(WKBundleBackForwardListItemIsTargetItem, notList));
+    Require(Throws(WKBundleBackForwardListGetBackListCount, nullptr));
+    Require(Throws(WKBundleBackForwardListItemCopyTitle, nullptr));
+    Require(Throws([](const void* p) { WKBundleBackForwardListCopyItemAtIndex(p, 0); }, nullptr));
+    Require(Throws([](const void* p) { WKBundleBackForwardListCopyItemAtIndex(p, 0); }, notList));
+    Require(Throws([](const void* p) { WKBundleBackForwardListItemIsSame(p, p); }, nullptr));
+    Require(Throws([](const void* p) { WKBundleBackForwardListItemIsSame(p, p); }, notList));
+    Require(Throws([&](const void* p) { WKBundleBackForwardListItemIsSame(items[0], p); }, nullptr));
+    Require(Throws([&](const void* p) { WKBundleBackForwardListItemIsSame(p, items[0]); }, nullptr));
+    WKRelease(notList);
+}
+
 static void TestBundleScriptWorld() {
     Require(WKBundleScriptWorldGetTypeID() == 127);
     const void* normal = WKBundleScriptWorldNormalWorld();
@@ -1349,6 +1522,34 @@ static void TestBundleScriptWorld() {
     bool threw = false;
     try {
         WKBundleScriptWorldCopyName(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
+static void TestBundlePageGroup() {
+    Require(WKBundlePageGroupGetTypeID() == static_cast<std::uint32_t>(NKWebKit::ObjectType::BundlePageGroup));
+
+    auto group = NKWebKit::Make<NKWebKit::BundlePageGroup>();
+    const void* ref = group.Get();
+
+    auto* defaultId = WKBundlePageGroupCopyIdentifier(ref);
+    Require(defaultId != nullptr);
+    Require(WKGetTypeID(defaultId) == WKStringGetTypeID());
+    Require(WKStringGetLength(defaultId) == 0);
+    WKRelease(defaultId);
+
+    group->identifier = NKWebKit::String::FromUtf8("group-identifier-42");
+    auto* id = WKBundlePageGroupCopyIdentifier(ref);
+    Require(id != nullptr);
+    Require(WKGetTypeID(id) == WKStringGetTypeID());
+    Require(WKStringIsEqualToUTF8CString(id, "group-identifier-42"));
+    WKRelease(id);
+
+    bool threw = false;
+    try {
+        WKBundlePageGroupCopyIdentifier(nullptr);
     } catch (const std::invalid_argument&) {
         threw = true;
     }
@@ -1420,8 +1621,28 @@ static void TestBundleNodeHandle() {
     Require(copiedIframe == iframeContent.Get());
     WKRelease(copiedIframe);
 
-    Require(!WKBundleNodeHandleGetHTMLInputElementAutoFilled(ref));
-    Require(!WKBundleNodeHandleGetHTMLInputElementAutofilled(ref));
+    WKBundleNodeHandleSetHTMLInputElementAutoFillAvailable(ref, true);
+    Require(handle->htmlInputElementAutoFillAvailable);
+    WKBundleNodeHandleSetHTMLInputElementAutoFillAvailable(ref, false);
+    Require(!handle->htmlInputElementAutoFillAvailable);
+
+    bool threwSetterNull = false;
+    try {
+        WKBundleNodeHandleSetHTMLInputElementAutoFillAvailable(nullptr, true);
+    } catch (const std::invalid_argument&) {
+        threwSetterNull = true;
+    }
+    Require(threwSetterNull);
+
+    bool threwSetterWrongType = false;
+    try {
+        WKBundleNodeHandleSetHTMLInputElementAutoFillAvailable(docFrame.Get(), true);
+    } catch (const std::invalid_argument&) {
+        threwSetterWrongType = true;
+    }
+    Require(threwSetterWrongType);
+
+    Require(!handle->htmlInputElementAutoFilled);
     Require(!WKBundleNodeHandleGetHTMLInputElementLastChangeWasUserEdit(ref));
     Require(!WKBundleNodeHandleGetHTMLTextAreaElementLastChangeWasUserEdit(ref));
     Require(handle->htmlInputElementSpellcheckEnabled);
@@ -1429,13 +1650,9 @@ static void TestBundleNodeHandle() {
     Require(handle->htmlInputElementValue.Get() == nullptr);
 
     WKBundleNodeHandleSetHTMLInputElementAutoFilled(ref, true);
-    Require(WKBundleNodeHandleGetHTMLInputElementAutoFilled(ref));
-    Require(WKBundleNodeHandleGetHTMLInputElementAutofilled(ref));
     Require(handle->htmlInputElementAutoFilled);
 
     WKBundleNodeHandleSetHTMLInputElementAutofilled(ref, false);
-    Require(!WKBundleNodeHandleGetHTMLInputElementAutoFilled(ref));
-    Require(!WKBundleNodeHandleGetHTMLInputElementAutofilled(ref));
     Require(!handle->htmlInputElementAutoFilled);
 
     WKBundleNodeHandleSetHTMLInputElementAutoFilledAndViewable(ref, true);
@@ -1471,12 +1688,8 @@ static void TestBundleNodeHandle() {
 
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutoFilled(nullptr, true); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutoFilled(docFrame.Get(), true); });
-    requireThrows([&] { WKBundleNodeHandleGetHTMLInputElementAutoFilled(nullptr); });
-    requireThrows([&] { WKBundleNodeHandleGetHTMLInputElementAutoFilled(docFrame.Get()); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutofilled(nullptr, true); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutofilled(docFrame.Get(), true); });
-    requireThrows([&] { WKBundleNodeHandleGetHTMLInputElementAutofilled(nullptr); });
-    requireThrows([&] { WKBundleNodeHandleGetHTMLInputElementAutofilled(docFrame.Get()); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutoFilledAndViewable(nullptr, true); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementAutoFilledAndViewable(docFrame.Get(), true); });
     requireThrows([&] { WKBundleNodeHandleSetHTMLInputElementSpellcheckEnabled(nullptr, false); });
@@ -1784,13 +1997,22 @@ static void TestBundleHitTestResult() {
 
     Require(WKBundleHitTestResultCopyNodeHandle(ref) == nullptr);
     Require(WKBundleHitTestResultCopyURLElementHandle(ref) == nullptr);
+    Require(WKBundleHitTestResultCopyImage(ref) == nullptr);
+    Require(WKBundleHitTestResultGetFrame(ref) == nullptr);
+    Require(WKBundleHitTestResultGetTargetFrame(ref) == nullptr);
     auto defaultRect = WKBundleHitTestResultGetImageRect(ref);
     Require(defaultRect.origin.x == 0.0 && defaultRect.size.width == 0.0);
 
     auto node = NKWebKit::Make<NKWebKit::BundleNodeHandle>();
     auto urlElem = NKWebKit::Make<NKWebKit::BundleNodeHandle>();
+    auto testFrame = NKWebKit::Make<NKWebKit::BundleFrame>();
+    auto testTargetFrame = NKWebKit::Make<NKWebKit::BundleFrame>();
+    auto testImage = NKWebKit::Make<NKWebKit::Image>(64, 48);
     hit->nodeHandle = node;
     hit->urlElementHandle = urlElem;
+    hit->frame = testFrame;
+    hit->targetFrame = testTargetFrame;
+    hit->image = testImage;
     hit->imageRect = NKWebKit::RectValue{{10.0, 20.0}, {30.0, 40.0}};
 
     auto* copiedNode = WKBundleHitTestResultCopyNodeHandle(ref);
@@ -1801,6 +2023,13 @@ static void TestBundleHitTestResult() {
     Require(copiedUrlElem == urlElem.Get());
     WKRelease(copiedUrlElem);
 
+    Require(WKBundleHitTestResultGetFrame(ref) == testFrame.Get());
+    Require(WKBundleHitTestResultGetTargetFrame(ref) == testTargetFrame.Get());
+
+    auto* copiedImage = WKBundleHitTestResultCopyImage(ref);
+    Require(copiedImage == testImage.Get());
+    WKRelease(copiedImage);
+
     auto rect = WKBundleHitTestResultGetImageRect(ref);
     Require(rect.origin.x == 10.0 && rect.origin.y == 20.0);
     Require(rect.size.width == 30.0 && rect.size.height == 40.0);
@@ -1809,6 +2038,9 @@ static void TestBundleHitTestResult() {
     auto* createdHit = WKBundleFrameCreateHitTestResult(frame.Get(), NKWebKit::PointValue{15.0, 25.0});
     Require(createdHit != nullptr);
     Require(WKGetTypeID(createdHit) == WKBundleHitTestResultGetTypeID());
+    Require(WKBundleHitTestResultGetFrame(createdHit) == frame.Get());
+    Require(WKBundleHitTestResultGetTargetFrame(createdHit) == nullptr);
+    Require(WKBundleHitTestResultCopyImage(createdHit) == nullptr);
     auto* hitNode = WKBundleHitTestResultCopyNodeHandle(createdHit);
     Require(hitNode != nullptr);
     auto* hitFrame = WKBundleNodeHandleCopyDocumentFrame(hitNode);
@@ -1879,6 +2111,54 @@ static void TestBundleHitTestResult() {
     threw = false;
     try {
         WKBundleHitTestResultMediaIsInFullscreen(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+
+    threw = false;
+    try {
+        WKBundleHitTestResultCopyImage(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+
+    threw = false;
+    try {
+        WKBundleHitTestResultGetFrame(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+
+    threw = false;
+    try {
+        WKBundleHitTestResultGetTargetFrame(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+
+    threw = false;
+    try {
+        WKBundleHitTestResultCopyImage(frame.Get());
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+
+    threw = false;
+    try {
+        WKBundleHitTestResultGetFrame(frame.Get());
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+
+    threw = false;
+    try {
+        WKBundleHitTestResultGetTargetFrame(frame.Get());
     } catch (const std::invalid_argument&) {
         threw = true;
     }
@@ -3073,6 +3353,31 @@ static void TestFrame() {
     Require(WKGetTypeID(unreachUrlRef) == WKURLGetTypeID());
     WKRelease(unreachUrlRef);
 
+    Require(WKFrameGetMainResourceData(ref) == nullptr);
+    Require(WKFrameGetPage(ref) == nullptr);
+    Require(WKFrameGetWebArchive(ref) == nullptr);
+    Require(!frame->isStopped);
+    WKFrameStopLoading(ref);
+    Require(frame->isStopped);
+
+    auto dummyData = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{1, 2, 3});
+    frame->mainResourceData = std::move(dummyData);
+    auto* mainData = WKFrameGetMainResourceData(ref);
+    Require(mainData != nullptr);
+    Require(WKGetTypeID(mainData) == WKDataGetTypeID());
+
+    auto dummyPage = NKWebKit::Make<NKWebKit::ObjectOf<NKWebKit::ObjectType::Page>>();
+    frame->page = std::move(dummyPage);
+    auto* page = WKFrameGetPage(ref);
+    Require(page != nullptr);
+    Require(WKGetTypeID(page) == WKPageGetTypeID());
+
+    auto dummyArchive = NKWebKit::Make<NKWebKit::Data>(std::vector<std::uint8_t>{4, 5, 6});
+    frame->webArchive = std::move(dummyArchive);
+    auto* archive = WKFrameGetWebArchive(ref);
+    Require(archive != nullptr);
+    Require(WKGetTypeID(archive) == WKDataGetTypeID());
+
     auto checkThrows = [](auto fn) {
         bool threw = false;
         try {
@@ -3090,7 +3395,6 @@ static void TestFrame() {
     checkThrows(WKFrameCopyUnreachableURL);
     checkThrows(WKFrameCreateFrameHandle);
     checkThrows(WKFrameGetFrameLoadState);
-
     auto* htmlMime = WKStringCreateWithUTF8CString("text/html");
     Require(WKFrameCanShowMIMEType(ref, htmlMime));
     WKRelease(htmlMime);
@@ -3134,6 +3438,11 @@ static void TestFrame() {
         threwMime = true;
     }
     Require(threwMime);
+
+    checkThrows(WKFrameGetMainResourceData);
+    checkThrows(WKFrameGetPage);
+    checkThrows(WKFrameGetWebArchive);
+    checkThrows(WKFrameStopLoading);
 }
 
 static void TestImage() {
@@ -3310,6 +3619,33 @@ static void TestAuthentication() {
     Require(threw);
 }
 
+static void TestFormSubmissionListener() {
+    Require(WKFormSubmissionListenerGetTypeID() == 54);
+    auto listener = NKWebKit::Make<NKWebKit::FormSubmissionListener>();
+    int callCount = 0;
+    listener->completionHandler = [&callCount]() {
+        callCount++;
+    };
+    const void* ref = listener.Get();
+    Require(!listener->continued);
+    Require(callCount == 0);
+
+    WKFormSubmissionListenerContinue(ref);
+    Require(listener->continued);
+    Require(callCount == 1);
+
+    WKFormSubmissionListenerContinue(ref);
+    Require(callCount == 1);
+
+    bool threw = false;
+    try {
+        WKFormSubmissionListenerContinue(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
 static int s_runLoopCallCount = 0;
 static void* s_runLoopReceivedContext = nullptr;
 
@@ -3383,6 +3719,100 @@ static void TestContext() {
     Require(WKGetTypeID(contextFromPath) == WKContextGetTypeID());
     WKRelease(contextFromPath);
     WKRelease(pathStr);
+}
+
+static void TestIconDatabase() {
+    Require(WKIconDatabaseGetTypeID() != 0);
+
+    const auto* context = WKContextCreate();
+    Require(context != nullptr);
+
+    const auto* iconDb = WKContextGetIconDatabase(context);
+    Require(iconDb != nullptr);
+    Require(WKContextGetIconDatabase(context) == iconDb);
+    Require(WKGetTypeID(iconDb) == WKIconDatabaseGetTypeID());
+
+    auto* pathStr = WKStringCreateWithUTF8CString("/app0/icons");
+    WKContextSetIconDatabasePath(context, pathStr);
+    WKRelease(pathStr);
+    WKContextSetIconDatabasePath(context, nullptr);
+
+    WKIconDatabaseCheckIntegrityBeforeOpening(iconDb);
+    WKIconDatabaseEnableDatabaseCleanup(iconDb);
+    WKIconDatabaseClose(iconDb);
+
+    int dummyClient = 123;
+    WKIconDatabaseSetIconDatabaseClient(iconDb, &dummyClient);
+    WKIconDatabaseSetIconDatabaseClient(iconDb, nullptr);
+
+    auto* pageURL = WKURLCreateWithUTF8CString("https://example.com/home");
+    auto* iconURL = WKURLCreateWithUTF8CString("https://example.com/icon.png");
+
+    Require(WKIconDatabaseCopyIconURLForPageURL(iconDb, pageURL) == nullptr);
+    Require(WKIconDatabaseCopyIconDataForPageURL(iconDb, pageURL) == nullptr);
+
+    WKIconDatabaseSetIconURLForPageURL(iconDb, iconURL, pageURL);
+    auto* retrievedIconURL = WKIconDatabaseCopyIconURLForPageURL(iconDb, pageURL);
+    Require(retrievedIconURL != nullptr);
+    Require(WKURLIsEqual(retrievedIconURL, iconURL));
+    WKRelease(retrievedIconURL);
+
+    const unsigned char bytes[] = { 0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A };
+    auto* iconData = WKDataCreate(bytes, sizeof(bytes));
+    WKIconDatabaseSetIconDataForIconURL(iconDb, iconData, iconURL);
+
+    auto* retrievedData = WKIconDatabaseCopyIconDataForPageURL(iconDb, pageURL);
+    Require(retrievedData != nullptr);
+    Require(WKDataGetSize(retrievedData) == sizeof(bytes));
+    Require(std::memcmp(WKDataGetBytes(retrievedData), bytes, sizeof(bytes)) == 0);
+    WKRelease(retrievedData);
+
+    WKIconDatabaseRetainIconForURL(iconDb, pageURL);
+    WKIconDatabaseRetainIconForURL(iconDb, pageURL);
+    WKIconDatabaseReleaseIconForURL(iconDb, pageURL);
+    WKIconDatabaseReleaseIconForURL(iconDb, pageURL);
+    WKIconDatabaseReleaseIconForURL(iconDb, pageURL);
+
+    WKIconDatabaseRemoveAllIcons(iconDb);
+    Require(WKIconDatabaseCopyIconURLForPageURL(iconDb, pageURL) == nullptr);
+    Require(WKIconDatabaseCopyIconDataForPageURL(iconDb, pageURL) == nullptr);
+
+    auto checkThrows = [](auto&& fn) {
+        bool threw = false;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw);
+    };
+
+    checkThrows([&] { WKContextGetIconDatabase(nullptr); });
+    checkThrows([&] { WKContextSetIconDatabasePath(nullptr, nullptr); });
+    checkThrows([&] { WKIconDatabaseCheckIntegrityBeforeOpening(nullptr); });
+    checkThrows([&] { WKIconDatabaseClose(nullptr); });
+    checkThrows([&] { WKIconDatabaseEnableDatabaseCleanup(nullptr); });
+    checkThrows([&] { WKIconDatabaseSetIconDatabaseClient(nullptr, nullptr); });
+    checkThrows([&] { WKIconDatabaseRetainIconForURL(nullptr, pageURL); });
+    checkThrows([&] { WKIconDatabaseRetainIconForURL(iconDb, nullptr); });
+    checkThrows([&] { WKIconDatabaseReleaseIconForURL(nullptr, pageURL); });
+    checkThrows([&] { WKIconDatabaseReleaseIconForURL(iconDb, nullptr); });
+    checkThrows([&] { WKIconDatabaseCopyIconURLForPageURL(nullptr, pageURL); });
+    checkThrows([&] { WKIconDatabaseCopyIconURLForPageURL(iconDb, nullptr); });
+    checkThrows([&] { WKIconDatabaseSetIconURLForPageURL(nullptr, iconURL, pageURL); });
+    checkThrows([&] { WKIconDatabaseSetIconURLForPageURL(iconDb, nullptr, pageURL); });
+    checkThrows([&] { WKIconDatabaseSetIconURLForPageURL(iconDb, iconURL, nullptr); });
+    checkThrows([&] { WKIconDatabaseSetIconDataForIconURL(nullptr, iconData, iconURL); });
+    checkThrows([&] { WKIconDatabaseSetIconDataForIconURL(iconDb, nullptr, iconURL); });
+    checkThrows([&] { WKIconDatabaseSetIconDataForIconURL(iconDb, iconData, nullptr); });
+    checkThrows([&] { WKIconDatabaseCopyIconDataForPageURL(nullptr, pageURL); });
+    checkThrows([&] { WKIconDatabaseCopyIconDataForPageURL(iconDb, nullptr); });
+    checkThrows([&] { WKIconDatabaseRemoveAllIcons(nullptr); });
+
+    WKRelease(iconData);
+    WKRelease(iconURL);
+    WKRelease(pageURL);
+    WKRelease(context);
 }
 
 static void TestSerializedScriptValue() {
@@ -3911,7 +4341,9 @@ int main() {
     TestNavigationData();
     TestHitTestResult();
     TestBackForwardList();
+    TestBundleBackForwardList();
     TestBundleScriptWorld();
+    TestBundlePageGroup();
     TestBundleDOMWindowExtension();
     TestBundleHitTestResult();
     TestBundleNodeHandle();
@@ -3942,7 +4374,9 @@ int main() {
     }
 
     TestInspector();
+    TestFormSubmissionListener();
     TestContext();
+    TestIconDatabase();
     TestSessionState();
     TestSerializedScriptValue();
     TestRunLoop();
