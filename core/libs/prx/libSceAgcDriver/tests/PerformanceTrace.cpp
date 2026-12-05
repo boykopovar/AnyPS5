@@ -417,10 +417,12 @@ void SummaryFields() {
     Check(transferLine.find(
               "\"graphics_track\":{},\"transfer_bytes\":{\"buffer_upload\":0,\"input_mirror\":0,\"resident_mirror\":0,\"resident_mirror_readback\":0,"
               "\"staging_copy_in\":256,\"staging_copy_back\":3,\"buffer_write_back\":0,\"storage_image_write_back\":65536,\"detile_upload\":0,"
-              "\"host_import_bound\":3145728,\"total\":3211523},\"transfer_bytes_per_present\":{\"buffer_upload\":0.000,\"input_mirror\":0.000,"
+              "\"host_import_bound\":3145728,\"draw_input\":0,\"draw_input_mirror\":0,\"color_target_upload\":0,\"color_target_write_back\":0,"
+              "\"present_upload\":0,\"total\":3211523},\"transfer_bytes_per_present\":{\"buffer_upload\":0.000,\"input_mirror\":0.000,"
               "\"resident_mirror\":0.000,\"resident_mirror_readback\":0.000,\"staging_copy_in\":128.000,\"staging_copy_back\":1.500,"
               "\"buffer_write_back\":0.000,\"storage_image_write_back\":32768.000,\"detile_upload\":0.000,\"host_import_bound\":1572864.000,"
-              "\"total\":1605761.500},\"trace_dropped\":false") != std::string::npos,
+              "\"draw_input\":0.000,\"draw_input_mirror\":0.000,\"color_target_upload\":0.000,\"color_target_write_back\":0.000,"
+              "\"present_upload\":0.000,\"total\":1605761.500},\"trace_dropped\":false") != std::string::npos,
           "transfer bytes were not written by reason with their total and per present");
     const TransferBytes earlier{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     const TransferBytes later{1, 5, 3, 4, 300, 6, 7, 8, 9, 1034};
