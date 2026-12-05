@@ -2,6 +2,7 @@
 #include "prx/libSceIcu/tests/RecoveredSignatureChecks.hpp"
 #include "uresimp.h"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -9,6 +10,12 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -18,6 +25,10 @@ std::int8_t NativeHasNext(const UResourceBundle* bundle) {
 
 void NativeInit(UResourceBundle* bundle) {
     ures_initStackObject(bundle);
+}
+
+const char* NativeName(const UResourceBundle* bundle) {
+    return ures_getName(bundle);
 }
 
 }
@@ -151,10 +162,98 @@ void CheckLocaleGetters() {
     }
 }
 
+void CheckCppName() {
+    using Getter = const char* (APS5_VABI*)(const void*);
+    static_assert(std::is_same_v<decltype(&_ZNK6icu_6814ResourceBundle7getNameEv_nid_postfix), Getter>);
+    struct GuestResource {
+        const void* key;
+        const char* const* entry;
+    };
+    struct GuestObject {
+        const void* vtable;
+        const GuestResource* resource;
+    };
+    static_assert(offsetof(GuestObject, resource) == 8);
+    static_assert(offsetof(GuestResource, entry) == 8);
+    const auto get = _ZNK6icu_6814ResourceBundle7getNameEv_nid_postfix;
+    char name[] = "prefix_fr_FR";
+    for (const char* expected : std::array<const char*, 5>{name, name + 7, name + sizeof(name) - 1, nullptr,
+                                                         reinterpret_cast<const char*>(std::uintptr_t{1})}) {
+        UResourceDataEntry nativeEntry{};
+        nativeEntry.fName = const_cast<char*>(expected);
+        UResourceBundle native{};
+        native.fData = &nativeEntry;
+        const char* entry = expected;
+        const GuestResource resource{nullptr, &entry};
+        const GuestObject object{nullptr, &resource};
+        const auto objectBefore = object;
+        const auto resourceBefore = resource;
+        errno = EDOM;
+        Require(get(&object) == NativeName(&native), "C++ name differs from native ICU");
+        Require(errno == EDOM);
+        Require(object.resource == objectBefore.resource && object.vtable == objectBefore.vtable);
+        Require(resource.entry == resourceBefore.entry && resource.key == resourceBefore.key && entry == expected);
+    }
+    const GuestObject empty{};
+    errno = EDOM;
+    Require(get(&empty) == NativeName(nullptr) && errno == EDOM);
+    for (const void* bad : std::array<const void*, 3>{nullptr, reinterpret_cast<const void*>(std::uintptr_t{1}),
+                                                    reinterpret_cast<const void*>(UINTPTR_MAX - 7)}) {
+        errno = EDOM;
+        RequireThrows([&] { get(bad); });
+        Require(errno == EDOM);
+    }
+    for (const GuestResource* bad : {reinterpret_cast<const GuestResource*>(std::uintptr_t{1}),
+                                    reinterpret_cast<const GuestResource*>(UINTPTR_MAX - 7)}) {
+        const GuestObject object{nullptr, bad};
+        errno = EDOM;
+        RequireThrows([&] { get(&object); });
+        Require(errno == EDOM);
+    }
+    const GuestResource noEntry{};
+    const GuestObject noEntryObject{nullptr, &noEntry};
+    RequireThrows([&] { get(&noEntryObject); });
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t pageBytes = info.dwPageSize;
+    auto* pages = static_cast<std::byte*>(VirtualAlloc(nullptr, pageBytes * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD previous{};
+    Require(VirtualProtect(pages + pageBytes, pageBytes, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    const auto pageBytes = static_cast<std::size_t>(pageSize);
+    auto* pages = static_cast<std::byte*>(mmap(nullptr, pageBytes * 2, PROT_READ | PROT_WRITE,
+                                            MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED);
+    Require(mprotect(pages + pageBytes, pageBytes, PROT_NONE) == 0);
+#endif
+    for (std::size_t accessible = 0; accessible < sizeof(void*); ++accessible) {
+        const auto* field = pages + pageBytes - accessible;
+        const auto* partialObject = field - offsetof(GuestObject, resource);
+        errno = EDOM;
+        RequireThrows([&] { get(partialObject); });
+        Require(errno == EDOM);
+        const GuestObject partialResource{nullptr, reinterpret_cast<const GuestResource*>(field - offsetof(GuestResource, entry))};
+        RequireThrows([&] { get(&partialResource); });
+        const GuestResource partialEntry{nullptr, reinterpret_cast<const char* const*>(field)};
+        const GuestObject partialEntryObject{nullptr, &partialEntry};
+        RequireThrows([&] { get(&partialEntryObject); });
+    }
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(pages, pageBytes * 2) == 0);
+#endif
+}
+
 }
 
 void CheckIcuResourceBundle() {
     UresClose::Run();
     UresHasNext::Run();
     CheckLocaleGetters();
+    CheckCppName();
 }

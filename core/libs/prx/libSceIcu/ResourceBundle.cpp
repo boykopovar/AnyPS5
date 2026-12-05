@@ -46,6 +46,26 @@ void CopyOut(void* destination, const void* source, std::size_t bytes, int saved
 
 extern "C" {
 
+const char* APS5_VABI _ZNK6icu_6814ResourceBundle7getNameEv_nid_postfix(const void* object) {
+    constexpr std::size_t CppResourceOffset = 8;
+    if (!object) APS5_INVALID_ARG_EX;
+    const int savedErrno = errno;
+    const auto objectAddress = reinterpret_cast<std::uintptr_t>(object);
+    if (objectAddress > UINTPTR_MAX - CppResourceOffset) NotImplemented_nid_no_patch(__func__);
+    const UResourceBundle* resource = nullptr;
+    CopyIn(&resource, reinterpret_cast<const void*>(objectAddress + CppResourceOffset),
+           sizeof(resource), savedErrno, __func__);
+    if (!resource) return nullptr;
+    const auto resourceAddress = reinterpret_cast<std::uintptr_t>(resource);
+    if (resourceAddress > UINTPTR_MAX - Icu68ResourceDataEntryOffset) NotImplemented_nid_no_patch(__func__);
+    const void* entry = nullptr;
+    CopyIn(&entry, reinterpret_cast<const void*>(resourceAddress + Icu68ResourceDataEntryOffset),
+           sizeof(entry), savedErrno, __func__);
+    const char* name = nullptr;
+    CopyIn(&name, entry, sizeof(name), savedErrno, __func__);
+    return name;
+}
+
 void APS5_VABI ures_close(UResourceBundle* resB) {
     if (!resB) {
         return;
