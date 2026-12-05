@@ -388,6 +388,9 @@ std::optional<GuestSignalSet> RunHandler(int guest, GuestHandler handler, int fl
     for (int word = 0; word < 4; ++word) interrupted.bits[word] = returnMask != nullptr ? returnMask->bits[word] : BlockedWord(self, word);
     UserUcontext context{};
     const InfoReturn returned = HoldDuring(guest, flags, [&] {
+#ifndef _WIN32
+        const TimedWait::SuspendSafeWaitHidden hidden;
+#endif
         if ((flags & SaSiginfo) != 0) return RunInfoHandler(guest, handler, entry, interrupted, context);
         handler(guest);
         return InfoReturn::Unchanged;
