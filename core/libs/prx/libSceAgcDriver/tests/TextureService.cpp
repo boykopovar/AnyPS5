@@ -906,6 +906,7 @@ void stormTests(const Device& device) {
         const auto before = fixture.table->Totals();
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x800u);
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
         fixture.Dispatch(recorder, 0x801u);
         Present(service, recorder);
         const auto ring = fixture.table->Totals();
@@ -936,6 +937,7 @@ void stormTests(const Device& device) {
         const auto createdBefore = service.Totals().created;
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x900u + frames * 2u);
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
         fixture.Dispatch(recorder, 0x901u + frames * 2u);
         Present(service, recorder);
         const auto after = fixture.table->Totals();
