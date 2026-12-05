@@ -237,10 +237,13 @@ struct ShortOutput {
     char bytes[16]{};
     std::size_t used = 0;
     bool firstWrite = true;
+    int refusedWrite = 0;
+    int writes = 0;
 };
 
 ssize_t ShortWrite(void* cookie, const char* source, std::size_t size) {
     auto& output = *static_cast<ShortOutput*>(cookie);
+    if (++output.writes == output.refusedWrite) return 0;
     const auto available = sizeof(output.bytes) - output.used;
     const auto accepted = std::min(size, output.firstWrite ? std::min(available, std::size_t{1}) : available);
     output.firstWrite = false;
@@ -275,6 +278,44 @@ void CheckShortOutput(bool converts) {
     Require(conversions == static_cast<int>(converts), "retain the converted bytes through the retry");
     Require(buffer.putCurrent == buffer.putBegin, "leave an empty put area after retry");
     Require(fclose_nid_postfix(&file) == 0, "close the short-output sink");
+}
+
+FILE* OpenShortOutput(ShortOutput& output) {
+    cookie_io_functions_t callbacks{};
+    callbacks.write = ShortWrite;
+    auto* const native = fopencookie(&output, "w", callbacks);
+    Require(native != nullptr && std::setvbuf(native, nullptr, _IONBF, 0) == 0, "open an unbuffered output sink");
+    return native;
+}
+
+void CheckRefusedTrigger() {
+    ShortOutput output{.firstWrite = false, .refusedWrite = 2};
+    FileStream file(OpenShortOutput(output));
+    char external[16]{};
+    Filebuf buffer{.external = external, .externalSize = sizeof(external), .file = &file, .noConversion = 1};
+    Require(WriteOverflow(&buffer, EOF) == 0, "initialize the refused-trigger put area");
+    constexpr std::string_view filled = "abcdefghijklmno";
+    for (const char byte : filled) *buffer.putCurrent++ = byte;
+    Require(WriteOverflow(&buffer, '!') == EOF, "report a refused trigger character");
+    Require(buffer.putBegin == buffer.putCurrent, "drop a trigger character that was not written");
+    Require(WriteOverflow(&buffer, '!') == '!', "accept the trigger character on retry");
+    Require(std::string_view(output.bytes, output.used) == "abcdefghijklmno!", "write the trigger character once");
+    Require(fclose_nid_postfix(&file) == 0, "close the refused-trigger sink");
+}
+
+void CheckShortUnshift() {
+    ShortOutput output{.firstWrite = false, .refusedWrite = 2};
+    FileStream file(OpenShortOutput(output));
+    char external[16]{};
+    char internal[16]{};
+    const FilebufMethods methods{.overflow = ActualOverflow};
+    const Codecvt codecvt{.methods = &ConversionMethods};
+    Filebuf buffer{.methods = &methods, .external = external, .externalSize = sizeof(external), .internal = internal,
+                   .internalSize = sizeof(internal), .file = &file, .codecvt = &codecvt, .currentMode = Out};
+    Require(Sync(&buffer) == -1, "report a short write of the unshift sequence");
+    Require(Sync(&buffer) == 0, "write the pending unshift bytes on the next sync");
+    Require(std::string_view(output.bytes, output.used) == "xy", "write each unshift byte once");
+    Require(fclose_nid_postfix(&file) == 0, "close the short-unshift sink");
 }
 
 void CheckShortOutputFromFullArea() {
@@ -448,6 +489,8 @@ int main(int argc, char** argv) {
         CheckShortOutput(false);
         CheckShortOutput(true);
         CheckShortOutputFromFullArea();
+        CheckRefusedTrigger();
+        CheckShortUnshift();
 #endif
         Require(std::remove(argv[1]) == 0, "remove the overflow temporary file");
         std::puts("PASS: libc++ filebuf overflow output and synchronization");

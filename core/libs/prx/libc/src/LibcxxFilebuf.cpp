@@ -180,14 +180,14 @@ bool DrainConvertedOutput(Filebuf* buffer, const Filebuf& state, BufferWindow pe
     return empty;
 }
 
-bool FlushRawOutput(Filebuf* buffer, FileStream* file, BufferArea put, bool buffered) {
+bool FlushRawOutput(Filebuf* buffer, FileStream* file, BufferArea& put, bool buffered) {
     put.begin = WriteBytes(file, put.begin, put.current);
     if (put.begin == put.current) return true;
     if (buffered) Write(&buffer->put, BufferArea{put.begin, put.current, put.current});
     return false;
 }
 
-bool FlushPutArea(Filebuf* buffer, const Filebuf& state, BufferArea put, bool buffered) {
+bool FlushPutArea(Filebuf* buffer, const Filebuf& state, BufferArea& put, bool buffered) {
     if (put.begin == put.current) return true;
     if (state.alwaysNoconv) return FlushRawOutput(buffer, state.file, put, buffered);
 
@@ -252,7 +252,11 @@ int SyncOutput(Filebuf* buffer, Filebuf state) {
         if (bytes > state.externalSize)
             throw std::invalid_argument("libc++ filebuf: invalid conversion output range");
         if (result == ConversionPartial && bytes == 0 && Read(&buffer->conversion) == before) return -1;
-        if (WriteBytes(state.file, state.external, end) != end) return -1;
+        auto* const written = WriteBytes(state.file, state.external, end);
+        if (written != end) {
+            Write(&buffer->externalWindow, BufferWindow{written, end});
+            return -1;
+        }
     } while (result == ConversionPartial);
     return result == ConversionError || fflush_nid_postfix(state.file) != 0 ? -1 : 0;
 }
@@ -311,15 +315,18 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
     const auto result = character == EOF ? 0 : character;
     auto put = state.put;
     if (!state.alwaysNoconv && !DrainConvertedOutput(buffer, state, state.externalWindow)) return EOF;
-    if (put.current != nullptr && put.current == put.end) {
+    const bool full = put.current != nullptr && put.current == put.end;
+    if (full) {
         if (!FlushPutArea(buffer, state, put, true)) return EOF;
         put = EmptyPutArea(state);
         Write(&buffer->put, put);
     }
     if (character != EOF) {
         char value = static_cast<char>(character);
-        if (put.current == nullptr)
-            return FlushPutArea(buffer, state, {&value, &value + 1, &value + 1}, false) ? result : EOF;
+        if (put.current == nullptr) {
+            BufferArea single{&value, &value + 1, &value + 1};
+            return FlushPutArea(buffer, state, single, false) || single.begin == single.current ? result : EOF;
+        }
         if (reinterpret_cast<std::uintptr_t>(put.current) >= reinterpret_cast<std::uintptr_t>(put.end))
             return EOF;
         Write(put.current, value);
@@ -327,9 +334,16 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
         Write(&buffer->put, put);
     }
     if (put.begin == put.current) return result;
-    if (!FlushPutArea(buffer, state, put, true)) return EOF;
-    Write(&buffer->put, EmptyPutArea(state));
-    return result;
+    if (FlushPutArea(buffer, state, put, true)) {
+        Write(&buffer->put, EmptyPutArea(state));
+        return result;
+    }
+    if (character == EOF || !full) return EOF;
+    if (put.begin == put.current) return result;
+    auto stored = Read(&buffer->put);
+    stored.current = put.current - 1;
+    Write(&buffer->put, stored);
+    return EOF;
 }
 
 extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(void* self) {
