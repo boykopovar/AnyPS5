@@ -143,8 +143,12 @@ VulkanDevice::RetranslatedBuild BuildRecordedGraphics(const Graphics::PipelineIn
     for (std::size_t index = 0; index < input.stages.size(); ++index) {
         const auto& inputStage = input.stages[index];
         const auto& stage = recipe.stages[index];
+        const bool generatedBarycentric = inputStage.generator == PipelineInputGenerator::BarycentricTessellation &&
+            !recipe.state.rectList && !recipe.state.stages.tessellation &&
+            (stage.stage == ShaderStage::TessellationControl || stage.stage == ShaderStage::TessellationEvaluation);
         if (inputStage.stage != stage.stage || inputStage.output != stage.identity ||
-            inputStage.pushConstantOffset != stage.pushConstantOffset || inputStage.Generated() != stage.generated) {
+            inputStage.pushConstantOffset != stage.pushConstantOffset ||
+            inputStage.Generated() != (stage.generated || generatedBarycentric)) {
             return {BuildOutcome::Refused, "the recorded stage does not match the graphics recipe"};
         }
         stages[index] = {stage.stage, nullptr, stage.pushConstantOffset};
@@ -389,7 +393,7 @@ RetranslateReport RetranslatePipelineInputs(const Graphics::PipelineInputsConten
         }
     });
     Graphics::FlushPipelineJournal();
-    const auto journal = Graphics::ReadJournalComputeRecipes(Graphics::PipelineJournalPath());
+    const auto journal = Graphics::ReadJournalPipelineRecipes(Graphics::PipelineJournalPath());
     const std::set<ComputeKey> published = journal ? std::set<ComputeKey>(journal->keys.begin(), journal->keys.end()) : std::set<ComputeKey>{};
 
     std::vector<Recipe> carried;

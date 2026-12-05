@@ -3297,6 +3297,7 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
     const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
     if (!admission.Admitted()) return {Outcome::Refused, "not enough host memory to compile"};
+    if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};
     const auto before = std::chrono::steady_clock::now();
     auto pipeline = std::make_shared<Graphics::Pipeline>(context, masked, vertexInput, layouts.View(), shaders, attachmentLayout);
     Graphics::RecordGraphicsPipeline(recipe, shaders);
