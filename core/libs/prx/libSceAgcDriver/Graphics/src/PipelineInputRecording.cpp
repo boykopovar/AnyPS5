@@ -220,7 +220,7 @@ bool writeInputs(std::span<const InputRequest> requests, const PipelineInputComp
         return false;
     }
     if (additions.empty() && !compute && !graphics) return true;
-    if (index.validBytes == 0) records.push_back(EncodePipelineInputsHeader());
+    if (index.validBytes == 0) records.push_back(EncodePipelineInputsHeader(NewPipelineInputStoreGeneration()));
     for (const auto* request : additions) records.push_back(EncodePipelineInputRequest(*request));
     if (compute) records.push_back(EncodePipelineInputCompute(*compute));
     if (graphics) records.push_back(EncodePipelineInputGraphics(*graphics));

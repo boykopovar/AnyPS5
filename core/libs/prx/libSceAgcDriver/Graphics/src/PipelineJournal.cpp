@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "ShaderCacheDirectory.hpp"
@@ -868,6 +869,7 @@ public:
             pending.inputBytes = bytes;
             queue.push_back(std::move(pending));
             queuedInputBytes += bytes;
+            ++pendingInputJobs;
         }
         wake.notify_one();
         return true;
@@ -876,6 +878,25 @@ public:
     void Flush() {
         std::unique_lock lock(mutex);
         idle.wait(lock, [&] { return queue.empty() && !writing; });
+    }
+
+    void FlushAtShutdown(std::chrono::milliseconds timeout) {
+        std::unique_lock lock(mutex);
+        if (idle.wait_for(lock, timeout, [&] { return queue.empty() && !writing; })) return;
+        const auto inputJobs = pendingInputJobs;
+        const auto journalJobs = queue.size() + static_cast<std::size_t>(writing) - inputJobs;
+        lock.unlock();
+        if (journalJobs != 0) std::fprintf(stderr, "[pipeline-journal] shutdown stopped waiting for %zu writes\n", journalJobs);
+        if (inputJobs == 0) return;
+        try {
+            const auto inputs = PipelineInputsPath();
+            const bool marked = MarkPipelineInputsIncomplete(inputs, inputJobs);
+            std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes outstanding; %s shutdown marker\n",
+                         inputJobs, marked ? "saved" : "could not save");
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "[pipeline-inputs] incomplete: %zu input writes outstanding; cannot save shutdown marker: %s\n",
+                         inputJobs, error.what());
+        }
     }
 
     PipelineJournalCounters Totals() const {
@@ -1119,6 +1140,7 @@ private:
             }
             {
                 std::lock_guard lock(mutex);
+                if (pending.input) --pendingInputJobs;
                 pending.input = {};
                 queuedInputBytes -= pending.inputBytes;
                 writing = false;
@@ -1355,6 +1377,7 @@ private:
     std::condition_variable idle;
     std::deque<Pending> queue;
     std::size_t queuedInputBytes = 0;
+    std::size_t pendingInputJobs = 0;
     bool writing = false;
     bool indexed = false;
     bool headerValid = false;
@@ -1860,6 +1883,11 @@ bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes) {
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
     if (journal != nullptr && journal->Enabled()) journal->Flush();
+}
+
+void FlushPipelineJournalAtShutdown(std::chrono::milliseconds timeout) {
+    auto* journal = Journal::Existing();
+    if (journal != nullptr && journal->Enabled()) journal->FlushAtShutdown(timeout);
 }
 
 void ReportPipelineJournal() {

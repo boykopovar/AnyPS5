@@ -264,7 +264,7 @@ void Driver::stop() {
     Graphics::ReportHostImports();
     device.Reset();
     replacedDevices.clear();
-    Graphics::FlushPipelineJournal();
+    Graphics::FlushPipelineJournalAtShutdown();
     Graphics::ShutdownGuestBufferWorkers();
     Graphics::StopCompareHelpers();
     ShaderRecompiler::ShaderDiskCache::Shutdown();

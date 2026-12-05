@@ -44,6 +44,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <random>
 #include <span>
@@ -868,7 +869,7 @@ void ComputeInputIdentityTests() {
     request.output = identity;
     request.id = Inputs::PipelineRequestInputId(request);
     Inputs::PipelineInputCompute recipe{Inputs::ComputePipelineInputId(request.id), request.id, pushConstants, identity};
-    const auto inputsPath = journalPath.parent_path() / "compute.inputs";
+    const auto inputsPath = Inputs::PipelineInputsPath();
     const auto writeStore = [&](bool includeRequest, bool duplicateRecipe = false) {
         std::ofstream out(inputsPath, std::ios::binary | std::ios::trunc);
         const auto write = [&](const std::vector<std::byte>& bytes) {
@@ -902,6 +903,14 @@ void ComputeInputIdentityTests() {
     writeMark("shutdown timed out\ngeneration incomplete\n");
     Require(!check().readable, "an unreadable marker was accepted as complete");
     Require(std::filesystem::remove(marker), "the input store marker fixture could not be removed");
+    std::promise<void> release;
+    const auto wait = release.get_future().share();
+    const bool submitted = Inputs::RunOnPipelineJournalWriter([wait] { wait.wait(); }, 1u);
+    if (submitted) Inputs::FlushPipelineJournalAtShutdown(std::chrono::milliseconds(25));
+    release.set_value();
+    Inputs::FlushPipelineJournal();
+    Require(submitted && !check().readable, "a timed-out input write did not prevent verification");
+    Require(std::filesystem::remove(marker), "the shutdown marker was not retained");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
     Require(check().matched == 0, "an input with different push constants matched the journal");

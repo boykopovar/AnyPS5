@@ -4,11 +4,13 @@
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
 #include <charconv>
+#include <chrono>
 #include <cstring>
 #include <fstream>
 #include <functional>
 #include <limits>
 #include <optional>
+#include <random>
 #include <set>
 #include <stdexcept>
 #include <string_view>
@@ -540,6 +542,40 @@ PipelineInputId requestIdOver(std::string_view text, const PipelineInputRequest&
     return hashId(bytes.out, 0x5049524551000002ull);
 }
 
+}
+
+std::uint64_t NewPipelineInputStoreGeneration() {
+    static const auto nonce = [] {
+        std::random_device random;
+        const auto clock = static_cast<std::uint64_t>(std::chrono::high_resolution_clock::now().time_since_epoch().count());
+        const auto value = ((static_cast<std::uint64_t>(random()) << 32u) | random()) ^ clock;
+        return value == 0 ? 1u : value;
+    }();
+    return nonce;
+}
+
+bool MarkPipelineInputsIncomplete(const std::filesystem::path& path, std::size_t pendingJobs) {
+    const auto previous = readIncompleteMark(path);
+    if (previous.present && (!previous.readable || previous.generations.empty())) return true;
+    std::set<std::uint64_t> generations(previous.generations.begin(), previous.generations.end());
+    generations.insert(NewPipelineInputStoreGeneration());
+    {
+        std::ifstream in(path, std::ios::binary);
+        FileHeader header{};
+        if (in.read(reinterpret_cast<char*>(&header), sizeof(header)) &&
+            header.magic == PipelineInputsMagic && header.format == PipelineInputsFormat) {
+            generations.insert(header.generation);
+        }
+    }
+    auto text = std::to_string(pendingJobs) + " input writes still queued or in progress\n";
+    for (const auto generation : generations) {
+        std::array<char, 16> digits{};
+        const auto converted = std::to_chars(digits.data(), digits.data() + digits.size(), generation, 16);
+        text += "generation ";
+        text.append(digits.data(), converted.ptr);
+        text += '\n';
+    }
+    return ShaderRecompiler::WriteFileAtomically(incompletePath(path), std::as_bytes(std::span(text)));
 }
 
 PipelineInputId PipelineRequestInputId(const PipelineInputRequest& request) {
