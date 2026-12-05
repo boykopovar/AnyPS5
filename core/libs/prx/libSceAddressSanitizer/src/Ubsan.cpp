@@ -584,6 +584,8 @@ void UnalignedStore(void* pointer, T value) {
 
 extern "C" {
 
+std::uintptr_t __ubsan_vptr_type_cache_nid_postfix[128] = {};
+
 void APS5_VABI __ubsan_handle_type_mismatch_v1(const void* data, std::uintptr_t pointer) {
     TypeMismatch(data, pointer, false, APS5_CALLER_PC);
 }

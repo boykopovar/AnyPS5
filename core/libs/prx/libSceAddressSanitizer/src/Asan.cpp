@@ -909,7 +909,20 @@ void CheckSmallRegion(std::uintptr_t address, std::size_t size, bool isWrite, st
         ReportGenericError(pc, bp, sp, address, isWrite, size, false);                                     \
     }
 
+namespace {
+
+void PublishDetectStackUseAfterReturn() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        __atomic_store_n(&__asan_option_detect_stack_use_after_return_nid_postfix, Asan::Runtime::GetFlags().detectStackUseAfterReturn ? 1 : 0, __ATOMIC_RELAXED);
+    });
+}
+
+}
+
 extern "C" {
+
+int __asan_option_detect_stack_use_after_return_nid_postfix = 0;
 
 APS5_ASAN_ACCESS(load, false, 1)
 APS5_ASAN_ACCESS(load, false, 2)
@@ -1073,11 +1086,13 @@ void APS5_VABI __asan_describe_address(std::uintptr_t address) {
 
 void APS5_VABI __asan_init() {
     EnsureShadow();
+    PublishDetectStackUseAfterReturn();
     InitializeCoverage();
 }
 
 void APS5_VABI __asan_init_v5() {
     EnsureShadow();
+    PublishDetectStackUseAfterReturn();
     InitializeCoverage();
 }
 

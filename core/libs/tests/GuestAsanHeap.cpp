@@ -411,7 +411,22 @@ void Debugging() {
 }
 
 void FakeStack() {
+    ExpectClean(Run("detect_stack_use_after_return=1", [] {
+                    Require(__asan_option_detect_stack_use_after_return_nid_postfix == 1, "the option variable follows the flag");
+                    __asan_init();
+                    Require(__asan_option_detect_stack_use_after_return_nid_postfix == 1, "a second init keeps the option");
+                    __asan_option_detect_stack_use_after_return_nid_postfix = 0;
+                    __asan_init();
+                    Require(__asan_option_detect_stack_use_after_return_nid_postfix == 0, "a second init does not undo a guest write");
+                    Require(__asan_stack_malloc_0(64) == 0, "clearing the option variable turns the fake stack off");
+                    __asan_option_detect_stack_use_after_return_nid_postfix = 1;
+                    const std::uintptr_t frame = __asan_stack_malloc_0(64);
+                    Require(frame != 0, "setting the option variable turns the fake stack on");
+                    __asan_stack_free_0(frame, 64);
+                }),
+                "option variable");
     ExpectClean(Run(nullptr, [] {
+                    Require(__asan_option_detect_stack_use_after_return_nid_postfix == 0, "the option variable is off by default");
                     Require(__asan_stack_malloc_0(64) == 0 && __asan_stack_malloc_10(65536) == 0, "fake stack is off by default");
                     Require(__asan_get_current_fake_stack() == nullptr, "no fake stack by default");
                     const std::uintptr_t frame = __asan_stack_malloc_always_2(256);

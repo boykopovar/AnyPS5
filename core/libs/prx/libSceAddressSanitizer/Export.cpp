@@ -21,11 +21,6 @@ int APS5_VABI __asan_destroy_fake_stack() {
     return 0;
 }
 
-int APS5_VABI __asan_option_detect_stack_use_after_return() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI __asan_register_image_globals() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -47,11 +42,6 @@ int APS5_VABI __ubsan_current_error_report_size() {
 }
 
 int APS5_VABI __ubsan_get_current_report_data() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI __ubsan_vptr_type_cache() {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

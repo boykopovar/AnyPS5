@@ -246,7 +246,7 @@ FakeStack* LazyInitFakeStack(ThreadState& thread) {
 FakeStack* FakeStackFast() {
     ThreadState& thread = CurrentThread();
     if (thread.fakeStack != nullptr) return thread.fakeStack;
-    if (!GetFlags().detectStackUseAfterReturn) return nullptr;
+    if (__atomic_load_n(&__asan_option_detect_stack_use_after_return_nid_postfix, __ATOMIC_RELAXED) == 0) return nullptr;
     return LazyInitFakeStack(thread);
 }
 

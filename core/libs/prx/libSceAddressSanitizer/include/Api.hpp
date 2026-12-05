@@ -77,7 +77,7 @@ void* APS5_VABI __asan_memalign(std::size_t alignment, std::size_t size);
 void* APS5_VABI __asan_memcpy(void* to, const void* from, std::uintptr_t size);
 void* APS5_VABI __asan_memmove(void* to, const void* from, std::uintptr_t size);
 void* APS5_VABI __asan_memset(void* block, int value, std::uintptr_t size);
-int APS5_VABI __asan_option_detect_stack_use_after_return();
+extern int __asan_option_detect_stack_use_after_return_nid_postfix;
 void APS5_VABI __asan_poison_cxx_array_cookie(std::uintptr_t pointer);
 void APS5_VABI __asan_poison_intra_object_redzone(std::uintptr_t pointer, std::uintptr_t size);
 void APS5_VABI __asan_poison_memory_region(const volatile void* address, std::uintptr_t size);
@@ -306,6 +306,6 @@ void APS5_VABI __ubsan_handle_type_mismatch_v1(const void* data, std::uintptr_t 
 void APS5_VABI __ubsan_handle_type_mismatch_v1_abort(const void* data, std::uintptr_t pointer);
 void APS5_VABI __ubsan_handle_vla_bound_not_positive(const void* data, std::uintptr_t bound);
 void APS5_VABI __ubsan_handle_vla_bound_not_positive_abort(const void* data, std::uintptr_t bound);
-int APS5_VABI __ubsan_vptr_type_cache();
+extern std::uintptr_t __ubsan_vptr_type_cache_nid_postfix[128];
 
 }
