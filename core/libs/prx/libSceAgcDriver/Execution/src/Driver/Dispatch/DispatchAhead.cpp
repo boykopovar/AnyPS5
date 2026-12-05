@@ -302,7 +302,7 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
         } else if (opcode == 0x15 || opcode == 0x16) {
             if (count < (opcode == 0x15 ? 5u : 3u) || resolved.contains(cursor)) break;
             if (prebuildOnly) {
-                bool settled = false;
+                bool first = false;
                 const auto low = scratch.shader.find(0x20c);
                 const auto high = scratch.shader.find(0x20d);
                 if (low != scratch.shader.end() && high != scratch.shader.end()) {
@@ -311,13 +311,13 @@ void Driver::resolveGroupAhead(const Submission& submission, const QueueState& l
                         const auto program = submission.shaders != nullptr ? ProgramSnapshot(*submission.shaders, address, {0}) : ReadRawShader(address);
                         if (program->type == 0) {
                             std::lock_guard lock(program->prepared->mutex);
-                            settled = !program->prepared->pending;
+                            first = !program->prepared->pending && !program->prepared->dispatched.load(std::memory_order_relaxed);
                         }
                     } catch (const std::exception&) {
-                        settled = false;
+                        first = false;
                     }
                 }
-                if (settled) {
+                if (first) {
                     currentPacketOffset() = cursor;
                     try {
                         if (opcode == 0x15) dispatch(scratch, packet, submission);
