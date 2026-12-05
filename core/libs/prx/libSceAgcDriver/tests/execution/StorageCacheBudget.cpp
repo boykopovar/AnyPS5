@@ -94,6 +94,7 @@ void RetainedImageBudget(AgcDriver::VulkanDevice& device, std::uint64_t base) {
     OverrideCacheBudgetForTest(2u * retained->BudgetBytes());
     Require(Store(device, base, 1) != nullptr, "the second image was not cached");
     Require(Store(device, base, 2) != nullptr && !retained->Cached(), "the third image did not evict the retained image");
+    Require(!cached(1), "the admission did not account for the retained image it evicted");
     Require(Store(device, base, 3) != nullptr && !cached(2), "the retained image was not charged against the storage budget");
     retained.reset();
     Require(Store(device, base, 4) != nullptr && cached(3), "the storage budget did not recover after the last reference dropped");
