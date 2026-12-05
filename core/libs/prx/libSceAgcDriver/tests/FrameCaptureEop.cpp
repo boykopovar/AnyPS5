@@ -982,7 +982,7 @@ void testSnapshotRefusesReleasedWait() {
     const auto memory = directory / FrameCaptureWriter::MemoryName;
     {
         FrameCaptureWriter previous(directory);
-        FrameCall end{};
+        AgcDriver::FrameCall end{};
         end.kind = FrameCallKind::End;
         previous.WriteCall(end);
         previous.Finish(R"({"previous":true})");
