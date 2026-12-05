@@ -1054,6 +1054,82 @@ void APS5_VABI fcloseall_nid_postfix() {
     }
 }
 
+void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_postfix(void* self) {
+    struct Virtuals {
+        const void* beforeSetBuffer[3];
+        void* (APS5_VABI *setBuffer)(void*, char*, std::int64_t);
+        const void* beforeSync[2];
+        int (APS5_VABI *sync)(void*);
+    };
+    struct FileBuffer {
+        const Virtuals* vtable;
+        std::byte bufferState[0x70];
+        FileStream* file;
+    };
+    static_assert(offsetof(Virtuals, setBuffer) == 0x18 && offsetof(Virtuals, sync) == 0x30);
+    static_assert(offsetof(FileBuffer, file) == 0x78);
+
+    auto* const buffer = static_cast<FileBuffer*>(self);
+    FileBuffer state{};
+    if (!GuestCopyIn_nid_no_patch(&state, buffer, sizeof(state)))
+        throw std::invalid_argument("libc++ filebuf: unreadable buffer");
+    if (state.file == nullptr)
+        return nullptr;
+
+    {
+        const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
+        if (!access.Open() || !GuestWritable_nid_no_patch(&buffer->file, sizeof(buffer->file)))
+            throw std::invalid_argument("libc++ filebuf: unwritable file field");
+    }
+
+    const auto readVirtuals = [](const Virtuals* vtable) {
+        Virtuals methods{};
+        if (!GuestCopyIn_nid_no_patch(&methods, vtable, sizeof(methods)))
+            throw std::invalid_argument("libc++ filebuf: unreadable virtual table");
+        return methods;
+    };
+    const auto methods = readVirtuals(state.vtable);
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(methods.sync)))
+        throw std::invalid_argument("libc++ filebuf: invalid sync method");
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(methods.setBuffer)))
+        throw std::invalid_argument("libc++ filebuf: invalid setbuf method");
+
+    const auto closeFile = [&] {
+        {
+            const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
+            if (!access.Open() || !GuestWritable_nid_no_patch(&buffer->file, sizeof(buffer->file)))
+                throw std::invalid_argument("libc++ filebuf: unwritable file field");
+            FileStream* current = nullptr;
+            if (!GuestCopyIn_nid_no_patch(&current, &buffer->file, sizeof(current)) || current != state.file)
+                throw std::invalid_argument("libc++ filebuf: file changed during synchronization");
+            FileStream* const empty = nullptr;
+            std::memcpy(&buffer->file, &empty, sizeof(empty));
+        }
+        return fclose_nid_postfix(state.file);
+    };
+
+    int syncResult;
+    try {
+        syncResult = methods.sync(self);
+    } catch (...) {
+        try {
+            closeFile();
+        } catch (...) {
+        }
+        throw;
+    }
+    const int closeResult = closeFile();
+
+    const Virtuals* vtable = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&vtable, &buffer->vtable, sizeof(vtable)))
+        throw std::invalid_argument("libc++ filebuf: unreadable virtual table pointer");
+    const auto setBuffer = readVirtuals(vtable).setBuffer;
+    if (!GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(setBuffer)))
+        throw std::invalid_argument("libc++ filebuf: invalid setbuf method");
+    setBuffer(self, nullptr, 0);
+    return syncResult == 0 && closeResult == 0 ? self : nullptr;
+}
+
 FileStream* APS5_VABI _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(const char* filename, int mode, int protection) {
     static_cast<void>(protection);
     constexpr int In = 0x01, Out = 0x02, Ate = 0x04, App = 0x08, Trunc = 0x10, Nocreate = 0x20, Noreplace = 0x40,
