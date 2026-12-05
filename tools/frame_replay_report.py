@@ -1,6 +1,5 @@
 import copy
 import hashlib
-import io
 import json
 import math
 import os
@@ -11,7 +10,7 @@ import statistics
 
 
 MAX_JSON_BYTES = 16 * 1024 * 1024
-MAX_LOG_BYTES = 32 * 1024 * 1024
+MAX_LOG_BYTES = 128 * 1024 * 1024
 MAX_TREE_BYTES = 64 * 1024 * 1024 * 1024
 MAX_TREE_FILES = 50000
 MAX_FRAMES = 1000000
@@ -84,6 +83,14 @@ def load_replay_json(data, max_bytes=MAX_JSON_BYTES):
         raise ValueError(f"invalid replay JSON: {error}") from error
 
 
+def _replay_lines(text, start, end):
+    while start < end:
+        stop = text.find("\n", start, end)
+        stop = end if stop < 0 else stop + 1
+        yield text[start:stop]
+        start = stop
+
+
 def parse_replay_host_report(stderr, expected_commit=None):
     if not isinstance(stderr, str) or len(stderr.encode("utf-8")) > MAX_LOG_BYTES:
         raise ValueError("host report log is not bounded UTF-8 text")
@@ -100,16 +107,17 @@ def parse_replay_host_report(stderr, expected_commit=None):
         if marker.group(1) != "1":
             raise ValueError("unsupported invocation host report format")
         end = markers[index + 1].start() if index + 1 < len(markers) else len(stderr)
-        portion = stderr[marker.start():end]
-        source_lines = io.StringIO(portion, newline="\n").readlines()
-        lines = [line.rstrip("\r\n") for line in source_lines[1:]]
-        if not lines or not lines[0].startswith("commit: "):
+        source_lines = _replay_lines(stderr, marker.start(), end)
+        header = next(source_lines)
+        first = next(source_lines, "")
+        if not first.startswith("commit: "):
             raise ValueError("host report commit is missing")
-        report = {"commit": lines[0][8:], "unavailable": []}
-        raw_end = len(source_lines[0]) + len(source_lines[1])
+        report = {"commit": first.rstrip("\r\n")[8:], "unavailable": []}
+        raw_end = len(header) + len(first)
         section = None
         sections = []
-        for line, source_line in zip(lines[1:], source_lines[2:]):
+        for source_line in source_lines:
+            line = source_line.rstrip("\r\n")
             if line.startswith("[") and line.endswith("]"):
                 name = line[1:-1]
                 if name not in (*HOST_KEYS, "vulkan", "environment", "unavailable"):
@@ -164,7 +172,7 @@ def parse_replay_host_report(stderr, expected_commit=None):
         if reports and report != reports[0]:
             raise ValueError("contradictory invocation host reports")
         reports.append(report)
-        raw_blocks.append(portion[:raw_end])
+        raw_blocks.append(stderr[marker.start():marker.start() + raw_end])
     host = reports[0]
     host["raw"] = "".join(raw_blocks)
     host["sha256"] = hashlib.sha256(host["raw"].encode("utf-8")).hexdigest()
