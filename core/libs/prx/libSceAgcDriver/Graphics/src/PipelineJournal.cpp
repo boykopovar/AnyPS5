@@ -1732,6 +1732,10 @@ void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool
     Journal::Instance().RecordCompute(shader, pushConstants);
 }
 
+bool BindPipelineJournal(std::uint64_t deviceFingerprint) {
+    return PipelineJournalEnabled() && Journal::Instance().Bind(deviceFingerprint);
+}
+
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
     if (journal != nullptr && journal->Enabled()) journal->Flush();

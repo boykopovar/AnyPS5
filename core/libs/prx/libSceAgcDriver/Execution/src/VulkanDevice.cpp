@@ -3146,6 +3146,14 @@ void VulkanDevice::CancelPipelineWarm() {
     if (state->journalReplay != nullptr) state->journalReplay->Cancel();
 }
 
+namespace {
+
+bool NeedsLivePipelineAddress(const ShaderRecompiler::RecompileResult& shader) {
+    return std::ranges::any_of(shader.specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id); });
+}
+
+}
+
 Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
     using Outcome = Graphics::ComputePipelineReplayStatus;
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
@@ -3165,7 +3173,7 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
         report("cancelled", 0);
         return Outcome::Skipped;
     }
-    if (std::ranges::any_of(shader.specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsAtomicLockTable(constant.id); })) {
+    if (NeedsLivePipelineAddress(shader)) {
         counters.skipped.fetch_add(1, std::memory_order_relaxed);
         report("skipped-atomic-lock-table", 0);
         return Outcome::Skipped;
@@ -3208,6 +3216,29 @@ Graphics::ComputePipelineReplayStatus VulkanDevice::warmComputePipeline(const Sh
     while (longest < milliseconds && !counters.longestMilliseconds.compare_exchange_weak(longest, milliseconds, std::memory_order_relaxed)) {}
     report("created", milliseconds);
     return Outcome::Built;
+}
+
+bool VulkanDevice::BindPipelineJournal() {
+    require(state->compileOnly && state->warm == CompileOnly::Warm::Build, "binding the pipeline journal needs a compile-only device that builds");
+    return Graphics::BindPipelineJournal(Graphics::PipelineJournalDeviceFingerprint(state->properties));
+}
+
+VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+    using Outcome = RetranslatedBuild::Outcome;
+    require(state->compileOnly && state->warm == CompileOnly::Warm::Build, "a re-translated pipeline needs a compile-only device that builds");
+    ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
+    require(!ComputePipelineKey::Of(shader, pushConstants).identity.Empty(), "a re-translated compute result has no pipeline identity");
+    if (state->warmCancelled.load(std::memory_order_acquire)) return {Outcome::Cancelled, {}};
+    if (NeedsLivePipelineAddress(shader)) {
+        Graphics::RecordComputePipeline(shader, pushConstants);
+        return {Outcome::Journaled, "the atomic lock table address is provided by the live device"};
+    }
+    const auto start = std::chrono::steady_clock::now();
+    const auto replay = warmComputePipeline(shader, pushConstants);
+    if (replay == Graphics::ComputePipelineReplayStatus::MemoryRefused) return {Outcome::Refused, "not enough host memory to compile"};
+    if (replay != Graphics::ComputePipelineReplayStatus::Built && replay != Graphics::ComputePipelineReplayStatus::Present) return {Outcome::Cancelled, {}};
+    Graphics::RecordComputePipeline(shader, pushConstants);
+    return {Outcome::Created, {}, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count()};
 }
 
 std::uint64_t VulkanDevice::ComputePipelinesCreated() const {

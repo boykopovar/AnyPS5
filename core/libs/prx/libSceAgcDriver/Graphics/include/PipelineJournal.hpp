@@ -81,6 +81,7 @@ struct PipelineJournalCounters {
 [[nodiscard]] PipelineJournalCounters PipelineJournalTotals();
 void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<const CompiledShader> shaders);
 void RecordComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
+[[nodiscard]] bool BindPipelineJournal(std::uint64_t deviceFingerprint);
 void FlushPipelineJournal();
 void ReportPipelineJournal();
 

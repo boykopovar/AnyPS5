@@ -101,6 +101,14 @@ public:
     PipelineWarmTotals WarmPipelineJournal();
     void CancelPipelineWarm();
     bool ProbesPipelineCompiles() const;
+    struct RetranslatedBuild {
+        enum class Outcome { Created, Journaled, Refused, Cancelled };
+        Outcome outcome;
+        std::string reason;
+        double milliseconds = 0;
+    };
+    [[nodiscard]] bool BindPipelineJournal();
+    [[nodiscard]] RetranslatedBuild BuildRetranslatedCompute(const ShaderRecompiler::RecompileResult& shader, bool pushConstants);
     ComputePipelineReplayResult ReplayComputePipeline(const ComputePipelineCapture& capture, std::span<const std::byte> initialCache = {});
     // Builds the pipeline of a journaled compute result ahead of its first dispatch (the journal
     // replay's hook, on its threads): false when the device already holds a pipeline for the module.
