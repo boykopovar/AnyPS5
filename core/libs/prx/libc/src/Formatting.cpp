@@ -52,11 +52,19 @@ void ReportConstraint(const char* message) {
 #ifndef _WIN32
 bool RequiresGuestFormatting(const char* format) {
     if (format == nullptr) return false;
+    bool numbered = false;
+    bool unnumbered = false;
     while ((format = std::strchr(format, '%')) != nullptr) {
         ++format;
         if (*format == '%') { ++format; continue; }
         bool precision = false;
-        while (*format && std::strchr("-+ #00123456789.*$", *format)) precision |= *format++ == '.';
+        int positions = 0;
+        int stars = 0;
+        for (; *format && std::strchr("-+ #00123456789.*$", *format); ++format) {
+            precision |= *format == '.';
+            positions += *format == '$';
+            stars += *format == '*';
+        }
         if (*format == 'S' || *format == 'C' || *format == 'p' ||
             (*format == 'l' && (format[1] == 's' || format[1] == 'c' || format[1] == 'p'))) return true;
         const char* lengthStart = format;
@@ -67,9 +75,11 @@ bool RequiresGuestFormatting(const char* format) {
         if (*format && std::strchr("aAeEfFgG", *format)) return true;
         if (*format == 'n') return true;
         if (precision && *format == 's') return true;
+        numbered |= positions > stars;
+        unnumbered |= positions <= stars || !*format;
         if (*format) ++format;
     }
-    return false;
+    return numbered && !unnumbered;
 }
 
 int FormatBounded(char* buffer, std::size_t size, const char* format, std::va_list arguments) {
