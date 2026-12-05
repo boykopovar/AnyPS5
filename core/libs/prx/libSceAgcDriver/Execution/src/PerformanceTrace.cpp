@@ -58,6 +58,11 @@ Clock::duration cpuTime(const FILETIME& kernel, const FILETIME& user) {
     };
     return std::chrono::duration_cast<Clock::duration>(std::chrono::duration<std::uint64_t, std::ratio<1, 10000000>>(units(kernel) + units(user)));
 }
+
+void cpuReadFailed(const char* call) {
+    std::fprintf(stderr, "[trace] %s failed (%lu); the summary line leaves that CPU time out\n", call, static_cast<unsigned long>(::GetLastError()));
+    std::fflush(stderr);
+}
 #endif
 
 std::optional<Clock::duration> processCpu() {
@@ -66,8 +71,10 @@ std::optional<Clock::duration> processCpu() {
     FILETIME exited{};
     FILETIME kernel{};
     FILETIME user{};
-    if (!::GetProcessTimes(::GetCurrentProcess(), &created, &exited, &kernel, &user))
-        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "GetProcessTimes");
+    if (!::GetProcessTimes(::GetCurrentProcess(), &created, &exited, &kernel, &user)) {
+        cpuReadFailed("GetProcessTimes");
+        return std::nullopt;
+    }
     return cpuTime(kernel, user);
 #else
     return std::nullopt;
@@ -94,35 +101,41 @@ public:
         ThreadCpu clock;
 #ifdef _WIN32
         clock.handle.reset(::OpenThread(THREAD_QUERY_LIMITED_INFORMATION, FALSE, ::GetCurrentThreadId()));
-        if (!clock.handle) throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "OpenThread");
-        clock.bound = *clock.Read();
+        if (!clock.handle) {
+            cpuReadFailed("OpenThread");
+            return clock;
+        }
+        clock.bound = clock.Read();
 #endif
         return clock;
     }
 
     std::optional<Clock::duration> Read() const {
 #ifdef _WIN32
+        if (!handle) return std::nullopt;
         FILETIME created{};
         FILETIME exited{};
         FILETIME kernel{};
         FILETIME user{};
-        if (!::GetThreadTimes(handle.get(), &created, &exited, &kernel, &user))
-            throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "GetThreadTimes");
+        if (!::GetThreadTimes(handle.get(), &created, &exited, &kernel, &user)) {
+            cpuReadFailed("GetThreadTimes");
+            return std::nullopt;
+        }
         return cpuTime(kernel, user);
 #else
         return std::nullopt;
 #endif
     }
 
-    Clock::duration Base(std::optional<Clock::duration> base) const {
-        return base.value_or(bound);
+    std::optional<Clock::duration> Bound() const {
+        return bound;
     }
 
 private:
 #ifdef _WIN32
     std::unique_ptr<void, HandleCloser> handle;
 #endif
-    Clock::duration bound{};
+    std::optional<Clock::duration> bound;
 };
 
 std::optional<Clock::duration> elapsedCpu(std::optional<Clock::duration> now, std::optional<Clock::duration> base) {
@@ -149,6 +162,7 @@ struct Session {
     std::vector<std::vector<TraceThread::Total>> intervalBase;
     std::vector<std::optional<Clock::duration>> intervalCpuBase;
     std::optional<Clock::duration> intervalProcessCpu;
+    bool intervalCpuSampled = false;
     std::uint64_t intervalOwnedUnbound = 0;
     Allocations intervalAllocations{};
     std::vector<Clock::time_point> intervalPresents;
@@ -316,7 +330,14 @@ std::vector<std::optional<Clock::duration>> cpuOf(const std::vector<ThreadCpu>& 
 }
 
 std::optional<Clock::duration> threadCpuSince(const std::vector<ThreadCpu>& clocks, const std::vector<std::optional<Clock::duration>>& now, const std::vector<std::optional<Clock::duration>>& base, std::size_t index) {
-    return elapsedCpu(now[index], clocks[index].Base(index < base.size() ? base[index] : std::nullopt));
+    return elapsedCpu(now[index], index < base.size() ? base[index] : clocks[index].Bound());
+}
+
+void addThread(Session& state, std::unique_ptr<TraceThread> thread, ThreadCpu clock) {
+    state.threads.reserve(state.threads.size() + 1);
+    state.threadCpu.reserve(state.threads.size() + 1);
+    state.threads.push_back(std::move(thread));
+    state.threadCpu.push_back(std::move(clock));
 }
 
 double seconds(Clock::duration elapsed) {
@@ -337,20 +358,19 @@ void PerformanceTrace::BindThread(const char* name, std::size_t capacity) {
     auto clock = ThreadCpu::Current();
     auto& state = session();
     std::lock_guard lock(state.mutex);
-    local = bound.get();
-    state.threads.push_back(std::move(bound));
-    state.threadCpu.push_back(std::move(clock));
+    auto* thread = bound.get();
+    addThread(state, std::move(bound), std::move(clock));
+    local = thread;
 }
 
 TraceThread* PerformanceTrace::bindNamed() {
     if (localName == nullptr) return nullptr;
     auto bound = std::make_unique<TraceThread>(localName, presentCount, 0, buffering);
-    auto clock = ThreadCpu::Current();
     auto& state = session();
     std::lock_guard lock(state.mutex);
-    local = bound.get();
-    state.threads.push_back(std::move(bound));
-    state.threadCpu.push_back(std::move(clock));
+    auto* thread = bound.get();
+    addThread(state, std::move(bound), ThreadCpu{});
+    local = thread;
     return local;
 }
 
@@ -386,9 +406,10 @@ void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present
     state.intervalOwnedUnbound = OwnedDrawUnbound();
     state.intervalAllocations = allocations;
     state.intervalPresents.assign(1, now);
-    if (!state.intervalProcessCpu) {
+    if (!state.intervalCpuSampled) {
         state.intervalCpuBase = cpuOf(state.threadCpu);
         state.intervalProcessCpu = processCpu();
+        state.intervalCpuSampled = true;
     }
     if (summaryWriter()) return;
     summaryWriter() = std::make_unique<ProfileOutput>([directory = traceDirectory()](std::string_view text) {

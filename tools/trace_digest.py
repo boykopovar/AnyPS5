@@ -31,6 +31,7 @@ one row per interval and a text sparkline of the frame p99, of the GPU busy time
 carry it, of the process CPU time per present; the lines of window captures in the same file are skipped."""
 
 RAMP = "._:-=+*#%@"
+MISSING = "?"
 INTERVAL_IDENTITY_STRINGS = ("commit", *CONTEXT, *OPTIONAL_STRINGS)
 INTERVAL_IDENTITY_KEYS = (*INTERVAL_IDENTITY_STRINGS, *OPTIONAL_INTEGERS, "dirty", "env")
 ALLOCATION_POOLS = ("buffer_pool", "reference_storage", "staging_shadow", "host_import")
@@ -87,6 +88,9 @@ def is_wait(name):
 def metric_rank(entry):
     name, value = entry
     return -value, name
+
+
+CPU_FIELDS = ("process_cpu_ms_per_present", "thread_cpu_ms_per_present")
 
 
 def validate_cpu(record):
@@ -680,10 +684,10 @@ def validate_interval(record):
 
 
 def sparkline(values):
-    high = max(values, default=0.0)
+    high = max((value for value in values if value is not None), default=0.0)
     if high <= 0:
-        return RAMP[0] * len(values)
-    return "".join(RAMP[min(len(RAMP) - 1, int(value / high * (len(RAMP) - 1) + 0.5))] for value in values)
+        return "".join(MISSING if value is None else RAMP[0] for value in values)
+    return "".join(MISSING if value is None else RAMP[min(len(RAMP) - 1, int(value / high * (len(RAMP) - 1) + 0.5))] for value in values)
 
 
 def digest_intervals(lines):
@@ -693,15 +697,15 @@ def digest_intervals(lines):
         busiest = min(workers.items(), key=metric_rank, default=None)
         phases = line.get("top_phases_ms_per_frame", {})
         largest = min(phases.items(), key=metric_rank, default=None)
-        rows.append({"start_s": line["interval_start_s"], "end_s": line["interval_end_s"], "presents": line["presents"],
-                     "frame_ms": line["frame_ms"], "gpu_busy_ms_per_present": line["gpu_busy_ms_per_present"],
-                     "process_cpu_ms_per_present": line.get("process_cpu_ms_per_present"),
-                     "thread_cpu_ms_per_present": line.get("thread_cpu_ms_per_present"),
-                     "busiest_worker": {"thread": busiest[0], "pct": busiest[1]} if busiest else None,
-                     "top_phase": {"name": largest[0], "ms_per_frame": largest[1]} if largest else None,
-                     "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"),
-                     "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
-                     "device_allocations_per_present": line.get("device_allocations_per_present")})
+        row = {"start_s": line["interval_start_s"], "end_s": line["interval_end_s"], "presents": line["presents"],
+               "frame_ms": line["frame_ms"], "gpu_busy_ms_per_present": line["gpu_busy_ms_per_present"],
+               "busiest_worker": {"thread": busiest[0], "pct": busiest[1]} if busiest else None,
+               "top_phase": {"name": largest[0], "ms_per_frame": largest[1]} if largest else None,
+               "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"),
+               "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
+               "device_allocations_per_present": line.get("device_allocations_per_present")}
+        row.update({field: line[field] for field in CPU_FIELDS if field in line})
+        rows.append(row)
     first = lines[0] if lines else {}
     keys = INTERVAL_IDENTITY_KEYS
     changed = [index for index in range(1, len(lines)) if any(lines[index].get(key) != lines[index - 1].get(key) for key in keys)]
@@ -718,21 +722,21 @@ def markdown_intervals(result):
              f"{' (dirty)' if identity.get('dirty') else ''}"]
     if result["identity_changed_at"]:
         lines.append("build, environment, host, resolution or title metadata changed at interval " + ", ".join(str(index + 1) for index in result["identity_changed_at"]))
-    cpu = any(row["process_cpu_ms_per_present"] is not None for row in rows)
+    cpu = any("process_cpu_ms_per_present" in row for row in rows)
     lines += ["", f"| # | seconds | presents | p50 | p90 | p99 | max | GPU busy |{' CPU |' if cpu else ''} busiest worker | largest phase |",
               "|---|---|---|---|---|---|---|---|" + ("---|" if cpu else "") + "---|---|"]
     for index, row in enumerate(rows, 1):
         frame = row["frame_ms"]
         worker = f"{row['busiest_worker']['pct']:.0f} %" if row["busiest_worker"] else "-"
         phase = f"{row['top_phase']['name']} {row['top_phase']['ms_per_frame']:.1f}" if row["top_phase"] else "-"
-        process = "" if not cpu else " - |" if row["process_cpu_ms_per_present"] is None else f" {row['process_cpu_ms_per_present']:.1f} |"
+        process = "" if not cpu else " - |" if "process_cpu_ms_per_present" not in row else f" {row['process_cpu_ms_per_present']:.1f} |"
         lines.append(f"| {index} | {row['start_s']:.3f}-{row['end_s']:.3f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
                      f"| {frame['p99']:.1f} | {frame['max']:.1f} | {row['gpu_busy_ms_per_present']:.1f} |{process} {worker} | {table_cell(phase)} |")
-    cpu_names = sorted({name for row in rows for name in (row["thread_cpu_ms_per_present"] or {})})
+    cpu_names = sorted({name for row in rows for name in row.get("thread_cpu_ms_per_present", {})})
     if cpu_names:
         lines += ["", "**Thread CPU** (ms per present)", "", "| # | " + " | ".join(table_cell(name) for name in cpu_names) + " |", "|---|" + "---|" * len(cpu_names)]
         for index, row in enumerate(rows, 1):
-            threads = row["thread_cpu_ms_per_present"]
+            threads = row.get("thread_cpu_ms_per_present")
             lines.append(f"| {index} | " + " | ".join("-" if threads is None else f"{threads.get(name, 0.0):.1f}" for name in cpu_names) + " |")
     count_names = sorted({name for row in rows for name in (row["owned_draw_counts"] or {})})
     if count_names:
@@ -765,8 +769,8 @@ def markdown_intervals(result):
     gpu = [row["gpu_busy_ms_per_present"] for row in rows]
     lines += ["", "```", f"p99 ms  {sparkline(p99)}  0-{max(p99):.1f}", f"gpu ms  {sparkline(gpu)}  0-{max(gpu):.1f}"]
     if cpu:
-        process = [row["process_cpu_ms_per_present"] or 0.0 for row in rows]
-        lines.append(f"cpu ms  {sparkline(process)}  0-{max(process):.1f}")
+        process = [row.get("process_cpu_ms_per_present") for row in rows]
+        lines.append(f"cpu ms  {sparkline(process)}  0-{max(value for value in process if value is not None):.1f}")
     lines.append("```")
     return "\n".join(lines) + "\n"
 
