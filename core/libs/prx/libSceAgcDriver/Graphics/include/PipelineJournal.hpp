@@ -46,7 +46,7 @@ struct GraphicsPipelineRecipe {
 };
 
 [[nodiscard]] State CanonicalPipelineState(const State& state);
-[[nodiscard]] bool GeneratedPipelineStage(const State& state, ShaderRecompiler::ShaderStage stage);
+[[nodiscard]] bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage);
 [[nodiscard]] GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout);
 [[nodiscard]] std::vector<std::byte> EncodeGraphicsPipelineRecipe(const GraphicsPipelineRecipe& recipe);
 [[nodiscard]] bool DecodeGraphicsPipelineRecipe(std::span<const std::byte> bytes, GraphicsPipelineRecipe& recipe);

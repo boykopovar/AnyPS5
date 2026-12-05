@@ -430,7 +430,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, st
                 stage.stage = shader.stage;
                 stage.output = shader.program->Identity();
                 stage.pushConstantOffset = shader.pushConstantOffset;
-                if (GeneratedPipelineStage(state, shader.stage) || !present) stage.generator = generatorOf(state, shaders, shader, present);
+                if (GeneratedPipelineStage(state, shaders, shader.stage) || !present) stage.generator = generatorOf(state, shaders, shader, present);
                 if (stage.Generated()) stage.parameters = generatorParameters(context, state);
                 else if (present) {
                     stage.request = found->second.request;

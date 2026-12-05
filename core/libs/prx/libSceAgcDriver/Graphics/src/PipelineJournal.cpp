@@ -1738,9 +1738,11 @@ State CanonicalPipelineState(const State& state) {
     return canonical;
 }
 
-bool GeneratedPipelineStage(const State& state, ShaderRecompiler::ShaderStage stage) {
+bool GeneratedPipelineStage(const State& state, std::span<const CompiledShader> shaders, ShaderRecompiler::ShaderStage stage) {
     using Stage = ShaderRecompiler::ShaderStage;
-    return (state.rectList && (stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation)) || stage == Stage::Geometry;
+    if (stage == Stage::Geometry) return true;
+    const bool tessellation = stage == Stage::TessellationControl || stage == Stage::TessellationEvaluation;
+    return tessellation && (state.rectList || BarycentricPatches(state, shaders));
 }
 
 GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
@@ -1748,7 +1750,7 @@ GraphicsPipelineRecipe MakeGraphicsPipelineRecipe(const State& state, const Vert
     recipe.attachmentLayout = attachmentLayout;
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
-        recipe.stages.push_back({shader.stage, shader.program->Identity(), shader.pushConstantOffset, GeneratedPipelineStage(state, shader.stage)});
+        recipe.stages.push_back({shader.stage, shader.program->Identity(), shader.pushConstantOffset, GeneratedPipelineStage(state, shaders, shader.stage)});
     }
     recipe.vertexInput = vertexInput;
     recipe.mainLayoutKey.assign(resources.mainKey.begin(), resources.mainKey.end());
