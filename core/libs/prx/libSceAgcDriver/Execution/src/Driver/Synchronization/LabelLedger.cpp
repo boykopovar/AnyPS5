@@ -24,15 +24,18 @@ struct Watch {
     std::size_t bytes;
     std::uint32_t queue;
     std::int64_t storedNs;
+    std::uint64_t serial;
 };
 
 struct State {
     std::mutex mutex;
     std::map<std::uint64_t, Watch> watches;
     std::uint64_t dropped = 0;
+    std::uint64_t nextWatch = 0;
     std::atomic<std::uint64_t> queued{0}, reached{0}, stored{0}, observed{0}, flips{0}, suppressed{0};
-    std::atomic<std::int64_t> second{0};
-    std::atomic<std::uint32_t> inSecond{0};
+    std::mutex admission;
+    std::int64_t second = 0;
+    std::uint32_t inSecond = 0;
 };
 
 State& state() {
@@ -42,14 +45,23 @@ State& state() {
 
 bool admit() {
     auto& ledger = state();
-    const auto second = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count() / 1'000'000'000;
-    if (ledger.second.exchange(second, std::memory_order_relaxed) != second) {
-        ledger.inSecond.store(0, std::memory_order_relaxed);
-        if (const auto suppressed = ledger.suppressed.exchange(0, std::memory_order_relaxed); suppressed != 0) std::fprintf(stderr, "[label-ledger v1] %llu lines not printed (over %u a second)\n", static_cast<unsigned long long>(suppressed), LabelLedgerLinesPerSecond);
+    std::uint64_t suppressed = 0;
+    {
+        std::lock_guard lock(ledger.admission);
+        const auto second = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+        if (ledger.second != second) {
+            ledger.second = second;
+            ledger.inSecond = 0;
+            suppressed = ledger.suppressed.exchange(0, std::memory_order_relaxed);
+        }
+        if (ledger.inSecond == LabelLedgerLinesPerSecond) {
+            ledger.suppressed.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+        ++ledger.inSecond;
     }
-    if (ledger.inSecond.fetch_add(1, std::memory_order_relaxed) < LabelLedgerLinesPerSecond) return true;
-    ledger.suppressed.fetch_add(1, std::memory_order_relaxed);
-    return false;
+    if (suppressed != 0) std::fprintf(stderr, "[label-ledger v1] %llu lines not printed (over %u a second)\n", static_cast<unsigned long long>(suppressed), LabelLedgerLinesPerSecond);
+    return true;
 }
 
 [[gnu::format(printf, 1, 2)]] void print(const char* format, ...) {
@@ -162,31 +174,32 @@ void LedgerStored(std::uint32_t queue, std::uint64_t address, std::span<const st
         ledger.watches.erase(oldest);
         ++ledger.dropped;
     }
-    ledger.watches[address] = {value, std::min<std::size_t>(bytes.size(), 8) & ~std::size_t{3}, queue, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count()};
+    ledger.watches[address] = {value, std::min<std::size_t>(bytes.size(), 8) & ~std::size_t{3}, queue, std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(), ++ledger.nextWatch};
 }
 
 std::size_t PollLabelLedger() {
     auto& ledger = state();
     std::size_t observed = 0;
     std::uint64_t dropped = 0;
+    std::vector<std::pair<std::uint64_t, Watch>> watches;
     std::vector<std::pair<std::uint64_t, Watch>> seen;
     {
         std::lock_guard lock(ledger.mutex);
-        for (auto entry = ledger.watches.begin(); entry != ledger.watches.end();) {
-            const auto& [address, watch] = *entry;
-            std::uint64_t value = 0;
-            if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address), watch.bytes)) {
-                entry = ledger.watches.erase(entry);
-                ++ledger.dropped;
-                continue;
-            }
-            if (value != (watch.bytes == 8 ? watch.value : watch.value & 0xffffffffull)) {
-                ++entry;
-                continue;
-            }
-            seen.emplace_back(address, watch);
-            entry = ledger.watches.erase(entry);
-        }
+        watches.assign(ledger.watches.begin(), ledger.watches.end());
+    }
+    for (const auto& [address, watch] : watches) {
+        std::uint64_t value = 0;
+        const bool accessible = GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address), watch.bytes);
+        if (accessible && value != (watch.bytes == 8 ? watch.value : watch.value & 0xffffffffull)) continue;
+        std::lock_guard lock(ledger.mutex);
+        const auto current = ledger.watches.find(address);
+        if (current == ledger.watches.end() || current->second.serial != watch.serial) continue;
+        if (accessible) seen.emplace_back(address, watch);
+        else ++ledger.dropped;
+        ledger.watches.erase(current);
+    }
+    {
+        std::lock_guard lock(ledger.mutex);
         dropped = std::exchange(ledger.dropped, 0);
     }
     const auto now = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();

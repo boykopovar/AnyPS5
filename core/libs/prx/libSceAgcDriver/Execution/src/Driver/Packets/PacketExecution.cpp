@@ -396,6 +396,7 @@ void Driver::execute(Submission& submission) {
                 continue;
             }
             noteLabelIssue(packet, submission.queue);
+            if (LabelLedgerEnabled()) LedgerReached(submission.queue, submission.serial, cursor, packet);
         }
         if (opcode == 0x3f) {
             cursor = nextCursor;
@@ -463,8 +464,7 @@ void Driver::execute(Submission& submission) {
         } else if (submission.flips.contains(cursor)) {
             if (opcode == 0x49) {
                 if (!wroteOnGpu) {
-                    Pm4::Execute(packet, queue);
-                    if (const auto label = Pm4::DecodeLabelWrite(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
+                    if (const auto label = Pm4::ExecuteReleaseMem(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
                 }
             }
             if (deviceUse.owns_lock()) deviceUse.unlock();
@@ -657,11 +657,13 @@ void Driver::execute(Submission& submission) {
                         }
                         Pm4::ExecuteIndirectRegisters(packet, current, queue, skipInvalid);
                     }
+                } else if (opcode == 0x49) {
+                    if (const auto label = Pm4::ExecuteReleaseMem(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
                 } else {
                     Pm4::Execute(packet, queue);
-                }
-                if (opcode == 0x49 || opcode == 0x37) {
-                    if (const auto label = Pm4::DecodeLabelWrite(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
+                    if (opcode == 0x37) {
+                        if (const auto label = Pm4::DecodeLabelWrite(packet)) noteLabelStore(label->address, label->Bytes(), ++eventSerial, submission.queue);
+                    }
                 }
             }
             if (endOfPipeInterrupt && !interruptDeferred) deliverGuestEopInterrupt(submission.queue, packet[7] & 0x0fffffffu);

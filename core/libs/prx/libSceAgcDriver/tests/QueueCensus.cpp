@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/QueueCensus.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
@@ -10,6 +11,14 @@
 #include <set>
 #include <stdexcept>
 #include <vector>
+
+namespace AgcDriver::DriverDetail {
+struct DriverTestAccess {
+    static void NoteStore(std::uint64_t address, std::span<const std::byte> bytes) {
+        Driver::Get().noteLabelStore(address, bytes, 1, 0);
+    }
+};
+}
 
 namespace {
 
@@ -172,6 +181,11 @@ void Ledger() {
     const auto totals = LabelLedgerCounts();
     Check(totals.queued == 1 && totals.reached == 1 && totals.stored == 1 && totals.observed == 1, "each phase is recorded once for the label in the range");
     Check(totals.flips == 2, "the queued flip and the flip line are counted");
+    const std::array<std::uint32_t, 17> wide{five};
+    DriverTestAccess::NoteStore(reinterpret_cast<std::uintptr_t>(&labelA), std::as_bytes(std::span(wide)));
+    Check(PollLabelLedger() == 1, "the ledger observes a store larger than the label history limit");
+    const auto afterWide = LabelLedgerCounts();
+    Check(afterWide.stored == totals.stored + 1 && afterWide.observed == totals.observed + 1, "the wide store contributes both ledger phases");
 }
 
 }
