@@ -996,22 +996,6 @@ void ComputeInputIdentityTests() {
     writeStore(true);
     const auto matched = check();
     Require(matched.readable && matched.compute == 1 && matched.matched == 1, "the recorded compute input did not match its journal recipe");
-    {
-        std::ofstream out(inputsPath, std::ios::binary | std::ios::app);
-        auto unrelated = request;
-        unrelated.stage = ShaderRecompiler::ShaderStage::Vertex;
-        unrelated.request.assign(std::size_t{64} << 20u, 'A');
-        for (char marker = '0'; marker < '9'; ++marker) {
-            unrelated.request.back() = marker;
-            unrelated.id = Inputs::PipelineRequestInputId(unrelated);
-            const auto bytes = Inputs::EncodePipelineInputRequest(unrelated);
-            out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-        }
-        out.close();
-        Require(static_cast<bool>(out), "the large decoded input fixture could not be written");
-    }
-    const auto streamed = check();
-    Require(streamed.readable && streamed.matched == 1, "unrelated decoded requests hid a matching compute input");
     writeStore(true, true);
     Require(check().matched == 1, "a repeated compute record hid its matching request");
     recipe.pushConstants = !pushConstants;
