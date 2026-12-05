@@ -30,6 +30,7 @@ struct BindlessFeatureSupport {
     bool sampledUpdateAfterBind = false;
     bool storageUpdateAfterBind = false;
     bool updateUnusedWhilePending = false;
+    bool sampledDynamicIndexing = false;
     std::uint32_t boundDescriptorSets = 0;
 };
 
