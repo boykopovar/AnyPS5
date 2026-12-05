@@ -130,6 +130,14 @@ void APS5_VABI cairo_destroy(CairoContext* context) {
     aps5_cairo_destroy(Backend(context));
 }
 
+void CairoReference_nid_no_patch(CairoContext* context) {
+    aps5_cairo_reference(Backend(context));
+}
+
+void CairoDestroy_nid_no_patch(CairoContext* context) {
+    aps5_cairo_destroy(Backend(context));
+}
+
 void APS5_VABI cairo_save(CairoContext* context) {
     aps5_cairo_save(Backend(context));
 }

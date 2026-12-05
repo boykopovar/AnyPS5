@@ -66,4 +66,7 @@ void APS5_VABI cairo_clip(CairoContext* context);
 void APS5_VABI cairo_clip_extents(CairoContext* context, double* x1, double* y1, double* x2, double* y2);
 void APS5_VABI cairo_push_group(CairoContext* context);
 void APS5_VABI cairo_pop_group_to_source(CairoContext* context);
+
+void CairoReference_nid_no_patch(CairoContext* context);
+void CairoDestroy_nid_no_patch(CairoContext* context);
 }
