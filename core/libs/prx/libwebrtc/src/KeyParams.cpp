@@ -42,6 +42,7 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <cerrno>
@@ -65,8 +66,11 @@ void APS5_VABI _ZN3rtc9KeyParamsC1ENS_7KeyTypeE_nid_postfix(WebRtcKeyParams* par
         throw std::invalid_argument("KeyParams constructor requires parameters");
     if (keyType == WebRtcKeyTypeEcdsa) {
         ErrnoGuard guard;
-        if (!GuestWritable_nid_no_patch(params, sizeof(*params)))
-            throw std::invalid_argument("KeyParams constructor requires parameters");
+        {
+            const GuestArena::HostWrite hostWrite(params, sizeof(*params));
+            if (!hostWrite.Open() || !GuestWritable_nid_no_patch(params, sizeof(*params)))
+                throw std::invalid_argument("KeyParams constructor requires parameters");
+        }
         auto* typeField = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uintptr_t>(params) + offsetof(WebRtcKeyParams, type));
         auto* curveField = reinterpret_cast<std::int32_t*>(reinterpret_cast<std::uintptr_t>(params) + offsetof(WebRtcKeyParams, curve));
         if (!GuestPtr<std::int32_t>(typeField).CopyOut(WebRtcKeyTypeEcdsa) ||
