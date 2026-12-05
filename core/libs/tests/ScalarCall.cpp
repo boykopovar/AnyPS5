@@ -566,28 +566,43 @@ static void CheckTableCallSplitPrograms() {
     constexpr std::uint32_t allocated = 4u;
     const auto programs = BuildSplitTableCallPrograms(program, calls[0], callees, *split, allocated);
     const auto vectors = programs.stateVectors;
-    Require(vectors == static_cast<std::uint32_t>(std::count_if(split->vectors.begin(), split->vectors.end(), [](std::uint32_t reg) { return reg < allocated; })));
+    constexpr std::uint32_t shared = 2u;
+    Require(vectors == shared + static_cast<std::uint32_t>(std::count_if(split->vectors.begin(), split->vectors.end(), [](std::uint32_t reg) { return reg >= shared && reg < allocated; })));
 
     const auto& entry = programs.entry;
     Require(entry.code.size() == caller.size() && entry.code[0x3cu / 4u] == 0xbf800000u && entry.code[0x4cu / 4u] == 0xbf810000u);
     const auto entryPlan = SplitStateAbi::Decode(entry.plan);
-    Require(entryPlan.points.size() == 3u && entryPlan.points[0].action == Action::ClearTarget && entryPlan.points[1].action == Action::SaveTarget && entryPlan.points[1].programCounter == 0x3cu);
-    Require(entryPlan.points[2].action == Action::Save && entryPlan.points[2].programCounter == 0x4cu);
+    Require(entryPlan.points.size() == 4u && entryPlan.points[0].action == Action::ClearTarget && entryPlan.points[1].action == Action::SaveTarget && entryPlan.points[1].programCounter == 0x3cu);
+    Require(entryPlan.points[2].action == Action::SavePick && entryPlan.points[2].programCounter == 0x3cu && entryPlan.plan.pickRegister == 0u);
+    Require(entryPlan.points[3].action == Action::Save && entryPlan.points[3].programCounter == 0x4cu);
     Require(entryPlan.plan.vectorCount == vectors && entryPlan.registers.size() == vectors && entryPlan.plan.targetRegister == calls[0].targetRegister);
     const auto entryIr = TranslateSplit(entry.code, entry.plan, swappc);
-    Require(SplitOpcodes(entryIr, IrOpcode::StoreSplitState) == 4u + vectors && SplitOpcodes(entryIr, IrOpcode::LoadSplitState) == 0u);
+    Require(SplitOpcodes(entryIr, IrOpcode::StoreSplitState) == 5u + vectors && SplitOpcodes(entryIr, IrOpcode::LoadSplitState) == 0u);
 
     Require(programs.callees.size() == callees.size());
     for (std::size_t callee = 0; callee < callees.size(); ++callee) {
-        const auto& replay = programs.callees[callee];
-        Require(std::equal(caller.begin(), caller.begin() + 0x3cu / 4u, replay.code.begin()) && replay.code[0x4cu / 4u] == 0xbf810000u);
-        Require(std::search(replay.code.begin(), replay.code.end(), callees[callee].code.begin(), callees[callee].code.end() - 1) != replay.code.end());
-        Require(std::search(replay.code.begin(), replay.code.end(), callees[1u - callee].code.begin(), callees[1u - callee].code.end() - 1) == replay.code.end());
-        const auto plan = SplitStateAbi::Decode(replay.plan);
-        Require(plan.plan.selectedTarget == callees[callee].target && plan.points.size() == 1u && plan.points[0].action == Action::SaveSelected && plan.points[0].programCounter == 0x4cu);
-        const auto replayIr = TranslateSplit(replay.code, replay.plan, swappc);
-        Require(SplitOpcodes(replayIr, IrOpcode::StoreSplitState) == vectors && SplitOpcodes(replayIr, IrOpcode::LoadSplitState) == 2u);
+        const auto& part = programs.callees[callee];
+        Require(std::search(part.code.begin(), part.code.end(), caller.begin(), caller.begin() + 2) == part.code.end());
+        Require(std::search(part.code.begin(), part.code.end(), callees[callee].code.begin(), callees[callee].code.end() - 1) != part.code.end());
+        Require(std::search(part.code.begin(), part.code.end(), callees[1u - callee].code.begin(), callees[1u - callee].code.end() - 1) == part.code.end());
+        const auto plan = SplitStateAbi::Decode(part.plan);
+        Require(plan.plan.selectedTarget == callees[callee].target && plan.registers == std::vector<std::uint32_t>{0u, 1u} && plan.plan.pickRegister == shared && plan.points.size() == 4u);
+        Require(plan.points[0].action == Action::LoadTarget && plan.points[0].programCounter == 0u && plan.points[1].action == Action::Load && plan.points[2].action == Action::LoadPick && plan.points[3].action == Action::SaveSelected);
+        const auto partIr = TranslateSplit(part.code, part.plan, swappc);
+        Require(SplitOpcodes(partIr, IrOpcode::StoreSplitState) == shared && SplitOpcodes(partIr, IrOpcode::LoadSplitState) == 5u + shared);
     }
+
+    const std::vector<std::uint32_t> wide{0x7e600281u, 0xbe80200eu};
+    const std::vector<TableCallee> wideCallees{{0x1000u, first}, {0x2000u, wide}};
+    const auto wideSplit = SplitTableCall(program, calls[0], wideCallees, 32u, refusal);
+    Require(wideSplit.has_value());
+    const auto widePrograms = BuildSplitTableCallPrograms(program, calls[0], wideCallees, *wideSplit, allocated);
+    constexpr std::uint32_t wideShared = 49u;
+    Require(widePrograms.stateVectors == wideShared && SplitStateAbi::Decode(widePrograms.callees[0].plan).points.size() == 4u);
+    const auto& wideCallee = widePrograms.callees[1];
+    Require(std::search(wideCallee.code.begin(), wideCallee.code.end(), caller.begin(), caller.begin() + 2) == wideCallee.code.end());
+    const auto widePlan = SplitStateAbi::Decode(wideCallee.plan);
+    Require(widePlan.plan.selectedTarget == wideCallees[1].target && widePlan.registers.size() == wideShared && widePlan.plan.pickRegister == wideShared && widePlan.points.size() == 4u);
 
     const auto& resume = programs.resume;
     Require(resume.code.size() == caller.size() && resume.code[0] == caller[0] && resume.code[0x3cu / 4u] == 0xbf800000u && resume.code.back() == caller.back());
@@ -615,6 +630,33 @@ static void CheckTableCallSplitPrograms() {
     auto storesFirst = caller;
     storesFirst.insert(storesFirst.begin(), {0xe0701000u, 0x80010102u});
     refusedSplit(storesFirst, "writes memory");
+}
+
+static void CheckSharedSplitCalleeWaveSizes() {
+    const SwappcInfo swappc{false, 0u, 16u};
+    const auto check = [&](std::initializer_list<std::uint32_t> calleePrefix, std::initializer_list<std::uint32_t> callerPrefix, std::initializer_list<std::uint32_t> waves) {
+        std::vector<std::uint32_t> callee(calleePrefix);
+        callee.insert(callee.end(), {0xd5010001u, 0x00f20501u, 0xbe80200eu});
+        auto caller = WaterfallTableCaller();
+        caller.insert(caller.begin() + 1, callerPrefix);
+        caller.insert(caller.begin() + 1, {0xbebc0385u, 0xbebd0387u});
+        const auto program = RdnaInstructionDecoder{}.Decode(caller);
+        const auto calls = FindTableCalls(program, swappc);
+        Require(calls.size() == 1u);
+        const std::vector<TableCallee> callees{{0x1000u, callee}};
+        for (const auto wave : waves) {
+            std::string refusal;
+            const auto split = SplitTableCall(program, calls[0], callees, wave, refusal);
+            Require(split.has_value());
+            const auto programs = BuildSplitTableCallPrograms(program, calls[0], callees, *split, 4u);
+            Require(programs.callees.size() == 1u && programs.callees[0].shared);
+            const auto& code = programs.callees[0].code;
+            Require(std::find(code.begin(), code.end(), 0xbebc0385u) != code.end());
+            if ((std::find(code.begin(), code.end(), 0xbebd0387u) != code.end()) != (wave == 64u)) throw std::runtime_error("a wave" + std::to_string(wave) + " shared split callee part reuses the scalar slice of the other wave size");
+        }
+    };
+    check({}, {}, {32u, 64u});
+    check({0xbf800000u}, {0xbf800000u}, {64u, 32u});
 }
 
 static void CheckTableCalleeProgramCounter() {
@@ -838,6 +880,7 @@ int main(int argc, char** argv) {
             CheckTableCalleeProgramCounter();
             CheckTableCallSplit();
             CheckTableCallSplitPrograms();
+            CheckSharedSplitCalleeWaveSizes();
             CheckHoistedTableCalls();
             CheckLaneSpilledTableCall();
             CheckImageSamplerField();
