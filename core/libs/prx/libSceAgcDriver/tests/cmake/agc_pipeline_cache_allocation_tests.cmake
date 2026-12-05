@@ -23,8 +23,10 @@ if(BUILD_TESTING)
     set_tests_properties(agc_pipeline_cache_setting PROPERTIES TIMEOUT 25)
     add_test(NAME agc_pipeline_cache_put_off COMMAND agc_pipeline_cache_allocation_tests put-off)
     set_tests_properties(agc_pipeline_cache_put_off PROPERTIES TIMEOUT 25)
+    add_test(NAME agc_pipeline_cache_busy_bounded COMMAND agc_pipeline_cache_allocation_tests busy-bounded)
+    set_tests_properties(agc_pipeline_cache_busy_bounded PROPERTIES TIMEOUT 25)
     if(WIN32)
-        set_tests_properties(agc_pipeline_cache_first_save agc_pipeline_cache_external_merge agc_pipeline_cache_setting agc_pipeline_cache_put_off PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_pipeline_cache_first_save agc_pipeline_cache_external_merge agc_pipeline_cache_setting agc_pipeline_cache_put_off agc_pipeline_cache_busy_bounded PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         add_test(NAME agc_pipeline_cache_read_retry COMMAND agc_pipeline_cache_allocation_tests read-retry)
         set_tests_properties(agc_pipeline_cache_read_retry PROPERTIES TIMEOUT 25 ENVIRONMENT_MODIFICATION
