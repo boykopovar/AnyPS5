@@ -855,13 +855,16 @@ std::uint64_t PipelineBlobBytes(const std::filesystem::path& directory) {
 void CompileOnlyReplayTests() {
     using namespace NarrowConstantStoreFixture;
     using CompileOnly = AgcDriver::VulkanDevice::CompileOnly;
+    using Use = AgcDriver::Graphics::PipelineJournalUse;
     const auto journalPath = AgcDriver::Graphics::PipelineJournalPath();
+    const auto directory = journalPath.parent_path();
     Block compute(BlockBytes);
     Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
     const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
     {
         const auto device = OpenVulkanTestDevice();
         Require(device != nullptr, "the journal recording device could not be opened");
+        Require(Use::TryAcquire(directory, Use::Mode::Exclusive) == nullptr, "a warm can claim the cache during device use");
         device->WaitForPipelineJournalReplay();
         const auto code = ComputeCode(0);
         device->Dispatch(CompileCompute(*device, code, AddressWords(compute), 32), 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
@@ -869,7 +872,7 @@ void CompileOnlyReplayTests() {
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
     }
-    const auto directory = journalPath.parent_path();
+    Require(Use::TryAcquire(directory, Use::Mode::Exclusive) != nullptr, "the closed device still holds the cache-use lock");
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto name = entry.path().filename().string();
         if (name.starts_with("vk-pipelines-") && name.ends_with(".bin")) std::filesystem::remove(entry.path());

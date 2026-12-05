@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Execution/include/CompileBudget.hpp"
 #include "BdaAbi.hpp"
 #include "SplitStateAbi.hpp"
+#include "ShaderDiskCache.hpp"
 #if ANYPS5_ENABLE_SPIRV_TOOLS
 #include "SpirvBackend/SpirvOptimizer.hpp"
 #endif
@@ -834,6 +835,7 @@ struct VulkanDevice::State {
     std::unique_ptr<Graphics::Buffer> atomicLockTable;
     std::unique_ptr<Graphics::PlaceholderImages> placeholderImages;
     std::unique_ptr<Graphics::TextureCache> textureCache;
+    std::unique_ptr<Graphics::PipelineJournalUse> pipelineCacheUse;
     std::unique_ptr<Graphics::PipelineCache> pipelineCache;
     std::unique_ptr<Graphics::DescriptorCache> descriptorCache;
     std::unique_ptr<Graphics::VertexInputCache> vertexInputs;
@@ -2927,6 +2929,13 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         state->atomicLockTable = std::make_unique<Graphics::Buffer>(graphicsContext(), ShaderRecompiler::RuntimeAbi::AtomicLockCount * sizeof(std::uint32_t), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT);
         const auto words = state->atomicLockTable->Bytes();
         std::memset(words.data(), 0, words.size());
+    }
+    if (ShaderRecompiler::ShaderDiskCache::Enabled()) {
+        const auto directory = Graphics::PipelineJournalDirectory();
+        std::error_code error;
+        std::filesystem::create_directories(directory, error);
+        if (!error) state->pipelineCacheUse = Graphics::PipelineJournalUse::TryAcquire(directory, Graphics::PipelineJournalUse::Mode::Shared);
+        if (state->pipelineCacheUse == nullptr) std::fprintf(stderr, "[pipeline-cache] could not claim shared cache use\n");
     }
     static const bool headlessPipelineCache = std::getenv("APS5_HEADLESS_PIPELINE_CACHE") != nullptr;
     state->pipelineCache = std::make_unique<Graphics::PipelineCache>(graphicsContext(), state->properties, window != nullptr || compileOnly || headlessPipelineCache);

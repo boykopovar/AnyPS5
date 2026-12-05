@@ -418,11 +418,6 @@ bool replaceFile(const std::filesystem::path& temporary, const std::filesystem::
 #endif
 }
 
-std::atomic<bool>& exclusiveUseHere() {
-    static std::atomic<bool> held{false};
-    return held;
-}
-
 class FileLock {
 public:
     explicit FileLock(const std::filesystem::path& path, bool exclusive = true, bool nonblocking = false) {
@@ -921,12 +916,6 @@ private:
         const char* off = std::getenv("APS5_NO_PIPELINE_JOURNAL");
         if ((off != nullptr && std::strcmp(off, "0") != 0) || !ShaderRecompiler::ShaderDiskCache::Enabled()) return;
         const auto directory = PipelineJournalDirectory();
-        if (!exclusiveUseHere().load(std::memory_order_acquire)) {
-            std::error_code error;
-            std::filesystem::create_directories(directory, error);
-            use = PipelineJournalUse::TryAcquire(directory, PipelineJournalUse::Mode::Shared);
-            if (use == nullptr) std::fprintf(stderr, "[pipeline-journal] could not claim shared use of %s; the journal uses its file lock\n", directory.string().c_str());
-        }
         path = directory / "pipelines.journal";
         lockPath = directory / "pipelines.journal.lock";
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
@@ -1327,7 +1316,6 @@ private:
 
     std::filesystem::path path;
     std::filesystem::path lockPath;
-    std::unique_ptr<PipelineJournalUse> use;
     std::uint64_t maxBytes = 0;
     std::atomic<std::uint64_t> device{0};
     std::atomic<bool> bound{false};
@@ -1761,9 +1749,8 @@ std::shared_ptr<PipelineJournalReplay> StartPipelineJournalReplay(const Context&
 }
 
 struct PipelineJournalUse::Lock {
-    Lock(const std::filesystem::path& directory, Mode mode) : file(directory / "pipelines.journal.users", mode == Mode::Exclusive, true), mode(mode) {}
+    Lock(const std::filesystem::path& directory, Mode mode) : file(directory / "pipelines.journal.users", mode == Mode::Exclusive, true) {}
     FileLock file;
-    Mode mode;
 };
 
 PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::move(lock)) {}
@@ -1771,14 +1758,10 @@ PipelineJournalUse::PipelineJournalUse(std::unique_ptr<Lock> lock) : lock(std::m
 std::unique_ptr<PipelineJournalUse> PipelineJournalUse::TryAcquire(const std::filesystem::path& directory, Mode mode) {
     auto lock = std::make_unique<Lock>(directory, mode);
     if (!lock->file.Held()) return nullptr;
-    std::unique_ptr<PipelineJournalUse> result(new PipelineJournalUse(std::move(lock)));
-    if (mode == Mode::Exclusive) exclusiveUseHere().store(true, std::memory_order_release);
-    return result;
+    return std::unique_ptr<PipelineJournalUse>(new PipelineJournalUse(std::move(lock)));
 }
 
-PipelineJournalUse::~PipelineJournalUse() {
-    if (lock->mode == Mode::Exclusive) exclusiveUseHere().store(false, std::memory_order_release);
-}
+PipelineJournalUse::~PipelineJournalUse() = default;
 
 std::filesystem::path PipelineJournalDirectory() {
     const auto directory = ShaderRecompiler::ShaderDiskCache::EntryDirectory();
