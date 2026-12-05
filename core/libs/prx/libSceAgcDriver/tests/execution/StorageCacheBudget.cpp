@@ -84,6 +84,22 @@ std::shared_ptr<StorageTexture> Store(AgcDriver::VulkanDevice& device, std::uint
     return StorageTexture::FindLive(address, SurfaceBytes);
 }
 
+void RetainedImageBudget(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+    using AgcDriver::Graphics::OverrideCacheBudgetForTest;
+    const auto cached = [&](std::uint32_t surface) {
+        return StorageTexture::FindLive(base + surface * Stride, SurfaceBytes) != nullptr;
+    };
+    auto retained = Store(device, base, 0);
+    Require(retained != nullptr, "the first image was not cached");
+    OverrideCacheBudgetForTest(2u * retained->BudgetBytes());
+    Require(Store(device, base, 1) != nullptr, "the second image was not cached");
+    Require(Store(device, base, 2) != nullptr && !retained->Cached(), "the third image did not evict the retained image");
+    Require(!cached(1), "the admission did not account for the retained image it evicted");
+    Require(Store(device, base, 3) != nullptr && !cached(2), "the retained image was not charged against the storage budget");
+    retained.reset();
+    Require(Store(device, base, 4) != nullptr && cached(3), "the storage budget did not recover after the last reference dropped");
+}
+
 int RetainedBatch() {
 #ifdef _WIN32
     Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
@@ -245,7 +261,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--stalled") return Stalled(true);
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
-        Require(argc == 1 || budgetOnly, "storage cache budget: unknown arguments");
+        const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
+        Require(argc == 1 || budgetOnly || retainedImageBudget, "storage cache budget: unknown arguments");
 #ifdef _WIN32
         Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
 #else
@@ -269,6 +286,11 @@ int main(int argc, char** argv) {
             mutation.Remove(texels);
         };
         try {
+            if (retainedImageBudget) {
+                RetainedImageBudget(*device, base);
+                release();
+                return 0;
+            }
             auto first = Store(*device, base, 0);
             Require(first != nullptr, "surface 0 has no cached storage image");
             Require(AgcDriver::Graphics::SharedResourceCache().Size() != 0, "the storage cache workload did not populate the resource cache");
