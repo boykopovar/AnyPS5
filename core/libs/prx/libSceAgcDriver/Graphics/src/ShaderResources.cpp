@@ -4620,7 +4620,7 @@ const ShaderRecompiler::DescriptorBinding* ShaderResources::tableImages(std::spa
 }
 
 bool ShaderResources::EpochProofs() {
-    return DrawPipelineEnabled();
+    return true;
 }
 
 namespace {
