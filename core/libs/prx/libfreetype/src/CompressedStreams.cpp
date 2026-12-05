@@ -1,6 +1,8 @@
 #include "prx/libfreetype/include/LegacyExports.hpp"
 #include "prx/libfreetype/include/GuestStream.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
 
 #include <ft2build.h>
 #include FT_BZIP2_H
@@ -163,11 +165,22 @@ void Publish(GuestStreamRec* stream, const State& state) {
     GuestCopyOut_nid_no_patch(stream, &localStream, sizeof(localStream));
 }
 
+bool CanWrite(void* destination, std::size_t bytes) {
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(destination, bytes);
+        writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    errno = savedErrno;
+    return writable;
+}
+
 template <typename TOpen>
 int Open(GuestStreamRec* stream, GuestStreamRec* source, TOpen open, const char* function) {
     if (!stream || !source) return FT_Err_Invalid_Stream_Handle;
-    const bool streamOk = GuestWritable_nid_no_patch(stream, sizeof(*stream));
-    const bool sourceOk = GuestWritable_nid_no_patch(source, sizeof(*source));
+    const bool streamOk = CanWrite(stream, sizeof(*stream));
+    const bool sourceOk = CanWrite(source, sizeof(*source));
     if (!streamOk || !sourceOk) return FT_Err_Invalid_Stream_Handle;
     GuestStreamRec sourceRec{};
     if (!GuestCopyIn_nid_no_patch(&sourceRec, source, sizeof(sourceRec))) {
