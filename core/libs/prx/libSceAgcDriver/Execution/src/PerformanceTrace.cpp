@@ -89,14 +89,7 @@ struct HandleCloser {
 };
 #endif
 
-class ThreadCpu {
-public:
-    ThreadCpu() = default;
-    ThreadCpu(const ThreadCpu&) = delete;
-    ThreadCpu& operator=(const ThreadCpu&) = delete;
-    ThreadCpu(ThreadCpu&&) noexcept = default;
-    ThreadCpu& operator=(ThreadCpu&&) noexcept = default;
-
+struct ThreadCpu {
     static ThreadCpu Current() {
         ThreadCpu clock;
 #ifdef _WIN32
@@ -127,11 +120,6 @@ public:
 #endif
     }
 
-    std::optional<Clock::duration> Bound() const {
-        return bound;
-    }
-
-private:
 #ifdef _WIN32
     std::unique_ptr<void, HandleCloser> handle;
 #endif
@@ -162,7 +150,6 @@ struct Session {
     std::vector<std::vector<TraceThread::Total>> intervalBase;
     std::vector<std::optional<Clock::duration>> intervalCpuBase;
     std::optional<Clock::duration> intervalProcessCpu;
-    bool intervalCpuSampled = false;
     std::uint64_t intervalOwnedUnbound = 0;
     Allocations intervalAllocations{};
     std::vector<Clock::time_point> intervalPresents;
@@ -330,7 +317,7 @@ std::vector<std::optional<Clock::duration>> cpuOf(const std::vector<ThreadCpu>& 
 }
 
 std::optional<Clock::duration> threadCpuSince(const std::vector<ThreadCpu>& clocks, const std::vector<std::optional<Clock::duration>>& now, const std::vector<std::optional<Clock::duration>>& base, std::size_t index) {
-    return elapsedCpu(now[index], index < base.size() ? base[index] : clocks[index].Bound());
+    return elapsedCpu(now[index], index < base.size() ? base[index] : clocks[index].bound);
 }
 
 void addThread(Session& state, std::unique_ptr<TraceThread> thread, ThreadCpu clock) {
@@ -400,17 +387,16 @@ std::optional<std::vector<TraceThreadTotals>> PerformanceTrace::ThreadTotals() {
 void PerformanceTrace::OpenInterval(Clock::time_point now, std::uint64_t present, const Allocations& allocations) {
     auto& state = session();
     state.interval->Restart(now - state.first);
+    if (!state.intervalOpen) {
+        state.intervalCpuBase = cpuOf(state.threadCpu);
+        state.intervalProcessCpu = processCpu();
+    }
     state.intervalOpen = true;
     state.intervalFirstPresent = present;
     state.intervalGpuBusy = VulkanDevice::PresentCounts().gpuBusyMs;
     state.intervalOwnedUnbound = OwnedDrawUnbound();
     state.intervalAllocations = allocations;
     state.intervalPresents.assign(1, now);
-    if (!state.intervalCpuSampled) {
-        state.intervalCpuBase = cpuOf(state.threadCpu);
-        state.intervalProcessCpu = processCpu();
-        state.intervalCpuSampled = true;
-    }
     if (summaryWriter()) return;
     summaryWriter() = std::make_unique<ProfileOutput>([directory = traceDirectory()](std::string_view text) {
         try {

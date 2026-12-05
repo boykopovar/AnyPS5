@@ -104,7 +104,6 @@ def validate_cpu(record):
 
 
 def thread_cpu_text(record):
-    validate_cpu(record)
     threads = record.get("thread_cpu_ms_per_present")
     if not threads:
         return None
