@@ -3796,6 +3796,10 @@ int main(int argc, char** argv) {
             return VulkanTestSkipped;
         }
         if (argc == 2 && std::strcmp(argv[1], "--lazy-alias") == 0) {
+            if (!FragmentHeap(device->Target())) {
+                std::puts("image table: lazy alias coverage needs fragment ballot and quad support");
+                return VulkanTestSkipped;
+            }
             RunLazyAliasWrite(*device);
             return 0;
         }
