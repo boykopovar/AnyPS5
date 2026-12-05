@@ -15650,16 +15650,20 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             {
                 const AgcDriver::CompileMemory::Background hold(memory, 0);
                 Require(hold.Admitted(), "the fixture could not hold a background compile");
-                replay = StartPipelineJournalReplay(blocked, fingerprint, {[](const ShaderRecompiler::RecompileResult&, bool) { return ComputePipelineReplayStatus::Present; }});
+                replay = StartPipelineJournalReplay(blocked, fingerprint, {[&](const ShaderRecompiler::RecompileResult& shader, bool, std::stop_token stop) {
+                    const AgcDriver::CompileMemory::Background admission(memory, shader.spirv.size() * sizeof(std::uint32_t), stop);
+                    if (stop.stop_requested()) return ComputePipelineReplayStatus::Cancelled;
+                    return admission.Admitted() ? ComputePipelineReplayStatus::Built : ComputePipelineReplayStatus::MemoryRefused;
+                }});
                 Require(replay != nullptr, "the replay for the cancellation fixture did not start");
-                waited = until([&] { return replay->Done() || memory.BackgroundWaiting() != 0; }) && memory.BackgroundWaiting() != 0;
+                waited = until([&] { return replay->Done() || memory.BackgroundWaiting() == 2; }) && memory.BackgroundWaiting() == 2;
                 replay->Cancel();
                 finishedWithCompileHeld = until([&] { return replay->Done(); });
             }
             replay->Wait();
-            Require(waited && finishedWithCompileHeld, "cancelled graphics replay did not leave admission while headroom was still held");
+            Require(waited && finishedWithCompileHeld, "cancelled compute and graphics replay did not leave admission while headroom was still held");
             const auto afterCancel = PipelineJournalTotals();
-            Require(afterCancel.replayedGraphics == beforeCancel.replayedGraphics && afterCancel.replayMemoryRefused == beforeCancel.replayMemoryRefused, "cancelled admission was counted as a graphics build or a memory refusal");
+            Require(afterCancel.replayedGraphics == beforeCancel.replayedGraphics && afterCancel.replayedCompute == beforeCancel.replayedCompute && afterCancel.replayMemoryRefused == beforeCancel.replayMemoryRefused, "cancelled admission was counted as a build or a memory refusal");
         }
         const auto storeBefore = PipelineStoreTotals();
         std::vector<std::byte> receivedWords;
@@ -15667,7 +15671,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
         bool receivedPush = false;
         std::uint32_t computeCalls = 0;
         std::mutex computeMutex;
-        PipelineJournalHooks hooks{[&](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
+        PipelineJournalHooks hooks{[&](const ShaderRecompiler::RecompileResult& shader, bool pushConstants, std::stop_token) {
             std::lock_guard lock(computeMutex);
             ++computeCalls;
             received = shader;

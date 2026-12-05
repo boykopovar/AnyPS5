@@ -1505,7 +1505,8 @@ private:
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
-            switch (hooks.compute(*result, entry.pushConstants)) {
+            switch (hooks.compute(*result, entry.pushConstants, stop.get_token())) {
+            case ComputePipelineReplayStatus::Cancelled: break;
             case ComputePipelineReplayStatus::Built: counters.compute.fetch_add(1, std::memory_order_relaxed); break;
             case ComputePipelineReplayStatus::Present: counters.present.fetch_add(1, std::memory_order_relaxed); break;
             case ComputePipelineReplayStatus::MemoryRefused: counters.memoryRefused.fetch_add(1, std::memory_order_relaxed); break;

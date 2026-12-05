@@ -382,6 +382,29 @@ void CheckLargerHoldRunsAlone() {
     Require(most == 500 && budget.Peak() == 500, "a 500-byte hold under a 100-byte budget did not run alone: " + std::to_string(most) + " bytes were held at once");
 }
 
+void CheckCancelledBudgetWait() {
+    CompileBudget budget(100);
+    std::atomic<bool> done{false};
+    bool admitted = false;
+    bool waited = false;
+    bool cancelledWhileHeld = false;
+    std::jthread waiter;
+    {
+        const CompileBudget::Hold running(budget, 100);
+        waiter = std::jthread([&](std::stop_token stop) {
+            const CompileBudget::Hold hold(budget, 10, stop);
+            admitted = hold.Admitted();
+            done = true;
+        });
+        waited = Eventually([&] { return budget.Waiting() == 1; });
+        waiter.request_stop();
+        cancelledWhileHeld = Eventually([&] { return done.load(); });
+    }
+    waiter.join();
+    Require(waited && cancelledWhileHeld && !admitted, "a cancelled compiler waited for the active budget holder");
+    Require(budget.Waiting() == 0 && budget.Running() == 0, "a cancelled compiler left budget accounting behind");
+}
+
 void CheckWaitingLargerHoldKeepsNewHoldsOut() {
     CompileBudget budget(100);
     std::atomic<bool> firstHeld{false};
@@ -691,12 +714,19 @@ void CheckMountedCgroupHeadroom() {
         {"/unrelated/memory.max", 100},
         {"/unrelated/memory.current", 100},
     };
-    const auto headroom = AgcDriver::MountedCgroupHeadroom(mounts, "/container/work", [&](const std::string& path) -> std::optional<std::uint64_t> {
+    const auto readNumber = [&](const std::string& path) -> std::optional<std::uint64_t> {
         const auto found = files.find(path);
         if (found == files.end()) return std::nullopt;
         return found->second;
-    });
-    Require(headroom == 50u, "the cgroup subtree mount hid the tighter leaf allowance");
+    };
+    Require(AgcDriver::MountedCgroupHeadroom(mounts, "/container/work", readNumber) == 50u, "the cgroup subtree mount hid the tighter leaf allowance");
+    const std::string inherited = "36 25 0:32 /.. /cgroup\\040mount rw - cgroup2 cgroup rw\n";
+    std::istringstream mapped(inherited);
+    Require(AgcDriver::MountedCgroupHeadroom(mapped, "/../work", readNumber) == 50u, "the inherited mount hid the matching leaf allowance");
+    std::istringstream unresolved(inherited);
+    Require(AgcDriver::MountedCgroupHeadroom(unresolved, "/work", readNumber) == 0u, "an unresolved inherited mount allowed a background compile");
+    std::istringstream remounted(inherited + "37 25 0:32 / /cgroup\\040mount rw - cgroup2 cgroup rw\n");
+    Require(AgcDriver::MountedCgroupHeadroom(remounted, "/work", readNumber) == 50u, "an inherited mount hid a matching namespace mount");
 }
 
 void CheckJobLimitDoesNotConsumeTheHostReserve() {
@@ -773,6 +803,7 @@ int main() {
         CheckZeroLimitRunsOneAtATime();
         CheckLargerHoldRunsAlone();
         CheckWaitingLargerHoldKeepsNewHoldsOut();
+        CheckCancelledBudgetWait();
         CheckUnknownHeadroomUsesWorkerLimit();
         CheckBackgroundThatFitsAlonePasses();
         CheckBackgroundThatNeverFitsIsSkipped();
