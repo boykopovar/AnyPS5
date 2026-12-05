@@ -351,9 +351,7 @@ int SubmitCommands(const KernelAioRwRequest* req, std::int32_t size, std::int32_
     if (!CanWrite(id, idBytes)) return SCE_KERNEL_ERROR_EFAULT;
     Reservation reservation(count);
     for (std::int32_t i = 0; i < size; ++i) {
-        auto& request = batch.requests[i];
-        if (!CanWrite(request.result, sizeof(*request.result))) return SCE_KERNEL_ERROR_EFAULT;
-        if (request.fd >= 0 && !DescriptorIsOpen_nid_no_patch(request.fd)) request.fd = -1;
+        if (!CanWrite(batch.requests[i].result, sizeof(*batch.requests[i].result))) return SCE_KERNEL_ERROR_EFAULT;
     }
     for (std::int32_t i = 0; i < size; ++i) {
         if (const int error = batch.descriptors[i].Acquire(batch.requests[i].fd); error != 0) return error;

@@ -1172,7 +1172,8 @@ int File::SetHostRecordLock(int fd, int command, struct flock& lock) {
 extern "C" int RetainAioDescriptor_nid_no_patch(int source) {
     auto& mutations = DescriptorMutationState();
     std::lock_guard replacement(mutations.mutex);
-    if (mutations.IsAio(source) || IsKqueueDescriptor_nid_no_patch(source)) return PosixFailure(GUEST_EBADF);
+    if (mutations.IsAio(source) || IsKqueueDescriptor_nid_no_patch(source) || !DescriptorIsOpen_nid_no_patch(source))
+        return PosixFailure(GUEST_EBADF);
 #ifndef _WIN32
     const auto file = RecordLockFileOf(source);
     if (!file) return PosixFailure(SceErrorFromErrno(errno) & 0xffff);
