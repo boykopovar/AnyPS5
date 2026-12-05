@@ -576,7 +576,7 @@ static void BorrowedUnixReadiness() {
 
 static void UnixSocketGuestPath() {
     const auto before = Descriptors();
-    const std::string guestPath = "/anyps5-curl-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000000) + ".sock";
+    const std::string guestPath = "/curl" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count() % 1000000);
     const auto hostPath = ResolvePath_nid_no_patch(guestPath.c_str()).string();
     sockaddr_un address{};
     Require(hostPath.size() < sizeof(address.sun_path));
