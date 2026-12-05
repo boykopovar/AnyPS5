@@ -81,7 +81,7 @@ DISCARD = re.compile(r"\(void\)\s*\w+\s*;")
 EMPTY_RETURN = re.compile(r"return\s*;")
 CONST_RETURN = re.compile(r"return\s+(?:[+-]?\s*(?:0[xX][0-9a-fA-F]+|\d+)[uUlL]*|\w+|\"(?:\\.|[^\"\\])*\")\s*;")
 WRAPPER_RETURN = re.compile(r"return\s+(\w+)\s*\(([^()]*)\)\s*;")
-BARE_THROW = re.compile(r"throw\b[^;]*;")
+BARE_THROW = re.compile(r"(?:throw\b|(?:::\s*)?GuestFault_nid_no_patch\s*\()[^;]*;")
 FLAT_SEGMENTS = ("GLOBAL_", "SCRATCH_")
 OPCODE_SENTINELS = {"Invalid", "Count", "Unknown", "Unsupported"}
 OPCODE_ALIASES = {
@@ -1479,8 +1479,9 @@ def summary(libraries, shaders, shader_source=None, open_pr_progress=None):
         "daily, and when the Pages workflow is run manually. "
         'Raw numbers: <a href="progress.json">progress.json</a>.</p>',
         table("System libraries", "Library", libraries),
-        "<p>A function is implemented when it no longer calls <code>NotImplemented_nid_no_patch</code>; "
-        "comparison reports separately mark implemented functions whose body only returns a constant or throws. "
+        "<p>A function is implemented when it no longer calls <code>NotImplemented_nid_no_patch</code>. "
+        "A call to <code>GuestFault_nid_no_patch</code>, for an input the console module itself faults on, is a throw and does not make it pending. "
+        "Comparison reports separately mark implemented functions whose body only returns a constant or throws. "
         f'The total only includes functions already declared in <a href="{SOURCE}/core/libs/prx">core/libs/prx</a>, '
         "not every function exported by the PS5 firmware. Shared-source libraries are counted only at their source library. "
         "Libraries with no exports only provide an empty module for titles that load them. "
@@ -1596,17 +1597,28 @@ def library_report(base, head):
     return lines + [""]
 
 
+def gfx1013_comparison_values(snapshot):
+    profile = snapshot.get("shader_source", {}).get("profiles", {}).get("gfx1013")
+    if profile is None:
+        return ("Not measured",) * 3
+    instructions, dpp = profile["instructions"], profile["dpp"]
+    return (
+        f'{instructions["decoded"]}/{instructions["total"]} ({shader_source_percent(profile)}%)',
+        f'{instructions["translated"]}/{instructions["total"]}',
+        f'{dpp["decoded"]}/{dpp["total"]}',
+    )
+
+
 def report(base, head):
     lines = compare("System libraries", "Library", "functions", base["libraries"], head["libraries"])
     lines += library_report(base["libraries"], head["libraries"])
     lines += compare("GPU shader instructions", "Encoding", "instructions", base["shaders"], head["shaders"])
-    before = base.get("shader_source", {}).get("profiles", {}).get("gfx1013")
-    after = head.get("shader_source", {}).get("profiles", {}).get("gfx1013")
-    if after and (not before or before["instructions"] != after["instructions"] or before["dpp"] != after["dpp"]):
-        instructions = after["instructions"]
-        previous = f'{before["instructions"]["decoded"]}/{before["instructions"]["total"]}' if before else "Not measured"
-        lines += ["#### gfx1013 reference shader forms", "", "| Before | After |", "| - | - |",
-                  f'| {previous} | {instructions["decoded"]}/{instructions["total"]} ({shader_source_percent(after)}%) |', ""]
+    before, after = gfx1013_comparison_values(base), gfx1013_comparison_values(head)
+    if before != after:
+        measures = ("Instruction forms decoded", "Instruction forms with a translator case", "DPP forms decoded")
+        lines += ["#### gfx1013 reference shader forms", "", "| Measure | Before | After |", "| - | - | - |"]
+        lines += [f"| {measure} | {previous} | {current} |" for measure, previous, current in zip(measures, before, after)]
+        lines.append("")
     return "\n".join(lines)
 
 

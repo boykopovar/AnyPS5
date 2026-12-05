@@ -667,7 +667,25 @@ class ProgressHistoryTests(unittest.TestCase):
                 with self.assertRaises(ValueError) as raised:
                     progress_history.daily_commits("no-such-ref")
         self.assertIn("no-such-ref", str(raised.exception))
-        self.assertIn("unknown revision", str(raised.exception))
+        self.assertIn("git log", str(raised.exception))
+
+    def test_existing_path_is_not_a_history_ref(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "-C", directory, "init", "-q"], check=True)
+            commit(root, "2026-01-01", "initial", "int APS5_VABI A() { return 0; }\n")
+            with patch.object(progress, "ROOT", root):
+                with self.assertRaisesRegex(ValueError, "core/libs/prx"):
+                    progress_history.daily_commits("core/libs/prx")
+
+    def test_path_separator_is_not_a_history_ref(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "-C", directory, "init", "-q"], check=True)
+            (root / "--").write_text("tracked file\n", encoding="utf-8")
+            commit(root, "2026-01-01", "initial", "int APS5_VABI A() { return 0; }\n")
+            with patch.object(progress, "ROOT", root), self.assertRaisesRegex(ValueError, "not a Git revision"):
+                progress_history.daily_commits("--")
 
     def test_days_are_utc_whatever_the_committer_offset(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -714,6 +732,18 @@ class ProgressHistoryTests(unittest.TestCase):
         self.assertIn('aria-label="implemented in 7 days: +280 functions"', badge)
         ET.fromstring(badge)
 
+    def test_short_history_labels_the_measured_span(self):
+        points = [
+            {"date": "2026-01-01", "libraries": {"done": 10, "total": 100, "percent": 10}},
+            {"date": "2026-01-02", "libraries": {"done": 15, "total": 100, "percent": 15}},
+            {"date": "2026-01-04", "libraries": {"done": 30, "total": 100, "percent": 30}},
+        ]
+        badge = ET.fromstring(progress_history.weekly_badge(points))
+        self.assertEqual(badge.attrib["aria-label"], "implemented in 3 days: +20 functions")
+        chart = progress_history.daily(points)
+        self.assertIn("Last 3 days +20", chart)
+        self.assertIn("Last 2-day interval +15", chart)
+
     def test_daily_bars_show_gains_and_drops(self):
         def point(day, done):
             return {"date": day, "libraries": {"done": done, "total": 900, "percent": round(100 * done / 900, 2)},
@@ -723,7 +753,7 @@ class ProgressHistoryTests(unittest.TestCase):
         ET.fromstring(svg)
         self.assertIn("2026-01-02: +1,405 implemented", svg)
         self.assertIn("2026-01-03: -15 implemented", svg)
-        self.assertIn("Last 7 days +1,390", svg)
+        self.assertIn("Last 2 days +1,390", svg)
         self.assertIn("Last day -15", svg)
         self.assertEqual(svg.count("<rect x="), 2)
         self.assertEqual(progress_history.daily(points[:1]), "")
@@ -778,7 +808,7 @@ class ProgressHistoryTests(unittest.TestCase):
             data = json.loads((output / "history.json").read_text(encoding="utf-8"))
             self.assertEqual(data, [point])
             badge = (output / "badge-week.svg").read_text(encoding="utf-8")
-            self.assertIn("+0 functions", badge)
+            self.assertIn('aria-label="implemented in 7 days: unavailable"', badge)
 
     def test_main_rejects_aliased_output_reports(self):
         point = {"date": "2026-01-01", "commit": "abc1234",

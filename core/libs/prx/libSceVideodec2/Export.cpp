@@ -97,7 +97,7 @@ constexpr std::uint32_t HeightAlignment = 32;
 constexpr std::uint32_t CodecAvc = 1;
 constexpr std::uint32_t CodecHevc = 974921;
 constexpr std::uint32_t CodecVp9 = 2382845;
-constexpr std::size_t MaxAvcParameterSetsBytes = 2u * 1024u * 1024u;
+constexpr std::size_t MaxParameterSetsBytes = 2u * 1024u * 1024u;
 constexpr int Videodec2ErrorAccessUnitSize = static_cast<int>(0x811D010Du);
 constexpr int Videodec2ErrorAccessUnitPointer = static_cast<int>(0x811D010Eu);
 constexpr int Videodec2ErrorStructureSize = static_cast<int>(0x811D0101u);
@@ -421,6 +421,16 @@ bool CarriesAvcSlice(const std::vector<std::uint8_t>& unit) {
     return false;
 }
 
+bool CarriesHevcSlice(const std::vector<std::uint8_t>& unit) {
+    for (std::size_t index = 0; index + 3 < unit.size(); ++index) {
+        if (unit[index] != 0 || unit[index + 1] != 0 || unit[index + 2] != 1) continue;
+        const auto type = (unit[index + 3] >> 1u) & 0x3fu;
+        if (type < 32) return true;
+        index += 2;
+    }
+    return false;
+}
+
 bool StartsHevcIdr(const std::vector<std::uint8_t>& unit) {
     for (std::size_t index = 0; index + 3 < unit.size(); ++index) {
         if (unit[index] != 0 || unit[index + 1] != 0 || unit[index + 2] != 1) continue;
@@ -527,6 +537,26 @@ bool WriteNv12(Decoder& decoder, const AVFrame& frame, std::uint8_t* target, std
 }
 
 void ClearOutput(const Decoder& decoder, FrameBuffer* frame, FrameBuffer* localFrame, OutputInfo* output, OutputInfo& localOutput) {
+    const auto writableGuest = [](void* destination, std::size_t bytes) {
+        const int savedErrno = errno;
+        bool writable = false;
+        {
+            const GuestArena::HostWrite write(destination, bytes);
+            writable = write.Open() && GuestWritable_nid_no_patch(destination, bytes);
+        }
+        errno = savedErrno;
+        return writable;
+    };
+    if (frame && (!localFrame || !writableGuest(frame, sizeof(FrameBuffer)))) {
+        throw std::runtime_error("Videodec2: invalid argument pointer");
+    }
+    if (!output || localOutput.thisSize < offsetof(OutputInfo, frameFormat)) {
+        throw std::runtime_error("Videodec2: invalid argument pointer");
+    }
+    const auto outputBytes = static_cast<std::size_t>(std::min<std::uint64_t>(localOutput.thisSize, sizeof(OutputInfo)));
+    if (!writableGuest(output, outputBytes)) {
+        throw std::runtime_error("Videodec2: invalid argument pointer");
+    }
     localOutput.isValid = false;
     localOutput.isErrorFrame = false;
     localOutput.pictureCount = 0;
@@ -731,9 +761,10 @@ int APS5_VABI sceVideodec2Decode_nid_postfix(std::uint64_t handle, const InputDa
         return 0;
     }
     const auto* unit = ToAnnexB(decoder, auBytes.data(), auBytes.size());
-    if (decoder.codec == CodecAvc && !CarriesAvcSlice(*unit)) {
-        if (decoder.parameterSets.size() + unit->size() > MaxAvcParameterSetsBytes) throw std::runtime_error("Videodec2: invalid access unit");
-        Videodec2Avc::Parse_nid_no_patch(decoder.avc, *unit);
+    if ((decoder.codec == CodecAvc && !CarriesAvcSlice(*unit)) || (decoder.codec == CodecHevc && !CarriesHevcSlice(*unit))) {
+        if (decoder.parameterSets.size() + unit->size() > MaxParameterSetsBytes) throw std::runtime_error("Videodec2: invalid access unit");
+        if (decoder.codec == CodecAvc) Videodec2Avc::Parse_nid_no_patch(decoder.avc, *unit);
+        else Videodec2Hevc::Parse_nid_no_patch(decoder.hevc, *unit);
         decoder.parameterSets.insert(decoder.parameterSets.end(), unit->begin(), unit->end());
         EmitDecoded(handle, decoder, frame, frame ? &localFrame : nullptr, output, localOutput);
         return 0;
