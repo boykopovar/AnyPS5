@@ -69,6 +69,10 @@ struct Settings {
     void* authInfoArgument = nullptr;
     void* preSendCallback = nullptr;
     void* preSendArgument = nullptr;
+    Http2CookieRecvCallback cookieRecvCallback = nullptr;
+    void* cookieRecvArgument = nullptr;
+    Http2CookieSendCallback cookieSendCallback = nullptr;
+    void* cookieSendArgument = nullptr;
     int cookieBox = 0;
 };
 
