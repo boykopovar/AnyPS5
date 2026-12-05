@@ -10,7 +10,7 @@
 extern "C" {
 
 std::uint32_t* APS5_VABI sceAgcDcbDrawIndirect(CommandBuffer* buf, std::uint32_t dataOffsetInBytes, std::uint64_t modifier) {
-    const auto offsets = Agc::Command::DrawPatchOffsets(modifier);
+    const auto offsets = Agc::Command::DrawPatchOffsets(modifier, false);
     return Agc::Command::Emit(buf, 0x24u, {dataOffsetInBytes, static_cast<std::uint32_t>(offsets), static_cast<std::uint32_t>(offsets >> 32u), Agc::Command::DrawInitiator(modifier, false)}, __func__);
 }
 
@@ -21,7 +21,7 @@ std::uint32_t APS5_VABI sceAgcDcbDrawIndirectGetSize() {
 std::uint32_t* APS5_VABI sceAgcDcbDrawIndirectMulti(CommandBuffer* buf, std::uint32_t dataOffsetInBytes, std::uint32_t countIndirect, std::uint32_t maxCountOrCount, const volatile void* countAddress, std::uint32_t strideInBytes, std::uint64_t modifier) {
     const auto address = reinterpret_cast<std::uintptr_t>(countAddress);
     if (countIndirect == 1) Agc::Command::CheckAddress(address, 4, __func__);
-    const auto offsets = Agc::Command::DrawPatchOffsets(modifier);
+    const auto offsets = Agc::Command::DrawPatchOffsets(modifier, false);
     const auto initiator = Agc::Command::DrawInitiator(modifier, false);
     const auto low = static_cast<std::uint32_t>(modifier);
     const auto control = Agc::Command::DrawIndexLocation(modifier) | ((low & 0x10u) << 23u) | ((countIndirect & 1u) << 30u) | ((low & 8u) << 28u);
