@@ -88,7 +88,10 @@ public:
     TableUses(std::initializer_list<TableUse> uses) : TableUses(std::vector<TableUse>(uses)) {}
     explicit TableUses(std::vector<TableUse> uses) : values(std::make_shared<const std::vector<TableUse>>(std::move(uses))) {}
 
-    std::span<const TableUse> Values() const { return values ? std::span<const TableUse>(*values) : std::span<const TableUse>(); }
+    const std::vector<TableUse>& Values() const {
+        static const std::vector<TableUse> empty;
+        return values ? *values : empty;
+    }
     auto begin() const { return Values().begin(); }
     auto end() const { return Values().end(); }
     bool empty() const { return Values().empty(); }
