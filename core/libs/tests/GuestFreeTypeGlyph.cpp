@@ -814,6 +814,15 @@ static void GuardedGuestPointers() {
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, guardTarget) == FT_Err_Invalid_Argument);
     Require(FT_Glyph_Copy_nid_postfix(validGlyph, readOnlyTarget) == FT_Err_Invalid_Argument);
 
+    alignas(GuestGlyphRec*) unsigned char unalignedSlot[2 * sizeof(GuestGlyphRec*)]{};
+    std::memcpy(unalignedSlot + 1, &validGlyph, sizeof(validGlyph));
+    auto* const unalignedTarget = reinterpret_cast<GuestGlyphRec**>(unalignedSlot + 1);
+    Require(FreeType::FreeTypeGlyphMutationToBitmapHost_nid_no_patch(unalignedTarget, 0, nullptr, 1, "FT_Glyph_To_Bitmap") ==
+            FT_Err_Invalid_Argument);
+    GuestGlyphRec* unalignedRoot = nullptr;
+    std::memcpy(&unalignedRoot, unalignedSlot + 1, sizeof(unalignedRoot));
+    Require(unalignedRoot == validGlyph);
+
     GuestBBox box{11, 22, 33, 44};
     FT_Glyph_Get_CBox_nid_postfix(guardGlyph, 0, &box);
     Require(EqualBox(box, {}));
