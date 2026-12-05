@@ -185,7 +185,8 @@ bool writeInputs(std::span<const InputRequest> requests, const PipelineInputComp
     if (compute && index.compute.contains(computeKey)) return true;
     if (graphics && index.graphics.contains(graphics->id)) return true;
     const auto recipe = graphics ? PipelineInputRecipeId(graphics->recipe) : PipelineInputId{};
-    const auto graphicsCount = graphics ? index.graphicsByRecipe[recipe] : 0u;
+    const auto recordedGraphics = index.graphicsByRecipe.find(recipe);
+    const auto graphicsCount = recordedGraphics == index.graphicsByRecipe.end() ? 0u : recordedGraphics->second;
     if (graphics && graphicsCount >= inputLimit()) {
         reportFailure("a draw's stage inputs exceeded the pipeline input limit");
         return false;
@@ -200,7 +201,9 @@ bool writeInputs(std::span<const InputRequest> requests, const PipelineInputComp
         const auto key = requestKey(*request);
         if (index.requests.contains(key) ||
             std::ranges::any_of(additions, [&](const auto* other) { return requestKey(*other) == key; })) continue;
-        const auto count = index.requestsByModule[request->output] + std::ranges::count(additions, request->output, &PipelineInputRequest::output);
+        const auto recordedRequests = index.requestsByModule.find(request->output);
+        const auto count = (recordedRequests == index.requestsByModule.end() ? 0u : recordedRequests->second)
+            + std::ranges::count(additions, request->output, &PipelineInputRequest::output);
         if (!firstPipeline && count >= inputLimit()) {
             reportFailure("a translation request exceeded the module input limit");
             return false;
