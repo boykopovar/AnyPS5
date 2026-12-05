@@ -454,6 +454,36 @@ void Compared(AgcDriver::VulkanDevice& device) {
 #ifdef __linux__
 namespace {
 
+bool CachedCompared(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    SetHostImportRangeWindow(0);
+    SetImportWatch(context, ImportWatch::Unwatch);
+    constexpr std::array<float, 4> seed{1300.0f, 1400.0f, 1500.0f, 1600.0f};
+    Block block(BlockBytes, 0);
+    Seed(block, seed);
+    Require(block.Watched(), "cached compared import: the range did not start watched");
+    bool rejectedForColor = false;
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        const auto* imported = HostImportFor(context, block.Address(), block.bytes);
+        if (imported == nullptr) {
+            std::puts("skipped, a host-pointer import is unavailable for the compared cache fixture");
+            return false;
+        }
+        Require(imported->unwatched && !imported->dmaBuf && !block.Watched(), "cached compared import: the access did not cache a compared host pointer");
+        rejectedForColor = HostImportFor(context, block.Address(), TargetBytes, ImportRequester::ColorTarget) == nullptr;
+    }
+    Draw(device, block);
+    const bool resident = StorageTexture::FindPending(block.Address(), TargetBytes) != nullptr;
+    device.WaitIdle();
+    Require(rejectedForColor && !resident, "cached compared import: the color lookup or draw accepted a compared host pointer");
+    Require(ExistingHostImportFor(context, block.Address(), TargetBytes) != nullptr, "cached compared import: the access import was unnecessarily evicted");
+    Check(block, seed, "cached compared import, after the device wait");
+    std::puts("cached compared host pointers are rejected for color residency and retained for access");
+    return true;
+}
+
 PFN_vkGetDeviceProcAddr DmaBufOriginalDeviceProc = nullptr;
 std::atomic<std::uint32_t> DmaBufHostPointerQueries{0};
 
@@ -805,6 +835,7 @@ int main(int argc, char** argv) {
         }
         const std::string_view only = argc > 1 ? argv[1] : "";
 #ifdef __linux__
+        if (only == "--cached-compared") return CachedCompared(*device) ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-watch-loss-before" || only == "--dma-buf-watch-loss-after") return DmaBufWatchLoss(*device, only == "--dma-buf-watch-loss-before" ? 1 : 2) ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-settle-fallback" || only == "--dma-buf-descriptor-fallback") return DmaBufHostFallback(*device, only == "--dma-buf-settle-fallback") ? 0 : VulkanTestSkipped;
         if (only == "--dma-buf-settle-drain-lost") return DmaBufLateSettleFault(*device, SettleFault::DrainLost) ? 0 : VulkanTestSkipped;

@@ -5395,13 +5395,21 @@ const HostImport* HostImportFor(const Context& context, std::uint64_t address, s
 #ifdef _WIN32
     settleUnwatchedImports(context, state);
 #endif
+    const auto forRequester = [requester](const HostImport* entry) -> const HostImport* {
+#ifndef _WIN32
+        if (entry != nullptr && requester == ImportRequester::ColorTarget && entry->unwatched) return nullptr;
+#else
+        static_cast<void>(requester);
+#endif
+        return entry;
+    };
     // A hit is only valid while the registry has not changed since the imports were reconciled.
     if (!importsStale(context, state) || refreshedFromLoggedChanges(context, state)) {
-        if (const auto* entry = findImport(state, address, address + bytes)) return entry;
+        if (const auto* entry = findImport(state, address, address + bytes)) return forRequester(entry);
     }
     const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
     refreshImports(context, state, lease);
-    return importAccess(context, state, address, address + bytes, lease, requester);
+    return forRequester(importAccess(context, state, address, address + bytes, lease, requester));
 }
 
 void RequireGpuLockBeforeImports(const char* where) {

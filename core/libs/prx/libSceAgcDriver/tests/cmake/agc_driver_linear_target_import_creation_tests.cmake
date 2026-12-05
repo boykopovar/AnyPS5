@@ -7,11 +7,12 @@ if(BUILD_TESTING AND CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_test(NAME agc_driver_linear_target_dma_buf_watch_loss_after COMMAND agc_driver_linear_target_import_creation_tests --dma-buf-watch-loss-after)
     add_test(NAME agc_driver_dma_buf_settle_fallback COMMAND agc_driver_linear_target_import_creation_tests --dma-buf-settle-fallback)
     add_test(NAME agc_driver_dma_buf_descriptor_fallback COMMAND agc_driver_linear_target_import_creation_tests --dma-buf-descriptor-fallback)
+    add_test(NAME agc_driver_linear_target_cached_compared COMMAND agc_driver_linear_target_import_creation_tests --cached-compared)
     add_test(NAME agc_driver_dma_buf_settle_drain_lost COMMAND agc_driver_linear_target_import_creation_tests --dma-buf-settle-drain-lost)
     add_test(NAME agc_driver_dma_buf_settle_drain_pending COMMAND agc_driver_linear_target_import_creation_tests --dma-buf-settle-drain-pending)
     add_test(NAME agc_driver_dma_buf_settle_setup_retry COMMAND agc_driver_linear_target_import_creation_tests --dma-buf-settle-setup-retry)
     set_tests_properties(agc_driver_linear_target_dma_buf_watch_loss_before agc_driver_linear_target_dma_buf_watch_loss_after agc_driver_linear_target_dma_buf_creation agc_driver_linear_target_dma_buf_refusal agc_driver_selected_sparse_dma_buf_failure PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_WRITE_WATCH_IMPORTS=probe" SKIP_RETURN_CODE 77 TIMEOUT 30)
-    set_tests_properties(agc_driver_dma_buf_settle_fallback agc_driver_dma_buf_descriptor_fallback
+    set_tests_properties(agc_driver_dma_buf_settle_fallback agc_driver_dma_buf_descriptor_fallback agc_driver_linear_target_cached_compared
         agc_driver_dma_buf_settle_drain_lost agc_driver_dma_buf_settle_drain_pending agc_driver_dma_buf_settle_setup_retry
         PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_WRITE_WATCH_IMPORTS=probe" SKIP_RETURN_CODE 77 TIMEOUT 30)
 endif()
