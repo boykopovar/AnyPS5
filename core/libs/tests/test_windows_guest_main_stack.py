@@ -62,6 +62,8 @@ def main():
         run = subprocess.run([str(output)], env=env, capture_output=True, text=True, timeout=20)
         assert run.returncode == 42, (run.returncode, run.stdout, run.stderr)
         report_path = work / 'anyps5-report.json'
+        written = [line.removeprefix('[run-report] wrote ') for line in run.stderr.splitlines() if line.startswith('[run-report] wrote ')]
+        assert len(written) == 1 and report_path.exists() and os.path.samefile(written[0], report_path), run.stderr
         report = json.loads(report_path.read_text(encoding='utf-8'))['run']
         assert report['stage'] == 'starts' and report['framesPresented'] == 0, report
         milestones = report['milestones']
