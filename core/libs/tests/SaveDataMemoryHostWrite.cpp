@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceSaveData/include/Api.hpp"
+#include "prx/libSceSaveData.native/include/Api.hpp"
 #include "SceTypes.hpp"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -81,6 +82,31 @@ int main() {
         "save memory bytes in watched memory");
     Require(collect() != 0, "save memory read reported as a tracked write");
 
+    std::filesystem::create_directories("_sd/watched");
+    auto* const result = reinterpret_cast<SaveDataDirNameSearchResult*>(static_cast<char*>(mapping) + 0x100);
+    auto* const names = reinterpret_cast<SceSaveDataDirName*>(static_cast<char*>(mapping) + page);
+    auto* const params = reinterpret_cast<SaveDataParam*>(static_cast<char*>(mapping) + page + 0x1000);
+    auto* const infos = reinterpret_cast<SaveDataSearchInfo*>(static_cast<char*>(mapping) + page * 2);
+    SaveDataDirNameSearchResult searched{};
+    searched.dir_names = names;
+    searched.dir_names_num = 1;
+    searched.params = params;
+    searched.infos = infos;
+    {
+        const GuestArena::HostWrite destination(mapping, page * 3);
+        Require(destination.Open(), "reset the search outputs");
+        std::memset(mapping, 0, page * 3);
+        std::memcpy(result, &searched, sizeof(searched));
+    }
+    collect();
+    Require(collect() == 0 && Protection(result) == PAGE_READONLY && Protection(names) == PAGE_READONLY &&
+        Protection(params) == PAGE_READONLY && Protection(infos) == PAGE_READONLY, "write tracking arms the search outputs");
+    SaveDataDirNameSearchCond condition{};
+    condition.user_id = 7532;
+    Require(sceSaveDataDirNameSearch(&condition, result) == 0, "search into watched memory");
+    Require(result->hit_num == 1 && result->set_num == 1 && std::strcmp(names->data, "watched") == 0, "search results in watched memory");
+    Require(collect() != 0, "search outputs reported as tracked writes");
+
     Require(sceKernelMprotect(mapping, page * 3, 1) == 0, "make the memory buffer read-only");
     bool refused = false;
     try {
@@ -89,6 +115,7 @@ int main() {
         refused = true;
     }
     Require(refused, "save memory read into read-only memory is refused");
+    Require(sceSaveDataDirNameSearch(&condition, result) != 0, "search into read-only memory is refused");
 
     Require(sceSaveDataTerminate() == 0, "terminate save data");
     std::filesystem::current_path(previousDirectory);
