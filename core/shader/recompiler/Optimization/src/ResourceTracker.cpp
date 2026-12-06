@@ -942,7 +942,10 @@ private:
             return !ValidateSource(direct, badDword) && MakeDynamicColumn(handle, *heapHandle, sampler, words, first, address, offset, folded ? baseAddend : 0u, folded ? carry : 0u, plan);
         };
         if (address && immediateU32(offset, descriptorOffset)) {
-            return TryMakeIndirectColumn(handle, *heapHandle, sampler, words, descriptorOffset, first, plan) || runtimeAddress();
+            if (TryMakeIndirectColumn(handle, *heapHandle, sampler, words, descriptorOffset, first, plan)) return true;
+            plan.hopReads.clear();
+            plan.hopMemory.clear();
+            return runtimeAddress();
         }
         std::uint32_t fixedOffset = 0;
         const bool fixed = !address && !buffer && immediateU32(offset, fixedOffset);

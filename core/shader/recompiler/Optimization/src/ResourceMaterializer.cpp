@@ -1048,17 +1048,21 @@ private:
         DescriptorValue value;
         std::uint64_t low = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t high = 0;
+        std::uint32_t inBoundDwords = 0;
         bool completed = false;
         for (std::uint32_t attempt = 0; attempt < 3u; ++attempt) {
             value = {};
             value.dwordCount = 8u;
             low = std::numeric_limits<std::uint64_t>::max();
             high = 0;
+            inBoundDwords = 0;
+            bool contiguousInBound = true;
             const SrtForceSyncScope forceSync(runtime, attempt == 2u);
             const auto invalidationsBefore = runtime.descriptorScope != nullptr ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
             for (std::uint32_t dword = 0; dword < column.dwordCount; dword++) {
                 const auto position = ImageTableAbi::ScalarBufferDword(offset, column.offset + dword * 4u, size);
                 if (!position.has_value()) {
+                    contiguousInBound = false;
                     value.availableDwordMask |= static_cast<std::uint8_t>(1u << dword);
                     continue;
                 }
@@ -1071,6 +1075,7 @@ private:
                 value.dwords[dword] = Read(address);
                 if (runtime.descriptorScope != nullptr) static_cast<void>(runtime.descriptorScope(runtime.userContext, 0u));
                 value.availableDwordMask |= static_cast<std::uint8_t>(1u << dword);
+                if (contiguousInBound) ++inBoundDwords;
                 low = std::min(low, address);
                 high = std::max(high, address + sizeof(std::uint32_t));
                 if (runtime.descriptorScope != nullptr && runtime.descriptorScope(runtime.userContext, 0u) != invalidationsBefore) break;
@@ -1081,6 +1086,7 @@ private:
             }
         }
         if (!completed) throw std::runtime_error("image table: selected descriptor snapshot did not stabilize");
+        records.size = entry + static_cast<std::uint64_t>(inBoundDwords) * sizeof(std::uint32_t);
         records.words.front() = WordsIndex(records, value);
         if (low < high) tables.ranges.emplace_back(low, high - low);
     }
@@ -2599,15 +2605,20 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         const auto mask = static_cast<std::uint8_t>((1u << dwords) - 1u);
         return (value.availableDwordMask & mask) == mask ? &value : nullptr;
     };
-    const auto address = [](const ImageTableColumnSnapshot& column, std::uint32_t key) -> std::optional<std::uint64_t> {
+    const auto address = [](const ImageTableColumnSnapshot& column, std::uint32_t key, std::uint32_t dwords) -> std::optional<std::uint64_t> {
         if (column.indirect) return key < column.addresses.size() && column.addresses[key] != 0u ? std::optional<std::uint64_t>(column.addresses[key]) : std::nullopt;
         const std::uint32_t offset = column.addend + key * column.stride;
         if (column.pointer) {
             const auto found = Abi::ScalarAddressDword(column.base, offset, column.offset);
             return found.has_value() && (*found & 3u) == 0u ? found : std::nullopt;
         }
-        const auto dword = Abi::ScalarBufferDword(offset, column.offset, column.size);
-        return dword.has_value() ? std::optional<std::uint64_t>(column.base + *dword) : std::nullopt;
+        const auto first = Abi::ScalarBufferDword(offset, column.offset, column.size);
+        if (!first.has_value()) return std::nullopt;
+        for (std::uint32_t dword = 1u; dword < dwords; ++dword) {
+            const auto next = Abi::ScalarBufferDword(offset, column.offset + dword * 4u, column.size);
+            if (!next.has_value() || *next != *first + dword * 4u) return std::nullopt;
+        }
+        return column.base + *first;
     };
     std::map<std::uint32_t, std::set<Bindless::TableUse>> uses;
     for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
@@ -2634,6 +2645,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
                 std::copy_n(words->dwords.begin(), use.sampler.size(), use.sampler.begin());
                 tableUses.insert(use);
             }
+            if (!samplerColumn.pointerKeyed) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, {}});
         }
         if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
@@ -2652,7 +2664,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
             count = 0;
         };
         for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
-            const auto at = readable(column, key, dwords) != nullptr ? address(column, key) : std::nullopt;
+            const auto at = readable(column, key, dwords) != nullptr ? address(column, key, dwords) : std::nullopt;
             if (!at.has_value()) {
                 flush();
                 continue;
