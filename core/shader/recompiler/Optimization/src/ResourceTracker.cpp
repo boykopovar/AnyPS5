@@ -196,6 +196,7 @@ public:
         if (m_foldedWeb) {
             DeadCodeEliminator{}.Eliminate(m_program);
         }
+        SplitSamplerAdjustHandles();
         PlanTableColumns();
         std::unordered_map<const IrBlock*, std::uint32_t> blockIndices;
         for (const IrBlock* block : m_program.BlockOrder()) {
@@ -842,7 +843,7 @@ private:
         return left.shift == right.shift && EquivalentValue(m_program.Resources(), left.mask, right.mask) && EquivalentValue(m_program.Resources(), left.lane, right.lane);
     }
 
-    bool TryMakeTableColumn(IrValue& handle, bool sampler, bool r128, TableColumnPlan& plan, bool buffer = false) {
+    bool TryMakeTableColumn(IrValue& handle, bool sampler, bool r128, TableColumnPlan& plan, bool buffer = false, bool sampleAdjust = false) {
         const auto expected = buffer ? IrOpcode::GetBufferResource : sampler ? IrOpcode::GetSamplerResource : IrOpcode::GetImageResource;
         const std::uint32_t width = sampler || buffer ? 4u : 8u;
         if (handle.Opcode() != expected || handle.ArgumentCount() != width) {
@@ -870,7 +871,7 @@ private:
         FirstLaneOffset baseLane;
         bool laneBase = false;
         for (std::uint32_t dword = 0; dword < words; dword++) {
-            IrValue* read = ResolveInvariantPhi(m_program.Resources(), handle.Argument(dword));
+            IrValue* read = ResolveInvariantPhi(m_program.Resources(), sampler && sampleAdjust && dword == 3u ? canonicalizeSampleAdjustDword3(handle.Argument(dword)) : handle.Argument(dword));
             if (read == nullptr) return false;
             std::uint32_t memoryIndex = 0;
             const MemoryInfo* memory = ScalarReadMemory(*read, memoryIndex);
@@ -1536,12 +1537,12 @@ private:
         return found == m_tableColumns.end() ? nullptr : &*found;
     }
 
-    bool PlanTableColumn(IrValue& handle, bool sampler, bool r128) {
+    bool PlanTableColumn(IrValue& handle, bool sampler, bool r128, bool sampleAdjust = false) {
         if (FindTableColumn(handle) != nullptr) {
             return true;
         }
         TableColumnPlan plan;
-        if (!TryMakeTableColumn(handle, sampler, r128, plan)) {
+        if (!TryMakeTableColumn(handle, sampler, r128, plan, false, sampleAdjust)) {
             return false;
         }
         m_tableColumns.push_back(std::move(plan));
@@ -2276,6 +2277,41 @@ private:
         }
     }
 
+    void SplitSamplerAdjustHandles() {
+        std::unordered_map<IrValue*, IrValue*> plainHandles;
+        std::vector<IrValue*> adjustedUses;
+        for (const auto& block : m_program.Blocks()) {
+            for (IrValue* inst : block->Instructions()) {
+                if (!ImageOpcodeInfoOf(inst->Opcode()).needsSampler || inst->ArgumentCount() < 2u) continue;
+                const auto index = inst->Flags<MemoryFlags>().index;
+                if (index >= m_program.Resources().memoryInfo.size()) continue;
+                const auto& memory = m_program.Resources().memoryInfo[index];
+                if (memory.kind != ResourceKind::Image || memory.planningOnly) continue;
+                IrValue* handle = inst->Argument(1)->Resolve();
+                if (handle->Opcode() != IrOpcode::GetSamplerResource || handle->ArgumentCount() != 4u) continue;
+                if ((memory.imageSampleFlags & RdnaImageSampleFlagAdjust) != 0u) {
+                    adjustedUses.push_back(inst);
+                } else {
+                    plainHandles.try_emplace(handle, nullptr);
+                }
+            }
+        }
+        for (IrValue* inst : adjustedUses) {
+            IrValue* handle = inst->Argument(1)->Resolve();
+            const auto plain = plainHandles.find(handle);
+            if (plain == plainHandles.end()) continue;
+            if (plain->second == nullptr) {
+                IrValue* dword3 = handle->Argument(3)->Resolve();
+                plain->second = handle;
+                if (canonicalizeSampleAdjustDword3(dword3) != dword3) {
+                    const auto& arguments = handle->Arguments();
+                    plain->second = EmitBefore(*handle, handle->Opcode(), handle->Type(), {arguments.begin(), arguments.size()}, handle->Flags<std::uint64_t>());
+                }
+            }
+            if (plain->second != handle) inst->ReplaceArgument(1, plain->second);
+        }
+    }
+
     void PlanTableColumns() {
         static const bool enabled = std::getenv("APS5_NO_IMAGE_TABLES") == nullptr;
         if (!enabled) {
@@ -2411,7 +2447,7 @@ private:
                     static_cast<void>(PlanTableColumn(image, false, memory.imageR128));
                 }
                 if (imageInfo.needsSampler && inst->ArgumentCount() > 1u && !DirectSampler(*inst->Argument(1)->Resolve())) {
-                    static_cast<void>(PlanTableColumn(*inst->Argument(1)->Resolve(), true, false));
+                    static_cast<void>(PlanTableColumn(*inst->Argument(1)->Resolve(), true, false, (memory.imageSampleFlags & RdnaImageSampleFlagAdjust) != 0u));
                 }
             }
         }
