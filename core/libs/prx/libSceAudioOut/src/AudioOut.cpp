@@ -206,15 +206,6 @@ static SDL_AudioDeviceID openOutputDevice(const DeviceSettings& settings, SDL_Au
     return device;
 }
 
-static bool openDevice(Port& port) {
-    if (!ensureSdlAudio()) return false;
-    SDL_AudioSpec obtained{};
-    port.device = openOutputDevice(deviceSettings(port), obtained);
-    if (port.device == 0) return false;
-    port.spec = obtained;
-    return true;
-}
-
 static bool openVibrationDevice(Port& port) {
     if (!ensureSdlAudio()) throw std::runtime_error(std::string("AudioOut: could not initialize controller audio: ") + SDL_GetError());
     const int count = SDL_GetNumAudioDevices(0);
@@ -504,8 +495,46 @@ static int missingPortError(int handle) {
     return handle > 0 && handle <= PORTS_MAX && g_closedMainHandles[handle - 1] ? -2144993279 : -2144993277;
 }
 
+static void openPortDevice(int index, std::unique_lock<std::mutex>& lock) {
+    Port& port = Ports().ports[index];
+    const bool vibration = port.type == PORT_TYPE_VIBRATION;
+    if (!vibration && !ensureSdlAudio()) {
+        port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
+        return;
+    }
+    const std::uint64_t generation = port.generation;
+    Port request = port;
+    port.opening = true;
+    lock.unlock();
+    SDL_AudioDeviceID device = 0;
+    try {
+        if (vibration) {
+            openVibrationDevice(request);
+            device = request.device;
+        } else {
+            device = openOutputDevice(deviceSettings(request), request.spec);
+        }
+    } catch (...) {
+        lock.lock();
+        if (port.used && port.generation == generation) port = Port{};
+        Ports().deviceOpened.notify_all();
+        throw;
+    }
+    lock.lock();
+    if (!port.used || port.generation != generation) {
+        closeHostDevice(device);
+        return;
+    }
+    port.opening = false;
+    port.device = device;
+    port.spec = device != 0 ? request.spec : SDL_AudioSpec{};
+    if (vibration) port.padLayout = request.padLayout;
+    else if (device == 0) port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
+    Ports().deviceOpened.notify_all();
+}
+
 static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format format) {
-    std::lock_guard<std::mutex> lock(Ports().mutex);
+    std::unique_lock<std::mutex> lock(Ports().mutex);
     for (int i = 0; i < PORTS_MAX; i++) {
         if (!Ports().ports[i].used) {
             Port& port = Ports().ports[i];
@@ -521,20 +550,10 @@ static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format 
             port.hostGain = HostGainRamp(freq / 100, HostVolumeGain_nid_no_patch());
             port.virtualQueueEnd = sceKernelGetProcessTime();
             port.mixLevel = type == PORT_TYPE_PADSPK ? DEFAULT_PADSPK_MIX_LEVEL : DEFAULT_VOLUME;
-            if (type == PORT_TYPE_VIBRATION) {
-                try {
-                    openVibrationDevice(port);
-                } catch (...) {
-                    port = Port{};
-                    throw;
-                }
-            }
             for (int c = 0; c < port.channels; c++) {
                 port.volume[c] = DEFAULT_VOLUME;
             }
-            if (type != PORT_TYPE_VIBRATION && type != PORT_TYPE_EX && type != PORT_TYPE_SYS) {
-                if (!openDevice(port)) port.nextDeviceRetry = sceKernelGetProcessTime() + DEVICE_RETRY_US;
-            }
+            if (type != PORT_TYPE_EX && type != PORT_TYPE_SYS) openPortDevice(i, lock);
             static const bool trace = std::getenv("APS5_TRACE_AUDIOOUT") != nullptr;
             if (trace) std::fprintf(stderr, "[audioout] port %d: type %d, %u samples at %u Hz, format %d, device %u\n", i + 1, type, len, freq, static_cast<int>(format), static_cast<unsigned>(port.device));
             return i + 1;
@@ -608,16 +627,20 @@ int APS5_VABI sceAudioOutOpen(int userId, int type, int index, std::uint32_t len
 int APS5_VABI sceAudioOutClose(int handle) {
     if (handle <= 0 || handle > PORTS_MAX) return -2144993277;
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::lock_guard<std::mutex> lock(Ports().mutex);
-    Port* port = getPort(handle);
-    if (port == nullptr) {
-        return -2144993277;
+    SDL_AudioDeviceID device = 0;
+    {
+        std::lock_guard<std::mutex> lock(Ports().mutex);
+        Port* port = getPort(handle);
+        if (port == nullptr) {
+            return -2144993277;
+        }
+        const bool wasMain = port->type == PORT_TYPE_MAIN;
+        device = port->device;
+        if (port->type == PORT_TYPE_VIBRATION) PadClearLegacyAudioHaptics_nid_postfix(handle);
+        *port = Port{};
+        g_closedMainHandles[handle - 1] = wasMain;
     }
-    const bool wasMain = port->type == PORT_TYPE_MAIN;
-    closeDevice(*port);
-    if (port->type == PORT_TYPE_VIBRATION) PadClearLegacyAudioHaptics_nid_postfix(handle);
-    *port = Port{};
-    g_closedMainHandles[handle - 1] = wasMain;
+    closeHostDevice(device);
     return 0;
 }
 
