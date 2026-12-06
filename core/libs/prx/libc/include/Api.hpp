@@ -360,6 +360,7 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_po
     void* self, const char* filename, std::uint32_t mode);
 int APS5_VABI fclose_nid_postfix(FileStream* stream);
 void APS5_VABI fcloseall_nid_postfix();
+void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_postfix(void* self);
 FileStream* APS5_VABI _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(const char* filename, int mode, int protection);
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream);
 size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t count, FileStream* stream);
