@@ -14,6 +14,7 @@
 #include <initializer_list>
 #include <iterator>
 #include <memory>
+#include <mutex>
 #include <optional>
 #include <span>
 #include <ranges>
@@ -816,6 +817,33 @@ inline std::uint64_t HashSpirvWords(std::span<const std::uint32_t> words, std::u
     return hash;
 }
 
+inline SpirvContentHash HashSpirvContent(std::span<const std::uint32_t> words) {
+    constexpr std::uint64_t multiplier = 0x9e3779b97f4a7c15ull;
+    const std::uint64_t lengthMix = static_cast<std::uint64_t>(words.size()) * multiplier;
+    std::uint64_t low = 0x5eed5a1d00000001ull ^ lengthMix;
+    std::uint64_t high = 0x5eed5a1d00000002ull ^ lengthMix;
+    const auto mix = [&](std::uint64_t chunk) {
+        chunk *= 0xff51afd7ed558ccdull;
+        chunk ^= chunk >> 32u;
+        low = (low ^ chunk) * multiplier;
+        low = (low << 27u) | (low >> 37u);
+        high = (high ^ chunk) * multiplier;
+        high = (high << 27u) | (high >> 37u);
+    };
+    std::size_t index = 0;
+    for (; index + 2 <= words.size(); index += 2) mix(words[index] | (static_cast<std::uint64_t>(words[index + 1]) << 32u));
+    if (index < words.size()) mix(words[index] ^ 0x8000000000000000ull);
+    const auto finish = [](std::uint64_t hash) {
+        hash ^= hash >> 33u;
+        hash *= 0xff51afd7ed558ccdull;
+        hash ^= hash >> 33u;
+        hash *= 0xc4ceb9fe1a85ec53ull;
+        hash ^= hash >> 33u;
+        return hash;
+    };
+    return {finish(low), finish(high)};
+}
+
 // Compiled SPIR-V shared between a cached variant and every result materialized from it: results
 // are copied per dispatch and draw, so the words are reference counted and only duplicated when a
 // holder writes to them (tests and tools patch modules in place). Reads look like a vector.
@@ -827,41 +855,86 @@ class SharedSpirv {
     struct Holder;
 
 public:
+    struct Buffer {
+        std::unique_ptr<std::uint32_t[]> words;
+        std::size_t count = 0;
+        [[nodiscard]] std::span<const std::uint32_t> Span() const { return {words.get(), count}; }
+    };
+
+    using Materialize = std::shared_ptr<const Buffer> (*)(std::span<const std::byte>, std::size_t, SpirvContentHash, std::array<std::uint32_t, 2>, bool);
+    using Touch = void (*)(const std::shared_ptr<const Buffer>&);
+
+    class Lease {
+    public:
+        using iterator = std::span<const std::uint32_t>::iterator;
+
+        Lease() = default;
+        Lease(std::span<const std::uint32_t> words, std::shared_ptr<const void> owner = nullptr) : words(words), owner(std::move(owner)) {}
+        [[nodiscard]] const std::uint32_t* data() const { return words.data(); }
+        [[nodiscard]] std::size_t size() const { return words.size(); }
+        [[nodiscard]] std::size_t size_bytes() const { return words.size_bytes(); }
+        [[nodiscard]] bool empty() const { return words.empty(); }
+        [[nodiscard]] const std::uint32_t& front() const { return words.front(); }
+        [[nodiscard]] const std::uint32_t& back() const { return words.back(); }
+        [[nodiscard]] const std::uint32_t& operator[](std::size_t index) const { return words[index]; }
+        [[nodiscard]] iterator begin() const { return words.begin(); }
+        [[nodiscard]] iterator end() const { return words.end(); }
+        [[nodiscard]] operator std::span<const std::uint32_t>() const { return words; }
+        friend bool operator==(const Lease& left, const Lease& right) { return std::ranges::equal(left.words, right.words); }
+
+    private:
+        std::span<const std::uint32_t> words;
+        std::shared_ptr<const void> owner;
+    };
+
     SharedSpirv() = default;
     SharedSpirv(std::vector<std::uint32_t> words) : holder(std::make_shared<Holder>(std::move(words), nullptr, std::span<const std::uint32_t>{})) {}
     SharedSpirv(std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : holder(std::make_shared<Holder>(std::vector<std::uint32_t>{}, std::move(owner), view)) {}
+    SharedSpirv(std::shared_ptr<const void> owner, std::span<const std::byte> bytes, std::size_t wordCount, SpirvContentHash hash, std::array<std::uint32_t, 2> header, bool mapped, Materialize materialize, Touch touch = nullptr) : holder(std::make_shared<Holder>(std::move(owner), bytes, wordCount, hash, header, mapped, std::move(materialize), touch)) {}
     SharedSpirv& operator=(std::vector<std::uint32_t> other) {
         holder = std::make_shared<Holder>(std::move(other), nullptr, std::span<const std::uint32_t>{});
         return *this;
     }
 
-    [[nodiscard]] std::span<const std::uint32_t> Words() const { return holder ? holder->Words() : std::span<const std::uint32_t>{}; }
-    [[nodiscard]] bool Mapped() const { return holder != nullptr && holder->owner != nullptr; }
+    [[nodiscard]] Lease Words() const { return holder ? holder->Words(holder) : Lease{}; }
+    [[nodiscard]] bool Mapped() const { return holder != nullptr && holder->mapped; }
+    [[nodiscard]] bool Compressed() const { return holder != nullptr && holder->compressed; }
+    [[nodiscard]] bool Materialized() const { return holder != nullptr && holder->Materialized(); }
+    [[nodiscard]] std::span<const std::byte> MappedBytes() const { return holder ? holder->MappedBytes() : std::span<const std::byte>{}; }
     [[nodiscard]] SpirvContentHash ContentHash() const {
         if (holder == nullptr) return {};
         if (holder->hashed.load(std::memory_order_acquire)) return {holder->hashLow.load(std::memory_order_relaxed), holder->hashHigh.load(std::memory_order_relaxed)};
-        const auto words = holder->Words();
+        const auto words = holder->Words(holder);
         if (words.empty()) return {};
-        const SpirvContentHash hash{HashSpirvWords(words, 0x5eed5a1d00000001ull), HashSpirvWords(words, 0x5eed5a1d00000002ull)};
+        const auto hash = HashSpirvContent(words);
         holder->hashLow.store(hash.low, std::memory_order_relaxed);
         holder->hashHigh.store(hash.high, std::memory_order_relaxed);
         holder->hashed.store(true, std::memory_order_release);
         return hash;
     }
-    [[nodiscard]] std::vector<std::uint32_t> Copy() const { return {Words().begin(), Words().end()}; }
-    [[nodiscard]] std::size_t size() const { return Words().size(); }
-    [[nodiscard]] bool empty() const { return Words().empty(); }
-    [[nodiscard]] const std::uint32_t* data() const { return Words().data(); }
+    [[nodiscard]] std::vector<std::uint32_t> Copy() const {
+        const auto words = Words();
+        return {words.begin(), words.end()};
+    }
+    [[nodiscard]] std::size_t size() const { return holder ? holder->Size() : 0u; }
+    [[nodiscard]] bool empty() const { return size() == 0u; }
+    [[nodiscard]] std::uint32_t Magic() const { return holder ? holder->HeaderWord(0u) : 0u; }
+    [[nodiscard]] std::uint32_t Version() const { return holder ? holder->HeaderWord(1u) : 0u; }
     [[nodiscard]] std::uint32_t* data() { return Mutable().data(); }
-    [[nodiscard]] const std::uint32_t& operator[](std::size_t index) const { return Words()[index]; }
     [[nodiscard]] std::uint32_t& operator[](std::size_t index) { return Mutable()[index]; }
-    [[nodiscard]] std::span<const std::uint32_t>::iterator begin() const { return Words().begin(); }
-    [[nodiscard]] std::span<const std::uint32_t>::iterator end() const { return Words().end(); }
     [[nodiscard]] std::vector<std::uint32_t>::iterator begin() { return Mutable().begin(); }
     [[nodiscard]] std::vector<std::uint32_t>::iterator end() { return Mutable().end(); }
     void resize(std::size_t count) { Mutable().resize(count); }
     std::vector<std::uint32_t>::iterator insert(std::vector<std::uint32_t>::const_iterator where, std::initializer_list<std::uint32_t> values) { return Mutable().insert(where, values); }
-    friend bool operator==(const SharedSpirv& left, const SharedSpirv& right) { return std::ranges::equal(left.Words(), right.Words()); }
+    friend bool operator==(const SharedSpirv& left, const SharedSpirv& right) {
+        if (left.holder == right.holder) return true;
+        if (left.size() != right.size()) return false;
+        const auto leftWords = left.Words();
+        const auto rightWords = right.Words();
+        return std::ranges::equal(leftWords, rightWords);
+    }
+    friend bool operator==(const SharedSpirv& left, const Lease& right) { return left.Words() == right; }
+    friend bool operator==(const Lease& left, const SharedSpirv& right) { return left == right.Words(); }
 
     class Weak {
     public:
@@ -884,18 +957,61 @@ public:
 
 private:
     struct Holder {
-        Holder(std::vector<std::uint32_t> words, std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : words(std::move(words)), owner(std::move(owner)), view(view) {}
-        [[nodiscard]] std::span<const std::uint32_t> Words() const { return owner ? view : std::span<const std::uint32_t>(words); }
+        Holder(std::vector<std::uint32_t> words, std::shared_ptr<const void> owner, std::span<const std::uint32_t> view) : words(std::move(words)), owner(std::move(owner)), view(view), mapped(this->owner != nullptr) {}
+        Holder(std::shared_ptr<const void> owner, std::span<const std::byte> bytes, std::size_t wordCount, SpirvContentHash hash, std::array<std::uint32_t, 2> header, bool mapped, Materialize materialize, Touch touch) : owner(std::move(owner)), mapped(mapped), compressed(true), compressedBytes(bytes), wordCount(wordCount), header(header), materialize(std::move(materialize)), touch(touch) {
+            hashLow.store(hash.low, std::memory_order_relaxed);
+            hashHigh.store(hash.high, std::memory_order_relaxed);
+            hashed.store(true, std::memory_order_release);
+        }
+        [[nodiscard]] Lease Words(const std::shared_ptr<Holder>& self) const {
+            if (!compressed) return owner ? Lease(view, self) : Lease(words, self);
+            std::lock_guard lock(mutex);
+            auto current = materialized.lock();
+            if (current == nullptr) {
+                current = materialize(compressedBytes, wordCount, {hashLow.load(std::memory_order_relaxed), hashHigh.load(std::memory_order_relaxed)}, header, !verified);
+                verified = true;
+                materialized = current;
+            } else if (touch != nullptr) {
+                touch(current);
+            }
+            const auto span = current->Span();
+            return Lease(span, std::move(current));
+        }
+        [[nodiscard]] bool Materialized() const {
+            if (!compressed) return false;
+            std::lock_guard lock(mutex);
+            return !materialized.expired();
+        }
+        [[nodiscard]] std::size_t Size() const { return compressed ? wordCount : owner ? view.size() : words.size(); }
+        [[nodiscard]] std::uint32_t HeaderWord(std::size_t index) const {
+            if (index >= Size()) return 0u;
+            if (compressed) return header[index];
+            return owner ? view[index] : words[index];
+        }
+        [[nodiscard]] std::span<const std::byte> MappedBytes() const {
+            if (!mapped) return {};
+            return compressed ? compressedBytes : std::as_bytes(view);
+        }
         std::vector<std::uint32_t> words;
         std::shared_ptr<const void> owner;
         std::span<const std::uint32_t> view;
+        bool mapped = false;
+        bool compressed = false;
+        std::span<const std::byte> compressedBytes;
+        std::size_t wordCount = 0;
+        std::array<std::uint32_t, 2> header{0u, 0u};
+        Materialize materialize;
+        Touch touch = nullptr;
+        mutable std::mutex mutex;
+        mutable std::weak_ptr<const Buffer> materialized;
+        mutable bool verified = false;
         mutable std::atomic<std::uint64_t> hashLow{0};
         mutable std::atomic<std::uint64_t> hashHigh{0};
         mutable std::atomic<bool> hashed{false};
     };
 
     std::vector<std::uint32_t>& Mutable() {
-        if (holder == nullptr || holder.use_count() != 1 || holder->owner != nullptr) {
+        if (holder == nullptr || holder.use_count() != 1 || holder->owner != nullptr || holder->compressed) {
             holder = std::make_shared<Holder>(Copy(), nullptr, std::span<const std::uint32_t>{});
         } else {
             holder->hashed.store(false, std::memory_order_relaxed);
