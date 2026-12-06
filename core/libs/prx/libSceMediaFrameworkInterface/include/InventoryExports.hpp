@@ -60,7 +60,7 @@ int APS5_VABI sceMediaFwGetSupportedTypes();
 int APS5_VABI sceMediaFwGetThumbnail();
 int APS5_VABI sceMediaFwGetVideoOutStatus();
 int APS5_VABI sceMediaFwGetVolume(std::int32_t handle, void* output);
-int APS5_VABI sceMediaFwInitialize();
+int APS5_VABI sceMediaFwInitialize(const void* param);
 int APS5_VABI sceMediaFwIsEnded(std::int32_t handle, void* output);
 int APS5_VABI sceMediaFwIsLiveStreaming();
 int APS5_VABI sceMediaFwIsPaused(std::int32_t handle, void* output);

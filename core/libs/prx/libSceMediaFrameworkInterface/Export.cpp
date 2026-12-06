@@ -2,8 +2,29 @@
 #include "prx/libSceMediaFrameworkInterface/include/InventoryExports.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+
+namespace {
+
+constexpr int ErrorInvalidArgument = static_cast<int>(0x81790001u);
+constexpr int ErrorNotInitialized = static_cast<int>(0x8179000Du);
+
+std::mutex g_mutex;
+bool g_initialized = false;
+
+bool IsInitialized() {
+    std::lock_guard lock(g_mutex);
+    return g_initialized;
+}
+
+void SetInitialized(bool value) {
+    std::lock_guard lock(g_mutex);
+    g_initialized = value;
+}
+
+} // namespace
 
 extern "C" {
 
@@ -14,6 +35,7 @@ APS5_DUMMY_FUN
 extern "C" {
 
 int APS5_VABI sceMediaFwAbortMessage(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -21,7 +43,9 @@ int APS5_VABI sceMediaFwAddEsvmDecoder() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwAddSrc(const void*, const void*, const void*) {
+int APS5_VABI sceMediaFwAddSrc(const void* a1, const void*, const void* a3) {
+    if (a1 == nullptr || a3 == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -90,7 +114,8 @@ int APS5_VABI sceMediaFwDestroyEsvmCore() {
 }
 
 int APS5_VABI sceMediaFwFinalize() {
-    NotImplemented_nid_no_patch(__func__);
+    SetInitialized(false);
+    return 0;
 }
 
 int APS5_VABI sceMediaFwFlushEsvmDecoder() {
@@ -121,7 +146,9 @@ int APS5_VABI sceMediaFwGetAllSrcList() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetAllVolume(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetAllVolume(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -145,7 +172,9 @@ int APS5_VABI sceMediaFwGetCanvasInfo() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetCapability(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetCapability(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -153,7 +182,9 @@ int APS5_VABI sceMediaFwGetClosedCaption() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetCurrentTime(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetCurrentTime(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -161,11 +192,15 @@ int APS5_VABI sceMediaFwGetDisplaySize() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetDuration(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetDuration(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetLoop(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetLoop(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -173,15 +208,21 @@ int APS5_VABI sceMediaFwGetMediaKeys() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetMediaListEntryInfo(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetMediaListEntryInfo(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetMuted(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetMuted(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetNetworkState(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetNetworkState(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -209,7 +250,9 @@ int APS5_VABI sceMediaFwGetSeekableRanges() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetShuffle(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetShuffle(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -233,27 +276,36 @@ int APS5_VABI sceMediaFwGetVideoOutStatus() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwGetVolume(std::int32_t, void*) {
+int APS5_VABI sceMediaFwGetVolume(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwInitialize() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI sceMediaFwInitialize(const void* param) {
+    if (param == nullptr) return ErrorInvalidArgument;
+    SetInitialized(true);
+    return 0;
 }
 
 int APS5_VABI sceMediaFwIsLiveStreaming() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwIsPaused(std::int32_t, void*) {
+int APS5_VABI sceMediaFwIsPaused(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwIsPlaying(std::int32_t, void*) {
+int APS5_VABI sceMediaFwIsPlaying(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceMediaFwLoad(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -342,14 +394,18 @@ int APS5_VABI sceMediaFwMediaSourceSetDuration() {
 }
 
 int APS5_VABI sceMediaFwPause(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceMediaFwPlay(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwRegisterNotifyMessage(const void*, const void*, const void*, const void*, const void*) {
+int APS5_VABI sceMediaFwRegisterNotifyMessage(const void*, const void*, const void*, const void* a4, const void* a5) {
+    if (a4 == nullptr || a5 == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -358,6 +414,7 @@ int APS5_VABI sceMediaFwRemoveEsvmDecoder() {
 }
 
 int APS5_VABI sceMediaFwRemoveSrc(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -365,7 +422,9 @@ int APS5_VABI sceMediaFwRequestMediaKeySystemAccess() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwSendMessageSynchronously(std::int32_t, const void*, const void*, const void*, const void*, const void*, const void*, const void*) {
+int APS5_VABI sceMediaFwSendMessageSynchronously(std::int32_t, const void*, const void*, const void* a4, const void*, const void*, const void* a7, const void* a8) {
+    if (a4 == nullptr || a7 == nullptr || a8 == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -382,6 +441,7 @@ int APS5_VABI sceMediaFwSetAllShuffle() {
 }
 
 int APS5_VABI sceMediaFwSetAllVolume(std::int32_t, double) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -398,6 +458,7 @@ int APS5_VABI sceMediaFwSetClosedCaption() {
 }
 
 int APS5_VABI sceMediaFwSetCurrentTime(std::int32_t, double) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -406,6 +467,7 @@ int APS5_VABI sceMediaFwSetDisplaySize() {
 }
 
 int APS5_VABI sceMediaFwSetLoop(std::int32_t, std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -414,6 +476,7 @@ int APS5_VABI sceMediaFwSetMediaKeys() {
 }
 
 int APS5_VABI sceMediaFwSetMuted(std::int32_t, std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -426,6 +489,7 @@ int APS5_VABI sceMediaFwSetPlaybackRate() {
 }
 
 int APS5_VABI sceMediaFwSetShuffle(std::int32_t, std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -438,6 +502,7 @@ int APS5_VABI sceMediaFwSetVideoMode() {
 }
 
 int APS5_VABI sceMediaFwSetVolume(std::int32_t, double) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -494,6 +559,7 @@ int APS5_VABI sceMediaFwSourceBufferSetMode() {
 }
 
 int APS5_VABI sceMediaFwStop(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -502,6 +568,7 @@ int APS5_VABI sceMediaFwSuppressBgm() {
 }
 
 int APS5_VABI sceMediaFwUnregisterNotifyMessage(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -547,11 +614,15 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown__plus_STGw1QE_minus_8Q_nid_no
 }
 APS5_EXPORT("+STGw1QE-8Q", libSceMediaFrameworkInterfaceUnknown__plus_STGw1QE_minus_8Q_nid_no_patch);
 
-int APS5_VABI sceMediaFwIsStopped(std::int32_t, void*) {
+int APS5_VABI sceMediaFwIsStopped(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceMediaFwIsSeeking(std::int32_t, void*) {
+int APS5_VABI sceMediaFwIsSeeking(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -576,6 +647,7 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_38g7siaqu94_nid_no_patch() {
 APS5_EXPORT("38g7siaqu94", libSceMediaFrameworkInterfaceUnknown_38g7siaqu94_nid_no_patch);
 
 int APS5_VABI sceMediaFwSkipPrevious(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -635,6 +707,7 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_Gv907DkshBU_nid_no_patch() {
 APS5_EXPORT("Gv907DkshBU", libSceMediaFrameworkInterfaceUnknown_Gv907DkshBU_nid_no_patch);
 
 int APS5_VABI sceMediaFwSkipNext(std::int32_t) {
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -723,7 +796,9 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_eqlL8X_plus_0rds_nid_no_patch
 }
 APS5_EXPORT("eqlL8X+0rds", libSceMediaFrameworkInterfaceUnknown_eqlL8X_plus_0rds_nid_no_patch);
 
-int APS5_VABI sceMediaFwSendMessageAsynchronously(std::int32_t, const void*, const void*, const void*, const void*, const void*, const void*, const void*) {
+int APS5_VABI sceMediaFwSendMessageAsynchronously(std::int32_t, const void*, const void*, const void* a4, const void*, const void*, const void*, const void* a8) {
+    if (a4 == nullptr || a8 == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -757,7 +832,9 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_vzcDDgUCCrc_nid_no_patch() {
 }
 APS5_EXPORT("vzcDDgUCCrc", libSceMediaFrameworkInterfaceUnknown_vzcDDgUCCrc_nid_no_patch);
 
-int APS5_VABI sceMediaFwIsEnded(std::int32_t, void*) {
+int APS5_VABI sceMediaFwIsEnded(std::int32_t, void* output) {
+    if (output == nullptr) return ErrorInvalidArgument;
+    if (!IsInitialized()) return ErrorNotInitialized;
     NotImplemented_nid_no_patch(__func__);
 }
 

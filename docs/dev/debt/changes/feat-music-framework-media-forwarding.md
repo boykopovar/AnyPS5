@@ -6,7 +6,7 @@
 
 ## change X9GN6gWabWM, sceMusicFwGetVolume2 and sceMusicFwInitialize2
 
-- [all 37 sceMusicFw exports and the X9GN6gWabWM alias](../../../core/libs/prx/libSceMusicFrameworkInterface/Export.cpp) (libSceMusicFrameworkInterface) - argument counts, widths and validation follow the 12.70 `libSceMusicFrameworkInterface.sprx` disassembly (sha256 `6d7f951cf78c979bd12f0902d0001afb60258fc08c48674d8638dd38ff7c72c1`, read from disassembly, not measured on a console): null pointers and message sizes above `0x40000` return `0x81797001`, unknown 32-bit handles return `0x81797003`. Twenty-six exports forward to the same-shaped `sceMediaFw*` export, which still throws through `NotImplemented_nid_no_patch` here. The firmware maps media results through an error table this implementation does not replicate, so forwarded results pass through untranslated. Nine exports throw past validation; `Initialize` and `Initialize2` reset the handle set and return 0.
+- [all 37 sceMusicFw exports and the X9GN6gWabWM alias](../../../core/libs/prx/libSceMusicFrameworkInterface/Export.cpp) (libSceMusicFrameworkInterface) - argument counts, widths and validation follow the 12.70 `libSceMusicFrameworkInterface.sprx` disassembly (sha256 `6d7f951cf78c979bd12f0902d0001afb60258fc08c48674d8638dd38ff7c72c1`, read from disassembly, not measured on a console): null pointers and message sizes above `0x40000` return `0x81797001`, unknown 32-bit handles return `0x81797003`. Twenty-six exports forward to the same-shaped `sceMediaFw*` export; results pass through untranslated, as the firmware error table is not replicated. Nine exports throw past validation; `Initialize` and `Initialize2` reset the handle set and return 0.
 
 ## add Functional
 
@@ -17,7 +17,7 @@
 
 ## change [Additional callable exports]
 
-- [Additional callable exports](../../../core/libs/prx/libSceMediaFrameworkInterface/Export.cpp) (libSceMediaFrameworkInterface) - 177 entries observed in a 3.20-labelled image and a later 13.60-labelled image are import-resolution declarations only. Neither image label authenticates a retail firmware version. Thirty-one of them now carry signatures verified against the 12.70 `libSceMediaFrameworkInterface.sprx` disassembly (sha256 `a97da476136bcc1b07f53ada15c7d71cf1a14894506539d7e6cefa89a6e90cf5`, read from disassembly, not measured on a console); the rest keep parameterless `int` placeholders, not verified ABI contracts. Six NID aliases resolved to aerolib names (`sceMediaFwIsEnded`, `sceMediaFwIsSeeking`, `sceMediaFwIsStopped`, `sceMediaFwSkipNext`, `sceMediaFwSkipPrevious` and `sceMediaFwSendMessageAsynchronously`) and are declared under those names. Every entry still throws through `NotImplemented_nid_no_patch`; no runtime functionality is implemented.
+- [Additional callable exports](../../../core/libs/prx/libSceMediaFrameworkInterface/Export.cpp) (libSceMediaFrameworkInterface) - 177 entries observed in a 3.20-labelled image and a later 13.60-labelled image are import-resolution declarations only. Thirty-one now carry signatures verified against the 12.70 disassembly (sha256 `a97da476136bcc1b07f53ada15c7d71cf1a14894506539d7e6cefa89a6e90cf5`, read from disassembly, not measured on a console): null pointers return `0x81790001`, and past validation every export returns `0x8179000D` until `sceMediaFwInitialize` runs. Six NID aliases resolved to aerolib names and are declared under those names. The rest keep parameterless placeholders. Past the gate every implemented export still throws; per-handle state is not implemented.
 
 ## change `+teOflV0v-M`
 

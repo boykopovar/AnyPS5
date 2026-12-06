@@ -1,0 +1,68 @@
+#include "prx/libSceMediaFrameworkInterface/libSceMediaFrameworkInterface.hpp"
+
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+
+namespace {
+
+void Require(bool value) {
+    if (!value) std::abort();
+}
+
+constexpr int invalidArgument = static_cast<int>(0x81790001u);
+constexpr int notInitialized = static_cast<int>(0x8179000Du);
+
+void RequireBackendThrow(const char* mediaFunction, const std::string& message) {
+    Require(message.find(mediaFunction) != std::string::npos);
+}
+
+} // namespace
+
+int main() {
+    Require(sceMediaFwInitialize(nullptr) == invalidArgument);
+
+    std::uint64_t sink[8] = {};
+    void* out = sink;
+    using Getter = decltype(&sceMediaFwGetVolume);
+    const std::array<Getter, 15> getters{
+        sceMediaFwGetAllVolume, sceMediaFwGetCapability, sceMediaFwGetCurrentTime, sceMediaFwGetDuration,
+        sceMediaFwGetLoop, sceMediaFwGetMediaListEntryInfo, sceMediaFwGetMuted, sceMediaFwGetNetworkState,
+        sceMediaFwGetShuffle, sceMediaFwGetVolume, sceMediaFwIsEnded, sceMediaFwIsPaused, sceMediaFwIsPlaying,
+        sceMediaFwIsSeeking, sceMediaFwIsStopped};
+    for (const Getter getter : getters)
+        Require(getter(0, nullptr) == invalidArgument);
+    Require(sceMediaFwAddSrc(nullptr, out, out) == invalidArgument);
+    Require(sceMediaFwAddSrc(out, out, nullptr) == invalidArgument);
+    Require(sceMediaFwSendMessageSynchronously(0, out, out, nullptr, out, out, out, out) == invalidArgument);
+    Require(sceMediaFwSendMessageSynchronously(0, out, out, out, out, out, nullptr, out) == invalidArgument);
+    Require(sceMediaFwSendMessageSynchronously(0, out, out, out, out, out, out, nullptr) == invalidArgument);
+    Require(sceMediaFwSendMessageAsynchronously(0, out, out, nullptr, out, out, out, out) == invalidArgument);
+    Require(sceMediaFwSendMessageAsynchronously(0, out, out, out, out, out, out, nullptr) == invalidArgument);
+    Require(sceMediaFwRegisterNotifyMessage(out, out, out, nullptr, out) == invalidArgument);
+    Require(sceMediaFwRegisterNotifyMessage(out, out, out, out, nullptr) == invalidArgument);
+
+    for (const Getter getter : getters)
+        Require(getter(0, out) == notInitialized);
+    Require(sceMediaFwLoad(0) == notInitialized);
+    Require(sceMediaFwRemoveSrc(0) == notInitialized);
+    Require(sceMediaFwAbortMessage(0) == notInitialized);
+    Require(sceMediaFwUnregisterNotifyMessage(0) == notInitialized);
+    Require(sceMediaFwAddSrc(out, out, out) == notInitialized);
+
+    std::uint64_t initParam = 0;
+    Require(sceMediaFwInitialize(&initParam) == 0);
+
+    try {
+        sceMediaFwGetVolume(0, out);
+    } catch (const std::runtime_error& error) {
+        RequireBackendThrow("sceMediaFwGetVolume", error.what());
+        Require(sceMediaFwFinalize() == 0);
+        Require(sceMediaFwGetVolume(0, out) == notInitialized);
+        return 0;
+    }
+    std::abort();
+}
