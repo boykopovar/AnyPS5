@@ -2592,7 +2592,6 @@ class ImportAuditTests(unittest.TestCase):
 
     def test_many_host_branches_only_fail_when_every_combination_must_be_read(self):
         blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(9))
-        many = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(15))
         source = self.work.source
         write_source(source, "libHosts",
                      "void Fail() { NotImplemented_nid_no_patch(__func__); }\n"
@@ -2605,13 +2604,36 @@ class ImportAuditTests(unittest.TestCase):
                                      for name in ("sceStub", "sceHosts", "sceLastHost", "sceNestedHosts"))
         self.assertEqual(set(stubs), {stub, last, nested})
         self.assertEqual(partial, {last, nested})
-        for every in (f"{many}    Fail();\n", f"#ifdef HOST_OUTER\n{many}#endif\n    Fail();\n"):
+        for every in (f"{blocks}    Fail();\n", f"#ifdef HOST_OUTER\n{blocks}#endif\n    Fail();\n"):
             with self.subTest(every=every):
                 write_source(source, "libHosts",
                              "void Fail() { NotImplemented_nid_no_patch(__func__); }\n"
                              f"int APS5_VABI sceEveryHost(int value) {{\n{every}    return value;\n}}\n")
-                with self.assertRaisesRegex(import_audit.AuditError, "more than 16384 preprocessor branch combinations"):
+                with self.assertRaisesRegex(import_audit.AuditError, "more than 256 preprocessor branch combinations"):
                     import_audit.source_stub_classes(source)
+
+    def test_repeated_host_conditions_take_one_branch_per_macro(self):
+        blocks = "".join("#ifdef _WIN32\n    a();\n#else\n    b();\n#endif\n"
+                         "#if defined(__APPLE__) || defined(_WIN32)\n    c();\n#endif\n" for _ in range(16))
+        variants = list(import_audit.branch_variants("{\n" + blocks + "}"))
+        self.assertEqual(len(variants), 3)
+        self.assertEqual(sorted(sorted(calls) for calls in import_audit.variant_calls("{\n" + blocks + "}")),
+                         [["a", "c"], ["b"], ["b", "c"]])
+
+    def test_host_branches_are_read_consistently_across_groups(self):
+        opaque = "#if VERSION > 2\n    value += 1;\n#endif\n" * 300
+        source = self.work.source
+        write_source(source, "libHosts",
+                     "void Fail() { NotImplemented_nid_no_patch(__func__); }\n"
+                     "int APS5_VABI sceEitherHost(int value) {\n#ifdef HOST_A\n    Fail();\n#endif\n"
+                     "#if !defined(HOST_A)\n    Fail();\n#endif\n    return value;\n}\n"
+                     f"int APS5_VABI sceOpaque(int value) {{\n{opaque}    Fail();\n    return value;\n}}\n"
+                     "int APS5_VABI sceOneHost(int value) {\n#ifdef HOST_A\n    Fail();\n#endif\n    return value;\n}\n")
+        stubs, partial = import_audit.source_stub_classes(source)
+        either, opaque_stub, one = (("libHosts.prx", nid_names.compute_nid(name))
+                                    for name in ("sceEitherHost", "sceOpaque", "sceOneHost"))
+        self.assertEqual(set(stubs), {either, opaque_stub, one})
+        self.assertEqual(partial, {one})
 
     def test_unrelated_helper_host_branches_do_not_abort_source_classification(self):
         blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(10))
@@ -2631,7 +2653,7 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(partial, {guarded})
 
     def test_relevant_helper_at_the_variant_limit_remains_a_stub(self):
-        blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(14))
+        blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(8))
         source = self.work.source
         write_source(source, "libHosts",
                      f"void Fail(int value) {{\n{blocks}    NotImplemented_nid_no_patch(__func__);\n}}\n"
@@ -2640,13 +2662,13 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(import_audit.source_stub_classes(source), ({stub: "sceStub"}, set()))
 
     def test_relevant_helper_host_branches_keep_the_variant_limit(self):
-        blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(15))
+        blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(9))
         source = self.work.source
         write_source(source, "libHosts",
                      f"void LastFail(int value) {{\n{blocks}    NotImplemented_nid_no_patch(__func__);\n}}\n"
                      "void FirstFail(int value) { LastFail(value); }\n"
                      "int APS5_VABI sceStub(int value) { FirstFail(value); return value; }\n")
-        with self.assertRaisesRegex(import_audit.AuditError, "more than 16384 preprocessor branch combinations"):
+        with self.assertRaisesRegex(import_audit.AuditError, "more than 256 preprocessor branch combinations"):
             import_audit.source_stub_classes(source)
 
     def test_partial_import_is_its_own_class(self):
