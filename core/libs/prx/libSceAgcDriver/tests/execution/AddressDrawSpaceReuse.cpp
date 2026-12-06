@@ -569,6 +569,7 @@ void MappedRead(Scene& scene) {
         const auto built = Builds();
         Require(scene.DrawnColor() == 130 && scene.DrawnColor() == 130, "address draw space reuse: the repeated draws through the pointer into the mapped allocation did not read it");
         const auto hits = AgcDriver::Graphics::ShaderResources::DrawSetWrites() - sets;
+        if (Rebasing() && Transitions()) Require(Builds() == built + 1, "address draw space reuse: with APS5_DRAW_TRANSITIONS two repeated draws after the rebased hit made " + std::to_string(Builds() - built) + " builds, expected one: the template whose own descriptor sets point at the replaced address table is dropped after its first rebuild, and the next draw builds it again");
         if (Rebasing() && !Transitions()) Require(Builds() == built && hits <= plainHits, "address draw space reuse: two repeated draws rebased onto the new address space wrote " + std::to_string(hits) + " draw descriptor sets and " + std::to_string(Builds() - built) + " builds, expected no build and no more than the " + std::to_string(plainHits) + " sets of two repeated draws before the mapping");
     }
     scene.Point(scene.constants.Address());
