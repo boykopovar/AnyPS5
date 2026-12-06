@@ -79,6 +79,16 @@ void StorageTexture::imageBarrier(VkCommandBuffer commands, VkPipelineStageFlags
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, source, destination, flags, memoryCount, memoryBarriers, bufferCount, bufferBarriers, static_cast<std::uint32_t>(extraMipImages.size() + 1u), barriers.data());
 }
 
+void StorageTexture::selectCopyRegions(VkImage target, std::span<const VkBufferImageCopy> regions, std::vector<VkBufferImageCopy>& selected) const {
+    selected.clear();
+    for (const auto& region : regions) {
+        const auto level = region.imageSubresource.mipLevel;
+        if (Image(level) != target) continue;
+        selected.push_back(region);
+        selected.back().imageSubresource.mipLevel = ImageMipLevel(level);
+    }
+}
+
 void StorageTexture::copyBufferToImage(VkCommandBuffer commands, VkBuffer source, VkImage destination, VkImageLayout layout, std::uint32_t count, const VkBufferImageCopy* regions) const {
     Require(destination == image, "storage upload names another image");
     if (extraMipImages.empty()) {
@@ -88,14 +98,8 @@ void StorageTexture::copyBufferToImage(VkCommandBuffer commands, VkBuffer source
     std::vector<VkBufferImageCopy> selected;
     selected.reserve(count);
     for (std::uint32_t physical = 0; physical <= extraMipImages.size(); ++physical) {
-        selected.clear();
         const auto handle = physical == 0u ? image : extraMipImages[physical - 1u]->image;
-        for (std::uint32_t index = 0; index < count; ++index) {
-            const auto level = regions[index].imageSubresource.mipLevel;
-            if (Image(level) != handle) continue;
-            selected.push_back(regions[index]);
-            selected.back().imageSubresource.mipLevel = ImageMipLevel(level);
-        }
+        selectCopyRegions(handle, {regions, count}, selected);
         if (!selected.empty()) context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, source, handle, layout, static_cast<std::uint32_t>(selected.size()), selected.data());
     }
 }
@@ -109,14 +113,8 @@ void StorageTexture::copyImageToBuffer(VkCommandBuffer commands, VkImage source,
     std::vector<VkBufferImageCopy> selected;
     selected.reserve(count);
     for (std::uint32_t physical = 0; physical <= extraMipImages.size(); ++physical) {
-        selected.clear();
         const auto handle = physical == 0u ? image : extraMipImages[physical - 1u]->image;
-        for (std::uint32_t index = 0; index < count; ++index) {
-            const auto level = regions[index].imageSubresource.mipLevel;
-            if (Image(level) != handle) continue;
-            selected.push_back(regions[index]);
-            selected.back().imageSubresource.mipLevel = ImageMipLevel(level);
-        }
+        selectCopyRegions(handle, {regions, count}, selected);
         if (!selected.empty()) context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, handle, layout, destination, static_cast<std::uint32_t>(selected.size()), selected.data());
     }
 }
