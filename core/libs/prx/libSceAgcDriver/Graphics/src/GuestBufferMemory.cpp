@@ -6279,10 +6279,15 @@ const GuestBufferMemory::Region* GuestBufferMemory::owner(std::uint64_t address,
         const auto found = std::upper_bound(list.begin(), list.end(), address, [](std::uint64_t value, const Region& region) { return value < region.begin; });
         if (found == list.begin()) return nullptr;
         if (overlapping) {
+            const Region* fallback = nullptr;
             for (auto it = found; it != list.begin();) {
                 --it;
-                if (end <= it->end) return &*it;
+                if (end <= it->end) {
+                    if (it->overlay) return &*it;
+                    if (fallback == nullptr) fallback = &*it;
+                }
             }
+            if (fallback != nullptr) return fallback;
         }
         return &*std::prev(found);
     };
@@ -7155,14 +7160,23 @@ void GuestBufferMemory::resolveOverlays() {
         first = last;
     }
     if (dissolve) {
-        for (const auto member : members) {
-            if (regions[member].partialOverlay) {
-                regions[member].overlay = false;
-                regions[member].partialOverlay = false;
-            } else {
-                drop[member] = true;
+        // Dissolve before mutating `regions` so an allocation failure in dissolveSpace leaves both
+        // `space` and the partialOverlay markers intact. Compaction below does not allocate.
+        dissolveSpace(false);
+        Spaces().dissolvedOverlap.fetch_add(1, std::memory_order_relaxed);
+        std::size_t kept = 0;
+        for (std::size_t index = 0; index < regions.size(); ++index) {
+            if (regions[index].partialOverlay) {
+                regions[index].overlay = false;
+                regions[index].partialOverlay = false;
+            } else if (regions[index].overlay) {
+                continue;
             }
+            if (kept != index) regions[kept] = std::move(regions[index]);
+            ++kept;
         }
+        regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(kept), regions.end());
+        return;
     }
     std::size_t kept = 0;
     for (std::size_t index = 0; index < regions.size(); ++index) {
@@ -7171,10 +7185,6 @@ void GuestBufferMemory::resolveOverlays() {
         ++kept;
     }
     regions.erase(regions.begin() + static_cast<std::ptrdiff_t>(kept), regions.end());
-    if (dissolve) {
-        Spaces().dissolvedOverlap.fetch_add(1, std::memory_order_relaxed);
-        dissolveSpace(false);
-    }
 }
 
 void GuestBufferMemory::UploadPrepare(bool addressable) {
@@ -7804,6 +7814,10 @@ bool carriedShadowsEnabled() {
 
 std::atomic<std::uint64_t> carriedShadowCopies{0};
 
+struct CarriedShadow;
+using CarriedMap = std::map<std::pair<std::uint64_t, std::uint64_t>, CarriedShadow>;
+using CarriedRecency = std::list<CarriedMap::iterator>;
+
 struct CarriedShadow {
     std::shared_ptr<Buffer> buffer;
     VkDevice device = VK_NULL_HANDLE;
@@ -7811,15 +7825,15 @@ struct CarriedShadow {
     std::uint64_t importSerial = 0;
     std::uint64_t note = 0;
     std::uint64_t generation = 0;
-    std::list<std::pair<std::uint64_t, std::uint64_t>>::iterator recent;
+    CarriedRecency::iterator recent{};
 };
 
 struct CarriedShadows {
     static constexpr std::size_t MaxEntries = 1024;
     static constexpr std::uint64_t MaxBytes = std::uint64_t{512} << 20u;
     AgcDriver::Mutex mutex;
-    std::map<std::pair<std::uint64_t, std::uint64_t>, CarriedShadow> entries;
-    std::list<std::pair<std::uint64_t, std::uint64_t>> recency;
+    CarriedMap entries;
+    CarriedRecency recency;
     std::uint64_t bytes = 0;
 };
 
@@ -8205,16 +8219,16 @@ void GuestBufferMemory::NoteCarriedShadows(const Recorder& recorder) const {
             shadows.recency.splice(shadows.recency.end(), shadows.recency, recent);
             entry->second = {region.buffer, context.device, recorder.Id(), serial, note, generation, recent};
         } else {
-            std::list<std::pair<std::uint64_t, std::uint64_t>> node;
-            node.push_back(key);
-            shadows.entries.try_emplace(key, CarriedShadow{region.buffer, context.device, recorder.Id(), serial, note, generation, node.begin()});
+            CarriedRecency node;
+            node.emplace_back();
+            const auto [inserted, added] = shadows.entries.try_emplace(key, CarriedShadow{region.buffer, context.device, recorder.Id(), serial, note, generation, node.begin()});
+            node.front() = inserted;
             shadows.recency.splice(shadows.recency.end(), node);
             shadows.bytes += bytes;
         }
         while (!shadows.recency.empty() && (shadows.entries.size() > CarriedShadows::MaxEntries || shadows.bytes > CarriedShadows::MaxBytes)) {
-            const auto oldest = shadows.entries.find(shadows.recency.front());
+            const auto oldest = shadows.recency.front();
             shadows.recency.pop_front();
-            if (oldest == shadows.entries.end()) continue;
             shadows.bytes -= oldest->first.second - oldest->first.first;
             shadows.entries.erase(oldest);
         }
@@ -8596,7 +8610,11 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
     } else if (regionsOverlap) {
         std::vector<ShaderRecompiler::BdaAbi::Range> live;
         std::vector<ShaderRecompiler::BdaAbi::Range> copies;
-        for (const auto& region : regions) (region.direct != nullptr || region.mirror != nullptr ? live : copies).push_back(addressRange(region));
+        std::vector<ShaderRecompiler::BdaAbi::Range> overlays;
+        for (const auto& region : regions) {
+            if (region.overlay) overlays.push_back(addressRange(region));
+            else (region.direct != nullptr || region.mirror != nullptr ? live : copies).push_back(addressRange(region));
+        }
         std::vector<ShaderRecompiler::BdaAbi::Range> liveParts;
         AppendDisjoint(live, liveParts);
         std::vector<ShaderRecompiler::BdaAbi::Range> copyParts;
@@ -8604,6 +8622,15 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
         std::vector<ShaderRecompiler::BdaAbi::Range> uncovered;
         AppendUncovered(copyParts, liveParts, uncovered);
         result = MergeByBegin(liveParts, uncovered);
+        if (!overlays.empty()) {
+            std::sort(overlays.begin(), overlays.end(), [](const auto& left, const auto& right) { return left.begin < right.begin; });
+            std::vector<ShaderRecompiler::BdaAbi::Range> overlayParts;
+            AppendDisjoint(overlays, overlayParts);
+            std::vector<ShaderRecompiler::BdaAbi::Range> cut;
+            cut.reserve(result.size() + overlayParts.size());
+            AppendUncovered(result, overlayParts, cut);
+            result = MergeByBegin(cut, overlayParts);
+        }
     } else {
         result.reserve(regions.size());
         for (const auto& region : regions) result.push_back(addressRange(region));
