@@ -2261,6 +2261,35 @@ void TestResampleOpus(std::uint32_t context) {
     for (const std::uint32_t instance : {plain, unity, faster, slower, hades, switched, resumed}) Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestResampledRefusedDrainKeepsFrames(std::uint32_t context) {
+    const std::uint32_t reference = CreateOpus(context);
+    const auto expected = Stream(context, reference, OPUS_STEREO, sizeof(OPUS_STEREO), 2, 512, 0.5f);
+    const std::uint32_t instance = CreateOpus(context);
+    std::vector<std::int16_t> pcm(512 * 2);
+    const std::size_t pcmBytes = pcm.size() * sizeof(std::int16_t);
+    std::vector<std::uint8_t> batch(4096);
+    AjmBatchInfo info{};
+    std::int64_t setResult[2] = {-1, -1};
+    DecodeSideband first{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, instance, 0.5f, 1, setResult) == 0);
+    Require(sceAjmBatchJobDecode(&info, instance, OPUS_STEREO, sizeof(OPUS_STEREO), pcm.data(), pcmBytes, &first) == 0);
+    Submit(context, info);
+    Require(setResult[0] == 0 && first.result == 0 && first.outputWritten == 512 * 2 * 2);
+    std::vector<std::int16_t> produced(pcm.begin(), pcm.end());
+    const auto offset = static_cast<std::size_t>(first.inputConsumed);
+    DecodeSideband refused{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, instance, 0.5f, 1, setResult) == 0);
+    Require(sceAjmBatchJobDecode(&info, instance, OPUS_STEREO + offset, sizeof(OPUS_STEREO) - offset, reinterpret_cast<void*>(std::uintptr_t{0x10}), pcmBytes, &refused) == 0);
+    Require(BatchFailure(context, info) == "AJM job output buffer is unwritable");
+    const auto rest = Stream(context, instance, OPUS_STEREO + offset, sizeof(OPUS_STEREO) - offset, 2, 512, 0.5f);
+    produced.insert(produced.end(), rest.pcm.begin(), rest.pcm.end());
+    Require(produced == expected.pcm);
+    Require(sceAjmInstanceDestroy(context, reference) == 0);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestResampleMp3(std::uint32_t context) {
     std::uint32_t plain = 0;
     std::uint32_t faster = 0;
@@ -3767,6 +3796,7 @@ int main(int argc, char** argv) {
     TestM4aacNondelay(context, delayedAac);
     TestM4aacInitialize(context);
     TestResampleOpus(context);
+    TestResampledRefusedDrainKeepsFrames(context);
     TestResampleMp3(context);
     TestResampleParametersEx(context);
     TestBuildersWithoutBuffers(context);
