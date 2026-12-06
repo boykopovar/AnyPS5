@@ -1205,7 +1205,7 @@ int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int or
 #endif
     const int nativeError = errno;
     stream->SyncStatus();
-    if (result) errno = nativeError == EOVERFLOW ? 84 : nativeError;
+    if (result) errno = GuestErrnoFromHost_nid_no_patch(nativeError);
     else stream->SetLowSurrogate(0);
     return result;
 }
