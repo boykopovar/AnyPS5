@@ -24,6 +24,9 @@ BRANCHING = re.compile(r"\?|&&|\|\||\b(?:and|or)\b")
 EXIT = re.compile(r"\b(?:return|co_return|goto)\b")
 FLOW_TOKEN = re.compile(r"\w+|[()[\]{}]")
 PREPROCESSOR_LINE = re.compile(r"^[ \t]*#[ \t]*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b[^\n]*$", re.M)
+_CONDITION_TOKEN = re.compile(r"\s*(defined\b|\w+|&&|\|\||!|\(|\))")
+_IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+_DEFINITION_LINE = re.compile(r"^[ \t]*#[ \t]*(?:define|undef)\b", re.M)
 _STATEMENT_DELIM = re.compile(r"[()[\]{};]")
 _LAMBDA_BEFORE = re.compile(r"\b(?:co_await|co_yield|throw)$")
 _QUALIFIED_KEYWORDS = frozenset({
@@ -820,21 +823,130 @@ def function_exit(body):
     return False
 
 
+def _parse_condition(text):
+    tokens = []
+    position = 0
+    while position < len(text):
+        match = _CONDITION_TOKEN.match(text, position)
+        if match is None:
+            raise ValueError(text)
+        tokens.append(match.group(1))
+        position = match.end()
+    index = 0
+
+    def peek():
+        return tokens[index] if index < len(tokens) else None
+
+    def take(expected=None):
+        nonlocal index
+        token = peek()
+        if token is None or (expected is not None and token != expected):
+            raise ValueError(text)
+        index += 1
+        return token
+
+    def disjunction():
+        node = conjunction()
+        while peek() == "||":
+            take()
+            node = ("or", node, conjunction())
+        return node
+
+    def conjunction():
+        node = unary()
+        while peek() == "&&":
+            take()
+            node = ("and", node, unary())
+        return node
+
+    def unary():
+        if peek() == "!":
+            take()
+            return ("not", unary())
+        return primary()
+
+    def primary():
+        token = take()
+        if token == "(":
+            node = disjunction()
+            take(")")
+            return node
+        if token == "defined":
+            if peek() == "(":
+                take()
+                name = take()
+                take(")")
+            else:
+                name = take()
+            if not _IDENTIFIER.fullmatch(name):
+                raise ValueError(text)
+            return ("atom", "defined " + name)
+        if token.isdigit():
+            return ("const", int(token) != 0)
+        if _IDENTIFIER.fullmatch(token):
+            return ("atom", "value " + token)
+        raise ValueError(text)
+
+    node = disjunction()
+    if peek() is not None:
+        raise ValueError(text)
+    return node
+
+
+def _directive_condition(kind, text):
+    text = " ".join(text.split())
+    if kind == "else":
+        return ("const", True)
+    if kind in ("ifdef", "ifndef", "elifdef", "elifndef"):
+        atom = ("atom", "defined " + text) if _IDENTIFIER.fullmatch(text) else ("atom", "opaque " + kind + " " + text)
+        return ("not", atom) if kind.endswith("ndef") else atom
+    try:
+        return _parse_condition(text)
+    except ValueError:
+        return ("atom", "opaque " + text)
+
+
+def _evaluate_condition(node, assignment):
+    kind = node[0]
+    if kind == "const":
+        return node[1]
+    if kind == "atom":
+        return assignment.get(node[1], node[1])
+    if kind == "not":
+        value = _evaluate_condition(node[1], assignment)
+        return (not value) if isinstance(value, bool) else value
+    left = _evaluate_condition(node[1], assignment)
+    short = kind == "or"
+    if left is short:
+        return short
+    right = _evaluate_condition(node[2], assignment)
+    if right is short:
+        return short
+    if isinstance(left, bool):
+        return right
+    return left
+
+
 def branch_variants(body):
     if "#" not in body:
         return iter((body,))
     root = []
     lists, groups = [root], []
     position = 0
+    independent = _DEFINITION_LINE.search(body) is not None or "__LINE__" in body or "__COUNTER__" in body
     for directive in PREPROCESSOR_LINE.finditer(body):
         lists[-1].append(body[position:directive.start()])
         position = directive.end()
         kind = directive.group(1)
+        if independent and kind not in ("else", "endif"):
+            condition = ("atom", f"independent {directive.start()}")
+        else:
+            condition = _directive_condition(kind, body[directive.end(1):directive.end()])
         if kind in ("if", "ifdef", "ifndef"):
-            group = {"alternatives": [[]], "default": False}
+            group = {"arms": [(condition, [])], "default": False}
             lists[-1].append(group)
             groups.append(group)
-            lists.append(group["alternatives"][-1])
+            lists.append(group["arms"][-1][1])
             continue
         if not groups:
             raise AuditError(f"#{kind} without a matching #if")
@@ -842,45 +954,51 @@ def branch_variants(body):
         lists.pop()
         if kind == "endif":
             if not group["default"]:
-                group["alternatives"].append([])
+                group["arms"].append((("const", True), []))
             groups.pop()
             continue
         group["default"] = group["default"] or kind == "else"
-        group["alternatives"].append([])
-        lists.append(group["alternatives"][-1])
+        group["arms"].append((condition, []))
+        lists.append(group["arms"][-1][1])
     if groups:
         raise AuditError("#if without a matching #endif")
     root.append(body[position:])
 
-    def choices(item):
-        if isinstance(item, str):
-            return iter((item,))
-        return (choice for alternative in item["alternatives"] for choice in expand(alternative))
-
-    def expand(items):
-        iterators = [choices(item) for item in items]
-        values = [next(iterator) for iterator in iterators]
-        while True:
-            yield "".join(values)
-            index = len(items) - 1
-            while index >= 0:
-                try:
-                    values[index] = next(iterators[index])
-                    break
-                except StopIteration:
-                    iterators[index] = choices(items[index])
-                    values[index] = next(iterators[index])
-                    index -= 1
-            if index < 0:
+    def select(arms, assignment):
+        for condition, items in arms:
+            value = _evaluate_condition(condition, assignment)
+            if value is True:
+                yield items, assignment
+                return
+            if value is not False:
+                taken = _evaluate_condition(condition, {**assignment, value: True}) is not False
+                for choice in ((True, False) if taken else (False, True)):
+                    yield from select(arms, {**assignment, value: choice})
                 return
 
-    def limited(variants):
-        for count, variant in enumerate(variants, 1):
-            if count > BRANCH_VARIANT_LIMIT:
-                raise AuditError(f"more than {BRANCH_VARIANT_LIMIT} preprocessor branch combinations in one function")
-            yield variant
+    def expand(items, assignment, index=0):
+        start = index
+        while index < len(items) and isinstance(items[index], str):
+            index += 1
+        prefix = "".join(items[start:index])
+        if index == len(items):
+            yield prefix, assignment
+            return
+        for arm, chosen in select(items[index]["arms"], assignment):
+            for text, inner in expand(arm, chosen):
+                for tail, state in expand(items, inner, index + 1):
+                    yield prefix + text + tail, state
 
-    return limited(expand(root))
+    def limited(variants):
+        try:
+            for count, variant in enumerate(variants, 1):
+                if count > BRANCH_VARIANT_LIMIT:
+                    raise AuditError(f"more than {BRANCH_VARIANT_LIMIT} preprocessor branch combinations in one function")
+                yield variant
+        except RecursionError as error:
+            raise AuditError("too many nested or sequential preprocessor groups in one function") from error
+
+    return limited(text for text, _ in expand(root, {}))
 
 
 def variant_calls(body):
