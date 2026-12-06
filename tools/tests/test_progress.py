@@ -523,14 +523,16 @@ class ProgressTests(unittest.TestCase):
             "auto APS5_VABI sceTrailingDone(int value) noexcept -> int { return value; }\n"
             "static auto APS5_VABI Forwarded(int) -> int;\n"
             "auto APS5_VABI Forwarded(int value) -> int { return value + 1; }\n"
-            "auto APS5_VABI sceTrailingTry() -> int try { return Forwarded(1); } catch (...) { return 0; }\n")
+            "auto APS5_VABI sceTrailingTry() -> int try { return Forwarded(1); } catch (...) { return 0; }\n"
+            "auto APS5_VABI sceBracedStub() -> decltype(int{}) { return NotImplemented_nid_no_patch(__func__); }\n"
+            "auto APS5_VABI sceBracedDone(int value) -> decltype(int{} + 1) { return value; }\n")
         with tempfile.TemporaryDirectory() as directory:
             library = Path(directory) / "libSceExample"
             library.mkdir()
             (library / "Export.cpp").write_text(source, encoding="utf-8")
             group = progress.scan_library(library)
-        self.assertEqual(group["done_names"], ["sceTrailingDone", "sceTrailingTry"])
-        self.assertEqual(group["todo_names"], ["sceTrailingStub"])
+        self.assertEqual(group["done_names"], ["sceBracedDone", "sceTrailingDone", "sceTrailingTry"])
+        self.assertEqual(group["todo_names"], ["sceBracedStub", "sceTrailingStub"])
 
     def test_stub_marker_inside_raw_literals_does_not_mark_implementation_as_stub(self):
         for prefix in ("", "u8", "u", "U", "L"):
