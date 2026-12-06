@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -14,6 +15,11 @@ constexpr int StaticData = 2;
 
 static_assert(std::numeric_limits<std::int32_t>::max() <= std::numeric_limits<std::size_t>::max() / sizeof(std::uint64_t));
 
+bool Writable(void* pointer, std::size_t bytes) {
+    const GuestArena::HostWrite write(pointer, bytes);
+    return write.Open() && GuestWritable_nid_no_patch(pointer, bytes);
+}
+
 bool Validate_nid_no_patch(LibreSsl3Bignum* number, LibreSsl3Bignum& guestNumber, std::size_t& dataBytes, const char* caller) {
     if (!number) {
         guestNumber = {};
@@ -23,12 +29,12 @@ bool Validate_nid_no_patch(LibreSsl3Bignum* number, LibreSsl3Bignum& guestNumber
     if (!GuestCopyIn_nid_no_patch(&guestNumber, number, sizeof(guestNumber))) GuestFault_nid_no_patch(caller);
     if (guestNumber.data && !(guestNumber.flags & StaticData) && guestNumber.capacity < 0)
         throw std::invalid_argument("LibreSSL3 BIGNUM has a negative limb capacity");
-    if (!GuestWritable_nid_no_patch(number, sizeof(guestNumber))) GuestFault_nid_no_patch(caller);
+    if (!Writable(number, sizeof(guestNumber))) GuestFault_nid_no_patch(caller);
     dataBytes = 0;
     if (guestNumber.data && !(guestNumber.flags & StaticData)) {
         const auto count = static_cast<std::size_t>(guestNumber.capacity);
         dataBytes = count * sizeof(*guestNumber.data);
-        if (dataBytes != 0 && !GuestWritable_nid_no_patch(guestNumber.data, dataBytes)) GuestFault_nid_no_patch(caller);
+        if (dataBytes != 0 && !Writable(guestNumber.data, dataBytes)) GuestFault_nid_no_patch(caller);
     }
     return true;
 }
@@ -82,7 +88,7 @@ int APS5_VABI RSA_set0_key_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* n, Li
     if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
     if ((!guestRsa.n && !n) || (!guestRsa.e && !e)) return 0;
     if (!n && !e && !d) return 1;
-    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
+    if (!Writable(rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
     ValidateReplacement_nid_no_patch(guestRsa.n, n, __func__);
     ValidateReplacement_nid_no_patch(guestRsa.e, e, __func__);
     ValidateReplacement_nid_no_patch(guestRsa.d, d, __func__);
@@ -99,7 +105,7 @@ int APS5_VABI RSA_set0_factors_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum* p
     if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
     if ((!guestRsa.p && !p) || (!guestRsa.q && !q)) return 0;
     if (!p && !q) return 1;
-    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
+    if (!Writable(rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
     ValidateReplacement_nid_no_patch(guestRsa.p, p, __func__);
     ValidateReplacement_nid_no_patch(guestRsa.q, q, __func__);
     Replace_nid_no_patch(guestRsa.p, p);
@@ -114,7 +120,7 @@ int APS5_VABI RSA_set0_crt_params_nid_postfix(LibreSsl3Rsa* rsa, LibreSsl3Bignum
     if (!GuestCopyIn_nid_no_patch(&guestRsa, rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
     if ((!guestRsa.dmp1 && !dmp1) || (!guestRsa.dmq1 && !dmq1) || (!guestRsa.iqmp && !iqmp)) return 0;
     if (!dmp1 && !dmq1 && !iqmp) return 1;
-    if (!GuestWritable_nid_no_patch(rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
+    if (!Writable(rsa, sizeof(guestRsa))) GuestFault_nid_no_patch(__func__);
     ValidateReplacement_nid_no_patch(guestRsa.dmp1, dmp1, __func__);
     ValidateReplacement_nid_no_patch(guestRsa.dmq1, dmq1, __func__);
     ValidateReplacement_nid_no_patch(guestRsa.iqmp, iqmp, __func__);
