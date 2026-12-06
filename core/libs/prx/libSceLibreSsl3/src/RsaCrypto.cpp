@@ -637,6 +637,10 @@ const LibreSsl3Bignum& RequireComponent(const void* component, const char* funct
     return value;
 }
 
+void RequireReadableRsa(const LibreSsl3Rsa* rsa, const char* function) {
+    if (!GuestReadable_nid_no_patch(rsa, sizeof(*rsa))) GuestFault_nid_no_patch(function);
+}
+
 int BitCount(const LibreSsl3Bignum& value) {
     if (value.top == 0) return 0;
     return (value.top - 1) * 64 + static_cast<int>(std::bit_width(value.data[value.top - 1]));
@@ -943,6 +947,7 @@ bool PublicPower(const LibreSsl3Rsa& rsa, const Number& value, Number& result, c
 bool PublicComponents(const LibreSsl3Rsa* rsa, const char* function, const LibreSsl3Bignum*& modulus,
     const LibreSsl3Bignum*& exponent) {
     if (!rsa) Reject(std::string(function) + ": null key");
+    RequireReadableRsa(rsa, function);
     modulus = &RequireComponent(rsa->n, function, "modulus");
     if (BitCount(*modulus) > MaximumModulusBits) {
         QueueError(ReasonModulusTooLarge);
@@ -967,6 +972,7 @@ bool WriteOutput(unsigned char* to, int size, const Number& result, const char* 
 
 int ModulusByteCount(const LibreSsl3Rsa* rsa, const char* function) {
     if (!rsa) Reject(std::string(function) + ": null key");
+    RequireReadableRsa(rsa, function);
     return ByteCount(RequireComponent(rsa->n, function, "modulus"));
 }
 
@@ -1123,6 +1129,7 @@ bool EncodeDigestInfo(int type, const unsigned char* message, unsigned int messa
 
 void CheckSignatureMethod(const LibreSsl3Rsa* rsa, const char* function) {
     if (!rsa) Reject(std::string(function) + ": a null key");
+    RequireReadableRsa(rsa, function);
     if (rsa->flags & LibreSsl3RsaFlagSignVerify)
         NotImplemented_nid_no_patch((std::string(function) + ": a key flagged for method signatures").c_str());
 }
@@ -1133,7 +1140,7 @@ LibreSslRsa* ParentRsa(const LibreSsl3Rsa* rsa, const char* function) {
     const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(&copy, rsa, sizeof(copy));
     errno = savedErrno;
-    if (!readable) throw std::invalid_argument(std::string(function) + ": unreadable rsa");
+    if (!readable) GuestFault_nid_no_patch(function);
     if (!copy.method) return nullptr;
     return reinterpret_cast<LibreSslRsa*>(const_cast<LibreSsl3Rsa*>(rsa));
 }
@@ -1148,11 +1155,13 @@ int RsaByteCount_nid_no_patch(const LibreSsl3Rsa* rsa) {
 
 int RsaBitCount_nid_no_patch(const LibreSsl3Rsa* rsa) {
     if (!rsa) Reject("RSA_bits: null key");
+    RequireReadableRsa(rsa, "RSA_bits");
     return BitCount(RequireComponent(rsa->n, "RSA_bits", "modulus"));
 }
 
 int RsaSecurityBits_nid_no_patch(const LibreSsl3Rsa* rsa) {
     if (!rsa) Reject("RSA_security_bits: null key");
+    RequireReadableRsa(rsa, "RSA_security_bits");
     const int bits = BitCount(RequireComponent(rsa->n, "RSA_security_bits", "modulus"));
     if (bits >= 15360) return 256;
     if (bits >= 7680) return 192;

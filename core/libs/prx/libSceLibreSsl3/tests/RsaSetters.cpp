@@ -393,6 +393,13 @@ void GuestPointers() {
         rsa.n = &unreadableLimbs;
         Rejects([&] { RSA_public_encrypt_nid_disambig1_nid_postfix(1, input, output, &rsa, 3); });
     }
+
+    {
+        unsigned char input[1]{};
+        unsigned char output[16]{};
+        Rejects([&] { RSA_public_encrypt_nid_disambig1_nid_postfix(1, input, output, badRsa, 3); });
+        Rejects([&] { RSA_size_nid_disambig1_nid_postfix(badRsa); });
+    }
 }
 
 }
