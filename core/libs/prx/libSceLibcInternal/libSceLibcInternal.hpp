@@ -28,3 +28,4 @@
 #include "prx/libSceLibcInternal/include/TimeGetFields.hpp"
 #include "prx/libSceLibcInternal/include/DinkumThreadErrors.hpp"
 #include "prx/libSceLibcInternal/include/MutexObject.hpp"
+#include "prx/libSceLibcInternal/include/Forwards.hpp"
