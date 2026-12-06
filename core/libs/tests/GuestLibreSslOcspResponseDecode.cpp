@@ -9,9 +9,17 @@
 #include <initializer_list>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <unordered_map>
 #include <vector>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 using Decode = LibreSslOcspResponse* (APS5_VABI*)(LibreSslOcspResponse**, const unsigned char**, std::int64_t);
 static_assert(std::is_same_v<decltype(&d2i_OCSP_RESPONSE_nid_postfix), Decode>);
@@ -28,6 +36,55 @@ template<typename TAction> void RequireThrows(TAction action, std::source_locati
     try { action(); } catch (const std::invalid_argument&) { return; }
     Require(false, location);
 }
+
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted, location);
+}
+
+class GuestPage {
+public:
+    GuestPage() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        size = info.dwPageSize;
+        memory = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(memory != nullptr);
+#else
+        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(memory != MAP_FAILED);
+#endif
+    }
+    GuestPage(const GuestPage&) = delete;
+    GuestPage& operator=(const GuestPage&) = delete;
+    ~GuestPage() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, size);
+#endif
+    }
+    template<typename T> T* As() const { return static_cast<T*>(memory); }
+    void ReadOnly() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(memory, size, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(memory, size, PROT_READ) == 0);
+#endif
+    }
+
+private:
+    void* memory = nullptr;
+    std::size_t size = 0;
+};
 
 std::unordered_map<void*, std::size_t> live;
 int allocations = 0;
@@ -498,6 +555,52 @@ void TestAllocationFailures() {
     }
 }
 
+void TestGuestFaults() {
+    ERR_clear_error_nid_postfix();
+    auto* const unmappedInput = reinterpret_cast<const unsigned char**>(std::uintptr_t{0x10});
+    auto* const unmappedTarget = reinterpret_cast<LibreSslOcspResponse**>(std::uintptr_t{0x10});
+    RequireFault([&] { d2i_OCSP_RESPONSE_nid_postfix(nullptr, unmappedInput, sizeof(TryLater)); });
+    const unsigned char* input = TryLater;
+    RequireFault([&] { d2i_OCSP_RESPONSE_nid_postfix(unmappedTarget, &input, sizeof(TryLater)); });
+    Require(input == TryLater);
+
+    {
+        GuestPage page;
+        *page.As<const unsigned char*>() = TryLater;
+        page.ReadOnly();
+        LibreSslOcspResponse* target = nullptr;
+        RequireFault([&] { d2i_OCSP_RESPONSE_nid_postfix(&target, page.As<const unsigned char*>(), sizeof(TryLater)); });
+        Require(*page.As<const unsigned char*>() == TryLater);
+        OCSP_RESPONSE_free_nid_postfix(target);
+    }
+    {
+        GuestPage page;
+        *page.As<LibreSslOcspResponse*>() = nullptr;
+        page.ReadOnly();
+        input = TryLater;
+        RequireFault([&] { d2i_OCSP_RESPONSE_nid_postfix(page.As<LibreSslOcspResponse*>(), &input, sizeof(TryLater)); });
+        Require(input == TryLater);
+        Require(d2i_OCSP_RESPONSE_nid_postfix(page.As<LibreSslOcspResponse*>(), &input, 0) == nullptr && input == TryLater);
+        Require(!*page.As<LibreSslOcspResponse*>());
+    }
+    {
+        input = TryLater;
+        auto* const existing = d2i_OCSP_RESPONSE_nid_postfix(nullptr, &input, sizeof(TryLater));
+        Require(existing != nullptr);
+        GuestPage page;
+        *page.As<LibreSslOcspResponse*>() = existing;
+        page.ReadOnly();
+        input = TryLater;
+        Require(d2i_OCSP_RESPONSE_nid_postfix(page.As<LibreSslOcspResponse*>(), &input, sizeof(TryLater)) == existing);
+        Require(input == TryLater + sizeof(TryLater) && *page.As<LibreSslOcspResponse*>() == existing);
+        input = Successful;
+        RequireFault([&] { d2i_OCSP_RESPONSE_nid_postfix(page.As<LibreSslOcspResponse*>(), &input, 5); });
+        Require(input == Successful);
+    }
+    ERR_clear_error_nid_postfix();
+    Require(live.empty());
+}
+
 }
 
 int main() {
@@ -510,5 +613,6 @@ int main() {
     TestMalformed();
     TestArguments();
     TestAllocationFailures();
+    TestGuestFaults();
     std::puts("libSceLibreSsl d2i_OCSP_RESPONSE tests passed");
 }
