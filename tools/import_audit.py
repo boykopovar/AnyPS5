@@ -25,6 +25,7 @@ FLOW_TOKEN = re.compile(r"\w+|[()[\]{}]")
 PREPROCESSOR_LINE = re.compile(r"^[ \t]*#[ \t]*(ifdef|ifndef|if|elifdef|elifndef|elif|else|endif)\b[^\n]*$", re.M)
 _CONDITION_TOKEN = re.compile(r"\s*(defined\b|\w+|&&|\|\||!|\(|\))")
 _IDENTIFIER = re.compile(r"[A-Za-z_]\w*")
+_DEFINITION_LINE = re.compile(r"^[ \t]*#[ \t]*(?:define|undef)\b", re.M)
 _STATEMENT_DELIM = re.compile(r"[()[\]{};]")
 _LAMBDA_BEFORE = re.compile(r"\b(?:co_await|co_yield|throw)$")
 _QUALIFIED_KEYWORDS = frozenset({
@@ -931,11 +932,15 @@ def branch_variants(body):
     root = []
     lists, groups = [root], []
     position = 0
+    independent = _DEFINITION_LINE.search(body) is not None or "__LINE__" in body or "__COUNTER__" in body
     for directive in PREPROCESSOR_LINE.finditer(body):
         lists[-1].append(body[position:directive.start()])
         position = directive.end()
         kind = directive.group(1)
-        condition = _directive_condition(kind, body[directive.end(1):directive.end()])
+        if independent and kind not in ("else", "endif"):
+            condition = ("atom", f"independent {directive.start()}")
+        else:
+            condition = _directive_condition(kind, body[directive.end(1):directive.end()])
         if kind in ("if", "ifdef", "ifndef"):
             group = {"arms": [(condition, [])], "default": False}
             lists[-1].append(group)
@@ -965,29 +970,32 @@ def branch_variants(body):
                 yield items, assignment
                 return
             if value is not False:
-                for choice in (True, False):
+                taken = _evaluate_condition(condition, {**assignment, value: True}) is not False
+                for choice in ((True, False) if taken else (False, True)):
                     yield from select(arms, {**assignment, value: choice})
                 return
 
-    def expand(items, assignment):
-        if not items:
-            yield "", assignment
+    def expand(items, assignment, index=0):
+        start = index
+        while index < len(items) and isinstance(items[index], str):
+            index += 1
+        prefix = "".join(items[start:index])
+        if index == len(items):
+            yield prefix, assignment
             return
-        head, rest = items[0], items[1:]
-        if isinstance(head, str):
-            for text, state in expand(rest, assignment):
-                yield head + text, state
-            return
-        for arm, chosen in select(head["arms"], assignment):
+        for arm, chosen in select(items[index]["arms"], assignment):
             for text, inner in expand(arm, chosen):
-                for tail, state in expand(rest, inner):
-                    yield text + tail, state
+                for tail, state in expand(items, inner, index + 1):
+                    yield prefix + text + tail, state
 
     def limited(variants):
-        for count, variant in enumerate(variants, 1):
-            if count > BRANCH_VARIANT_LIMIT:
-                raise AuditError(f"more than {BRANCH_VARIANT_LIMIT} preprocessor branch combinations in one function")
-            yield variant
+        try:
+            for count, variant in enumerate(variants, 1):
+                if count > BRANCH_VARIANT_LIMIT:
+                    raise AuditError(f"more than {BRANCH_VARIANT_LIMIT} preprocessor branch combinations in one function")
+                yield variant
+        except RecursionError as error:
+            raise AuditError("too many nested or sequential preprocessor groups in one function") from error
 
     return limited(text for text, _ in expand(root, {}))
 

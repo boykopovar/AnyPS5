@@ -2635,6 +2635,30 @@ class ImportAuditTests(unittest.TestCase):
         self.assertEqual(set(stubs), {either, opaque_stub, one})
         self.assertEqual(partial, {one})
 
+    def test_negated_host_branches_are_read_first(self):
+        self.assertEqual([sorted(calls) for calls in import_audit.variant_calls("{\n#ifndef HOST_A\n    a();\n#endif\n}")],
+                         [["a"], []])
+        blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(9))
+        source = self.work.source
+        write_source(source, "libHosts",
+                     "void Fail() { NotImplemented_nid_no_patch(__func__); }\n"
+                     f"int APS5_VABI sceEarly(int value) {{\n#ifndef HOST_EARLY\n    return value;\n#endif\n{blocks}    Fail();\n    return value;\n}}\n"
+                     f"int APS5_VABI sceEarlyNot(int value) {{\n#if !defined(HOST_EARLY)\n    return value;\n#endif\n{blocks}    Fail();\n    return value;\n}}\n")
+        stubs, partial = import_audit.source_stub_classes(source)
+        early = {("libHosts.prx", nid_names.compute_nid(name)) for name in ("sceEarly", "sceEarlyNot")}
+        self.assertEqual(set(stubs), early)
+        self.assertEqual(partial, early)
+
+    def test_macro_definitions_in_a_body_keep_branches_independent(self):
+        body = "{\n#ifdef HOST_A\n#undef HOST_A\n#else\n    Fail();\n#endif\n#ifndef HOST_A\n    return 0;\n#endif\n    Fail();\n}"
+        self.assertEqual(len(list(import_audit.branch_variants(body))), 4)
+        self.assertIn([], [sorted(calls) for calls in import_audit.variant_calls(body)])
+
+    def test_many_repeated_host_groups_fail_closed(self):
+        body = "{\n" + "#ifdef _WIN32\n    a();\n#endif\n" * 2000 + "}"
+        with self.assertRaisesRegex(import_audit.AuditError, "too many nested or sequential preprocessor groups in one function"):
+            list(import_audit.branch_variants(body))
+
     def test_unrelated_helper_host_branches_do_not_abort_source_classification(self):
         blocks = "".join(f"#ifdef HOST_{index}\n    value += {index};\n#endif\n" for index in range(10))
         source = self.work.source
