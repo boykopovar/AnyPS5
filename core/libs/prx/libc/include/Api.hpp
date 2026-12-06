@@ -1417,6 +1417,9 @@ int APS5_VABI strncmp_nid_postfix(const char* s1, const char* s2, size_t n);
 size_t APS5_VABI strlen_nid_postfix(const char* s);
 void* APS5_VABI _ZNSt3__112basic_stringIcNS_11char_traitsIcEENS_9allocatorIcEEE5eraseEmm_nid_postfix(
     void* string, std::uint64_t position, std::uint64_t count);
+void APS5_VABI _ZNSt3__112basic_stringIwNS_11char_traitsIwEENS_9allocatorIwEEE9__grow_byEmmmmmm_nid_postfix(
+    void* self, std::size_t oldCapacity, std::size_t growth, std::size_t oldSize,
+    std::size_t prefix, std::size_t erased, std::size_t inserted);
 void* APS5_VABI _ZNSt3__19to_stringEf_nid_postfix(void* result, float value);
 void* APS5_VABI _ZNKSt3__115basic_stringbufIcNS_11char_traitsIcEENS_9allocatorIcEEE3strEv_nid_postfix(void* result, void* self);
 char* APS5_VABI strcpy_nid_postfix(char* dest, const char* src);
