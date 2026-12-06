@@ -324,8 +324,24 @@ void GuestPointers() {
         Rejects([&] { RSA_set0_key_nid_postfix(roRsa, first, second, nullptr); });
         Rejects([&] { RSA_set0_factors_nid_postfix(roRsa, first, second); });
         Rejects([&] { RSA_set0_crt_params_nid_postfix(roRsa, first, second, third); });
+        Require(RSA_set0_key_nid_postfix(roRsa, nullptr, nullptr, nullptr) == 1);
+        Require(RSA_set0_factors_nid_postfix(roRsa, nullptr, nullptr) == 1);
+        Require(RSA_set0_crt_params_nid_postfix(roRsa, nullptr, nullptr, nullptr) == 1);
         Require(frees == beforeFrees);
         BN_clear_free_nid_postfix(old);
+    }
+
+    {
+        ReadOnlyPage page;
+        const LibreSsl3Bignum replacement{nullptr, 0, 0, 0, 2};
+        auto* roReplacement = page.Set(replacement);
+        page.Protect();
+        LibreSsl3Rsa rsa{};
+        rsa.n = first;
+        rsa.e = second;
+        Require(RSA_set0_key_nid_postfix(&rsa, nullptr, nullptr, roReplacement) == 1);
+        Require(rsa.n == first && rsa.e == second && rsa.d == roReplacement);
+        Require(std::memcmp(roReplacement, &replacement, sizeof(replacement)) == 0);
     }
 
     {
