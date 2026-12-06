@@ -1847,6 +1847,10 @@ struct WriteTracker {
         leafFor(block).hintBlocks[block % LeafBlocks] = generation;
     }
 
+    void clearHint(std::uint64_t block) {
+        if (const auto& leaf = leaves[block / LeafBlocks]; leaf != nullptr) leaf->hintBlocks[block % LeafBlocks] = 0;
+    }
+
     std::uint64_t hintOf(std::uint64_t block) const {
         const auto& leaf = leaves[block / LeafBlocks];
         return leaf != nullptr ? leaf->hintBlocks[block % LeafBlocks] : 0;
@@ -2144,7 +2148,7 @@ void watchPrivateMapping(std::uintptr_t address, std::size_t bytes, std::uint64_
     ++tracker.generation;
     tracker.noteCpuStore(address, address + bytes, tracker.generation);
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(address + bytes - 1); ++block) {
-        if (const auto& leaf = tracker.leaves[block / WriteTracker::LeafBlocks]; leaf != nullptr) leaf->hintBlocks[block % WriteTracker::LeafBlocks] = 0;
+        tracker.clearHint(block);
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
     }
@@ -3074,6 +3078,7 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
     try {
         if (!walkWrites(tracker, first, stop, StampKind::Cpu, false, nullptr, true)) return false;
     } catch (const std::system_error&) {
+        for (auto block = tracker.blockOf(first); block <= tracker.blockOf(stop - 1); ++block) tracker.clearHint(block);
         return false;
     }
     if (!tracker.coverage.Restore(first, span)) return false;
