@@ -1,5 +1,6 @@
 #include <codegen/x86/RedZoneFramer.hpp>
 #include <codegen/x86/StubBodyBuilder.hpp>
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <iostream>
@@ -377,6 +378,33 @@ void framesLeavesWithoutPushes() {
     std::vector<std::uint8_t> exitBody{0x48, 0x8b, 0x44, 0x24, 0x00, 0x48, 0x8d, 0xa4, 0x24, 0x10, 0x00, 0x00, 0x00};
     append(exitBody, Ret);
     require(sites[1].OriginalBytes.size() == LoadBelowRsp.size() + Ret.size() && sites[1].Body == stubBody(exitBody), "the exit stub does not run the load moved by the shift, raise rsp and return");
+}
+
+void leavesSegmentRelativeAccessesInPlace() {
+    const std::vector<std::uint8_t> loadFsZero{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> loadGsZero{0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00};
+
+    std::vector<std::uint8_t> entryBody = loadFsZero;
+    append(entryBody, StoreBelowRsp);
+    append(entryBody, LoadBelowRsp);
+
+    std::vector<std::uint8_t> exitBody = StoreBelowRsp;
+    append(exitBody, loadGsZero);
+
+    std::vector<std::uint8_t> operandBody = StoreBelowRsp;
+    append(operandBody, loadFsZero);
+    append(operandBody, LoadAtRsp);
+    append(operandBody, loadGsZero);
+
+    const auto input = image({
+        framelessLeaf({}, entryBody, Ret),
+        framelessLeaf(FramelessPrologue, exitBody, Ret),
+        framelessLeaf(FramelessPrologue, operandBody, FramelessExit),
+    });
+    Codegen::RedZoneFrameReport report;
+    std::vector<Codegen::RedZoneDisplacement> displacements;
+    const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
+    require(report.Framed == 0 && sites.empty() && displacements.empty() && report.Skipped.size() >= 2, "segment-relative accesses were moved into a red-zone stub");
 }
 
 void skipsFragmentsThatPopWithoutPushing() {
@@ -1040,6 +1068,7 @@ int main() {
         widensShortProloguesAndExits();
         widensAShortFramePointerPrologue();
         framesLeavesWithoutPushes();
+        leavesSegmentRelativeAccessesInPlace();
         skipsFragmentsThatPopWithoutPushing();
         skipsWideningOverBranchTargets();
         skipsBranchesIntoTheInstructionsAfterAShortPrologue();
