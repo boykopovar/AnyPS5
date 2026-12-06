@@ -1,10 +1,12 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include FT_OUTLINE_H
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -23,6 +25,15 @@ FT_Pos HostCoordinate(std::int64_t value, const char* function) {
     return static_cast<FT_Pos>(value);
 }
 
+bool IsGuestWritable(void* address, std::size_t size) {
+    if (size == 0) return true;
+    const int saved = errno;
+    const GuestArena::HostWrite guard(address, size);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    errno = saved;
+    return ok;
+}
+
 struct NativeOutline {
     GuestOutline guest{};
     std::vector<FT_Vector> points;
@@ -35,7 +46,7 @@ struct NativeOutline {
         const std::size_t pointBytes = std::size_t{guest.n_points} * sizeof(GuestVector);
         const std::size_t tagBytes = guest.tags ? guest.n_points : 0;
         const std::size_t contourBytes = std::size_t{guest.n_contours} * sizeof(std::uint16_t);
-        if (!GuestWritable_nid_no_patch(guest.points, pointBytes) || !GuestReadable_nid_no_patch(guest.points, pointBytes) ||
+        if (!IsGuestWritable(guest.points, pointBytes) || !GuestReadable_nid_no_patch(guest.points, pointBytes) ||
             !GuestReadable_nid_no_patch(guest.tags, tagBytes) || !GuestReadable_nid_no_patch(guest.contours, contourBytes)) return false;
         std::vector<GuestVector> original(guest.n_points);
         tags.resize(tagBytes);

@@ -190,6 +190,8 @@ static void CheckSocketArgumentErrors() {
     }
     for (const int family : {2, 28}) {
         for (const int type : {0, 4, 99}) Require(Failed(sceNetSocket(nullptr, family, type, 6), 43));
+        for (const int type : {4, 5, 7, 99, -1}) Require(Failed(sceNetSocket(nullptr, family, type, 0), 41));
+        Require(Failed(sceNetSocket(nullptr, family, 0, 0), 43));
     }
 }
 
@@ -800,6 +802,34 @@ static void CheckNetMemory() {
     sceNetMemoryFree(cleared);
     sceNetMemoryFree(nullptr);
     Require(*sceNetErrnoLoc() == 33);
+}
+
+static void CheckReceiveWaitAll() {
+    constexpr int WaitAll = 0x40;
+    const int listener = sceNetSocket("waitall-listener", 2, 1, 6);
+    const int client = sceNetSocket("waitall-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    for (const bool from : {false, true}) {
+        auto sender = std::async(std::launch::async, [client] {
+            const bool first = sceNetSend(client, "abc", 3, 0) == 3;
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            return first && sceNetSend(client, "def", 3, 0) == 3;
+        });
+        char received[6]{};
+        const auto count = from ? sceNetRecvfrom(accepted, received, sizeof(received), WaitAll, nullptr, nullptr)
+                                : sceNetRecv(accepted, received, sizeof(received), WaitAll);
+        Require(sender.get() && count == 6 && std::memcmp(received, "abcdef", 6) == 0);
+    }
+    Require(sceNetSend(client, "xy", 2, 0) == 2 && sceNetShutdown(client, 1) == 0);
+    char partial[8]{};
+    Require(sceNetRecv(accepted, partial, sizeof(partial), WaitAll) == 2 && std::memcmp(partial, "xy", 2) == 0);
+    for (const int socket : {accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
 }
 
 static void CheckUnboundSocketName() {
@@ -2167,6 +2197,18 @@ static void CheckEtherPointerFaults() {
     Require(sceKernelReleaseDirectMemory(physical, page * 2) == 0);
 }
 
+static void CheckAcceptLengthFirst() {
+    std::array<std::uint8_t, 28> peer{};
+    Require(Failed(sceNetAccept(-1, peer.data(), nullptr), 14));
+    const int stream = sceNetSocket("accept-length", 2, 1, 6);
+    Require(stream >= 0);
+    Require(Failed(sceNetAccept(stream, peer.data(), nullptr), 14));
+    Require(Failed(sceNetAccept(stream, peer.data(), reinterpret_cast<std::uint32_t*>(0x10)), 14));
+    std::uint32_t size = peer.size();
+    Require(Failed(sceNetAccept(stream, peer.data(), &size), 22) && size == peer.size());
+    Require(sceNetSocketClose(stream) == 0);
+}
+
 static void CheckSystemTime() {
     *sceNetErrnoLoc() = 22;
     sceNetGetSystemTime(nullptr);
@@ -2191,6 +2233,51 @@ static void CheckSystemTime() {
     Require(*sceNetErrnoLoc() == 22 && errno == 71);
 }
 
+static void CheckSendErrors() {
+    constexpr int NoSignal = 0x20000;
+    char byte = 'x';
+    NetIovec vector{&byte, 1};
+    NetMsghdr message{nullptr, 0, &vector, 1, nullptr, 0, 0};
+    const int datagram = sceNetSocket("send-errors-datagram", 2, 2, 17);
+    Require(datagram >= 0);
+    Require(Failed(sceNetSend(datagram, &byte, 1, 0), 39));
+    Require(Failed(sceNetSendto(datagram, &byte, 1, 0, nullptr, 0), 39));
+    Require(Failed(sceNetSendmsg(datagram, &message, 0), 39));
+    Require(sceNetSocketClose(datagram) == 0);
+    const int listener = sceNetSocket("send-errors-listener", 2, 1, 6);
+    const int client = sceNetSocket("send-errors-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    Require(sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0 && sceNetSocketClose(accepted) == 0);
+    std::int64_t sent = 0;
+    for (int i = 0; i < 100 && sent >= 0; ++i) {
+        sent = sceNetSend(client, &byte, 1, NoSignal);
+        if (sent >= 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    Require(Failed(sent, 32));
+    Require(Failed(sceNetSendto(client, &byte, 1, NoSignal, nullptr, 0), 32));
+    Require(Failed(sceNetSendmsg(client, &message, NoSignal), 32));
+    const int reset = sceNetSocket("send-errors-reset", 2, 1, 6);
+    Require(reset >= 0 && sceNetConnect(reset, address.data(), size) == 0);
+    const int unread = sceNetAccept(listener, nullptr, nullptr);
+    Require(unread >= 0 && sceNetSend(reset, "unread", 6, NoSignal) == 6);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(sceNetSocketClose(unread) == 0);
+    sent = 0;
+    for (int i = 0; i < 100 && sent >= 0; ++i) {
+        sent = sceNetSend(reset, &byte, 1, NoSignal);
+        if (sent >= 0) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    }
+    Require(Failed(sent, 32));
+    Require(sceNetSocketClose(reset) == 0);
+    Require(sceNetSocketClose(client) == 0 && sceNetSocketClose(listener) == 0);
+}
+
 static void CheckUsleep() {
     Require(CaptureStdout([] { Require(sceNetUsleep(0) == 0); }).empty());
     const auto start = std::chrono::steady_clock::now();
@@ -2203,6 +2290,37 @@ static void CheckUsleep() {
         Require(Failed(sceNetUsleep(INT32_MIN), 22));
     });
     Require(printed == "[LIBNET] usleep -1\n[LIBNET] usleep -2147483648\n");
+}
+
+static void CheckEmptyDatagramReceive() {
+    const int receiver = sceNetSocket("empty-datagram", 2, 2, 17);
+    const int sender = sceNetSocket("empty-datagram-sender", 2, 2, 17);
+    Require(receiver >= 0 && sender >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(receiver, address.data(), address.size()) == 0);
+    Require(sceNetGetsockname(receiver, address.data(), &size) == 0 && size == address.size());
+    Require(sceNetRecv(receiver, nullptr, 0, 0x80) == 0);
+    auto answers = std::async(std::launch::async, [receiver] {
+        char byte = 'p';
+        std::array<std::uint8_t, 16> source{};
+        source.fill(0xaa);
+        std::uint32_t sourceSize = source.size();
+        NetIovec vector{&byte, 0};
+        NetMsghdr message{source.data(), static_cast<std::uint32_t>(source.size()), &vector, 1, nullptr, 0, -1};
+        return sceNetRecv(receiver, &byte, 0, 0) == 0 &&
+            sceNetRecvfrom(receiver, &byte, 0, 0, source.data(), &sourceSize) == 0 && sourceSize == 0 &&
+            sceNetRecvmsg(receiver, &message, 0) == 0 && message.name_length == 0 && message.flags == 0 &&
+            byte == 'p' && source[0] == 0xaa;
+    });
+    const bool answered = answers.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    for (int sent = 0; sent < 3 && answers.wait_for(std::chrono::milliseconds(200)) != std::future_status::ready; ++sent)
+        Require(sceNetSendto(sender, "x", 1, 0, address.data(), size) == 1);
+    Require(answered && answers.get());
+    Require(sceNetSendto(sender, "y", 1, 0, address.data(), size) == 1);
+    char received = 0;
+    Require(sceNetRecv(receiver, &received, 1, 0) == 1 && received == 'y');
+    Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
 }
 
 static void CheckEpollIdent() {
@@ -2229,6 +2347,39 @@ static void CheckEpollIdent() {
     Require(ready.data.u64 == 0x1122334455667788);
     Require(sceNetEpollDestroy(epoll) == 0);
     Require(sceNetSocketClose(sender) == 0 && sceNetSocketClose(receiver) == 0);
+}
+
+static void CheckConnectedStreamSendto() {
+    const int listener = sceNetSocket("ignored-listener", 2, 1, 6);
+    const int client = sceNetSocket("ignored-client", 2, 1, 6);
+    Require(listener >= 0 && client >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    std::uint32_t size = address.size();
+    Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0 && sceNetConnect(client, address.data(), size) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    std::array<std::uint8_t, 28> other{28, 28};
+    other[23] = 1;
+    const std::array<std::uint8_t, 16> elsewhere{16, 2, 0, 9, 10, 0, 0, 1};
+    Require(sceNetSendto(client, "ab", 2, 0, other.data(), other.size()) == 2);
+    Require(sceNetSendto(client, "cd", 2, 0, elsewhere.data(), elsewhere.size()) == 2);
+    char tail[] = "ef";
+    NetIovec vector{tail, 2};
+    NetMsghdr message{other.data(), static_cast<std::uint32_t>(other.size()), &vector, 1, nullptr, 0, 0};
+    Require(sceNetSendmsg(client, &message, 0) == 2);
+    Require(Failed(sceNetSendto(client, "x", 1, 0, other.data(), 1), 22));
+    Require(Failed(sceNetSendto(client, "x", 1, 0, other.data(), 256), 63));
+    Require(Failed(sceNetSendto(client, "x", 1, 0, reinterpret_cast<const void*>(0x10), 16), 14));
+    char received[7]{};
+    std::size_t total = 0;
+    while (total < 6) {
+        const auto count = sceNetRecv(accepted, received + total, 6 - total, 0);
+        Require(count > 0);
+        total += static_cast<std::size_t>(count);
+    }
+    Require(std::memcmp(received, "abcdef", 6) == 0);
+    for (const int socket : {accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
 }
 
 static void CheckEpollClosedStream() {
@@ -2321,6 +2472,48 @@ static void CheckRejectedAddressText(const char* text) {
     address.fill(0xa5);
     Require(sceNetInetPton(28, text, address.data()) == 0);
     Require(address[0] == 0xa5 && address[15] == 0xa5);
+}
+
+static void CheckStreamMulticast() {
+    for (const int family : {2, 28}) {
+        if (family == 28 && ipv6Unavailable) continue;
+        const std::uint32_t addressSize = family == 2 ? 16 : 28;
+        std::array<std::uint8_t, 28> multicast{};
+        multicast[0] = static_cast<std::uint8_t>(addressSize);
+        multicast[1] = static_cast<std::uint8_t>(family);
+        multicast[2] = 0x1f;
+        multicast[3] = 0x90;
+        if (family == 2) {
+            multicast[4] = 224;
+            multicast[7] = 1;
+        } else {
+            multicast[8] = 0xff;
+            multicast[9] = 0x02;
+            multicast[23] = 1;
+        }
+        const int unbound = sceNetSocket("stream-multicast", family, 1, 6);
+        Require(unbound >= 0);
+        const bool bindRefused = Failed(sceNetBind_nid_postfix(unbound, multicast.data(), addressSize), 47);
+        const bool connectRefused = Failed(sceNetConnect(unbound, multicast.data(), addressSize), 47);
+        std::array<std::uint8_t, 28> loopback{};
+        loopback[0] = static_cast<std::uint8_t>(addressSize);
+        loopback[1] = static_cast<std::uint8_t>(family);
+        if (family == 2) {
+            loopback[4] = 127;
+            loopback[7] = 1;
+        } else {
+            loopback[23] = 1;
+        }
+        const int listener = sceNetSocket("stream-multicast-listener", family, 1, 6);
+        Require(listener >= 0 && sceNetBind_nid_postfix(listener, loopback.data(), addressSize) == 0 && sceNetListen(listener, 4) == 0);
+        std::uint32_t size = loopback.size();
+        Require(sceNetGetsockname(listener, loopback.data(), &size) == 0);
+        const int client = sceNetSocket("stream-multicast-client", family, 1, 6);
+        Require(client >= 0 && sceNetConnect(client, loopback.data(), addressSize) == 0);
+        const bool connectedKeepsEisconn = Failed(sceNetConnect(client, multicast.data(), addressSize), 56);
+        for (const int descriptor : {client, listener, unbound}) Require(sceNetSocketClose(descriptor) == 0);
+        Require(bindRefused && connectRefused && connectedKeepsEisconn);
+    }
 }
 
 static void CheckLinkLocalAllNodesIpv6() {
@@ -2436,6 +2629,31 @@ static void CheckStreamAddressLengths() {
     for (const int descriptor : {second, accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
 }
 
+static void CheckAddressTooLong() {
+    for (const int family : {2, 28}) {
+        if (family == 28 && ipv6Unavailable) continue;
+        std::array<std::uint8_t, 256> address{};
+        address[0] = family == 2 ? 16 : 28;
+        address[1] = static_cast<std::uint8_t>(family);
+        if (family == 2) {
+            address[4] = 127;
+            address[7] = 1;
+        } else {
+            address[23] = 1;
+        }
+        const int stream = sceNetSocket("long-stream", family, 1, 6);
+        const int datagram = sceNetSocket("long-datagram", family, 2, 17);
+        Require(stream >= 0 && datagram >= 0);
+        Require(Failed(sceNetBind_nid_postfix(stream, address.data(), 256), 63));
+        Require(Failed(sceNetConnect(stream, address.data(), 256), 63));
+        Require(Failed(sceNetBind_nid_postfix(datagram, address.data(), UINT32_MAX), 63));
+        Require(Failed(sceNetConnect(datagram, address.data(), 256), 63));
+        Require(Failed(sceNetSendto(datagram, "x", 1, 0, address.data(), 256), 63));
+        Require(Failed(sceNetSendto(datagram, "x", 1, 0, reinterpret_cast<const void*>(0x10), 256), 63));
+        Require(sceNetSocketClose(stream) == 0 && sceNetSocketClose(datagram) == 0);
+    }
+}
+
 static void CheckKernelSocketOption() {
     const int kernel = socket_nid_postfix(2, 1, 0);
     Require(kernel >= 0);
@@ -2525,6 +2743,46 @@ static void CheckEpollKernelSocket() {
     Require(close_nid_postfix(receiver) == 0);
 }
 
+static void CheckSendtoPortZero() {
+    const char payload[] = "port zero";
+    const std::array<std::uint8_t, 16> loopbackZero{16, 2, 0, 0, 127, 0, 0, 1};
+    const std::array<std::uint8_t, 16> anyZero{16, 2, 0, 0, 0, 0, 0, 0};
+    const int unbound = sceNetSocket("port-zero-unbound", 2, 2, 17);
+    const int bound = sceNetSocket("port-zero-bound", 2, 2, 17);
+    Require(unbound >= 0 && bound >= 0);
+    Require(Failed(sceNetSendto(unbound, payload, sizeof(payload), 0, loopbackZero.data(), loopbackZero.size()), 49));
+    Require(Failed(sceNetSendto(unbound, reinterpret_cast<const void*>(0x10), 1, 0, loopbackZero.data(), loopbackZero.size()), 14));
+    std::array<std::uint8_t, 16> local{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(sceNetBind_nid_postfix(bound, local.data(), local.size()) == 0);
+    Require(sceNetSendto(bound, payload, sizeof(payload), 0, loopbackZero.data(), loopbackZero.size()) == sizeof(payload));
+    Require(Failed(sceNetSendto(bound, payload, sizeof(payload), 0, anyZero.data(), anyZero.size()), 49));
+    for (const int descriptor : {unbound, bound}) Require(sceNetSocketClose(descriptor) == 0);
+    if (ipv6Unavailable) return;
+    std::array<std::uint8_t, 28> v6Zero{};
+    v6Zero[0] = 28;
+    v6Zero[1] = 28;
+    v6Zero[23] = 1;
+    std::array<std::uint8_t, 28> unknownScope{};
+    unknownScope[0] = 28;
+    unknownScope[1] = 28;
+    unknownScope[8] = 0xfe;
+    unknownScope[9] = 0x80;
+    unknownScope[23] = 1;
+    const std::uint32_t scope = 0x7ffffff0;
+    std::memcpy(unknownScope.data() + 24, &scope, sizeof(scope));
+    const int sender = sceNetSocket("port-zero-v6", 28, 2, 17);
+    const int receiver = sceNetSocket("port-zero-v6-receiver", 28, 2, 17);
+    Require(sender >= 0 && receiver >= 0);
+    Require(Failed(sceNetSendto(sender, payload, sizeof(payload), 0, v6Zero.data(), v6Zero.size()), 49));
+    Require(Failed(sceNetSendto(sender, payload, sizeof(payload), 0, unknownScope.data(), unknownScope.size()), 6));
+    std::array<std::uint8_t, 28> peer = v6Zero;
+    Require(sceNetBind_nid_postfix(receiver, peer.data(), peer.size()) == 0);
+    std::uint32_t size = peer.size();
+    Require(sceNetGetsockname(receiver, peer.data(), &size) == 0 && sceNetConnect(sender, peer.data(), size) == 0);
+    Require(Failed(sceNetSendto(sender, payload, sizeof(payload), 0, v6Zero.data(), v6Zero.size()), 49));
+    for (const int descriptor : {sender, receiver}) Require(sceNetSocketClose(descriptor) == 0);
+}
+
 static void CheckBufferSizes() {
     const int socket = sceNetSocket("buffer-sizes", 2, 2, 17);
     Require(socket >= 0);
@@ -2540,6 +2798,47 @@ static void CheckBufferSizes() {
         Require(sceNetGetsockopt(socket, 0xffff, option, &value, &size) == 0 && size == sizeof(value) && value == requested);
     }
     Require(sceNetSocketClose(socket) == 0);
+}
+
+static void CheckReceiveAfterShutdown() {
+    for (const int how : {0, 2, -1}) {
+        const int listener = sceNetSocket("shut-listener", 2, 1, 6);
+        const int client = sceNetSocket("shut-client", 2, 1, 6);
+        const int sender = sceNetSocket("shut-sender", 2, 2, 17);
+        const int receiver = sceNetSocket("shut-receiver", 2, 2, 17);
+        Require(listener >= 0 && client >= 0 && sender >= 0 && receiver >= 0);
+        std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+        std::uint32_t size = address.size();
+        Require(sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 1) == 0);
+        Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+        Require(sceNetConnect(client, address.data(), size) == 0);
+        const int accepted = sceNetAccept(listener, nullptr, nullptr);
+        Require(accepted >= 0);
+        std::array<std::uint8_t, 16> peer{16, 2, 0, 0, 127, 0, 0, 1};
+        size = peer.size();
+        Require(sceNetBind_nid_postfix(sender, peer.data(), peer.size()) == 0 && sceNetGetsockname(sender, peer.data(), &size) == 0);
+        Require(sceNetConnect(receiver, peer.data(), size) == 0);
+        for (const int socket : {accepted, receiver}) {
+            char buffer[4]{};
+            if (how < 0) {
+                Require(sceNetSocketAbort(socket, 0) == 0);
+#ifdef _WIN32
+                Require(sceNetRecv(socket, buffer, sizeof(buffer), 0) < 0);
+#endif
+                continue;
+            }
+            Require(sceNetShutdown(socket, how) == 0);
+            std::array<std::uint8_t, 16> source{};
+            source.fill(0xaa);
+            std::uint32_t sourceSize = source.size();
+            NetIovec vector{buffer, sizeof(buffer)};
+            NetMsghdr message{source.data(), static_cast<std::uint32_t>(source.size()), &vector, 1, nullptr, 0, -1};
+            Require(sceNetRecv(socket, buffer, sizeof(buffer), 0) == 0);
+            Require(sceNetRecvfrom(socket, buffer, sizeof(buffer), 0, source.data(), &sourceSize) == 0 && sourceSize == 0);
+            Require(sceNetRecvmsg(socket, &message, 0) == 0 && message.name_length == 0 && message.flags == 0);
+        }
+        for (const int socket : {receiver, sender, accepted, client, listener}) Require(sceNetSocketClose(socket) == 0);
+    }
 }
 
 static void CheckOnesBroadcast() {
@@ -2696,6 +2995,59 @@ static void CheckIpv6SocketsAreIpv6Only() {
     Require(sceNetSocketClose(inet) == 0);
 }
 
+static void CheckConnectUnspecified() {
+    for (const int family : {2, 28}) {
+        if (family == 28 && ipv6Unavailable) continue;
+#ifdef __APPLE__
+        if (family == 2) continue;
+#endif
+        const std::uint32_t addressSize = family == 2 ? 16 : 28;
+        std::array<std::uint8_t, 28> loopback{};
+        loopback[0] = static_cast<std::uint8_t>(addressSize);
+        loopback[1] = static_cast<std::uint8_t>(family);
+        if (family == 2) {
+            loopback[4] = 127;
+            loopback[7] = 1;
+        } else {
+            loopback[23] = 1;
+        }
+        const int listener = sceNetSocket("unspecified-listener", family, 1, 6);
+        Require(listener >= 0 && sceNetBind_nid_postfix(listener, loopback.data(), addressSize) == 0 && sceNetListen(listener, 4) == 0);
+        std::uint32_t size = loopback.size();
+        Require(sceNetGetsockname(listener, loopback.data(), &size) == 0 && size == addressSize);
+        std::array<std::uint8_t, 28> unspecified{};
+        std::memcpy(unspecified.data(), loopback.data(), 4);
+        const int client = sceNetSocket("unspecified-client", family, 1, 6);
+        Require(client >= 0);
+        const int connected = sceNetConnect(client, unspecified.data(), addressSize);
+        std::array<std::uint8_t, 28> peer{};
+        size = peer.size();
+        const bool reachedLoopback = connected == 0 && sceNetGetpeername(client, peer.data(), &size) == 0 && size == addressSize &&
+            std::memcmp(peer.data(), loopback.data(), family == 2 ? 8 : 24) == 0;
+        const int accepted = connected == 0 ? sceNetAccept(listener, nullptr, nullptr) : -1;
+        for (const int descriptor : {accepted, client, listener}) {
+            if (descriptor >= 0) Require(sceNetSocketClose(descriptor) == 0);
+        }
+        Require(reachedLoopback && accepted >= 0);
+    }
+#ifdef _WIN32
+    const int receiver = sceNetSocket("unspecified-receiver", 2, 2, 17);
+    const int sender = sceNetSocket("unspecified-sender", 2, 2, 17);
+    Require(receiver >= 0 && sender >= 0);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(sceNetBind_nid_postfix(receiver, address.data(), address.size()) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(receiver, address.data(), &size) == 0);
+    std::array<std::uint8_t, 16> unspecified{16, 2, address[2], address[3], 0, 0, 0, 0};
+    const char payload[] = "unspecified";
+    char received[sizeof(payload)]{};
+    const auto sent = sceNetSendto(sender, payload, sizeof(payload), 0, unspecified.data(), unspecified.size());
+    const auto got = sent == sizeof(payload) ? sceNetRecvfrom(receiver, received, sizeof(received), 0, nullptr, nullptr) : -1;
+    for (const int descriptor : {sender, receiver}) Require(sceNetSocketClose(descriptor) == 0);
+    Require(sent == sizeof(payload) && got == sizeof(payload) && std::memcmp(received, payload, sizeof(payload)) == 0);
+#endif
+}
+
 static void CheckSocketError() {
     std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
     const int listener = sceNetSocket(nullptr, 2, 1, 6);
@@ -2734,6 +3086,22 @@ static void CheckCloseKernelSocket() {
     Require(Failed(sceNetSocketClose(kernel), 9));
 }
 
+static void CheckListenConnected() {
+    const int listener = sceNetSocket("listen-connected-listener", 2, 1, 6);
+    std::array<std::uint8_t, 16> address{16, 2, 0, 0, 127, 0, 0, 1};
+    Require(listener >= 0 && sceNetBind_nid_postfix(listener, address.data(), address.size()) == 0 && sceNetListen(listener, 4) == 0);
+    std::uint32_t size = address.size();
+    Require(sceNetGetsockname(listener, address.data(), &size) == 0);
+    const int client = sceNetSocket("listen-connected-client", 2, 1, 6);
+    Require(client >= 0 && sceNetConnect(client, address.data(), address.size()) == 0);
+    const int accepted = sceNetAccept(listener, nullptr, nullptr);
+    Require(accepted >= 0);
+    const bool clientRefused = Failed(sceNetListen(client, 4), 22);
+    const bool acceptedRefused = Failed(sceNetListen(accepted, 4), 22);
+    for (const int descriptor : {accepted, client, listener}) Require(sceNetSocketClose(descriptor) == 0);
+    Require(clientRefused && acceptedRefused);
+}
+
 static void CheckKernelSocketGetOption() {
     const int kernel = socket_nid_postfix(2, 1, 0);
     Require(kernel >= 0);
@@ -2745,6 +3113,9 @@ static void CheckKernelSocketGetOption() {
     int expected = 0;
     std::uint32_t expectedSize = sizeof(expected);
     Require(getsockopt_nid_postfix(kernel, 0xffff, 0x1001, &expected, &expectedSize) == 0 && value == expected);
+    value = 0x5a5a5a5a;
+    size = 0x80000000u;
+    Require(Failed(sceNetGetsockopt(kernel, 0xffff, 0x1001, &value, &size), 22) && size == 0x80000000u && value == 0x5a5a5a5a);
     const int one = 1;
     Require(sceNetSetsockopt(kernel, 6, 1, &one, sizeof(one)) == 0);
     value = 0;
@@ -3314,14 +3685,19 @@ int main(int argc, char** argv) {
     CheckInetPtonExParts();
     CheckInetPtonEx();
     CheckUsleep();
+    CheckSendErrors();
     CheckSystemTime();
+    CheckAcceptLengthFirst();
     CheckEpollIdent();
+    CheckEmptyDatagramReceive();
     CheckEpollClosedStream();
+    CheckConnectedStreamSendto();
     CheckTcpNoDelay();
     CheckLinkLocalAllNodesIpv6();
     CheckUnboundSocketName();
     CheckUnboundDatagramReceive();
     CheckConnectedDatagramSendto();
+    CheckReceiveWaitAll();
     CheckUnboundDatagramShutdown();
     CheckUnboundDatagramLaterAddress();
     CheckUnboundDatagramTimeoutAfterAddress();
@@ -3335,8 +3711,10 @@ int main(int argc, char** argv) {
     CheckDatagramDisconnect();
     CheckCloseKernelSocket();
     CheckKernelSocketGetOption();
+    CheckListenConnected();
     CheckSockInfo();
     CheckSockInfo6();
+    CheckConnectUnspecified();
 
     const int closed = sceNetSocket("closed-by-kernel", 2, 2, 17);
     Require(closed >= 0);
@@ -3351,6 +3729,10 @@ int main(int argc, char** argv) {
     option = 0;
     optionSize = sizeof(option);
     Require(getsockopt_nid_postfix(closed, 0xffff, 0x20, &option, &optionSize) == 0 && option == 0x20 && optionSize == sizeof(option));
+    option = 0x5a5a5a5a;
+    optionSize = 0xffffffffu;
+    Require(getsockopt_nid_postfix(closed, 0xffff, 0x20, &option, &optionSize) == -1 && *__error_nid_postfix() == 22);
+    Require(optionSize == 0xffffffffu && option == 0x5a5a5a5a);
     KernelTimeval receiveTimeout{0, 250000};
     Require(setsockopt_nid_postfix(closed, 0xffff, 0x1006, &receiveTimeout, sizeof(receiveTimeout)) == 0);
     receiveTimeout = {};
@@ -3363,6 +3745,7 @@ int main(int argc, char** argv) {
     CheckSocketError();
     CheckKernelStatusFlags();
     CheckIoctl();
+    CheckStreamMulticast();
 
     const int listener = sceNetSocket(nullptr, 2, 1, 6);
     Require(listener >= 0);
@@ -3398,9 +3781,12 @@ int main(int argc, char** argv) {
     CheckDatagramAddressLengths(2);
     CheckDatagramAddressLengths(28);
     CheckStreamAddressLengths();
+    CheckSendtoPortZero();
     CheckBufferSizes();
     CheckOnesBroadcast();
+    CheckReceiveAfterShutdown();
     CheckKernelSocketOption();
+    CheckAddressTooLong();
     CheckEpollKernelSocket();
 
     const int epoll = sceNetEpollCreate("guest-sce-net", 0);

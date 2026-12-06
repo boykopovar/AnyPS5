@@ -115,6 +115,42 @@ class FrameReplayReportTests(unittest.TestCase):
                     self.assertEqual(parsed["environment"]["VK_LOADER_DEBUG"], "info")
                     self.assertEqual(parsed["raw"], raw)
 
+    def test_exact_skipped_page_disqualifies_an_otherwise_healthy_run(self):
+        for native, skipped in (
+            (NATIVE, False),
+            ({**NATIVE, "skipped_bytes": 0}, False),
+            ({**NATIVE, "skipped_bytes": 4096}, True),
+            ({**NATIVE, "skipped_mib": 0.1}, True),
+        ):
+            with self.subTest(skipped_bytes=native.get("skipped_bytes"), skipped_mib=native["skipped_mib"]):
+                assessment = report.parse_replay_result(json.dumps(native), HOST, COMMIT)
+                self.assertEqual(assessment["native"], native)
+                expected = ["native replay skipped memory ranges"] if skipped else []
+                self.assertEqual(assessment["issues"], expected)
+
+    def test_saved_assessment_cannot_count_a_skipped_page_as_healthy(self):
+        baseline = report.parse_replay_result(json.dumps(NATIVE), HOST, COMMIT)
+        candidate = copy.deepcopy(baseline)
+        candidate["native"]["skipped_bytes"] = 4096
+        trial = {"phase": "trial", "iteration": 1, "returncode": 0, "timed_out": False, "log_limit": False}
+        payload = {"format": "aps5-frame-replay-comparison/1", "complete": True,
+                   "runs": [{**trial, "arm": "baseline", "assessment": baseline},
+                            {**trial, "arm": "candidate", "assessment": candidate}]}
+        result = report.replay_comparison_report(payload)
+        self.assertEqual(result["observations"]["baseline"]["healthy_trials"], 1)
+        self.assertEqual(result["observations"]["candidate"]["healthy_trials"], 0)
+        self.assertEqual(result["runs"][1]["assessment"]["issues"], ["native replay skipped memory ranges"])
+        self.assertEqual(candidate["issues"], [])
+
+    def test_invalid_exact_skip_count_fails_native_result_validation(self):
+        for skipped_bytes in (-1, 0.0, False, None, 1 << 64):
+            with self.subTest(skipped_bytes=skipped_bytes):
+                native = {**NATIVE, "skipped_bytes": skipped_bytes}
+                assessment = report.parse_replay_result(json.dumps(native), HOST, COMMIT)
+                self.assertIsNone(assessment["native"])
+                self.assertIn("native replay result: native replay skipped_bytes must be a nonnegative integer",
+                              assessment["issues"])
+
     def test_native_unavailable_reasons_belong_to_the_host_report(self):
         reasons = ["cpu: cpuid", "memory: no source", "os: uname failed"]
         raw = HOST + "[unavailable]\n" + "\n".join(reasons) + "\n"
