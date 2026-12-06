@@ -1696,6 +1696,7 @@ int run(const Options& options) {
         if (pass > 0) {
             const auto resetStart = Clock::now();
             reset = resetMemory(reader, replay.skipped, resetSince, options.resetFault, options.verifyReset);
+            if (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed) AgcDriverResetReplayQueueState_nid_no_patch();
             resetSeconds = std::chrono::duration<double>(Clock::now() - resetStart).count() - reset.verifySeconds;
             replay.pass = pass;
             replay.recording = false;
