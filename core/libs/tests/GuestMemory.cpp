@@ -1796,14 +1796,21 @@ static void CheckFixedReservationOverPartlyMappedRange() {
     Require(static_cast<unsigned char*>(below)[0] == 0x2d);
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(below), page) == 0);
     auto* hostEnd = reinterpret_cast<unsigned char*>(0x1000000000ull + GuestArena::GuestAddressOffset);
-    void* above = hostEnd;
-    Require(sceKernelMapFlexibleMemory(&above, page, 3, 0x10) == 0 && above == hostEnd);
-    hostEnd[0] = 0x4e;
-    void* straddling = hostEnd - page;
-    Require(sceKernelReserveVirtualRange(&straddling, page * 2, 0x10, 0) == SCE_KERNEL_ERROR_ENOMEM);
-    Require(sceKernelVirtualQuery(above, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && kept.protection == 3);
-    Require(hostEnd[0] == 0x4e);
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(above), page) == 0);
+#ifdef _WIN32
+    const bool hostAbove = GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(reinterpret_cast<std::uintptr_t>(hostEnd), page);
+#else
+    const bool hostAbove = GuestArena::GuestArenaOverlapsHostRegion_nid_no_patch(reinterpret_cast<std::uintptr_t>(hostEnd), page);
+#endif
+    if (!hostAbove) {
+        void* above = hostEnd;
+        Require(sceKernelMapFlexibleMemory(&above, page, 3, 0x10) == 0 && above == hostEnd);
+        hostEnd[0] = 0x4e;
+        void* straddling = hostEnd - page;
+        Require(sceKernelReserveVirtualRange(&straddling, page * 2, 0x10, 0) == SCE_KERNEL_ERROR_ENOMEM);
+        Require(sceKernelVirtualQuery(above, 0, &kept, sizeof(kept)) == 0 && kept.is_flexible && kept.protection == 3);
+        Require(hostEnd[0] == 0x4e);
+        Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(above), page) == 0);
+    }
     Require(sceKernelReleaseDirectMemory(phys, page) == 0);
 }
 
