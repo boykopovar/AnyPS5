@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MapImportGate.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/AdaptiveStaging.hpp"
@@ -572,8 +573,13 @@ void releaseSettleBatches(VkDevice device, ImportSettle& settle) {
 }
 #endif
 
+void countImportFreed(const HostImport& entry) noexcept {
+    if (entry.memory != VK_NULL_HANDLE) AgcDriver::PerformanceTrace::Freed(AgcDriver::AllocationPool::HostImport, entry.bytes);
+}
+
 void destroyImport(const Context& context, const HostImport& entry) {
     context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, entry.buffer, nullptr);
+    countImportFreed(entry);
     MemoryAccounting::Free(context, entry.memory);
 #ifdef _WIN32
     GuestArena::GuestArenaUnmapAlias_nid_postfix(entry.alias);
@@ -604,6 +610,7 @@ struct RetiredImport {
     ~RetiredImport() {
         const auto& entry = node.mapped();
         destroyBuffer(device, entry.buffer, nullptr);
+        countImportFreed(entry);
         MemoryAccounting::Free(freeMemory, device, entry.memory);
 #ifdef _WIN32
         GuestArena::GuestArenaUnmapAlias_nid_postfix(entry.alias);
@@ -793,7 +800,10 @@ std::optional<std::uint32_t> coherentImportType(const Context& context, std::uin
 const char* bindImport(const Context& context, HostImport& entry, VkExternalMemoryHandleTypeFlagBits handleType, const void* import, std::uint32_t importTypes, bool& allocated, VkResult& failure, bool hostCoherent = false) {
     const auto failed = [&](const char* step, VkResult result) -> const char* {
         if (entry.buffer) context.Function<PFN_vkDestroyBuffer>("vkDestroyBuffer")(context.device, entry.buffer, nullptr);
-        if (allocated && entry.memory) MemoryAccounting::Free(context, entry.memory);
+        if (allocated && entry.memory) {
+            countImportFreed(entry);
+            MemoryAccounting::Free(context, entry.memory);
+        }
         entry.buffer = VK_NULL_HANDLE;
         entry.memory = VK_NULL_HANDLE;
         failure = result;
@@ -829,6 +839,7 @@ const char* bindImport(const Context& context, HostImport& entry, VkExternalMemo
     allocation.memoryTypeIndex = type;
     if (const auto result = MemoryAccounting::Allocate(context, allocation, "guest memory import", &entry.memory); result != VK_SUCCESS) return failed("vkAllocateMemory", result);
     allocated = true;
+    AgcDriver::PerformanceTrace::Allocated(AgcDriver::AllocationPool::HostImport, allocation.allocationSize);
     entry.memoryType = allocation.memoryTypeIndex;
     if (const auto result = context.Function<PFN_vkBindBufferMemory>("vkBindBufferMemory")(context.device, entry.buffer, entry.memory, 0); result != VK_SUCCESS) return failed("vkBindBufferMemory", result);
     const VkBufferDeviceAddressInfo addressInfo{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO, nullptr, entry.buffer};
@@ -2343,6 +2354,7 @@ struct ImportConstruction {
     ~ImportConstruction() {
         if (!armed) return;
         if (entry.buffer != VK_NULL_HANDLE) destroyBuffer(device, entry.buffer, nullptr);
+        countImportFreed(entry);
         if (entry.memory != VK_NULL_HANDLE) MemoryAccounting::Free(freeMemory, device, entry.memory);
 #ifdef _WIN32
         GuestArena::GuestArenaUnmapAlias_nid_postfix(entry.alias);
@@ -4864,6 +4876,7 @@ void ClearHostImports(VkDevice device) {
     }
     for (const auto& [address, entry] : state.imports) {
         state.destroyBuffer(state.device, entry.buffer, nullptr);
+        countImportFreed(entry);
         MemoryAccounting::Free(state.freeMemory, state.device, entry.memory);
 #ifdef _WIN32
         GuestArena::GuestArenaUnmapAlias_nid_postfix(entry.alias);
@@ -6907,10 +6920,12 @@ std::shared_ptr<Buffer> stagingBuffer(const Context& context, std::size_t bytes,
     try {
         if (auto buffer = Buffer::WithinDeviceLocalHeadroom(context, bytes, usage)) {
             liveShadowBytes.fetch_add(bytes, std::memory_order_relaxed);
+            AgcDriver::PerformanceTrace::Allocated(AgcDriver::AllocationPool::StagingShadow, bytes);
             auto* shadow = buffer.get();
             return std::shared_ptr<Buffer>(shadow, [owner = std::move(buffer), bytes](Buffer*) mutable {
                 owner.reset();
                 liveShadowBytes.fetch_sub(bytes, std::memory_order_relaxed);
+                AgcDriver::PerformanceTrace::Freed(AgcDriver::AllocationPool::StagingShadow, bytes);
             });
         }
         static std::atomic<int> reported{0};
@@ -8933,9 +8948,7 @@ void GuestBufferMemory::takeHeapReferences() {
             continue;
         }
         const auto size = static_cast<std::size_t>(served - begin);
-        auto storage = ReferenceStorage::Shared().Take(size);
-        const auto bytes = mirror.buffer->Bytes().subspan(static_cast<std::size_t>(begin - mirror.base), size);
-        storage.assign(bytes.begin(), bytes.end());
+        auto storage = ReferenceStorage::Shared().Copy(mirror.buffer->Bytes().subspan(static_cast<std::size_t>(begin - mirror.base), size));
         heapReferences.emplace_back(begin, std::move(storage));
         readBytes += served - begin;
     }
