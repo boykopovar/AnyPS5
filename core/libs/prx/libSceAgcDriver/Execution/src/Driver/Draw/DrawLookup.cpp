@@ -218,22 +218,7 @@ void Driver::lookupDraw(const Submission& submission, const std::shared_ptr<Vulk
 
                 const auto again = drawCache.find(drawKey);
                 if (again != drawCache.end() && again->second == entry) {
-                    if (rotate) {
-                        auto rotated = std::make_shared<DrawEntry>();
-                        rotated->decode = entry->decode;
-                        rotated->stages = entry->stages;
-                        rotated->shape = entry->shape;
-                        rotated->recipes.store(entry->recipes.load());
-                        for (std::size_t i = 0; i < programs.size(); ++i) {
-                            if (ranks[i] == 0) continue;
-                            auto& variants = rotated->stages[i];
-                            variants.erase(variants.begin() + static_cast<std::ptrdiff_t>(ranks[i]));
-                            variants.insert(variants.begin(), matched[i]);
-                        }
-                        rotated->touched = entry->touched;
-                        rotated->order = entry->order;
-                        again->second = std::move(rotated);
-                    }
+                    if (rotate) promoteDrawEntry(again->second, ranks, matched);
                     if (drawCacheHits - again->second->touched > DrawCacheEntries() / 8) {
                         drawOrder.splice(drawOrder.begin(), drawOrder, again->second->order);
                         again->second->touched = drawCacheHits;
