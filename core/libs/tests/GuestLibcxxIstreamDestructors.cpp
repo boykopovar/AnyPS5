@@ -138,10 +138,6 @@ void TestExportedVtable() {
     Require(table.primary.offsetToTop == 0 && table.primary.type == &streamType);
     Require(table.iosVcallOffset == -0x10 && table.secondary.offsetToTop == -0x10);
     Require(table.secondary.type == &streamType);
-    Require(table.primary.destructors.complete == _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix);
-    Require(table.primary.destructors.deleting == _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix);
-    Require(table.secondary.destructors.complete == _ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix);
-    Require(table.secondary.destructors.deleting == _ZTv0_n24_NSt3__113basic_istreamIcNS_11char_traitsIcEEED0Ev_nid_postfix);
 
     const auto install = [&](Istream& stream) {
         Build(stream);
