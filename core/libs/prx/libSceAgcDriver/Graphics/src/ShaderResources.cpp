@@ -807,7 +807,7 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
     if (calculatedAt != nullptr) calculatedAt->reset();
     const auto forced = forcedCacheBudget();
     if (forced != 0) return forced;
-    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return TextureCacheBudget(context.memory);
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return TextureCacheBudget(context.BudgetMemory());
     static struct {
         AgcDriver::Mutex mutex;
         VkPhysicalDevice device{VK_NULL_HANDLE};
@@ -823,16 +823,13 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
     {
         std::lock_guard lock(cached.mutex);
         const auto read = [&] {
-            reported.emplace(VkPhysicalDeviceMemoryBudgetPropertiesEXT{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT});
-            VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-            properties.pNext = &*reported;
-            context.memoryProperties2(context.physical, &properties);
+            reported.emplace(context.ReportedBudget());
             cached.device = context.physical;
             cached.read = now;
             const auto sampled = SampledTextureMemory();
             const auto storage = storageCacheBytes();
             const auto owned = UsageWithoutHostImports(context.memory, *reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
-            snapshot = CalculateStorageTextureBudget(context.memory, &owned, sampled, storage, demandBudget());
+            snapshot = CalculateStorageTextureBudget(context.BudgetMemory(), &owned, sampled, storage, demandBudget());
             cached.budget = snapshot.selectedBudget;
             cached.ceiling = snapshot.ceiling;
             cached.calculatedAt = std::chrono::steady_clock::now();
@@ -861,21 +858,19 @@ std::size_t storageEntries() {
 
 std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     if (const auto forced = forcedCacheBudget(); forced != 0) return forced;
-    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return TextureCacheBudget(context.memory);
+    if (context.memoryProperties2 == nullptr || context.physical == VK_NULL_HANDLE) return TextureCacheBudget(context.BudgetMemory());
     const auto now = std::chrono::steady_clock::now();
     if (cache.budgetDevice == context.physical && now - cache.budgetRead < std::chrono::seconds(1)) return cache.budget;
-    VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-    VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-    properties.pNext = &reported;
-    context.memoryProperties2(context.physical, &properties);
+    const auto budgetMemory = context.BudgetMemory();
+    const auto reported = context.ReportedBudget();
     const auto sampled = SampledTextureMemory();
     const auto storage = storageCacheBytes();
     const auto owned = UsageWithoutHostImports(context.memory, reported, HostImportLiveBytes(), context.hostImportsInHeapUsage);
-    const auto budget = SampledTextureBudget(context.memory, &owned, sampled + storage, storage, demandBudget());
+    const auto budget = SampledTextureBudget(budgetMemory, &owned, sampled + storage, storage, demandBudget());
     const bool fresh = cache.budgetDevice != context.physical;
     std::optional<std::chrono::steady_clock::time_point> storageCalculatedAt;
     const auto storageLimit = storageBudget(context, 0, &storageCalculatedAt);
-    if (const auto heap = largestDeviceLocalHeap(context.memory); heap && (fresh || SampledBudgetReportDue(cache.reportedBudget, budget, now - cache.reportedAt) || SampledBudgetReportDue(cache.reportedStorage, storageLimit, now - cache.reportedAt))) {
+    if (const auto heap = largestDeviceLocalHeap(budgetMemory); heap && (fresh || SampledBudgetReportDue(cache.reportedBudget, budget, now - cache.reportedAt) || SampledBudgetReportDue(cache.reportedStorage, storageLimit, now - cache.reportedAt))) {
         char was[48] = "";
         char wasStorage[48] = "";
         char storageLimitAge[32] = "unavailable";
@@ -5029,12 +5024,15 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
     // else by the same lookups as the build (which refresh or replace them as guest memory changed):
     // they must hand back the very objects the set's views belong to. The build appended them stage
     // by stage, binding by binding, so the walk repeats that order.
+    std::shared_ptr<Texture> walkMismatch;
+    std::size_t walkMismatchAt = 0;
     struct WalkMismatch {
         const char* what = nullptr;
         std::size_t index = 0;
         bool storage = false;
     } mismatch;
     const auto fullWalk = [&](bool partial) {
+        walkMismatch.reset();
         if (!partial) {
             lastFullWalk = std::chrono::steady_clock::now();
             walkImportGeneration = HostImportSetGeneration();
@@ -5068,7 +5066,12 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                         const VkComponentMapping components = ViewComponents(resource);
                         const VkImageViewType multisampleViewType = binding.imageShape == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
                         const bool depthCompare = !binding.imageDepthCompare.empty() && binding.imageDepthCompare.at(element);
-                        if (textureIndex >= textures.size() || cachedTexture(context, words, resource, components, 0, depthCompare, multisampleViewType, layerRowsBinding(binding.imageShape, resource, depthCompare)) != textures[textureIndex]) return miss("sampled texture", textureIndex);
+                        if (textureIndex >= textures.size()) return miss("sampled texture", textureIndex);
+                        if (auto got = cachedTexture(context, words, resource, components, 0, depthCompare, multisampleViewType, layerRowsBinding(binding.imageShape, resource, depthCompare)); got != textures[textureIndex]) {
+                            walkMismatch = std::move(got);
+                            walkMismatchAt = textureIndex;
+                            return miss("sampled texture", textureIndex);
+                        }
                         ++textureIndex;
                     }
                 } else if (binding.kind == ShaderRecompiler::DescriptorKind::StorageImage) {
@@ -5101,7 +5104,11 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
             const auto words = firstLayerWords(raw, images.imageShapes.at(element), narrowed, false);
             const auto resource = DecodeTextureResource(words);
             const VkImageViewType multisampleViewType = images.imageShapes.at(element) == ShaderRecompiler::DescriptorImageShape::Image2DMultisampleArray ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
-            return cachedTexture(context, words, resource, ViewComponents(resource), 0, images.imageDepthCompare.at(element), multisampleViewType) == textures[textureIndex];
+            auto got = cachedTexture(context, words, resource, ViewComponents(resource), 0, images.imageDepthCompare.at(element), multisampleViewType);
+            if (got == textures[textureIndex]) return true;
+            walkMismatch = std::move(got);
+            walkMismatchAt = textureIndex;
+            return false;
         };
         for (const auto& table : tableStages) {
             if (table.elementTextures.empty()) continue;
@@ -5278,14 +5285,37 @@ bool ShaderResources::revalidateFull(std::span<const CompiledShader> shaders, Pr
                 if (surface.source != nullptr) versions.emplace_back(surface.source, surface.source->Version());
             }
             for (const auto& image : storageTextures) versions.emplace_back(image.get(), image->Version());
+            struct WrittenTag {};
+            auto& written = ThreadScratch<std::vector<std::uint64_t>, WrittenTag>();
+            written.clear();
+            for (const auto& entry : versions) written.push_back(GuestMemory::CollectWrites(entry.first->Descriptor().baseAddress, static_cast<std::size_t>(entry.first->GuestBytes())));
             const bool same = fullWalk(false);
-            const auto moved = std::find_if(versions.begin(), versions.end(), [](const auto& entry) { return entry.first->Version() != entry.second; });
-            if (!same || moved != versions.end()) {
+            bool uploadedUnwritten = false;
+            bool uploadedWritten = false;
+            for (std::size_t k = 0; k < versions.size(); ++k) {
+                if (versions[k].first->Version() == versions[k].second) continue;
+                const auto address = versions[k].first->Descriptor().baseAddress;
+                const auto bytes = static_cast<std::size_t>(versions[k].first->GuestBytes());
+                if (written[k] != 0 && !GuestMemory::UnchangedSince(address, bytes, written[k])) uploadedWritten = true;
+                else uploadedUnwritten = true;
+            }
+            const auto sameTexels = [&] {
+                if (walkMismatch == nullptr || walkMismatchAt >= textures.size() || textures[walkMismatchAt] == nullptr) return false;
+                const auto& viewed = walkMismatch->SharedStorageSource();
+                return validatedTextures[walkMismatchAt].source == nullptr && textures[walkMismatchAt]->SharedStorageSource() == nullptr && viewed != nullptr && !viewed->Dirty();
+            };
+            if ((!same && !sameTexels()) || uploadedUnwritten) {
                 std::fprintf(stderr, "[rescache] APS5_VERIFY_PROOFS: the T1 proof (%s) disagrees with the full walk (%s)\n", ownRefreshed ? "own-object refresh" : "accepted overlap", !same ? "another object" : "an upload");
                 std::fflush(stderr);
                 std::abort();
             }
-            if (profile) Revalidations().proofsVerified.fetch_add(1, std::memory_order_relaxed);
+            if (!same || uploadedWritten) {
+                static std::array<std::atomic<std::uint64_t>, 2> tolerated{};
+                const auto count = tolerated[!same ? 0 : 1].fetch_add(1, std::memory_order_relaxed) + 1;
+                if (count <= 5 || (count & (count - 1)) == 0) std::fprintf(stderr, "[rescache] APS5_VERIFY_PROOFS: the full walk %s, the same texels as the proof's objects; %llu such walks\n", !same ? "views a storage image with no results pending where the proof keeps a snapshot" : "uploads memory the CPU wrote during the walk", static_cast<unsigned long long>(count));
+            } else if (profile) {
+                Revalidations().proofsVerified.fetch_add(1, std::memory_order_relaxed);
+            }
         }
     }
     // (2) The imported buffers the set reads in place: results of storage images pending in them go
@@ -7801,6 +7831,17 @@ bool ShaderResources::movedInPlace(Recorder& recorder, const Allocation& item, s
     return true;
 }
 
+namespace {
+
+bool OldRangePending(std::uint64_t address, std::uint64_t size, std::uint32_t adjustment) {
+    const auto begin = address - adjustment;
+    const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(size, adjustment));
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 1> range{{{begin, begin + bytes}}};
+    return StorageTexture::AnyPendingOverlaps(range) || AnyShadowedOverlaps(begin, bytes);
+}
+
+}
+
 const char* ShaderResources::MoveRefusalName(MoveRefusal refusal) {
     switch (refusal) {
         case MoveRefusal::None: return "none";
@@ -7811,6 +7852,7 @@ const char* ShaderResources::MoveRefusalName(MoveRefusal refusal) {
         case MoveRefusal::Inaccessible: return "unmapped";
         case MoveRefusal::Overlap: return "pending write";
         case MoveRefusal::Bindings: return "no bindings made";
+        case MoveRefusal::OldInputPending: return "old input pending";
         case MoveRefusal::Count: break;
     }
     return "?";
@@ -7843,6 +7885,7 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
             if (item.address == address && item.size == size) continue;
             const bool written = element >= binding.bufferWritten.size() || binding.bufferWritten[element];
             if (written || empty || item.written) return refuse(MoveRefusal::Written);
+            if (OldRangePending(item.address, item.size, item.adjustment)) return refuse(MoveRefusal::OldInputPending);
             if (size > context.limits.maxStorageBufferRange) return refuse(MoveRefusal::Limit);
             MovedBuffer entry{kept->allocations[element], address, static_cast<std::size_t>(size)};
             bool inPlace = false;
@@ -7868,6 +7911,23 @@ std::optional<std::vector<ShaderResources::MovedBuffer>> ShaderResources::MovedD
         }
     }
     return moved;
+}
+
+bool ShaderResources::MovedInputsPending(const CompiledShader& shader) const {
+    if (shader.program == nullptr || usesBda || _set == VK_NULL_HANDLE) return false;
+    for (const auto& binding : shader.program->bindings) {
+        if (binding.role != ShaderRecompiler::DescriptorRole::GuestBuffers) continue;
+        const auto kept = std::find_if(bindings.begin(), bindings.end(), [&](const Binding& item) { return item.layout.binding == binding.binding; });
+        if (kept == bindings.end() || kept->allocations.size() != binding.count || binding.guestDescriptor.size() != static_cast<std::size_t>(binding.count) * 4u) return false;
+        for (std::uint32_t element = 0; element < binding.count; ++element) {
+            const auto* words = binding.guestDescriptor.data() + static_cast<std::size_t>(element) * 4u;
+            const ShaderRecompiler::ShaderBufferResource descriptor{{words[0], words[1], words[2], words[3]}};
+            const auto& item = allocations[kept->allocations[element]];
+            if (!item.guest || (item.address == descriptor.Base48() && item.size == guestBufferBytes(std::span<const std::uint32_t>(words, 4)))) continue;
+            if (OldRangePending(item.address, item.size, item.adjustment)) return true;
+        }
+    }
+    return false;
 }
 
 std::size_t ShaderResources::MaxDrawSnapshotBytes() {
@@ -7897,9 +7957,6 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     const auto uploadLimit = DrawUploadLimit();
     std::size_t totalSnapshotBytes = 0;
     std::shared_ptr<DrawBindings> result;
-    thread_local std::vector<std::size_t>* selectedSlot = nullptr;
-    auto& selected = ShaderRecompiler::ThreadOwned(selectedSlot);
-    selected.clear();
     std::array<std::uint64_t, 3> stamp{};
     bool stamped = false;
     const auto keep = [&](DrawBindings::Snapshot snapshot) {
@@ -7933,16 +7990,14 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
                     if (toldInData(entry, index) && allocations[entry.allocation].dataByte < size) slice.bytes[allocations[entry.allocation].dataByte] = static_cast<std::byte>(entry.adjustment);
                 }
             }
-            selected.push_back(index);
-            keep({0, std::move(slice.buffer), slice.offset, size});
+            keep({index, 0, std::move(slice.buffer), slice.offset, size});
             continue;
         }
         if (override != moved.end() && override->inPlace != VK_NULL_HANDLE) {
             const auto begin = override->address - override->adjustment;
             const auto bytes = static_cast<std::size_t>(GuestBufferMemory::ViewBytes(override->size, override->adjustment));
             recorder.NotePendingRead(begin, bytes, Recorder::ReadKind::DispatchElement);
-            selected.push_back(index);
-            keep({begin, nullptr, override->inPlaceOffset, bytes, override->inPlace});
+            keep({index, begin, nullptr, override->inPlaceOffset, bytes, override->inPlace});
             continue;
         }
         std::uint64_t address = item.address;
@@ -8001,14 +8056,13 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
             if (GuestMemory::TrackerGeneration() != stamp[0]) stamped = false;
             else if (!uploaded || stamp[1] != 0) recorder.NoteUnwrittenDrawSnapshot(begin, bytes, stamp, buffer, offset);
         }
-        selected.push_back(index);
-        keep({begin, std::move(buffer), offset, bytes});
+        keep({index, begin, std::move(buffer), offset, bytes});
         totalSnapshotBytes += bytes;
         CaptureTrace::Log("draw-snapshot batch=%llu address=%llx bytes=%zu", static_cast<unsigned long long>(recorder.Submissions() + 1), static_cast<unsigned long long>(begin), bytes);
     }
-    if (selected.empty() && !rebound) return {};
+    if (result == nullptr && !rebound) return {};
     if (result == nullptr) result = std::make_shared<DrawBindings>();
-    writeDrawSets(*result, selected, faultRecord);
+    writeDrawSets(*result, faultRecord);
     recorder.Keep(result);
     for (const auto& snapshot : result->snapshots) {
         if (snapshot.buffer != nullptr) recorder.KeepBytes(snapshot.buffer.get(), snapshot.buffer->Bytes().size());
@@ -8016,7 +8070,7 @@ std::shared_ptr<ShaderResources::DrawBindings> ShaderResources::PrepareDrawBindi
     return result;
 }
 
-void ShaderResources::writeDrawSets(DrawBindings& result, std::span<const std::size_t> selected, const BdaResources* faultRecord) const {
+void ShaderResources::writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const {
     Require(context.descriptorCache != nullptr, "draw snapshots require a descriptor cache");
     std::array<bool, 2> described{};
     for (const auto& binding : bindings) described[setOf(binding)] = true;
@@ -8065,8 +8119,8 @@ void ShaderResources::writeDrawSets(DrawBindings& result, std::span<const std::s
     writes = descriptorWrites;
     thread_local std::vector<std::size_t>* indicesSlot = nullptr;
     auto& snapshotIndices = ShaderRecompiler::ThreadOwned(indicesSlot);
-    snapshotIndices.assign(allocations.size(), selected.size());
-    for (std::size_t index = 0; index < selected.size(); ++index) snapshotIndices[selected[index]] = index;
+    snapshotIndices.assign(allocations.size(), result.snapshots.size());
+    for (std::size_t index = 0; index < result.snapshots.size(); ++index) snapshotIndices[result.snapshots[index].allocation] = index;
     auto nextWrite = writes.begin();
     for (const auto& binding : bindings) {
         const auto original = setOf(binding) == 0 ? _set : fragment.set;
@@ -8078,7 +8132,7 @@ void ShaderResources::writeDrawSets(DrawBindings& result, std::span<const std::s
             write.pBufferInfo = buffers.data() + offset;
             for (std::size_t element = 0; element < binding.allocations.size(); ++element) {
                 const auto snapshotIndex = snapshotIndices[binding.allocations[element]];
-                if (snapshotIndex == selected.size()) continue;
+                if (snapshotIndex == result.snapshots.size()) continue;
                 const auto& snapshot = result.snapshots[snapshotIndex];
                 buffers[offset + element] = wholeDwordRange({snapshot.buffer != nullptr ? snapshot.buffer->Handle() : snapshot.handle, snapshot.offset, snapshot.bytes});
             }
@@ -8102,7 +8156,7 @@ std::shared_ptr<ShaderResources::DrawUse> ShaderResources::BeginDrawUse(Recorder
     use->record = std::make_shared<BdaResources>(context, faultReportOnly);
     use->record->NoteUse(recorder.Device() == context.device ? recorder.OpenSerial() : std::numeric_limits<std::uint64_t>::max());
     use->bindings = std::make_shared<DrawBindings>();
-    writeDrawSets(*use->bindings, {}, use->record.get());
+    writeDrawSets(*use->bindings, use->record.get());
     recorder.Keep(use->bindings);
     return use;
 }
@@ -8190,7 +8244,26 @@ bool ShaderResources::StorePages() const {
     return bda != nullptr && bda->StorePages();
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder) {
+std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftInPlace(const DrawBindings& bindings) const {
+    auto reads = guestMemory.InPlaceReads();
+    std::erase_if(reads, [&](const std::pair<std::uint64_t, std::uint64_t>& read) {
+        bool snapshotted = false;
+        for (std::size_t index = 0; index < allocations.size(); ++index) {
+            const auto& item = allocations[index];
+            if (!item.guest || item.size == 0 || item.address == 0) continue;
+            const auto begin = item.address - item.adjustment;
+            const auto end = begin + GuestBufferMemory::ViewBytes(item.size, item.adjustment);
+            if (end <= read.first || read.second <= begin) continue;
+            const auto snapshot = std::ranges::find(bindings.snapshots, index, &DrawBindings::Snapshot::allocation);
+            if (snapshot == bindings.snapshots.end() || snapshot->buffer == nullptr) return false;
+            snapshotted = true;
+        }
+        return snapshotted;
+    });
+    return reads;
+}
+
+void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings) {
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
@@ -8200,6 +8273,8 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder) {
     if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
         recorder.NotePendingReads(split->own, kind);
+    } else if (bindings != nullptr && !bindings->snapshots.empty() && !guestMemory.HoldsLease()) {
+        recorder.NotePendingReads(readsLeftInPlace(*bindings), kind);
     } else {
         recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
     }

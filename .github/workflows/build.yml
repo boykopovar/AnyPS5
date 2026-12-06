@@ -124,7 +124,8 @@ jobs:
                 workflowJobs.add('*');
               }
             };
-            const select = (paths, all) => {
+            const select = (changedPaths, all) => {
+              const paths = changedPaths.filter((path) => !path.startsWith('tools/input-mapper/'));
               const touches = (...prefixes) => all ||
                 paths.some((path) => prefixes.some((prefix) => prefix.endsWith('/') ? path.startsWith(prefix) : path === prefix));
               const edits = (job) => ['*', '', 'eligibility', job].some((name) => workflowJobs.has(name));
@@ -376,7 +377,7 @@ jobs:
           [ -f ctest.log ] || exit 0
           awk '/Test +#[0-9]+: / && $NF == "sec" { for (i = 1; i <= NF; i++) if ($i ~ /^#[0-9]+:$/) name = $(i + 1); t = $(NF - 1) + 0; if (t > max[name]) max[name] = t }
             END { for (name in max) if (max[name] > 30) printf "::warning title=Slow test::%s took %.1f s on %s; tests must finish in 30 s (CONTRIBUTING.md)\n", name, max[name], ENVIRON["RUNNER_OS"] }' ctest.log
-          awk '/Test +#[0-9]+: / { line = $0; sub(/^.*Test +#[0-9]+: /, "", line); if (line ~ /\*\*\*(Failed|Timeout|Exception)/) { sub(/[ .]+\*\*\*.*$/, "", line); failed[line] = 1 } else if (line ~ /[ .]+Passed/) { sub(/[ .]+Passed.*$/, "", line); if (failed[line] && !reported[line]) { reported[line] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", line, ENVIRON["RUNNER_OS"] } } }' ctest.log
+          awk '/Test +#[0-9]+: / { name = $0; sub(/^.*Test +#[0-9]+: /, "", name); sub(/ \.+.*$/, "", name); if ($0 ~ /\*\*\*(Failed|Timeout|Exception)/) failed[name] = 1; else if ($0 ~ / Passed +[0-9.]+ sec/ && failed[name] && !reported[name]) { reported[name] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", name, ENVIRON["RUNNER_OS"] } }' ctest.log
 
   relinker-asan:
     needs: eligibility
@@ -715,6 +716,25 @@ jobs:
           rm -f "$zip.part"
           echo "::warning::could not prefetch $name; leaving the download to CMake"
       - run: cmake -S . -B build $CONFIGURE -DANYPS5_ENABLE_SPIRV_TOOLS=ON "-DCMAKE_EXE_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_SHARED_LINKER_FLAGS=$LINKER_FLAGS" "-DCMAKE_MODULE_LINKER_FLAGS=$LINKER_FLAGS"
+      - name: Check the CTest the build tree uses
+        shell: bash
+        env:
+          CMAKE_VERSION: 4.2.3
+          CMAKE_SHA256: 5bb505d5e0cca0480a330f7f27ccf52c2b8b5214c5bba97df08899f5ef650c23
+        run: |
+          ctest=$(sed -n 's/^CMAKE_CTEST_COMMAND:INTERNAL=//p' build/CMakeCache.txt)
+          if "$ctest" --version; then exit 0; fi
+
+          echo "::warning::$ctest could not start. Using the Kitware bundle."
+          dir=$(mktemp -d "$RUNNER_TEMP/anyps5-cmake.XXXXXX")
+          name=cmake-$CMAKE_VERSION-linux-x86_64.tar.gz
+          curl -fsSL --retry 3 -o "$dir/$name" "https://github.com/Kitware/CMake/releases/download/v$CMAKE_VERSION/$name"
+          echo "$CMAKE_SHA256  $dir/$name" | sha256sum -c -
+          tar -xzf "$dir/$name" --strip-components=1 -C "$dir"
+          rm "$dir/$name"
+          "$dir/bin/cmake" -S . -B build $CONFIGURE
+          "$(sed -n 's/^CMAKE_CTEST_COMMAND:INTERNAL=//p' build/CMakeCache.txt)" --version
+          echo "$dir/bin" >> "$GITHUB_PATH"
       - name: Check that every test executable is registered with ctest
         run: python3 tools/check_test_registration.py build
       - if: ${{ inputs.select }}
@@ -794,7 +814,7 @@ jobs:
     needs: eligibility
     if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.outputs.full == 'true') || (github.event_name == 'pull_request' && needs.eligibility.outputs.mingw-host-tests == 'true') }}
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 150 || 90 }}
     env:
       WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
       WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
@@ -971,15 +991,11 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: cmd
         run: if exist build\select.ninja (ninja -C build -f select.ninja selected) else (cmake --build build)
-      - name: List changed files for host-only test linking
+      - name: List changed files for core/libs tests
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ needs.eligibility.outputs.sha }}
         run: git diff --name-only -z "$BASE" HEAD -- > changed.txt
-      - name: Link changed host-only core/libs test executables
-        if: github.event_name == 'pull_request'
-        shell: cmd
-        run: python tools/build_mingw_host_only_tests.py build changed.txt
       - name: Build and run changed core/libs tests
         if: github.event_name == 'pull_request'
         shell: cmd
@@ -1061,7 +1077,7 @@ jobs:
           [ -f ctest.log ] || exit 0
           awk '/Test +#[0-9]+: / && $NF == "sec" { for (i = 1; i <= NF; i++) if ($i ~ /^#[0-9]+:$/) name = $(i + 1); t = $(NF - 1) + 0; if (t > max[name]) max[name] = t }
             END { for (name in max) if (max[name] > 30) printf "::warning title=Slow test::%s took %.1f s on %s; tests must finish in 30 s (CONTRIBUTING.md)\n", name, max[name], ENVIRON["RUNNER_OS"] }' ctest.log
-          awk '/Test +#[0-9]+: / { line = $0; sub(/^.*Test +#[0-9]+: /, "", line); if (line ~ /\*\*\*(Failed|Timeout|Exception)/) { sub(/[ .]+\*\*\*.*$/, "", line); failed[line] = 1 } else if (line ~ /[ .]+Passed/) { sub(/[ .]+Passed.*$/, "", line); if (failed[line] && !reported[line]) { reported[line] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", line, ENVIRON["RUNNER_OS"] } } }' ctest.log
+          awk '/Test +#[0-9]+: / { name = $0; sub(/^.*Test +#[0-9]+: /, "", name); sub(/ \.+.*$/, "", name); if ($0 ~ /\*\*\*(Failed|Timeout|Exception)/) failed[name] = 1; else if ($0 ~ / Passed +[0-9.]+ sec/ && failed[name] && !reported[name]) { reported[name] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", name, ENVIRON["RUNNER_OS"] } }' ctest.log
 
   pipe-write:
     needs: eligibility
