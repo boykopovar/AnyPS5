@@ -98,6 +98,8 @@ Run this command from a Git checkout that contains the commit recorded in the re
 
 The input is the JSON response with the generated notes in its `body` string. If you specify `--marker`, it goes
 only in the short body and counts toward its limit. Supply the same marker in `--check` to verify those outputs.
+If the body exceeds its budget, the tool removes the generated `What's Changed` section when present.
+The original notes go to `--full`. If the body still exceeds the limit, the command fails before replacing either output.
 
 ## Commands
 
