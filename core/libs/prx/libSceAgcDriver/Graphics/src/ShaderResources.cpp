@@ -2939,9 +2939,10 @@ std::uint64_t CommittedTableMappingEpoch() {
 #endif
 }
 
-bool TableCommittedSnapshotsCurrent(const ReusedTable& table) {
+bool TableCommittedSnapshotsCurrent(const ReusedTable& table, bool transferred) {
     if (table.committed.empty()) return true;
     if (table.committedArena != CommittedTableMappingEpoch() || table.committedImports != HostImportSetGeneration()) return false;
+    const auto collectWrites = transferred ? GuestMemory::CollectWritesUncached : GuestMemory::CollectWrites;
     for (const auto& proof : table.committed) {
         const auto& entry = table.elements[proof.element];
         const auto address = entry.resource.baseAddress;
@@ -2951,7 +2952,7 @@ bool TableCommittedSnapshotsCurrent(const ReusedTable& table) {
             AnyShadowedOverlaps(span) || DepthSurfaceOverlaps(table.device, address, bytes) ||
             !HostOnlySampleRanges(address, bytes).empty() || GuestMemory::CommittedRanges(address, bytes) != proof.ranges) return false;
         for (const auto& [begin, end] : proof.ranges) {
-            if (GuestMemory::CollectWrites(begin, static_cast<std::size_t>(end - begin)) == 0) return false;
+            if (collectWrites(begin, static_cast<std::size_t>(end - begin)) == 0) return false;
         }
         if (!GuestMemory::UnchangedCommittedSince(proof.ranges, proof.generation)) return false;
     }
@@ -2960,10 +2961,10 @@ bool TableCommittedSnapshotsCurrent(const ReusedTable& table) {
 
 bool TableCurrent(ReusedTable& table) {
     const auto collector = TableCollector();
-    if (!TableCommittedSnapshotsCurrent(table)) return false;
+    const bool transferred = collector != table.collector;
+    if (!TableCommittedSnapshotsCurrent(table, transferred)) return false;
     const auto epoch = GuestMemory::ThreadCollectEpoch();
     const auto since = GuestMemory::CollectSince();
-    const bool transferred = collector != table.collector;
     const bool collect = transferred || epoch != table.collectEpoch || since > table.collectSince;
     if (collect) {
         const auto collectWrites = transferred ? GuestMemory::CollectWritesUncached : GuestMemory::CollectWrites;

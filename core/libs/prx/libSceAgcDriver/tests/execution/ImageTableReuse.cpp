@@ -27,6 +27,7 @@
 #include <cstdio>
 #include <cstring>
 #include <exception>
+#include <future>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -818,7 +819,7 @@ bool RunCommittedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block)
     const auto build = [&] {
         return std::make_shared<AgcDriver::Graphics::ShaderResources>(device.graphicsContext(), shader);
     };
-    std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
     AgcDriver::GuestMemory::BumpCollectEpoch();
     for (std::uint64_t dispatch = 0; dispatch <= CpuWriteResolutions; ++dispatch) {
         Require(build()->SampledTextures().size() == Records, "image table reuse: the committed fixture did not bind every entry");
@@ -827,6 +828,23 @@ bool RunCommittedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block)
     AgcDriver::GuestMemory::BumpCollectEpoch();
     const auto kept = build();
     Expect(before, 1, 0, "a partly committed texture used at another ordering point");
+    const auto transferring = AgcDriver::Graphics::ImageTableReuses();
+    const auto epoch = AgcDriver::GuestMemory::ThreadCollectEpoch();
+    *reinterpret_cast<float*>(base) = 2.5f;
+    gpu.unlock();
+    const auto transferred = std::async(std::launch::async, [&] {
+        std::lock_guard queueGpu(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::AdoptLatestCollectEpoch();
+        Require(epoch != 0 && AgcDriver::GuestMemory::ThreadCollectEpoch() == epoch,
+                "image table reuse: the committed-table consumer did not adopt the producer's collect epoch");
+        return build();
+    }).get();
+    gpu.lock();
+    Expect(transferring, 0, 1, "a committed CPU write before a different queue adopts the producer's epoch");
+    Require(transferred->SampledTextures().size() == Records &&
+            transferred->SampledTextures().front() != kept->SampledTextures().front(),
+            "image table reuse: the transferred committed snapshot kept the old texture");
+
     GuestArena::GuestArenaCommit_nid_postfix(base + Unit, Unit, PAGE_READWRITE, Unit);
     std::fill_n(reinterpret_cast<float*>(base + Unit), Unit / sizeof(float), 2.5f);
     AgcDriver::GuestMemory::BumpCollectEpoch();
