@@ -343,9 +343,19 @@ char16_t* APS5_VABI u_strFromUTF8Lenient_nid_postfix(char16_t* destination, std:
         writeStatus(IllegalArgument);
         return nullptr;
     }
-    if (!GuestWritable_nid_no_patch(error, sizeof(*error)) ||
-        (destinationLength && !GuestWritable_nid_no_patch(destinationLength, sizeof(*destinationLength))))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    const int savedErrno = errno;
+    {
+        const GuestArena::HostWrite errorWrite(error, sizeof(*error));
+        const bool errorWritable = errorWrite.Open() && GuestWritable_nid_no_patch(error, sizeof(*error));
+        bool lengthWritable = true;
+        if (destinationLength) {
+            const GuestArena::HostWrite lengthWrite(destinationLength, sizeof(*destinationLength));
+            lengthWritable = lengthWrite.Open() && GuestWritable_nid_no_patch(destinationLength, sizeof(*destinationLength));
+        }
+        if (!errorWritable || !lengthWritable)
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+    errno = savedErrno;
     if (sourceLength >= 0 && capacity < sourceLength) {
         writeLength(sourceLength);
         writeStatus(BufferOverflow);

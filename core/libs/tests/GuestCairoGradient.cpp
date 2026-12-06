@@ -10,6 +10,7 @@
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -216,6 +217,8 @@ void CheckStopsOnOtherPatterns() {
     cairo_pattern_set_filter(errored, CAIRO_FILTER_FAST);
     const CairoMatrix identity{1, 0, 0, 1, 0, 0};
     cairo_pattern_set_matrix(errored, &identity);
+    cairo_pattern_set_matrix(errored, nullptr);
+    cairo_pattern_set_matrix(errored, reinterpret_cast<const CairoMatrix*>(std::uintptr_t{0x10}));
     Require(aps5_cairo_pattern_status(Native(errored)) == CAIRO_STATUS_NULL_POINTER);
     cairo_pattern_destroy(errored);
 }
@@ -233,13 +236,18 @@ void CheckDestroyReleasesOneReference() {
 
 void CheckUnreadableMatrixThrows() {
     CairoPattern* pattern = cairo_pattern_create_linear(0, 0, 1, 1);
-    bool threw = false;
-    try {
-        cairo_pattern_set_matrix(pattern, nullptr);
-    } catch (const std::runtime_error&) {
-        threw = true;
-    }
-    Require(threw);
+    const auto faults = [](CairoPattern* target, const CairoMatrix* matrix) {
+        try {
+            cairo_pattern_set_matrix(target, matrix);
+        } catch (const std::runtime_error& error) {
+            return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+        }
+        return false;
+    };
+    Require(faults(pattern, nullptr));
+    Require(faults(pattern, reinterpret_cast<const CairoMatrix*>(std::uintptr_t{0x10})));
+    const CairoMatrix identity{1, 0, 0, 1, 0, 0};
+    Require(faults(nullptr, &identity));
     State state = Read(Native(pattern));
     Require(state.status == CAIRO_STATUS_SUCCESS && state.matrix.xx == 1 && state.matrix.yx == 0);
     cairo_pattern_destroy(pattern);
