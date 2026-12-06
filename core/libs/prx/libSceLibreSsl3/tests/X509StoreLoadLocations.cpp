@@ -221,7 +221,7 @@ void TestFileBundle() {
         Require(std::string(text) == expected);
         free_nid_postfix(der);
     }
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -234,7 +234,7 @@ void TestDuplicateCertificate() {
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == 1);
     Require(ObjectCount(store) == 1);
     Require(LookupCount(store) == 1);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -325,7 +325,7 @@ Codes ErrorsOf(const std::string& path, std::uint64_t earlier, int expectedResul
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == expectedResult);
     const Codes codes = Drain();
     Require(ObjectCount(store) == expectedObjects);
-    Throws([store] { X509_STORE_free_nid_postfix(store); });
+    X509_STORE_free_nid_postfix(store);
     return codes;
 }
 
@@ -411,8 +411,7 @@ int LoadedFrom(const std::string& name, const std::string& contents, int expecte
     LibreSslX509Store* store = NewStore();
     Require(X509_STORE_load_locations_nid_postfix(store, path.c_str(), nullptr) == expectedResult);
     const int count = ObjectCount(store);
-    if (count) Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
-    else X509_STORE_free_nid_postfix(store);
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
     return count;
 }
@@ -515,7 +514,7 @@ void TestHashedDirectory() {
     LibreSslX509Object kept{};
     Require(bySubject(partialLookup, LibreSslX509LookupX509, &name, &kept) == 1);
     Require(ObjectCount(partial) == 1 && kept.data == StoredObject(partial, 0)->data);
-    Require(Throws([partial] { X509_STORE_free_nid_postfix(partial); }));
+    X509_STORE_free_nid_postfix(partial);
     RemovePathAlias_nid_no_patch("/ca-partial");
     std::filesystem::remove_all(partialDirectory, ignored);
 
@@ -533,7 +532,7 @@ void TestHashedDirectory() {
     LibreSslX509Store* empty = NewStore();
     Require(X509_STORE_load_locations_nid_postfix(empty, nullptr, "") == 0);
     X509_STORE_free_nid_postfix(empty);
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     std::filesystem::remove_all(directory, ignored);
 }
 
@@ -548,7 +547,7 @@ void TestAddCertificate() {
     Require(certificate->references == 1);
     Require(X509_STORE_add_cert_nid_postfix(store, nullptr) == 0);
     Require(Throws([certificate] { X509_STORE_add_cert_nid_postfix(nullptr, certificate); }));
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -566,7 +565,7 @@ void TestNegativeControl() {
     Require(!HoldsCertificates(store, 2));
     stack->num += 1;
     Require(HoldsCertificates(store, 2));
-    Require(Throws([store] { X509_STORE_free_nid_postfix(store); }));
+    X509_STORE_free_nid_postfix(store);
     Require(remove_nid_postfix(path.c_str()) == 0);
 }
 
@@ -659,7 +658,7 @@ void TestConvertedNameStrings() {
             Require(std::memcmp(name->canonEnc, test.canonical.data(), test.canonical.size()) == 0);
             Require(HashedFileName(name->canonEnc, test.canonical.size()) == test.hashedName);
         }
-        Throws([store] { X509_STORE_free_nid_postfix(store); });
+        X509_STORE_free_nid_postfix(store);
         Require(remove_nid_postfix(path.c_str()) == 0);
     }
 }
@@ -732,7 +731,7 @@ void TestLatin1LookupName() {
     result = {};
     Require(Throws([&] { bySubject(lookup, LibreSslX509LookupX509, &name, &result); }));
     sk_free_nid_postfix(entries);
-    Throws([store] { X509_STORE_free_nid_postfix(store); });
+    X509_STORE_free_nid_postfix(store);
     std::filesystem::remove_all(directory, ignored);
 }
 
