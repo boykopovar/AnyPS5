@@ -1409,6 +1409,14 @@ class IntervalDigestTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def test_cli_accepts_an_uppercase_summary_extension(self):
+        uppercase = self.path.with_name("upper.JSONL")
+        uppercase.write_bytes(self.path.read_bytes())
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(uppercase), "--json"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)["intervals"]), 4)
+
     def test_window_lines_are_skipped(self):
         self.assertEqual(len(trace_digest.load_intervals(self.path)), 4)
 
