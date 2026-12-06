@@ -123,7 +123,9 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         if (released != 0) {
-            reclaimed += trim(failedHeap(result));
+            const auto heap = failedHeap(result);
+            reclaimed += trim(heap);
+            otherHeapsKept = otherHeapsKept || heap.has_value();
             memory = VK_NULL_HANDLE;
             result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;

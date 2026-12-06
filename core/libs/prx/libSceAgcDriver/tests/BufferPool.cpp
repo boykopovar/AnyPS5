@@ -1174,6 +1174,40 @@ void HostRefusalAfterCacheRelease() {
     Expect(!mock.memoryBytes.contains(host), "a retry after the cache release that ran out of host memory kept the host heap's pooled buffer");
 }
 
+std::unique_ptr<Buffer> cachedHostBuffer;
+
+VkDeviceSize poolingCacheReclaim(VkDeviceSize, bool) {
+    ++reclaimMock.requests;
+    if (cachedHostBuffer == nullptr) return 0;
+    const auto bytes = static_cast<VkDeviceSize>(cachedHostBuffer->Size());
+    cachedHostBuffer.reset();
+    return bytes;
+}
+
+void HostRefusalAfterPooledCacheRelease() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = poolingCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    {
+        DeviceBuffer idle(context, 2 * MiB, usage);
+    }
+    cachedHostBuffer = std::make_unique<Buffer>(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+    const auto host = MemoryOf(cachedHostBuffer->Handle());
+    mock.results = {VK_ERROR_OUT_OF_HOST_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    try {
+        DeviceBuffer placed(context, 8 * MiB, usage);
+        Expect(mock.memoryTypes.at(MemoryOf(placed.Handle())) == 1 && reclaimMock.requests == 1, "a device buffer whose host fallback was refused after the cache release pooled host memory was not placed in host memory after every heap was trimmed");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a host fallback refused after the cache release pooled host memory was not retried after trimming every heap: ") + error.what());
+    }
+    Expect(!mock.memoryBytes.contains(host), "a host fallback refused after the cache release kept the host memory the release pooled");
+    cachedHostBuffer.reset();
+}
+
 void ImageCacheReclaim() {
     mock = MockDevice{};
     reclaimMock = ReclaimMock{};
@@ -1964,6 +1998,7 @@ int main(int argc, char** argv) {
         DeviceRefusalKeepsHostImageMemory();
         HostRefusalAfterDeviceRefusal();
         HostRefusalAfterCacheRelease();
+        HostRefusalAfterPooledCacheRelease();
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
         AttachmentReclaim();
