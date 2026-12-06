@@ -835,6 +835,7 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
             if (HasInitialQueueState(state)) continue;
             const auto item = std::ranges::find(ordered, queue, &ParkedSubmission::queue);
             if (item != ordered.end()) return refuse(queue, item->wait.address, ParkWithPriorQueueState, "the submission");
+            if (queue == 0 && resetGraphics) continue;
             std::snprintf(text, sizeof(text), "idle queue 0x%x retains queue state left by earlier submissions", queue);
             refusal = text;
             return false;

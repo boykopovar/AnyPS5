@@ -408,6 +408,15 @@ void testParkedResumesRefuseUnsavedState() {
     AgcDriverWaitIdle_nid_postfix();
     check(idleRefusal.find("idle queue 0x0 retains queue state left by earlier submissions") != std::string::npos,
           "capturing with changed registers on an idle graphics queue: " + idleRefusal);
+
+    AgcDriverSuspendPoint_nid_postfix();
+    AgcDriverWaitIdle_nid_postfix();
+    gate.store(0, std::memory_order_release);
+    check(sceAgcDriverSubmitAcb(0x20, &computeWait) == 0, "the compute wait after suspend could not be submitted");
+    const auto afterSuspend = refusal();
+    gate.store(1, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(afterSuspend == "the snapshot would resume it", "capturing after a completed suspend reset the next graphics submission: " + afterSuspend);
 }
 
 void testWaitingRecorderAdmitsBesideBlockedFlip() {
