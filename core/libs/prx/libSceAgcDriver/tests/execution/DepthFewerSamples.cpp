@@ -584,12 +584,13 @@ void StencilWritingColorCollapses(std::uint32_t locations, const std::string& wh
             Require(std::ranges::all_of(depthKinds, [](std::size_t count) { return count != 0; }) && std::ranges::none_of(depthBefore, [](const auto& plane) { return std::ranges::any_of(plane, [](float value) { return value == -1.0f; }); }), label + ": the depth draws did not leave stored depth that differs between the stored samples and between texels of each");
             {
                 std::vector<std::uint32_t> commands;
+                AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = write.depthControl, .stencilOperations = write.operations, .stencilRefMask = write.refMask, .shiftX = WritingShift, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations, .records = reinterpret_cast<std::uintptr_t>(EmptyRecord.data())});
                 AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = write.depthControl, .stencilOperations = write.operations, .stencilRefMask = write.refMask, .shiftX = WritingShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[White].data(), .extra = registers, .records = reinterpret_cast<std::uintptr_t>(EmptyRecord.data())});
                 AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = write.depthControl, .stencilOperations = write.operations, .stencilRefMask = write.refMask, .shiftX = WritingShift, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = locations, .pixel = ConstantCode[White].data(), .extra = registers});
                 AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .targetMask = 0xff, .coverAll = true, .aaConfig = FourSamples, .locations = locations, .extra = ResolveRegisters(target)});
                 std::fill(Resolved, Resolved + ColorBlockBytes, std::byte{Untouched});
                 Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
-                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": the indirect stencil-writing color draw with an empty record, the stencil-writing color draw and the CB resolve were not submitted");
+                Require(sceAgcDriverSubmitDcb(&packet) == 0, label + ": a two-sample indirect stencil-writing draw with an empty record, the indirect stencil-writing color draw with an empty record, the stencil-writing color draw and the CB resolve were not submitted");
                 AgcDriverWaitIdle_nid_postfix();
             }
             RequireGuestStencil(after, label + ", after the stencil-writing color draw");
@@ -699,7 +700,7 @@ int main(int argc, char** argv) {
             StencilWritingColorCollapses(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
             StencilWritingColorCollapses(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317)");
             AgcDriverShutdown_nid_postfix();
-            std::puts("color draws that write the stencil of a two-sample target under a four-sample rasterizer wrote stored sample i from coverage sample i and left the stored depth as drawn, an indirect one with an empty record kept the stored sample locations, and a later stencil-EQUAL color draw read the written stencil back");
+            std::puts("color draws that write the stencil of a two-sample target under a four-sample rasterizer wrote stored sample i from coverage sample i and left the stored depth as drawn, indirect draws with an empty record, two-sample and four-sample, kept the stored sample locations, and a later stencil-EQUAL color draw read the written stencil back");
             return 0;
         }
         CoverFollowsAnchoredStencil(0x622ae6aeu, "the standard four-sample locations");

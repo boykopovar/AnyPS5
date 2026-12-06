@@ -4569,10 +4569,15 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         if (stop == 1) return false;
         if (stop == 2) throw std::runtime_error("injected failure after the draw's resources were resolved");
     }
+    std::optional<RenderedSampleLocations> unwrittenRendered;
     if (state.depth && writesDepthTarget(state)) {
-        NoteDepthSurfaceWrite(context, *state.depth);
+        unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
         if (prepared.anchor && prepared.anchor->sourceRendered) NoteDepthSurfaceRendered(context, *state.depth, *prepared.anchor->sourceRendered);
     }
+    const auto skipDraw = [&] {
+        if (unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
+        return false;
+    };
     auto& resources = resolved.resources;
     for (std::size_t index = 0; index < targets.size(); ++index) {
         auto& binding = targets[index];
@@ -4587,7 +4592,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                    (!resources->SampledTextures().empty() || !resources->StorageImages().empty());
         })) {
         inputs.result = DrawResult::NeedsIndividualRecords;
-        return false;
+        return skipDraw();
     }
     if (!stencilReferences.empty() && resources->ChecksFaults()) recordable = false;
     if (!stencilReferences.empty()) {
@@ -4667,7 +4672,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         const auto rangeBytes = args->RangeBytes();
         if (rangeBytes == 0) {
             report(" indirect draw without records");
-            return false;
+            return skipDraw();
         }
         Require(rangeBytes <= std::numeric_limits<std::size_t>::max(), "indirect draw record range overflow");
         if (!gpuIndirectDraws) indirect.path = IndirectDrawPath::Disabled;
@@ -4692,7 +4697,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             if (std::none_of(records.begin(), records.end(), [](const Pm4::DrawArguments& record) { return record.count != 0 && record.instances != 0; })) {
                 CountIndirectDraw(indirect.path, indirect.readMs);
                 report(" indirect draw with empty records");
-                return false;
+                return skipDraw();
             }
         }
     }
@@ -4809,7 +4814,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
             pipeline = ResidentPipelineOrDeferredBuild(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, &storeHash);
             if (pipeline == nullptr) {
                 report(" pipeline building in the background");
-                return false;
+                return skipDraw();
             }
         }
         if (!repeated && pipeline == nullptr) pipeline = CachedPipeline(context, pipelineState, inputs.VertexLayout(), layouts, shaders, attachmentLayout, nullptr, &storeHash);

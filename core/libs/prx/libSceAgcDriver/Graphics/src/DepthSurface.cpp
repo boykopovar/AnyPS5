@@ -4374,17 +4374,20 @@ void SetDepthPublicationHookForTest(void (*hook)(DepthPublicationStage)) {
     depthPublicationHook.store(hook, std::memory_order_release);
 }
 
-void NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target) {
-    if (target.samples == 1u) return;
+std::optional<RenderedSampleLocations> NoteDepthSurfaceWrite(const Context& context, const DepthTarget& target) {
+    if (target.samples == 1u) return std::nullopt;
     std::lock_guard lock(surfacesMutex());
     bool attached = false;
+    std::optional<RenderedSampleLocations> rendered;
     for (const auto& surface : surfaces()) {
         if (surface->active->load(std::memory_order_acquire) && surface->context.device == context.device && holdsTarget(surface->target, target)) {
+            if (!attached) rendered = surface->rendered;
             surface->NoteHostWrite();
             attached = true;
         }
     }
     Require(attached, "a native multisample depth attachment was retired while its draw resolved resources");
+    return rendered;
 }
 
 void NoteDepthSurfaceRendered(const Context& context, const DepthTarget& target, const RenderedSampleLocations& rendered) {
