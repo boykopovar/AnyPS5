@@ -104,14 +104,23 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     if (exhausted(result)) {
         if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
-        const auto heap = failedHeap(result);
-        VkDeviceSize trimmed = 0;
-        if (released != 0 || (otherHeapsKept && !heap.has_value())) {
-            trimmed = trim(heap);
-            otherHeapsKept = otherHeapsKept && heap.has_value();
+        if (released != 0) {
+            reclaimed += trim(failedHeap(result));
+            memory = VK_NULL_HANDLE;
+            result = allocateMemory(device, &allocation, nullptr, &memory);
+            ++attempts;
         }
+    }
+    const auto trimKept = [&] {
+        otherHeapsKept = false;
+        const auto trimmed = trim(std::nullopt);
         reclaimed += trimmed;
-        if (released != 0 || trimmed != 0) {
+        return trimmed;
+    };
+    if (exhausted(result) && result != VK_ERROR_OUT_OF_DEVICE_MEMORY && otherHeapsKept) {
+        const auto trimmed = trimKept();
+        if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
+        if (trimmed != 0) {
             memory = VK_NULL_HANDLE;
             result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;
@@ -125,8 +134,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         result = allocateMemory(device, &host, nullptr, &memory);
         ++attempts;
         if (exhausted(result) && otherHeapsKept) {
-            const auto trimmed = trim(*hostType < memoryProperties.memoryTypeCount ? std::optional<std::uint32_t>(memoryProperties.memoryTypes[*hostType].heapIndex) : std::nullopt);
-            reclaimed += trimmed;
+            const auto trimmed = trimKept();
             if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;
             if (trimmed != 0) {
                 memory = VK_NULL_HANDLE;

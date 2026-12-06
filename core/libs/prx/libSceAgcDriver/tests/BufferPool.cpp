@@ -1147,6 +1147,29 @@ void CacheReclaimRecovery() {
     Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "the failed cache release leaked a resource");
 }
 
+void HostRefusalAfterCacheRelease() {
+    mock = MockDevice{};
+    reclaimMock = ReclaimMock{};
+    auto context = budgetContext();
+    context.cacheReclaim = mockCacheReclaim;
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    VkDeviceMemory host = VK_NULL_HANDLE;
+    {
+        Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        host = MemoryOf(staging.Handle());
+    }
+    ExternalAllocation(4 * MiB);
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    try {
+        DeviceBuffer retried(context, 8 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Expect(mock.memoryTypes.at(MemoryOf(retried.Handle())) == 0 && reclaimMock.requests == 1, "a device buffer whose retry after the cache release ran out of host memory was not allocated in device-local memory after every heap was trimmed");
+    } catch (const std::exception& error) {
+        Expect(false, std::string("a retry after the cache release that ran out of host memory was not retried after trimming every heap: ") + error.what());
+    }
+    Expect(!mock.memoryBytes.contains(host), "a retry after the cache release that ran out of host memory kept the host heap's pooled buffer");
+}
+
 void ImageCacheReclaim() {
     mock = MockDevice{};
     reclaimMock = ReclaimMock{};
@@ -1936,6 +1959,7 @@ int main(int argc, char** argv) {
         DeviceRefusalKeepsHostSlots();
         DeviceRefusalKeepsHostImageMemory();
         HostRefusalAfterDeviceRefusal();
+        HostRefusalAfterCacheRelease();
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
         AttachmentReclaim();
