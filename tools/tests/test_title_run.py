@@ -214,6 +214,8 @@ class AnalysisTests(unittest.TestCase):
         self.assertEqual(title_run.first_error("libc++abi: terminating\n"), "libc++abi: terminating")
         self.assertEqual(title_run.first_error("libc++abi: warning\nall fine\n"), "")
         self.assertEqual(title_run.first_error("libc++abi: terminating-handler\nFATAL: abort()\n"), "FATAL: abort()")
+        self.assertEqual(title_run.first_error("libc++abi.dylib: terminating with uncaught exception of type std::runtime_error: lost\n"),
+                         "libc++abi.dylib: terminating with uncaught exception of type std::runtime_error: lost")
 
     def test_first_error_reports_a_module_that_did_not_load(self):
         text = "[time] scheduler tick raised to 0.5 ms\nFailed to load module: libs/libSceSystemService.prx\nGetLastError: 127 - The specified procedure could not be found.\n"
