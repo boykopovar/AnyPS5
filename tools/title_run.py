@@ -814,8 +814,14 @@ def path_locations(path):
 
 
 def linked_path(path):
-    return path.is_symlink() or (os.name == "nt" and path.exists() and
-                                 path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    if path.is_symlink():
+        return True
+    if os.name != "nt" or not path.exists():
+        return False
+    try:
+        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except FileNotFoundError:
+        return False
 
 
 class PathChecks:
@@ -965,7 +971,11 @@ def validate_layout(args, found, ids, titles, source, platform, packages=None):
         protected_directories.add(identity)
         if package:
             package_directories.add(identity)
-        with os.scandir(tree) as entries:
+        try:
+            listing = os.scandir(tree)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        with listing as entries:
             for entry in entries:
                 path = tree / entry.name
                 directory = entry.is_dir()

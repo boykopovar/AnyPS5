@@ -698,6 +698,9 @@ int APS5_VABI sceAudioOutSetVolume(int handle, std::uint32_t flag, int* vol) {
     if (port == nullptr) {
         return missingPortError(handle);
     }
+    if ((flag & 0xffu) == 0) {
+        return -2144993261;
+    }
     const bool isStd = formatIsStd(port->format);
     for (int i = 0; port->type == PORT_TYPE_MAIN && i < port->channels; i++) {
         const std::uint32_t srcIdx = isStd ? STD_8CH_MAP[i] : static_cast<std::uint32_t>(i);
