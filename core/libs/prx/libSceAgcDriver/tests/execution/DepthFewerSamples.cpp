@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTextureLayout.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -25,12 +26,30 @@
 #include <functional>
 #include <initializer_list>
 #include <iostream>
+#include <memory>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
+
+namespace AgcDriver {
+
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::shared_ptr<VulkanDevice> GetDevice() { return Driver::Get().device.Load(); }
+};
+
+}
 
 namespace {
 
@@ -432,6 +451,86 @@ void ReusedTwinFollowsEachSource(std::uint32_t locations, const std::string& wha
     }
 }
 
+struct LocatedBarrier {
+    std::uint32_t perPixel;
+    VkExtent2D grid;
+    std::vector<VkSampleLocationEXT> locations;
+};
+
+std::mutex LocatedBarriersMutex;
+std::vector<LocatedBarrier> LocatedBarriers;
+PFN_vkCmdPipelineBarrier NativeBarrier = nullptr;
+
+VKAPI_ATTR void VKAPI_CALL TraceBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStages, VkPipelineStageFlags destinationStages, VkDependencyFlags dependencies, std::uint32_t memoryCount, const VkMemoryBarrier* memory, std::uint32_t bufferCount, const VkBufferMemoryBarrier* buffers, std::uint32_t imageCount, const VkImageMemoryBarrier* images) {
+    for (std::uint32_t index = 0; index < imageCount; ++index) {
+        for (auto* next = static_cast<const VkBaseInStructure*>(images[index].pNext); next != nullptr; next = next->pNext) {
+            if (next->sType != VK_STRUCTURE_TYPE_SAMPLE_LOCATIONS_INFO_EXT) continue;
+            const auto* info = reinterpret_cast<const VkSampleLocationsInfoEXT*>(next);
+            const std::lock_guard lock(LocatedBarriersMutex);
+            LocatedBarriers.push_back({info->sampleLocationsPerPixel, info->sampleLocationGridSize, {info->pSampleLocations, info->pSampleLocations + info->sampleLocationsCount}});
+        }
+    }
+    NativeBarrier(commands, sourceStages, destinationStages, dependencies, memoryCount, memory, bufferCount, buffers, imageCount, images);
+}
+
+struct BarrierTrace {
+    AgcDriver::Graphics::DeviceFunctions* functions = nullptr;
+    PFN_vkCmdPipelineBarrier replaced = nullptr;
+    BarrierTrace() {
+        const auto device = AgcDriver::DriverDetail::DriverTestAccess::GetDevice();
+        Require(device != nullptr, "the driver has no Vulkan device to trace barriers on");
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+        functions = const_cast<AgcDriver::Graphics::DeviceFunctions*>(context.functions);
+        Require(functions != nullptr, "the driver's device function table is unavailable");
+        NativeBarrier = reinterpret_cast<PFN_vkCmdPipelineBarrier>(context.deviceProc(context.device, "vkCmdPipelineBarrier"));
+        Require(NativeBarrier != nullptr, "vkCmdPipelineBarrier is unavailable");
+        replaced = functions->cmdPipelineBarrier;
+        LocatedBarriers.clear();
+        functions->cmdPipelineBarrier = TraceBarrier;
+    }
+    ~BarrierTrace() { functions->cmdPipelineBarrier = replaced; }
+    BarrierTrace(const BarrierTrace&) = delete;
+    BarrierTrace& operator=(const BarrierTrace&) = delete;
+};
+
+bool SameLocation(const VkSampleLocationEXT& location, std::uint32_t locations, std::uint32_t sample) {
+    const auto [x, y] = Location(locations, sample);
+    return location.x == 0.5f + static_cast<float>(x) / 16.0f && location.y == 0.5f + static_cast<float>(y) / 16.0f;
+}
+
+void SourceCopyNamesItsRenderedLocations(std::uint32_t sourceLocations, bool sourceCustom, std::uint32_t coverLocations, const std::string& what) {
+    const AnchorTarget target{PlainColor, Rgba8Blended, FourFragments, nullptr, nullptr, "a four-sample color target"};
+    std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+    {
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = sourceLocations});
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, what + ": the two-sample stencil fill was not submitted");
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    std::vector<LocatedBarrier> barriers;
+    {
+        const BarrierTrace trace;
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(target.color), .colorInfo = target.info, .depthControl = StencilEnable | Equal, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = FourSamples, .eqaa = EqaaAnchors, .locations = coverLocations, .pixel = ConstantCode[White].data(), .extra = TargetRegisters(target)});
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, what + ": the stencil-tested color draw was not submitted");
+        AgcDriverWaitIdle_nid_postfix();
+        const std::lock_guard lock(LocatedBarriersMutex);
+        barriers = LocatedBarriers;
+    }
+    std::size_t stored = 0;
+    for (const auto& barrier : barriers) {
+        const auto count = barrier.perPixel * barrier.grid.width * barrier.grid.height;
+        Require(barrier.locations.size() == count, what + ": a barrier names " + std::to_string(barrier.locations.size()) + " sample locations for " + std::to_string(barrier.perPixel) + " per pixel over a " + std::to_string(barrier.grid.width) + "x" + std::to_string(barrier.grid.height) + " grid");
+        const auto locations = barrier.perPixel == 2u ? sourceLocations : coverLocations;
+        Require(barrier.perPixel == 2u || barrier.perPixel == 4u, what + ": a barrier names " + std::to_string(barrier.perPixel) + " sample locations per pixel");
+        for (std::size_t index = 0; index < count; ++index) Require(SameLocation(barrier.locations[index], locations, static_cast<std::uint32_t>(index % barrier.perPixel)), what + ": a barrier over " + std::to_string(barrier.perPixel) + " samples names location (" + std::to_string(barrier.locations[index].x) + ", " + std::to_string(barrier.locations[index].y) + ") for sample " + std::to_string(index % barrier.perPixel) + ", not the one the " + (barrier.perPixel == 2u ? "stored target was rendered with" : "color draw rasterizes with"));
+        if (barrier.perPixel == 2u) ++stored;
+    }
+    Require(!sourceCustom || stored != 0, what + ": the copy of the stored samples recorded no barrier naming the custom locations the stored target was rendered with");
+}
+
 constexpr std::uint8_t PriorStencil = 0x93;
 constexpr float WritingShift = -4.0f;
 
@@ -718,12 +817,18 @@ int main(int argc, char** argv) {
         CoverFollowsAnchoredStencil(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
         SkipUnsupportedLocations([] { CoverFollowsAnchoredStencil(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317), whose samples 2 and 3 are assumed to take the lower stored sample of a tie"); }, "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stencil-testing color draws is skipped, the device lacks VK_EXT_sample_locations for its sample count");
         ReusedTwinFollowsEachSource(0x622ae6aeu, "two color draws in one submission reusing one expanded depth target after different stencil fills");
+        SkipUnsupportedLocations([] { SourceCopyNamesItsRenderedLocations(0xa66au, true, 0x622ae6aeu, "a target stored at two samples at (-6,6) and (6,-6), read by a color draw at the standard four-sample locations"); }, "the custom two-sample source locations case is skipped, the device lacks VK_EXT_sample_locations for two samples");
+        SkipUnsupportedLocations([] { SourceCopyNamesItsRenderedLocations(StandardTwoSampleLocations, false, 0x22eea66au, "a target stored at the standard two-sample locations, read by a color draw at (-6,6), (6,-6), (-2,-2) and (2,2)"); }, "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stored-sample copy is skipped, the device lacks VK_EXT_sample_locations for its sample count");
         MemoryWritingPixelShaderRefusedThenShutdown();
         std::puts("a two-sample stencil target under a four-sample rasterizer kept the coverage of the first two samples for draws that write no color, gave color-writing draws each coverage sample's nearest stored sample, and refused a pixel shader that stores to memory");
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
         try { AgcDriverShutdown_nid_postfix(); } catch (...) {}
+        if (std::string_view(error.what()).find("cannot hold 2 samples on this device") != std::string_view::npos) {
+            std::puts("skipped, the device does not offer 2 samples for the depth/stencil format the test target uses");
+            return VulkanTestSkipped;
+        }
+        std::cerr << error.what() << '\n';
         return 1;
     }
 }
