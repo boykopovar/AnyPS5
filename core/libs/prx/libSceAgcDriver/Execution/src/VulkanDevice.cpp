@@ -134,6 +134,75 @@ extern char** environ;
 
 namespace AgcDriver {
 
+namespace {
+
+std::uint64_t InstalledHostMemory() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    return GlobalMemoryStatusEx(&status) != 0 ? static_cast<std::uint64_t>(status.ullTotalPhys) : 0u;
+#else
+    const auto pages = ::sysconf(_SC_PHYS_PAGES);
+    const auto pageSize = ::sysconf(_SC_PAGESIZE);
+    return pages > 0 && pageSize > 0 ? static_cast<std::uint64_t>(pages) * static_cast<std::uint64_t>(pageSize) : 0u;
+#endif
+}
+
+#ifndef _WIN32
+std::optional<std::uint64_t> ReadNumberAfter(const std::string& path, std::string_view label) {
+    std::ifstream file(path);
+    std::string line;
+    while (std::getline(file, line)) {
+        if (!line.starts_with(label)) continue;
+        const auto value = line.find_first_of("0123456789", label.size());
+        if (value == std::string::npos) return std::nullopt;
+        return std::strtoull(line.c_str() + value, nullptr, 10);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::uint64_t> CgroupHeadroom() {
+    const auto cgroup = [] {
+        std::ifstream file("/proc/self/cgroup");
+        std::string line;
+        while (std::getline(file, line)) if (line.starts_with("0::")) return std::optional<std::string>{line.substr(3)};
+        return std::optional<std::string>{};
+    }();
+    if (!cgroup.has_value()) return std::nullopt;
+    return CgroupHeadroomUnder("/sys/fs/cgroup", *cgroup, [](const std::string& path) -> std::optional<std::string> {
+        std::ifstream file(path);
+        std::string text;
+        if (!(file >> text)) return std::nullopt;
+        return text;
+    });
+}
+#endif
+
+std::optional<std::uint64_t> BackgroundCompileHeadroom() {
+#ifdef _WIN32
+    MEMORYSTATUSEX status{};
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status) == 0) return std::nullopt;
+    return std::min(static_cast<std::uint64_t>(status.ullAvailPageFile), static_cast<std::uint64_t>(status.ullAvailPhys));
+#else
+    auto headroom = ReadNumberAfter("/proc/meminfo", "MemAvailable:");
+    if (headroom.has_value()) *headroom *= 1024u;
+    if (const auto cgroup = CgroupHeadroom(); cgroup.has_value()) headroom = headroom.has_value() ? std::min(*headroom, *cgroup) : *cgroup;
+    return headroom;
+#endif
+}
+
+}
+
+CompileBudget& BackgroundCompileBudget() {
+    static CompileBudget budget(BackgroundCompileLimitFor(std::getenv("APS5_BACKGROUND_COMPILE_KIB")), [] {
+        auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), InstalledHostMemory());
+        memory.headroom = BackgroundCompileHeadroom;
+        return memory;
+    }());
+    return budget;
+}
+
 std::string SoftwareFallbackWarning(VkPhysicalDeviceType selectedType, std::string_view selectedName, std::string_view hardwareName, PresentationRejection rejection, bool requested) {
     if (requested || selectedType != VK_PHYSICAL_DEVICE_TYPE_CPU || hardwareName.empty() || rejection == PresentationRejection::None) return {};
     const auto reason = rejection == PresentationRejection::MissingSwapchain ? "does not support VK_KHR_swapchain" : "cannot present to this window with a graphics and compute queue";
