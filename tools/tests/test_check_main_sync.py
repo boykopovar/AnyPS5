@@ -318,6 +318,49 @@ class CheckMainSyncPathTests(CheckMainSyncFixture):
         found = tool.merged_pull_requests(self.repo.path, "literal-base", "HEAD", ["item[1].txt"])
         self.assertEqual(set(found), {70001})
 
+    def test_merged_pull_history_survives_a_shared_path_list_longer_than_one_command_line(self):
+        paths = [f"many/file{index:03}.txt" for index in range(700)]
+        (self.repo.path / "many").mkdir()
+        for name in paths:
+            self.repo.write(name, "initial")
+        self.repo.commit("many baseline")
+        self.repo.git("tag", "many-base")
+        for name in paths:
+            self.repo.write(name, "changed")
+        self.repo.commit("change all files (#70003)")
+        self.repo.write(paths[-1], "changed again")
+        self.repo.commit("change the last file (#70004)")
+        run = subprocess.run
+
+        def limited_run(command, *args, **kwargs):
+            if len(command) > 300:
+                raise OSError(206, "The filename or extension is too long")
+            return run(command, *args, **kwargs)
+
+        with unittest.mock.patch.object(check_main_sync.subprocess, "run", limited_run):
+            found = check_main_sync.merged_pull_requests(self.repo.path, "many-base", "HEAD", paths)
+        self.assertEqual(list(found), [70004, 70003])
+
+    def test_merged_pull_history_splits_long_shared_paths_by_command_line_length(self):
+        self.repo.write("short.txt", "initial")
+        self.repo.commit("long baseline")
+        self.repo.git("tag", "long-base")
+        self.repo.write("short.txt", "changed")
+        self.repo.commit("change the short file (#70005)")
+        run = subprocess.run
+
+        def limited_run(command, *args, **kwargs):
+            if len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2 + 1 > 32767:
+                raise OSError(206, "The filename or extension is too long")
+            return run(command, *args, **kwargs)
+
+        for filler in ("x" * 300, "😀" * 150):
+            with self.subTest(filler=filler[:1]):
+                paths = [f"missing/{index:03}/" + filler for index in range(190)] + ["short.txt"]
+                with unittest.mock.patch.object(check_main_sync.subprocess, "run", limited_run):
+                    found = check_main_sync.merged_pull_requests(self.repo.path, "long-base", "HEAD", paths)
+                self.assertEqual(list(found), [70005])
+
 
 
 

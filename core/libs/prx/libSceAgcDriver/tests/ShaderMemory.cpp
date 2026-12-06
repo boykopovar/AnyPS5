@@ -7204,6 +7204,152 @@ void verifySplitWaterfallImageTable() {
     }
 }
 
+void verifyBindlessHeapLowering() {
+    using namespace ShaderRecompiler;
+    static TableTexture textures[2];
+    alignas(4096) static TableGuest guest;
+    auto& heap = guest.heap;
+    std::fill(heap.begin(), heap.end(), std::array<std::uint32_t, 8>{});
+    heap[0] = TableT(textures[0].bytes.data(), TableFormat8888UNorm, TableType2D);
+    heap[1] = TableT(textures[1].bytes.data(), TableFormat32UInt, TableType2D);
+    heap[2] = heap[1];
+    heap[3] = heap[0];
+    FillTableSrt(guest, heap.data(), 32u, 4u);
+    const auto userData = TableUserData(guest);
+
+    auto bindlessRequest = TableRequest(TableWholeCode, userData);
+    bindlessRequest.target.bindlessImages = true;
+    const auto bindless = CompileTable(bindlessRequest);
+    require(bindless.result && bindless.result->bindlessHeap, "bindless heap lowering: TableWholeCode was not lowered to the bindless heap");
+    require(TableBinding(*bindless.result, DescriptorRole::ImageTable) == nullptr, "bindless heap lowering: bindless lowering kept an ImageTable binding");
+    require(bindless.result->bindlessTables.size() == 1u, "bindless heap lowering: expected 1 bindless table registration");
+    const auto& reg = bindless.result->bindlessTables[0];
+    require(reg.base == static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(heap.data())) && reg.records == 4u && reg.stride == 32u, "bindless heap lowering: bindless table registration base, records or stride is wrong");
+    require(!reg.uses.empty() && ResourceMaterializer::FindBindlessInterface(reg.uses[0].interfaceId) != nullptr, "bindless heap lowering: bindless table use interfaceId is missing or unregistered");
+
+    const auto disabledRequest = TableRequest(TableWholeCode, userData);
+    const auto disabled = CompileTable(disabledRequest);
+    require(disabled.result && !disabled.result->bindlessHeap && disabled.result->bindlessTables.empty() && TableBinding(*disabled.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: disabled target used the bindless heap");
+
+    const auto storageCode = WithImageOperation(TableWholeCode, 0xf0200f08u, false);
+    auto storageRequest = TableRequest(storageCode, userData);
+    storageRequest.target.bindlessImages = true;
+    const auto storage = CompileTable(storageRequest);
+    require(storage.result && !storage.result->bindlessHeap && storage.result->bindlessTables.empty() && TableBinding(*storage.result, DescriptorRole::ImageStorageTable) != nullptr, "bindless heap fallback: storage table lowered to the bindless heap");
+
+    const auto packedCode = WithImageOperation(TableWholeCode, 0xf0080f08u, false);
+    auto packedRequest = TableRequest(packedCode, userData);
+    packedRequest.target.bindlessImages = true;
+    const auto packed = CompileTable(packedRequest);
+    require(packed.result && !packed.result->bindlessHeap && packed.result->bindlessTables.empty() && TableBinding(*packed.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: packed table op lowered to the bindless heap");
+
+    for (std::uint32_t entry = 0; entry < 4u; ++entry) heap[entry] = TableT(textures[entry & 1u].bytes.data(), TableFormat16UNorm, TableType2D);
+    const auto by2Code = WithImageOperation(TableWholeCode, 0xf1080308u, false);
+    auto by2Request = TableRequest(by2Code, userData);
+    by2Request.target.bindlessImages = true;
+    const auto by2 = CompileTable(by2Request);
+    require(by2.result && !by2.result->bindlessHeap && by2.result->bindlessTables.empty() && TableBinding(*by2.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: BY2 table op lowered to the bindless heap");
+
+    alignas(512) static std::array<std::array<std::uint32_t, 64>, 2> nestedRecords{};
+    alignas(256) static std::array<std::array<std::uint32_t, 16>, 2> nestedPalettes{};
+    alignas(256) static std::array<std::uint32_t, 16> nestedRoot{};
+    alignas(256) static std::array<std::uint32_t, 16> nestedKeys{};
+    alignas(256) static std::array<std::uint32_t, 16> nestedOutput{};
+    alignas(256) static std::array<std::uint32_t, 16> nestedSrt{};
+    nestedRecords = {};
+    nestedPalettes = {};
+    nestedRoot = {};
+    nestedKeys = {};
+    for (std::uint32_t outer = 0; outer < 2u; ++outer) {
+        auto child = TableV(nestedPalettes[outer].data(), 64u, 1u);
+        child[3] = 0x31016facu;
+        std::copy(child.begin(), child.end(), nestedRecords[outer].begin() + 40u);
+        const auto descriptor = TableT(textures[outer].bytes.data(), TableFormat8888UNorm, TableType2D);
+        std::copy(descriptor.begin(), descriptor.end(), nestedPalettes[outer].begin());
+        std::copy(descriptor.begin(), descriptor.end(), nestedPalettes[outer].begin() + 8u);
+        const auto pointer = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(nestedRecords[outer].data()));
+        nestedRoot[outer * 4u + 2u] = static_cast<std::uint32_t>(pointer);
+        nestedRoot[outer * 4u + 3u] = static_cast<std::uint32_t>(pointer >> 32u);
+    }
+    const auto rootV = TableV(nestedRoot.data(), 0u, 64u);
+    const auto keysV = TableV(nestedKeys.data(), 0u, 16u);
+    const auto outputV = TableV(nestedOutput.data(), 0u, 16u);
+    std::copy(rootV.begin(), rootV.end(), nestedSrt.begin());
+    std::copy(keysV.begin(), keysV.end(), nestedSrt.begin() + 4u);
+    std::copy(outputV.begin(), outputV.end(), nestedSrt.begin() + 8u);
+    nestedSrt[12] = 0x92u;
+    nestedSrt[13] = (4u * 256u) << 12u;
+    nestedSrt[14] = 0u;
+    nestedSrt[15] = 0u;
+    const std::vector<std::uint32_t> nestedCode{
+        0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+        0x8f108302u, 0xf4200444u, 0x20000000u, 0xf4200504u, 0x20000004u, 0x8f128411u, 0x8f148514u,
+        0xf4240b02u, 0x24000008u, 0xf4080616u, 0xfa0000a0u, 0xf42c090cu, 0x28000000u,
+        0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
+        0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+    };
+    const auto nestedAddr = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(nestedSrt.data()));
+    const std::array<std::uint32_t, 2> nestedUserData{static_cast<std::uint32_t>(nestedAddr), static_cast<std::uint32_t>(nestedAddr >> 32u)};
+    auto nestedRequest = TableRequest(nestedCode, nestedUserData);
+    nestedRequest.context.compute = ShaderComputeStageInfo{{64u, 1u, 1u}, 0u, {true, false, false}, false, 1u};
+    nestedRequest.target.bindlessImages = true;
+    const auto nestedPlan = GetResourcePlan(nestedRequest);
+    require(nestedPlan->info.images.size() == 1u && nestedPlan->info.images[0].nestedTable, "bindless heap fallback: nested test program was not classified as nestedTable");
+    const auto nested = CompileTable(nestedRequest);
+    require(nested.result && !nested.result->bindlessHeap && nested.result->bindlessTables.empty() && TableBinding(*nested.result, DescriptorRole::ImageTable) != nullptr, "bindless heap fallback: nested table lowered to the bindless heap");
+
+    auto runtimeSamplerCode = nestedCode;
+    runtimeSamplerCode.insert(runtimeSamplerCode.begin() + 21, {0x361c0081u, 0x341c1c83u, 0xe0341020u, 0x80020c0eu, 0xbf8c0070u, 0x7e60050cu, 0x7e62050du, 0xf4080818u, 0xfa000000u, 0xbf8cc07fu});
+    auto runtimeSamplerRequest = TableRequest(runtimeSamplerCode, nestedUserData);
+    runtimeSamplerRequest.context.compute = nestedRequest.context.compute;
+    runtimeSamplerRequest.target.bindlessImages = true;
+    std::string refusal;
+    try {
+        static_cast<void>(CompileTable(runtimeSamplerRequest));
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime S# address on a nested table was not refused by the resource analysis: " + refusal).c_str());
+
+    for (std::uint32_t entry = 0; entry < 4u; ++entry) heap[entry] = TableT(textures[entry & 1u].bytes.data(), TableFormat8888UNorm, TableType2D);
+    const std::array<std::uint32_t, 4> paletteSampler{0x92u, (4u * 256u) << 12u, 0u, 0u};
+    for (std::uint32_t outer = 0; outer < 2u; ++outer) {
+        nestedPalettes[outer].fill(0u);
+        std::copy(paletteSampler.begin(), paletteSampler.end(), nestedPalettes[outer].begin());
+        std::copy(paletteSampler.begin(), paletteSampler.end(), nestedPalettes[outer].begin() + 8u);
+    }
+    auto flatImageV = TableV(heap.data(), 128u, 1u);
+    flatImageV[3] = 0x31016facu;
+    std::copy(flatImageV.begin(), flatImageV.end(), nestedSrt.begin() + 12u);
+    const std::vector<std::uint32_t> nestedSamplerCode{
+        0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080300u, 0xfa000030u,
+        0x8f108302u, 0xf4200444u, 0x20000000u, 0xf4200504u, 0x20000004u, 0x8f128411u, 0x8f148514u,
+        0xf4240b02u, 0x24000008u, 0xf4080616u, 0xfa0000a0u, 0xf42c0906u, 0x28000000u, 0xf428080cu, 0x28000000u,
+        0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
+        0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+    };
+    auto nestedSamplerRequest = TableRequest(nestedSamplerCode, nestedUserData);
+    nestedSamplerRequest.context.compute = nestedRequest.context.compute;
+    nestedSamplerRequest.target.bindlessImages = true;
+    const auto nestedSamplerPlan = GetResourcePlan(nestedSamplerRequest);
+    require(nestedSamplerPlan->info.images.size() == 1u && !nestedSamplerPlan->info.images[0].nestedTable && nestedSamplerPlan->info.samplers.size() == 1u && nestedSamplerPlan->info.samplers[0].nestedTable, "bindless heap fallback: nested sampler table was not classified as nestedTable");
+    const auto nestedSampler = CompileTable(nestedSamplerRequest);
+    require(nestedSampler.result && !nestedSampler.result->bindlessHeap && nestedSampler.result->bindlessTables.empty() && TableBinding(*nestedSampler.result, DescriptorRole::ImageTable) != nullptr && TableBinding(*nestedSampler.result, DescriptorRole::SamplerTable) != nullptr, "bindless heap fallback: flat image table paired with nested sampler table lowered to the bindless heap");
+
+    auto runtimeImageNestedSamplerCode = nestedSamplerCode;
+    runtimeImageNestedSamplerCode.insert(runtimeImageNestedSamplerCode.begin() + 23, {0x361c0081u, 0x341c1c83u, 0xe0341020u, 0x80020c0eu, 0xbf8c0070u, 0x7e60050cu, 0x7e62050du, 0xf40c0918u, 0xfa000000u, 0xbf8cc07fu});
+    auto runtimeImageNestedSamplerRequest = TableRequest(runtimeImageNestedSamplerCode, nestedUserData);
+    runtimeImageNestedSamplerRequest.context.compute = nestedRequest.context.compute;
+    runtimeImageNestedSamplerRequest.target.bindlessImages = true;
+    refusal.clear();
+    try {
+        static_cast<void>(CompileTable(runtimeImageNestedSamplerRequest));
+    } catch (const std::exception& error) {
+        refusal = error.what();
+    }
+    require(refusal.find("its descriptor address is known only at run time") != std::string::npos, ("bindless heap fallback: a runtime T# address paired with a nested sampler table was not refused by the resource analysis: " + refusal).c_str());
+}
+
 void verifyDescriptorPhis() {
     using namespace ShaderRecompiler;
     {
@@ -9199,7 +9345,7 @@ void verifyPixelRequestSerialization() {
     minimal.context.pixel->layerExported = true;
     minimal.context.pixel->ditheredAlphaToCoverage = true;
     const auto encoded = serializer.Serialize(minimal);
-    require(requestPrefix(encoded, 8u) == "NVNQQUEAAAA=", "new requests did not use serialization version 65");
+    require(requestPrefix(encoded, 8u) == "NVNQQUIAAAA=", "new requests did not use serialization version 66");
     auto withBarycentric = minimal;
     withBarycentric.target.fragmentBarycentricBuiltins = true;
     require(serializer.Deserialize(serializer.Serialize(withBarycentric)).request.target.fragmentBarycentricBuiltins && !serializer.Deserialize(encoded).request.target.fragmentBarycentricBuiltins, "barycentric built-ins were lost in serialization");
@@ -9320,7 +9466,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUIAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUMAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -9378,8 +9524,8 @@ std::vector<std::uint8_t> decodeBase64(std::string_view text) {
 }
 
 std::vector<std::uint8_t> version56Bytes(std::vector<std::uint8_t> bytes) {
-    require(bytes.size() > 23u && bytes[4] == 65u, "a legacy fixture did not start from serialization version 65");
-    bytes.resize(bytes.size() - 15u);
+    require(bytes.size() > 34u && bytes[4] == 66u, "a legacy fixture did not start from serialization version 66");
+    bytes.resize(bytes.size() - 26u);
     bytes[4] = 56u;
     return bytes;
 }
@@ -9440,9 +9586,9 @@ void verifyEmulatedBarycentricRequests() {
     require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics && serializer.Serialize(replay.request) == encoded, "emulated barycentrics were lost in serialization");
     auto bytes = decodeBase64(serializer.Serialize(request));
     auto flagged = decodeBase64(encoded);
-    require(bytes[4] == 65u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
+    require(bytes[4] == 66u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
     auto legacyBytes = bytes;
-    legacyBytes.resize(legacyBytes.size() - 9u);
+    legacyBytes.resize(legacyBytes.size() - 20u);
     legacyBytes[4] = 62u;
     const auto legacy = serializer.Deserialize(encodeBase64(legacyBytes));
     require(legacy.request.graphics.has_value() && !legacy.request.graphics->emulateBarycentrics, "a version 62 request emulated barycentrics");
@@ -9451,7 +9597,7 @@ void verifyEmulatedBarycentricRequests() {
     require(legacyKey == native && serializer.Serialize(legacy.request) == serializer.Serialize(request), "a version 62 request changed its cache key or its upgraded bytes");
     flagged[4] = 62u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "unexpected trailing data", "a version 62 request accepted an emulated barycentrics flag");
-    flagged[4] = 65u;
+    flagged[4] = 66u;
     flagged.back() = 0u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "flag is clear", "a written but clear emulated barycentrics flag was accepted");
     auto orphanBytes = decodeBase64(serializer.Serialize(unset));
@@ -9706,7 +9852,7 @@ void verifyVertexInfoVersion19() {
     require(mergingBytes.size() == plainPixel.size() && std::equal(plainPixel.begin(), plainPixel.begin() + mergeOffset, mergingBytes.begin()) && mergingBytes[mergeOffset] == 3u && mergingBytes[mergeOffset + 1] == 0x0fu && mergingBytes[mergeOffset + 2] == 0xf0u && mergingBytes[mergeOffset + 5] == 2u && mergingBytes[mergeOffset + 6] == 1u && mergingBytes[mergeOffset + 34] == 0xefu && mergingBytes[mergeOffset + 37] == 0x89u && mergingBytes[mergeOffset + 38] == 1u && mergingBytes[mergeOffset + 39] == 1u && mergingBytes[mergeOffset + 40] == 0u && mergingBytes[mergeOffset + 41] == static_cast<std::uint8_t>(ColorExportPacking::Float11_11_10) && mergingBytes[mergeOffset + 42] == 0x01u && mergingBytes[mergeOffset + 45] == 0x20u && mergingBytes[mergeOffset + 46] == 1u && mergingBytes[mergeOffset + 47] == 2u && mergingBytes[mergeOffset + 51] == 0x05u && mergingBytes[mergeOffset + 52] == 0x01u && std::equal(plainPixel.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes), plainPixel.end(), mergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes)), "the color target merge is not the 55 bytes the version 54 pixel info adds after the sample order");
     require(serializer.Deserialize(serializer.Serialize(merging)).request.context.pixel->targetMerges == merging.context.pixel->targetMerges, "a serialized request lost its color target merge");
     auto version54 = mergingBytes;
-    version54.resize(version54.size() - 15u);
+    version54.resize(version54.size() - 26u);
     version54.erase(version54.begin() + mergeOffset + 40, version54.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes));
     version54[4] = 54u;
     auto version53 = version54;
@@ -9743,7 +9889,7 @@ void verifyVertexInfoVersion19() {
         at[3] = flags;
     };
     auto blendVersion49 = blendMergingBytes;
-    blendVersion49.resize(blendVersion49.size() - 15u);
+    blendVersion49.resize(blendVersion49.size() - 26u);
     blendRecordToVersion49(blendVersion49, mergeOffset);
     blendVersion49.resize(blendVersion49.size() - 5u);
     blendVersion49[4] = 49u;
@@ -9755,7 +9901,7 @@ void verifyVertexInfoVersion19() {
     require(twoMergingBytes.size() == blendMergingBytes.size() + mergeBytes + blendPayloadBytes && twoMergingBytes[static_cast<std::size_t>(twoMergingFlags)] == 0x03u && std::equal(blendMergingBytes.begin() + mergeOffset, blendMergingBytes.begin() + twoMergingFlags, twoMergingBytes.begin() + mergeOffset) && std::equal(blendMergingBytes.begin() + twoMergingFlags + 1, blendMergingBytes.begin() + mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes), twoMergingBytes.begin() + twoMergingFlags + 1), "a second color target merge did not follow the first, counted in the first merge's flags");
     require(serializer.Deserialize(serializer.Serialize(twoMerging)).request.context.pixel->targetMerges == twoMerging.context.pixel->targetMerges, "a serialized request lost its second color target merge");
     auto twoVersion49 = twoMergingBytes;
-    twoVersion49.resize(twoVersion49.size() - 15u);
+    twoVersion49.resize(twoVersion49.size() - 26u);
     blendRecordToVersion49(twoVersion49, mergeOffset + static_cast<std::ptrdiff_t>(mergeBytes + blendPayloadBytes));
     blendRecordToVersion49(twoVersion49, mergeOffset);
     twoVersion49.resize(twoVersion49.size() - 5u);
@@ -13996,6 +14142,7 @@ int main(int argc, char** argv) {
             verifyPointerChainImageTable();
             verifyWaterfallImageTable();
             verifySplitWaterfallImageTable();
+            verifyBindlessHeapLowering();
             std::cout << "Image table keys, maps, records and registration passed\n";
             return 0;
         }
@@ -14116,6 +14263,7 @@ int main(int argc, char** argv) {
         verifyPointerChainImageTable();
         verifyWaterfallImageTable();
         verifySplitWaterfallImageTable();
+        verifyBindlessHeapLowering();
         verifyDescriptorPhis();
         verifyUniformTableImage();
         verifyUndefinedImageFormats();

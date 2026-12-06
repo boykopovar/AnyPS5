@@ -377,7 +377,7 @@ jobs:
           [ -f ctest.log ] || exit 0
           awk '/Test +#[0-9]+: / && $NF == "sec" { for (i = 1; i <= NF; i++) if ($i ~ /^#[0-9]+:$/) name = $(i + 1); t = $(NF - 1) + 0; if (t > max[name]) max[name] = t }
             END { for (name in max) if (max[name] > 30) printf "::warning title=Slow test::%s took %.1f s on %s; tests must finish in 30 s (CONTRIBUTING.md)\n", name, max[name], ENVIRON["RUNNER_OS"] }' ctest.log
-          awk '/Test +#[0-9]+: / { line = $0; sub(/^.*Test +#[0-9]+: /, "", line); if (line ~ /\*\*\*(Failed|Timeout|Exception)/) { sub(/[ .]+\*\*\*.*$/, "", line); failed[line] = 1 } else if (line ~ /[ .]+Passed/) { sub(/[ .]+Passed.*$/, "", line); if (failed[line] && !reported[line]) { reported[line] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", line, ENVIRON["RUNNER_OS"] } } }' ctest.log
+          awk '/Test +#[0-9]+: / { name = $0; sub(/^.*Test +#[0-9]+: /, "", name); sub(/ \.+.*$/, "", name); if ($0 ~ /\*\*\*(Failed|Timeout|Exception)/) failed[name] = 1; else if ($0 ~ / Passed +[0-9.]+ sec/ && failed[name] && !reported[name]) { reported[name] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", name, ENVIRON["RUNNER_OS"] } }' ctest.log
 
   relinker-asan:
     needs: eligibility
@@ -768,10 +768,16 @@ jobs:
         run: |
           cpus=$(nproc)
           busy=$(awk '{ printf "%d", $1 + 0.5 }' /proc/loadavg)
-          tests=$(( cpus - busy ))
-          tests=$(( tests < 4 ? 4 : tests ))
+          test_load=()
+          if [ "$cpus" -eq 1 ]; then
+            tests=1
+          else
+            tests=$(( cpus - busy ))
+            tests=$(( tests < 4 ? 4 : tests ))
+            test_load=(--test-load "$cpus")
+          fi
           echo "cpus=$cpus load=$busy -> tests $tests"
-          CTEST_PARALLEL_LEVEL=$tests python3 tools/select_tests.py ctest build --test-load "$(nproc)" --output-on-failure --timeout 120 --output-log ctest.log --output-junit ctest.xml
+          CTEST_PARALLEL_LEVEL=$tests python3 tools/select_tests.py ctest build "${test_load[@]}" --output-on-failure --timeout 120 --output-log ctest.log --output-junit ctest.xml
         env:
           ANYPS5_REQUIRE_VULKAN: 1
           GALLIUM_OVERRIDE_CPU_CAPS: avx
@@ -814,7 +820,7 @@ jobs:
     needs: eligibility
     if: ${{ ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && needs.eligibility.outputs.full == 'true') || (github.event_name == 'pull_request' && needs.eligibility.outputs.mingw-host-tests == 'true') }}
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 150 || 90 }}
     env:
       WINLIBS_RELEASE: 15.2.0posix-14.0.0-ucrt-r7
       WINLIBS_ZIP: winlibs-x86_64-posix-seh-gcc-15.2.0-mingw-w64ucrt-14.0.0-r7.zip
@@ -991,15 +997,11 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: cmd
         run: if exist build\select.ninja (ninja -C build -f select.ninja selected) else (cmake --build build)
-      - name: List changed files for host-only test linking
+      - name: List changed files for core/libs tests
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ needs.eligibility.outputs.sha }}
         run: git diff --name-only -z "$BASE" HEAD -- > changed.txt
-      - name: Link changed host-only core/libs test executables
-        if: github.event_name == 'pull_request'
-        shell: cmd
-        run: python tools/build_mingw_host_only_tests.py build changed.txt
       - name: Build and run changed core/libs tests
         if: github.event_name == 'pull_request'
         shell: cmd
@@ -1081,7 +1083,7 @@ jobs:
           [ -f ctest.log ] || exit 0
           awk '/Test +#[0-9]+: / && $NF == "sec" { for (i = 1; i <= NF; i++) if ($i ~ /^#[0-9]+:$/) name = $(i + 1); t = $(NF - 1) + 0; if (t > max[name]) max[name] = t }
             END { for (name in max) if (max[name] > 30) printf "::warning title=Slow test::%s took %.1f s on %s; tests must finish in 30 s (CONTRIBUTING.md)\n", name, max[name], ENVIRON["RUNNER_OS"] }' ctest.log
-          awk '/Test +#[0-9]+: / { line = $0; sub(/^.*Test +#[0-9]+: /, "", line); if (line ~ /\*\*\*(Failed|Timeout|Exception)/) { sub(/[ .]+\*\*\*.*$/, "", line); failed[line] = 1 } else if (line ~ /[ .]+Passed/) { sub(/[ .]+Passed.*$/, "", line); if (failed[line] && !reported[line]) { reported[line] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", line, ENVIRON["RUNNER_OS"] } } }' ctest.log
+          awk '/Test +#[0-9]+: / { name = $0; sub(/^.*Test +#[0-9]+: /, "", name); sub(/ \.+.*$/, "", name); if ($0 ~ /\*\*\*(Failed|Timeout|Exception)/) failed[name] = 1; else if ($0 ~ / Passed +[0-9.]+ sec/ && failed[name] && !reported[name]) { reported[name] = 1; printf "::warning title=Flaky test::%s failed and then passed on a retry on %s; a test that needs a retry is still flaky (CONTRIBUTING.md)\n", name, ENVIRON["RUNNER_OS"] } }' ctest.log
 
   pipe-write:
     needs: eligibility
