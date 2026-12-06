@@ -100,6 +100,32 @@ void RetainedImageBudget(AgcDriver::VulkanDevice& device, std::uint64_t base) {
     Require(Store(device, base, 4) != nullptr && cached(3), "the storage budget did not recover after the last reference dropped");
 }
 
+void CompletedDirtyImage(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+    const auto second = base + SurfaceBytes;
+    const auto third = second + SurfaceBytes;
+    const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
+    auto completed = Store(device, base, 0, false);
+    Require(completed != nullptr && completed->Dirty(), "the completed writer did not leave dirty storage");
+    const auto budget = 2u * completed->BudgetBytes();
+    completed.reset();
+    AgcDriver::Graphics::OverrideCacheBudgetForTest(budget);
+    Record(device, second);
+    Record(device, third);
+    Require(cached(base) && cached(second) && cached(third) && StorageTexture::LiveBudgetBytes() > budget,
+        "admission did not preserve the dirty and recorder-owned images over budget");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(Recorder::Active() != nullptr && Recorder::Active()->Recording(), "the unrelated writes are not recording");
+        device.SubmitRecorded(true);
+    }
+    const bool reclaimed = !cached(base);
+    const bool kept = cached(second) && cached(third);
+    device.WaitIdle();
+    Require(reclaimed, "submission did not reclaim the completed dirty image");
+    Require(kept, "submission reclaimed an image still used by the recorder");
+    Require(*reinterpret_cast<const std::uint32_t*>(base) == 0x3f800000u, "reclaim lost the completed shader store");
+}
+
 int RetainedBatch() {
 #ifdef _WIN32
     Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
@@ -265,7 +291,8 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
         const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
-        Require(argc == 1 || budgetOnly || retainedImageBudget, "storage cache budget: unknown arguments");
+        const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
+        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage, "storage cache budget: unknown arguments");
 #ifdef _WIN32
         Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
 #else
@@ -289,6 +316,11 @@ int main(int argc, char** argv) {
             mutation.Remove(texels);
         };
         try {
+            if (completedDirtyImage) {
+                CompletedDirtyImage(*device, base);
+                release();
+                return 0;
+            }
             if (retainedImageBudget) {
                 RetainedImageBudget(*device, base);
                 release();
