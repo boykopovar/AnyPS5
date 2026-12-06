@@ -101,6 +101,24 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             ++attempts;
         }
     }
+    const auto trimKept = [&] {
+        otherHeapsKept = false;
+        const auto trimmed = trim(std::nullopt);
+        reclaimed += trimmed;
+        return trimmed;
+    };
+    const auto widen = [&] {
+        if (!exhausted(result) || result == VK_ERROR_OUT_OF_DEVICE_MEMORY || !otherHeapsKept) return false;
+        const auto trimmed = trimKept();
+        if (reuse && reuse(allocation.memoryTypeIndex)) return true;
+        if (trimmed != 0) {
+            memory = VK_NULL_HANDLE;
+            result = allocateMemory(device, &allocation, nullptr, &memory);
+            ++attempts;
+        }
+        return false;
+    };
+    if (widen()) return VK_NULL_HANDLE;
     if (exhausted(result)) {
         if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
@@ -111,21 +129,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
             ++attempts;
         }
     }
-    const auto trimKept = [&] {
-        otherHeapsKept = false;
-        const auto trimmed = trim(std::nullopt);
-        reclaimed += trimmed;
-        return trimmed;
-    };
-    if (exhausted(result) && result != VK_ERROR_OUT_OF_DEVICE_MEMORY && otherHeapsKept) {
-        const auto trimmed = trimKept();
-        if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
-        if (trimmed != 0) {
-            memory = VK_NULL_HANDLE;
-            result = allocateMemory(device, &allocation, nullptr, &memory);
-            ++attempts;
-        }
-    }
+    if (widen()) return VK_NULL_HANDLE;
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && hostType.has_value() && *hostType != allocation.memoryTypeIndex) {
         if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;
         auto host = allocation;
