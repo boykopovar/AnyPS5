@@ -442,6 +442,35 @@ void RunStoredAloneAfterJoint(AgcDriver::VulkanDevice& device, const GuestBlock&
     Require(words[0] == Restored && words[FarDword] == Restored, what + "the newer texels did not land over the joint store");
 }
 
+void RunPartialKeptRanges(AgcDriver::VulkanDevice& device, const GuestBlock& guest) {
+    const auto first = guest.Address() + BlockBytes / 4u;
+    const auto target = device.Target();
+    const auto store = Compile(StoreImageCode, ImageUserData(first), target);
+    const auto restore = Compile(RestoreImageCode, ImageUserData(first), target);
+    device.Dispatch(store, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(StoreImageCode.data()));
+    const std::string what = "storage flush ordering, write-back with CPU-kept ranges: ";
+    Require(AgcDriver::Graphics::StorageTexture::FlushPending(first, ImageBytes, nullptr, "test"), what + "the initial image store left no results pending");
+    device.Dispatch(restore, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(RestoreImageCode.data()));
+    const auto keptBytes = std::min<std::size_t>(ShadowUnitBytes, ImageBytes);
+    const auto keptWords = keptBytes / sizeof(std::uint32_t);
+    auto* words = guest.Words() + (BlockBytes / 4u) / sizeof(std::uint32_t);
+    std::fill(words, words + keptWords, Overwritten);
+    const std::vector<std::uint32_t> outside(words + keptWords, words + ImageBytes / sizeof(std::uint32_t));
+    const auto copiesBefore = CopyTraceTotals();
+    Require(AgcDriver::Graphics::StorageTexture::FlushPending(first, ImageBytes, nullptr, "test"), what + "the second image store left no results pending");
+    const auto copiesAfter = CopyTraceTotals();
+    const auto copiedBytes = copiesAfter[1] - copiesBefore[1];
+    const auto expectedBytes = ImageBytes - keptBytes;
+    Require(copiedBytes == 2u * expectedBytes && copiedBytes < 2u * ImageBytes, what + "expected " + std::to_string(2u * expectedBytes) + " copied bytes across the kept ranges, got " + std::to_string(copiedBytes));
+    device.WaitIdle();
+    Require(std::all_of(words, words + keptWords, [](std::uint32_t word) { return word == Overwritten; }), what + "the CPU-kept range was changed by write-back");
+    std::size_t outsideIndex = 0;
+    Require(std::all_of(outside.begin(), outside.end(), [&](std::uint32_t word) {
+        const auto actual = words[keptWords + outsideIndex++];
+        return actual == word || actual == Restored;
+    }), what + "the range outside the CPU-kept blocks was changed by write-back");
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -460,6 +489,7 @@ int main(int argc, char** argv) {
             RunStoredAgain(*device, guest, BlockBytes / 8u * 5u, 2, false);
             RunStoredAgain(*device, guest, BlockBytes / 8u * 3u, 1, true);
             RunStoredAloneAfterJoint(*device, guest, BlockBytes / 8u * 5u);
+            if (CountStagedCopies) RunPartialKeptRanges(*device, guest);
             std::puts("storage flush ordering stored-again tests passed");
             return 0;
         }
