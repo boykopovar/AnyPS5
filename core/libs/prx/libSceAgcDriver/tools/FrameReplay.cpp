@@ -1296,7 +1296,9 @@ int usage() {
                          "  --submits <n>       replays nothing; lists the first n submissions and flips of the captured frames with\n"
                          "                      their queue and serials, the packets of each and the fields of its waits and releases\n"
                          "  --dump              writes guest memory to a file after the replay (hexadecimal or decimal)\n"
-                         "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp\n");
+                         "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp,\n"
+                         "                      as opaque previews; pixels_identical and max_channel_diff compare all four bytes\n"
+                         "                      of each pixel, alpha included\n");
     return 2;
 }
 
