@@ -11,6 +11,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -85,8 +86,8 @@ void Rejects(TCall call) {
     bool threw = false;
     try {
         call();
-    } catch (const std::runtime_error&) {
-        threw = true;
+    } catch (const std::runtime_error& error) {
+        threw = std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     Require(threw);
     Require(errno == EINVAL);
