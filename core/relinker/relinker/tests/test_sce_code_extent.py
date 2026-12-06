@@ -27,6 +27,7 @@ UNSUPPORTED_TLS = bytes.fromhex("64 2d 65 6c 66 2e c3")
 INVALID = bytes.fromhex("41 41 41 41 41 41 66 66 66 66 2e 0f 1f 84 00 00 00 00 00")
 TLS_LOAD = bytes.fromhex("64 48 8b 04 25 00 00 00 00 c3")
 FS_SUBTRACT = bytes.fromhex("64 2d 65 6c 66 2e")
+UNDECODABLE = b"\x5c" * 16 + b"\x36" * 32
 ROOT_ARRAY = 0x6F0
 ROOT_TAGS = {
     "fini": lambda root: [(13, root)],
@@ -239,6 +240,7 @@ def root_extrq_after_code_fixture(root_tags):
     root = FUNCTION + FUNCTION_SIZE
     image[root:root + 0x30] = b"\x90" * 0x30
     image[root:root + len(EXTRQ_ENTRY)] = EXTRQ_ENTRY
+    image[root + 0x20:root + 0x20 + len(UNDECODABLE)] = UNDECODABLE
     struct.pack_into("<Q", image, ROOT_ARRAY, root)
     tags = root_tags(root)
     count = struct.unpack_from("<Q", image, 120 + 32)[0] // 16
@@ -295,7 +297,8 @@ def main():
                     continue
                 name = "sce-" + root + "-extrq-after-code-" + system
                 run(relinker, work, name, root_extrq_after_code_fixture(root_tags), flags=flags)
-                assert EXTRQ_ENTRY not in (work / (name + ".out")).read_bytes(), name
+                output = (work / (name + ".out")).read_bytes()
+                assert EXTRQ_ENTRY not in output and UNDECODABLE in output, name
             for name, sce_block in (("sce", True), ("sysv", False)):
                 built = fixture(sce_block=sce_block, gap_embedded_data=True)
                 run(relinker, work, name + "-gap-embedded-data-" + system, built, flags=flags)
