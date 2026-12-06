@@ -350,6 +350,89 @@ void RefusedDevicePlacement() {
     Expect(mock.liveBuffers.size() <= live, "a failed device buffer left its VkBuffer alive");
 }
 
+void BufferDevicePlacement() {
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+        reportedBudget = 1620 * MiB;
+        reportedUsage = 200 * MiB;
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        VkDeviceMemory placed = VK_NULL_HANDLE;
+        {
+            Buffer refused(context, 9 * MiB, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            placed = MemoryOf(refused.Handle());
+            Expect(mock.memoryTypes.at(placed) == 1, "a device-local Buffer whose device allocation failed within budget did not fall back to the host memory type");
+            Expect(refused.DeviceAddress() != 0, "a host-fallback addressable Buffer lost its device address");
+        }
+        reportedUsage = 1615 * MiB;
+        const auto allocations = mock.allocations;
+        {
+            Buffer reused(context, 9 * MiB, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            Expect(MemoryOf(reused.Handle()) == placed && mock.allocations == allocations, "a device-local Buffer over budget did not reuse the retained host-placed Buffer");
+        }
+        {
+            const auto shrunk = 8 * MiB + 512 * 1024;
+            Buffer rebound(context, shrunk, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            Expect(MemoryOf(rebound.Handle()) == placed && mock.allocations == allocations, "a smaller device-local Buffer over budget did not reuse the retained 9 MiB host-placed Buffer");
+            Expect(mock.sizes.at(rebound.Handle()) == shrunk && rebound.DeviceAddress() != 0, "a rebound host-placed Buffer kept the old size or lost its device address");
+        }
+        reportedUsage = 200 * MiB;
+        {
+            Buffer within(context, 9 * MiB, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+            Expect(MemoryOf(within.Handle()) != placed && mock.memoryTypes.at(MemoryOf(within.Handle())) == 0, "a device-local Buffer within budget reused a host-placed Buffer");
+            const auto shadow = Buffer::WithinDeviceLocalHeadroom(context, 9 * MiB, usage);
+            Expect(shadow != nullptr && MemoryOf(shadow->Handle()) != placed && mock.memoryTypes.at(MemoryOf(shadow->Handle())) == 0, "a headroom Buffer reused a host-placed Buffer");
+        }
+        auto& pool = *context.bufferPool;
+        const auto start = std::chrono::steady_clock::time_point{std::chrono::seconds(1)};
+        Expect(pool.ReclaimIdleDevice(32 * MiB, start) == 0, "first pressure observation reclaimed a Buffer");
+        Expect(pool.ReclaimIdleDevice(32 * MiB, start + std::chrono::seconds(1)) == 18 * MiB, "idle device reclaim counted a host-placed Buffer as device memory");
+        Expect(mock.memoryBytes.contains(placed), "idle device reclaim freed a host-placed Buffer");
+    }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 1620 * MiB;
+        reportedUsage = 1600 * MiB;
+        Buffer overBudget(context, 176 * MiB, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        Expect(mock.memoryTypes.at(MemoryOf(overBudget.Handle())) == 1, "a fresh device-local Buffer over budget was not placed in host memory without a Vulkan failure");
+    }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        reportedBudget = 1620 * MiB;
+        reportedUsage = 200 * MiB;
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        bool headroomThrew = false;
+        try {
+            (void)Buffer::WithinDeviceLocalHeadroom(context, 10 * MiB, usage);
+        } catch (const std::runtime_error&) {
+            headroomThrew = true;
+        }
+        Expect(headroomThrew && mock.attempts == 1, "a headroom Buffer fell back to host memory instead of failing on device OOM");
+    }
+    mock = MockDevice{};
+    {
+        auto context = budgetContext();
+        context.memory.memoryTypes[0].propertyFlags = HostVisible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+        context.memory.memoryTypes[1].propertyFlags = 0;
+        reportedBudget = 1620 * MiB;
+        reportedUsage = 200 * MiB;
+        mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+        bool hostVisibleThrew = false;
+        try {
+            Buffer mapped(context, 9 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+        } catch (const std::runtime_error&) {
+            hostVisibleThrew = true;
+        }
+        Expect(hostVisibleThrew, "a host-visible Buffer fell back to a non-host-visible memory type");
+    }
+    Expect(mock.liveBytes == 0 && mock.liveBuffers.empty(), "Buffer device placement tests leaked resources");
+}
+
 void StagingHeadroom() {
     mock = MockDevice{};
     {
@@ -1811,6 +1894,7 @@ int main(int argc, char** argv) {
         HostPlacement();
         HostSlotBeforeCacheRelease();
         RefusedDevicePlacement();
+        BufferDevicePlacement();
         IdleReclaimSkipsHostPlaced();
         StagingHeadroom();
         AttachmentReclaim();
