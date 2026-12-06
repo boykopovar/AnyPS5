@@ -69,6 +69,8 @@ struct ParkedSubmission {
     std::uint64_t words = 0;
     std::uint64_t serial = 0;
     std::uint64_t park = 0;
+    std::vector<CaptureCommandRange> commands;
+    AwaitedWait wait{};
     bool operator==(const ParkedSubmission&) const = default;
 };
 
@@ -211,6 +213,8 @@ private:
     static constexpr std::uint64_t ParkWordsChanged = 5;
     static constexpr std::uint64_t ParkWithRegisterLists = 6;
     static constexpr std::uint64_t ParkWithAcceptedWait = 7;
+    static constexpr std::uint64_t ParkWithPriorQueueState = 8;
+    static constexpr std::uint64_t ParkWithReplayWait = 9;
     static ParkPoint& parkPoint();
     static ParkResume resumeAt(const Submission& submission, std::optional<std::size_t> parked);
     static ParkResume resumeAtRewind(const Submission& stalled);

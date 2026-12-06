@@ -87,7 +87,7 @@ private:
     bool triggered();
     void start();
     void finish();
-    void snapshot(const Range& range);
+    void snapshot(const Range& range, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect);
     static void settleTrapped(Range& range);
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();

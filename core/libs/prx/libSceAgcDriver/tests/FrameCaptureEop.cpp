@@ -377,6 +377,25 @@ void testParkedResumesRefuseUnsavedState() {
     AgcDriverWaitIdle_nid_postfix();
     check(liveFinished, "the live queue did not honor the wait decision it made at acceptance");
     check(queuedRefusal.find("with a wait already satisfied when the submission was accepted") != std::string::npos, "capturing a queued wait with an acceptance decision: " + queuedRefusal);
+
+    gate.store(0, std::memory_order_release);
+    auto* const later = reinterpret_cast<std::uint32_t*>(block + 4096);
+    submitWords(rewind, block + 4096);
+    submitWords(wait, block + 5120);
+    gate.store(1, std::memory_order_release);
+    const auto replayWaitRefusal = refusal();
+    release(later + 1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(replayWaitRefusal.find("with a memory wait whose acceptance decision could change in replay") != std::string::npos,
+          "capturing a queued wait that replay could newly accept as satisfied: " + replayWaitRefusal);
+
+    auto* const inherited = reinterpret_cast<std::uint32_t*>(block + 6144);
+    submitWords(rewind, block + 6144);
+    const auto inheritedRefusal = refusal();
+    release(inherited + 1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(inheritedRefusal.find("with queue state left by earlier submissions") != std::string::npos,
+          "capturing a parked submission that inherited changed queue registers: " + inheritedRefusal);
 }
 
 void testWaitingRecorderAdmitsBesideBlockedFlip() {

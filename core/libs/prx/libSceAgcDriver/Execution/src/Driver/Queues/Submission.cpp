@@ -151,9 +151,16 @@ void writeCaptured(Driver& driver, SubmissionCapture& capture, const CapturedSub
 }
 
 std::uint64_t WordsHash(std::span<const std::uint32_t> words) {
-    std::uint64_t hash = 0xcbf29ce484222325ull;
-    for (const auto word : words) hash = (hash ^ word) * 0x100000001b3ull;
-    return hash;
+    return CaptureCommandRange::Hash(std::as_bytes(words));
+}
+
+bool HasInitialQueueState(const QueueState& state) {
+    static const QueueState initial;
+    return state.shader.empty() && state.context == initial.context && state.userConfig == initial.userConfig &&
+           !state.savedContext && state.constantRam.empty() && state.indexBase == 0 && state.drawIndirectBase == 0 &&
+           state.dispatchIndirectBase == 0 && !state.indexBufferSize && state.indexType == 0 && state.instanceCount == 1 &&
+           state.markers.empty() && state.predication.operation == 0 && state.sampleDumpBlocks == AllSampleDumpBlocks &&
+           !state.splitRenderExtent && !state.splitPrepare;
 }
 
 bool KeepsQueueState(std::span<const std::uint32_t> commands) {
@@ -702,6 +709,16 @@ Driver::ParkResume Driver::resumeAt(const Submission& submission, std::optional<
     if (submission.registerLists.size() != 0) return refuse(ParkWithRegisterLists);
     if (submission.heldAtSubmit.lower_bound(cursor) != submission.heldAtSubmit.end()) return refuse(ParkWithAcceptedWait);
     if (parked && (!KeepsQueueState(std::span(submission.commands).first(cursor)) || !RewindPrefixesKeepQueueState(submission.rewindParent))) return refuse(ParkAfterQueueState);
+    bool hasReplayWait = false;
+    ScanPackets(submission, [&](std::size_t at) {
+        if (at < cursor || (parked && at == cursor)) return true;
+        const auto header = submission.commands[at];
+        const auto opcode = (header >> 8u) & 0xffu;
+        hasReplayWait = (header >> 30u) == 3u && (opcode == 0x3cu || opcode == 0x93u) &&
+                        Pm4::PacketWords(header) >= 7 && ((submission.commands[at + 1] >> 4u) & 3u) == 1u;
+        return !hasReplayWait;
+    });
+    if (hasReplayWait) return refuse(ParkWithReplayWait);
     for (auto flip = submission.flips.lower_bound(cursor); flip != submission.flips.end(); ++flip) {
         if (EopRelease(std::span(submission.commands).subspan(flip->first))) return refuse(ParkBeforeReservedFlip);
     }
@@ -725,6 +742,8 @@ const char* Driver::describeParkRefusal(std::uint64_t reason) {
     if (reason == ParkAfterQueueState) return "after packets of its submission that set queue state or are not known to leave it unchanged, which a submit resumed at the wait would not run";
     if (reason == ParkWordsChanged) return "on command words that guest memory no longer holds as the driver read them";
     if (reason == ParkWithAcceptedWait) return "with a wait already satisfied when the submission was accepted";
+    if (reason == ParkWithPriorQueueState) return "with queue state left by earlier submissions";
+    if (reason == ParkWithReplayWait) return "with a memory wait whose acceptance decision could change in replay";
     return "at a wait landed before a guest read";
 }
 
@@ -793,17 +812,26 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
         const auto resume = point.rewind ? resumeAtRewind(*point.submission) : resumeAt(*point.submission, point.cursor);
         if (resume.address == 0) return refuse(queue, awaited, resume.words, "the submission");
         if (changed(resume)) return refuse(queue, awaited, ParkWordsChanged, "the submission");
-        ordered.push_back({queue, resume.address, resume.words, resume.serial, fields->generation});
+        ParkedSubmission item{queue, resume.address, resume.words, resume.serial, fields->generation, {}};
+        item.wait = {fields->address, fields->reference, fields->mask, static_cast<std::uint32_t>(fields->shape), static_cast<std::uint32_t>(fields->shape >> 32u)};
+        if (resume.copied != 0) item.commands.push_back({resume.address, resume.copied * sizeof(std::uint32_t), resume.hash});
+        ordered.push_back(std::move(item));
         for (const auto& pending : worker.pending) {
             const auto queued = resumeAt(pending, std::nullopt);
             if (queued.address == 0) return refuse(queue, awaited, queued.words, "a submission queued behind the one");
             if (changed(queued)) return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
-            ordered.push_back({queue, queued.address, queued.words, queued.serial, 0});
+            ParkedSubmission item{queue, queued.address, queued.words, queued.serial, 0, {}};
+            if (queued.copied != 0) item.commands.push_back({queued.address, queued.copied * sizeof(std::uint32_t), queued.hash});
+            ordered.push_back(std::move(item));
         }
     }
     if (runningWorkers.load(std::memory_order_seq_cst) != 0) {
         refusal = "a queue worker passed its wait while the boundary was held";
         return false;
+    }
+    for (const auto& item : ordered) {
+        const auto state = queues.find(item.queue);
+        if (state != queues.end() && !HasInitialQueueState(state->second)) return refuse(item.queue, item.wait.address, ParkWithPriorQueueState, "the submission");
     }
     if (ordered.size() + finishedAhead.size() != accepted - completed) {
         std::snprintf(text, sizeof(text), "%llu submissions are in flight but %zu wait on a parked queue", static_cast<unsigned long long>(accepted - completed - finishedAhead.size()), ordered.size());

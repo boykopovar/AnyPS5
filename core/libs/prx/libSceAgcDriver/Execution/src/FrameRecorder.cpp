@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/State/include/Configuration.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -157,7 +158,11 @@ FrameRecorder* FrameRecorder::Active() {
 
 FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
     : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0),
-      busyStart(std::chrono::milliseconds(readNumber(std::getenv("APS5_FRAME_CAPTURE_BUSY_START_MS"), 0))), origin(std::chrono::steady_clock::now()) {
+      origin(std::chrono::steady_clock::now()) {
+    const auto busyMilliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_BUSY_START_MS"), 0);
+    constexpr std::uint64_t MaximumBusyStartMilliseconds = 86400000;
+    if (busyMilliseconds > MaximumBusyStartMilliseconds) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_BUSY_START_MS must be from 0 to 86400000");
+    busyStart = std::chrono::milliseconds(busyMilliseconds);
     const auto stallMilliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_STALL_MS"), DefaultStallMilliseconds);
     if (stallMilliseconds == 0 || stallMilliseconds > MaximumStallMilliseconds) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_STALL_MS must be from 1 to 86400000");
     stall = std::chrono::milliseconds(stallMilliseconds);
@@ -569,7 +574,7 @@ void FrameRecorder::settleTrapped(Range& range) {
     range.readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(range.address)), static_cast<std::size_t>(range.bytes));
 }
 
-void FrameRecorder::snapshot(const Range& range) {
+void FrameRecorder::snapshot(const Range& range, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect) {
     writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
     if (!range.readable) {
         unreadableBytes += range.bytes;
@@ -580,6 +585,7 @@ void FrameRecorder::snapshot(const Range& range) {
         if (abandonIfDiskLow()) return;
         bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(SnapshotPieceBytes, range.bytes - at)));
         readGuest(range.address + at, bytes);
+        inspect(range.address + at, bytes);
         if (range.kind == FrameRangeKind::Unwatched) GuestMemory::SeedComparedPages(range.address + at, bytes);
         snapshotBytes += writer->WriteSnapshot(range.address + at, bytes);
     }
@@ -664,7 +670,7 @@ void FrameRecorder::start() {
             return;
         }
     } else {
-        const auto remaining = std::max(std::chrono::milliseconds(0), std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
+        const auto remaining = std::max(std::chrono::milliseconds(0), std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
         if (!driver.WaitSettledFor(remaining)) {
             refuseStart(StartRefusal::NotSettled, "the driver neither went idle nor parked every busy queue on a wait only the title releases" + held + ": " + driver.DescribeBusy());
             return;
@@ -691,9 +697,45 @@ void FrameRecorder::start() {
         if (range.kind == FrameRangeKind::Watched || range.kind == FrameRangeKind::Unwatched) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
     }
     startGeneration = GuestMemory::TrackerGeneration();
+    struct SnapshotCommandRange {
+        DriverDetail::CaptureCommandRange expected;
+        std::uint64_t read = 0;
+        std::uint64_t hash = DriverDetail::CaptureCommandRange::HashStart;
+    };
+    struct SnapshotWait {
+        AwaitedWait expected;
+        std::size_t Bytes() const { return expected.bytes == 8 ? 8 : 4; }
+        std::size_t read = 0;
+        std::uint64_t value = 0;
+    };
+    std::vector<SnapshotWait> waits;
+    std::vector<SnapshotCommandRange> checked;
+    for (const auto& item : parked) {
+        for (const auto& range : item.commands) checked.push_back({range});
+        if (item.wait.address != 0) waits.push_back({item.wait});
+    }
+    const std::function<void(std::uint64_t, std::span<const std::byte>)> inspect = [&](std::uint64_t address, std::span<const std::byte> bytes) {
+        for (auto& wait : waits) {
+            const auto next = wait.expected.address + wait.read;
+            const auto end = std::min(address + bytes.size(), wait.expected.address + wait.Bytes());
+            if (next < address || next >= end) continue;
+            const auto piece = bytes.subspan(next - address, end - next);
+            const auto value = std::as_writable_bytes(std::span(&wait.value, 1));
+            std::ranges::copy(piece, value.begin() + wait.read);
+            wait.read += piece.size();
+        }
+        for (auto& range : checked) {
+            const auto next = range.expected.address + range.read;
+            const auto end = std::min(address + bytes.size(), range.expected.address + range.expected.bytes);
+            if (next < address || next >= end) continue;
+            const auto piece = bytes.subspan(next - address, end - next);
+            range.hash = DriverDetail::CaptureCommandRange::Hash(piece, range.hash);
+            range.read += piece.size();
+        }
+    };
     for (auto& range : ranges) {
         settleTrapped(range);
-        snapshot(range);
+        snapshot(range, inspect);
         if (!writer) return;
     }
     for (const auto page : prologueHostPages) {
@@ -706,7 +748,7 @@ void FrameRecorder::start() {
         const bool writable = GuestMemory::Accessible(address, HostPageBytes, true);
         Range range{page, HostPageBytes, FrameRangeKind::Host, writable ? 0x04u : 0x02u,
             FrameRangeAccess::Readable | (writable ? FrameRangeAccess::Writable : 0u), true};
-        snapshot(range);
+        snapshot(range, inspect);
         if (!writer) return;
         ranges.push_back(range);
     }
@@ -714,7 +756,16 @@ void FrameRecorder::start() {
         std::vector<DriverDetail::ParkedSubmission> still;
         std::string refusal;
         const bool resumable = driver.ParkedSubmissions(still, finished, refusal);
-        if (!resumable || still != parked || finished != finishedBeforeStart) {
+        const bool commandsMatch = std::ranges::all_of(checked, [](const auto& range) {
+            return range.read == range.expected.bytes && range.hash == range.expected.hash;
+        });
+        const bool waitsBlocked = std::ranges::all_of(waits, [](const auto& snapshot) {
+            const auto& wait = snapshot.expected;
+            if (snapshot.read != snapshot.Bytes()) return false;
+            if (wait.bytes == 0) return (snapshot.value & Pm4::RewindValid) == 0;
+            return !Pm4::WaitCompares(wait.function, wait.reference, wait.mask, snapshot.value);
+        });
+        if (!resumable || still != parked || finished != finishedBeforeStart || !commandsMatch || !waitsBlocked) {
             writer.reset();
             std::error_code error;
             for (const auto name : {FrameCaptureWriter::CallsName, FrameCaptureWriter::MemoryName}) std::filesystem::remove(directory / name, error);
@@ -724,7 +775,12 @@ void FrameRecorder::start() {
             ranges.clear();
             finishedBeforeStart.clear();
             inFlightAtStart = snapshotBytes = unreadableBytes = hostOnlySampleBytes = 0;
-            refuseStart(StartRefusal::ChangedDuringSnapshot, "a submission in flight changed while the snapshot was read: " + (resumable ? std::string("the parked queues hold other submissions than before it") : refusal));
+            if (resumable) {
+                if (!commandsMatch) refusal = "the snapshot does not contain the accepted command words";
+                else if (!waitsBlocked) refusal = "the snapshot does not contain a blocked value for each parked wait";
+                else refusal = "the parked queues hold other submissions than before it";
+            }
+            refuseStart(StartRefusal::ChangedDuringSnapshot, "a submission in flight changed while the snapshot was read: " + refusal);
             return;
         }
     }
