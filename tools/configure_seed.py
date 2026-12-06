@@ -13,7 +13,7 @@ QUOTED_ENTRY = re.compile(r'^"(.*)":([A-Z]+)=(.*)$')
 QUOTED_DELIMITER = re.compile(r'":[A-Z]+=')
 
 
-def checks(cache):
+def checks(cache, *, for_seed=True):
     cache = Path(cache)
     if not stat.S_ISREG(cache.stat().st_mode):
         raise OSError("configure cache must be a regular file")
@@ -38,7 +38,7 @@ def checks(cache):
             doc = []
     architecture_sizes = {name for name, (value, doc) in found.items()
                           if value == "0" and doc.startswith("CHECK_TYPE_SIZE: ")}
-    if architecture_sizes:
+    if for_seed and architecture_sizes:
         return {name: entry for name, entry in found.items()
                 if name not in architecture_sizes and not entry[1].startswith("Result of TRY_COMPILE")}
     return found
