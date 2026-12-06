@@ -466,7 +466,9 @@ int main() {
             Require(siblingRepeat.has_value(), "the sibling caller cannot split with a repeating callee: " + repeatRefusal);
             const auto siblingRepeatPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(siblingProgram, siblingCalls[0], RepeatCallees(), *siblingRepeat, Vectors);
             Require(siblingRepeatPrograms.repeat.code.empty(), "a caller whose marker the callee leaves alone builds a repeat part");
-            for (std::size_t part = 0; part < repeatPrograms.callees.size(); ++part) Require(siblingRepeatPrograms.callees[part].code == repeatPrograms.callees[part].code && siblingRepeatPrograms.callees[part].plan == repeatPrograms.callees[part].plan, "callers whose markers differ build different split callee parts");
+            Require(siblingRepeatPrograms.callees[2].code == repeatPrograms.callees[2].code && siblingRepeatPrograms.callees[2].plan == repeatPrograms.callees[2].plan, "callers whose markers differ build different split callee parts");
+            // A shared part would keep the entry marker of its lanes, so marker-free callees of a table with a marker replay the caller.
+            for (std::size_t part = 0; part < 2u; ++part) Require(std::ranges::find(repeatPrograms.callees[part].code, caller[3]) != repeatPrograms.callees[part].code.end() && std::ranges::find(siblingRepeatPrograms.callees[part].code, caller[3]) == siblingRepeatPrograms.callees[part].code.end(), "a marker-free callee shares a part in a table whose callees write the marker");
             const auto siblingMarker = ShaderRecompiler::SplitTableCall(siblingProgram, siblingCalls[0], SiblingRepeatCallees(), Lanes, repeatRefusal);
             Require(siblingMarker.has_value(), "the sibling caller cannot split with a callee that repeats on its marker: " + repeatRefusal);
             const auto siblingMarkerPrograms = ShaderRecompiler::BuildSplitTableCallPrograms(siblingProgram, siblingCalls[0], SiblingRepeatCallees(), *siblingMarker, Vectors);
