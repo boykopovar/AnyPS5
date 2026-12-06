@@ -11,6 +11,7 @@ let releaseVersion = 0;
 let worker;
 let selectedInputs = [];
 let summaries = [];
+let inspectionWarnings = [];
 let inspectionComplete = false;
 let working = false;
 let failing = false;
@@ -63,6 +64,17 @@ function renderSelection() {
     return item;
   }));
   $("app-list").hidden = !multi;
+}
+
+function renderWarnings() {
+  const items = inspectionWarnings.map(({ name, key, values }) => {
+    const item = document.createElement("li");
+    const message = translate(locale, key, values);
+    item.textContent = name === null ? message : translate(locale, "warningPrefixed", { name, message });
+    return item;
+  });
+  $("warning-list").replaceChildren(...items);
+  $("warnings").hidden = items.length === 0;
 }
 
 function update() {
@@ -280,16 +292,11 @@ async function onMessage({ data }, currentWorker) {
       $("selection").hidden = false;
       $("drop").hidden = true;
       renderSelection();
-      const warningItems = [];
-      for (let index = 0; index < summaries.length; index++) {
-        for (const message of summaries[index].warnings) {
-          const item = document.createElement("li");
-          item.textContent = selectedInputs.length > 1 ? translate(locale, "warningPrefixed", { name: selectedInputs[index].name, message }) : message;
-          warningItems.push(item);
-        }
-      }
-      $("warning-list").replaceChildren(...warningItems);
-      $("warnings").hidden = warningItems.length === 0;
+      inspectionWarnings = summaries.flatMap((summary, index) => {
+        const name = selectedInputs.length > 1 ? selectedInputs[index].name : null;
+        return summary.warnings.map(warning => ({ ...warning, name }));
+      });
+      renderWarnings();
       $("status").hidden = true;
       $("cancel").hidden = true;
       lock(false);
@@ -545,6 +552,7 @@ $("locale").onclick = () => {
   setLocale(locale);
   updateLocaleButton();
   if (inspectionComplete && selectedInputs.length > 1) renderSelection();
+  if (!$("warnings").hidden) renderWarnings();
   renderResult();
   update();
 };
