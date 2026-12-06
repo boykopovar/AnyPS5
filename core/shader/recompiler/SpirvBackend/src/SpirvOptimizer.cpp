@@ -2,6 +2,7 @@
 #include <spirv-tools/libspirv.hpp>
 #include <spirv-tools/optimizer.hpp>
 #include <spirv/unified1/spirv.hpp>
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cstdlib>
@@ -183,11 +184,21 @@ std::vector<std::uint32_t> ValidateAndOptimizeSpirvInline(std::span<const std::u
     if (!tools.Validate(spirv.data(), spirv.size(), validatorOptions)) {
         throw std::runtime_error("SPIR-V validation before optimization failed:\n" + diagnostics);
     }
-    if (!optimize) return CollapseBlockBallots(spirv);
+    const auto collapseValidated = [&]() {
+        auto collapsed = CollapseBlockBallots(spirv);
+        if (collapsed.size() != spirv.size() || !std::equal(collapsed.begin(), collapsed.end(), spirv.begin())) {
+            diagnostics.clear();
+            if (!tools.Validate(collapsed.data(), collapsed.size(), validatorOptions)) {
+                throw std::runtime_error("SPIR-V validation after ballot collapse failed:\n" + diagnostics);
+            }
+        }
+        return collapsed;
+    };
+    if (!optimize) return collapseValidated();
     spvtools::Optimizer optimizer(environment);
     optimizer.SetMessageConsumer(consumer);
     static const char* mode = std::getenv("APS5_SPIRV_OPT");
-    if (mode != nullptr && std::string(mode) == "none") return CollapseBlockBallots(spirv);
+    if (mode != nullptr && std::string(mode) == "none") return collapseValidated();
     // The recompiler emits helpers (BDA lookup, fault reporting) as functions called from every memory
     // access. Exhaustive inlining multiplies module size by ~10x and optimization time by ~20x, so the
     // default pipeline keeps the performance passes that work per function and leaves inlining to the driver.
