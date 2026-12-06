@@ -100,12 +100,15 @@ void RetainedImageBudget(AgcDriver::VulkanDevice& device, std::uint64_t base) {
     Require(Store(device, base, 4) != nullptr && cached(3), "the storage budget did not recover after the last reference dropped");
 }
 
-void CompletedDirtyImage(AgcDriver::VulkanDevice& device, std::uint64_t base) {
+void CompletedDirtyImage(AgcDriver::VulkanDevice& device, std::uint64_t base, bool cachedResources) {
     const auto second = base + SurfaceBytes;
     const auto third = second + SurfaceBytes;
     const auto cached = [](std::uint64_t address) { return StorageTexture::FindLive(address, SurfaceBytes) != nullptr; };
+    auto& resources = AgcDriver::Graphics::SharedResourceCache();
+    const auto cacheSize = resources.Size();
     auto completed = Store(device, base, 0, false);
     Require(completed != nullptr && completed->Dirty(), "the completed writer did not leave dirty storage");
+    if (cachedResources) Require(resources.Size() > cacheSize, "the completed dispatch did not retain its cached resources");
     const auto budget = 2u * completed->BudgetBytes();
     completed.reset();
     AgcDriver::Graphics::OverrideCacheBudgetForTest(budget);
@@ -291,8 +294,9 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
         const bool retainedImageBudget = argc == 2 && std::string(argv[1]) == "--retained-image-budget";
+        const bool cachedCompletedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image-cached";
         const bool completedDirtyImage = argc == 2 && std::string(argv[1]) == "--completed-dirty-image";
-        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage, "storage cache budget: unknown arguments");
+        Require(argc == 1 || budgetOnly || retainedImageBudget || completedDirtyImage || cachedCompletedDirtyImage, "storage cache budget: unknown arguments");
 #ifdef _WIN32
         Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
 #else
@@ -316,8 +320,8 @@ int main(int argc, char** argv) {
             mutation.Remove(texels);
         };
         try {
-            if (completedDirtyImage) {
-                CompletedDirtyImage(*device, base);
+            if (completedDirtyImage || cachedCompletedDirtyImage) {
+                CompletedDirtyImage(*device, base, cachedCompletedDirtyImage);
                 release();
                 return 0;
             }

@@ -2181,18 +2181,36 @@ bool ReclaimCompletedStorageImage(const Context& context, const Recorder& record
     if (StorageTexture::LiveBudgetBytes() <= budget) return false;
     auto& cache = StorageTextures();
     std::shared_ptr<StorageTexture> evicted;
+    std::vector<std::weak_ptr<StorageTexture>> heldCandidates;
     {
         std::unique_lock lock(cache.mutex, std::try_to_lock);
         if (!lock.owns_lock()) return true;
         const CacheHold held(storageCacheHeld);
         for (auto it = cache.entries.rbegin(); it != cache.entries.rend(); ++it) {
             const auto& image = it->texture;
-            if (it->key.device != context.device || image.use_count() != 1 || !image->Dirty() || !image->CanReclaimCompleted(recorder)) continue;
-            evicted = evictStorage(cache, std::prev(it.base()));
-            break;
+            if (it->key.device != context.device || !image->Dirty() || !image->CanReclaimCompleted(recorder)) continue;
+            if (image.use_count() == 1) {
+                evicted = evictStorage(cache, std::prev(it.base()));
+                break;
+            }
+            heldCandidates.emplace_back(image);
         }
     }
-    if (evicted != nullptr) SharedResourceCache().RemoveImage(evicted.get());
+    std::vector<std::shared_ptr<ShaderResources>> resources;
+    for (const auto& candidate : heldCandidates) {
+        if (evicted != nullptr) break;
+        const auto image = candidate.lock();
+        if (image == nullptr) continue;
+        if (!SharedResourceCache().TryRemoveUnusedImage(image.get(), resources)) return true;
+        resources.clear();
+        std::unique_lock lock(cache.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return true;
+        const CacheHold held(storageCacheHeld);
+        const auto found = cache.byImage.find(image.get());
+        if (found != cache.byImage.end() && image.use_count() == 2 && image->Dirty() && image->CanReclaimCompleted(recorder)) {
+            evicted = evictStorage(cache, found->second);
+        }
+    }
     evicted.reset();
     return StorageTexture::LiveBudgetBytes() > budget;
 }
@@ -5829,9 +5847,16 @@ bool ResourceCache::TryRemoveImage(const StorageTexture* image, std::vector<std:
     return true;
 }
 
-void ResourceCache::removeImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted) {
+bool ResourceCache::TryRemoveUnusedImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>& evicted) {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    removeImage(image, &evicted, true);
+    return true;
+}
+
+void ResourceCache::removeImage(const StorageTexture* image, std::vector<std::shared_ptr<ShaderResources>>* evicted, bool unusedOnly) {
     for (auto it = entries.begin(); it != entries.end();) {
-        if (!it->second->ReadsImage(image)) {
+        if ((unusedOnly && it->second.use_count() != 1) || !it->second->ReadsImage(image)) {
             ++it;
             continue;
         }
