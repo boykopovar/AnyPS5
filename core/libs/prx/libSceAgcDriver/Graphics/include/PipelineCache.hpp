@@ -23,7 +23,7 @@ public:
     static constexpr int SkippedSaveRetryMilliseconds = 100;
     static constexpr std::uint64_t PutOffsBeforeForcedSave = 6;
 
-    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true);
+    PipelineCache(const Context& context, const VkPhysicalDeviceProperties& properties, bool loadFromFile = true, bool readOnly = false);
     ~PipelineCache();
 
     PipelineCache(const PipelineCache&) = delete;
@@ -70,6 +70,7 @@ private:
     PipelineCacheSynchronization synchronization;
     std::filesystem::path path;
     bool holdsFile = false;
+    bool readOnly = false;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;
     std::optional<FileHeader> settledFile;
