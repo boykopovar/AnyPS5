@@ -281,4 +281,72 @@ constinit const std::array<const void*, 2> _ZTTNSt3__113basic_ostreamIcNS_11char
     &_ZTVNSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix.secondary.destructors,
 };
 
+extern const void* const _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
+
+}
+
+namespace {
+
+constexpr std::ptrdiff_t OfstreamFilebufOffset = 0x08;
+constexpr std::ptrdiff_t OfstreamIosOffset = 0x1a0;
+
+const LibcException::TypeRecord OfstreamType {
+    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    "NSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
+void APS5_VABI OfstreamDestroy(void* self) {
+    if (self == nullptr) Inaccessible("libc++ ofstream: null object");
+    auto* const bytes = static_cast<std::byte*>(self);
+    const void* const primaryVptr = &_ZTVNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix.primary.destructors;
+    const void* const secondaryVptr = &_ZTVNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix.secondary.destructors;
+    Write(reinterpret_cast<const void**>(bytes), primaryVptr);
+    Write(reinterpret_cast<const void**>(bytes + OfstreamIosOffset), secondaryVptr);
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(bytes + OfstreamFilebufOffset);
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(bytes + OfstreamIosOffset);
+}
+
+void APS5_VABI OfstreamDelete(void* self) {
+    OfstreamDestroy(self);
+    _ZdlPv_nid_postfix(self);
+}
+
+void APS5_VABI OfstreamVirtualDestroy(void* self) {
+    OfstreamDestroy(AdjustVirtualBase(self));
+}
+
+void APS5_VABI OfstreamVirtualDelete(void* self) {
+    OfstreamDelete(AdjustVirtualBase(self));
+}
+
+constinit const GuestLocale::VirtualIosStreamVtable OfstreamOstreamConstructionVtable {
+    OfstreamIosOffset,
+    {0, &_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
+    -OfstreamIosOffset,
+    {-OfstreamIosOffset, &_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix,
+     {_ZTv0_n24_NSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+      _ZTv0_n24_NSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix}},
+};
+
+}
+
+extern "C" {
+
+constinit const GuestLocale::VirtualIosStreamVtable _ZTVNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    OfstreamIosOffset,
+    {0, &OfstreamType, {OfstreamDestroy, OfstreamDelete}},
+    -OfstreamIosOffset,
+    {-OfstreamIosOffset, &OfstreamType, {OfstreamVirtualDestroy, OfstreamVirtualDelete}},
+};
+
+constinit const std::array<const void*, 4> _ZTTNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    &_ZTVNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix.primary.destructors,
+    &OfstreamOstreamConstructionVtable.primary.destructors,
+    &OfstreamOstreamConstructionVtable.secondary.destructors,
+    &_ZTVNSt3__114basic_ofstreamIcNS_11char_traitsIcEEEE_nid_postfix.secondary.destructors,
+};
+
 }
