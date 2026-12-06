@@ -1,5 +1,6 @@
 #pragma once
 
+#include "prx/libSceJsc/include/WtfBase64Exports.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <cstddef>
@@ -38,5 +39,6 @@ extern "C" {
 
 int APS5_VABI _ZN3WTF14FileSystemImpl12readFromFileEiPci(int handle, char* data, int length);
 Jsc::WtfAbi::OptionalInt32 APS5_VABI _ZN3WTF14FileSystemImpl15getFileDeviceIdERKNS_7CStringE(const Jsc::WtfAbi::CString* fsFile);
+Jsc::WtfAbi::String* APS5_VABI _ZN3WTF14FileSystemImpl17openTemporaryFileERKNS_6StringERiS3_(Jsc::WtfAbi::String* result, const Jsc::WtfAbi::String* prefix, int* handle, const Jsc::WtfAbi::String* suffix);
 
 }
