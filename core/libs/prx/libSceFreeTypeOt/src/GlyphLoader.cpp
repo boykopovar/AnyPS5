@@ -97,7 +97,11 @@ struct LoaderGuard {
     GuestMemoryRec* memory;
     GuestGlyphLoaderRec* loader;
     ~LoaderGuard() {
-        if (loader) ft_mem_free_nid_postfix(memory, loader);
+        if (!loader) return;
+        try {
+            ft_mem_free_nid_postfix(memory, loader);
+        } catch (...) {
+        }
     }
 };
 

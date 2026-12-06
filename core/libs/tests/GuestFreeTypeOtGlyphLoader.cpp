@@ -37,6 +37,9 @@ struct Recorder {
     std::int64_t lastNew = 0;
     bool fail = false;
     int freeErrno = 0;
+    void* protectOnAlloc = nullptr;
+    std::size_t protectSize = 0;
+    void* lastBlock = nullptr;
 };
 
 Recorder* Owner(GuestMemoryRec* memory) {
@@ -51,6 +54,15 @@ void* APS5_VABI RecordAlloc(GuestMemoryRec* memory, std::int64_t size) {
     ++recorder->live;
     void* block = std::malloc(static_cast<std::size_t>(size));
     std::memset(block, 0xAA, static_cast<std::size_t>(size));
+    recorder->lastBlock = block;
+    if (recorder->protectOnAlloc != nullptr) {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        VirtualProtect(recorder->protectOnAlloc, recorder->protectSize, PAGE_NOACCESS, &oldProtect);
+#else
+        mprotect(recorder->protectOnAlloc, recorder->protectSize, PROT_NONE);
+#endif
+    }
     return block;
 }
 
@@ -482,6 +494,35 @@ void CreationGuestOutput() {
     Require(threwReadOnlyWithFreeErrno, "New rejects an unwritable output pointer when free modifies errno");
     Require(errno == ENOENT, "New preserves errno across cleanup free callback on unwritable output");
     Require(recorder.allocs == 1 && recorder.frees == 1 && recorder.live == 0, "New frees the allocated loader when free modifies errno");
+
+#ifdef _WIN32
+    void* memoryPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(memoryPage != nullptr, "VirtualAlloc allocates a guest memory record page");
+#else
+    void* memoryPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(memoryPage != MAP_FAILED, "mmap allocates a guest memory record page");
+#endif
+    Reset(recorder);
+    auto* guestMemory = static_cast<GuestMemoryRec*>(memoryPage);
+    *guestMemory = recorder.memory;
+    recorder.protectOnAlloc = memoryPage;
+    recorder.protectSize = pageSize;
+    errno = ENOENT;
+    bool threwUnreadableMemory = false;
+    try {
+        (void)FT_GlyphLoader_New_nid_postfix(guestMemory, static_cast<GuestGlyphLoaderRec**>(readOnlyPage));
+    } catch (const std::exception&) {
+        threwUnreadableMemory = true;
+    }
+    Require(threwUnreadableMemory, "New rejects an unwritable output pointer without terminating when memory record becomes unreadable");
+    Require(errno == ENOENT, "New preserves errno when cleanup free throws on unreadable memory record");
+    Require(recorder.allocs == 1 && recorder.frees == 0 && recorder.lastBlock != nullptr, "cleanup skipped free callback when memory record became unreadable");
+    std::free(recorder.lastBlock);
+#ifdef _WIN32
+    VirtualFree(memoryPage, 0, MEM_RELEASE);
+#else
+    munmap(memoryPage, pageSize);
+#endif
 
 #ifdef _WIN32
     VirtualFree(readOnlyPage, 0, MEM_RELEASE);
