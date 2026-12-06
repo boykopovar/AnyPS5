@@ -271,6 +271,7 @@ struct Context {
     bool depthBiasClamp = false;
     bool dualSrcBlend = false;
     bool logicOp = false;
+    bool independentBlend = false;
     bool samplerFilterMinmax = false;
     bool samplerFilterMinmaxAcrossMips = false;
     bool samplerMirrorClampToEdge = false;
