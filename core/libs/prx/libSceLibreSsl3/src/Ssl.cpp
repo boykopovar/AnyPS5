@@ -175,7 +175,7 @@ APS5_EXPORT("lhgt7StD7RM", libreSsl3NewContext_nid_no_patch);
 void APS5_VABI SSL_set_info_callback_nid_postfix(LibreSsl3Ssl* ssl, LibreSsl3InfoCallback callback) {
     if (!ssl)
         throw std::invalid_argument("SSL_set_info_callback requires an SSL");
-    ssl->infoCallback = reinterpret_cast<void*>(callback);
+    WriteField(ssl, &LibreSsl3Ssl::infoCallback, reinterpret_cast<void*>(callback), __func__);
 }
 
 int APS5_VABI SSL_set_alpn_protos_nid_postfix(LibreSsl3Ssl* ssl, const std::uint8_t* protos, std::uint32_t protosLength) {
