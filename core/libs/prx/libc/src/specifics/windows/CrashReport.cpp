@@ -84,10 +84,14 @@ DWORD WINAPI EndAtDeadline(LPVOID) {
     return 0;
 }
 
-void InstallEndDeadline() {
+bool PinSelfModule() {
     HMODULE pinned = nullptr;
-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
-                            reinterpret_cast<LPCWSTR>(&EndAtDeadline), &pinned)) return;
+    return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                              reinterpret_cast<LPCWSTR>(&PinSelfModule), &pinned) != 0;
+}
+
+void InstallEndDeadline() {
+    if (!PinSelfModule()) return;
     DWORD threadId = 0;
     if (HANDLE watchdog = CreateThread(nullptr, 0, EndAtDeadline, nullptr, 0, &threadId)) {
         g_endDeadlineThread.store(threadId, std::memory_order_release);
@@ -253,6 +257,7 @@ void InstallWatch() {
     // APS5_WATCH_ADDR=<absolute hex address> watches guest data that is mapped later: the page is
     // protected once it has been committed.
     if (const char* absolute = std::getenv("APS5_WATCH_ADDR")) {
+        if (!PinSelfModule()) return;
         g_watchAddress = std::strtoull(absolute, nullptr, 16);
         const auto page = g_watchAddress & ~static_cast<std::uintptr_t>(0xfff);
         CreateThread(nullptr, 0, [](void* parameter) -> DWORD {
@@ -272,6 +277,7 @@ void InstallWatch() {
     }
     const char* value = std::getenv("APS5_WATCH_WRITE");
     if (!value) return;
+    if (!PinSelfModule()) return;
     const auto elfAddress = std::strtoull(value, nullptr, 0);
     g_watchAddress = reinterpret_cast<std::uintptr_t>(GetModuleHandleW(nullptr)) + 0x10000 + elfAddress;
     g_watchPage = g_watchAddress & ~static_cast<std::uintptr_t>(0xfff);
@@ -836,7 +842,7 @@ const bool g_crashReportInstalled = [] {
             const auto value = std::strtoull(hang, &end, 10);
             if (end && *end == 0) seconds = value;
         }
-        if (seconds > 0) CreateThread(nullptr, 0, HangWatchdog, reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(seconds)), 0, nullptr);
+        if (seconds > 0 && PinSelfModule()) CreateThread(nullptr, 0, HangWatchdog, reinterpret_cast<LPVOID>(static_cast<std::uintptr_t>(seconds)), 0, nullptr);
     }
     return true;
 }();
