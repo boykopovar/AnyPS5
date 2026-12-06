@@ -564,6 +564,26 @@ void TranslationContext::TranslateSplitState(const SplitStateAbi::Plan& plan, co
         }
         return;
     }
+    case Action::SavePick:
+        store(PickSlot(), ir.GetVectorReg(static_cast<VectorReg>(plan.pickRegister)), ir.GetExec());
+        return;
+    case Action::LoadPick:
+        ir.SetVectorReg(static_cast<VectorReg>(plan.pickRegister), load(PickSlot()));
+        return;
+    case Action::SaveMarker:
+        store(MarkerSlot(), ir.Constant(plan.markerSlot), always);
+        return;
+    case Action::Repeat: {
+        IrValue& calling = ir.INotEqual(ir.BitwiseOr(load(target), load(target + 1u)), ir.Constant(0u));
+        IrValue& slot = load(MarkerSlot());
+        IrValue& marker = ir.Emit(IrOpcode::LoadSplitState, IrType::U32, {&slot});
+        IrValue& again = ir.LogicalAnd(calling, ir.INotEqual(marker, ir.Constant(0u)));
+        (void)ir.Emit(IrOpcode::StoreSplitState, IrType::Void, {&slot, &ir.Constant(0u), &again});
+        IrValue& done = ir.LogicalNot(again);
+        store(target, ir.Constant(0u), done);
+        store(target + 1u, ir.Constant(0u), done);
+        return;
+    }
     case Action::LoadTarget:
         ir.SetScalarReg(static_cast<ScalarReg>(plan.targetRegister), load(target));
         ir.SetScalarReg(static_cast<ScalarReg>(plan.targetRegister + 1u), load(target + 1u));
