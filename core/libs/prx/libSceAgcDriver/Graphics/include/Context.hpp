@@ -7,9 +7,11 @@
 #include <mutex>
 #include <vulkan/vulkan.h>
 #include "prx/libc/include/PrimedSharedMutex.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/MemoryBudget.hpp"
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <optional>
 #include <cstdio>
 #include <functional>
 #include <memory>
@@ -34,6 +36,8 @@ class GraphicsPipelineCache;
 class Recorder;
 class CommandState;
 class DescriptorCache;
+class BindlessTable;
+class TextureService;
 class SamplerCache;
 class ShaderResources;
 class PlaceholderImages;
@@ -270,11 +274,16 @@ struct Context {
     bool dualSrcBlend = false;
     bool logicOp = false;
     bool samplerFilterMinmax = false;
+    bool samplerFilterMinmaxAcrossMips = false;
     bool samplerMirrorClampToEdge = false;
     bool nonSeamlessCubeMap = false;
     bool borderColorSwizzle = false;
     bool borderColorSwizzleFromImage = false;
     VkSampleCountFlags mergedCoverageSampleCounts = 0;
+    bool customBorderColor = false;
+    std::uint32_t maxCustomBorderColorSamplers = 0;
+    std::atomic<std::uint32_t>* customBorderColorSamplers = nullptr;
+    std::optional<std::uint64_t> borderColorTable;
     VkSampleCountFlags truncatedCoverageSampleCounts = 0;
     bool mixedAttachmentSamples = false;
     bool conservativeRasterization = false;
@@ -302,6 +311,7 @@ struct Context {
     std::uint32_t imageTableCapacity = 0;
     std::uint32_t samplerTableCapacity = 0;
     bool individuallyFreeDescriptorSets = false;
+    bool detileWordGroupsFaulty = false;
     bool hostImportsInHeapUsage = false;
     bool tessellationPipelineCache = true;
     bool orderedInterlockEpilogs = false;
@@ -323,6 +333,8 @@ struct Context {
     bool bufferInt64Atomics = false;
     VkDeviceAddress atomicLockTable = 0;
     const PlaceholderImages* placeholderImages = nullptr;
+    BindlessTable* bindlessTable = nullptr;
+    TextureService* textureService = nullptr;
     bool viewportIndexLayer = false;
     bool demoteToHelperInvocation = false;
     bool earlyFragmentSampleMaskTestBeforeSampleCounting = false;
@@ -411,9 +423,7 @@ struct Context {
             }
         }
         if ((flags & coherent) != coherent || memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return type;
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         const auto heap = memory.memoryTypes[type].heapIndex;
         const auto fits = [&](std::uint32_t candidate) {
             return reported.heapBudget[candidate] != 0 && reported.heapUsage[candidate] < reported.heapBudget[candidate] && bytes <= reported.heapBudget[candidate] - reported.heapUsage[candidate];
@@ -432,12 +442,17 @@ struct Context {
         bool Fits(VkDeviceSize bytes) const { return budget == 0 || (usage < budget && bytes <= budget - usage); }
     };
 
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT ReportedBudget() const {
+        return ReadMemoryBudget(memoryProperties2, physical, memory);
+    }
+
+    VkPhysicalDeviceMemoryProperties BudgetMemory() const {
+        return CappedDeviceLocalHeaps(memory);
+    }
+
     HeapReport ReportedHeap(std::uint32_t heap) const {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE) return {};
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-        properties.pNext = &reported;
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         return {reported.heapBudget[heap], reported.heapUsage[heap]};
     }
 
@@ -472,9 +487,7 @@ struct Context {
         if (memoryProperties2 == nullptr || physical == VK_NULL_HANDLE || type >= memory.memoryTypeCount) return true;
         const auto heap = memory.memoryTypes[type].heapIndex;
         if ((memory.memoryHeaps[heap].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) == 0) return true;
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        memoryProperties2(physical, &properties);
+        const auto reported = ReportedBudget();
         const auto budget = reported.heapBudget[heap];
         if (budget == 0) return true;
         const auto limit = budget - budget / 8u;
@@ -513,6 +526,12 @@ private:
         return lookup<TFunction>(name);
     }
 };
+
+inline Context WithBorderColorTable(const Context& context, std::optional<std::uint64_t> base) {
+    auto result = context;
+    result.borderColorTable = base;
+    return result;
+}
 
 inline VkShaderModule CreateShaderModule(const Context& context, const std::uint32_t* code, std::size_t bytes, const char* operation) {
     return CreateShaderModule(context.Function<PFN_vkCreateShaderModule>("vkCreateShaderModule"), context.device, context.graphicsPipelineLibrary, code, bytes, operation);

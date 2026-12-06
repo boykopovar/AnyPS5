@@ -37,6 +37,13 @@ if(BUILD_TESTING)
         set_tests_properties(windows_mappings_lock windows_mappings_lock_pthread PROPERTIES TIMEOUT 60
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         set_tests_properties(windows_mappings_lock_pthread PROPERTIES ENVIRONMENT "APS5_MAPPINGS_PTHREAD_LOCK=1")
+        add_test_executable(guest_arena_windows_protection_tests ${LIBS_INCLUDE_DIR}/tests/GuestArenaWindowsProtection.cpp)
+        target_include_directories(guest_arena_windows_protection_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_arena_windows_protection_tests PRIVATE libc)
+        configure_windows_unwind(guest_arena_windows_protection_tests)
+        add_test(NAME guest_arena_windows_protection COMMAND guest_arena_windows_protection_tests)
+        set_tests_properties(guest_arena_windows_protection PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
     add_test_executable(guest_memmove_snapshot_tests ${LIBS_INCLUDE_DIR}/tests/GuestMemmoveSnapshot.cpp)
@@ -76,6 +83,16 @@ if(BUILD_TESTING)
     target_link_libraries(guest_stream_purge_tests PRIVATE libc)
     configure_windows_unwind(guest_stream_purge_tests)
     add_test(NAME guest_stream_purge COMMAND guest_stream_purge_tests)
+    add_test_executable(guest_wctob_tests ${LIBS_INCLUDE_DIR}/tests/GuestWctob.cpp)
+    target_include_directories(guest_wctob_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_wctob_tests PRIVATE libc)
+    configure_windows_unwind(guest_wctob_tests)
+    add_test(NAME guest_wctob COMMAND guest_wctob_tests)
+    set_tests_properties(guest_wctob PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_wctob PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     set_tests_properties(guest_stream_purge PROPERTIES TIMEOUT 10)
     if(WIN32)
         set_tests_properties(guest_stream_purge PROPERTIES ENVIRONMENT_MODIFICATION
@@ -175,13 +192,18 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/RuneLocale.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/CLocaleHelpers.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/StringExtensions.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/StatFlags.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringSearch.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreamPosition.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/GetSubOpt.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxToStringFloat.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbufSet.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VectorAlgorithms.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Math.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/MathGamma.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/MathExact.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexLog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedExtendedPrecision.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Bessel.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/J0f.cpp
@@ -198,16 +220,23 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Backtrace.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DinkumwareAtomics.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/DinkumwareInternals.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosBase.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxNextPrime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWeakCount.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedControl.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSort.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstream.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamExtract.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxFilebuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxThreadState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Time.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/TimeExtras.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ControllingTerminal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Strptime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtmsg.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Uuid.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Getwd.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Valloc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIntegerToString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FileAndHeap.cpp
@@ -251,21 +280,27 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedFilesystemCalls.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicWait.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxMutex.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosInit.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamDestructors.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Rename.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Errors.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Syslog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/RealPath.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/CxxAbiSupport.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxErrorCategory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Threads.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxCondition.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Backtrace.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/Exports.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/LibcxxLogicErrorString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/LibcxxRuntimeErrorString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSto.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWideStringGrow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Radix64.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Queue.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringErase.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/NumericLimits.cpp
 )
 
@@ -289,6 +324,8 @@ function(run_report_stamp_components root)
 endfunction()
 cmake_language(EVAL CODE "cmake_language(DEFER DIRECTORY [[${CMAKE_SOURCE_DIR}]] CALL run_report_stamp_components [[${runReportRevisionRoot}]])")
 
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/FloatBuiltins.cpp
+        TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathGamma.cpp
         TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathExact.cpp
@@ -438,6 +475,7 @@ endif()
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/FloatingPoint.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/CodecvtUtf.cpp)
 target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxLocaleFacet.cpp)
+target_sources(libc PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxLocale.cpp)
 
 if(BUILD_TESTING)
     add_test_executable(guest_memset_extent_tests ${LIBS_INCLUDE_DIR}/tests/GuestMemsetExtent.cpp)
@@ -791,7 +829,7 @@ if(BUILD_TESTING)
         set_tests_properties(guest_time_conversion PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         add_test(NAME guest_time_startup_errno COMMAND guest_time_conversion_tests --startup-errno)
         set_tests_properties(guest_time_startup_errno PROPERTIES TIMEOUT 20 ENVIRONMENT
             "TZ=:${CMAKE_CURRENT_BINARY_DIR}/anyps5-missing-startup-time-zone;APS5_NO_WRITE_WATCH=1;APS5_REPORT=0")
@@ -2035,13 +2073,13 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(file_streams_tests ${LIBS_INCLUDE_DIR}/tests/FileStreams.cpp)
     target_include_directories(file_streams_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(file_streams_tests PRIVATE libc)
+    target_link_libraries(file_streams_tests PRIVATE libc libkernel)
     configure_windows_unwind(file_streams_tests)
     add_test(NAME file_streams COMMAND file_streams_tests file_streams.tmp)
     set_tests_properties(file_streams PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(file_streams PROPERTIES ENVIRONMENT_MODIFICATION
-            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
         add_test_executable(guest_stream_buffer_host_write_tests ${LIBS_INCLUDE_DIR}/tests/GuestStreamBufferHostWrite.cpp)
         target_include_directories(guest_stream_buffer_host_write_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_stream_buffer_host_write_tests PRIVATE libkernel libc)
@@ -2083,10 +2121,22 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(guest_freopen_host_log PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        add_test(NAME guest_freopen_host_log_keep_return_stdout COMMAND guest_freopen_host_log_tests keep-return-stdout)
+        add_test(NAME guest_freopen_host_log_keep_return_stderr COMMAND guest_freopen_host_log_tests keep-return-stderr)
+        set_tests_properties(guest_freopen_host_log_keep_return_stdout guest_freopen_host_log_keep_return_stderr
+            PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME guest_freopen_host_log_keep_failure COMMAND guest_freopen_host_log_tests keep-failure)
         set_tests_properties(guest_freopen_host_log_keep_failure PROPERTIES TIMEOUT 20)
+        add_test(NAME guest_freopen_host_log_native_closed_stdout COMMAND guest_freopen_host_log_tests native-closed-stdout
+            "${CMAKE_CURRENT_BINARY_DIR}/guest-freopen-native-closed-stdout.txt")
+        set_tests_properties(guest_freopen_host_log_native_closed_stdout PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
+            FIXTURES_SETUP GuestFreopenNativeClosedStdout WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+        add_test(NAME guest_freopen_host_log_keep_return_failure COMMAND guest_freopen_host_log_tests keep-return-failure
+            "${CMAKE_CURRENT_BINARY_DIR}/guest-freopen-native-closed-stdout.txt")
+        set_tests_properties(guest_freopen_host_log_keep_return_failure PROPERTIES TIMEOUT 30 RUN_SERIAL TRUE
+            FIXTURES_REQUIRED GuestFreopenNativeClosedStdout WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
     endif()
     add_test_executable(guest_error_tests ${LIBS_INCLUDE_DIR}/tests/GuestErrors.cpp)
     target_include_directories(guest_error_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -2623,8 +2673,9 @@ if(BUILD_TESTING)
             add_test(NAME linux_crash_report COMMAND linux_crash_report_tests $<TARGET_FILE:libc> basic)
             add_test(NAME linux_crash_report_handlers COMMAND linux_crash_report_tests $<TARGET_FILE:libc> handlers)
             add_test(NAME linux_crash_report_logging COMMAND linux_crash_report_tests $<TARGET_FILE:libc> logging)
-            set_tests_properties(linux_crash_report linux_crash_report_handlers linux_crash_report_logging PROPERTIES TIMEOUT 30)
-            foreach(test linux_crash_report linux_crash_report_handlers linux_crash_report_logging)
+            add_test(NAME linux_crash_report_hang COMMAND linux_crash_report_tests $<TARGET_FILE:libc> hang)
+            set_tests_properties(linux_crash_report linux_crash_report_handlers linux_crash_report_logging linux_crash_report_hang PROPERTIES TIMEOUT 30)
+            foreach(test linux_crash_report linux_crash_report_handlers linux_crash_report_logging linux_crash_report_hang)
                 add_asan_test_options(${test} handle_segv=0:handle_sigbus=0:handle_sigfpe=0:use_sigaltstack=0:detect_stack_use_after_return=0)
             endforeach()
         endif()
@@ -2966,8 +3017,10 @@ if(MINGW)
     endif()
 endif()
 
-file(GLOB libcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
-list(SORT libcTestFragments)
-foreach(libcTestFragment IN LISTS libcTestFragments)
-    include(${libcTestFragment})
-endforeach()
+if(BUILD_TESTING)
+    file(GLOB libcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
+    list(SORT libcTestFragments)
+    foreach(libcTestFragment IN LISTS libcTestFragments)
+        include(${libcTestFragment})
+    endforeach()
+endif()
