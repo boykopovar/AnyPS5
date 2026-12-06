@@ -62,6 +62,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "src/ResolverTestHooks.hpp"
+#include "src/RecvmsgTestHooks.hpp"
 
 // Guest socket descriptors retain PS5 semantics while their transport is backed by host sockets.
 
@@ -485,6 +486,7 @@ bool g_net_init_param_set = false;
 std::array<std::uint8_t, 32> g_net_init_param{};
 std::atomic<GuestSceNetTest::ResolverLookup> g_resolverLookupForTests{nullptr};
 std::atomic<GuestSceNetTest::ResolverReverseLookup> g_resolverReverseLookupForTests{nullptr};
+std::atomic<GuestSceNetTest::ReceivePeerOverride> g_receivePeerOverrideForTests{nullptr};
 std::atomic<std::uint32_t> g_lo0_flags{NET_IFF_LO0_DEFAULT};
 
 int* errno_slot() {
@@ -1096,6 +1098,10 @@ void GuestSceNetTest::SetResolverLookupForTests_nid_no_patch(ResolverLookup look
 
 void GuestSceNetTest::SetResolverReverseLookupForTests_nid_no_patch(ResolverReverseLookup lookup) noexcept {
     g_resolverReverseLookupForTests.store(lookup);
+}
+
+void GuestSceNetTest::SetReceivePeerOverrideForTests_nid_no_patch(ReceivePeerOverride override) noexcept {
+    g_receivePeerOverrideForTests.store(override);
 }
 
 extern "C" {
@@ -2282,9 +2288,12 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         header.flags = 0;
         if (header.name) header.name_length = 0;
         header.control_length = 0;
-        *msg = header;
+        if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
         return 0;
     }
+    const std::uint32_t nameCapacity = socket.family == NET_AF_INET ? 16u : 28u;
+    const std::uint32_t nameBytes = datagram && header.name ?
+        std::min<std::uint32_t>(header.name_length, nameCapacity) : 0u;
     std::vector<char> buffer;
     try {
         buffer.resize(static_cast<std::size_t>(total) + (datagram ? 1u : 0u));
@@ -2295,8 +2304,25 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         header.flags = 0;
         if (header.name) header.name_length = 0;
         header.control_length = 0;
-        *msg = header;
+        if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
         return 0;
+    }
+    if (nameBytes != 0) {
+        const GuestArena::HostWrite nameOutput(header.name, nameBytes);
+        const int savedErrno = errno;
+        if (!nameOutput.Open() || !GuestWritable_nid_no_patch(header.name, nameBytes)) {
+            char probe{};
+            const auto probed = native_transfer(*socket.native, flags, false, [&](int) {
+                return ::recvfrom(socket.native->value, &probe, sizeof(probe), MSG_PEEK | native_message_flags(flags), nullptr, nullptr);
+            });
+#ifdef _WIN32
+            if (probed < 0 && WSAGetLastError() != WSAEMSGSIZE) return fail(native_error());
+#else
+            if (probed < 0) return fail(native_error());
+#endif
+            return fail(NET_EFAULT);
+        }
+        errno = savedErrno;
     }
     sockaddr_storage peer{};
     NativeLength peer_length = sizeof(peer);
@@ -2320,6 +2346,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         return fail(native_error());
 #endif
     }
+    if (const auto peerOverride = g_receivePeerOverrideForTests.load(std::memory_order_acquire)) peerOverride(peer);
     header.flags = 0;
     if (received > total) {
         received = total;
@@ -2329,12 +2356,24 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
     for (const auto& entry : vectors) {
         if (offset >= static_cast<std::size_t>(received)) break;
         const auto count = std::min<std::size_t>(entry.length, static_cast<std::size_t>(received) - offset);
-        std::memcpy(entry.base, buffer.data() + offset, count);
+        if (!GuestCopyOut_nid_no_patch(entry.base, buffer.data() + offset, count)) return fail(NET_EFAULT);
         offset += count;
     }
-    if (header.name && !native_to_guest_address(peer, header.name, &header.name_length)) header.name_length = 0;
+    if (header.name) {
+        if (!datagram) {
+            header.name_length = 0;
+        } else {
+            std::array<std::uint8_t, 28> bytes{};
+            std::uint32_t nameLength = std::min<std::uint32_t>(header.name_length, nameCapacity);
+            if (!native_to_guest_address(peer, bytes.data(), &nameLength)) header.name_length = 0;
+            else {
+                header.name_length = nameLength;
+                if (!GuestCopyOut_nid_no_patch(header.name, bytes.data(), nameLength)) return fail(NET_EFAULT);
+            }
+        }
+    }
     header.control_length = 0;
-    *msg = header;
+    if (!GuestCopyOut_nid_no_patch(msg, &header, sizeof(header))) return fail(NET_EFAULT);
     return received;
 }
 
