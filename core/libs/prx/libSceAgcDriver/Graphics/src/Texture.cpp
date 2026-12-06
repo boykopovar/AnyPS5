@@ -31,6 +31,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/KeptUnits.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PageDigest.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #ifdef _WIN32
@@ -3601,7 +3602,7 @@ std::array<std::uint64_t, 2> StorageTexture::unitContentHash(std::uint32_t unit)
 }
 
 void StorageTexture::hashBeforeUnwatch(std::uint64_t address, std::size_t bytes, bool proven) {
-    if (released || unwatchHash.size() != trackedLayers || generationBaseline.size() == guestBytes) return;
+    if (released || unwatchHash.size() != trackedLayers || baselineHeld()) return;
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
         const auto begin = layerBegin(unit);
         const auto unitBytes = static_cast<std::size_t>(layerBytes(unit));
@@ -3626,14 +3627,26 @@ void StorageTexture::hashBeforeUnwatch(std::uint64_t address, std::size_t bytes,
     }
 }
 
+bool StorageTexture::matchesBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const {
+    const auto begin = layerBegin(unit);
+    const auto end = begin + layerBytes(unit);
+    constexpr auto page = GuestMemory::DigestPageBytes;
+    if (from >= to || from < begin || to > end || (from != begin && from % page != 0) || (to != end && to % page != 0)) return false;
+    const auto offset = static_cast<std::size_t>(from / page - begin / page);
+    const auto bytes = static_cast<std::size_t>(to - from);
+    const auto digests = std::span<const std::uint64_t>(baselineDigests[unit]).subspan(offset, GuestMemory::DigestPages(from, bytes));
+    return GuestMemory::EqualsCommittedDigestsUnsynced(from, bytes, digests);
+}
+
 void StorageTexture::readBaseline(std::uint32_t unit) {
-    const auto offset = static_cast<std::size_t>(layerBegin(unit) - descriptor.baseAddress);
-    GuestMemory::ReadCommittedUnsynced(layerBegin(unit), std::span<std::byte>(generationBaseline).subspan(offset, static_cast<std::size_t>(layerBytes(unit))));
+    std::vector<std::byte> bytes(static_cast<std::size_t>(layerBytes(unit)));
+    GuestMemory::ReadCommittedUnsynced(layerBegin(unit), bytes);
+    GuestMemory::PageDigests(layerBegin(unit), bytes, baselineDigests[unit]);
     baselineDue[unit] = false;
 }
 
 void StorageTexture::rebaseBeforeUnwatch(std::uint64_t address, std::size_t bytes, bool proven) {
-    if (released || !proven || !anyBaselineDue.load(std::memory_order_relaxed) || generationBaseline.size() != guestBytes) return;
+    if (released || !proven || !anyBaselineDue.load(std::memory_order_relaxed) || !baselineHeld()) return;
     std::vector<std::byte> copy;
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
         if (!baselineDue[unit]) continue;
@@ -3658,7 +3671,7 @@ void StorageTexture::rebaseBeforeUnwatch(std::uint64_t address, std::size_t byte
             });
             continue;
         }
-        std::memcpy(generationBaseline.data() + static_cast<std::size_t>(begin - descriptor.baseAddress), copy.data(), unitBytes);
+        GuestMemory::PageDigests(begin, copy, baselineDigests[unit]);
         baselineDue[unit] = false;
     }
     anyBaselineDue.store(std::find(baselineDue.begin(), baselineDue.end(), true) != baselineDue.end(), std::memory_order_relaxed);
@@ -3667,7 +3680,7 @@ void StorageTexture::rebaseBeforeUnwatch(std::uint64_t address, std::size_t byte
 void StorageTexture::applyRebase(std::uint64_t ticket, std::uint32_t unit) {
     if (rebaseTicket[unit] != ticket) return;
     rebaseTicket[unit] = 0;
-    if (generationBaseline.size() == guestBytes) readBaseline(unit);
+    if (baselineHeld()) readBaseline(unit);
 }
 
 void StorageTexture::awaitRebase(std::uint32_t unit) {
@@ -3712,10 +3725,7 @@ const char* StorageTexture::BaselineMissText(BaselineMiss miss) {
 }
 
 StorageTexture::BaselineMiss StorageTexture::baselineMiss(std::uint32_t unit) const {
-    if (generationBaseline.size() == guestBytes) {
-        const auto offset = static_cast<std::size_t>(layerBegin(unit) - descriptor.baseAddress);
-        return GuestMemory::EqualsCommittedUnsynced(layerBegin(unit), std::span<const std::byte>(generationBaseline).subspan(offset, static_cast<std::size_t>(layerBytes(unit)))) ? BaselineMiss::None : BaselineMiss::UploadCopyDiffers;
-    }
+    if (baselineHeld()) return matchesBaseline(unit, layerBegin(unit), layerBegin(unit) + layerBytes(unit)) ? BaselineMiss::None : BaselineMiss::UploadCopyDiffers;
     if (guestBytes <= GenerationBaselineBytes) return BaselineMiss::NoUploadCopy;
     if (unwatchHash.size() != trackedLayers) return BaselineMiss::NoUnwatchHash;
     const auto& entry = unwatchHash[unit];
@@ -3728,18 +3738,18 @@ bool StorageTexture::unitChangedOutsideWatch(std::uint32_t unit) const {
     if (released || unit >= trackedLayers) return false;
     if (layerPending[unit] || rebaseTicket[unit] != 0 || savedTicket[unit] != 0) return false;
     const bool held = layerOriginal[unit] && original.size() == guestBytes;
-    if (!held && (generationBaseline.size() != guestBytes || layerGeneration[unit] == 0)) return false;
+    if (!held && (!baselineHeld() || layerGeneration[unit] == 0)) return false;
     const auto begin = layerBegin(unit);
     const auto bytes = static_cast<std::size_t>(layerBytes(unit));
     if (GuestMemory::Watched(begin, bytes)) return false;
     const auto offset = static_cast<std::size_t>(begin - descriptor.baseAddress);
     if (held) return !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(original).subspan(offset, bytes));
     if (baselineDue[unit]) return true;
-    return !GuestMemory::EqualsCommittedUnsynced(begin, std::span<const std::byte>(generationBaseline).subspan(offset, bytes));
+    return !matchesBaseline(unit, begin, begin + bytes);
 }
 
 bool StorageTexture::ChangedOutsideWatch() const {
-    if (released || (generationBaseline.size() != guestBytes && original.size() != guestBytes)) return false;
+    if (released || (!baselineHeld() && original.size() != guestBytes)) return false;
     for (std::uint32_t unit = 0; unit < trackedLayers; ++unit) {
         if (unitChangedOutsideWatch(unit)) return true;
     }
@@ -3905,8 +3915,16 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
     auto now = GuestMemory::CollectWrites(descriptor.baseAddress, static_cast<std::size_t>(guestBytes));
     const auto stampLayers = [&](bool selectedOnly) {
         const bool whole = !selectedOnly || layers == nullptr;
-        if (guestBytes > GenerationBaselineBytes) generationBaseline.clear();
-        else if (whole && generationBaseline.size() != guestBytes) generationBaseline.resize(static_cast<std::size_t>(guestBytes));
+        std::vector<std::byte> read;
+        if (guestBytes > GenerationBaselineBytes) baselineDigests.clear();
+        else if (whole && !baselineHeld()) {
+            std::vector<std::vector<std::uint64_t>> digests(trackedLayers);
+            read.resize(static_cast<std::size_t>(trackedLayerBytes));
+            for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
+                GuestMemory::PageDigests(layerBegin(layer), std::span<const std::byte>(read).first(static_cast<std::size_t>(layerBytes(layer))), digests[layer]);
+            }
+            baselineDigests = std::move(digests);
+        }
         bool unsettled = false;
         for (std::uint32_t layer = 0; layer < trackedLayers; ++layer) {
             if (!whole && !(*layers)[layer]) continue;
@@ -3914,10 +3932,11 @@ void StorageTexture::upload(const std::vector<bool>* layers) {
             rebaseTicket[layer] = 0;
             forgetKeptAtUnwatch(layer);
             layerGeneration[layer] = collectedLayerGeneration(layer, now);
-            if (generationBaseline.size() != guestBytes) continue;
+            if (!baselineHeld()) continue;
             if (unitSettled(layer)) {
-                const auto offset = static_cast<std::size_t>(layerBegin(layer) - descriptor.baseAddress);
-                GuestMemory::ReadCommitted(layerBegin(layer), std::span<std::byte>(generationBaseline).subspan(offset, static_cast<std::size_t>(layerBytes(layer))));
+                read.resize(static_cast<std::size_t>(layerBytes(layer)));
+                GuestMemory::ReadCommitted(layerBegin(layer), read);
+                GuestMemory::PageDigests(layerBegin(layer), read, baselineDigests[layer]);
             } else {
                 baselineDue[layer] = true;
                 unsettled = true;
@@ -8822,15 +8841,15 @@ bool StorageTexture::unitSettled(std::uint32_t unit) const {
     return recorder == nullptr || !recorder->PendingWriteOverlaps(begin, static_cast<std::size_t>(bytes));
 }
 
-bool StorageTexture::unchangedSinceBaseline(std::uint64_t from, std::uint64_t to) const {
-    const auto& baseline = originalHolds(from, static_cast<std::size_t>(to - from)) ? original : generationBaseline;
-    if (baseline.size() != guestBytes) return false;
+bool StorageTexture::unchangedSinceBaseline(std::uint32_t unit, std::uint64_t from, std::uint64_t to) const {
+    if (!originalHolds(from, static_cast<std::size_t>(to - from))) return baselineHeld() && matchesBaseline(unit, from, to);
+    if (original.size() != guestBytes) return false;
     const auto offset = static_cast<std::size_t>(from - descriptor.baseAddress);
-    return GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(baseline).subspan(offset, static_cast<std::size_t>(to - from)));
+    return GuestMemory::EqualsCommittedUnsynced(from, std::span<const std::byte>(original).subspan(offset, static_cast<std::size_t>(to - from)));
 }
 
 bool StorageTexture::cpuLeftUnchanged(std::uint32_t layer, std::uint64_t from, std::uint64_t to, bool edge) const {
-    if (!unchangedSinceBaseline(from, to)) return false;
+    if (!unchangedSinceBaseline(layer, from, to)) return false;
     if (edge || layerPendingSince[layer] == 0) return true;
     const std::array<std::uint64_t, 1> since{layerPendingSince[layer]};
     std::array<std::uint8_t, 1> changed{};
@@ -9058,7 +9077,7 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
             if (layers[layer] && !skippedLayer[layer]) {
                 layerGeneration[layer] = collectedLayerGeneration(layer, now, !memoizedCollect);
                 forgetUnwatchHash(layer, 1);
-                if (memoizedCollect && generationBaseline.size() == guestBytes) {
+                if (memoizedCollect && baselineHeld()) {
                     baselineDue[layer] = true;
                     rebaseTicket[layer] = 0;
                     anyBaselineDue.store(true, std::memory_order_relaxed);
