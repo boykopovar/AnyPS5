@@ -52,6 +52,7 @@ struct CompiledShader {
     const ShaderRecompiler::RecompileResult* program;
     std::uint32_t pushConstantOffset;
     const std::vector<ShaderRecompiler::RegisteredImageView>* registeredImageViews = nullptr;
+    std::uint64_t codeAddress = 0;
 };
 
 inline std::uint32_t KeyedPushOffset(const CompiledShader& shader) {
@@ -88,6 +89,17 @@ inline VkPipelineStageFlags PipelineStages(std::span<const CompiledShader> shade
     return result;
 }
 
+inline VkShaderStageFlags BindlessHeapStages(std::span<const CompiledShader> shaders) {
+    VkShaderStageFlags stages = 0;
+    bool heap = false;
+    for (const auto& shader : shaders) {
+        Require(shader.program != nullptr, "missing compiled shader");
+        heap = heap || shader.program->bindlessHeap;
+        stages |= VulkanStage(shader.stage);
+    }
+    return heap ? stages : 0u;
+}
+
 inline VkShaderStageFlags PushConstantStages(std::span<const CompiledShader> shaders) {
     VkShaderStageFlags result = 0;
     for (const auto& shader : shaders) {
@@ -95,6 +107,12 @@ inline VkShaderStageFlags PushConstantStages(std::span<const CompiledShader> sha
         if (!shader.program->pushConstants.empty() || shader.program->readsDepthRemapPush || shader.stage == ShaderRecompiler::ShaderStage::Mesh || shader.stage == ShaderRecompiler::ShaderStage::TessellationControl) result |= VulkanStage(shader.stage);
     }
     return result;
+}
+
+inline bool ShadersCountSamples(std::span<const CompiledShader> shaders) {
+    return std::ranges::any_of(shaders, [](const CompiledShader& shader) {
+        return shader.stage == ShaderRecompiler::ShaderStage::Fragment && shader.program != nullptr && std::ranges::any_of(shader.program->specialization, [](const ShaderRecompiler::PipelineSpecializationConstant& constant) { return ShaderRecompiler::PipelineSpecialization::IsSampleCounter(constant.id); });
+    });
 }
 
 inline std::array<std::byte, PipelinePushConstantBytes> AssemblePushConstants(std::span<const CompiledShader> shaders) {

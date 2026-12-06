@@ -413,6 +413,7 @@ endforeach()
 set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Export.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Unimplemented.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/CompileMemory.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/ComputePipelineCapture.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayBuffer.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/DisplayFormat.cpp
@@ -506,6 +507,11 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Screenshot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Draw.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DepthSurface.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DeviceImageKeys.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DescriptorHeap.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BindlessTable.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/TextureService.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BindlessResolvers.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MultisampleTarget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/FirstSampleCopy.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ColorTargetLayout.cpp
@@ -514,7 +520,10 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineLibrary.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineCache.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineJournal.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ShaderRequestJournal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/RuntimeSwitches.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputs.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/PipelineInputRecording.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Resources.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/CommandCheckpoints.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DeferredDestruction.cpp
@@ -1190,6 +1199,123 @@ target_link_libraries(agc_compute_pipeline_replay PRIVATE libSceAgcDriver libc)
 set_target_properties(agc_compute_pipeline_replay PROPERTIES CXX_EXTENSIONS OFF)
 configure_windows_unwind(agc_compute_pipeline_replay)
 
+add_executable(agc_pipeline_inputs_check EXCLUDE_FROM_ALL
+    tools/PipelineInputsTool.cpp tools/PipelineInputsCheck.cpp)
+target_include_directories(agc_pipeline_inputs_check PRIVATE
+    ${LIBS_INCLUDE_DIR}
+    $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>
+    ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_inputs_check PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_inputs_check PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_inputs_check)
+if(MINGW)
+    target_link_options(agc_pipeline_inputs_check PRIVATE -municode)
+endif()
+
+add_executable(agc_shader_precompile EXCLUDE_FROM_ALL tools/ShaderPrecompile.cpp)
+target_include_directories(agc_shader_precompile PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_shader_precompile PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_shader_precompile PROPERTIES CXX_EXTENSIONS OFF)
+if(MINGW)
+    target_link_options(agc_shader_precompile PRIVATE -municode)
+    add_custom_command(TARGET agc_shader_precompile POST_BUILD
+            COMMAND "${CMAKE_COMMAND}" -E copy_if_different
+            "${replayCompilerDirectory}/libgcc_s_seh-1.dll"
+            "${replayCompilerDirectory}/libstdc++-6.dll"
+            "${replayCompilerDirectory}/libwinpthread-1.dll"
+            "$<TARGET_FILE_DIR:agc_shader_precompile>"
+            VERBATIM
+    )
+endif()
+configure_windows_unwind(agc_shader_precompile)
+
+add_executable(agc_pipeline_warm EXCLUDE_FROM_ALL
+        tools/PipelineWarm.cpp tools/PipelineRetranslate.cpp tools/PipelineInputsCheck.cpp)
+target_include_directories(agc_pipeline_warm PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_pipeline_warm PRIVATE libSceAgcDriver libc)
+set_target_properties(agc_pipeline_warm PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_pipeline_warm)
+if(WIN32)
+    target_compile_definitions(agc_pipeline_warm PRIVATE _WIN32_WINNT=0x0602)
+endif()
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
+    add_test(NAME agc_driver_pipeline_retranslate_compute COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
+    add_test(NAME agc_driver_pipeline_retranslate_graphics COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+        -DKIND=graphics
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
+    set_tests_properties(agc_driver_pipeline_retranslate_compute agc_driver_pipeline_retranslate_graphics PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "pipeline retranslation fixture requires Vulkan"
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_retranslate_compute agc_driver_pipeline_retranslate_graphics PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    if(NOT ANYPS5_AGC_EXECUTION_TESTS OR "ImageTableCacheBounds" IN_LIST ANYPS5_AGC_EXECUTION_TESTS)
+        add_dependencies(agc_driver_pipeline_journal_tests agc_driver_image_table_cache_bounds_tests)
+        add_test(NAME agc_driver_pipeline_retranslate_bindless COMMAND ${CMAKE_COMMAND}
+            "-DTEST=$<TARGET_FILE:agc_driver_pipeline_journal_tests>"
+            "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+            "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_pipeline_journal_tests>"
+            "-DHEAP_SEED=$<TARGET_FILE:agc_driver_image_table_cache_bounds_tests>"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
+        set_tests_properties(agc_driver_pipeline_retranslate_bindless PROPERTIES TIMEOUT 30
+            SKIP_REGULAR_EXPRESSION "pipeline retranslation fixture requires Vulkan"
+            FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+        if(WIN32)
+            set_tests_properties(agc_driver_pipeline_retranslate_bindless PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endif()
+endif()
+
+if(BUILD_TESTING AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PackedUnorm4444PartialWrite" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+    add_dependencies(agc_driver_packed_unorm4444_partial_write_tests agc_pipeline_warm)
+    add_test(NAME agc_driver_pipeline_retranslate_counted_replay COMMAND ${CMAKE_COMMAND}
+        "-DTEST=$<TARGET_FILE:agc_driver_packed_unorm4444_partial_write_tests>"
+        "-DWARM=$<TARGET_FILE:agc_pipeline_warm>"
+        "-DTEST_ROOT=$<TARGET_FILE_DIR:agc_driver_packed_unorm4444_partial_write_tests>"
+        -DKIND=counted
+        -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/PipelineRetranslate.cmake")
+    set_tests_properties(agc_driver_pipeline_retranslate_counted_replay PROPERTIES TIMEOUT 30
+        SKIP_REGULAR_EXPRESSION "pipeline retranslation fixture requires Vulkan"
+        FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
+    if(WIN32)
+        set_tests_properties(agc_driver_pipeline_retranslate_counted_replay PROPERTIES
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+endif()
+
+add_executable(agc_journal_compute_bench EXCLUDE_FROM_ALL tools/JournalComputeBench.cpp)
+target_include_directories(agc_journal_compute_bench PRIVATE
+        ${LIBS_INCLUDE_DIR}
+        ${CMAKE_SOURCE_DIR}/core/shader/recompiler
+        ${ANYPS5_VULKAN_HEADERS_INCLUDE_DIR}
+        ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR}
+)
+target_link_libraries(agc_journal_compute_bench PRIVATE libSceAgcDriver libc $<$<PLATFORM_ID:Windows>:psapi>)
+set_target_properties(agc_journal_compute_bench PROPERTIES CXX_EXTENSIONS OFF)
+configure_windows_unwind(agc_journal_compute_bench)
+
+
 add_library(agc_oracle_support STATIC tools/OracleCodeObject.cpp tools/OracleDispatch.cpp)
 target_include_directories(agc_oracle_support PUBLIC
         ${LIBS_INCLUDE_DIR}
@@ -1239,7 +1365,7 @@ endif()
 
 if(BUILD_TESTING)
     get_directory_property(agcRegisteredTests TESTS)
-    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority)$")
+    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority)$")
     set_property(TEST ${agcRegisteredTests} APPEND PROPERTY ENVIRONMENT "APS5_NO_PIPELINE_JOURNAL=1")
 endif()
 

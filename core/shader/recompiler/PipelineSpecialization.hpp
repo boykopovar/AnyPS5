@@ -2,6 +2,8 @@
 #define CORE_SHADER_RECOMPILER_PIPELINESPECIALIZATION_HPP
 
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 
 namespace ShaderRecompiler {
 
@@ -47,6 +49,8 @@ inline constexpr std::uint32_t WorkgroupOffsetBase = 8241u;
 inline constexpr std::uint32_t WorkgroupOffsetWords = 3u;
 inline constexpr std::uint32_t AtomicLockTableBase = 8244u;
 inline constexpr std::uint32_t AtomicLockTableWords = 2u;
+inline constexpr std::uint32_t SampleCounterBase = 8246u;
+inline constexpr std::uint32_t SampleCounterWords = 2u;
 inline constexpr std::uint32_t HeapCountBase = 8256u;
 inline constexpr std::uint32_t MipCountBase = 8320u;
 inline constexpr std::uint32_t StoreQuantizeBase = 12288u;
@@ -81,6 +85,49 @@ inline constexpr bool IsDispatchSupplied(std::uint32_t id) {
 
 inline constexpr bool IsAtomicLockTable(std::uint32_t id) {
     return id >= AtomicLockTableBase && id < AtomicLockTableBase + AtomicLockTableWords;
+}
+
+inline constexpr bool IsSampleCounter(std::uint32_t id) {
+    return id >= SampleCounterBase && id < SampleCounterBase + SampleCounterWords;
+}
+
+inline constexpr bool IsPipelineAddress(std::uint32_t id) {
+    return IsAtomicLockTable(id) || IsSampleCounter(id);
+}
+
+inline bool RuntimeBufferStride(bool compute) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr;
+    return compute && enabled;
+}
+
+inline bool SwitchValueOn(const char* value) {
+    return value != nullptr && std::string_view(value) != "" && std::string_view(value) != "0";
+}
+
+inline bool SwitchOn(const char* name) {
+    return SwitchValueOn(std::getenv(name));
+}
+
+inline constexpr const char* RuntimeDescriptorFieldsSwitch = "APS5_RUNTIME_DESCRIPTOR_FIELDS";
+
+inline bool RuntimeDescriptorFields(bool compute) {
+    static const bool enabled = SwitchOn(RuntimeDescriptorFieldsSwitch);
+    return compute && enabled;
+}
+
+inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typed, bool readOnly) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
+    static const bool typedFormat = std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
+    static const bool formattedFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+    if (!compute || !enabled) return false;
+    if (descriptorFormatted) return formattedFormat && readOnly;
+    return !typed || typedFormat;
+}
+
+inline bool RuntimeBufferAlignment(bool compute, bool readOnly) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") == nullptr;
+    static const bool written = std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr;
+    return compute && enabled && (readOnly || written);
 }
 
 }

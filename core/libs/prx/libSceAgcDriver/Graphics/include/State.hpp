@@ -96,6 +96,10 @@ struct ColorTarget {
     std::uint16_t stagedMask = 0;
     VkFormat stagedFormat = VK_FORMAT_UNDEFINED;
 
+    bool UnclampedBlend() const {
+        return packing == ShaderRecompiler::ColorExportPacking::None && partialWriteMask == UnclampedBlendMask;
+    }
+
     bool operator==(const ColorTarget& other) const {
         return address == other.address && extent.width == other.extent.width && extent.height == other.extent.height && format == other.format &&
             bytes == other.bytes && componentMapping == other.componentMapping && tileMode == other.tileMode && elementBytes == other.elementBytes &&
@@ -299,6 +303,7 @@ struct ReversedBlend {
 ReversedBlend TranslateReversedBlend(std::uint32_t blendControl, std::uint8_t componentMapping, VkFormat format, bool forceDestinationAlphaOne, const std::array<float, 4>& constants);
 std::size_t CmaskBytes(std::uint32_t width, std::uint32_t height);
 std::uint32_t ColorWriteMask(const Registers& context);
+VkFormat ColorTargetDccClearFormat(const ColorTarget& color);
 GuestTextureResource SurfaceForTarget(const ColorTarget& color);
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color);
 
