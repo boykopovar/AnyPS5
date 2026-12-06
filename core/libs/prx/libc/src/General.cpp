@@ -1199,11 +1199,15 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
         const auto relative = state.current.lexically_relative(state.root);
         const auto path = relative == "." ? std::string("/") : "/" + relative.generic_string();
         const auto required = path.size() + 1;
-        if (buffer && size < required) { errno = 34; return nullptr; }
-        if (!buffer) buffer = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(required));
-        if (!buffer) { errno = 12; return nullptr; }
-        std::memcpy(buffer, path.c_str(), required);
-        return buffer;
+        if (buffer) {
+            if (size < required) { errno = 34; return nullptr; }
+            if (!GuestCopyOut_nid_no_patch(buffer, path.c_str(), required)) { errno = 14; return nullptr; }
+            return buffer;
+        }
+        auto* const allocated = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(required));
+        if (!allocated) { errno = 12; return nullptr; }
+        std::memcpy(allocated, path.c_str(), required);
+        return allocated;
     } catch (const std::bad_alloc&) { errno = 12; return nullptr; }
       catch (const std::filesystem::filesystem_error& error) { errno = DirectoryFailure(error.code()); return nullptr; }
 }

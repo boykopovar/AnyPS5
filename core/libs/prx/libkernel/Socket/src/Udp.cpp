@@ -131,7 +131,7 @@ int SendError(int type) {
     if (type == 2 && error == WSAENOTCONN) return 39;
     if (type == 1 && (error == WSAECONNABORTED || error == WSAECONNRESET)) return 32;
 #else
-    static_cast<void>(type);
+    if (type == 1 && (errno == ECONNRESET || errno == ECONNABORTED)) return 32;
 #endif
     return NativeError();
 }
@@ -165,6 +165,7 @@ struct Socket : KernelSocketPoll::NativeOwner {
 #ifdef __linux__
     bool connectPending = false;
     int connectsInHost = 0;
+    int connectFailure = 0;
 #endif
     std::uint32_t inode = 0;
     std::weak_ptr<Socket> peer;
@@ -817,6 +818,7 @@ constexpr short GuestPollInvalid = 0x20;
 constexpr int SocketCloseCheckMilliseconds = 10;
 constexpr short GuestPollAccepted = 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100;
 constexpr short GuestPollIgnoreEof = 0x2000;
+constexpr short GuestPollReadBand = 0x80;
 #ifdef _WIN32
 constexpr short NativePollIn = POLLRDNORM;
 constexpr short NativePollPriority = POLLRDBAND;
@@ -825,7 +827,7 @@ constexpr short NativePollIn = POLLIN;
 constexpr short NativePollPriority = POLLPRI;
 #endif
 constexpr PollFlag RequestFlags[] = {
-    {0x1, NativePollIn}, {GuestPollPriority, NativePollPriority}, {0x4, POLLOUT}, {0x40, POLLRDNORM}, {0x80, POLLRDBAND}};
+    {0x1, NativePollIn}, {GuestPollPriority, NativePollPriority}, {0x4, POLLOUT}, {0x40, POLLRDNORM}, {GuestPollReadBand, POLLRDBAND}};
 constexpr PollFlag StatusFlags[] = {{0x8, POLLERR}, {0x10, POLLHUP}, {GuestPollInvalid, POLLNVAL}};
 template <typename Descriptor>
 bool UrgentPending(Descriptor descriptor) {
@@ -883,6 +885,21 @@ short UnrequestedHangUp(int descriptor, int value) {
     pollfd probe{value, POLLIN, 0};
     if (::poll(&probe, 1, 0) <= 0) return 0;
     return ClosedStreamEvents(descriptor, static_cast<short>(probe.revents & (POLLHUP | POLLERR)), 0);
+}
+#endif
+#ifdef __linux__
+bool NeverConnectedStream(Socket& socket) {
+    if (socket.type != 1 || (socket.family != 2 && socket.family != 28)) return false;
+    {
+        std::lock_guard lock(socket.modeMutex);
+        if (socket.connectStarted) return false;
+    }
+    const int saved = errno;
+    tcp_info info{};
+    socklen_t size = sizeof(info);
+    const bool closed = ::getsockopt(socket.value, IPPROTO_TCP, TCP_INFO, &info, &size) == 0 && info.tcpi_state == TCP_CLOSE;
+    errno = saved;
+    return closed;
 }
 #endif
 [[noreturn]] void ThrowReadEndWritable(int descriptor) {
@@ -2326,6 +2343,10 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
     }
 #endif
     std::unique_lock lock(socket->modeMutex);
+#ifdef __linux__
+    if (socket->type == 1 && socket->connectFailure) return Fail(socket->connectFailure);
+    const bool retried = socket->type == 1 && socket->connectStarted;
+#endif
     socket->options.reportedError = 0;
     socket->connectStarted = true;
 #ifdef __linux__
@@ -2348,11 +2369,15 @@ int APS5_VABI connect_nid_postfix(int descriptor, const void* address, std::uint
 #endif
 #ifdef __linux__
         const int host = errno;
-        const int error = ConnectError();
+        int error = ConnectError();
         if (socket->type == 1) {
             std::lock_guard ended(socket->modeMutex);
             --socket->connectsInHost;
             socket->connectPending = host == EINPROGRESS || host == EALREADY || host == EINTR || socket->connectsInHost > 0 || HostConnecting(socket->value);
+            if (host == ECONNREFUSED || host == ECONNABORTED || host == ETIMEDOUT || host == ECONNRESET) {
+                socket->connectFailure = GuestSockets::GuestErrorFromHost(ECONNREFUSED);
+                if (retried) error = socket->connectFailure;
+            }
         }
         return Fail(error);
 #else
@@ -2679,6 +2704,10 @@ int APS5_VABI getpeername_nid_postfix(int descriptor, void* address, std::uint32
     if (::getpeername(nativeSocket, reinterpret_cast<sockaddr*>(&native), &size)) return Fail(NativeError());
     return CopyAddressOut(native, false, address, length, capacity);
 }
+static bool AnsweredBeforeInterfaceCheck(int family, std::uint32_t command) {
+    if (command == 0x40047307 || command == 0x80047308 || command == 0x40047309) return true;
+    return family == 28 && (command == 0xc050756a || command == 0xc028756b || command == 0x8048756c || command == 0x8048756d);
+}
 int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* argument) {
     if (!GuestSockets::IsOpen(descriptor)) {
         const auto command = static_cast<std::uint32_t>(request);
@@ -2707,8 +2736,9 @@ int APS5_VABI ioctl_nid_postfix(int descriptor, std::uint64_t request, void* arg
     }
     if (request != 0x8004667e && request != 0x4004667f) {
         const char group = static_cast<char>((request >> 8) & 0xff);
-        const bool internet = socket->family == 2 || socket->family == 28;
-        return Fail(internet && group != 'i' && group != 'r' && group != 'f' ? 49 : 25);
+        if (group == 'i' || group == 'r' || group == 'f') return Fail(25);
+        if (AnsweredBeforeInterfaceCheck(socket->family, command)) return Fail(socket->family == 2 || socket->family == 28 ? 49 : 25);
+        return Fail(socket->family == 2 ? 49 : 45);
     }
     std::lock_guard lock(socket->modeMutex);
     if (request == 0x4004667f && socket->receiveShut) {
@@ -3615,6 +3645,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         request.fd = static_cast<decltype(request.fd)>(value);
         for (const auto& flag : RequestFlags)
             if (entry.events & flag.guest) request.events = static_cast<short>(request.events | flag.native);
+#ifdef __linux__
+        if (entry.events & GuestPollReadBand) request.events = static_cast<short>(request.events | POLLPRI);
+#endif
         native.push_back(request);
         owners.push_back(i);
         held.push_back(std::move(owner));
@@ -3693,6 +3726,11 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
         const short host = native[i].revents;
 #if defined(_WIN32) || defined(__APPLE__)
         if (!pipe) native[i].revents = ClosedStreamEvents(entry.descriptor, native[i].revents, native[i].events);
+#elif defined(__linux__)
+        if (!pipe && guestAt[i] && NeverConnectedStream(*guestAt[i])) {
+            native[i].revents = static_cast<short>(native[i].revents & ~(POLLHUP | POLLOUT | POLLWRNORM));
+            if (host && !native[i].revents) readinessDropped = true;
+        }
 #endif
         short revents = native[i].revents;
         if (!pipe && (entry.events & GuestPollPriority) && (revents & NativePollPriority) == 0 && UrgentPending(native[i].fd)) {
@@ -3703,6 +3741,9 @@ static int PollDescriptors(GuestPollDescriptor* descriptors, std::uint32_t count
                 entry.revents = static_cast<short>(entry.revents | flag.guest);
         for (const auto& flag : StatusFlags)
             if (revents & flag.native) entry.revents = static_cast<short>(entry.revents | flag.guest);
+#ifdef __linux__
+        if (!pipe && (entry.events & GuestPollReadBand) && (revents & POLLPRI)) entry.revents = static_cast<short>(entry.revents | GuestPollReadBand);
+#endif
         Socket* const socket = pipe ? nullptr : guestAt[i];
         const bool stream = socket && socket->type == 1;
         if ((pipe || stream) && (entry.revents & GuestPollError)) entry.revents = static_cast<short>((entry.revents & ~GuestPollError) | GuestPollHangUp);
