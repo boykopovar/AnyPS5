@@ -22,12 +22,16 @@ struct ImageTableElement {
     std::uint64_t samplers = 0;
     bool atomic = false;
     bool atomic64 = false;
+
+    bool operator==(const ImageTableElement& other) const = default;
 };
 
 struct ImageTableSamplerElement {
     std::array<std::uint32_t, 4> words{};
     bool compare = false;
     bool point = false;
+
+    bool operator==(const ImageTableSamplerElement& other) const = default;
 };
 
 struct ImageTablePoisonRecord {
@@ -35,6 +39,8 @@ struct ImageTablePoisonRecord {
     std::uint32_t dwordCount = 0;
     std::uint32_t resource = 0;
     ImageTableAbi::PoisonReason reason = ImageTableAbi::PoisonReason::OutsideSnapshot;
+
+    bool operator==(const ImageTablePoisonRecord& other) const = default;
 };
 
 struct ResolvedImageTables {
@@ -43,6 +49,8 @@ struct ResolvedImageTables {
     std::vector<ImageTableSamplerElement> samplers;
     std::vector<ImageTablePoisonRecord> poison;
     std::uint32_t faults = 0;
+
+    bool operator==(const ResolvedImageTables& other) const = default;
 };
 
 struct ImageTableReuseCounts {
@@ -53,6 +61,7 @@ struct ImageTableReuseCounts {
     std::uint64_t columns = 0;
     std::uint64_t resolutions = 0;
     std::uint64_t resolutionsShared = 0;
+    std::uint64_t resolutionCalls = 0;
 };
 
 struct RuntimeImageModeMatch {
