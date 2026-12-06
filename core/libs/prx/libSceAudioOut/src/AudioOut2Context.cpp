@@ -1,5 +1,7 @@
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
 #include <algorithm>
+#include <atomic>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <cmath>
@@ -61,6 +63,12 @@ bool AudioOut2TraceEnabled() {
 double AudioOut2TraceSeconds() {
     static const auto start = Clock::now();
     return std::chrono::duration<double>(Clock::now() - start).count();
+}
+
+std::uint64_t AudioOut2TraceOccurrence(std::atomic<std::uint64_t>& occurrences) {
+    if (!AudioOut2TraceEnabled()) return 0;
+    const auto occurrence = ++occurrences;
+    return std::has_single_bit(occurrence) ? occurrence : 0;
 }
 
 static Clock::time_point Now(const AudioOut2Context& context) {
