@@ -479,6 +479,8 @@ def main(argv=None):
     parser.add_argument("--work", type=Path, help="parent of the temporary directory that holds the input and outputs")
     parser.add_argument("arguments", nargs="*", help="relinker options; default: %s" % " ".join(DEFAULT_ARGS))
     options = parser.parse_args(argv)
+    if options.runs < 1:
+        parser.error("--runs must be at least 1")
     started = time.perf_counter()
     image = generate(options.code_mib, options.seed)
     print("input: %.1f MiB, sha256 %s, generated in %.1f s" % (len(image) / 2**20, describe(image), time.perf_counter() - started), flush=True)

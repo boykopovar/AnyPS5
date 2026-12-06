@@ -55,6 +55,13 @@ def main():
         },
         True,
     )
+    for bad_runs in ("0", "-1"):
+        try:
+            relinker_benchmark.main(["--runs", bad_runs, "--relinker", str(relinker)])
+        except SystemExit as error:
+            assert error.code != 0, error.code
+        else:
+            raise AssertionError("non-positive --runs unexpectedly succeeded")
     print("Large synthetic input tests passed")
 
 
