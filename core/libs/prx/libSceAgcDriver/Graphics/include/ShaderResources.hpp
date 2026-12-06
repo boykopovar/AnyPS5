@@ -555,6 +555,7 @@ private:
         std::int64_t dataAllocation = -1;
         std::uint32_t dataByte = 0;
         bool oversized = false;
+        bool tableBuffer = false;
     };
     struct DataPatch {
         std::size_t allocation;
