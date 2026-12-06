@@ -1448,7 +1448,7 @@ int main(int argc, char** argv) {
                 const auto inputs = PipelineInputsPath();
                 const auto check = [&] { return AgcDriver::Tools::CheckPipelineInputs({inputs, journal}); };
                 const auto strict = check();
-                Require(strict.readable && strict.graphics == 1 && strict.graphicsMatched == 1 && strict.graphicsSubstituted == 0,
+                Require(strict.readable && strict.graphics == contents.graphics.size() && strict.graphicsMatched == contents.graphics.size() && strict.graphicsSubstituted == 0,
                         "the recorded graphics pipeline was not verified");
                 {
                     auto legacyRecipe = recipe;
@@ -1513,11 +1513,11 @@ int main(int argc, char** argv) {
                 };
                 writeStore(contents.requests.size());
                 const auto standIn = check();
-                Require(standIn.readable && standIn.graphics == 1 && standIn.graphicsMatched == 0 && standIn.graphicsSubstituted == 1,
+                Require(standIn.readable && standIn.graphics == contents.graphics.size() && standIn.graphicsMatched == 0 && standIn.graphicsSubstituted == 1,
                         "a substituted graphics input was mistaken for a matching capture");
                 writeStore(0);
                 const auto missing = check();
-                Require(missing.readable && missing.graphics == 1 && missing.graphicsMatched == 0 && missing.graphicsSubstituted == 0,
+                Require(missing.readable && missing.graphics == contents.graphics.size() && missing.graphicsMatched == 0 && missing.graphicsSubstituted == 0,
                         "the checker accepted graphics stages with missing requests");
                 return 0;
             }
