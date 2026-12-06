@@ -7,6 +7,7 @@
 #include <cstdlib>
 #include <limits>
 #include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -41,8 +42,8 @@ void Require(bool condition, const char* message) {
 template <typename TCall> bool Throws(TCall call) {
     try {
         call();
-    } catch (const std::runtime_error&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
     }
     return false;
 }
