@@ -852,8 +852,18 @@ void rosettaSubstitutions() {
     require(xsaveoptRip && xsaveoptRip->ReplacementBytes == Bytes{0x0F, 0xAE, 0x25, 0x00, 0x01, 0x00, 0x00}, "RIP-relative XSAVEOPT was not rewritten to XSAVE with the same displacement");
     const auto xsaveoptFs = match(rosetta, {0x64, 0x0F, 0xAE, 0x34, 0x25, 0x40, 0x00, 0x00, 0x00});
     require(xsaveoptFs && xsaveoptFs->ReplacementBytes == Bytes{0x64, 0x0F, 0xAE, 0x24, 0x25, 0x40, 0x00, 0x00, 0x00}, "FS-relative XSAVEOPT was not rewritten to XSAVE");
-    for (const auto& other : {Bytes{0x0F, 0xAE, 0x27}, Bytes{0x0F, 0xAE, 0x2F}, Bytes{0x0F, 0xAE, 0xF0}, Bytes{0xF3, 0x0F, 0xAE, 0xF0}, Bytes{0xF2, 0x0F, 0xAE, 0xF1}, Bytes{0xF3, 0x0F, 0xAE, 0x37}})
-        require(!match(rosetta, other).has_value(), "XSAVE, XRSTOR, MFENCE, UMONITOR, UMWAIT or a prefixed 0F AE /6 was taken for XSAVEOPT");
+    for (const auto& other : {Bytes{0x0F, 0xAE, 0x27}, Bytes{0x0F, 0xAE, 0xF0}, Bytes{0xF3, 0x0F, 0xAE, 0xF0}, Bytes{0xF2, 0x0F, 0xAE, 0xF1}, Bytes{0xF3, 0x0F, 0xAE, 0x37}, Bytes{0x0F, 0xAE, 0xE8}})
+        require(!match(rosetta, other).has_value(), "XSAVE, MFENCE, UMONITOR, UMWAIT, LFENCE or a prefixed 0F AE /6 was taken for XSAVEOPT");
+    const auto xsavec = match(rosetta, {0x48, 0x0F, 0xC7, 0x64, 0x24, 0x40});
+    require(xsavec && xsavec->Lowering == Amd64OnlyLowering::Trampoline && !xsavec->Optional && xsavec->InstructionName == "XSAVEC", "XSAVEC64 was not lowered through a required stub");
+    const auto xrstor = match(rosetta, {0x0F, 0xAE, 0x2F});
+    require(xrstor && xrstor->Lowering == Amd64OnlyLowering::Trampoline && xrstor->Optional && xrstor->InstructionName == "XRSTOR", "XRSTOR was not lowered through an optional stub");
+    for (const auto& bytes : {Bytes{0x0F, 0xC7, 0x27}, Bytes{0x0F, 0xAE, 0x2F}})
+        require(!match(intel, bytes).has_value(), "XSAVEC or XRSTOR was converted for an Intel host");
+    const auto xrstorStack = match(rosetta, {0x48, 0x0F, 0xAE, 0xAC, 0x24, 0x4F, 0xFF, 0xFF, 0x7F});
+    require(xrstorStack && xrstorStack->Lowering == Amd64OnlyLowering::Trampoline && xrstorStack->Optional, "XRSTOR64 with the largest stack displacement that fits after spilling was not lowered");
+    const auto xrstorFar = match(rosetta, {0x48, 0x0F, 0xAE, 0xAC, 0x24, 0x50, 0xFF, 0xFF, 0x7F});
+    require(xrstorFar && xrstorFar->Lowering == Amd64OnlyLowering::Kept && xrstorFar->InstructionName == "XRSTOR" && xrstorFar->StubBody.empty(), "XRSTOR64 whose stack displacement does not fit after spilling was not reported as kept");
     const auto clflush = match(rosetta, {0x0F, 0xAE, 0x3F});
     require(clflush && clflush->InstructionName == std::string("CLFLUSH"), "CLFLUSH was taken for XSAVEOPT");
     const auto rdpid = match(rosetta, {0xF3, 0x41, 0x0F, 0xC7, 0xFB});
@@ -1195,6 +1205,55 @@ void converterWideStoreWindows() {
     requireFailure([&] { (void)convert(withStore(far, tail)); }, "A 256-bit store whose movable neighbours are all beyond a short jump was kept");
 }
 
+void converterXrstorKeepsSegmentAccesses() {
+    const auto converter = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta, {}, true);
+    const auto fallback = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto convert = [](const auto& lowering, const Bytes& text) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{file, lowering->Convert(file, {segmentHeader(text.size())})};
+    };
+    for (const auto segment : {std::uint8_t{0x64}, std::uint8_t{0x65}}) {
+        const Bytes text = {segment, 0x48, 0x0F, 0xAE, 0x6F, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3};
+        const auto [file, kept] = convert(converter, text);
+        require(kept.KeptCount == 1 && kept.Trampolines.empty() && kept.Bytes == file, "An FS- or GS-relative XRSTOR was moved into a stub when segment accesses must stay in place");
+        require(kept.Reports.size() == 1 && kept.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept && kept.Reports[0].InstructionName == "XRSTOR", "A kept FS- or GS-relative XRSTOR was not reported");
+        const auto moved = convert(fallback, text).second;
+        require(moved.KeptCount == 0 && moved.Trampolines.size() == 1 && moved.Trampolines[0].Offset == 0x200, "Without the option, an FS- or GS-relative XRSTOR no longer lowers through its stub");
+        const Bytes save = {0x90, 0x90, segment, 0x48, 0x0F, 0xC7, 0x67, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3};
+        require(failureOffset([&] { (void)convert(converter, save); }, "An FS- or GS-relative XSAVEC was moved into a stub when segment accesses must stay in place") == 0x202, "FS- or GS-relative XSAVEC failure does not carry the file offset");
+        const auto movedSave = convert(fallback, save).second;
+        require(movedSave.Trampolines.size() == 1 && movedSave.Trampolines[0].Offset == 0x202, "Without the option, an FS- or GS-relative XSAVEC no longer lowers through its stub");
+    }
+    const auto saved = convert(converter, {0x48, 0x0F, 0xC7, 0x67, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3}).second;
+    require(saved.KeptCount == 0 && saved.Trampolines.size() == 1, "An XSAVEC without a segment prefix was refused when segment accesses must stay in place");
+    const auto covers = [](const Codegen::ConvertResult& result, const std::uint64_t begin, const std::uint64_t end) {
+        return std::ranges::any_of(result.Trampolines, [&](const Codegen::TrampolineSite& site) { return site.Offset < 0x200 + end && 0x200 + begin < site.Offset + site.Length; });
+    };
+    for (const auto segment : {std::uint8_t{0x64}, std::uint8_t{0x65}}) {
+        const Bytes afterShort = {0x0F, 0x01, 0xF9, segment, 0x48, 0x0F, 0xAE, 0x6F, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3};
+        const auto [shortFile, shortKept] = convert(converter, afterShort);
+        require(shortKept.KeptCount == 2 && shortKept.Trampolines.empty() && shortKept.Bytes == shortFile, "An FS- or GS-relative XRSTOR was moved with the short instruction before it when segment accesses must stay in place");
+        const auto shortMoved = convert(fallback, afterShort).second;
+        require(shortMoved.KeptCount == 0 && shortMoved.Trampolines.size() == 1 && covers(shortMoved, 3, 9), "Without the option, a short instruction no longer takes the following FS- or GS-relative XRSTOR into its stub");
+        const Bytes saveAfterShort = {0x0F, 0x01, 0xF9, segment, 0x48, 0x0F, 0xC7, 0x67, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3};
+        require(failureOffset([&] { (void)convert(converter, saveAfterShort); }, "An FS- or GS-relative XSAVEC was moved with the short instruction before it when segment accesses must stay in place") == 0x203, "FS- or GS-relative XSAVEC after a short instruction does not fail at its own offset");
+        Bytes afterStore = {0xE8, 0x00, 0x00, 0x00, 0x00, 0xC5, 0xFC, 0x11, 0x07, segment, 0x48, 0x0F, 0xAE, 0x6F, 0x40};
+        for (int index = 0; index < 4; ++index)
+            afterStore.insert(afterStore.end(), {0x48, 0x83, 0xC1, 0x01});
+        const auto storeKept = convert(converter, afterStore).second;
+        require(storeKept.KeptCount == 1 && !storeKept.Trampolines.empty() && !covers(storeKept, 9, 15), "A 256-bit store moved the FS- or GS-relative XRSTOR after it when segment accesses must stay in place");
+        const auto storeMoved = convert(fallback, afterStore).second;
+        require(storeMoved.KeptCount == 0 && covers(storeMoved, 9, 15), "Without the option, a 256-bit store no longer takes the following FS- or GS-relative XRSTOR into its window");
+    }
+    const Bytes farAfterShort = {0x0F, 0x01, 0xF9, 0x48, 0x0F, 0xAE, 0xAC, 0x24, 0x50, 0xFF, 0xFF, 0x7F, 0xC3};
+    const auto [farFile, farKept] = convert(fallback, farAfterShort);
+    require(farKept.KeptCount == 1 && farKept.Trampolines.size() == 1 && covers(farKept, 0, 12), "A short instruction no longer moves the following XRSTOR whose stub cannot be built");
+    require(std::ranges::any_of(farKept.Reports, [](const auto& report) { return report.Lowering == Codegen::Amd64OnlyLowering::Kept && report.InstructionName == "XRSTOR" && report.Offset == 0x203 && report.OriginalLength == 9; }), "An XRSTOR whose stub cannot be built was not reported as kept");
+    const auto plain = convert(converter, {0x48, 0x0F, 0xAE, 0x6F, 0x40, 0x90, 0x90, 0x90, 0x90, 0xC3}).second;
+    require(plain.KeptCount == 0 && plain.Trampolines.size() == 1, "An XRSTOR without a segment prefix was kept when segment accesses must stay in place");
+}
+
 void converterWideStoreKeepsSegmentAccesses() {
     const auto converter = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta, {}, true);
     const auto fallback = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
@@ -1458,8 +1517,18 @@ void converterAvxShortSites() {
     require(returned.Trampolines.size() == 1 && returned.Reports.size() == 1 && returned.Reports[0].InstructionName == "MOVBE" && returned.Trampolines[0].Length == 5, "A 4-byte MOVBE before a return was not lowered with the return");
     const auto rosetta = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
     require(convert(rosetta, count).Reports.empty() && convert(rosetta, movbe).Reports.empty(), "The Rosetta target lowered TZCNT or MOVBE");
-    const Bytes rosettaOnly = {0xC5, 0xFC, 0x11, 0x07, 0x0F, 0xC7, 0xF8, 0x0F, 0xAE, 0x37, 0xC3};
-    require(convert(avx, rosettaOnly).Reports.empty(), "The AVX target applied a Rosetta workaround to a 256-bit store, RDSEED or XSAVEOPT");
+    const Bytes rosettaOnly = {0xC5, 0xFC, 0x11, 0x07, 0x0F, 0xC7, 0xF8, 0x0F, 0xAE, 0x37, 0x48, 0x0F, 0xC7, 0x64, 0x24, 0x40, 0x48, 0x0F, 0xAE, 0x6C, 0x24, 0x40, 0xC3};
+    require(convert(avx, rosettaOnly).Reports.empty(), "The AVX target applied a Rosetta workaround to a 256-bit store, RDSEED, XSAVEOPT, XSAVEC or XRSTOR");
+    const auto saved = convert(rosetta, {0x48, 0x0F, 0xC7, 0x64, 0x24, 0x40, 0xC3});
+    require(saved.Trampolines.size() == 1 && saved.Reports.size() == 1 && saved.Reports[0].InstructionName == "XSAVEC" && saved.Trampolines[0].Length == 6, "The Rosetta target did not move a 6-byte XSAVEC64 to a stub");
+    const auto moved = convert(rosetta, {0x0F, 0xAE, 0x2F, 0x48, 0x89, 0xC1, 0xC3});
+    require(moved.Trampolines.size() == 1 && moved.KeptCount == 0 && moved.Reports.size() == 1 && moved.Reports[0].InstructionName == "XRSTOR" && moved.Trampolines[0].Length == 6, "A 3-byte XRSTOR did not take the following MOV into its stub");
+    const Bytes restoreThenReturn = {0x0F, 0xAE, 0x2F, 0xC3};
+    Bytes keptFile(0x300 + restoreThenReturn.size(), 0xCC);
+    std::copy(restoreThenReturn.begin(), restoreThenReturn.end(), keptFile.begin() + 0x200);
+    const auto kept = convert(rosetta, restoreThenReturn);
+    require(kept.Trampolines.empty() && kept.KeptCount == 1 && kept.Reports.size() == 1 && kept.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Kept && kept.Bytes == keptFile,
+            "A 3-byte XRSTOR before a return was not kept in place");
     const Bytes rdpid = {0xF3, 0x0F, 0xC7, 0xF9, 0x48, 0x83, 0xC1, 0x01, 0xC3};
     const auto processor = convert(avx, rdpid);
     require(processor.Reports.size() == 1 && processor.Reports[0].InstructionName == "RDPID", "The AVX target did not lower RDPID");
@@ -3149,6 +3218,7 @@ int main() {
         wideStoreBoundaryExecution();
         converterWideStoreWindows();
         converterWideStoreKeepsSegmentAccesses();
+        converterXrstorKeepsSegmentAccesses();
         converterWideStoreIslandAcrossInt64Max();
         converterIslandIndirectEntries();
         converterIslandInTrapPadding();

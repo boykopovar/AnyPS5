@@ -30,6 +30,13 @@ auto _atFileOffset(const Domain::FileByteOffset base, const TOperation& operatio
     }
 }
 
+bool _segmentBound(const IAmd64OnlyInstructionMatcher& matcher, const std::span<const std::uint8_t> bytes) {
+    if (X64InstructionDecoder().DecodeInstruction(bytes.data(), bytes.size()).SegmentPrefix == 0)
+        return false;
+    const auto match = matcher.Match(bytes.data(), bytes.size());
+    return match.has_value() && (match->InstructionName == Amd64OnlySubstitutionTable::kXsavec.Name || match->InstructionName == Amd64OnlySubstitutionTable::kXrstor.Name);
+}
+
 constexpr std::int64_t kShortJumpSize = 2;
 constexpr std::uint32_t kLoadSegment = 1;
 constexpr std::uint32_t kExecutableSegment = 1;
@@ -70,7 +77,7 @@ public:
                 if (auto placement = _relocate(index, *first, index))
                     return placement;
             }
-            if (!fallback && index + 1 < _matches.size() && _pending.contains(index + 1))
+            if (!fallback && index + 1 < _matches.size() && _pending.contains(index + 1) && !_bound(index + 1))
                 fallback = _relocate(index, index, index + 1, true);
         }
         return fallback;
@@ -165,6 +172,10 @@ private:
         return !_claimed.contains(index) && !_pending.contains(index) && (last || !_blocksFollowing(index)) && !((avoidSegment || _keepSegmentAccesses) && _info(index).SegmentPrefix != 0);
     }
 
+    [[nodiscard]] bool _bound(const std::size_t index) const {
+        return _keepSegmentAccesses && _segmentBound(_matcher, _bytes(index));
+    }
+
     [[nodiscard]] TrampolineSite _site(const std::uint64_t start, const std::size_t length, LoweredBody body) const {
         const auto offset = static_cast<std::size_t>(start - _ph.MappedAddress);
         return {
@@ -185,7 +196,7 @@ private:
     [[nodiscard]] std::optional<std::size_t> _forwardEnd(const std::size_t index, const bool avoidSegment) const {
         for (auto last = index + 1; last < _matches.size(); ++last) {
             const bool spans = _spansJump(index, last);
-            if (!_pending.contains(last) && !_movable(last, spans, avoidSegment))
+            if (_pending.contains(last) ? _bound(last) : !_movable(last, spans, avoidSegment))
                 return std::nullopt;
             if (spans)
                 return last;
@@ -479,8 +490,12 @@ void Amd64OnlyConverter::_convertSegment(
         const auto next = match.Offset + match.Length;
         const std::span<const std::uint8_t> following(seg.data() + next, next < seg.size() ? std::min<std::size_t>(seg.size() - next, kFlagScanBytes) : 0);
         auto substitution = _atFileOffset(ph.Offset + match.Offset, [&] { return _matcher->Match(seg.data() + match.Offset, match.Length, {}, following); });
-        if (substitution.has_value())
+        if (substitution.has_value() && substitution->Lowering == Amd64OnlyLowering::Kept) {
+            ++result.KeptCount;
+            result.Reports.push_back({substitution->InstructionName, static_cast<Domain::FileByteOffset>(ph.Offset + match.Offset), match.Length, 0, Amd64OnlyLowering::Kept});
+        } else if (substitution.has_value()) {
             pending.push_back({index, match, std::move(*substitution)});
+        }
     }
     if (progress) progress(completed + std::uint64_t{2} * segSize, total);
     if (pending.empty()) {
@@ -522,6 +537,15 @@ void Amd64OnlyConverter::_convertSegment(
             break;
         }
         case Amd64OnlyLowering::Trampoline: {
+            if (_keepSegmentAccesses && X64InstructionDecoder().DecodeInstruction(seg.data() + match.Offset, match.Length).SegmentPrefix != 0) {
+                if (substitution.Optional) {
+                    ++result.KeptCount;
+                    result.Reports.push_back({substitution.InstructionName, fileOffset, match.Length, 0, Amd64OnlyLowering::Kept});
+                    continue;
+                }
+                if (substitution.InstructionName == Amd64OnlySubstitutionTable::kXsavec.Name)
+                    throw CodegenException("FS- or GS-relative XSAVEC cannot be lowered where segment accesses must stay in place", fileOffset);
+            }
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
                 WindowPlacer placer(seg, matches, ph, branchTargets, pendingIndices, claimed, *_matcher, _keepSegmentAccesses);
                 auto placement = placer.Window(item.Index);
@@ -552,8 +576,10 @@ void Amd64OnlyConverter::_convertSegment(
                         const auto& following = matches[next];
                         const std::span<const std::uint8_t> bytes(seg.data() + following.Offset, following.Length);
                         const auto info = decoder.DecodeInstruction(bytes.data(), bytes.size());
-                        const bool amdOnly = _matcher->Match(bytes.data(), bytes.size()).has_value();
-                        if (amdOnly && trailingBytes == 0) {
+                        const auto neighbour = _matcher->Match(bytes.data(), bytes.size());
+                        const bool amdOnly = neighbour.has_value() && neighbour->Lowering != Amd64OnlyLowering::Kept;
+                        const bool bound = _keepSegmentAccesses && _segmentBound(*_matcher, bytes);
+                        if (amdOnly && trailingBytes == 0 && !bound) {
                             sequence.push_back(bytes);
                             taken.push_back(next);
                         } else if (amdOnly || info.FlowKind != ControlFlowKind::Sequential || info.HasBranchTarget || (_keepSegmentAccesses && info.SegmentPrefix != 0)) {
