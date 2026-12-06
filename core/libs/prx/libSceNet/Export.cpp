@@ -2334,12 +2334,16 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         offset += count;
     }
     if (header.name) {
-        std::array<std::uint8_t, 28> bytes{};
-        std::uint32_t nameLength = std::min<std::uint32_t>(header.name_length, nameCapacity);
-        if (!native_to_guest_address(peer, bytes.data(), &nameLength)) header.name_length = 0;
-        else {
-            header.name_length = nameLength;
-            if (!GuestCopyOut_nid_no_patch(header.name, bytes.data(), nameLength)) return fail(NET_EFAULT);
+        if (!datagram) {
+            header.name_length = 0;
+        } else {
+            std::array<std::uint8_t, 28> bytes{};
+            std::uint32_t nameLength = std::min<std::uint32_t>(header.name_length, nameCapacity);
+            if (!native_to_guest_address(peer, bytes.data(), &nameLength)) header.name_length = 0;
+            else {
+                header.name_length = nameLength;
+                if (!GuestCopyOut_nid_no_patch(header.name, bytes.data(), nameLength)) return fail(NET_EFAULT);
+            }
         }
     }
     header.control_length = 0;
