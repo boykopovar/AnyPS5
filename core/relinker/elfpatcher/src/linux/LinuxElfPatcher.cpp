@@ -131,22 +131,32 @@ void RequireLoaded(const std::vector<Domain::ProgramHeader>& headers, const std:
         const auto range = size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : std::string(" is not inside ");
         throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : (flags & PF_W) != 0 ? "a writable" : "a") + " PT_LOAD segment");
     };
-    const auto containing = [&](const std::uint64_t vaddr) -> const Domain::ProgramHeader* {
+    const auto owner = [&](const std::uint64_t vaddr) -> const Domain::ProgramHeader* {
+        const Domain::ProgramHeader* found = nullptr;
+        for (const auto& header : headers) {
+            if (header.Type != PT_LOAD || header.MemorySize == 0 || vaddr < header.MappedAddress || vaddr - header.MappedAddress >= header.MemorySize) continue;
+            if (!found || header.MappedAddress > found->MappedAddress) found = &header;
+        }
+        return found;
+    };
+    const auto nextStart = [&](const std::uint64_t vaddr) {
+        auto next = std::numeric_limits<std::uint64_t>::max();
         for (const auto& header : headers)
-            if (header.Type == PT_LOAD && header.MemorySize != 0 && (header.Flags == 0 || (header.Flags & flags) == flags) && vaddr >= header.MappedAddress && vaddr - header.MappedAddress < header.MemorySize)
-                return &header;
-        return nullptr;
+            if (header.Type == PT_LOAD && header.MemorySize != 0 && header.MappedAddress > vaddr)
+                next = std::min(next, header.MappedAddress);
+        return next;
+    };
+    const auto coveredUntil = [&](const std::uint64_t vaddr) {
+        const auto* segment = owner(vaddr);
+        if (!segment || (segment->Flags != 0 && (segment->Flags & flags) != flags)) reject();
+        return std::min(segment->MappedAddress + segment->MemorySize, nextStart(vaddr));
     };
     if (size == 0) {
-        if (!containing(address)) reject();
+        coveredUntil(address);
         return;
     }
     if (address > std::numeric_limits<std::uint64_t>::max() - size) reject();
-    for (std::uint64_t covered = address; covered < address + size;) {
-        const auto* segment = containing(covered);
-        if (!segment) reject();
-        covered = segment->MappedAddress + segment->MemorySize;
-    }
+    for (std::uint64_t covered = address; covered < address + size; covered = coveredUntil(covered)) {}
 }
 
 std::uint64_t RelocationWidth(const std::vector<std::uint8_t>& relocations, const std::size_t entry) {
