@@ -143,7 +143,8 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
     switch (eventId) {
         case SCE_NGS2_VOICE_EVENT_PLAY:
             if (IsSampler() && (state == Ngs2PlayState::Playing || state == Ngs2PlayState::Paused) &&
-                std::any_of(filters.begin(), filters.end(), [](const Ngs2Filter& filter) { return filter.enabled; })) {
+                (rack->rackId == SCE_NGS2_RACK_ID_SAMPLER ||
+                 std::any_of(filters.begin(), filters.end(), [](const Ngs2Filter& filter) { return filter.enabled; }))) {
                 state = Ngs2PlayState::Stopped;
                 stateFlags = SCE_NGS2_VOICE_STATE_FLAG_INUSE;
             }
