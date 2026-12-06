@@ -7582,7 +7582,7 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
     static const bool traceBig = std::getenv("APS5_TRACE_BIGBUF") != nullptr;
     if (traceBig) {
         for (const auto& region : regions) {
-            if (region.buffer != nullptr && region.end - region.begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] upload 0x%llx+0x%llx writable=%d hostBacked=%d sparse=%d addressable=%d\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(region.end - region.begin), region.writable ? 1 : 0, region.hostBacked ? 1 : 0, region.sparse ? 1 : 0, addressable ? 1 : 0);
+            if (region.buffer != nullptr && region.end - region.begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] upload 0x%llx+0x%llx writable=%d hostBacked=%d sparse=%d addressable=%d original=%zu\n", static_cast<unsigned long long>(region.begin), static_cast<unsigned long long>(region.end - region.begin), region.writable ? 1 : 0, region.hostBacked ? 1 : 0, region.sparse ? 1 : 0, addressable ? 1 : 0, region.uploaded.size());
         }
     }
 }
@@ -7608,7 +7608,16 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         region.bufferEnd = end < region.end ? end : 0;
     }
     const auto allocated = region.bufferEnd != 0 ? region.bufferEnd - region.begin : bytes;
-    const bool written = region.writable && WritesOverlap(region.begin, static_cast<std::size_t>(bytes));
+    auto writtenBegin = region.end;
+    auto writtenEnd = region.begin;
+    if (region.writable) {
+        for (const auto& [begin, end] : writes) {
+            if (begin >= region.end || end <= region.begin) continue;
+            writtenBegin = std::min(writtenBegin, std::max(begin, region.begin));
+            writtenEnd = std::max(writtenEnd, std::min(end, region.end));
+        }
+    }
+    const bool written = writtenBegin < writtenEnd;
     const bool cacheable = region.buffer == nullptr && (region.hostBacked || region.writable) && !written;
     std::uint64_t uploadGeneration = 0;
     if (cacheable) {
@@ -7670,7 +7679,11 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         if (!region.sparse) {
             GuestMemory::Read(region.begin, region.buffer->Bytes());
             readBytes += region.buffer->Bytes().size();
-            if (written) region.uploaded.assign(region.buffer->Bytes().begin(), region.buffer->Bytes().end());
+            if (written) {
+                const auto original = region.buffer->Bytes().subspan(static_cast<std::size_t>(writtenBegin - region.begin), static_cast<std::size_t>(writtenEnd - writtenBegin));
+                region.uploaded.assign(original.begin(), original.end());
+                region.uploadedBegin = writtenBegin;
+            }
         } else {
             // `uploaded` holds the backed pieces back to back.
             const auto target = region.buffer->Bytes().first(static_cast<std::size_t>(allocated));
@@ -9145,7 +9158,7 @@ void GuestBufferMemory::WriteBack() {
         if (!region.sparse) {
             const auto first = static_cast<std::size_t>(begin - region.begin);
             const auto length = static_cast<std::size_t>(end - begin);
-            storeChanged(begin, region.buffer->Bytes().subspan(first, length), std::span<const std::byte>(region.uploaded).subspan(first, length), GuestMemory::WriteChangedKeepingGuest);
+            storeChanged(begin, region.buffer->Bytes().subspan(first, length), std::span<const std::byte>(region.uploaded).subspan(static_cast<std::size_t>(begin - region.uploadedBegin), length), GuestMemory::WriteChangedKeepingGuest);
             continue;
         }
         std::size_t packed = 0;
