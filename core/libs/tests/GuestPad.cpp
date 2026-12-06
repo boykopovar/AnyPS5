@@ -1705,16 +1705,33 @@ static void CheckQueuedMotionSampleTimes(int handle) {
     Require(scePadSetMotionSensorState(handle, false) == PAD_OK);
 }
 
+static void RequireReadCountMatchesInformation(int handle) {
+    PadControllerInformation info{};
+    Require(scePadGetControllerInformation(handle, &info) == PAD_OK);
+    PadData data{};
+    Require(scePadReadState(handle, &data) == PAD_OK);
+    Require(data.connected == info.connected && data.connected_count == info.connectedCount);
+}
+
 static void CheckSecondPortConnection(int user) {
     PadControllerInformation info{};
+    constexpr int noHandle = static_cast<int>(0x80920008);
+    const bool firstWasOpen = scePadGetHandle(user, 0, 0) != noHandle;
+    const int first = firstWasOpen ? scePadGetHandle(user, 0, 0) : scePadOpen_nid_postfix(user, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(first > 0);
     const int second = scePadOpen_nid_postfix(user + 1, PAD_PORT_TYPE_STANDARD, 0, nullptr);
     Require(second > 0);
     PadSetPortConnected_nid_postfix(1, false);
     Require(scePadGetControllerInformation(second, &info) == PAD_OK && !info.connected && info.connectedCount == 0);
+    RequireReadCountMatchesInformation(first);
+    RequireReadCountMatchesInformation(second);
     PadSetPortConnected_nid_postfix(1, true);
     Require(scePadGetControllerInformation(second, &info) == PAD_OK && info.connected && info.connectedCount == 1);
+    RequireReadCountMatchesInformation(first);
+    RequireReadCountMatchesInformation(second);
     PadSetPortConnected_nid_postfix(1, false);
     Require(scePadClose_nid_postfix(second) == PAD_OK);
+    if (!firstWasOpen) Require(scePadClose_nid_postfix(first) == PAD_OK);
 }
 
 int main() {

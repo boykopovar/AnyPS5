@@ -69,7 +69,7 @@ std::uint32_t RuntimeMipCount(SpirvEmitterState& state, std::uint32_t resource) 
 }
 
 void DecorateTableNonUniform(SpirvEmitterState& state, std::uint32_t id) {
-    if (!state.tableIndexNonUniform) return;
+    if (!state.tableIndexNonUniform && !state.tableAccess.bindless) return;
     state.module.EmitCapability(spv::CapabilityShaderNonUniform);
     state.module.EmitCapability(spv::CapabilitySampledImageArrayNonUniformIndexing);
     if (std::any_of(state.tableImageVariables.begin(), state.tableImageVariables.end(), [](const SpirvTableImageVariable& variable) { return ImageBindingResourceClass(variable.kind) == ImageResourceClass::Storage; })) state.module.EmitCapability(spv::CapabilityStorageImageArrayNonUniformIndexing);
@@ -125,7 +125,7 @@ std::uint32_t ImageType(SpirvEmitterState& state, const ImageResource& image) {
             if (image.numericClass != IrTextureNumericClass::Uint) {
                 FailEmit("atomic storage image must be uint");
             }
-            format = lockedAtomic64 ? spv::ImageFormatRg32ui : image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
+            if (NarrowImageAtomicBits(image) == 0u) format = lockedAtomic64 ? spv::ImageFormatRg32ui : image.atomic64 ? spv::ImageFormatR64ui : spv::ImageFormatR32ui;
         }
     } else {
         FailEmit("invalid image resource class");

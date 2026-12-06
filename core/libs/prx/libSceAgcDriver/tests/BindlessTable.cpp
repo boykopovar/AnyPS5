@@ -23,6 +23,7 @@
 #include <random>
 #include <set>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <tuple>
@@ -987,6 +988,7 @@ int flagTests(bool on) {
     if (device == nullptr) return Skipped;
     Require(AgcDriver::Graphics::BindlessImagesRequested() == on, "APS5_BINDLESS_IMAGES does not match the test mode");
     if (on && !device->BindlessImagesEnabled() && !device->BindlessUnsupportedReason().empty()) {
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw std::runtime_error("the device lacks " + device->BindlessUnsupportedReason() + " for the bindless heap");
         std::cout << "skipped, the device lacks " << device->BindlessUnsupportedReason() << " for the bindless heap\n";
         return Skipped;
     }
@@ -1050,7 +1052,7 @@ int main(int argc, char** argv) {
             device = std::make_unique<Device>();
         } catch (const std::exception& error) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
-            std::cout << "skipped, no usable bindless Vulkan device: " << error.what() << '\n';
+            std::cout << "skipped, no usable Vulkan device: " << error.what() << '\n';
             return Skipped;
         }
         if (mode == "--benchmark") {
