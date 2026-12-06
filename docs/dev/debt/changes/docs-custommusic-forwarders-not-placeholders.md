@@ -1,5 +1,9 @@
 # libSceCustomMusicSysCallWrapper
 
+## change sceCustomMusic forwarder exports
+
+- [sceCustomMusic forwarder exports](../../../core/libs/prx/libSceCustomMusicSysCallWrapper/Export.cpp) (libSceCustomMusicSysCallWrapper) - not measured on a console: their parameter lists and return types are the callees', taken from the sister library, not verified against the PS5 wrapper; if it validates arguments or interposes instead of delegating to the callee, that is missing here. The 54 named exports forward in one line, following the merged sister library libSceSpSysCallWrapper; mapped callees are `sceCustomMusicFile*` to `sceKernel*`, `sceCustomMusicNetBind` to `sceNetBind_nid_postfix`, `sceCustomMusicNetErrnoLoc` to `sceNetErrnoLoc` and `sceCustomMusicSelect` to `select_nid_postfix`, and the rest drop `CustomMusic` from their name. Where the callee's header returns other than `int` the wrapper copies it, as the sister does: `int* sceCustomMusicNetErrnoLoc`, `const char* sceCustomMusicNetInetNtop`. The 53 `Unknown_*` NID placeholders stay parameterless throw-stubs.
+
 ## change 101 entries present in both
 
 - [Additional callable exports](../../../core/libs/prx/libSceCustomMusicSysCallWrapper/Export.cpp) - 53 entries present in both version-labelled images are import-resolution declarations only. None is listed in the pinned public 3.20 catalogue for this library. Neither label independently authenticates retail firmware provenance. Parameter lists, return types and behavior are unverified; parameterless `int` declarations are placeholders, not verified ABI contracts. Every entry throws through `NotImplemented_nid_no_patch`. Unidentified names use literal NID aliases. No runtime functionality is implemented.
