@@ -78,6 +78,35 @@ int ExpectFatalChild(const char* libcPath, bool disableEmulation, bool lockPrefi
     return 0;
 }
 
+int ExpectOneShotChild(const char* libcPath) {
+    const pid_t child = fork();
+    if (child < 0) {
+        std::perror("fork");
+        return 1;
+    }
+    if (child == 0) {
+        struct sigaction previous{};
+        previous.sa_handler = [](int) { _exit(91); };
+        previous.sa_flags = SA_RESETHAND;
+        sigemptyset(&previous.sa_mask);
+        if (sigaction(SIGILL, &previous, nullptr) != 0) _exit(81);
+        unsetenv("APS5_NO_MONITORX_EMULATION");
+        if (dlopen(libcPath, RTLD_NOW | RTLD_LOCAL) == nullptr) _exit(80);
+        alignas(64) std::uint8_t line[64]{};
+        asm volatile("mov %0, %%rax\n\txor %%ecx, %%ecx\n\txor %%edx, %%edx\n\t.byte 0x0f, 0x01, 0xfa" : : "r"(line) : "rax", "rcx", "rdx", "cc");
+        asm volatile("mov %0, %%rax\n\txor %%ecx, %%ecx\n\txor %%edx, %%edx\n\t.byte 0x0f, 0x01, 0xfa" : : "r"(line) : "rax", "rcx", "rdx", "cc");
+        asm volatile("xor %%eax, %%eax\n\tmov $1, %%ebx\n\tmov $2, %%ecx\n\t.byte 0x0f, 0x01, 0xfb" : : : "rax", "rbx", "rcx", "cc");
+        _exit(0);
+    }
+    int status = 0;
+    if (waitpid(child, &status, 0) != child) return 1;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+        std::fprintf(stderr, "one-shot child failed with status=0x%x\n", status);
+        return 1;
+    }
+    return 0;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -85,6 +114,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "usage: %s <libc.prx>\n", argv[0]);
         return 2;
     }
+    if (ExpectOneShotChild(argv[1]) != 0) return 1;
     if (ExpectFatalChild(argv[1], false, true) != 0) return 1;
     if (!HasNativeMwaitx() && ExpectFatalChild(argv[1], true, false) != 0) return 1;
 

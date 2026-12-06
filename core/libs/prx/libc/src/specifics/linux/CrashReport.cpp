@@ -3,6 +3,7 @@
 #include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/CrashText.hpp"
 #include "prx/libc/include/FailureReport.hpp"
+#include "prx/libc/include/HostFault.hpp"
 #include "prx/libc/include/LogFile.hpp"
 #include "prx/libc/include/MonitorxEmulation.hpp"
 #include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
@@ -298,22 +299,26 @@ void ReportCallTrace() {
     for (std::size_t index = 0; index < counted; ++index) line.Text("    ").Decimal(counts[index].calls).Text(" ").Text(counts[index].library).Text(" ").Text(counts[index].name).Write();
 }
 
+bool TryEmulateMonitorx(const siginfo_t* info, void* context) noexcept {
+    if (!g_monitorxEmulation || info == nullptr || context == nullptr) return false;
+    if (info->si_code != ILL_ILLOPC) return false;
+    auto* machine = static_cast<ucontext_t*>(context);
+    if (machine->uc_mcontext.gregs[REG_TRAPNO] != 6) return false;
+    const auto rip = static_cast<std::uint64_t>(machine->uc_mcontext.gregs[REG_RIP]);
+    const int savedErrno = errno;
+    std::uint8_t bytes[monitorx::kMaxInstructionSize]{};
+    std::size_t available = sizeof(bytes);
+    while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
+    errno = savedErrno;
+    std::uint64_t nextRip = rip;
+    if (!monitorx::EmulateRip(bytes, available, nextRip)) return false;
+    machine->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(nextRip);
+    return true;
+}
+
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (GuestFaultCopy::Resume(info, context)) return;
-    if (g_monitorxEmulation && signal == SIGILL && context != nullptr) {
-        auto* machine = static_cast<ucontext_t*>(context);
-        const auto rip = static_cast<std::uint64_t>(machine->uc_mcontext.gregs[REG_RIP]);
-        const int savedErrno = errno;
-        std::uint8_t bytes[monitorx::kMaxInstructionSize]{};
-        std::size_t available = sizeof(bytes);
-        while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
-        errno = savedErrno;
-        std::uint64_t nextRip = rip;
-        if (monitorx::EmulateRip(bytes, available, nextRip)) {
-            machine->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(nextRip);
-            return;
-        }
-    }
+    if (signal == SIGILL && TryEmulateMonitorx(info, context)) return;
     const int savedErrno = errno;
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
@@ -323,10 +328,16 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
         const timespec pause{0, 1000000};
         for (int waited = 0; waited < 2000 && g_reporting.load(std::memory_order_acquire); ++waited) nanosleep(&pause, nullptr);
     }
-    errno = savedErrno;
     std::size_t slot = 0;
     while (slot < std::size(FatalSignals) && FatalSignals[slot] != signal) ++slot;
     const struct sigaction& previous = g_previous[slot];
+    if (signal == SIGILL && g_monitorxEmulation && (previous.sa_flags & SA_RESETHAND) != 0) {
+        struct sigaction reset{};
+        reset.sa_handler = SIG_DFL;
+        sigemptyset(&reset.sa_mask);
+        sigaction(signal, &reset, nullptr);
+    }
+    errno = savedErrno;
     if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
         previous.sa_sigaction(signal, info, context);
         return;
@@ -566,7 +577,10 @@ const bool g_installed = [] {
         if (previous.sa_handler == SIG_IGN) continue;
         struct sigaction action{};
         action.sa_sigaction = OnFatalSignal;
-        action.sa_flags = SA_SIGINFO | SA_ONSTACK | (previous.sa_flags & (SA_RESTART | SA_NODEFER | SA_RESETHAND));
+        const int copiedFlags = (FatalSignals[slot] == SIGILL && g_monitorxEmulation)
+            ? (SA_RESTART | SA_NODEFER)
+            : (SA_RESTART | SA_NODEFER | SA_RESETHAND);
+        action.sa_flags = SA_SIGINFO | SA_ONSTACK | (previous.sa_flags & copiedFlags);
         action.sa_mask = previous.sa_mask;
         if (sigaction(FatalSignals[slot], &action, nullptr) != 0) {
             constexpr char message[] = "[libc] crash report: cannot install signal handler\n";
@@ -577,5 +591,9 @@ const bool g_installed = [] {
     return true;
 }();
 
+}
+
+extern "C" bool LibcTryEmulateMonitorx_nid_no_patch(const void* siginfo, void* context) noexcept {
+    return TryEmulateMonitorx(static_cast<const siginfo_t*>(siginfo), context);
 }
 #endif

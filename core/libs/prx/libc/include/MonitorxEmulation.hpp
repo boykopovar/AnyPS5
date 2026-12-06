@@ -14,16 +14,15 @@ enum class Op : std::uint8_t { Monitorx, Mwaitx };
 
 constexpr std::size_t kMaxInstructionSize = 15;
 
-inline bool IsAllowedLegacyPrefix(std::uint8_t byte) {
-    return byte == 0x26 || byte == 0x2e || byte == 0x36 || byte == 0x3e || byte == 0x64 || byte == 0x65 || byte == 0x67;
+inline bool IsAllowedPrefix(std::uint8_t byte) {
+    return byte == 0x26 || byte == 0x2e || byte == 0x36 || byte == 0x3e || byte == 0x64 || byte == 0x65 || byte == 0x67 || (byte & 0xf0) == 0x40;
 }
 
 inline std::size_t Decode(const std::uint8_t* bytes, std::size_t available, Op* op = nullptr) {
     if (bytes == nullptr || available < 3) return 0;
     const std::size_t limit = available < kMaxInstructionSize ? available : kMaxInstructionSize;
     std::size_t index = 0;
-    while (index < limit && IsAllowedLegacyPrefix(bytes[index])) ++index;
-    if (index < limit && (bytes[index] & 0xf0) == 0x40) ++index;
+    while (index < limit && IsAllowedPrefix(bytes[index])) ++index;
     if (index + 3 > limit) return 0;
     if (bytes[index] != 0x0f || bytes[index + 1] != 0x01) return 0;
     Op matched{};
