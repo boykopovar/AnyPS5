@@ -974,7 +974,13 @@ bool TranslationContext::vFmaLegacyF32(const RdnaInstruction& inst, bool accumul
     IrValue& zeroSumBits = ir.BitwiseAnd(signs, ir.Constant(0x80000000u));
     IrValue* added = rounding != 0u ? directedF32(*product, unit.Value(), *addend) : &ir.Emit(IrOpcode::FPAdd32, IrType::F32, {product, addend});
     IrValue* sum = &ir.Emit(IrOpcode::SelectF32, IrType::F32, {&zeroSum.Value(), &ir.BitCastF32(zeroSumBits), added});
-    writeOperand(inst.destination, nanResultF32({lhsFactor, rhsFactor, addend}, sum, &invalidProductF32(lhsFactor, rhsFactor)));
+    IrValue* value = nanResultF32({lhsFactor, rhsFactor, addend}, sum, &invalidProductF32(lhsFactor, rhsFactor));
+    RdnaOperand destination = inst.destination;
+    if (destination.omod != 0u && !ieeeMode) {
+        value = &scaleF32Result(destination.omod, IrF32(*value)).Value();
+    }
+    destination.omod = 0u;
+    writeOperand(destination, value);
     return true;
 }
 
