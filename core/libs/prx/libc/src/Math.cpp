@@ -1720,7 +1720,9 @@ double APS5_VABI exp_nid_postfix(double x) {
         }
         if (x > 7.09782712893383973096e+02) {
             errno = ERANGE;
-            return huge * huge;
+            volatile double overflow = huge * huge;
+            (void)overflow;
+            return std::numeric_limits<double>::infinity();
         }
         if (x < -7.45133219101941108420e+02) {
             errno = ERANGE;
@@ -3768,7 +3770,9 @@ double APS5_VABI cosh_nid_postfix(double x) {
         const double w = exp_nid_postfix(0.5 * absolute);
         result = 0.5 * w * w;
     } else {
-        result = huge * huge;
+        volatile double overflow = huge * huge;
+        (void)overflow;
+        result = std::numeric_limits<double>::infinity();
     }
     if (std::isinf(result)) errno = ERANGE;
     return result;
