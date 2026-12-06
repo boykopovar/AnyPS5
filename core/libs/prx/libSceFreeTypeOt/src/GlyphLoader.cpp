@@ -9,6 +9,7 @@
 #include "prx/libSceFreeTypeOt/include/Memory.hpp"
 #include "prx/libc/include/General.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstring>
 
@@ -92,11 +93,18 @@ void AdjustSubglyphs(GuestGlyphLoaderRec* loader) {
 extern "C" {
 
 std::int32_t APS5_VABI FT_GlyphLoader_New_nid_postfix(GuestMemoryRec* memory, GuestGlyphLoaderRec** aloader) {
+    if (!aloader) GuestFault_nid_no_patch(__func__);
     std::int32_t error = 0;
     auto* loader = static_cast<GuestGlyphLoaderRec*>(ft_mem_alloc_nid_postfix(memory, sizeof(GuestGlyphLoaderRec), &error));
     if (!error) {
         loader->memory = memory;
-        *aloader = loader;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(aloader, &loader, sizeof(loader));
+        errno = savedErrno;
+        if (!copied) {
+            ft_mem_free_nid_postfix(memory, loader);
+            GuestFault_nid_no_patch(__func__);
+        }
     }
     return error;
 }
