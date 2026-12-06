@@ -4349,7 +4349,10 @@ static void CheckLongDoubleFunctions() {
     Require(log1pl_nid_postfix(0.0L) == 0.0L && log1pl_nid_postfix(-1.0L) == -infinity);
     Require(log2l_nid_postfix(8.0L) == 3.0L && log2l_nid_postfix(0x1p-16445L) == -16445.0L);
     Require(lgammal_nid_postfix(1.0L) == 0.0L && lgammal_nid_postfix(2.0L) == 0.0L && lgammal_nid_postfix(0.0L) == infinity);
-    Require(tgammal_nid_postfix(5.0L) == 24.0L && Near(tgammal_nid_postfix(0.5L), 1.7724538509055160272981675L));
+    Require(tgammal_nid_postfix(5.0L) == 24.0L && tgammal_nid_postfix(0.5L) == static_cast<long double>(tgamma_nid_postfix(0.5)));
+    for (const long double value : {1.0L / 3.0L, 10.1L, -2.5L, 0x1p-70L, 171.5L, -170.5L, 0.5L + 0x1p-60L}) Require(tgammal_nid_postfix(value) == static_cast<long double>(tgamma_nid_postfix(static_cast<double>(value))));
+    Require(tgammal_nid_postfix(0.5L + 0x1p-60L) == tgammal_nid_postfix(0.5L));
+    Require(tgammal_nid_postfix(172.0L) == infinity && tgammal_nid_postfix(1000.0L) == infinity);
     Require(tgammaf_nid_postfix(5.0f) == 24.0f && std::abs(tgammaf_nid_postfix(0.5f) - 1.77245385f) < 1e-6f);
     Require(tgammaf_nid_postfix(1.0f) == 1.0f && tgammaf_nid_postfix(2.0f) == 1.0f && tgammaf_nid_postfix(3.0f) == 2.0f);
     Require(std::isinf(tgammaf_nid_postfix(0.0f)) && std::isnan(tgammaf_nid_postfix(-1.0f)));
