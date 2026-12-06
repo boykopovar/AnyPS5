@@ -2053,7 +2053,7 @@ int main(int argc, char** argv) {
             device = std::make_unique<Device>();
         } catch (const AgcDriver::VulkanUnavailable& error) {
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
-            std::cout << "skipped, no usable bindless Vulkan device: " << error.what() << '\n';
+            std::cout << "skipped, no usable Vulkan device: " << error.what() << '\n';
             return Skipped;
         }
         if (mode == "--driver") {

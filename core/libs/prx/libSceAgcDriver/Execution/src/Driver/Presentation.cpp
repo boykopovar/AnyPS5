@@ -112,7 +112,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     timing.Mark("validate");
     try {
         std::shared_lock use(deviceReplacement);
-        if (const auto bindless = device.Load(); bindless != nullptr && bindless->TextureServiceRunning()) {
+        if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
             bindless->BindlessPresentWait();
             timing.Mark("bindless_wait");
         }

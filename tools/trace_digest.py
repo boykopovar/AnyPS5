@@ -80,6 +80,45 @@ def allocation_text(record):
     return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
+SUBMIT_CAUSES = ("label_deadline", "batch_cap", "guest_wait", "end_of_submission", "open_work", "other")
+
+
+def per_present_counts(record, field, required):
+    counts = record.get(field)
+    if counts is None:
+        return None
+    if not isinstance(counts, dict) or not set(required) <= set(counts):
+        raise ValueError(f"{field} must be an object with {', '.join(required)}")
+    for name, value in counts.items():
+        interval_number(value, f"{field}.{name}")
+    return counts
+
+
+def submits_per_present(record):
+    return per_present_counts(record, "submits_per_present", ("total",))
+
+
+def gpu_write_waits_per_present(record):
+    return per_present_counts(record, "gpu_write_waits_per_present", ("count", "ms"))
+
+
+def submit_causes(rates):
+    return [name for name in SUBMIT_CAUSES if any(rate and rate.get(name) for rate in rates)]
+
+
+def submit_wait_text(record):
+    rates = submits_per_present(record)
+    waits = gpu_write_waits_per_present(record)
+    parts = []
+    if rates is not None:
+        largest = sorted(((name, value) for name, value in rates.items() if name != "total" and value), key=metric_rank)
+        detail = ", ".join(f"{markdown_text(name)} {value:.1f}" for name, value in largest)
+        parts.append(f"submits {rates['total']:.1f} per present" + (f" ({detail})" if detail else ""))
+    if waits is not None:
+        parts.append(f"waits for GPU writes {waits['count']:.1f} per present, {waits['ms']:.2f} ms per present")
+    return "; ".join(parts) or None
+
+
 def is_wait(name):
     return "wait" in name.lower()
 
@@ -393,6 +432,8 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         if not math.isfinite(window_end):
             raise ValueError("window.ms is too large to convert to microseconds")
         validate_device_allocations(summary)
+        submits_per_present(summary)
+        gpu_write_waits_per_present(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
@@ -525,6 +566,9 @@ def markdown(result):
         churn = allocation_text(summary)
         if churn:
             lines.append(churn)
+        submitted = submit_wait_text(summary)
+        if submitted:
+            lines.append(submitted[0].upper() + submitted[1:])
         lines.append(f"{markdown_text(summary['gpu'])}, {markdown_text(summary['driver'])}, {markdown_text(summary['os'])}, {markdown_text(summary['resolution'])}, commit {markdown_text(summary['commit'])}"
                      f"{' (dirty)' if summary.get('dirty') else ''}, dropped: {'yes' if summary['trace_dropped'] else 'no'}")
         lines.append("")
@@ -640,6 +684,8 @@ def validate_interval(record):
     if not isinstance(graphics, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in graphics.items()):
         raise ValueError("graphics_track must map names to non-negative integers")
     validate_device_allocations(record)
+    submits_per_present(record)
+    gpu_write_waits_per_present(record)
     if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
         raise ValueError("trace_dropped must be a boolean")
     for field in INTERVAL_IDENTITY_STRINGS:
@@ -675,7 +721,9 @@ def digest_intervals(lines):
                      "top_phase": {"name": largest[0], "ms_per_frame": largest[1]} if largest else None,
                      "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"),
                      "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
-                     "device_allocations_per_present": line.get("device_allocations_per_present")})
+                     "device_allocations_per_present": line.get("device_allocations_per_present"), "submits": line.get("submits"),
+                     "submits_per_present": submits_per_present(line), "gpu_write_waits": line.get("gpu_write_waits"),
+                     "gpu_write_waits_per_present": gpu_write_waits_per_present(line)})
     first = lines[0] if lines else {}
     keys = INTERVAL_IDENTITY_KEYS
     changed = [index for index in range(1, len(lines)) if any(lines[index].get(key) != lines[index - 1].get(key) for key in keys)]
@@ -726,6 +774,16 @@ def markdown_intervals(result):
         for index, row in enumerate(rows, 1):
             allocations = row["device_allocations"]
             lines.append(f"| {index} | " + " | ".join(allocation_cell(allocations.get(name) if allocations is not None else None) for name in pools) + " |")
+    rates = [row["submits_per_present"] for row in rows]
+    waits = [row["gpu_write_waits_per_present"] for row in rows]
+    if any(rate is not None for rate in rates) or any(wait is not None for wait in waits):
+        names = submit_causes(rates)
+        lines += ["", "| " + " | ".join(["#", "submits per present", *(table_cell(name) for name in names), "GPU-write waits per present", "GPU-write wait ms per present"]) + " |",
+                  "|---|---|" + "---|" * len(names) + "---|---|"]
+        for index, (rate, wait) in enumerate(zip(rates, waits), 1):
+            cells = ["-"] * (len(names) + 1) if rate is None else [f"{rate['total']:.1f}", *(f"{rate.get(name, 0.0):.1f}" for name in names)]
+            cells += ["-", "-"] if wait is None else [f"{wait['count']:.1f}", f"{wait['ms']:.2f}"]
+            lines.append("| " + " | ".join([str(index), *cells]) + " |")
     p99 = [row["frame_ms"]["p99"] for row in rows]
     gpu = [row["gpu_busy_ms_per_present"] for row in rows]
     lines += ["", "```", f"p99 ms  {sparkline(p99)}  0-{max(p99):.1f}", f"gpu ms  {sparkline(gpu)}  0-{max(gpu):.1f}", "```"]
