@@ -2283,6 +2283,8 @@ void PublishMultisampleTargetColor_nid_no_patch(const Context& context, const Co
     UpdateResidentImageUnmapObserver_nid_no_patch();
 }
 
+static void publishColorOwners(const std::vector<std::shared_ptr<std::atomic<bool>>>& overlapping);
+
 void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0u) return;
     Require(bytes <= std::numeric_limits<std::uint64_t>::max() - address, "native multisample read range overflows");
@@ -2300,6 +2302,11 @@ void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::s
     Require(!targetsMutexHeld, "native multisample publication while holding the target list lock is not implemented");
     std::lock_guard gpu(GuestMemory::GpuMutex());
     Require(!Recorder::InCompletion(), "native multisample publication during a recorder completion is not implemented");
+    publishColorOwners(overlapping);
+    RequireNoMultisampleTarget(address, bytes, "a CPU read");
+}
+
+static void publishColorOwners(const std::vector<std::shared_ptr<std::atomic<bool>>>& overlapping) {
     std::vector<std::shared_ptr<MultisampleTarget>> owners;
     {
         std::lock_guard lock(targetsMutex());
@@ -2311,7 +2318,26 @@ void SynchronizeMultisampleTargetRead_nid_no_patch(std::uint64_t address, std::s
     for (const auto& owner : owners) {
         if (owner->CanPublishColor()) PublishMultisampleTargetColor_nid_no_patch(owner->context, owner->target);
     }
-    RequireNoMultisampleTarget(address, bytes, "a CPU read");
+}
+
+void PublishMultisampleColorUnderGpuRead_nid_no_patch(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0 || !anyGuarded().load(std::memory_order_acquire) || !mayOverlapGuarded(address, bytes)) return;
+    if (targetsMutexHeld || Recorder::InCompletion()) return;
+    std::vector<std::shared_ptr<std::atomic<bool>>> overlapping;
+    {
+        std::shared_lock lock(guardedMutex());
+        for (const auto& range : guarded()) {
+            if (range.fmask || !range.active->load(std::memory_order_acquire) || address >= range.address + range.bytes || range.address >= address + bytes) continue;
+            if (!range.use->hostOnly.load(std::memory_order_acquire) || range.use->claimed.load(std::memory_order_acquire)) continue;
+            overlapping.push_back(range.active);
+        }
+    }
+    if (overlapping.empty()) return;
+    std::lock_guard gpu(GuestMemory::GpuMutex());
+    try {
+        publishColorOwners(overlapping);
+    } catch (const std::runtime_error&) {
+    }
 }
 
 VkImageView MultisampleTargetStorageView(const Context& context, const GuestTextureResource& resource, bool uintStorage) {
