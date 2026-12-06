@@ -14,7 +14,15 @@
 #include <utility>
 #include <vector>
 
+#ifdef __linux__
+#include <link.h>
+#endif
+
 namespace AgcDriver::GuestMemory {
+
+#ifdef __linux__
+void MergeGuestImageExtent(const dl_phdr_info& image, std::uintptr_t& first, std::uintptr_t& last) noexcept;
+#endif
 
 void CheckRange(const void* pointer, std::size_t bytes, std::size_t alignment, bool writable = false);
 // CheckRange without throwing: whether the whole range is mapped with the requested access.
