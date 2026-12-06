@@ -105,4 +105,5 @@ A link to a Markdown file with a `#fragment` must name a heading of that file, a
 - `python3 tools/pr_unchanged.py [--dry-run]` labels open pull requests whose merge would not change `main`.
   It needs a successful GitHub test merge with a tree identical to its base. If that base is older than
   `main`, it checks that the touched paths still match. It leaves an older result unconfirmed when
-  the changed-path list is empty or exceeds 100 entries. `--dry-run` prints the planned changes and writes nothing.
+  the changed-path list is empty or exceeds 100 distinct paths. Both the old and new paths of a rename count.
+  `--dry-run` prints the planned changes and writes nothing.
