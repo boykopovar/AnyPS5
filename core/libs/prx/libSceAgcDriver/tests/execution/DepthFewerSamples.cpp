@@ -498,7 +498,7 @@ bool SameLocation(const VkSampleLocationEXT& location, std::uint32_t locations, 
     return location.x == 0.5f + static_cast<float>(x) / 16.0f && location.y == 0.5f + static_cast<float>(y) / 16.0f;
 }
 
-void SourceCopyNamesItsRenderedLocations(std::uint32_t sourceLocations, bool sourceCustom, std::uint32_t coverLocations, const std::string& what) {
+void SourceCopyNamesItsRenderedLocations(std::uint32_t sourceLocations, bool sourceCustom, std::uint32_t discardLocations, std::uint32_t coverLocations, const std::string& what) {
     const AnchorTarget target{PlainColor, Rgba8Blended, FourFragments, nullptr, nullptr, "a four-sample color target"};
     std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
     {
@@ -506,6 +506,13 @@ void SourceCopyNamesItsRenderedLocations(std::uint32_t sourceLocations, bool sou
         AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = sourceLocations});
         Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
         Require(sceAgcDriverSubmitDcb(&packet) == 0, what + ": the two-sample stencil fill was not submitted");
+        AgcDriverWaitIdle_nid_postfix();
+    }
+    {
+        std::vector<std::uint32_t> commands;
+        AppendDraw(commands, {.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = discardLocations, .extra = {{0x1c3, 0u}}});
+        Packet packet{commands.data(), static_cast<std::uint32_t>(commands.size()), 0, {}};
+        Require(sceAgcDriverSubmitDcb(&packet) == 0, what + ": the two-sample stencil-writing draw under rasterizer discard was not submitted");
         AgcDriverWaitIdle_nid_postfix();
     }
     std::vector<LocatedBarrier> barriers;
@@ -817,8 +824,8 @@ int main(int argc, char** argv) {
         CoverFollowsAnchoredStencil(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
         SkipUnsupportedLocations([] { CoverFollowsAnchoredStencil(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317), whose samples 2 and 3 are assumed to take the lower stored sample of a tie"); }, "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stencil-testing color draws is skipped, the device lacks VK_EXT_sample_locations for its sample count");
         ReusedTwinFollowsEachSource(0x622ae6aeu, "two color draws in one submission reusing one expanded depth target after different stencil fills");
-        SkipUnsupportedLocations([] { SourceCopyNamesItsRenderedLocations(0xa66au, true, 0x622ae6aeu, "a target stored at two samples at (-6,6) and (6,-6), read by a color draw at the standard four-sample locations"); }, "the custom two-sample source locations case is skipped, the device lacks VK_EXT_sample_locations for two samples");
-        SkipUnsupportedLocations([] { SourceCopyNamesItsRenderedLocations(StandardTwoSampleLocations, false, 0x22eea66au, "a target stored at the standard two-sample locations, read by a color draw at (-6,6), (6,-6), (-2,-2) and (2,2)"); }, "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stored-sample copy is skipped, the device lacks VK_EXT_sample_locations for its sample count");
+        SkipUnsupportedLocations([] { SourceCopyNamesItsRenderedLocations(0xa66au, true, StandardTwoSampleLocations, 0x622ae6aeu, "a target stored at two samples at (-6,6) and (6,-6), then drawn over by a stencil-writing draw under rasterizer discard at the standard two-sample locations, read by a color draw at the standard four-sample locations"); }, "the custom two-sample source locations case is skipped, the device lacks VK_EXT_sample_locations for two samples");
+        SkipUnsupportedLocations([] { SourceCopyNamesItsRenderedLocations(StandardTwoSampleLocations, false, 0xa66au, 0x22eea66au, "a target stored at the standard two-sample locations, then drawn over by a stencil-writing draw under rasterizer discard at (-6,6) and (6,-6), read by a color draw at (-6,6), (6,-6), (-2,-2) and (2,2)"); }, "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stored-sample copy is skipped, the device lacks VK_EXT_sample_locations for its sample count");
         MemoryWritingPixelShaderRefusedThenShutdown();
         std::puts("a two-sample stencil target under a four-sample rasterizer kept the coverage of the first two samples for draws that write no color, gave color-writing draws each coverage sample's nearest stored sample, and refused a pixel shader that stores to memory");
         return 0;

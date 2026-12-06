@@ -468,6 +468,10 @@ bool writesDepthTarget(const State& state) {
     return state.depthWrite || writesStencilTarget(state);
 }
 
+bool rendersDepthTarget(const State& state) {
+    return !state.rasterizerDiscard && writesDepthTarget(state);
+}
+
 std::optional<std::uint8_t> overwrittenStencil(const State& state) {
     const auto replaces = [](const VkStencilOpState& face) { return face.compareOp == VK_COMPARE_OP_ALWAYS && face.passOp == VK_STENCIL_OP_REPLACE && face.writeMask == 0xffu; };
     if (!state.depthTest || !state.depthWrite || state.depthCompare != VK_COMPARE_OP_ALWAYS || state.depthBoundsTest || !state.stencilTest) return std::nullopt;
@@ -3579,7 +3583,7 @@ std::optional<State> maskedState(const State& state, std::uint32_t fragmentOutpu
 }
 
 void noteDepthRendered(const Context& context, const State& state, const Pipeline& pipeline) {
-    if (!state.depth || state.depth->samples <= 1u || state.depthAnchorSamples != 0 || !writesDepthTarget(state)) return;
+    if (!state.depth || state.depth->samples <= 1u || state.depthAnchorSamples != 0 || !rendersDepthTarget(state)) return;
     NoteDepthSurfaceRendered(context, *state.depth, {state.samples, pipeline.SampleLocationsEnabled(), pipeline.HostSampleLocationGrid(), SampleLocations(state)});
 }
 
@@ -4603,7 +4607,8 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
     std::optional<RenderedSampleLocations> unwrittenRendered;
     if (state.depth && writesDepthTarget(state)) {
         unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
-        if (prepared.anchor && prepared.anchor->sourceRendered) NoteDepthSurfaceRendered(context, *state.depth, *prepared.anchor->sourceRendered);
+        if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
+        else if (!state.rasterizerDiscard && prepared.anchor && prepared.anchor->sourceRendered) NoteDepthSurfaceRendered(context, *state.depth, *prepared.anchor->sourceRendered);
     }
     const auto skipDraw = [&] {
         if (unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
@@ -4881,7 +4886,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         anchor.region = {std::min({pipelineState.renderExtent.width, anchor.source.extent.width, anchor.twin.extent.width}), std::min({pipelineState.renderExtent.height, anchor.source.extent.height, anchor.twin.extent.height})};
         anchor.sourcePass = DepthAnchorSourcePass(anchor.sourceRendered, anchor.source.samples, anchor.region);
         anchor.twinPass = {SampleOrder{}, anchor.region, SampleLocations(pipelineState), pipeline->SampleLocationsEnabled()};
-        anchor.collapse = writesDepthTarget(state);
+        anchor.collapse = rendersDepthTarget(state);
         if (anchor.collapse) Require(anchor.sourcePass.grid.width == 1u && anchor.sourcePass.grid.height == 1u, "a depth target with fewer samples than the rasterizer is unsupported for color-writing draws that write stencil when its stored samples were rendered at sample locations that vary between pixels: they are written back at one pixel's locations");
     }
     prepared.depthLocations = passDepthLocations(context, pipelineState, *pipeline);
@@ -5648,7 +5653,6 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
         if (state.depth) RequireNoNativeDepthFeedback_nid_no_patch(context, *state.depth, resources->SampledTextures());
     }
     CheckBufferAliases(shaders, state.color, draw.indexAddress, inputs.indexBytes);
-    if (recipe.hasDepth && writesDepthTarget(state)) NoteDepthSurfaceWrite(context, *state.depth);
     SharedResourceCache().Touch(recipe.key);
     countCache(&DrawProfile::cacheHits);
     timer.phase(PhaseLookup);
@@ -5660,6 +5664,10 @@ DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, con
     // same objects), so AcquireFramebuffer only runs when the list evicted it.
     auto pipeline = recipe.pipeline.lock();
     if (pipeline == nullptr) return miss(DrawRecipeMiss::ObjectsGone);
+    if (recipe.hasDepth && writesDepthTarget(state)) {
+        const auto unwrittenRendered = NoteDepthSurfaceWrite(context, *state.depth);
+        if (state.rasterizerDiscard && unwrittenRendered) NoteDepthSurfaceRendered(context, *state.depth, *unwrittenRendered);
+    }
     auto framebuffer = recipe.framebuffer.lock();
     if (framebuffer == nullptr) {
         const auto stored = targets.Span();
