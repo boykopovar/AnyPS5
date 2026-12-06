@@ -49,6 +49,7 @@
 #include <limits>
 #include <list>
 #include <map>
+#include <new>
 #include <optional>
 #include <set>
 #include <string>
@@ -6066,12 +6067,18 @@ void DescriptorCache::Free(const SetAllocation& allocation, std::shared_ptr<cons
             destroyPool(context.device, allocation.pool, nullptr);
             return;
         }
-        if (kept.size() >= KeptSets()) {
-            destroyPool(context.device, kept.back().pool, nullptr);
-            kept.pop_back();
+        try {
+            auto entry = allocation;
+            entry.table = std::move(table);
+            if (kept.size() >= KeptSets()) {
+                destroyPool(context.device, kept.back().pool, nullptr);
+                kept.pop_back();
+            }
+            kept.insert(kept.begin(), std::move(entry));
+        } catch (const std::bad_alloc&) {
+            destroyPool(context.device, allocation.pool, nullptr);
+            return;
         }
-        kept.insert(kept.begin(), allocation);
-        kept.front().table = std::move(table);
         ++stats.keptSets;
         return;
     }
