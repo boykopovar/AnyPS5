@@ -18,6 +18,7 @@
 #include <limits>
 #include <source_location>
 #include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -76,6 +77,21 @@ static void APS5_VABI Destroy(void* opaque) {
         Require(face != nullptr && nested.destroyed == 1);
         owner.api->destroyFace(face);
     }
+}
+
+template <typename TCall>
+static std::string Rejection(TCall&& call) {
+    try { call(); }
+    catch (const std::runtime_error& error) { return error.what(); }
+    return {};
+}
+
+static bool NotImplemented(const std::string& message) {
+    return message.ends_with(" not implemented");
+}
+
+static bool Faults(const std::string& message) {
+    return message.find(" called with an input the console module faults on") != std::string::npos;
 }
 
 static void CheckData(hb_blob_t* blob, const char* expected, unsigned expectedLength) {
@@ -139,15 +155,18 @@ static void CheckBlobBoundaries(const Api& api) {
     }
     Owner owner;
     for (const auto mode : {4u, std::numeric_limits<std::uint32_t>::max()}) {
-        bool threw = false;
-        try { api.blob(&byte, 1, mode, &owner, Destroy); }
-        catch (const std::exception&) { threw = true; }
-        Require(threw && owner.destroyed == 0);
+        Require(NotImplemented(Rejection([&] { api.blob(&byte, 1, mode, &owner, Destroy); })) && owner.destroyed == 0);
     }
-    bool threw = false;
-    try { api.blob(nullptr, 1, HB_MEMORY_MODE_DUPLICATE, &owner, Destroy); }
-    catch (const std::exception&) { threw = true; }
-    Require(threw && owner.destroyed == 0);
+    Require(Faults(Rejection([&] { api.blob(nullptr, 1, HB_MEMORY_MODE_DUPLICATE, &owner, Destroy); })) && owner.destroyed == 0);
+    for (std::uint32_t mode = HB_MEMORY_MODE_READONLY; mode != 4; ++mode) {
+        Owner stored;
+        auto* blob = api.blob(nullptr, 4, mode, &stored, Destroy);
+        unsigned length = 0;
+        Require(blob != hb_blob_get_empty() && hb_blob_get_data(blob, &length) == nullptr && length == 4);
+        Require(hb_blob_get_length(blob) == 4 && stored.destroyed == 0);
+        hb_blob_destroy(blob);
+        Require(stored.destroyed == 1);
+    }
 }
 
 static void CheckSubBlobLifetime(const Api& api) {
@@ -361,6 +380,13 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     Require(ft.setPixelSizes(first, 0, 16) == 0 && first->size->metrics.y_ppem == 16);
     auto* other = api.cachedFace(second);
     Require(other && other != cached && second->generic.data == other);
+    auto copy = *first;
+    copy.stream = nullptr;
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&copy); })) && copy.generic.data == cached);
+    std::array<std::uint64_t, 8> stream{};
+    FreeType::GuestFaceRec foreign{};
+    foreign.stream = stream.data();
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })) && !foreign.generic.data);
 
     FT_Library nativeLibrary = nullptr;
     FT_Face nativeFace = nullptr;
@@ -398,24 +424,19 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     Require(ft.doneLibrary(library) == 0 && secondOwner.destroyed == 1);
 
     FreeType::GuestFaceRec empty{};
-    for (auto* invalid : std::array<FreeType::GuestFaceRec*, 2>{nullptr, &empty}) {
-        bool threw = false;
-        try { api.cachedFace(invalid); }
-        catch (const std::exception&) { threw = true; }
-        Require(threw);
-    }
+    Require(Faults(Rejection([&] { api.cachedFace(nullptr); })));
+    Require(Faults(Rejection([&] { api.cachedFace(&empty); })));
 
-    auto rejectsRuntime = [](auto&& call) {
+    auto keepsErrno = [](auto&& call) {
         errno = 71;
-        bool threw = false;
-        try { call(); }
-        catch (const std::runtime_error&) { threw = true; }
-        Require(threw && errno == 71);
+        auto message = Rejection(call);
+        Require(errno == 71);
+        return message;
     };
-    rejectsRuntime([&] { api.cachedFace(reinterpret_cast<FreeType::GuestFaceRec*>(std::uintptr_t{0x10})); });
+    Require(Faults(keepsErrno([&] { api.cachedFace(reinterpret_cast<FreeType::GuestFaceRec*>(std::uintptr_t{0x10})); })));
     FreeType::GuestFaceRec badOwner{};
     badOwner.internal = reinterpret_cast<void*>(std::uintptr_t{0x10});
-    rejectsRuntime([&] { api.cachedFace(&badOwner); });
+    Require(Faults(keepsErrno([&] { api.cachedFace(&badOwner); })));
 }
 
 static auto OpenModule(const std::filesystem::path& path) {

@@ -70,7 +70,10 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
     FreeType::GuestFaceRec guestFace{};
     if (!GuestCopyInPreservingErrno(guestFace, face)) GuestFault_nid_no_patch(__func__);
     const auto* owner = static_cast<const FreeType::GuestFace*>(guestFace.internal);
-    if (!owner || &owner->rec != face) GuestFault_nid_no_patch(__func__);
+    if (!owner || &owner->rec != face) {
+        if (!guestFace.stream && (!guestFace.generic.data || guestFace.generic.finalizer != FinalizeCachedFace)) GuestFault_nid_no_patch(__func__);
+        NotImplemented_nid_no_patch(__func__);
+    }
     FT_Face host = nullptr;
     bool finalized = true;
     if (!GuestCopyInPreservingErrno(host, &owner->host) ||
