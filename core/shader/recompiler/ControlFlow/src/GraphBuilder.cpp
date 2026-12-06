@@ -2897,10 +2897,16 @@ std::optional<SharedSplitCallee> cachedSharedSplitCallee(const RdnaProgram& prog
         std::lock_guard lock(mutex);
         if (const auto found = cache.find(key); found != cache.end()) return found->second;
     }
+    static std::size_t bytes = 0;
     auto result = sharedSplitCallee(program, call, callee, split);
+    const auto size = result ? result->code.size() * sizeof(std::uint32_t) : 0u;
     std::lock_guard lock(mutex);
-    if (cache.size() >= 16384u) cache.clear();
-    cache.emplace(key, result);
+    // The linked parts vary in size, so bound the retained bytes as well as the entry count.
+    if (cache.size() >= 16384u || bytes + size > (64u << 20u)) {
+        cache.clear();
+        bytes = 0;
+    }
+    if (cache.emplace(key, result).second) bytes += size;
     return result;
 }
 
