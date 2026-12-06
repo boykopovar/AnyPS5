@@ -48,6 +48,7 @@ alignas(16) unsigned char g_alternateStack[64 * 1024];
 bool g_clwbTrace = false;
 std::atomic<unsigned long long> g_clwbEmulated{0};
 std::atomic<std::uint64_t> g_clwbTraceSeen[128]{};
+std::atomic<bool> g_clwbTraceFull{false};
 
 bool IsEnvironmentSet(const char* name) {
     const char* value = std::getenv(name);
@@ -185,11 +186,22 @@ bool ReadMemory(std::uint64_t address, void* destination, std::size_t bytes) {
 }
 
 void TraceClwb(std::uint64_t rip, std::size_t size, unsigned long long count) {
+    bool recorded = false;
     for (auto& slot : g_clwbTraceSeen) {
         std::uint64_t seen = slot.load(std::memory_order_acquire);
         if (seen == rip) return;
-        if (seen == 0 && slot.compare_exchange_strong(seen, rip, std::memory_order_acq_rel)) break;
+        if (seen == 0 && slot.compare_exchange_strong(seen, rip, std::memory_order_acq_rel)) {
+            recorded = true;
+            break;
+        }
         if (seen == rip) return;
+    }
+    if (!recorded) {
+        if (!g_clwbTraceFull.exchange(true, std::memory_order_acq_rel)) {
+            ReportLine line;
+            line.Text("[clwb] trace table full; suppressing further new rips").Write();
+        }
+        return;
     }
     ReportLine line;
     line.Text("[clwb] #").Decimal(count).Text(" clwb (").Decimal(size).Text(" bytes) at ").Hex(rip, 16).Write();
@@ -206,11 +218,14 @@ bool HandleClwb(int signal, void* context) {
     std::uint64_t nextRip = rip;
     std::size_t size = 0;
     const bool emulated = clwb::EmulateRip(bytes, available, nextRip, &size);
-    errno = savedErrno;
-    if (!emulated) return false;
+    if (!emulated) {
+        errno = savedErrno;
+        return false;
+    }
     ucontext->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(nextRip);
     const auto count = ++g_clwbEmulated;
     if (g_clwbTrace) TraceClwb(rip, size, count);
+    errno = savedErrno;
     return true;
 }
 

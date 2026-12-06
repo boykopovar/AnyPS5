@@ -320,12 +320,20 @@ void TraceClwb(std::uint64_t rip, std::size_t size, unsigned long long count) {
     static std::mutex mutex;
     static std::uint64_t seen[128];
     static std::size_t seenCount = 0;
+    static bool full = false;
     {
         std::lock_guard lock(mutex);
         for (std::size_t i = 0; i < seenCount; ++i) {
             if (seen[i] == rip) return;
         }
-        if (seenCount < sizeof(seen) / sizeof(seen[0])) seen[seenCount++] = rip;
+        if (seenCount < sizeof(seen) / sizeof(seen[0])) {
+            seen[seenCount++] = rip;
+        } else {
+            if (full) return;
+            full = true;
+            Report("[clwb] trace table full; suppressing further new rips\n");
+            return;
+        }
     }
     char line[MAX_PATH + 64];
     DescribeAddress(rip, line, sizeof(line));
