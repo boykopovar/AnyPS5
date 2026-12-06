@@ -40,6 +40,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -225,7 +226,12 @@ void APS5_VABI _ZN3WTF11setDataFileEOSt10unique_ptrINS_11PrintStreamESt14default
 Jsc::WtfAbi::FilePrintStreamPtr* APS5_VABI _ZN3WTF15FilePrintStream4openEPKcS2_(Jsc::WtfAbi::FilePrintStreamPtr* result, const char* filename, const char* mode) {
     if (!result) throw std::invalid_argument("WTF::FilePrintStream::open: null result");
     const int savedErrno = errno;
-    RequireGuestCopy(GuestWritable_nid_no_patch(result, sizeof(*result)), savedErrno, "WTF::FilePrintStream::open: unwritable result");
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(result, sizeof(*result));
+        writable = write.Open() && GuestWritable_nid_no_patch(result, sizeof(*result));
+    }
+    RequireGuestCopy(writable, savedErrno, "WTF::FilePrintStream::open: unwritable result");
     FilePrintStream* stream = nullptr;
     if (FileStream* file = fopen_nid_postfix(filename, mode)) {
         void* memory = nullptr;
