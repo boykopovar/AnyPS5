@@ -787,6 +787,8 @@ public:
         SyncStatus();
     }
 
+    bool HasLowSurrogate() const { return lowSurrogate != 0; }
+
     char16_t TakeLowSurrogate() {
         if (pushedBack != 0) return 0;
         return std::exchange(lowSurrogate, char16_t{0});

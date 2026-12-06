@@ -688,6 +688,7 @@ std::int64_t APS5_VABI _Fgpos_nid_postfix(FileStream* stream, std::int64_t* posi
     if (stream == nullptr) GuestFault_nid_no_patch(__func__);
     const FileStreamOperation_nid_no_patch operation(stream);
     if (!operation.Open()) return -1;
+    if (position != nullptr && stream->HasLowSurrogate()) NotImplemented_nid_no_patch("_Fgpos with a pending low surrogate");
     const std::int64_t result = ftello_nid_postfix(stream);
     if (position == nullptr || result == -1) return result;
     if (!GuestCopyOut_nid_no_patch(position, &result, sizeof(result))) GuestFault_nid_no_patch(__func__);

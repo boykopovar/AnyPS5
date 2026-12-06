@@ -18,6 +18,11 @@ constexpr std::int64_t BeyondFourGiB = 0x140000000;
 constexpr int InvalidWay = 3;
 constexpr int NegativeWay = -1;
 constexpr int UntouchedErrno = 1234;
+constexpr std::string_view Fault = "faults on";
+constexpr std::string_view Unsupported = "not implemented";
+constexpr std::int32_t HighSurrogate = 0xd83d;
+constexpr std::int32_t LowSurrogate = 0xde00;
+constexpr std::int64_t SupplementaryBytes = 4;
 
 void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (condition) return;
@@ -25,14 +30,14 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 
-template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
-    bool faulted = false;
+template<typename TAction> void RequireThrow(std::string_view text, TAction action, std::source_location location = std::source_location::current()) {
+    bool thrown = false;
     try {
         action();
     } catch (const std::runtime_error& error) {
-        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+        thrown = std::string_view(error.what()).find(text) != std::string_view::npos;
     }
-    Require(faulted, location);
+    Require(thrown, location);
 }
 
 std::int64_t* Unmapped() {
@@ -50,8 +55,8 @@ void CheckGetPosition() {
     Require(_Fgpos_nid_postfix(&file, nullptr) == BeyondFourGiB);
     Require(_Fgpos_nid_postfix(&file, position) == 0);
     Require(position[0] == BeyondFourGiB);
-    RequireFault([&] { _Fgpos_nid_postfix(&file, Unmapped()); });
-    RequireFault([] { _Fgpos_nid_postfix(nullptr, nullptr); });
+    RequireThrow(Fault, [&] { _Fgpos_nid_postfix(&file, Unmapped()); });
+    RequireThrow(Fault, [] { _Fgpos_nid_postfix(nullptr, nullptr); });
     file.Close();
     errno = UntouchedErrno;
     Require(_Fgpos_nid_postfix(&file, Unmapped()) == -1 && errno == UntouchedErrno);
@@ -100,8 +105,8 @@ void CheckSetPositionErrors() {
         Require(_Fspos_nid_postfix(&file, Unmapped(), 0, way) == -1 && errno == EINVAL);
     }
     Require(ftello_nid_postfix(&file) == 4);
-    RequireFault([&] { _Fspos_nid_postfix(&file, Unmapped(), 0, SEEK_SET); });
-    RequireFault([] { _Fspos_nid_postfix(nullptr, nullptr, 0, SEEK_SET); });
+    RequireThrow(Fault, [&] { _Fspos_nid_postfix(&file, Unmapped(), 0, SEEK_SET); });
+    RequireThrow(Fault, [] { _Fspos_nid_postfix(nullptr, nullptr, 0, SEEK_SET); });
     Require(ftello_nid_postfix(&file) == 4);
     file.Close();
     errno = UntouchedErrno;
@@ -121,6 +126,18 @@ void CheckUnderStreamLock() {
     file.Close();
 }
 
+void CheckPendingLowSurrogate() {
+    FileStream file(TemporaryFile::Open());
+    Require(fputws_nid_postfix(u"\U0001f600X", &file) >= 0);
+    rewind_nid_postfix(&file);
+    Require(getwc_nid_postfix(&file) == HighSurrogate);
+    std::int64_t position = 0;
+    RequireThrow(Unsupported, [&] { _Fgpos_nid_postfix(&file, &position); });
+    Require(_Fgpos_nid_postfix(&file, nullptr) == SupplementaryBytes);
+    Require(getwc_nid_postfix(&file) == LowSurrogate);
+    file.Close();
+}
+
 }
 
 int main() {
@@ -128,6 +145,7 @@ int main() {
     CheckSetPosition();
     CheckSetPositionErrors();
     CheckUnderStreamLock();
+    CheckPendingLowSurrogate();
     std::puts("libc internal file position checks passed");
     return 0;
 }
