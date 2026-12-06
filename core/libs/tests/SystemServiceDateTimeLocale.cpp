@@ -447,6 +447,27 @@ void RequireRefused(const char* configured) {
     Require(refused, std::string("refused with the variable's name: \"") + configured + "\"");
 }
 
+void RequireConsoleTimeZone() {
+    using namespace std::chrono;
+    const auto utc = sys_days{2026y / December / 3} + hours{20} + minutes{15};
+    const auto epoch = static_cast<std::time_t>(duration_cast<seconds>(utc.time_since_epoch()).count());
+    std::tm local{};
+    local.tm_year = 126;
+    local.tm_mon = 11;
+    local.tm_mday = 4;
+    local.tm_hour = 7;
+    local.tm_min = 15;
+    local.tm_isdst = 1;
+    const auto summer = SystemServiceDateTime::ToConsoleTimeZone(epoch, local);
+    Require(summer.summer && summer.minutes == 600, "a title adding 60 minutes to the returned zone gets 07:15 in Lord Howe summer time");
+
+    local.tm_hour = 6;
+    local.tm_min = 45;
+    local.tm_isdst = 0;
+    const auto standard = SystemServiceDateTime::ToConsoleTimeZone(epoch, local);
+    Require(!standard.summer && standard.minutes == 630, "without summer time the returned zone is the host offset");
+}
+
 void RequireSettings() {
     RequireSetting(nullptr, 1, "unset");
     RequireSetting("", 1, "empty");
@@ -484,6 +505,7 @@ int main() {
 #if defined(__APPLE__)
     RequireMacLocales();
 #endif
+    RequireConsoleTimeZone();
     RequireSettings();
     if (failures != 0) return 1;
     std::puts("system service date and time locale: all checks passed");
