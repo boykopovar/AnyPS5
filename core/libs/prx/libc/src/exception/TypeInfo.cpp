@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include <cstring>
 #include <stdexcept>
@@ -174,11 +175,16 @@ constinit const ClassTypeRecord SharedCountType {
 };
 }
 
+static_assert(sizeof(LibcException::ClassTypeRecord) == 2 * sizeof(void*));
+
 extern "C" {
 constinit const LibcException::SharedWeakCountRtti _ZTINSt3__119__shared_weak_countE_nid_postfix {
     &_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix.destroy,
     "NSt3__119__shared_weak_countE",
     0, 1, &SharedCountType, 0,
+};
+constinit const LibcException::ClassTypeRecord _ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix {
+    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy, "NSt3__115basic_streambufIcNS_11char_traitsIcEEEE",
 };
 FundamentalTypeRecord _ZTIv_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "v"};
 FundamentalTypeRecord _ZTIw_nid_postfix {reinterpret_cast<const void*>(&_ZTVN10__cxxabiv123__fundamental_type_infoE_nid_postfix.destroy), "w"};
@@ -286,4 +292,52 @@ LibcException::PointerTypeRecord _ZTIPKDs_nid_postfix {PointerVtable(), "PKDs", 
 LibcException::PointerTypeRecord _ZTIPKDi_nid_postfix {PointerVtable(), "PKDi", 1, AsTypeInfo(_ZTIDi_nid_postfix)};
 LibcException::PointerTypeRecord _ZTIPKDu_nid_postfix {PointerVtable(), "PKDu", 1, AsTypeInfo(_ZTIDu_nid_postfix)};
 LibcException::PointerTypeRecord _ZTIPKDh_nid_postfix {PointerVtable(), "PKDh", 1, AsTypeInfo(_ZTIDh_nid_postfix)};
+}
+
+namespace {
+
+constexpr std::int64_t PublicVirtualBase =
+    (-3 * static_cast<std::int64_t>(sizeof(void*)) * 256) | 3;
+
+}
+
+extern "C" {
+
+extern constinit const FundamentalTypeRecord _ZTINSt3__18ios_baseE_nid_postfix {
+    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy, "NSt3__18ios_baseE",
+};
+
+extern const LibcException::TypeRecord _ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix {
+    SingleVtable(), "NSt3__19basic_iosIcNS_11char_traitsIcEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__18ios_baseE_nid_postfix),
+};
+
+extern const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_istreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_istreamIcNS_11char_traitsIcEEEE", 0, 1,
+    {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
+};
+
+const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE_nid_postfix {
+    reinterpret_cast<const void* const*>(&_ZTVN10__cxxabiv121__vmi_class_type_infoE_nid_postfix) + 2,
+    "NSt3__113basic_ostreamIcNS_11char_traitsIcEEEE", 0, 1,
+    {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
+};
+
+extern const LibcException::TypeRecord libcxxStandardOutputBufferType_nid_no_patch {
+    SingleVtable(), "N6AnyPS520StandardOutputBufferE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
+constinit const GuestLocale::SimpleStreamVtable _ZTVNSt3__18ios_baseE_nid_postfix {
+    0, &_ZTINSt3__18ios_baseE_nid_postfix,
+    {_ZNSt3__18ios_baseD1Ev_nid_postfix, _ZNSt3__18ios_baseD0Ev_nid_postfix},
+};
+
+constinit const GuestLocale::SimpleStreamVtable _ZTVNSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix {
+    0, &_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix,
+    {_ZNSt3__19basic_iosIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+     _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED0Ev_nid_postfix},
+};
+
 }
