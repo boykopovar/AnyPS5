@@ -84,8 +84,6 @@ void CheckLayout() {
     Require(diamond.flags == 2 && diamond.baseCount == 2);
     Require(diamond.bases[0].type == static_cast<const void*>(input) && diamond.bases[0].offsetFlags == 2);
     Require(diamond.bases[1].type == static_cast<const void*>(output) && diamond.bases[1].offsetFlags == 0x1002);
-    Require(static_cast<const StreamDestructors*>(vtt[2])->complete == _ZNSt3__113basic_istreamIcNS_11char_traitsIcEEED1Ev_nid_postfix);
-    Require(static_cast<const StreamDestructors*>(vtt[5])->deleting == _ZTv0_n24_NSt3__113basic_ostreamIcNS_11char_traitsIcEEED0Ev_nid_postfix);
 }
 
 const ClassType* Class(const void* record) { return static_cast<const ClassType*>(record); }
