@@ -354,7 +354,7 @@ def missing_commits(commits):
     try:
         out = subprocess.run(
             ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
-            cwd=_repository_root(), input="\n".join(commits) + "\n",
+            cwd=_repository_root(), input="\n".join(commits) + "\n", env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
             capture_output=True, text=True, check=True,
         ).stdout
     except (OSError, subprocess.CalledProcessError):
