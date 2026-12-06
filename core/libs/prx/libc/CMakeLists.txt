@@ -37,6 +37,13 @@ if(BUILD_TESTING)
         set_tests_properties(windows_mappings_lock windows_mappings_lock_pthread PROPERTIES TIMEOUT 60
             ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         set_tests_properties(windows_mappings_lock_pthread PROPERTIES ENVIRONMENT "APS5_MAPPINGS_PTHREAD_LOCK=1")
+        add_test_executable(guest_arena_windows_protection_tests ${LIBS_INCLUDE_DIR}/tests/GuestArenaWindowsProtection.cpp)
+        target_include_directories(guest_arena_windows_protection_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_arena_windows_protection_tests PRIVATE libc)
+        configure_windows_unwind(guest_arena_windows_protection_tests)
+        add_test(NAME guest_arena_windows_protection COMMAND guest_arena_windows_protection_tests)
+        set_tests_properties(guest_arena_windows_protection PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77
+            ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
     add_test_executable(guest_memmove_snapshot_tests ${LIBS_INCLUDE_DIR}/tests/GuestMemmoveSnapshot.cpp)
@@ -76,6 +83,16 @@ if(BUILD_TESTING)
     target_link_libraries(guest_stream_purge_tests PRIVATE libc)
     configure_windows_unwind(guest_stream_purge_tests)
     add_test(NAME guest_stream_purge COMMAND guest_stream_purge_tests)
+    add_test_executable(guest_wctob_tests ${LIBS_INCLUDE_DIR}/tests/GuestWctob.cpp)
+    target_include_directories(guest_wctob_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_wctob_tests PRIVATE libc)
+    configure_windows_unwind(guest_wctob_tests)
+    add_test(NAME guest_wctob COMMAND guest_wctob_tests)
+    set_tests_properties(guest_wctob PROPERTIES TIMEOUT 10)
+    if(WIN32)
+        set_tests_properties(guest_wctob PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     set_tests_properties(guest_stream_purge PROPERTIES TIMEOUT 10)
     if(WIN32)
         set_tests_properties(guest_stream_purge PROPERTIES ENVIRONMENT_MODIFICATION
@@ -175,6 +192,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/RuneLocale.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/CLocaleHelpers.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/StringExtensions.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/StatFlags.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringSearch.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/GetSubOpt.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxToStringFloat.cpp
@@ -183,6 +201,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Math.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/MathGamma.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/MathExact.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/ComplexLog.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VersionedExtendedPrecision.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Bessel.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/J0f.cpp
@@ -202,15 +221,19 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosBase.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxNextPrime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWeakCount.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSharedControl.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSort.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstream.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamExtract.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxThreadState.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Time.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/TimeExtras.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/ControllingTerminal.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Strptime.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Fmtmsg.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Uuid.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Getwd.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/Valloc.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIntegerToString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicBuiltins.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/FileAndHeap.cpp
@@ -265,12 +288,14 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxCondition.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Backtrace.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/Exports.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/LibcxxLogicErrorString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/LibcxxRuntimeErrorString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSto.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Radix64.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Queue.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringErase.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxPlainMutex.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreambuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/NumericLimits.cpp
 )
 
@@ -797,7 +822,7 @@ if(BUILD_TESTING)
         set_tests_properties(guest_time_conversion PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE)
         add_test(NAME guest_time_startup_errno COMMAND guest_time_conversion_tests --startup-errno)
         set_tests_properties(guest_time_startup_errno PROPERTIES TIMEOUT 20 ENVIRONMENT
             "TZ=:${CMAKE_CURRENT_BINARY_DIR}/anyps5-missing-startup-time-zone;APS5_NO_WRITE_WATCH=1;APS5_REPORT=0")
@@ -2985,8 +3010,10 @@ if(MINGW)
     endif()
 endif()
 
-file(GLOB libcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
-list(SORT libcTestFragments)
-foreach(libcTestFragment IN LISTS libcTestFragments)
-    include(${libcTestFragment})
-endforeach()
+if(BUILD_TESTING)
+    file(GLOB libcTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
+    list(SORT libcTestFragments)
+    foreach(libcTestFragment IN LISTS libcTestFragments)
+        include(${libcTestFragment})
+    endforeach()
+endif()
