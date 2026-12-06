@@ -191,7 +191,7 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
 int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
     if (!memory || !alibrary) return FT_Err_Invalid_Argument;
     GuestMemoryRec record{};
-    if (!CopyGuestIn(&record, memory, sizeof(record))) NotImplemented_nid_no_patch("FT_New_Library");
+    if (!CopyGuestIn(&record, memory, sizeof(record))) GuestFault_nid_no_patch("FT_New_Library");
     if (!record.alloc || !record.free || !record.realloc) {
         throw std::runtime_error("FT_New_Library: a guest FT_Memory with a null alloc, free or realloc callback is not implemented");
     }
@@ -442,7 +442,9 @@ int APS5_VABI FT_Activate_Size_nid_postfix(GuestSizeRec* size) {
 }
 
 int APS5_VABI FT_Done_Size_nid_postfix(GuestSizeRec* size) {
-    FT_Size host = size ? static_cast<FT_Size>(size->internal) : nullptr;
+    GuestSizeRec guestSize{};
+    if (size && !CopyGuestIn(&guestSize, size, sizeof(guestSize))) return FT_Err_Invalid_Size_Handle;
+    FT_Size host = size ? static_cast<FT_Size>(guestSize.internal) : nullptr;
     auto* owner = host && host->face ? static_cast<GuestFace*>(host->face->generic.data) : nullptr;
     const FT_Error error = FT_Done_Size(host);
     if (error != 0) return error;
