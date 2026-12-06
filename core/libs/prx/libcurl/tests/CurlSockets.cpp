@@ -12,11 +12,13 @@
 #ifdef _WIN32
 #include <ws2tcpip.h>
 #include <afunix.h>
+#include <windows.h>
 #else
 #include <arpa/inet.h>
 #include <sys/socket.h>
 #include <unistd.h>
 #include <sys/un.h>
+#include <sys/mman.h>
 #endif
 #include <algorithm>
 #include <atomic>
@@ -32,7 +34,9 @@
 #include <mutex>
 #include <set>
 #include <source_location>
+#include <stdexcept>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -337,6 +341,65 @@ static bool IsSet(const guest_fd_set& set, int descriptor) {
     return descriptor >= 0 && descriptor < 1024 && (set.fds_bits[descriptor / 64] & (std::uint64_t{1} << (descriptor % 64))) != 0;
 }
 
+static bool FdsetFaults(CURLM* multi, guest_fd_set* read, guest_fd_set* write, int* maximum) {
+    try {
+        curl_multi_fdset_nid_postfix(multi, read, write, nullptr, maximum);
+    } catch (const std::runtime_error& error) {
+        return std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    return false;
+}
+
+static bool AnySet(const guest_fd_set& set) {
+    for (const auto word : set.fds_bits)
+        if (word) return true;
+    return false;
+}
+
+class ReadOnlyInt {
+public:
+    explicit ReadOnlyInt(int value) {
+#ifdef _WIN32
+        page = VirtualAlloc(nullptr, 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(page != nullptr);
+        *static_cast<int*>(page) = value;
+        DWORD previous = 0;
+        Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0);
+#else
+        page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED);
+        *static_cast<int*>(page) = value;
+        Require(mprotect(page, 4096, PROT_READ) == 0);
+#endif
+    }
+    ~ReadOnlyInt() {
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, 4096);
+#endif
+    }
+    ReadOnlyInt(const ReadOnlyInt&) = delete;
+    ReadOnlyInt& operator=(const ReadOnlyInt&) = delete;
+    int* Get() const { return static_cast<int*>(page); }
+
+private:
+    void* page = nullptr;
+};
+
+static void FdsetFaultsWhereCurlDoes(CURLM* multi, const guest_fd_set& read, const guest_fd_set& write) {
+    guest_fd_set readAgain{}, writeAgain{};
+    Require(FdsetFaults(multi, &readAgain, &writeAgain, nullptr));
+    Require(std::memcmp(&readAgain, &read, sizeof(read)) == 0 && std::memcmp(&writeAgain, &write, sizeof(write)) == 0);
+    int maximum = 99;
+    if (AnySet(read)) Require(FdsetFaults(multi, nullptr, &writeAgain, &maximum));
+    if (AnySet(write)) Require(FdsetFaults(multi, &readAgain, nullptr, &maximum));
+    Require(maximum == 99);
+    const ReadOnlyInt readOnly(7);
+    Require(FdsetFaults(multi, &readAgain, &writeAgain, readOnly.Get()));
+    Require(*readOnly.Get() == 7);
+}
+
 static void FdsetTransfer() {
     const auto before = Descriptors();
     Server server(false, false, true);
@@ -355,6 +418,7 @@ static void FdsetTransfer() {
         if (maximum >= 0) {
             for (int descriptor = 0; descriptor <= maximum; ++descriptor)
                 if (IsSet(read, descriptor) || IsSet(write, descriptor)) Require(Describes(descriptor));
+            FdsetFaultsWhereCurlDoes(multi, read, write);
             server.ReleaseResponse();
             KernelTimeval timeout{0, 20000};
             Require(select_nid_postfix(maximum + 1, &read, &write, &except, &timeout) >= 0);
@@ -466,6 +530,9 @@ static void ErrorsAndExtraDescriptors() {
     Require(curl_multi_socket_all_nid_postfix(multi, &running) == CURLM_OK && running == 0);
     Require(curl_multi_socket_action_nid_postfix(nullptr, -1, 0, &running) == CURLM_BAD_HANDLE);
     Require(curl_multi_fdset_nid_postfix(nullptr, nullptr, nullptr, nullptr, nullptr) == CURLM_BAD_HANDLE);
+    int emptyMaximum = 5;
+    Require(curl_multi_fdset_nid_postfix(multi, nullptr, nullptr, nullptr, &emptyMaximum) == CURLM_OK && emptyMaximum == -1);
+    Require(FdsetFaults(multi, nullptr, nullptr, nullptr));
     guest_fd_set boundSet{};
     Require(!CurlSockets::Add_nid_no_patch(&boundSet, -1));
     Require(!CurlSockets::Add_nid_no_patch(&boundSet, 1024));
