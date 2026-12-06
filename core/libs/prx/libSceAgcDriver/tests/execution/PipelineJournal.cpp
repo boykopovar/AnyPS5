@@ -180,7 +180,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
           bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
-          bool retryStageInputs = false, bool expectDeferredInputs = false) {
+          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -303,6 +303,16 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         const bool kept = RunOnPipelineJournalWriter([] {}, reserve);
         release.set_value();
         Require(kept, "a repeated draw queued a duplicate graphics recipe");
+    }
+    if (probeChangedOutput) {
+        using namespace AgcDriver::Graphics;
+        auto alternate = std::make_shared<ShaderRecompiler::RecompileResult>(*pixelResult);
+        alternate->spirv[2] ^= 1u;
+        Require(alternate->Identity() != pixelResult->Identity(), "the alternate shader has the original output identity");
+        const auto recorded = RecordGraphicsPipelineStageInput(invocation.Request(), pixelMemory, alternate, capture.get());
+        auto differentShaders = shaders;
+        differentShaders.back().program = recorded.get();
+        device.Draw(state, draw, differentShaders);
     }
 }
 
@@ -1387,12 +1397,22 @@ int main(int argc, char** argv) {
                         "the graphics recipe did not distinguish generated barycentric stages from guest stages");
                 Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
                 const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
-                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, !stageRetry, stageRetry);
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, !stageRetry, stageRetry, false, !stageRetry);
                 ExpectTexel(*device, target, 0x801f, "the graphics input fixture");
                 FlushPipelineInputs();
                 const auto contents = ReadPipelineInputs(PipelineInputsPath());
-                Require(contents.headerValid && contents.requests.size() == 2 && contents.graphics.size() == 1, "the input store did not record both stages and their graphics recipe");
+                Require(contents.headerValid && contents.requests.size() == (stageRetry ? 2u : 3u) &&
+                        contents.graphics.size() == (stageRetry ? 1u : 2u), "the input store did not record every stage output");
                 const auto& graphics = contents.graphics.front();
+                if (!stageRetry) {
+                    const auto& changedStage = contents.graphics.back().stages.back();
+                    const auto& originalStage = graphics.stages.back();
+                    Require(contents.graphics.back().id == graphics.id && changedStage.request == originalStage.request &&
+                            changedStage.output != originalStage.output, "the changed output did not retain the original input identity");
+                    Require(std::ranges::any_of(contents.requests, [&](const auto& request) {
+                        return request.id == changedStage.request && request.output == changedStage.output;
+                    }), "the changed graphics record did not keep its exact stage output");
+                }
                 {
                     std::ifstream headerFile(PipelineJournalPath(), std::ios::binary);
                     std::array<std::uint32_t, 2> journalHeader{};
