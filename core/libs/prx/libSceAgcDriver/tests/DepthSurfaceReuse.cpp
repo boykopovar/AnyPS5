@@ -111,7 +111,10 @@ VKAPI_ATTR VkResult VKAPI_CALL bindImageMemory(VkDevice, VkImage, VkDeviceMemory
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL createImageView(VkDevice, const VkImageViewCreateInfo*, const VkAllocationCallbacks*, VkImageView* view) {
+VkImage lastViewedImage = VK_NULL_HANDLE;
+
+VKAPI_ATTR VkResult VKAPI_CALL createImageView(VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* view) {
+    lastViewedImage = info->image;
     *view = newHandle<VkImageView>();
     return VK_SUCCESS;
 }
@@ -425,7 +428,15 @@ void TestCopiedHtileProvesNoClear(const Context& context) {
     clearedImages.clear();
     DepthSurfaceView(context, target);
     Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "clear words that a copy wrote into an HTILE must not fast-clear its depth surface");
+    const auto sampled = lookup(context, {target.address, FormatR32Float, extent.width, extent.height});
+    Require(sampled != nullptr && lastViewedImage == image, "the pending depth fixture needs the attachment's own sampled image");
     NoteHtileDepthClear(htile, bytes);
+    std::array<DepthResultsQuery, 2> queries{{
+        {target.address, target.address + 4u, sampled.get()},
+        {target.address + 0x1000000u, target.address + 0x1000004u, sampled.get()},
+    }};
+    DepthSurfacesPendingResultsOverlap(queries);
+    Require(queries[0].over && !queries[1].over, "a pending HTILE clear did not protect its own sampled depth range");
     AgcDriver::GuestMemory::BumpCollectEpoch();
     clearedImages.clear();
     DepthSurfaceView(context, target);
