@@ -207,6 +207,23 @@ class EnvReferenceTests(unittest.TestCase):
                           'auto d = os.getenv("APS5_PYTHON");\n', encoding="utf-8")
         self.assertEqual(set(env_reference.reads([root / "core"])), {"APS5_REAL", "APS5_PYTHON"})
 
+    def test_switch_on_reads_a_constant_and_a_literal_name(self):
+        root = self.fixture()
+        (root / "core" / "Switch.hpp").write_text(
+            'inline constexpr const char* FieldsSwitch = "APS5_SWITCH_CONSTANT";\n', encoding="utf-8")
+        source = root / "core" / "Switch.cpp"
+        source.write_text(
+            '#include "Switch.hpp"\n'
+            "auto fields = SwitchOn(FieldsSwitch);\n"
+            'auto literal = SwitchOn\n    ("APS5_SWITCH_LITERAL");\n'
+            'auto other = MySwitchOn("APS5_SWITCH_OTHER");\n'
+            'auto expression = SwitchOn("APS5_SWITCH_EXPRESSION" + offset);\n', encoding="utf-8")
+        found = env_reference.reads([root / "core"])
+        self.assertEqual({name: locations for name, locations in found.items() if name.startswith("APS5_SWITCH_")}, {
+            "APS5_SWITCH_CONSTANT": [(source.as_posix(), 2, "string", "")],
+            "APS5_SWITCH_LITERAL": [(source.as_posix(), 3, "string", "")],
+        })
+
     def fixture(self):
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
