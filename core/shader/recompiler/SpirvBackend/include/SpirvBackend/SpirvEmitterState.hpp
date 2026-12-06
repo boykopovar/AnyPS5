@@ -57,6 +57,13 @@ struct ImageSampleLayout {
     std::uint32_t gradY = NoImageComponent;
 };
 
+struct F32NanSource {
+    std::uint32_t bits = 0;
+    std::uint32_t magnitude = 0;
+    std::uint32_t nan = 0;
+    std::uint32_t defaultPayload = 0;
+};
+
 struct F32Class {
     std::uint32_t bits = 0;
     std::uint32_t nan = 0;
@@ -165,6 +172,7 @@ struct SpirvEmitterState {
         std::uint32_t guard = 0;
     };
     std::map<std::vector<std::uint32_t>, std::vector<FaultCheckEntry>> faultChecks;
+    std::unordered_map<std::uint32_t, std::unordered_set<const IrBlock*>> checkedSrtGuards;
     std::unordered_map<const IrBlock*, const IrBlock*> faultDominators;
     bool faultCheckDedup = false;
     struct BufferLengthCacheEntry {
@@ -285,6 +293,8 @@ struct SpirvEmitterState {
     std::uint32_t meshCull = 0;
     std::uint32_t entryLabel = 0;
     std::uint32_t currentLabel = 0;
+    std::uint32_t f32NanSourceLabel = 0;
+    std::unordered_map<std::uint32_t, F32NanSource> f32NanSources;
     const IrBlock* currentBlock = nullptr;
     std::uint32_t pixelValidMaskVariable = 0;
     std::vector<std::uint32_t> mergeValueVariables;

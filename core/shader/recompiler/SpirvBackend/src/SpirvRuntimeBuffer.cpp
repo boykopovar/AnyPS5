@@ -1067,6 +1067,7 @@ std::optional<CoherentPair> coherentPair(SpirvValueEmitContext& context, const I
 
 void PlanFaultCheckDominators(SpirvEmitterState& state, const IrProgram& program) {
     state.faultChecks.clear();
+    state.checkedSrtGuards.clear();
     state.faultDominators.clear();
     state.faultCheckDedup = std::getenv("APS5_NO_FAULT_CHECK_DEDUP") == nullptr;
     if (!state.faultCheckDedup) return;
