@@ -393,7 +393,9 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
                         fail("Named guest TLS descriptors require a defined TLS symbol and a zero addend");
                     if (const auto versions = tags.find(dtVersym); versions != tags.end()) {
                         const auto versionTable = translate(versions->second, (symbolIndex + 1) * 2);
-                        if (Io::ReadU16(bytes, versionTable + symbolIndex * 2) != 1) fail("Versioned guest TLS descriptors are not supported");
+                        const auto version = Io::ReadU16(bytes, versionTable + symbolIndex * 2);
+                        const bool local = (referencedSymbol.Info >> 4) == Elfpatcher::STB_LOCAL;
+                        if (version != 1 && (version != 0 || !local)) fail("Versioned guest TLS descriptors are not supported");
                     }
                 }
                 if (tls == nullptr || referencedSymbol.Value >= tls->MemorySize || addend >= tls->MemorySize - referencedSymbol.Value || target % 8 != 0)

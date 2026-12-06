@@ -94,6 +94,34 @@ def lifecycle_arrays(image):
     return [(tags[address], relative[tags[address]]) for address, _ in LIFECYCLE_ARRAYS]
 
 
+
+def local_tls_symbol(image):
+    tags = dynamic_tags(image)
+    [index] = [info >> 32 for _, info, _ in relocations(image, 23, 2)
+               if info & 0xffffffff == TLSDESC and info >> 32 != 0]
+    assert index == 1 and symbol_name(image, tags, index) == "visible_count"
+    result = bytearray(image)
+    symbol = file_offset(image, tags[6]) + index * 24
+    assert result[symbol + 4] == 0x16
+    result[symbol + 4] = 6
+    struct.pack_into("<H", result, file_offset(image, tags[DT_VERSYM]) + index * 2, 0)
+    section_table, = struct.unpack_from("<Q", image, 40)
+    section_size, section_count = struct.unpack_from("<HH", image, 58)
+    [dynsym] = [offset for offset in range(section_table, section_table + section_size * section_count, section_size)
+                if struct.unpack_from("<I", image, offset + 4)[0] == 11]
+    struct.pack_into("<I", result, dynsym + 44, index + 1)
+    hash_table = file_offset(image, tags[4])
+    bucket_count, chain_count = struct.unpack_from("<II", image, hash_table)
+    buckets = hash_table + 8
+    chain = buckets + 4 * (bucket_count + index)
+    successor, = struct.unpack_from("<I", image, chain)
+    for position in range(buckets, buckets + 4 * (bucket_count + chain_count), 4):
+        if struct.unpack_from("<I", image, position)[0] == index:
+            struct.pack_into("<I", result, position, successor)
+    struct.pack_into("<I", result, chain, 0)
+    return result
+
+
 def convert(relinker, case, module, *options):
     guest = case / "sce_module" / "counter.prx"
     guest.parent.mkdir(parents=True)
@@ -161,6 +189,15 @@ def main():
                 result, output, artifact = convert(relinker, case, versioned)
                 assert result.returncode == 0 and output.exists() and artifact.exists(), (result.stdout, result.stderr)
                 checked_run(sys.executable, __file__, "--load", artifact, "#guest")
+
+        version_script.write_text("COUNTER_1 { global: next_value; };\n")
+        checked_run(*build_module, "-Wl,--hash-style=sysv", f"-Wl,--version-script={version_script}", "-o", library)
+        local = local_tls_symbol(library.read_bytes())
+        library.write_bytes(local)
+        checked_run(sys.executable, __file__, "--load", library, "")
+        result, output, artifact = convert(relinker, work / "local-version-index", local)
+        assert result.returncode == 0 and output.exists() and artifact.exists(), (result.stdout, result.stderr)
+        checked_run(sys.executable, __file__, "--load", artifact, "#guest")
 
         for target_name in ("windows", "macos"):
             reject(relinker, work / target_name, image, "TLS descriptors in guest modules require Linux output",
