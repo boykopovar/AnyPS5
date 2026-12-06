@@ -71,6 +71,7 @@ using NKWebKit::WtfAbi::String;
 using NKWebKit::WtfAbi::StringImpl;
 using NKWebKit::WtfAbi::URL;
 using NKWebKit::WtfDumpAbi::PrintStream;
+using NKWebKit::WtfDumpAbi::RawPointer;
 
 using VprintfFunction = void (APS5_VABI*)(PrintStream*, const char*, VaList*);
 using BeginFunction = PrintStream* (APS5_VABI*)(PrintStream*);
@@ -159,6 +160,12 @@ void PrintCopiedUTF8(PrintStream* out, VprintfFunction vprintfFn, const String& 
     PrintCString(out, vprintfFn, utf8.buffer ? reinterpret_cast<const char*>(utf8.buffer + 1) : "");
 }
 
+template<typename... TArguments>
+void PrintFormatted(PrintStream* out, const char* function, const char* format, TArguments... arguments) {
+    const auto vprintfFn = ReadSlot<VprintfFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamVprintf, function);
+    StringDumpPrintf_nid_no_patch(out, vprintfFn, format, arguments...);
+}
+
 struct PrintStreamScope {
     PrintStream* out{nullptr};
     EndFunction endFn{nullptr};
@@ -195,6 +202,94 @@ void APS5_VABI _ZNK3WTF3URL4dumpERNS_11PrintStreamE(const URL* self, PrintStream
     const PrintStreamScope scope{out, endFn};
     const auto innerVprintfFn = ReadSlot<VprintfFunction>(stream, NKWebKit::WtfDumpAbi::PrintStreamVprintf, __func__);
     PrintCopiedUTF8(stream, innerVprintfFn, copied);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEPKc(PrintStream* out, const char* string) {
+    PrintFormatted(out, __func__, "%s", string);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamERKNS_7CStringE(PrintStream* out, const CString* string) {
+    if (!string) throw std::invalid_argument("null WTF::CString");
+    RequireReadableGuestBytes(string, sizeof(CString), __func__);
+    NKWebKit::WtfAbi::CStringBuffer* buffer = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&buffer, string, sizeof(buffer)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    PrintFormatted(out, __func__, "%s", buffer ? reinterpret_cast<const char*>(buffer + 1) : nullptr);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE(PrintStream* out, const String* string) {
+    if (!string) throw std::invalid_argument("null WTF::String");
+    RequireReadableGuestBytes(string, sizeof(String), __func__);
+    const StringImpl* impl = nullptr;
+    if (!GuestCopyIn_nid_no_patch(&impl, string, sizeof(impl)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    const String copied = CopyGuestString(impl, __func__);
+    const auto vprintfFn = ReadSlot<VprintfFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamVprintf, __func__);
+    PrintCopiedUTF8(out, vprintfFn, copied);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEb(PrintStream* out, bool value) {
+    const auto beginFn = ReadSlot<BeginFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamBegin, __func__);
+    const auto endFn = ReadSlot<EndFunction>(out, NKWebKit::WtfDumpAbi::PrintStreamEnd, __func__);
+    PrintStream* stream = beginFn(out);
+    const PrintStreamScope scope{out, endFn};
+    PrintFormatted(stream, __func__, "%s", value ? "true" : "false");
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEi(PrintStream* out, int value) {
+    PrintFormatted(out, __func__, "%d", value);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEj(PrintStream* out, unsigned value) {
+    PrintFormatted(out, __func__, "%u", value);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEa(PrintStream* out, signed char value) {
+    PrintFormatted(out, __func__, "%d", static_cast<int>(value));
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEh(PrintStream* out, unsigned char value) {
+    PrintFormatted(out, __func__, "%u", static_cast<unsigned>(value));
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEs(PrintStream* out, short value) {
+    PrintFormatted(out, __func__, "%d", static_cast<int>(value));
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEt(PrintStream* out, unsigned short value) {
+    PrintFormatted(out, __func__, "%u", static_cast<unsigned>(value));
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEl(PrintStream* out, std::int64_t value) {
+    PrintFormatted(out, __func__, "%ld", value);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEm(PrintStream* out, std::uint64_t value) {
+    PrintFormatted(out, __func__, "%lu", value);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEx(PrintStream* out, long long value) {
+    PrintFormatted(out, __func__, "%lld", value);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEy(PrintStream* out, unsigned long long value) {
+    PrintFormatted(out, __func__, "%llu", value);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEd(PrintStream* out, double value) {
+    PrintFormatted(out, __func__, "%lf", value);
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamEf(PrintStream* out, float value) {
+    PrintFormatted(out, __func__, "%lf", static_cast<double>(value));
+}
+
+void APS5_VABI _ZN3WTF13printInternalERNS_11PrintStreamENS_10RawPointerE(PrintStream* out, RawPointer value) {
+    PrintFormatted(out, __func__, "%p", value.value);
+}
+
+void APS5_VABI _ZN3WTF13dumpCharacterERNS_11PrintStreamEc(PrintStream* out, char value) {
+    PrintFormatted(out, __func__, "%c", static_cast<int>(value));
 }
 
 }

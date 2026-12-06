@@ -2,11 +2,14 @@
 #include "prx/libc/include/Api.hpp"
 
 #include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -37,6 +40,7 @@ struct TestStream {
     std::string* log;
     char tag;
     TestStream* target;
+    std::string* formats = nullptr;
 };
 
 void APS5_VABI Unexpected(TestStream*) {
@@ -44,7 +48,12 @@ void APS5_VABI Unexpected(TestStream*) {
 }
 
 void APS5_VABI Vprintf(TestStream* self, const char* format, VaList* arguments) {
-    Require(std::string_view(format) == "%s");
+    if (self->formats) {
+        *self->formats += format;
+        *self->formats += ';';
+    } else {
+        Require(std::string_view(format) == "%s");
+    }
     char buffer[512];
     Require(vsnprintf_nid_postfix(buffer, sizeof(buffer), format, arguments) >= 0);
     *self->log += '[';
@@ -164,6 +173,85 @@ void TestURLDump() {
     Require(DumpURL(wide) == "<A[B:http://a/\xC3\xA9]A>");
 }
 
+struct Printed {
+    std::string log;
+    std::string formats;
+
+    bool operator==(const Printed& other) const {
+        return log == other.log && formats == other.formats;
+    }
+};
+
+Printed Expect(std::string log, std::string formats) {
+    return {std::move(log), std::move(formats)};
+}
+
+template<typename TFunction>
+Printed Print(TFunction function) {
+    Streams streams;
+    std::string formats;
+    streams.outer.formats = &formats;
+    streams.inner.formats = &formats;
+    function(streams.Out());
+    return {streams.log, formats};
+}
+
+void TestPrintInternalPrimitives() {
+    using PS = NKWebKit::WtfDumpAbi::PrintStream;
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEPKc(out, "plain"); }) == Expect("[A:plain]", "%s;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEPKc(out, "100% %d"); }) == Expect("[A:100% %d]", "%s;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEb(out, true); }) == Expect("<A[B:true]A>", "%s;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEb(out, false); }) == Expect("<A[B:false]A>", "%s;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEi(out, std::numeric_limits<int>::min()); }) == Expect("[A:-2147483648]", "%d;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEj(out, std::numeric_limits<unsigned>::max()); }) == Expect("[A:4294967295]", "%u;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEa(out, static_cast<signed char>(-128)); }) == Expect("[A:-128]", "%d;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEh(out, static_cast<unsigned char>(255)); }) == Expect("[A:255]", "%u;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEs(out, static_cast<short>(-32768)); }) == Expect("[A:-32768]", "%d;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEt(out, static_cast<unsigned short>(65535)); }) == Expect("[A:65535]", "%u;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEl(out, std::numeric_limits<std::int64_t>::min()); }) == Expect("[A:-9223372036854775808]", "%ld;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEm(out, std::numeric_limits<std::uint64_t>::max()); }) == Expect("[A:18446744073709551615]", "%lu;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEx(out, -1234567890123LL); }) == Expect("[A:-1234567890123]", "%lld;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEy(out, 0x8000000000000000ULL); }) == Expect("[A:9223372036854775808]", "%llu;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEd(out, -0.25); }) == Expect("[A:-0.250000]", "%lf;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEd(out, 1e300); }).log.size() == 3 + 301 + 7 + 1);
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEf(out, 1e10f); }) == Expect("[A:10000000000.000000]", "%lf;"));
+    Require(Print([](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamEf(out, 0.1f); }) == Expect("[A:0.100000]", "%lf;"));
+    const NKWebKit::WtfDumpAbi::RawPointer pointer{reinterpret_cast<const void*>(std::uintptr_t{0x1234abcd})};
+    char pointerText[64];
+    Require(snprintf_nid_postfix(pointerText, sizeof(pointerText), "%p", pointer.value) > 0);
+    Require(Print([&](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamENS_10RawPointerE(out, pointer); }) == Expect("[A:" + std::string(pointerText) + "]", "%p;"));
+    Require(std::string(pointerText).find("1234abcd") != std::string::npos);
+    Require(Print([](PS* out) { _ZN3WTF13dumpCharacterERNS_11PrintStreamEc(out, 'x'); }) == Expect("[A:x]", "%c;"));
+    Require(Print([](PS* out) { _ZN3WTF13dumpCharacterERNS_11PrintStreamEc(out, '%'); }) == Expect("[A:%]", "%c;"));
+
+    NKWebKit::WtfAbi::CString cstring;
+    _ZN3WTF7CStringC1EPKcm(&cstring, "c%sx\0tail", 9);
+    Require(Print([&](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamERKNS_7CStringE(out, &cstring); }) == Expect("[A:c%sx]", "%s;"));
+    const NKWebKit::WtfAbi::CString nullCString;
+    char nullText[32];
+    Require(snprintf_nid_postfix(nullText, sizeof(nullText), "%s", static_cast<const char*>(nullptr)) >= 0);
+    Require(Print([&](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamERKNS_7CStringE(out, &nullCString); }) == Expect("[A:" + std::string(nullText) + "]", "%s;"));
+
+    const String latin1 = Latin1("caf\xE9");
+    const unsigned latin1Refs = latin1.impl->refCount;
+    Require(Print([&](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE(out, &latin1); }) == Expect("[A:caf\xC3\xA9]", "%s;"));
+    Require(latin1.impl->refCount == latin1Refs);
+    std::u16string lone = u"x";
+    lone.push_back(static_cast<char16_t>(0xDC00));
+    const String wide = Utf16(lone);
+    Require(Print([&](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE(out, &wide); }) == Expect("[A:x\xEF\xBF\xBD]", "%s;"));
+    const String nullString;
+    Require(Print([&](PS* out) { _ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE(out, &nullString); }) == Expect("[A:]", "%s;"));
+
+    Require(Throws([] { _ZN3WTF13printInternalERNS_11PrintStreamEi(nullptr, 1); }));
+    Streams nullStreams;
+    Require(Throws([&] { _ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE(nullStreams.Out(), nullptr); }));
+    Require(Throws([&] { _ZN3WTF13printInternalERNS_11PrintStreamERKNS_7CStringE(nullStreams.Out(), nullptr); }));
+    Require(nullStreams.log.empty());
+    Require(Throws([] { _ZN3WTF13printInternalERNS_11PrintStreamEb(nullptr, true); }));
+    Require(Throws([] { _ZN3WTF13dumpCharacterERNS_11PrintStreamEc(nullptr, 'x'); }));
+}
+
 void TestNullArguments() {
     String text = Latin1("x");
     URL url{};
@@ -276,6 +364,28 @@ void TestGuestPointers() {
         _ZNK3WTF3URL4dumpERNS_11PrintStreamE(&validUrl, reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badInnerStream));
     }, kUrlSymbol));
     Require(streams.log == "<YY>");
+
+    streams.log.clear();
+    Require(ThrowsNotImplemented([&] {
+        _ZN3WTF13printInternalERNS_11PrintStreamEi(reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badVtableStream), 7);
+    }, "_ZN3WTF13printInternalERNS_11PrintStreamEi"));
+    Require(ThrowsNotImplemented([&] {
+        _ZN3WTF13printInternalERNS_11PrintStreamERKNS_7CStringE(streams.Out(), reinterpret_cast<const NKWebKit::WtfAbi::CString*>(pages.Guard()));
+    }, "_ZN3WTF13printInternalERNS_11PrintStreamERKNS_7CStringE"));
+    Require(ThrowsNotImplemented([&] {
+        _ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE(streams.Out(), reinterpret_cast<const String*>(pages.Guard()));
+    }, "_ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE"));
+    const StringImpl* badImpl = &badDataImpl;
+    Require(ThrowsNotImplemented([&] {
+        _ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE(streams.Out(), reinterpret_cast<const String*>(&badImpl));
+    }, "_ZN3WTF13printInternalERNS_11PrintStreamERKNS_6StringE"));
+    Require(ThrowsNotImplemented([&] {
+        _ZN3WTF13printInternalERNS_11PrintStreamEb(reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(pages.Guard()), true);
+    }, "_ZN3WTF13printInternalERNS_11PrintStreamEb"));
+    Require(ThrowsNotImplemented([&] {
+        _ZN3WTF13printInternalERNS_11PrintStreamEb(reinterpret_cast<NKWebKit::WtfDumpAbi::PrintStream*>(&badInnerStream), false);
+    }, "_ZN3WTF13printInternalERNS_11PrintStreamEb"));
+    Require(streams.log == "<YY>");
 }
 
 }
@@ -283,6 +393,7 @@ void TestGuestPointers() {
 int main() {
     TestPrintInternalStringImpl();
     TestURLDump();
+    TestPrintInternalPrimitives();
     TestNullArguments();
     TestGuestPointers();
     return 0;
