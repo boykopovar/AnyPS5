@@ -10,6 +10,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -102,6 +103,17 @@ template<typename TAction> static void RequireRejected(TAction action, std::sour
     Require(rejected && errno == 71, location);
 }
 
+template<typename TAction> static void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    errno = 71;
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted && errno == 71, location);
+}
+
 static void TestGuestPointers() {
     auto* unmapped = reinterpret_cast<Asn1String*>(std::uintptr_t{0x10});
     RequireRejected([&] { ASN1_STRING_get0_data_nid_postfix(unmapped); });
@@ -184,7 +196,16 @@ static Asn1Object_nid_no_patch* NewObject(int flags) {
 }
 
 static void TestFreeGuestPointers() {
-    RequireRejected([] { ASN1_OCTET_STRING_free_nid_postfix(reinterpret_cast<Asn1String*>(std::uintptr_t{0x10})); });
+    RequireFault([] { ASN1_OCTET_STRING_free_nid_postfix(reinterpret_cast<Asn1String*>(std::uintptr_t{0x10})); });
+    auto* unmapped = reinterpret_cast<Asn1String*>(std::uintptr_t{0x10});
+    unsigned char bytes[2]{1, 2};
+    Asn1String readable{2, 4, bytes, 0};
+    Asn1String unmappedData{2, 4, reinterpret_cast<unsigned char*>(std::uintptr_t{0x10}), 0};
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(unmapped, &readable); });
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&readable, unmapped); });
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&readable, &unmappedData); });
+    RequireFault([&] { ASN1_STRING_set_nid_postfix(unmapped, "x", 1); });
+    RequireFault([&] { ASN1_INTEGER_set_nid_postfix(unmapped, 1); });
     RequireRejected([] { ASN1_OBJECT_free_nid_postfix(reinterpret_cast<Asn1Object_nid_no_patch*>(std::uintptr_t{0x10})); });
 
     Asn1String* huge = NewInteger(0, 4, 0);
