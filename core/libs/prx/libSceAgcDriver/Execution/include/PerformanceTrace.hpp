@@ -40,6 +40,34 @@ namespace AgcDriver {
 
 class VulkanDevice;
 
+enum class AllocationPool : std::size_t {
+    BufferPool,
+    ReferenceStorage,
+    StagingShadow,
+    HostImport,
+};
+
+inline constexpr std::array<std::string_view, 4> AllocationPoolNames{"buffer_pool", "reference_storage", "staging_shadow", "host_import"};
+
+static_assert(AllocationPoolNames.size() == static_cast<std::size_t>(AllocationPool::HostImport) + 1);
+
+struct AllocationCounts {
+    std::uint64_t allocations = 0;
+    std::uint64_t allocatedBytes = 0;
+    std::uint64_t frees = 0;
+    std::uint64_t freedBytes = 0;
+};
+
+using Allocations = std::array<AllocationCounts, AllocationPoolNames.size()>;
+
+inline Allocations AllocationsSince(const Allocations& now, const Allocations& before) {
+    Allocations result{};
+    for (std::size_t index = 0; index < result.size(); ++index) {
+        result[index] = {now[index].allocations - before[index].allocations, now[index].allocatedBytes - before[index].allocatedBytes, now[index].frees - before[index].frees, now[index].freedBytes - before[index].freedBytes};
+    }
+    return result;
+}
+
 class TraceWindow {
 public:
     using Clock = std::chrono::steady_clock;
@@ -344,6 +372,7 @@ struct TraceSummary {
     std::uint64_t firstPresent = 0;
     double gpuBusyMs = 0;
     std::uint64_t ownedDrawUnbound = 0;
+    std::optional<Allocations> allocations;
     std::string trace;
     std::optional<std::pair<double, double>> interval;
     std::optional<TraceHost> host;
@@ -786,6 +815,22 @@ public:
             output += ':' + std::to_string(value);
         }
         output += '}';
+        if (summary.allocations) {
+            const auto emitAllocations = [&](const char* field, const auto& format) {
+                output += ",\"";
+                output += field;
+                output += "\":{";
+                for (std::size_t index = 0; index < summary.allocations->size(); ++index) {
+                    const auto& counts = (*summary.allocations)[index];
+                    if (index != 0) output += ',';
+                    AppendString(output, AllocationPoolNames[index]);
+                    output += ":{\"allocations\":" + format(counts.allocations) + ",\"allocated_bytes\":" + format(counts.allocatedBytes) + ",\"frees\":" + format(counts.frees) + ",\"freed_bytes\":" + format(counts.freedBytes) + '}';
+                }
+                output += '}';
+            };
+            emitAllocations("device_allocations", [](std::uint64_t value) { return std::to_string(value); });
+            emitAllocations("device_allocations_per_present", [&](std::uint64_t value) { return number(static_cast<double>(value) * perPresent); });
+        }
         output += ",\"trace_dropped\":";
         output += dropped ? "true" : "false";
         if (!droppedList.empty()) {
@@ -955,6 +1000,26 @@ public:
     static void CountOwnedDraw(const char* scope, std::uint64_t amount = 1);
     static std::uint64_t OwnedDrawUnbound();
 
+    static void Allocated(AllocationPool pool, std::uint64_t bytes) noexcept {
+#ifdef _WIN32
+        if (bytes != 0 && Recording()) AddAllocation(pool, bytes, false);
+#else
+        static_cast<void>(pool);
+        static_cast<void>(bytes);
+#endif
+    }
+
+    static void Freed(AllocationPool pool, std::uint64_t bytes) noexcept {
+#ifdef _WIN32
+        if (bytes != 0 && Recording()) AddAllocation(pool, bytes, true);
+#else
+        static_cast<void>(pool);
+        static_cast<void>(bytes);
+#endif
+    }
+
+    static Allocations AllocationTotals();
+
     static void SetOverlayTotals(bool on);
     static bool OverlayTotals();
     static std::optional<std::vector<TraceThreadTotals>> ThreadTotals();
@@ -966,12 +1031,14 @@ private:
     friend void ::AgcDriverTraceCount_nid_postfix(const char* scope);
 
     static TraceThread* bindNamed();
+    static void AddAllocation(AllocationPool pool, std::uint64_t bytes, bool freed) noexcept;
 
-    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present);
-    static void FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
+    static void OpenInterval(std::chrono::steady_clock::time_point now, std::uint64_t present, const Allocations& allocations);
+    static Allocations FlushInterval(std::chrono::steady_clock::time_point now, std::uint32_t width, std::uint32_t height, const VulkanDevice* device);
 
     static std::atomic<bool> recording;
     static std::atomic<std::uint64_t> ownedDrawUnbound;
+    static std::array<std::array<std::atomic<std::uint64_t>, 4>, AllocationPoolNames.size()> allocationCounts;
     static std::atomic<bool> buffering;
     inline static std::atomic<std::uint64_t> presentCount{0};
     static thread_local TraceThread* local;

@@ -784,14 +784,24 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
             request.cfg->vblankCond.notify_all();
         };
         const auto plane = overlayPlane();
+        VideoOutTelemetry::PresentExtent scanout;
         if (req.index >= 0 && !req.unregistered) {
             const auto display = DescribeVideoOutBuffer(req.buffer, req.group);
+            scanout = {display.width, display.height};
             AgcDriverPresentBuffer_nid_postfix(target, display, plane ? &*plane : nullptr, gpuReady, &req);
         } else {
             AgcDriverPresentClear_nid_postfix(target, req.unregistered || req.index == VIDEO_OUT_BUFFER_INDEX_BLACK, plane ? &*plane : nullptr, gpuReady, &req);
         }
         timing.Mark("present");
-        OnMainThread([&] { window.UpdateTitle(); });
+        OnMainThread([&] {
+            window.UpdateTitle();
+            const auto frame = window.FrameNumber();
+            if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frame)) {
+                VideoOutTelemetry::PresentExtent output;
+                windowDrawableSize(window.Handle(), &output.width, &output.height);
+                telemetry->EmitDisplayExtents(frame, scanout, output);
+            }
+        });
         timing.Mark("window_title");
     }
     std::unique_lock lock(req.cfg->mutex);

@@ -141,12 +141,20 @@ struct Port {
     HostGainRamp hostGain;
 };
 
-static std::mutex g_mutex;
+struct PortState {
+    std::mutex mutex;
+    Port ports[PORTS_MAX];
+    std::condition_variable deviceOpened;
+};
+
+static PortState& Ports() {
+    static auto* state = new PortState();
+    return *state;
+}
+
 static std::array<std::mutex, PORTS_MAX> g_outputMutexes;
-static Port g_ports[PORTS_MAX];
 static bool g_sdlInitialized = false;
 static std::uint64_t g_portGenerations = 0;
-static std::condition_variable g_deviceOpened;
 
 static bool ensureSdlAudio() {
     if (g_sdlInitialized) {
@@ -250,8 +258,8 @@ static void replaceDeviceInBackground(std::size_t index, std::uint64_t generatio
     const SDL_AudioDeviceID device = openOutputDevice(settings, obtained);
     bool installed = false;
     {
-        std::lock_guard<std::mutex> lock(g_mutex);
-        Port& port = g_ports[index];
+        std::lock_guard<std::mutex> lock(Ports().mutex);
+        Port& port = Ports().ports[index];
         if (port.used && port.generation == generation) {
             port.opening = false;
             port.device = device;
@@ -260,7 +268,7 @@ static void replaceDeviceInBackground(std::size_t index, std::uint64_t generatio
             installed = true;
         }
     }
-    g_deviceOpened.notify_all();
+    Ports().deviceOpened.notify_all();
     if (!installed) closeHostDevice(device);
 }
 
@@ -294,7 +302,7 @@ static void reopenStoppedDevice(Port& port, std::unique_lock<std::mutex>& lock, 
         return;
     }
     port.opening = true;
-    const auto index = static_cast<std::size_t>(&port - g_ports);
+    const auto index = static_cast<std::size_t>(&port - Ports().ports);
     const std::uint64_t generation = port.generation;
     try {
         std::thread(replaceDeviceInBackground, index, generation, deviceSettings(port), stopped).detach();
@@ -307,7 +315,7 @@ static void reopenStoppedDevice(Port& port, std::unique_lock<std::mutex>& lock, 
     if (deadline == std::chrono::steady_clock::time_point{}) {
         deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(DEVICE_OPEN_WAIT_US);
     }
-    g_deviceOpened.wait_until(lock, deadline, [&] { return !port.opening || port.generation != generation; });
+    Ports().deviceOpened.wait_until(lock, deadline, [&] { return !port.opening || port.generation != generation; });
 }
 
 static constexpr std::uint32_t STD_8CH_MAP[8] = {0, 1, 2, 3, 6, 7, 4, 5};
@@ -456,7 +464,7 @@ static void outputVirtualPort(Port& port, const void* data, std::unique_lock<std
     }
     const auto pad = port.type == PORT_TYPE_VIBRATION && data != nullptr ? prepareVibration(port, data) : std::vector<float>{};
     paceVirtualPort(port, data != nullptr, lock);
-    const auto source = static_cast<int>(&port - g_ports) + 1;
+    const auto source = static_cast<int>(&port - Ports().ports) + 1;
     if (port.type == PORT_TYPE_VIBRATION && data == nullptr) PadClearLegacyAudioHaptics_nid_postfix(source);
     if (!pad.empty() && PadHapticStreamOpen_nid_postfix()) {
         PadSubmitHapticFrames_nid_postfix(pad.data() + AUDIO_OUT2_PAD_VIBRATION_LEFT, pad.data() + AUDIO_OUT2_PAD_VIBRATION_RIGHT, AUDIO_OUT2_PAD_CHANNELS, port.samplesNum, port.freq);
@@ -484,10 +492,10 @@ static bool portTypeValid(int type) {
 static Port* getPort(int handle) {
     if (handle <= 0 || handle > PORTS_MAX) return nullptr;
     const int idx = handle - 1;
-    if (!g_ports[idx].used) {
+    if (!Ports().ports[idx].used) {
         return nullptr;
     }
-    return &g_ports[idx];
+    return &Ports().ports[idx];
 }
 
 static bool g_closedMainHandles[PORTS_MAX];
@@ -497,10 +505,10 @@ static int missingPortError(int handle) {
 }
 
 static int allocatePort(int type, std::uint32_t len, std::uint32_t freq, Format format) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     for (int i = 0; i < PORTS_MAX; i++) {
-        if (!g_ports[i].used) {
-            Port& port = g_ports[i];
+        if (!Ports().ports[i].used) {
+            Port& port = Ports().ports[i];
             port.used = true;
             g_closedMainHandles[i] = false;
             port.generation = ++g_portGenerations;
@@ -600,7 +608,7 @@ int APS5_VABI sceAudioOutOpen(int userId, int type, int index, std::uint32_t len
 int APS5_VABI sceAudioOutClose(int handle) {
     if (handle <= 0 || handle > PORTS_MAX) return -2144993277;
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return -2144993277;
@@ -617,7 +625,7 @@ int APS5_VABI sceAudioOutOutput(int handle, const void* ptr) try {
     const AudioOutCall call;
     if (handle <= 0 || handle > PORTS_MAX) return -2144993277;
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::unique_lock<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return -2144993277;
@@ -651,7 +659,7 @@ int APS5_VABI sceAudioOutOutputs(AudioOutOutputParam* param, std::uint32_t num) 
     for (int index = 0; index < PORTS_MAX; ++index) {
         if (selected[index]) outputLocks[index] = std::unique_lock<std::mutex>(g_outputMutexes[index]);
     }
-    std::unique_lock<std::mutex> lock(g_mutex);
+    std::unique_lock<std::mutex> lock(Ports().mutex);
 
     for (std::uint32_t i = 0; i < num; i++) {
         if (getPort(param[i].handle) == nullptr) {
@@ -685,22 +693,29 @@ int APS5_VABI sceAudioOutSetVolume(int handle, std::uint32_t flag, int* vol) {
     if (vol == nullptr) {
         return -2144993276;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return missingPortError(handle);
     }
+    if ((flag & 0xffu) == 0) {
+        return -2144993261;
+    }
     const bool isStd = formatIsStd(port->format);
-    for (int i = 0; i < port->channels; i++, flag >>= 1u) {
-        if ((flag & 1u) == 0) {
+    for (int i = 0; port->type == PORT_TYPE_MAIN && i < port->channels; i++) {
+        const std::uint32_t srcIdx = isStd ? STD_8CH_MAP[i] : static_cast<std::uint32_t>(i);
+        if ((flag >> srcIdx & 1u) == 0) {
             continue;
         }
-        int srcIdx = i;
-        if (isStd) {
-            if (i == 4) srcIdx = 6;
-            else if (i == 5) srcIdx = 7;
-            else if (i == 6) srcIdx = 4;
-            else if (i == 7) srcIdx = 5;
+        const int value = vol[srcIdx];
+        if (value < 0 || value > 32768) {
+            return -2144993271;
+        }
+    }
+    for (int i = 0; i < port->channels; i++) {
+        const std::uint32_t srcIdx = isStd ? STD_8CH_MAP[i] : static_cast<std::uint32_t>(i);
+        if ((flag >> srcIdx & 1u) == 0) {
+            continue;
         }
         port->volume[i] = vol[srcIdx];
     }
@@ -711,7 +726,7 @@ int APS5_VABI sceAudioOutGetLastOutputTime(int handle, std::uint64_t* outputTime
     if (outputTime == nullptr) {
         return -2144993276;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return missingPortError(handle);
@@ -730,7 +745,7 @@ int APS5_VABI sceAudioOutGetPortState(int handle, AudioOutPortState* state) {
     if (state == nullptr) {
         return -2144993276;
     }
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return missingPortError(handle);
@@ -784,7 +799,7 @@ int APS5_VABI sceAudioOutSysClose(int handle) {
         throw std::runtime_error("sceAudioOutSysClose: handle " + std::to_string(handle) + " is not an open Sys port");
     }
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr || port->type != PORT_TYPE_SYS) {
         throw std::runtime_error("sceAudioOutSysClose: handle " + std::to_string(handle) + " is not an open Sys port");
@@ -831,7 +846,7 @@ int APS5_VABI sceAudioOutSetMainOutput() {
 }
 
 int APS5_VABI sceAudioOutSetMixLevelPadSpk(int handle, std::uint32_t mixLevel) {
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr) {
         return -2144993277;
@@ -851,7 +866,7 @@ int APS5_VABI sceAudioOutExClose(int handle) {
         throw std::runtime_error("sceAudioOutExClose: handle " + std::to_string(handle) + " is not an open Ex port");
     }
     std::lock_guard<std::mutex> outputLock(g_outputMutexes[handle - 1]);
-    std::lock_guard<std::mutex> lock(g_mutex);
+    std::lock_guard<std::mutex> lock(Ports().mutex);
     Port* port = getPort(handle);
     if (port == nullptr || port->type != PORT_TYPE_EX) {
         throw std::runtime_error("sceAudioOutExClose: handle " + std::to_string(handle) + " is not an open Ex port");
