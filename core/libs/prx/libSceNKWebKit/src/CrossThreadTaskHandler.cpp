@@ -61,6 +61,7 @@
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <deque>
 #include <memory>
 #include <mutex>
@@ -72,18 +73,24 @@
 
 namespace NKWebKit::WtfAbi {
 
+struct QueuedCallable {
+    VoidCallableWrapper* wrapper{nullptr};
+    void (APS5_VABI* call)(VoidCallableWrapper*){nullptr};
+    void (APS5_VABI* deletingDestructor)(VoidCallableWrapper*){nullptr};
+};
+
 struct CrossThreadTaskHandlerState {
     std::atomic<unsigned> references{2};
     std::mutex mutex;
     std::condition_variable condition;
-    std::deque<VoidCallableWrapper*> tasks;
-    std::deque<VoidCallableWrapper*> replies;
+    std::deque<QueuedCallable> tasks;
+    std::deque<QueuedCallable> replies;
     CrossThreadTaskHandler* owner = nullptr;
     bool killed = false;
     bool destroyed = false;
     bool replyScheduled = false;
     bool completionRunning = false;
-    VoidCallableWrapper* completionToDelete = nullptr;
+    QueuedCallable completionToDelete{};
 };
 
 }  // namespace NKWebKit::WtfAbi
@@ -94,6 +101,7 @@ using NKWebKit::WtfAbi::CrossThreadTaskHandler;
 using NKWebKit::WtfAbi::CrossThreadTaskHandlerState;
 using NKWebKit::WtfAbi::CrossThreadTaskHandlerVtable;
 using NKWebKit::WtfAbi::CrossThreadTaskHandlerVtableStorage;
+using NKWebKit::WtfAbi::QueuedCallable;
 using NKWebKit::WtfAbi::VoidCallableWrapper;
 using NKWebKit::WtfAbi::VoidCallableWrapperVtable;
 using NKWebKit::WtfAbi::VoidFunction;
@@ -135,8 +143,12 @@ void RequireReadableGuestBytes(const void* pointer, std::size_t size, const char
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
 
-void ValidateCallableWrapper(VoidCallableWrapper* callable, bool requireCall, const char* function) {
-    if (!callable) return;
+bool IsExecutableCallback(const void* target) {
+    return target != nullptr && GuestExecutableAddress_nid_no_patch(reinterpret_cast<std::uintptr_t>(target));
+}
+
+QueuedCallable ValidateCallableWrapper(VoidCallableWrapper* callable, bool requireCall, const char* function) {
+    if (!callable) return {};
     const VoidCallableWrapperVtable* vtablePtr = nullptr;
     if (!GuestCopyIn_nid_no_patch(&vtablePtr, callable, sizeof(vtablePtr)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
@@ -144,8 +156,11 @@ void ValidateCallableWrapper(VoidCallableWrapper* callable, bool requireCall, co
     VoidCallableWrapperVtable vtableCopy{};
     if (!GuestCopyIn_nid_no_patch(&vtableCopy, vtablePtr, sizeof(vtableCopy)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    if (!vtableCopy.deletingDestructor || (requireCall && !vtableCopy.call))
+    if (!IsExecutableCallback(reinterpret_cast<const void*>(vtableCopy.deletingDestructor))
+        || (requireCall && !IsExecutableCallback(reinterpret_cast<const void*>(vtableCopy.call)))) {
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+    }
+    return QueuedCallable{callable, vtableCopy.call, vtableCopy.deletingDestructor};
 }
 
 void Release(CrossThreadTaskHandlerState* state) {
@@ -180,14 +195,14 @@ StateRef AcquireLiveState(CrossThreadTaskHandler* self, const char* function) {
     return StateRef(state);
 }
 
-void Delete(VoidCallableWrapper* callable) {
-    if (callable) callable->vtable->deletingDestructor(callable);
+void Delete(const QueuedCallable& callable) {
+    if (callable.wrapper && callable.deletingDestructor) callable.deletingDestructor(callable.wrapper);
 }
 
 void* APS5_VABI RunTasks(void* argument) {
     auto* state = static_cast<CrossThreadTaskHandlerState*>(argument);
     for (;;) {
-        VoidCallableWrapper* task = nullptr;
+        QueuedCallable task{};
         {
             std::unique_lock lock(state->mutex);
             state->condition.wait(lock, [state] { return state->killed || !state->tasks.empty(); });
@@ -195,8 +210,8 @@ void* APS5_VABI RunTasks(void* argument) {
             task = state->tasks.front();
             state->tasks.pop_front();
         }
-        if (!task) break;
-        task->vtable->call(task);
+        if (!task.wrapper) break;
+        task.call(task.wrapper);
         Delete(task);
     }
     VoidCallableWrapper* completionCallback = nullptr;
@@ -218,14 +233,14 @@ void* APS5_VABI RunTasks(void* argument) {
         if (GuestCopyIn_nid_no_patch(&callbackVtablePtr, completionCallback, sizeof(callbackVtablePtr))
             && callbackVtablePtr
             && GuestCopyIn_nid_no_patch(&callbackVtable, callbackVtablePtr, sizeof(callbackVtable))
-            && callbackVtable.call) {
+            && IsExecutableCallback(reinterpret_cast<const void*>(callbackVtable.call))) {
             callbackVtable.call(completionCallback);
         }
-        VoidCallableWrapper* deferred = nullptr;
+        QueuedCallable deferred{};
         {
             std::lock_guard lock(state->mutex);
             state->completionRunning = false;
-            deferred = std::exchange(state->completionToDelete, nullptr);
+            deferred = std::exchange(state->completionToDelete, QueuedCallable{});
         }
         Delete(deferred);
     }
@@ -255,14 +270,14 @@ void APS5_VABI HandleReplies(VoidCallableWrapper* self) {
         state->replyScheduled = false;
     }
     for (;;) {
-        VoidCallableWrapper* reply = nullptr;
+        QueuedCallable reply{};
         {
             std::lock_guard lock(state->mutex);
             if (state->replies.empty()) return;
             reply = state->replies.front();
             state->replies.pop_front();
         }
-        reply->vtable->call(reply);
+        reply.call(reply.wrapper);
         Delete(reply);
     }
 }
@@ -346,7 +361,7 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
             sizeof(completionCallback))) {
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     }
-    ValidateCallableWrapper(completionCallback, false, function);
+    QueuedCallable completionCallable = ValidateCallableWrapper(completionCallback, false, function);
 
     CrossThreadTaskHandlerState* pinnedState = nullptr;
     {
@@ -381,8 +396,8 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
         std::lock_guard liveLock(LiveStatesLock());
         LiveStates().erase(state);
     }
-    std::deque<VoidCallableWrapper*> tasks;
-    std::deque<VoidCallableWrapper*> replies;
+    std::deque<QueuedCallable> tasks;
+    std::deque<QueuedCallable> replies;
     {
         std::lock_guard lock(state->mutex);
         state->killed = true;
@@ -390,12 +405,12 @@ void Destroy(CrossThreadTaskHandler* self, const char* function) {
         tasks.swap(state->tasks);
         replies.swap(state->replies);
         state->owner = nullptr;
-        if (state->completionRunning) state->completionToDelete = std::exchange(completionCallback, nullptr);
+        if (state->completionRunning) state->completionToDelete = std::exchange(completionCallable, QueuedCallable{});
     }
     state->condition.notify_all();
-    Delete(completionCallback);
-    for (VoidCallableWrapper* reply : replies) Delete(reply);
-    for (VoidCallableWrapper* task : tasks) Delete(task);
+    Delete(completionCallable);
+    for (const QueuedCallable& reply : replies) Delete(reply);
+    for (const QueuedCallable& task : tasks) Delete(task);
     Release(state);
     if (!stateCleared) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
 }
@@ -410,12 +425,12 @@ void PostTaskImpl(CrossThreadTaskHandler* self, VoidFunction* task, const char* 
     VoidCallableWrapper* callable = nullptr;
     if (!GuestCopyIn_nid_no_patch(&callable, task, sizeof(callable)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    ValidateCallableWrapper(callable, true, function);
+    const QueuedCallable validated = ValidateCallableWrapper(callable, true, function);
     {
         std::lock_guard lock(state.ptr->mutex);
         if (state.ptr->destroyed)
             throw std::invalid_argument("destroyed WTF::CrossThreadTaskHandler");
-        state.ptr->tasks.push_back(callable);
+        state.ptr->tasks.push_back(validated);
         VoidCallableWrapper* cleared = nullptr;
         if (!GuestCopyOut_nid_no_patch(task, &cleared, sizeof(cleared))) {
             state.ptr->tasks.pop_back();
@@ -436,7 +451,7 @@ void PostTaskReplyImpl(CrossThreadTaskHandler* self, VoidFunction* task, const c
     if (!GuestCopyIn_nid_no_patch(&callable, task, sizeof(callable)))
         NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
     if (!callable) throw std::invalid_argument("null WTF::Function for WTF::CrossThreadTaskHandler::postTaskReply");
-    ValidateCallableWrapper(callable, true, function);
+    const QueuedCallable validated = ValidateCallableWrapper(callable, true, function);
     std::unique_ptr<ReplyJob> job;
     {
         std::lock_guard lock(state.ptr->mutex);
@@ -444,7 +459,7 @@ void PostTaskReplyImpl(CrossThreadTaskHandler* self, VoidFunction* task, const c
             throw std::invalid_argument("destroyed WTF::CrossThreadTaskHandler");
         const bool needSchedule = !state.ptr->replyScheduled;
         if (needSchedule) job = std::make_unique<ReplyJob>(ReplyJob{{&replyJobVtable}, state.ptr});
-        state.ptr->replies.push_back(callable);
+        state.ptr->replies.push_back(validated);
         VoidCallableWrapper* cleared = nullptr;
         if (!GuestCopyOut_nid_no_patch(task, &cleared, sizeof(cleared))) {
             state.ptr->replies.pop_back();
@@ -465,7 +480,7 @@ void PostTaskReplyImpl(CrossThreadTaskHandler* self, VoidFunction* task, const c
         }
         std::lock_guard lock(state.ptr->mutex);
         state.ptr->replyScheduled = false;
-        if (!state.ptr->replies.empty() && state.ptr->replies.back() == callable) {
+        if (!state.ptr->replies.empty() && state.ptr->replies.back().wrapper == callable) {
             state.ptr->replies.pop_back();
             static_cast<void>(GuestCopyOut_nid_no_patch(task, &callable, sizeof(callable)));
         }

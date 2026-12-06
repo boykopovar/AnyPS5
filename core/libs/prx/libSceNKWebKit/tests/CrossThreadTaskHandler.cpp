@@ -548,10 +548,47 @@ static void TestGuestPointers() {
     Require(ThrowsNotImplemented([&] { postTaskReply(handler.get(), &badVtableTask); }, "_ZN3WTF22CrossThreadTaskHandler13postTaskReplyEONS_15CrossThreadTaskE"));
     Require(badVtableTask.callableWrapper == &badVtableWrapper);
 
+    using CallbackFn = void (APS5_VABI*)(VoidCallableWrapper*);
+    const VoidCallableWrapperVtable nonExecCallVtable{
+        CallableCompleteDestructor,
+        CallableDeletingDestructor,
+        reinterpret_cast<CallbackFn>(pages.ReadOnly()),
+    };
+    VoidCallableWrapper nonExecCallWrapper{&nonExecCallVtable};
+    VoidFunction nonExecCallTask{&nonExecCallWrapper};
+    Require(ThrowsNotImplemented([&] { postTask(handler.get(), &nonExecCallTask); }, "_ZN3WTF22CrossThreadTaskHandler8postTaskEONS_15CrossThreadTaskE"));
+    Require(nonExecCallTask.callableWrapper == &nonExecCallWrapper);
+    Require(ThrowsNotImplemented([&] { postTaskReply(handler.get(), &nonExecCallTask); }, "_ZN3WTF22CrossThreadTaskHandler13postTaskReplyEONS_15CrossThreadTaskE"));
+    Require(nonExecCallTask.callableWrapper == &nonExecCallWrapper);
+
+    const VoidCallableWrapperVtable nonExecDeleteVtable{
+        CallableCompleteDestructor,
+        reinterpret_cast<CallbackFn>(pages.ReadOnly()),
+        CallableCall,
+    };
+    VoidCallableWrapper nonExecDeleteWrapper{&nonExecDeleteVtable};
+    VoidFunction nonExecDeleteTask{&nonExecDeleteWrapper};
+    Require(ThrowsNotImplemented([&] { postTask(handler.get(), &nonExecDeleteTask); }, "_ZN3WTF22CrossThreadTaskHandler8postTaskEONS_15CrossThreadTaskE"));
+    Require(nonExecDeleteTask.callableWrapper == &nonExecDeleteWrapper);
+    Require(ThrowsNotImplemented([&] { postTaskReply(handler.get(), &nonExecDeleteTask); }, "_ZN3WTF22CrossThreadTaskHandler13postTaskReplyEONS_15CrossThreadTaskE"));
+    Require(nonExecDeleteTask.callableWrapper == &nonExecDeleteWrapper);
+
     handler.get()->completionCallback = reinterpret_cast<VoidCallableWrapper*>(pages.Guard());
     Require(ThrowsNotImplemented([&] { destroy(handler.get()); }, "_ZN3WTF22CrossThreadTaskHandlerD1Ev"));
     Require(handler.get()->state != nullptr);
+    handler.get()->completionCallback = &nonExecDeleteWrapper;
+    Require(ThrowsNotImplemented([&] { destroy(handler.get()); }, "_ZN3WTF22CrossThreadTaskHandlerD1Ev"));
+    Require(handler.get()->state != nullptr);
     handler.get()->completionCallback = nullptr;
+
+    {
+        Handler badCompletionHandler;
+        badCompletionHandler.Sync();
+        badCompletionHandler.get()->completionCallback = &nonExecCallWrapper;
+        killHandler(badCompletionHandler.get());
+        Settle();
+        badCompletionHandler.get()->completionCallback = nullptr;
+    }
 
     CrossThreadTaskHandler mismatchedOwner{};
     mismatchedOwner.state = handler.get()->state;
