@@ -137,9 +137,17 @@ NativeModules ReadModules(const std::filesystem::path& inputPath, const std::fil
             if (!header->Self) continue;
             const auto backup = entry.path().parent_path() / (filename + ".esbak");
             std::optional<CandidateHeader> backupHeader;
-            if (!excludedModules.contains(filename + ".esbak")) {
-                std::error_code backupError;
-                if (std::filesystem::is_regular_file(backup, backupError)) backupHeader = TryReadCandidateHeader(backup);
+            std::error_code backupError;
+            if (std::filesystem::is_regular_file(backup, backupError)) {
+                auto backupName = backup.filename();
+                for (const auto& sibling : std::filesystem::directory_iterator(directory)) {
+                    std::error_code siblingError;
+                    if (sibling.is_regular_file(siblingError) && !siblingError && Io::SameFile(sibling.path(), backup)) {
+                        backupName = sibling.path().filename();
+                        break;
+                    }
+                }
+                if (!excludedModules.contains(Io::Utf8Path(backupName))) backupHeader = TryReadCandidateHeader(backup);
             }
             if (backupHeader && backupHeader->Elf && !Io::SameFile(backup, inputPath)) {
                 paths.push_back(entry.path());

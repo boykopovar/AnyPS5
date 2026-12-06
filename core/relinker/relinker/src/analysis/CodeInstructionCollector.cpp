@@ -860,13 +860,14 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             }
         }
     } while (roots.size() != previousRoots);
-    for (const auto& [skipBegin, skipEnd] : skipped)
-        for (const auto address : instructionList)
-            if (skipBegin <= address && address < skipEnd && tlsAccessCrosses(address, skipEnd))
-                throw Domain::RelinkerException("Code analysis: instruction crosses function boundary", address);
-    report(8500);
     std::sort(instructionList.begin(), instructionList.end());
     instructionList.erase(std::unique(instructionList.begin(), instructionList.end()), instructionList.end());
+    for (const auto& [skipBegin, skipEnd] : skipped) {
+        for (auto at = std::lower_bound(instructionList.begin(), instructionList.end(), skipBegin); at != instructionList.end() && *at < skipEnd; ++at)
+            if (tlsAccessCrosses(*at, skipEnd))
+                throw Domain::RelinkerException("Code analysis: instruction crosses function boundary", *at);
+    }
+    report(8500);
     const auto& instructions = instructionList;
     std::uint64_t checked = 0;
     std::uint64_t previousEnd = 0;

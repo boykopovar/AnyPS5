@@ -108,6 +108,8 @@ int main() {
         require(caseRead.Modules.size() == 1, "a case-insensitive .esbak was loaded twice");
         require(caseRead.Modules.front().Path.filename() == "plugin.prx", "a case-insensitive .esbak changed the SELF name");
         require(caseRead.Modules.front().Bytes == elf, "a case-insensitive .esbak did not supply the bytes");
+        const auto excludedRead = Cli::ReadModules(input, caseRoot, {"Plugin.prx.esbak"}, {});
+        require(excludedRead.Modules.empty(), "an excluded case-insensitive .esbak still supplied its SELF");
 #endif
 
         std::filesystem::remove_all(directory);

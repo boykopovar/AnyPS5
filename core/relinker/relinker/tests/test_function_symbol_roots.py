@@ -392,7 +392,8 @@ def main():
         work = Path(directory)
         if group == "executable":
             executable_cases(relinker, work, baseline)
-            crossing_cases(relinker, work)
+            if not baseline:
+                crossing_cases(relinker, work)
         elif group == "module":
             module_cases(relinker, work, baseline)
             if not baseline:
