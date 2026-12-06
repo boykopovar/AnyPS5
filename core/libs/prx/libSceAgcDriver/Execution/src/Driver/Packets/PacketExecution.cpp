@@ -38,9 +38,16 @@ struct RingOrder {
 
 thread_local RingOrder ringOrder;
 
+bool statePacketOpcode(std::uint32_t opcode) {
+    switch (opcode) {
+        case 0x13: case 0x26: case 0x2a: case 0x2f: case 0x69: case 0x76: case 0x79: return true;
+        default: return false;
+    }
+}
+
 void noteRingPacket(std::uint32_t queueId, std::uint64_t serial, std::uint32_t opcode, std::uint32_t header) {
     if (ringOrder.queue != queueId || ringOrder.serial != serial) ringOrder = {queueId, serial, false};
-    if (opcode == 0x15 || opcode == 0x16 || opcode == 0x76) return;
+    if (opcode == 0x15 || opcode == 0x16 || opcode == 0x76 || (queueId == 0 && statePacketOpcode(opcode))) return;
     if (opcode == 0x10) {
         const auto sub = (header >> 2u) & 0x3fu;
         if ((header & 0xfcu) == 0 || sub == 0x0b || sub == 0x0c) return;
@@ -107,13 +114,6 @@ bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t head
             const auto operation = (header >> 2u) & 0x3fu;
             return operation == 0 || operation == 0x09 || operation == 0x0b || operation == 0x0c || operation == 0x1a;
         }
-        default: return false;
-    }
-}
-
-bool statePacketOpcode(std::uint32_t opcode) {
-    switch (opcode) {
-        case 0x13: case 0x26: case 0x2a: case 0x2f: case 0x69: case 0x76: case 0x79: return true;
         default: return false;
     }
 }
@@ -378,7 +378,7 @@ void Driver::execute(Submission& submission) {
         }
         if (APS5_ENABLE_TIMING_LOG && submission.queue == 0 && pendingFrameTiming == nullptr) includeTimingSubmission(submission, false);
         PerformanceContext timingContext(submission.queue == 0 ? pendingFrameTiming.get() : FrameTiming::Async());
-        if (submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled()) noteRingPacket(submission.queue, submission.serial, opcode, header);
+        if (Graphics::Recorder::DispatchOverlapEnabled()) noteRingPacket(submission.queue, submission.serial, opcode, header);
         PerformanceTimer timing("Driver.Packet");
         if (!predicated) noteLabelIssue(packet, submission.queue);
         if (pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && (enqueueLabelPacket(packet, opcode, submission.queue, releaseInterrupt(packet, opcode, false)) || enqueueDmaPacket(packet, opcode, submission.queue, queue) || enqueueConstantRamDump(packet, opcode, submission.queue, queue) || enqueueSampleDumpPacket(packet, opcode, submission.queue, queue.sampleDumpBlocks))) {
@@ -558,7 +558,7 @@ void Driver::execute(Submission& submission) {
                 gateOpened() = false;
                 if (!pipelineDispatch() || submission.queue != 0) timed(&WorkerProfile::dispatchMs, [&] { resolveGroupAhead(submission, queue, cursor); });
             }
-            const bool ringOverlap = submission.queue != 0 && Graphics::Recorder::DispatchOverlapEnabled();
+            const bool ringOverlap = Graphics::Recorder::DispatchOverlapEnabled();
             if (ringOverlap) Graphics::Recorder::SetDispatchOrder(submission.queue + 1u, ringOrder.afterDispatch);
             struct ClearOrder {
                 bool active;
@@ -566,9 +566,12 @@ void Driver::execute(Submission& submission) {
                     if (active) Graphics::Recorder::SetDispatchOrder(0, false);
                 }
             } clearOrder{ringOverlap};
-            if (ringOverlap) ringOrder.afterDispatch = true;
             if (opcode == 0x15) timed(&WorkerProfile::dispatchMs, [&] { dispatch(queue, packet, submission); });
             else timed(&WorkerProfile::dispatchMs, [&] { dispatchIndirect(queue, packet, submission); });
+            if (ringOverlap) {
+                bool leftoverUnordered = false;
+                if (Graphics::Recorder::TakeDispatchOrder(leftoverUnordered) == 0) ringOrder.afterDispatch = true;
+            }
             Pm4::NoteDispatchRegisters(packet, queue);
             Graphics::Recorder::CountRecordedWork();
             finishDispatchPacket(opcode == 0x16);
