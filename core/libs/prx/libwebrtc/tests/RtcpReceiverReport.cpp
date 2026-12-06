@@ -3,12 +3,23 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <source_location>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -197,6 +208,178 @@ void TestNullArgumentsThrow() {
     RequireInvalidArgument([] { _ZN6webrtc4rtcp14ReceiverReportC1Ev_nid_postfix(nullptr); });
 }
 
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 4);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+    unsigned char* AfterGuard() const { return base + pageSize * 3; }
+};
+
+void TestGuardedPointers() {
+    GuardedPages pages;
+    WebRtcRtcpReceiverReport validReport;
+    _ZN6webrtc4rtcp14ReceiverReportC1Ev_nid_postfix(&validReport);
+    const auto destroyFn = Slot<DestructorFunction>(validReport, 0);
+    const auto deleteFn = Slot<DestructorFunction>(validReport, 1);
+    const auto blockLengthFn = Slot<BlockLengthFunction>(validReport, 2);
+    const auto createFn = Slot<CreateFunction>(validReport, 3);
+
+    errno = EAGAIN;
+    const int freesBefore = frees;
+    auto* guardReport = reinterpret_cast<WebRtcRtcpReceiverReport*>(pages.Guard());
+    auto* roReport = reinterpret_cast<WebRtcRtcpReceiverReport*>(pages.ReadOnly());
+    auto* straddlingReport = reinterpret_cast<WebRtcRtcpReceiverReport*>(pages.Guard() - sizeof(void*));
+    for (WebRtcRtcpReceiverReport* invalid : {guardReport, roReport, straddlingReport}) {
+        RequireInvalidArgument([&] { _ZN6webrtc4rtcp14ReceiverReportC1Ev_nid_postfix(invalid); });
+        RequireInvalidArgument([&] { destroyFn(invalid); });
+        RequireInvalidArgument([&] { deleteFn(invalid); });
+    }
+    RequireInvalidArgument([&] { blockLengthFn(nullptr); });
+    RequireInvalidArgument([&] { blockLengthFn(guardReport); });
+    RequireInvalidArgument([&] { blockLengthFn(straddlingReport); });
+
+    std::array<std::uint8_t, 64> packet{};
+    std::size_t index = 0;
+    RequireInvalidArgument([&] { createFn(nullptr, packet.data(), &index, packet.size(), nullptr, nullptr); });
+    RequireInvalidArgument([&] { createFn(guardReport, packet.data(), &index, packet.size(), nullptr, nullptr); });
+    RequireInvalidArgument([&] { createFn(&validReport, pages.Guard(), &index, 64, nullptr, nullptr); });
+    RequireInvalidArgument([&] { createFn(&validReport, pages.ReadOnly(), &index, 64, nullptr, nullptr); });
+    RequireInvalidArgument([&] { createFn(&validReport, packet.data(), reinterpret_cast<std::size_t*>(pages.Guard()), packet.size(), nullptr, nullptr); });
+    RequireInvalidArgument([&] { createFn(&validReport, packet.data(), reinterpret_cast<std::size_t*>(pages.ReadOnly()), packet.size(), nullptr, nullptr); });
+
+    index = 6;
+    RequireInvalidArgument([&] {
+        createFn(&validReport, packet.data(), &index, 12, nullptr, reinterpret_cast<PacketReady>(pages.ReadOnly()));
+    });
+    Require(index == 6);
+
+    WebRtcRtcpReceiverReport badVtable = validReport;
+    badVtable.vtable = pages.Guard();
+    index = 0;
+    RequireInvalidArgument([&] { createFn(&badVtable, packet.data(), &index, packet.size(), nullptr, nullptr); });
+
+    void* const nonExecVtable[] = {nullptr, nullptr, pages.ReadOnly(), nullptr};
+    WebRtcRtcpReceiverReport nonExecReport = validReport;
+    nonExecReport.vtable = nonExecVtable;
+    RequireInvalidArgument([&] { createFn(&nonExecReport, packet.data(), &index, packet.size(), nullptr, nullptr); });
+
+    WebRtcRtcpReceiverReport badBlocks = validReport;
+    badBlocks.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(pages.Guard());
+    badBlocks.reportBlocksEnd = badBlocks.reportBlocksBegin + 1;
+    badBlocks.reportBlocksCapacity = badBlocks.reportBlocksEnd;
+    RequireInvalidArgument([&] { createFn(&badBlocks, packet.data(), &index, packet.size(), nullptr, nullptr); });
+
+    WebRtcRtcpReceiverReport badBigStorage = validReport;
+    badBigStorage.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(pages.AfterGuard());
+    badBigStorage.reportBlocksEnd = badBigStorage.reportBlocksBegin;
+    badBigStorage.reportBlocksCapacity = badBigStorage.reportBlocksBegin + 147;
+    RequireInvalidArgument([&] { destroyFn(&badBigStorage); });
+
+    std::vector<unsigned char> forgedBig(147 * sizeof(WebRtcRtcpReportBlock) + 0x80, 0);
+    const auto alignedForged = (reinterpret_cast<std::uintptr_t>(forgedBig.data()) + 0x3f) & ~std::uintptr_t{0x1f};
+    reinterpret_cast<void**>(alignedForged)[-1] = reinterpret_cast<void*>(std::uintptr_t{0x10});
+    WebRtcRtcpReceiverReport badBackPointer = validReport;
+    badBackPointer.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(alignedForged);
+    badBackPointer.reportBlocksEnd = badBackPointer.reportBlocksBegin;
+    badBackPointer.reportBlocksCapacity = badBackPointer.reportBlocksBegin + 147;
+    RequireInvalidArgument([&] { destroyFn(&badBackPointer); });
+    Require(badBackPointer.reportBlocksBegin == reinterpret_cast<WebRtcRtcpReportBlock*>(alignedForged));
+
+    reinterpret_cast<void**>(alignedForged)[-1] = forgedBig.data();
+    if (((reinterpret_cast<std::uintptr_t>(forgedBig.data()) + 0x27) & ~std::uintptr_t{0x1f}) == alignedForged) {
+        reinterpret_cast<void**>(alignedForged)[-1] = reinterpret_cast<void*>(alignedForged - 0x28);
+    }
+    RequireInvalidArgument([&] { destroyFn(&badBackPointer); });
+
+    WebRtcRtcpReceiverReport unalignedBig = validReport;
+    unalignedBig.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(alignedForged + 8);
+    unalignedBig.reportBlocksEnd = unalignedBig.reportBlocksBegin;
+    unalignedBig.reportBlocksCapacity = unalignedBig.reportBlocksBegin + 147;
+    RequireInvalidArgument([&] { destroyFn(&unalignedBig); });
+
+    WebRtcRtcpReceiverReport roSmallStorage = validReport;
+    roSmallStorage.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(pages.ReadOnly());
+    roSmallStorage.reportBlocksEnd = roSmallStorage.reportBlocksBegin + 1;
+    roSmallStorage.reportBlocksCapacity = roSmallStorage.reportBlocksBegin + 1;
+    RequireInvalidArgument([&] { destroyFn(&roSmallStorage); });
+
+    WebRtcRtcpReceiverReport guardSmallStorage = validReport;
+    guardSmallStorage.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(pages.Guard());
+    guardSmallStorage.reportBlocksEnd = guardSmallStorage.reportBlocksBegin + 1;
+    guardSmallStorage.reportBlocksCapacity = guardSmallStorage.reportBlocksBegin + 1;
+    RequireInvalidArgument([&] { destroyFn(&guardSmallStorage); });
+
+    std::array<WebRtcRtcpReportBlock, 2> stackBlocks{};
+    WebRtcRtcpReceiverReport stackSmallStorage = validReport;
+    stackSmallStorage.reportBlocksBegin = stackBlocks.data();
+    stackSmallStorage.reportBlocksEnd = stackBlocks.data() + 1;
+    stackSmallStorage.reportBlocksCapacity = stackBlocks.data() + stackBlocks.size();
+    RequireInvalidArgument([&] { destroyFn(&stackSmallStorage); });
+    Require(stackSmallStorage.reportBlocksBegin == stackBlocks.data());
+
+    std::vector<unsigned char> unownedBig(147 * sizeof(WebRtcRtcpReportBlock) + 0x27, 0);
+    const auto alignedUnowned = (reinterpret_cast<std::uintptr_t>(unownedBig.data()) + 0x27) & ~std::uintptr_t{0x1f};
+    reinterpret_cast<void**>(alignedUnowned)[-1] = unownedBig.data();
+    WebRtcRtcpReceiverReport unownedBigReport = validReport;
+    unownedBigReport.reportBlocksBegin = reinterpret_cast<WebRtcRtcpReportBlock*>(alignedUnowned);
+    unownedBigReport.reportBlocksEnd = unownedBigReport.reportBlocksBegin;
+    unownedBigReport.reportBlocksCapacity = unownedBigReport.reportBlocksBegin + 147;
+    RequireInvalidArgument([&] { destroyFn(&unownedBigReport); });
+    Require(unownedBigReport.reportBlocksBegin == reinterpret_cast<WebRtcRtcpReportBlock*>(alignedUnowned));
+
+    auto* undersizedSmall = static_cast<WebRtcRtcpReportBlock*>(malloc_nid_postfix(sizeof(WebRtcRtcpReportBlock)));
+    Require(undersizedSmall != nullptr);
+    WebRtcRtcpReceiverReport undersizedSmallReport = validReport;
+    undersizedSmallReport.reportBlocksBegin = undersizedSmall;
+    undersizedSmallReport.reportBlocksEnd = undersizedSmall;
+    undersizedSmallReport.reportBlocksCapacity = undersizedSmall + 4;
+    RequireInvalidArgument([&] { destroyFn(&undersizedSmallReport); });
+    Require(undersizedSmallReport.reportBlocksBegin == undersizedSmall);
+
+    WebRtcRtcpReceiverReport stackDeleteReport = validReport;
+    SetBlocks(stackDeleteReport, {Block(1, 0)}, 1);
+    WebRtcRtcpReportBlock* ownedBlocks = stackDeleteReport.reportBlocksBegin;
+    RequireInvalidArgument([&] { deleteFn(&stackDeleteReport); });
+    Require(stackDeleteReport.reportBlocksBegin == ownedBlocks);
+
+    Require(frees == freesBefore && errno == EAGAIN);
+    free_nid_postfix(undersizedSmall);
+    Destroy(stackDeleteReport);
+    Destroy(validReport);
+}
+
 }
 
 int main() {
@@ -214,5 +397,6 @@ int main() {
     TestStorageOf4096BytesKeepsTheRawPointer();
     TestDeletingDestructorFreesTheObject();
     TestNullArgumentsThrow();
+    TestGuardedPointers();
     return 0;
 }
