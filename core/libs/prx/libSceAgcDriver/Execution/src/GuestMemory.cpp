@@ -3071,7 +3071,12 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
     tracker.initialize();
     if (!tracker.watched || first < tracker.base || stop - tracker.base > tracker.size || tracker.coverage.Covers(first, span)) return false;
     if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(blockFirst, blockBytes) || !GuestArena::GuestArenaCompareWhenUnshared_nid_no_patch(blockFirst, blockBytes)) return false;
-    if (!walkWrites(tracker, first, stop, StampKind::Cpu, false, nullptr, true) || !tracker.coverage.Restore(first, span)) return false;
+    try {
+        if (!walkWrites(tracker, first, stop, StampKind::Cpu, false, nullptr, true)) return false;
+    } catch (const std::system_error&) {
+        return false;
+    }
+    if (!tracker.coverage.Restore(first, span)) return false;
     if (GuestArena::GuestArenaSharedViewsOverlap_nid_no_patch(blockFirst, blockBytes)) {
         unwatchLocked(tracker, first, span);
         return false;
