@@ -1,0 +1,7 @@
+if(BUILD_TESTING AND APPLE)
+    add_test_executable(guest_vnode_notes_tests ${LIBS_INCLUDE_DIR}/tests/GuestVnodeNotes.cpp)
+    target_include_directories(guest_vnode_notes_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_vnode_notes_tests PRIVATE libkernel libc)
+    add_test(NAME guest_vnode_notes COMMAND guest_vnode_notes_tests)
+    set_tests_properties(guest_vnode_notes PROPERTIES TIMEOUT 20)
+endif()
