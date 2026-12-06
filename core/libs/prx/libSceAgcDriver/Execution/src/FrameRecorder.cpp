@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -357,6 +358,15 @@ void FrameRecorder::RewindTailFlips(std::uint64_t flips) {
     }
 }
 
+void FrameRecorder::RewindReleased(std::uint32_t queue) {
+    std::unique_lock lock(mutex, std::try_to_lock);
+    if (!lock.owns_lock()) {
+        releasesLeftToNextCall.fetch_add(1, std::memory_order_relaxed);
+        return;
+    }
+    if (state == State::Recording) emitDelta(queue);
+}
+
 bool FrameRecorder::triggered() {
     if (!trigger.empty()) {
         std::error_code error;
@@ -369,7 +379,7 @@ bool FrameRecorder::triggered() {
     return boundaries >= std::max<std::uint64_t>(atBoundary, 1);
 }
 
-void FrameRecorder::emitDelta() {
+void FrameRecorder::emitDelta(std::optional<std::uint32_t> releasing) {
     std::vector<Span> spans;
     std::vector<std::size_t> owners;
     for (std::size_t index = 0; index < ranges.size(); ++index) {
@@ -378,8 +388,8 @@ void FrameRecorder::emitDelta() {
         spans.push_back({range.address, range.bytes, range.since});
         owners.push_back(index);
     }
-    const auto added = newRanges();
-    writeDelta(spans, {}, added);
+    const auto added = releasing ? std::vector<Range>{} : newRanges();
+    writeDelta(spans, {}, added, releasing);
     for (std::size_t index = 0; index < owners.size(); ++index) ranges[owners[index]].since = spans[index].since;
 }
 
@@ -477,15 +487,48 @@ std::uint64_t FrameRecorder::blockSince(std::uint64_t block) const {
     return covered == FrameCaptureWriter::BlockBytes ? std::max(mark, since) : mark;
 }
 
-void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added) {
+void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added, std::optional<std::uint32_t> releasing) {
     if (abandonIfDiskLow()) return;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> blocks;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
-    for (auto& span : spans) {
-        span.since = GuestMemory::CollectWrittenBlocks(span.address, static_cast<std::size_t>(span.bytes), span.since, written);
-        blocks.insert(blocks.end(), written.begin(), written.end());
-        GuestMemory::ChangedComparedPages(span.address, static_cast<std::size_t>(span.bytes), written);
-        blocks.insert(blocks.end(), written.begin(), written.end());
+    const auto collectBlocks = [&] {
+        for (auto& span : spans) {
+            span.since = GuestMemory::CollectWrittenBlocks(span.address, static_cast<std::size_t>(span.bytes), span.since, written);
+            blocks.insert(blocks.end(), written.begin(), written.end());
+            GuestMemory::ChangedComparedPages(span.address, static_cast<std::size_t>(span.bytes), written);
+            blocks.insert(blocks.end(), written.begin(), written.end());
+        }
+    };
+    if (!releasing) collectBlocks();
+    auto& driver = DriverDetail::Driver::Get();
+    const struct Hold {
+        DriverDetail::Driver& driver;
+        ~Hold() { driver.ReleaseSettled(); }
+    } hold{driver};
+    auto [accepted, completed] = driver.SerialProgress();
+    if (completed < accepted && (!added.empty() || !blocks.empty() || releasing)) {
+        const auto wait = [&](std::chrono::milliseconds timeout) {
+            return releasing ? driver.WaitSettledAtReleasedRewindFor(*releasing, timeout) : driver.WaitSettledFor(timeout);
+        };
+        if (!WaitWhileProgressing(wait, [&] { return driver.WorkProgress(); }, stall)) {
+            const auto reason = "stopped: the GPU work submitted before a memory delta neither finished nor waited for the title, and made no progress for " + std::to_string(stall.count()) + " ms" + (releasing ? " after a REWIND release" : "");
+            stop(reason.c_str());
+            return;
+        }
+        std::tie(accepted, completed) = driver.SerialProgress();
+    }
+    std::vector<std::uint64_t> parked;
+    std::vector<std::pair<std::uint64_t, std::uint32_t>> releaseControls;
+    for (const auto& wait : driver.AwaitedWaits()) {
+        parked.push_back(wait.address);
+        if (releasing && wait.bytes == 0) releaseControls.emplace_back(wait.address, static_cast<std::uint32_t>(Pm4::LoadLabel(wait.address, sizeof(std::uint32_t))));
+    }
+    std::ranges::sort(parked);
+    std::vector<Range> releaseRanges;
+    if (releasing) {
+        releaseRanges = newRanges();
+        added = releaseRanges;
+        collectBlocks();
     }
     std::ranges::sort(blocks);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
@@ -493,24 +536,18 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         if (!merged.empty() && merged.back().second >= begin) merged.back().second = std::max(merged.back().second, end);
         else merged.emplace_back(begin, end);
     }
-    blocks = std::move(merged);
-    auto& driver = DriverDetail::Driver::Get();
-    const struct Hold {
-        DriverDetail::Driver& driver;
-        ~Hold() { driver.ReleaseSettled(); }
-    } hold{driver};
-    auto [accepted, completed] = driver.SerialProgress();
-    if (completed < accepted && (!added.empty() || !blocks.empty())) {
-        if (!WaitWhileProgressing([&](std::chrono::milliseconds timeout) { return driver.WaitSettledFor(timeout); }, [&] { return driver.WorkProgress(); }, stall)) {
-            const auto reason = "stopped: the GPU work submitted before a memory delta neither finished nor waited for the title, and made no progress for " + std::to_string(stall.count()) + " ms";
-            stop(reason.c_str());
-            return;
+    const auto controlsMatch = [&](std::uint64_t address, std::span<const std::byte> bytes) {
+        for (const auto& [control, sampled] : releaseControls) {
+            if (control < address || control - address >= bytes.size() || sizeof(sampled) > bytes.size() - (control - address)) continue;
+            std::uint32_t value = 0;
+            std::memcpy(&value, bytes.data() + (control - address), sizeof(value));
+            if (value != sampled) {
+                stop("stopped: a REWIND control changed while recording its release delta");
+                return false;
+            }
         }
-        std::tie(accepted, completed) = driver.SerialProgress();
-    }
-    std::vector<std::uint64_t> parked;
-    for (const auto& wait : driver.AwaitedWaits()) parked.push_back(wait.address);
-    std::ranges::sort(parked);
+        return true;
+    };
     const auto group = deltaGroups + 1;
     bool any = false;
     std::vector<std::byte> bytes;
@@ -528,6 +565,7 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         for (std::uint64_t at = 0; at < range.bytes;) {
             bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(FrameCaptureWriter::BlockBytes, range.bytes - at)));
             readGuest(range.address + at, bytes);
+            if (!controlsMatch(range.address + at, bytes)) return;
             if (stored.kind == FrameRangeKind::Unwatched) GuestMemory::SeedComparedPages(range.address + at, bytes);
             const bool zero = std::all_of(bytes.begin(), bytes.end(), [](std::byte value) { return value == std::byte{0}; });
             if (!zero || collected) {
@@ -550,9 +588,10 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         deltaBytes += bytes.size();
         any = true;
     }
-    for (const auto& [begin, end] : blocks) {
+    for (const auto& [begin, end] : merged) {
         bytes.resize(static_cast<std::size_t>(end - begin));
         readGuest(begin, bytes);
+        if (!controlsMatch(begin, bytes)) return;
         GuestMemory::UpdateComparedPages(begin, bytes);
         writer->WriteDelta(group, completed, begin, bytes);
         deltaBytes += bytes.size();
@@ -642,6 +681,7 @@ void FrameRecorder::start() {
     GuestMemory::SetOwnStoreCompare(true);
     GuestMemory::SetLeftWatchCompare(true);
     startedAt = std::chrono::steady_clock::now();
+    releasesLeftToNextCall.store(0, std::memory_order_relaxed);
     startBoundary = boundaries;
     allocationsGeneration = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     ranges = committedRanges();
@@ -748,6 +788,10 @@ std::string FrameRecorder::header() const {
     first = true;
     for (const auto& warning : warnings) {
         text += (first ? "" : ",") + jsonString(warning);
+        first = false;
+    }
+    if (const auto left = releasesLeftToNextCall.load(std::memory_order_relaxed); left != 0) {
+        text += (first ? "" : ",") + jsonString(std::to_string(left) + " REWIND releases came while the recorder was in use and their stores were deferred");
         first = false;
     }
     if (hostOnlySampleBytes != 0) text += (first ? "" : ",") + jsonString(std::to_string(hostOnlySampleBytes) + " bytes under multisampled targets whose samples are only on the host are zero in the capture, so replay starts those targets without their earlier contents");
