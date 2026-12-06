@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Settled empty indirect draw skip](../../../core/libs/prx/libSceAgcDriver/Execution/src/Driver/Draw/Draw.cpp) (libSceAgcDriver) - an indirect draw whose front program the driver has not seen take the CPU path has its records read on the CPU before its stages and resources only when nothing is pending over them: no lease, label, queued commit or store, unfinished recorded write, pending storage image or copied write-back. An empty draw whose records a running GPU dispatch wrote is still built, then dropped. A record counts as empty only when its vertex or instance count is zero, so an indexed record whose first index lies past INDEX_BUFFER_SIZE is not skipped early. The check only tries the GPU mutex, so while another thread holds it the draw is built as before. `APS5_NO_EMPTY_INDIRECT_SKIP=1` turns it off. Closes when: the GPU path drops an empty draw without building its resources, or the draws it misses while the mutex is held are measured and cost nothing that shows.
