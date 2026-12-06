@@ -59,6 +59,9 @@ ALLOWED = {
 def imported_from(text):
     dll = None
     for line in text.splitlines():
+        if not line.strip() or not line[0].isspace():
+            dll = None
+            continue
         match = DLL_NAME.match(line)
         if match:
             dll = match.group(1)
