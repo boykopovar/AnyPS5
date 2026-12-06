@@ -1867,5 +1867,124 @@ class TableCellTests(unittest.TestCase):
         self.assertEqual(trace_digest.table_cell('plain'), 'plain')
 
 
+def allocation_counts(allocations, allocated_bytes, frees, freed_bytes):
+    return {"allocations": allocations, "allocated_bytes": allocated_bytes, "frees": frees, "freed_bytes": freed_bytes}
+
+
+DEVICE_ALLOCATIONS = {
+    "buffer_pool": allocation_counts(3, 3 * 1024 * 1024, 1, 1024 * 1024),
+    "reference_storage": allocation_counts(0, 0, 0, 0),
+    "staging_shadow": allocation_counts(8, 2048, 4, 1024),
+    "host_import": allocation_counts(1, 512 * 1024, 2, 1536 * 1024),
+}
+
+
+class DeviceAllocationDigestTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.path = self.root / "aps5-summary.jsonl"
+
+    def test_interval_table_lists_each_owner_with_counts_and_mebibytes(self):
+        rates = {name: {field: value / 1800 for field, value in counts.items()} for name, counts in DEVICE_ALLOCATIONS.items()}
+        first = interval_line(0.0, 30.0, 20.0, 5.0, device_allocations=DEVICE_ALLOCATIONS, device_allocations_per_present=rates)
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        for line in (first, second):
+            trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([first, second])
+        self.assertEqual(result["intervals"][0]["device_allocations"], DEVICE_ALLOCATIONS)
+        self.assertIsNone(result["intervals"][1]["device_allocations"])
+        self.assertEqual(result["intervals"][0]["device_allocations_per_present"], rates)
+        self.assertIsNone(result["intervals"][1]["device_allocations_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("Allocations / frees per interval (MiB allocated / freed)", text)
+        self.assertIn("| # | buffer_pool | reference_storage | staging_shadow | host_import |", text)
+        self.assertIn("| 1 | 3 / 1 (3.0 / 1.0 MiB) | 0 / 0 (0.0 / 0.0 MiB) | 8 / 4 (0.0 / 0.0 MiB) | 1 / 2 (0.5 / 1.5 MiB) |", text)
+        self.assertIn("| 2 | - | - | - | - |", text)
+
+    def test_interval_table_is_absent_when_no_line_has_the_field(self):
+        result = trace_digest.digest_intervals([interval_line(0.0, 30.0, 20.0, 5.0), interval_line(30.0, 60.0, 20.0, 5.0)])
+        self.assertNotIn("Allocations / frees", trace_digest.markdown_intervals(result))
+
+    def test_unknown_owners_follow_the_known_ones_and_missing_owners_show_a_dash(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0, device_allocations={"zeta": allocation_counts(1, 1024 * 1024, 0, 0), "host_import": allocation_counts(2, 0, 0, 0)})
+        second = interval_line(30.0, 60.0, 20.0, 5.0, device_allocations={"buffer_pool": allocation_counts(1, 0, 1, 0)})
+        text = trace_digest.markdown_intervals(trace_digest.digest_intervals([first, second]))
+        self.assertIn("| # | buffer_pool | host_import | zeta |", text)
+        self.assertIn("| 1 | - | 2 / 0 (0.0 / 0.0 MiB) | 1 / 0 (1.0 / 0.0 MiB) |", text)
+        self.assertIn("| 2 | 1 / 1 (0.0 / 0.0 MiB) | - | - |", text)
+
+    def test_window_digest_reports_the_allocations_line(self):
+        trace = self.root / "aps5-trace-abc-7.json.gz"
+        with gzip.open(trace, "wt", encoding="utf-8") as handle:
+            json.dump({"traceEvents": EVENTS}, handle)
+        self.path.write_text(json.dumps(dict(SUMMARY, device_allocations=DEVICE_ALLOCATIONS)) + "\n", encoding="utf-8")
+        text = trace_digest.markdown(trace_digest.digest(trace_digest.load_trace(trace), trace_digest.load_summary(None, trace)))
+        self.assertIn("Allocations / frees: buffer_pool 3 / 1 (3.0 / 1.0 MiB), reference_storage 0 / 0 (0.0 / 0.0 MiB), "
+                      "staging_shadow 8 / 4 (0.0 / 0.0 MiB), host_import 1 / 2 (0.5 / 1.5 MiB)", text)
+        self.path.write_text(json.dumps(SUMMARY) + "\n", encoding="utf-8")
+        text = trace_digest.markdown(trace_digest.digest(trace_digest.load_trace(trace), trace_digest.load_summary(None, trace)))
+        self.assertNotIn("Allocations / frees", text)
+
+    def test_invalid_device_allocations_are_rejected_with_the_owner(self):
+        valid = allocation_counts(1, 2, 3, 4)
+        cases = [
+            ({"buffer_pool": dict(valid, allocations=-1)}, r"device_allocations\.buffer_pool"),
+            ({"host_import": dict(valid, freed_bytes=1.5)}, r"device_allocations\.host_import"),
+            ({"staging_shadow": dict(valid, frees=True)}, r"device_allocations\.staging_shadow"),
+            ({"reference_storage": {key: value for key, value in valid.items() if key != "allocated_bytes"}}, r"device_allocations\.reference_storage"),
+            ({"buffer_pool": dict(valid, allocations="1")}, r"device_allocations\.buffer_pool"),
+            ({"buffer_pool": 3}, r"device_allocations must map pool names to objects"),
+            ([], r"device_allocations must map pool names to objects"),
+        ]
+        for value, message in cases:
+            with self.subTest(value=value):
+                with self.assertRaisesRegex(ValueError, message):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, device_allocations=value))
+
+    def test_window_json_digest_rejects_bad_device_allocations_without_a_traceback(self):
+        trace = self.root / "aps5-trace-abc-7.json.gz"
+        with gzip.open(trace, "wt", encoding="utf-8") as handle:
+            json.dump({"traceEvents": EVENTS}, handle)
+        bad = dict(SUMMARY, device_allocations={"host_import": allocation_counts(1, 2, -3, 4)})
+        self.path.write_text(json.dumps(bad) + chr(10), encoding="utf-8")
+        for arguments in ([str(trace), "--json"], [str(trace)]):
+            with self.subTest(arguments=arguments):
+                result = subprocess.run([sys.executable, trace_digest.__file__, *arguments], capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn("device_allocations.host_import", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
+    def test_null_out_of_range_and_bad_rate_allocations_are_rejected(self):
+        rate = allocation_counts(0.5, 1024.0, 0.25, 0.0)
+        cases = [
+            ({"device_allocations": None}, r"device_allocations must map pool names to objects"),
+            ({"device_allocations": {"buffer_pool": allocation_counts(0, 2 ** 64, 0, 0)}}, r"device_allocations\.buffer_pool .*18446744073709551615"),
+            ({"device_allocations": {"buffer_pool": allocation_counts(0, 10 ** 400, 0, 0)}}, r"device_allocations\.buffer_pool"),
+            ({"device_allocations_per_present": None}, r"device_allocations_per_present must map pool names to objects"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees="bad")}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees=-0.5)}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": dict(rate, frees=float("inf"))}}, r"device_allocations_per_present\.host_import\.frees"),
+            ({"device_allocations_per_present": {"host_import": {key: value for key, value in rate.items() if key != "freed_bytes"}}}, r"device_allocations_per_present\.host_import has no freed_bytes"),
+        ]
+        for changes, message in cases:
+            with self.subTest(changes=changes):
+                with self.assertRaisesRegex(ValueError, message):
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, **changes))
+        largest = allocation_counts(0, 2 ** 64 - 1, 0, 0)
+        trace_digest.validate_interval(interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": largest}, device_allocations_per_present={"buffer_pool": rate}))
+        text = trace_digest.markdown_intervals(trace_digest.digest_intervals([interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": largest})]))
+        self.assertIn("| 1 | 0 / 0 (17592186044416.0 / 0.0 MiB) |", text)
+
+    def test_command_line_rejects_bad_device_allocations_without_a_traceback(self):
+        self.path.write_text(json.dumps(interval_line(0, 1, 20, 1, device_allocations={"buffer_pool": allocation_counts(-1, 0, 0, 0)})) + "\n", encoding="utf-8")
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(self.path)], capture_output=True, text=True, encoding="utf-8", timeout=20)
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("device_allocations.buffer_pool", result.stderr + result.stdout)
+        self.assertNotIn("Traceback", result.stderr)
+
+
 if __name__ == "__main__":
     unittest.main(defaultTest=os.environ.get("TRACE_DIGEST_TEST"))
