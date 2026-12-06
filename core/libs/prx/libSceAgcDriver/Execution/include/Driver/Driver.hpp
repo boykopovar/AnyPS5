@@ -91,6 +91,7 @@ public:
     void SubmitFlip(const FlipInfo& info);
     void SuspendPoint();
     void WaitDeviceIdle();
+    void ResetReplayQueueState();
     std::uint32_t ReserveEopFlip(const FlipInfo& info);
     std::uint32_t ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token);
     std::vector<std::uint32_t> PendingEopFlipTokens();
@@ -212,6 +213,8 @@ private:
     static constexpr std::uint64_t ParkWordsChanged = 5;
     static constexpr std::uint64_t ParkWithRegisterLists = 6;
     static constexpr std::uint64_t ParkWithAcceptedWait = 7;
+    static constexpr std::uint64_t ParkWithPriorQueueState = 8;
+    static constexpr std::uint64_t ParkWithReplayWait = 9;
     static ParkPoint& parkPoint();
     static ParkResume resumeAt(const Submission& submission, std::optional<std::size_t> parked);
     static ParkResume resumeAtRewind(const Submission& stalled);

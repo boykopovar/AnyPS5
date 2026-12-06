@@ -56,7 +56,7 @@ public:
 
 private:
     enum class State { Waiting, Recording, Done };
-    enum class StartRefusal { None, Accepting, NotIdle, TitleWait, NotSettled, NotResumable, ChangedDuringSnapshot };
+    enum class StartRefusal { None, Accepting, NotIdle, TitleWait, NotSettled, NotResumable, ChangedDuringSnapshot, SnapshotCommands, SnapshotWait };
 
     struct Range {
         std::uint64_t address = 0;

@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/State/include/Configuration.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -158,7 +159,11 @@ FrameRecorder* FrameRecorder::Active() {
 
 FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
     : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0),
-      busyStart(std::chrono::milliseconds(readNumber(std::getenv("APS5_FRAME_CAPTURE_BUSY_START_MS"), 0))), origin(std::chrono::steady_clock::now()) {
+      origin(std::chrono::steady_clock::now()) {
+    const auto busyMilliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_BUSY_START_MS"), 0);
+    constexpr std::uint64_t MaximumBusyStartMilliseconds = 86400000;
+    if (busyMilliseconds > MaximumBusyStartMilliseconds) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_BUSY_START_MS must be from 0 to 86400000");
+    busyStart = std::chrono::milliseconds(busyMilliseconds);
     const auto stallMilliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_STALL_MS"), DefaultStallMilliseconds);
     if (stallMilliseconds == 0 || stallMilliseconds > MaximumStallMilliseconds) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_STALL_MS must be from 1 to 86400000");
     stall = std::chrono::milliseconds(stallMilliseconds);
@@ -676,7 +681,7 @@ void FrameRecorder::start() {
             return;
         }
     } else {
-        const auto remaining = std::max(std::chrono::milliseconds(0), std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
+        const auto remaining = std::max(std::chrono::milliseconds(0), std::chrono::ceil<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()));
         if (!driver.WaitSettledFor(remaining)) {
             refuseStart(StartRefusal::NotSettled, "the driver neither went idle nor parked every busy queue on a wait only the title releases" + held + ": " + driver.DescribeBusy());
             return;
@@ -793,12 +798,19 @@ void FrameRecorder::start() {
         });
         if (!resumable || still != parked || finished != finishedBeforeStart || !commandsMatch || !waitsBlocked) {
             discardStart();
+            auto kind = StartRefusal::ChangedDuringSnapshot;
             if (resumable) {
-                if (!commandsMatch) refusal = "the snapshot does not contain the accepted command words";
-                else if (!waitsBlocked) refusal = "the snapshot does not contain a blocked value for each parked wait";
-                else refusal = "the parked queues hold other submissions than before it";
+                if (!commandsMatch) {
+                    kind = StartRefusal::SnapshotCommands;
+                    refusal = "the snapshot does not contain the accepted command words";
+                } else if (!waitsBlocked) {
+                    kind = StartRefusal::SnapshotWait;
+                    refusal = "the snapshot does not contain a blocked value for each parked wait";
+                } else {
+                    refusal = "the parked queues hold other submissions than before it";
+                }
             }
-            refuseStart(StartRefusal::ChangedDuringSnapshot, "a submission in flight changed while the snapshot was read: " + refusal);
+            refuseStart(kind, "a submission in flight changed while the snapshot was read: " + refusal);
             return;
         }
     }

@@ -382,6 +382,25 @@ void testParkedResumesRefuseUnsavedState() {
     AgcDriverWaitIdle_nid_postfix();
     check(liveFinished, "the live queue did not honor the wait decision it made at acceptance");
     check(queuedRefusal.find("with a wait already satisfied when the submission was accepted") != std::string::npos, "capturing a queued wait with an acceptance decision: " + queuedRefusal);
+
+    gate.store(0, std::memory_order_release);
+    auto* const later = reinterpret_cast<std::uint32_t*>(block + 4096);
+    submitWords(rewind, block + 4096);
+    submitWords(wait, block + 5120);
+    gate.store(1, std::memory_order_release);
+    const auto replayWaitRefusal = refusal();
+    release(later + 1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(replayWaitRefusal.find("with a memory wait whose acceptance decision could change in replay") != std::string::npos,
+          "capturing a queued wait that replay could newly accept as satisfied: " + replayWaitRefusal);
+
+    auto* const inherited = reinterpret_cast<std::uint32_t*>(block + 6144);
+    submitWords(rewind, block + 6144);
+    const auto inheritedRefusal = refusal();
+    release(inherited + 1);
+    AgcDriverWaitIdle_nid_postfix();
+    check(inheritedRefusal.find("with queue state left by earlier submissions") != std::string::npos,
+          "capturing a parked submission that inherited changed queue registers: " + inheritedRefusal);
 }
 
 void testWaitingRecorderAdmitsBesideBlockedFlip() {
@@ -756,6 +775,7 @@ void testParkRefusals() {
     refused(first, stateful, "the tail of a REWIND behind a register list was not refused, although a submit resumed at it would not set that state");
     release(words(0) + 8);
     ran(labels, "the tail behind two REWINDs did not run");
+    AgcDriverResetReplayQueueState_nid_no_patch();
 
     auto* const gate = labels + 1;
     const std::array<std::uint32_t, 12> gated{0xc0053c00u, 0x13u, low(gate), high(gate), 1u, 0xffffffffu, 0u, 0xc0033700u, 0x00100200u, low(labels + 2), high(labels + 2), 1u};
@@ -993,7 +1013,7 @@ void testBusyStartRefusals() {
     check(busyLog.find("waiting to start the capture: the driver neither went idle nor parked every busy queue on a wait only the title releases after new calls were held for 300 ms: ") != std::string::npos &&
           busyLog.find(", at 2 of up to 600 frame boundaries") != std::string::npos,
           "the start was not refused for a queue that neither finished nor parked within the hold:\n" + busyLog);
-    check(waited >= 299 && deferred, "the boundary held new calls for " + std::to_string(waited) + " ms, not for the 300 ms of APS5_FRAME_CAPTURE_BUSY_START_MS, or the capture started with a queue worker running");
+    check(waited >= 300 && deferred, "the boundary held new calls for " + std::to_string(waited) + " ms, less than APS5_FRAME_CAPTURE_BUSY_START_MS, or the capture started with a queue worker running");
 
     const std::array<std::uint32_t, 2> nop{0xc0001000u, 0};
     std::memcpy(block + 2048, nop.data(), sizeof(nop));
@@ -1044,11 +1064,13 @@ void testSnapshotRefusesReleasedWait() {
     auto* const queued = reinterpret_cast<std::uint32_t*>(block + 1024);
     submitWords(write, reinterpret_cast<std::byte*>(queued));
     AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest([&] { queued[4] = 1u; }, [&] { queued[4] = 2u; });
-    boundaryLog(*recorder, "a frame boundary whose queued write changes during the snapshot");
+    const auto driftLog = boundaryLog(*recorder, "a frame boundary whose queued write changes during the snapshot");
     AgcDriver::FrameRecorder::SetBeforeSnapshotValidationForTest({});
     release(held);
     AgcDriverWaitIdle_nid_postfix();
     const FrameCaptureReader afterDrift(directory);
+    check(driftLog.find("the snapshot does not contain the accepted command words") != std::string::npos,
+          "the queued submission was refused for the wrong reason:\n" + driftLog);
     check(afterDrift.Header().find("\"previous\":true") != std::string::npos, "a queued write changed during the snapshot and was accepted");
     check(std::atomic_ref<std::uint32_t>(done[2]).load() == 1, "the queue did not retain the accepted write");
 
