@@ -328,6 +328,13 @@ Each iteration runs serially with `ANYPS5_REQUIRE_VULKAN=1`, `ANYPS5_NO_SHADER_C
 
 The gate compares VUID, synchronization-hazard and bracketed `UNASSIGNED-` validation IDs per test across all baseline and candidate iterations. A new candidate ID fails; occurrence counts are reported without treating a count increase as a new violation. Existing baseline diagnostics remain visible and do not establish a clean validation run. Parsing covers standard `Validation Error/Warning:` and `VUID/SYNC-HAZARD (ERROR/WARNING / ...)` messages in JUnit test-body output, not arbitrary application formats or verbose CTest configuration text. Retain the logs for manual review of other formats. Source identity and selected artifact hashes are checked again after testing.
 
+The output directory has `baseline/` and `candidate/` subdirectories. In each, `build-*.log` records
+configure and build commands. `iteration-N.log` holds the verbose CTest output and `iteration-N.xml` holds its
+JUnit results when CTest produced them. For a recorded test failure, use the side and iteration number in
+`report.json` to find the log and results. If configure or build failed, open the failing side's `build-*.log`.
+If an iteration is missing from the report after a CTest timeout or a JUnit parse error, look for the retained
+`iteration-N.log` in the side directories.
+
 `report.json` records the comparison and execution order. Exit 0 means the comparison completed with no detected regression, 1 means a test/coverage/layer or new diagnostic failure, 2 means setup, attribution or incomplete evidence, and 130 means interrupted. `--test-timeout` supplies CTest's default timeout; explicit test timeout properties still apply. `--timeout` bounds each configure/build/CTest command. The active POSIX process group or Windows job object is killed on completion, timeout or interruption. Repetitions report observed outcomes; they do not prove absence of intermittent faults or statistical significance.
 
 ## Write watch tests
