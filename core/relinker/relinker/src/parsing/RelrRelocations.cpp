@@ -43,8 +43,8 @@ std::map<Domain::VirtualAddress, std::uint64_t> ReadRelrRelocations(
         const Domain::ProgramHeader* found = nullptr;
         for (const auto& header : headers) {
             if (header.Type != PT_LOAD || vaddr < header.MappedAddress || vaddr - header.MappedAddress >= header.MemorySize) continue;
-            if (found) throw Domain::RelinkerException("Ambiguous RELR load mapping", vaddr);
-            found = &header;
+            if (found && header.MappedAddress == found->MappedAddress) throw Domain::RelinkerException("Ambiguous RELR load mapping", vaddr);
+            if (!found || header.MappedAddress > found->MappedAddress) found = &header;
         }
         return found;
     };
@@ -52,8 +52,8 @@ std::map<Domain::VirtualAddress, std::uint64_t> ReadRelrRelocations(
         const Domain::ProgramHeader* found = nullptr;
         for (const auto& header : headers) {
             if (header.Type != PT_LOAD || vaddr < header.MappedAddress || vaddr - header.MappedAddress >= header.FileSize) continue;
-            if (found) throw Domain::RelinkerException("Ambiguous RELR load mapping", vaddr);
-            found = &header;
+            if (found && header.MappedAddress == found->MappedAddress) throw Domain::RelinkerException("Ambiguous RELR load mapping", vaddr);
+            if (!found || header.MappedAddress > found->MappedAddress) found = &header;
         }
         return found;
     };

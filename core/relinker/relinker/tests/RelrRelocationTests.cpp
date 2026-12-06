@@ -142,20 +142,21 @@ int main() try {
     {
         Fixture crossTable;
         crossTable.Headers[0].MemorySize = 0x2000;
-        crossTable.Headers.push_back({1, 7, 0x2000, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000});
-        crossTable.Bytes.resize(0x3000);
+        crossTable.Headers.push_back({1, 7, 0x2100, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000});
+        crossTable.Bytes.resize(0x3100);
         crossTable.SetWords({0x2000});
         crossTable.Tags[0].Value = 0x1ffc;
-        Io::WriteU64(crossTable.Bytes, 0x1ffc, 0x2000);
+        Io::WriteU32(crossTable.Bytes, 0x1ffc, 0x2000);
         Require(crossTable.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{0x2000, 0}});
     }
     {
         Fixture crossTarget;
         crossTarget.Headers[0].MemorySize = 0x2000;
-        crossTarget.Headers.push_back({1, 7, 0x2000, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000});
-        crossTarget.Bytes.resize(0x3000);
+        crossTarget.Headers.push_back({1, 7, 0x2100, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000});
+        crossTarget.Bytes.resize(0x3100);
         crossTarget.SetWords({0x1ffc});
-        Io::WriteU64(crossTarget.Bytes, 0x1ffc, 0xaabbccdd11223344ull);
+        Io::WriteU32(crossTarget.Bytes, 0x1ffc, 0x11223344);
+        Io::WriteU32(crossTarget.Bytes, 0x2100, 0xaabbccdd);
         Require(crossTarget.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{0x1ffc, 0xaabbccdd11223344ull}});
     }
     {
@@ -165,6 +166,15 @@ int main() try {
         crossBss.SetWords({0x1ffc});
         Io::WriteU32(crossBss.Bytes, 0x1ffc, 0x11223344);
         Require(crossBss.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{0x1ffc, 0x11223344}});
+    }
+    {
+        Fixture overlapOwner;
+        overlapOwner.Headers[0] = {1, 7, 0, 0, 0, 0x2000, 0x3000, 0x1000};
+        overlapOwner.Headers.push_back({1, 7, 0x2100, 0x2000, 0x2000, 0x1000, 0x1000, 0x1000});
+        overlapOwner.Bytes.resize(0x3100);
+        overlapOwner.SetWords({0x2000});
+        Io::WriteU64(overlapOwner.Bytes, 0x2100, 0xaabbccdd11223344ull);
+        Require(overlapOwner.Read() == std::map<Domain::VirtualAddress, std::uint64_t>{{0x2000, 0xaabbccdd11223344ull}});
     }
     {
         Fixture wrappingTarget;
