@@ -5498,7 +5498,11 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
             readback->Invalidate();
             Require(std::ranges::all_of(readback->Bytes(), [](std::byte value) { return value == std::byte{0x44}; }), "staging did not read the GPU write through the second shared guest view");
             kept.clear();
-            passShadowAliasTest(context, recorder, firstElement, secondElement, elementBytes);
+            if (device.Graphics()) {
+                passShadowAliasTest(context, recorder, firstElement, secondElement, elementBytes);
+            } else {
+                std::cout << "pass shadow late alias write skipped: the selected queue does not support graphics\n";
+            }
             GuestBufferMemory cached(context);
             cached.AllowDeviceStaging();
             cached.AddWritable(firstElement, elementBytes, false, true);
