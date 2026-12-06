@@ -1116,6 +1116,7 @@ void CheckHostMountFailures() {
     unsigned blocks = 0;
     Check((oldSize >> blocks) && blocks == 96 && !std::filesystem::exists("_sd/old-size"),
           "refused CREATE2 preserves pre-existing size metadata");
+    oldSize.close();
     std::filesystem::current_path(previous);
     std::filesystem::remove_all(root);
 }

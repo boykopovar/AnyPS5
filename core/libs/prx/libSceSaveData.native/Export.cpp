@@ -1503,6 +1503,7 @@ static int mount3(const SaveDataMount3* mount, SaveDataMountResult* mount_result
     }
     const auto absolutePath = std::filesystem::absolute(real_path, error).string();
     if (error) return SAVE_DATA_ERROR_INTERNAL;
+    if (!GuestWritable_nid_no_patch(mount_result, sizeof(*mount_result))) return SAVE_DATA_ERROR_PARAMETER;
     const bool created = (create || create2) && std::filesystem::create_directories(real_path, error);
     if (error) return SAVE_DATA_ERROR_INTERNAL;
     if (keepSize && !keep_save_blocks(real_path, localMount.blocks)) {
