@@ -336,6 +336,10 @@ void frameSegment(
     const std::vector<std::uint8_t> seg(fileBytes.begin() + static_cast<std::ptrdiff_t>(segOffset), fileBytes.begin() + static_cast<std::ptrdiff_t>(segOffset + segSize));
     const auto scanner = MakeInstructionScanner();
     const X64InstructionDecoder decoder;
+    std::vector<std::uint64_t> functionBegins;
+    functionBegins.reserve(functions.size());
+    for (const auto& function : functions) functionBegins.push_back(function.Begin);
+    std::sort(functionBegins.begin(), functionBegins.end());
 
     std::set<std::size_t> targets;
     for (const auto& match : scanner->ScanCodeSection(seg, 0, seg.size())) {
@@ -361,18 +365,47 @@ void frameSegment(
         if (function.Begin < ph.MappedAddress || function.End <= function.Begin || function.End - ph.MappedAddress > segSize) continue;
         const auto start = static_cast<std::size_t>(function.Begin - ph.MappedAddress);
         const auto limit = static_cast<std::size_t>(function.End - ph.MappedAddress);
+        const auto nextSpan = std::upper_bound(functionBegins.begin(), functionBegins.end(), function.Begin);
+        const auto nextLimit = nextSpan == functionBegins.end() ? std::numeric_limits<std::size_t>::max() : static_cast<std::size_t>(*nextSpan - ph.MappedAddress);
         ++report.Functions;
         const auto skip = [&](const char* reason) { ++report.Skipped[reason]; };
 
-        const std::vector<std::uint8_t> code(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(limit));
+        const auto codeEnd = std::min<std::size_t>(segSize, limit + 15);
+        std::vector<std::uint8_t> code(seg.begin() + static_cast<std::ptrdiff_t>(start), seg.begin() + static_cast<std::ptrdiff_t>(codeEnd));
+        const auto segmentBytes = code.size();
+        code.resize(code.size() + 15, 0xcc);
         std::vector<Insn> body;
+        bool invalid = false;
         const auto matches = scanner->ScanCodeSection(code, 0, code.size());
         const auto int3 = [&](const auto& match) { return code[match.Offset] == 0xcc && match.Length == 1; };
         for (std::size_t m = 0; m < matches.size(); ++m) {
-            if (int3(matches[m]) && std::all_of(matches.begin() + static_cast<std::ptrdiff_t>(m), matches.end(), int3)) break;
-            body.push_back({start + static_cast<std::size_t>(matches[m].Offset), matches[m].Length, decoder.DecodeInstruction(code.data() + matches[m].Offset, matches[m].Length)});
+            const auto& match = matches[m];
+            const auto address = start + static_cast<std::size_t>(match.Offset);
+            if (address >= limit) break;
+            if (static_cast<std::size_t>(match.Offset) + match.Length > segmentBytes) {
+                skip("instruction crosses the segment end");
+                invalid = true;
+                break;
+            }
+            if (int3(match) && std::all_of(matches.begin() + static_cast<std::ptrdiff_t>(m), matches.end(), int3)) break;
+            const auto info = decoder.DecodeInstruction(code.data() + match.Offset, match.Length);
+            const bool crossing = address + match.Length > limit;
+            if (crossing) {
+                const bool terminator = info.FlowKind == ControlFlowKind::UnconditionalJump ||
+                                        info.FlowKind == ControlFlowKind::IndirectJump ||
+                                        info.FlowKind == ControlFlowKind::Return ||
+                                        info.FlowKind == ControlFlowKind::Trap;
+                const bool tls = info.HasMemoryOperand && (info.SegmentPrefix == 0x64 || info.SegmentPrefix == 0x65);
+                if (!terminator || tls || address + match.Length > nextLimit) {
+                    skip("instruction crosses the range end");
+                    invalid = true;
+                    break;
+                }
+            }
+            body.push_back({address, match.Length, info});
+            if (crossing) break;
         }
-        if (body.size() < 3) continue;
+        if (invalid || body.size() < 3) continue;
         const auto at = [&](const std::size_t k) { return seg.data() + body[k].Offset; };
         const bool rbpPrologue = body[0].Length == 1 && at(0)[0] == 0x55 && body[1].Length == 3 && std::memcmp(at(1), "\x48\x89\xe5", 3) == 0;
         std::vector<std::uint8_t> pushed;
