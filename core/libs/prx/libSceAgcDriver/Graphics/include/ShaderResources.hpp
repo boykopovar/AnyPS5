@@ -203,6 +203,8 @@ struct ImageTableReuseCounts {
     std::uint64_t variantRejected = 0;
     std::uint64_t arrayViewsShared = 0;
     std::uint64_t entryMemoHits = 0;
+    std::uint64_t precompared = 0;
+    std::uint64_t precompareUsed = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
 std::uint64_t SampledTexturesCleared();
