@@ -21544,6 +21544,92 @@ void dataRunAccessTests(const Device& device, Recorder& recorder) {
     std::cout << "data run accesses checked\n";
 }
 
+void unknownImageReadRunAccessTests(const Device& device, Recorder& recorder) {
+    const auto& context = device.GetContext();
+    std::unique_lock gpu(GpuMutex());
+    ShaderRecompiler::RecompileResult program;
+    ShaderRecompiler::DescriptorBinding binding;
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    binding.role = ShaderRecompiler::DescriptorRole::FlattenedSrt;
+    binding.descriptorSet = 0;
+    binding.binding = 0;
+    binding.count = 1;
+    binding.guestDescriptor = {1, 2, 3, 4};
+    program.bindings.push_back(binding);
+    const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+    ShaderResources resources(context, shader);
+    std::vector<std::array<std::uint64_t, 3>> accesses;
+    resources.RunAccesses(accesses, false, false);
+    const auto hasAnyImage = [](const std::vector<std::array<std::uint64_t, 3>>& list) {
+        return std::find(list.begin(), list.end(), Recorder::RunAccessAnyImageRead) != list.end();
+    };
+    Require(!hasAnyImage(accesses), "known-image run accesses included wildcard image read");
+    resources.RunAccesses(accesses, false, true);
+    Require(hasAnyImage(accesses), "unknown-image run accesses missed wildcard image read");
+    int ownerA = 0, ownerB = 0, ownerC = 0;
+    const void* a = &ownerA;
+    const void* b = &ownerB;
+    const void* c = &ownerC;
+    const std::array<Recorder::RunAccess, 1> imageWrite{{{0x1000u, 0x1001u, Recorder::RunAccessImage | Recorder::RunAccessWritten}}};
+    const std::array<Recorder::RunAccess, 1> imageRead{{{0x1000u, 0x1001u, Recorder::RunAccessImage}}};
+    const std::array<Recorder::RunAccess, 1> anyImageRead{{Recorder::RunAccessAnyImageRead}};
+    const std::array<Recorder::RunAccess, 2> bufferWrites{{{0x20000u, 0x20100u, Recorder::RunAccessWritten}, {0x3000u, 0x3001u, Recorder::RunAccessBuffer | Recorder::RunAccessWritten}}};
+    const std::array<Recorder::RunAccess, 2> bindlessDisjoint{{Recorder::RunAccessAnyImageRead, {0x30000u, 0x30100u, Recorder::RunAccessWritten}}};
+    const std::array<Recorder::RunAccess, 2> bindlessConflict{{Recorder::RunAccessAnyImageRead, {0x20000u, 0x20100u, 0u}}};
+
+    static_cast<void>(recorder.Commands());
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), imageWrite);
+    VkAccessFlags covered = 0;
+    VkPipelineStageFlags coveredStages = 0;
+    bool overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), anyImageRead, &covered, overlapped, PassBreak::Dispatch, &coveredStages));
+    Require(!overlapped, "unknown image read overlapped an open image write");
+    constexpr VkAccessFlags expectedAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    Require((covered & expectedAccess) == expectedAccess, "flushed dispatch run did not report covered accesses");
+    const VkPipelineStageFlags expectedStages = Recorder::MergeBarriers() ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT : VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+    Require(coveredStages == expectedStages, "flushed dispatch run reported unexpected covered stages");
+
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), anyImageRead);
+    overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), imageWrite, nullptr, overlapped, PassBreak::Dispatch));
+    Require(!overlapped, "image write overlapped an open unknown image read");
+
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), bufferWrites);
+    overlapped = false;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), bindlessDisjoint, nullptr, overlapped, PassBreak::Dispatch));
+    Require(overlapped, "unknown image read with disjoint buffer did not overlap buffer writes");
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&b, 1), bindlessDisjoint);
+    overlapped = true;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&c, 1), bindlessConflict, nullptr, overlapped, PassBreak::Dispatch));
+    Require(!overlapped, "unknown image read with conflicting buffer read overlapped buffer write");
+
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&a, 1), imageRead);
+    overlapped = false;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&b, 1), anyImageRead, nullptr, overlapped, PassBreak::Dispatch));
+    Require(overlapped, "unknown image read did not overlap read-only image access");
+    recorder.DeferDispatchBarrier(1, std::span<const void* const>(&b, 1), anyImageRead);
+    overlapped = false;
+    static_cast<void>(recorder.OverlapCommands(1, std::span<const void* const>(&c, 1), anyImageRead, nullptr, overlapped, PassBreak::Dispatch));
+    Require(overlapped, "two unknown image reads did not overlap");
+
+    static_cast<void>(recorder.Commands());
+    recorder.MarkCovered(expectedAccess, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, true);
+    covered = 0;
+    coveredStages = 0;
+    static_cast<void>(recorder.Commands(&covered, &coveredStages));
+    Require(covered == expectedAccess && coveredStages == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT), "stage-scoped MarkCovered did not propagate");
+    static_cast<void>(recorder.Commands(&covered, &coveredStages));
+    Require(covered == 0 && coveredStages == 0, "covered stages survived a Commands call");
+    recorder.NoteGraphicsWrites();
+    Require(recorder.HasUncoveredGraphicsWrites(), "NoteGraphicsWrites did not mark graphics writes pending");
+    recorder.ClearGraphicsWrites();
+    Require(!recorder.HasUncoveredGraphicsWrites(), "ClearGraphicsWrites did not clear graphics writes pending");
+
+    recorder.Submit();
+    recorder.Sync();
+    std::cout << "unknown image read run accesses checked\n";
+}
+
 int main(int argc, char** argv) {
     _ZSt13set_terminatePFvvE_nid_postfix([] {
         std::fflush(nullptr);
@@ -22425,6 +22511,7 @@ int main(int argc, char** argv) {
         dataWordPositionsTests();
         dataRefreshTests(device, recorder);
         dataRunAccessTests(device, recorder);
+        unknownImageReadRunAccessTests(device, recorder);
         imageMemoTests(device, recorder);
         minLodTests(device, recorder);
         uploadScratchReuseTests(device, recorder);
