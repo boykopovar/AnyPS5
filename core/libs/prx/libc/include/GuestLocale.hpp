@@ -187,6 +187,24 @@ struct WideNumpunctVtable {
     String* (APS5_VABI *truename)(String* result, const WideNumpunctFacet* self);
 };
 
+struct MoneyPattern {
+    char field[4];
+};
+
+template<typename Text> struct MpunctFacet {
+    Facet base;
+    const char* grouping;
+    Text decimalPoint;
+    Text thousandsSep;
+    const Text* currency;
+    const Text* positiveSign;
+    const Text* negativeSign;
+    std::int32_t fractionDigits;
+    MoneyPattern positivePattern;
+    MoneyPattern negativePattern;
+    bool international;
+};
+
 struct IosBase {
     const void* vtable;
     std::int64_t standardStream;

@@ -473,13 +473,15 @@ int APS5_VABI sceFreeTypeOlAlloc_nid_postfix(GuestMemoryRec* memory, std::int64_
         errno = savedErrno;
         return 6;
     }
+    GuestMemoryRec guestMemory{};
+    const bool copiedMemory = memory && GuestCopyIn_nid_no_patch(&guestMemory, memory, sizeof(guestMemory));
     errno = savedErrno;
-    if (!memory || !memory->alloc || size < 0) return 6;
+    if (!copiedMemory || !guestMemory.alloc || size < 0) return 6;
     if (size == 0) return 0;
-    void* allocated = memory->alloc(memory, size);
+    void* allocated = guestMemory.alloc(memory, size);
     const bool copied = GuestCopyOut_nid_no_patch(output, &allocated, sizeof(allocated));
     if (!copied) {
-        if (allocated && memory->free) memory->free(memory, allocated);
+        if (allocated && guestMemory.free) guestMemory.free(memory, allocated);
         errno = savedErrno;
         return 6;
     }
