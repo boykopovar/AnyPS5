@@ -1468,6 +1468,13 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
     require(RunSelf(self, "--load") == 0, "the loading process failed");
 }
 
+void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
+    setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
+    const auto status = RunSelf(self, "--load");
+    clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
+    require(status == 0, "changing APS5_KEEP_SPECIALIZED_MIB invalidated the disk cache");
+}
+
 struct ClockRequest {
     std::vector<std::uint32_t> code{0xf4900100u, 0x00000000u, 0xbf8cc07fu, 0x7e020204u, 0xe0700000u, 0x80000100u, 0xf800180fu, 0x01010101u, 0xbf810000u};
     std::array<std::uint32_t, 4> userData{0x10000000u, 0x00000000u, 0x40u, 0x00027facu};
@@ -3169,6 +3176,7 @@ int main(int argc, char** argv) {
         verifyDefaultDirectory(ArgumentPath(argv, 0));
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+        clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
         verifyNanSpeculationKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
@@ -3189,6 +3197,7 @@ int main(int argc, char** argv) {
         verifyPersist();
         verifyReleaseMapped();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
+        verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();

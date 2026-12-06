@@ -39,7 +39,7 @@ HOST_SOURCES = {"redactions", "os", "cpu", "cpu_threads", "memory", "cpu_gate",
 LIMITATIONS = (
     "Replay throughput is not title FPS or a measurement of unrecorded title work.",
     "Replay times are printed to 0.001 s; per-frame each values are truncated whole milliseconds.",
-    "skipped_mib is rounded to 0.1 MiB; zero does not prove that no memory was skipped.",
+    "Legacy native replay results round skipped_mib to 0.1 MiB, so zero does not prove that no memory was skipped.",
     "Host format 1 does not identify a physical-device UUID or the compiled dirty state.",
     "Final display-buffer comparisons do not establish every-frame or temporal correctness.",
     "Descriptive observations do not establish statistical significance or a trusted speedup.",
@@ -191,6 +191,15 @@ def parse_replay_host_report(stderr, expected_commit=None):
     return host
 
 
+def _record_skipped_memory(native, issues):
+    skipped_bytes = native.get("skipped_bytes", 0)
+    if type(skipped_bytes) is not int or not 0 <= skipped_bytes <= (1 << 64) - 1:
+        raise ValueError("native replay skipped_bytes must be a nonnegative integer")
+    issue = "native replay skipped memory ranges"
+    if (skipped_bytes or native.get("skipped_mib")) and issue not in issues:
+        issues.append(issue)
+
+
 def parse_replay_result(stdout, stderr="", expected_commit=None):
     result = {"native": None, "host": None, "issues": [], "unknowns": list(LIMITATIONS)}
     try:
@@ -246,6 +255,7 @@ def parse_replay_result(stdout, stderr="", expected_commit=None):
                     raise ValueError(f"pass.{key} must be a finite nonnegative number")
         if len(passes) == 1 and (passes[0]["frames"] != native["frames"] or len(each) != max(0, native["frames"] - 1)):
             raise ValueError("native replay pass/frame counts disagree")
+        _record_skipped_memory(native, result["issues"])
         result["native"] = native
         for key in ("stale_registrations", "failed_registrations", "pace_timeouts", "of_them_synthesized", "unfinished"):
             if native[key]:
@@ -259,8 +269,6 @@ def parse_replay_result(stdout, stderr="", expected_commit=None):
             result["issues"].append("native replay duration is not positive")
         if native["fps"] == 0:
             result["issues"].append("native replay throughput is not positive")
-        if native["skipped_mib"]:
-            result["issues"].append("native replay skipped memory ranges")
         if native["frames_compared"] == 0:
             result["unknowns"].append("no display reference was compared; pixel fidelity is unavailable")
             result["issues"].append("native replay has no compared display reference")
@@ -449,6 +457,9 @@ def replay_comparison_report(report, markdown=False):
             raise ValueError("comparison run assessment is malformed")
         if any(not isinstance(item, str) for key in ("issues", "unknowns") for item in assessment[key]):
             raise ValueError("comparison assessment diagnostics must be text")
+        native = assessment.get("native")
+        if isinstance(native, dict):
+            _record_skipped_memory(native, assessment["issues"])
     observations = {}
     healthy = {}
     for arm in ("baseline", "candidate"):
