@@ -283,6 +283,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AtomicWait.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxMutex.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIosInit.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxIstreamDestructors.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxOstream.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Rename.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Errors.cpp
@@ -326,6 +327,8 @@ function(run_report_stamp_components root)
 endfunction()
 cmake_language(EVAL CODE "cmake_language(DEFER DIRECTORY [[${CMAKE_SOURCE_DIR}]] CALL run_report_stamp_components [[${runReportRevisionRoot}]])")
 
+set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/FloatBuiltins.cpp
+        TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathGamma.cpp
         TARGET_DIRECTORY libc PROPERTIES COMPILE_OPTIONS "-frounding-math")
 set_source_files_properties(${CMAKE_CURRENT_SOURCE_DIR}/src/MathExact.cpp

@@ -1141,6 +1141,10 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         Mp3Frame frame{};
         std::array<std::uint8_t, 4> header{};
         const std::size_t headerBytes = std::min(header.size(), input.size() - consumed);
+        if (headerBytes < header.size()) {
+            result |= AJM_RESULT_PARTIAL_INPUT;
+            break;
+        }
         input.Copy(consumed, header.data(), headerBytes);
         if (!ParseMp3Frame(header.data(), headerBytes, frame)) {
             result |= AJM_RESULT_INVALID_DATA;
@@ -1511,7 +1515,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
-        if ((job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
+        if ((job.console || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
     if (consumed == input.size() && frames == 0 && pcmOutputs.produced == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
 

@@ -59,6 +59,64 @@ struct ReportScratch {
 ReportScratch g_faultScratch;
 ReportScratch g_watchdogScratch;
 
+constexpr DWORD EndDeadlineMilliseconds = 10000;
+constexpr DWORD EndDeadlinePollMilliseconds = 100;
+constexpr DWORD EndDeadlineIdlePollMilliseconds = 1000;
+constexpr DWORD AbortCode = 0xc0000409;
+constexpr std::uint64_t AbortReportExpired = UINT64_MAX;
+static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
+std::atomic<std::uint64_t> g_abortReportState{0};
+std::atomic<ULONGLONG> g_dumpDeadline{0};
+DWORD g_endDeadlineThread = 0;
+
+DWORD WINAPI EndAtDeadline(LPVOID) {
+    for (;;) {
+        const auto dumpDeadline = g_dumpDeadline.load();
+        if (dumpDeadline != 0 && GetTickCount64() >= dumpDeadline) break;
+        auto abortReport = g_abortReportState.load();
+        const auto abortStarted = static_cast<DWORD>(abortReport >> 32);
+        if (abortReport != 0 && GetTickCount() - abortStarted >= EndDeadlineMilliseconds &&
+            g_abortReportState.compare_exchange_strong(abortReport, AbortReportExpired)) break;
+        Sleep(dumpDeadline == 0 && abortReport == 0 ? EndDeadlineIdlePollMilliseconds : EndDeadlinePollMilliseconds);
+    }
+    TerminateProcess(GetCurrentProcess(), AbortCode);
+    return 0;
+}
+
+void InstallEndDeadline() {
+    HMODULE pinned = nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+                            reinterpret_cast<LPCWSTR>(&EndAtDeadline), &pinned)) return;
+    if (HANDLE watchdog = CreateThread(nullptr, 0, EndAtDeadline, nullptr, 0, &g_endDeadlineThread)) {
+        CloseHandle(watchdog);
+    } else {
+        g_endDeadlineThread = 0;
+    }
+}
+
+void ArmDumpDeadline() {
+    if (g_endDeadlineThread == 0 || IsDebuggerPresent()) return;
+    g_dumpDeadline.store(GetTickCount64() + EndDeadlineMilliseconds);
+}
+
+bool BeginAbortReport() {
+    if (g_endDeadlineThread == 0 || IsDebuggerPresent()) return false;
+    auto active = g_abortReportState.load();
+    while (active != AbortReportExpired) {
+        const auto next = active == 0 ? (std::uint64_t{GetTickCount()} << 32) | 1 : active + 1;
+        if (g_abortReportState.compare_exchange_weak(active, next)) return true;
+    }
+    return false;
+}
+
+void EndAbortReport() {
+    auto active = g_abortReportState.load();
+    while (active != AbortReportExpired) {
+        const auto next = static_cast<std::uint32_t>(active) == 1 ? 0 : active - 1;
+        if (g_abortReportState.compare_exchange_weak(active, next)) return;
+    }
+}
+
 void ReportAllThreads(ReportScratch& scratch);
 void ReportStackCandidates(std::uint64_t rsp, int limit, std::uint64_t span);
 void ReportCallTrace(ReportScratch& scratch);
@@ -614,7 +672,7 @@ void ReportAllThreads(ReportScratch& scratch) {
     std::size_t skippedCount = 0;
     if (Thread32First(snapshot, &entry)) {
         do {
-            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == current) continue;
+            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == current || entry.th32ThreadID == g_endDeadlineThread) continue;
             if (capturedCount >= sizeof(captured) / sizeof(captured[0])) {
                 ++skippedCount;
                 continue;
@@ -662,6 +720,8 @@ DWORD WINAPI HangWatchdog(LPVOID param) {
     Libc::SetHostMxcsr();
     const auto seconds = static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(param));
     Sleep(static_cast<DWORD>(seconds * 1000ull));
+    ArmDumpDeadline();
+    LibcRunEndFlush_nid_no_patch();
     Report("\nFATAL: timed dump after %llu s (APS5_HANG_DUMP_SECS); aborting\n", seconds);
     ReportCallTrace(g_watchdogScratch);
     ReportAllThreads(g_watchdogScratch);
@@ -704,8 +764,10 @@ void ReportBacktrace(const char* what, bool reportThreads) {
 }
 
 void AbortSignalHandler(int) {
+    const bool deadlineArmed = BeginAbortReport();
     ReportBacktrace("abort() (SIGABRT)", true);
     LibcRunFailureReports_nid_no_patch();
+    if (deadlineArmed) EndAbortReport();
 }
 
 void InvalidParameterHandler(const wchar_t*, const wchar_t*, const wchar_t*, unsigned, std::uintptr_t) {
@@ -722,6 +784,7 @@ struct ExitReporter {
 } g_exitReporter;
 
 const bool g_crashReportInstalled = [] {
+    InstallEndDeadline();
     g_sse4aEmulation = !IsEnvironmentSet("APS5_NO_SSE4A_EMULATION");
     g_sse4aTrace = IsEnvironmentSet("APS5_TRACE_SSE4A");
     AddVectoredExceptionHandler(1, ReportCrash);
