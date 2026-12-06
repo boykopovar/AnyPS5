@@ -577,9 +577,12 @@ TFloat ParseFloat(const char* text, char** end, TFloat (*parse)(const char*, cha
     if (!hexadecimal) {
         if constexpr (std::is_same_v<TFloat, double>) {
             const std::uint64_t bits = std::bit_cast<std::uint64_t>(value);
-            if (FlushToZeroEnabled() && (bits & 0x7fffffffffffffffull) != 0 && (bits & 0x7ff0000000000000ull) == 0) {
+            constexpr std::uint64_t signMask = 1ull << 63;
+            constexpr auto minimumNormalBits = std::bit_cast<std::uint64_t>(std::numeric_limits<double>::min());
+            const std::uint64_t magnitude = bits & ~signMask;
+            if (FlushToZeroEnabled() && magnitude - 1 < minimumNormalBits - 1) {
                 errno = ERANGE;
-                return std::signbit(value) ? -TFloat{0} : TFloat{0};
+                return std::bit_cast<double>(bits & signMask);
             }
         }
         return value;
