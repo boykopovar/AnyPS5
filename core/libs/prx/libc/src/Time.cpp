@@ -669,7 +669,9 @@ int64_t APS5_VABI _Xtime_get_ticks_nid_postfix() {
 }
 
 std::int64_t APS5_VABI _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix() {
-    return _Xtime_get_ticks_nid_postfix();
+    std::int64_t micros{};
+    if (!ReadRealtimeMicroseconds(micros)) throw std::runtime_error("steady_clock::now_v1_compat: host realtime read failed");
+    return micros;
 }
 
 std::int64_t APS5_VABI _ZNSt3__16chrono12system_clock3nowEv_nid_postfix() noexcept {
