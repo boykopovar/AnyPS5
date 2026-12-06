@@ -1891,6 +1891,7 @@ void RunSrc(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         result |= AJM_RESULT_NOT_ENOUGH_ROOM;
     }
     AJM_TRACE("[ajm] instance %u src run flags 0x%llx: %zu input bytes, %zu output bytes -> result 0x%x, consumed %zu, produced %zu, %u ch, %u -> %u Hz\n", job.instance, static_cast<unsigned long long>(job.flags), input.size(), pcmOutputs.capacity, static_cast<unsigned>(result), consumed, pcmOutputs.produced, instance.srcChannels, instance.srcInputRate, instance.srcOutputRate);
+    pcmOutputs.Flush();
     WriteRunSideband(job, instance, result, consumed, pcmOutputs.produced, 1, CurrentFormat(instance));
 }
 
