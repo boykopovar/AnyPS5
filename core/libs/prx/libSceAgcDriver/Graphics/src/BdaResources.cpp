@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Graphics/include/BdaResources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
@@ -43,21 +44,44 @@ struct TableCache {
 };
 
 struct TableBlock {
-    TableBlock(const Context& context, std::size_t bytes) : device(context.device), buffer(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) {}
+    TableBlock(const Context& context, std::size_t bytes) : device(context.device), buffer(context, bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT), pool(GetBufferPool(context).get()), bytes(static_cast<std::size_t>(buffer.AllocationBytes())), ageNode{this}, countNode{this}, agePosition(ageNode.begin()), countPosition(countNode.begin()) {}
     VkDevice device;
     Buffer buffer;
+    const BufferPool* pool;
+    std::size_t bytes;
     std::vector<ShaderRecompiler::BdaAbi::Range> ranges;
+    std::list<TableBlock*> ageNode;
+    std::list<TableBlock*> countNode;
+    std::list<TableBlock*>::iterator agePosition;
+    std::list<TableBlock*>::iterator countPosition;
 };
 
 struct RetiredTables {
     AgcDriver::Mutex mutex;
-    bool serving = false;
+    std::atomic<bool> serving{false};
     VkDevice device = VK_NULL_HANDLE;
     std::size_t budget = 0;
-    std::vector<std::unique_ptr<TableBlock>> tables;
+    std::list<TableBlock*> oldestFirst;
+    std::unordered_map<std::size_t, std::list<TableBlock*>> byRangeCount;
     std::size_t bytes = 0;
     std::atomic<std::uint64_t> patchedTables{0};
     std::atomic<std::uint64_t> patchedRanges{0};
+    std::atomic<std::uint64_t> notKept{0};
+};
+
+struct LeavingTables {
+    LeavingTables() = default;
+    LeavingTables(const LeavingTables&) = delete;
+    LeavingTables& operator=(const LeavingTables&) = delete;
+    ~LeavingTables() {
+        for (auto* table : tables) delete table;
+    }
+    std::list<TableBlock*> tables;
+};
+
+struct TableSource {
+    bool served = false;
+    std::unique_ptr<TableBlock> retired;
 };
 
 RetiredTables& retiredTables() {
@@ -65,38 +89,57 @@ RetiredTables& retiredTables() {
     return *retired;
 }
 
-std::unique_ptr<TableBlock> takeRetiredTable(VkDevice device, std::size_t ranges) {
-    auto& retired = retiredTables();
-    std::lock_guard lock(retired.mutex);
-    if (!retired.serving || retired.device != device) return nullptr;
-    const auto found = std::find_if(retired.tables.rbegin(), retired.tables.rend(), [&](const std::unique_ptr<TableBlock>& kept) { return kept->ranges.size() == ranges; });
-    if (found == retired.tables.rend()) return nullptr;
-    auto table = std::move(*found);
-    retired.tables.erase(std::next(found).base());
-    retired.bytes -= table->buffer.Bytes().size();
-    return table;
+void unkeepTable(RetiredTables& retired, TableBlock& table, std::list<TableBlock*>& into) noexcept {
+    const auto stack = retired.byRangeCount.find(table.ranges.size());
+    into.splice(into.end(), retired.oldestFirst, table.agePosition);
+    table.countNode.splice(table.countNode.end(), stack->second, table.countPosition);
+    if (stack->second.empty()) retired.byRangeCount.erase(stack);
+    retired.bytes -= table.bytes;
 }
 
-void retireTable(TableBlock* block) noexcept {
-    std::unique_ptr<TableBlock> owned(block);
-    std::vector<std::unique_ptr<TableBlock>> dropped;
-    try {
-        const auto bytes = owned->buffer.Bytes().size();
-        auto& retired = retiredTables();
-        std::lock_guard lock(retired.mutex);
-        if (!retired.serving || retired.device != owned->device || bytes > retired.budget) return;
-        retired.tables.reserve(retired.tables.size() + 1);
-        std::size_t oldest = 0;
-        std::size_t leaving = 0;
-        while (retired.bytes - leaving + bytes > retired.budget) leaving += retired.tables[oldest++]->buffer.Bytes().size();
-        dropped.reserve(oldest);
-        for (std::size_t index = 0; index < oldest; ++index) dropped.push_back(std::move(retired.tables[index]));
-        retired.tables.erase(retired.tables.begin(), retired.tables.begin() + static_cast<std::ptrdiff_t>(oldest));
-        retired.bytes -= leaving;
-        retired.tables.push_back(std::move(owned));
-        retired.bytes += bytes;
-    } catch (...) {
+std::size_t unkeepTables(RetiredTables& retired, std::list<TableBlock*>& into, const BufferPool* pool) noexcept {
+    std::size_t bytes = 0;
+    for (auto next = retired.oldestFirst.begin(); next != retired.oldestFirst.end();) {
+        auto& table = **next++;
+        if (pool != nullptr && table.pool != pool) continue;
+        bytes += table.bytes;
+        unkeepTable(retired, table, into);
     }
+    return bytes;
+}
+
+TableSource tableSource(VkDevice device, std::size_t ranges) {
+    auto& retired = retiredTables();
+    if (!retired.serving.load(std::memory_order_acquire)) return {};
+    std::lock_guard lock(retired.mutex);
+    if (!retired.serving.load(std::memory_order_relaxed) || retired.device != device) return {};
+    const auto stack = retired.byRangeCount.find(ranges);
+    if (stack == retired.byRangeCount.end()) return {true, nullptr};
+    auto* const table = stack->second.back();
+    unkeepTable(retired, *table, table->ageNode);
+    return {true, std::unique_ptr<TableBlock>(table)};
+}
+
+void retireTable(TableBlock* table) noexcept {
+    LeavingTables leaving;
+    auto& retired = retiredTables();
+    std::lock_guard lock(retired.mutex);
+    std::list<TableBlock*>* stack = nullptr;
+    if (retired.serving.load(std::memory_order_relaxed) && retired.device == table->device && table->bytes <= retired.budget) {
+        try {
+            stack = &retired.byRangeCount[table->ranges.size()];
+        } catch (...) {
+            retired.notKept.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    if (stack == nullptr) {
+        leaving.tables.splice(leaving.tables.end(), table->ageNode);
+        return;
+    }
+    retired.oldestFirst.splice(retired.oldestFirst.end(), table->ageNode);
+    stack->splice(stack->end(), table->countNode);
+    retired.bytes += table->bytes;
+    while (retired.bytes > retired.budget) unkeepTable(retired, *retired.oldestFirst.front(), leaving.tables);
 }
 
 bool sameRanges(const std::vector<ShaderRecompiler::BdaAbi::Range>& left, const std::vector<ShaderRecompiler::BdaAbi::Range>& right);
@@ -491,29 +534,35 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
     }
     Require(ShaderRecompiler::BdaAbi::RangesOrdered(ranges.data(), ranges.size()), "BDA table ranges do not ascend by begin");
     for (const auto& range : ranges) Require((range.permissions & ShaderRecompiler::BdaAbi::Write) == 0 || range.end <= ShaderRecompiler::BdaAbi::WrittenAddressLimit, "a writable BDA range ends past the addresses the written-page record can hold");
-    auto block = takeRetiredTable(context.device, ranges.size());
-    const bool retired = block != nullptr;
-    if (!retired) block = std::make_unique<TableBlock>(context, tableBytes);
+    auto source = tableSource(context.device, ranges.size());
     const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
-    auto* const bytes = block->buffer.Bytes().data();
-    std::memcpy(bytes, &header, sizeof(header));
-    if (retired) {
-        std::uint64_t written = 0;
-        for (std::size_t index = 0; index < ranges.size(); ++index) {
-            if (std::memcmp(&block->ranges[index], &ranges[index], sizeof(ranges[index])) == 0) continue;
-            block->ranges[index] = ranges[index];
-            std::memcpy(bytes + sizeof(header) + index * sizeof(ranges[index]), &ranges[index], sizeof(ranges[index]));
-            ++written;
-        }
-        auto& counters = retiredTables();
-        counters.patchedTables.fetch_add(1, std::memory_order_relaxed);
-        counters.patchedRanges.fetch_add(written, std::memory_order_relaxed);
+    if (!source.served) {
+        table = std::make_shared<Buffer>(context, tableBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        std::memcpy(table->Bytes().data(), &header, sizeof(header));
+        if (!ranges.empty()) std::memcpy(table->Bytes().data() + sizeof(header), ranges.data(), ranges.size() * sizeof(ranges.front()));
     } else {
-        if (!ranges.empty()) std::memcpy(bytes + sizeof(header), ranges.data(), ranges.size() * sizeof(ranges.front()));
-        block->ranges.assign(ranges.begin(), ranges.end());
+        const bool retired = source.retired != nullptr;
+        auto block = retired ? std::move(source.retired) : std::make_unique<TableBlock>(context, tableBytes);
+        auto* const bytes = block->buffer.Bytes().data();
+        std::memcpy(bytes, &header, sizeof(header));
+        if (retired) {
+            std::uint64_t written = 0;
+            for (std::size_t index = 0; index < ranges.size(); ++index) {
+                if (std::memcmp(&block->ranges[index], &ranges[index], sizeof(ranges[index])) == 0) continue;
+                block->ranges[index] = ranges[index];
+                std::memcpy(bytes + sizeof(header) + index * sizeof(ranges[index]), &ranges[index], sizeof(ranges[index]));
+                ++written;
+            }
+            auto& counters = retiredTables();
+            counters.patchedTables.fetch_add(1, std::memory_order_relaxed);
+            counters.patchedRanges.fetch_add(written, std::memory_order_relaxed);
+        } else {
+            if (!ranges.empty()) std::memcpy(bytes + sizeof(header), ranges.data(), ranges.size() * sizeof(ranges.front()));
+            block->ranges.assign(ranges.begin(), ranges.end());
+        }
+        auto* const tableBuffer = &block->buffer;
+        table = std::shared_ptr<Buffer>(std::shared_ptr<TableBlock>(block.release(), &retireTable), tableBuffer);
     }
-    auto* const tableBuffer = &block->buffer;
-    table = std::shared_ptr<Buffer>(std::shared_ptr<TableBlock>(block.release(), &retireTable), tableBuffer);
     if (tableCacheEnabled()) {
         std::lock_guard lock(cache.mutex);
         ++cache.misses;
@@ -529,26 +578,34 @@ BdaResources::BdaResources(const Context& context, const GuestBufferMemory& memo
 }
 
 void BdaResources::ServeRetiredTables(VkDevice device, std::size_t budget) {
-    std::vector<std::unique_ptr<TableBlock>> dropped;
+    if (!tableCacheEnabled()) return;
+    LeavingTables dropped;
     auto& retired = retiredTables();
     std::lock_guard lock(retired.mutex);
-    if (retired.serving && retired.device == device && retired.budget == budget) return;
-    dropped.swap(retired.tables);
-    retired.bytes = 0;
+    if (retired.serving.load(std::memory_order_relaxed) && retired.device == device && retired.budget == budget) return;
+    unkeepTables(retired, dropped.tables, nullptr);
     retired.device = device;
     retired.budget = budget;
-    retired.serving = true;
+    retired.serving.store(true, std::memory_order_release);
+    BufferPool::ReleaseHostMemoryWith([](const BufferPool* refused) noexcept { ReleaseRetiredTables(refused); });
 }
 
 void BdaResources::DropRetiredTables(VkDevice device) {
-    std::vector<std::unique_ptr<TableBlock>> dropped;
+    LeavingTables dropped;
     auto& retired = retiredTables();
     std::lock_guard lock(retired.mutex);
-    if (!retired.serving || retired.device != device) return;
-    dropped.swap(retired.tables);
-    retired.bytes = 0;
+    if (!retired.serving.load(std::memory_order_relaxed) || retired.device != device) return;
+    BufferPool::ReleaseHostMemoryWith(nullptr);
+    unkeepTables(retired, dropped.tables, nullptr);
     retired.device = VK_NULL_HANDLE;
-    retired.serving = false;
+    retired.serving.store(false, std::memory_order_release);
+}
+
+std::size_t BdaResources::ReleaseRetiredTables(const BufferPool* pool) noexcept {
+    LeavingTables dropped;
+    auto& retired = retiredTables();
+    std::lock_guard lock(retired.mutex);
+    return unkeepTables(retired, dropped.tables, pool);
 }
 
 std::size_t BdaResources::RetiredTableBytes() {
@@ -567,6 +624,7 @@ BdaResources::TableCacheStats BdaResources::TableCacheCounters() {
     const auto& retired = retiredTables();
     stats.patchedTables = retired.patchedTables.load(std::memory_order_relaxed);
     stats.patchedRanges = retired.patchedRanges.load(std::memory_order_relaxed);
+    stats.retiredNotKept = retired.notKept.load(std::memory_order_relaxed);
     return stats;
 }
 

@@ -78,11 +78,13 @@ public:
         std::uint64_t firstEmpty = 0;
         std::uint64_t patchedTables = 0;
         std::uint64_t patchedRanges = 0;
+        std::uint64_t retiredNotKept = 0;
     };
     static TableCacheStats TableCacheCounters();
     static constexpr std::size_t RetiredTableBudget = std::size_t{32} << 20u;
     static void ServeRetiredTables(VkDevice device, std::size_t budget = RetiredTableBudget);
     static void DropRetiredTables(VkDevice device);
+    static std::size_t ReleaseRetiredTables(const BufferPool* pool) noexcept;
     static std::size_t RetiredTableBytes();
 
 private:
