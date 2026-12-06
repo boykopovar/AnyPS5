@@ -1,14 +1,26 @@
 #include "prx/libSceAgc/DcbState/include/ContextState.hpp"
 
 #include "prx/libSceAgc/Command/include/Packet.hpp"
+#include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
 #include <cstdint>
-#include <cstddef>
 #include "SceTypes.hpp"
-#include "prx/libc/include/General.hpp"
 
 extern "C" {
 
 uint32_t* APS5_VABI sceAgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
+    if (operation == 3) {
+        Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
+        auto* first = Agc::Command::TryAllocate(buf, 3, __func__);
+        if (first == nullptr) return nullptr;
+        first[0] = Agc::Command::Header(0x28u, 3);
+        first[1] = 0;
+        first[2] = 0x80018001u;
+        auto* second = Agc::Command::TryAllocate(buf, 2, __func__);
+        if (second == nullptr) return nullptr;
+        second[0] = Agc::Command::Header(0x12u, 2);
+        second[1] = 1;
+        return sceAgcDcbContextStateOp_0100(buf, 0) == nullptr ? nullptr : first;
+    }
     if (operation != 1) {
         return sceAgcDcbContextStateOp_0100(buf, operation);
     }
@@ -45,8 +57,16 @@ uint32_t* APS5_VABI sceAgcDcbContextStateOp_0100(CommandBuffer* buf, uint32_t op
         }
     };
     if (operation == 0) {
-        append(5);
-        return first;
+        const auto registers = Agc::Command::GetCurrentDefaultCxRegisters();
+        auto* packet = Agc::Command::TryAllocate(buf, 5, function);
+        if (packet == nullptr) return nullptr;
+        const auto pointer = reinterpret_cast<std::uintptr_t>(registers.data());
+        packet[0] = Agc::Command::Header(0x9fu, 5);
+        packet[1] = static_cast<std::uint32_t>(pointer) & ~3u;
+        packet[2] = static_cast<std::uint32_t>(pointer >> 32u);
+        packet[3] = 0x80000000u;
+        packet[4] = static_cast<std::uint32_t>(registers.size()) & 0x3fffu;
+        return packet;
     }
     if (operation == 2) {
         append(3);
