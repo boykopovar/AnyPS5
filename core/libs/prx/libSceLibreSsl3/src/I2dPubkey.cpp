@@ -55,7 +55,7 @@ public:
         }
         if (!ValidSpan(destination_, bytes_)) return;
         hostWrite_.emplace(destination_, bytes_);
-        valid_ = GuestWritable_nid_no_patch(destination_, bytes_);
+        valid_ = hostWrite_->Open() && GuestWritable_nid_no_patch(destination_, bytes_);
     }
 
     bool Valid() const {
