@@ -4,6 +4,8 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -22,7 +24,9 @@
 #include <array>
 #include <cstdio>
 #include <cstdlib>
+#include <filesystem>
 #include <iostream>
+#include <random>
 #include <memory>
 #include <span>
 #include <stdexcept>
@@ -189,6 +193,14 @@ void Same(const std::vector<std::uint32_t>& actual, const std::vector<std::uint3
     }
 }
 
+void SetEnvironment(const char* name, const std::string& value) {
+#ifdef _WIN32
+    Require(_putenv_s(name, value.c_str()) == 0, std::string("cannot set ") + name);
+#else
+    Require(setenv(name, value.c_str(), 1) == 0, std::string("cannot set ") + name);
+#endif
+}
+
 void Staged(std::span<std::uint32_t> output, const Launch& launch, const std::vector<std::uint32_t>& expected, bool selects, const std::string& name) {
     AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::WindowSelects, false);
     Same(Run(output, launch), expected, name + " with the switch unset");
@@ -196,6 +208,16 @@ void Staged(std::span<std::uint32_t> output, const Launch& launch, const std::ve
     AgcDriver::Graphics::RuntimeSwitches::Assign(RuntimeSwitch::WindowSelects, true);
     Same(Run(output, launch), expected, name + " at the first dispatch with the switch set");
     Require(AgcDriver::VulkanDevice::WindowSelectDispatches() == before, name + ": the first dispatch with the switch set ran the select form before its pipeline was built in the background");
+    if (selects) {
+        using namespace AgcDriver::Graphics;
+        FlushPipelineInputs();
+        const auto inputs = ReadPipelineInputs(PipelineInputsPath());
+        const auto recordedSelect = [](const PipelineInputRequest& input) {
+            return ShaderRecompiler::RequestSerializer{}.Deserialize(input.request).request.target.windowSelects;
+        };
+        Require(inputs.headerValid && std::ranges::any_of(inputs.requests, recordedSelect),
+                "the first fallback dispatch did not preserve the staged window-select request");
+    }
     AgcDriver::DriverDetail::AwaitLibraryPrebuilds();
     Same(Run(output, launch), expected, name + " after the background build with the switch set");
     Require(AgcDriver::VulkanDevice::WindowSelectDispatches() == before + (selects ? 1u : 0u), name + (selects ? ": the dispatch after the background build did not run the select form" : ": a program without a register window ran the select form"));
@@ -239,6 +261,22 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
         Require(argc == 1 || mode == "--forms" || mode == "--dispatch" || mode == "--oversized", "usage: agc_driver_window_selects_tests [--forms|--dispatch|--oversized]");
+        struct CacheDirectory {
+            std::filesystem::path path;
+            ~CacheDirectory() {
+                if (path.empty()) return;
+                std::error_code error;
+                std::filesystem::remove_all(path, error);
+            }
+        } cache;
+        if (argc == 1 || mode == "--dispatch") {
+            cache.path = std::filesystem::temp_directory_path() / ("anyps5-window-input-" + std::to_string(std::random_device{}()));
+            Require(std::filesystem::create_directory(cache.path), "cannot create the window-select input store directory");
+            SetEnvironment("ANYPS5_SHADER_CACHE_DIR", cache.path.string());
+            SetEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
+            SetEnvironment("APS5_NO_PIPELINE_JOURNAL", "0");
+            SetEnvironment("APS5_PIPELINE_INPUTS", "1");
+        }
         std::weak_ptr<AgcDriver::VulkanDevice> expiredDevice;
         {
             std::shared_ptr<AgcDriver::VulkanDevice> device(OpenVulkanTestDevice());
