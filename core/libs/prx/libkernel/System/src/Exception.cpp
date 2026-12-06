@@ -10,6 +10,7 @@
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
 #include "prx/libkernel/System/include/FaultSignals.hpp"
+#include "prx/libkernel/System/include/GuestFpState.hpp"
 #include "prx/libkernel/System/include/UserContext.hpp"
 #include <vector>
 #include <algorithm>
@@ -196,8 +197,11 @@ void CallHandler(GuestExceptionHandler handler, int signum, GuestUcontext& ucont
     m.ownedfp = FpOwnedFpu;
     const std::uint32_t mxcsrMask = FpWord(m, MxcsrMaskOffset);
     LogGuestExceptionContext(signum, m);
-    if (siginfo) RunSiginfoFaultHandler(signum, SiginfoCode(signum, trap, hostCode), trap.number == TrapPage ? trap.address : m.rip, trap.number, &ucontext);
-    else handler(signum, &ucontext);
+    {
+        const GuestFpState::Scope guestFp;
+        if (siginfo) RunSiginfoFaultHandler(signum, SiginfoCode(signum, trap, hostCode), trap.number == TrapPage ? trap.address : m.rip, trap.number, &ucontext);
+        else handler(signum, &ucontext);
+    }
     SetFpWord(m, MxcsrOffset, FpWord(m, MxcsrOffset) & (mxcsrMask != 0 ? mxcsrMask : DefaultMxcsrMask));
     SetFpWord(m, MxcsrMaskOffset, mxcsrMask);
 }
