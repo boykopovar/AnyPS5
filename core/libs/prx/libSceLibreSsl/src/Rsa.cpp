@@ -1419,6 +1419,7 @@ void AppendGuestBytes(std::vector<unsigned char>& destination, const unsigned ch
 }
 
 bool CopyGuestDerObject(const unsigned char* source, std::int64_t available, std::vector<unsigned char>& destination, const char* function) {
+    constexpr std::uint64_t MaxPublicKeyDerBytes = 1024 * 1024;
     if (available <= 0) return false;
     std::int64_t remaining = available;
     std::size_t offset = 0;
@@ -1430,7 +1431,9 @@ bool CopyGuestDerObject(const unsigned char* source, std::int64_t available, std
     };
     const unsigned char first = readByte();
     const bool constructed = (first & 0x20) != 0;
-    const int tag = first & 0x1F;
+    const int tagClass = first & 0xC0;
+    int tag = first & 0x1F;
+    if (tagClass != 0 || !constructed) return false;
     if (tag == 0x1F) {
         if (--remaining == 0) return false;
         long value = 0;
@@ -1441,15 +1444,18 @@ bool CopyGuestDerObject(const unsigned char* source, std::int64_t available, std
             if (value > (INT_MAX >> 7)) return false;
             byte = readByte();
         }
+        value = value << 7 | (byte & 0x7F);
+        tag = static_cast<int>(value);
         if (--remaining == 0) return false;
     } else {
         if (--remaining == 0) return false;
     }
+    if (tag != 16) return false;
     int lengthBytes = static_cast<int>(remaining);
     if (lengthBytes-- < 1) return false;
     const unsigned char lengthFirst = readByte();
     if (lengthFirst == 0x80) {
-        return constructed;
+        return true;
     }
     std::uint64_t contentLength = 0;
     if (lengthFirst & 0x80) {
@@ -1472,6 +1478,7 @@ bool CopyGuestDerObject(const unsigned char* source, std::int64_t available, std
     if (contentLength > static_cast<std::uint64_t>(INT64_MAX)) return false;
     const auto header = static_cast<std::int64_t>(offset);
     if (contentLength > static_cast<std::uint64_t>(available - header)) return false;
+    if (contentLength > MaxPublicKeyDerBytes) NotImplemented_nid_no_patch(function);
     AppendGuestBytes(destination, source + offset, static_cast<std::size_t>(contentLength), function, "DER input");
     return true;
 }
@@ -1718,14 +1725,40 @@ LibreSslRsa* APS5_VABI d2i_RSA_PUBKEY_nid_postfix(LibreSslRsa** out, const unsig
         }
     }
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(input, sizeof(*input)) && (!out || GuestWritable_nid_no_patch(out, sizeof(*out)));
-    const bool stored = writable && GuestCopyOut_nid_no_patch(input, &next, sizeof(next)) && (!out || GuestCopyOut_nid_no_patch(out, &rsa, sizeof(rsa)));
-    errno = savedErrno;
-    if (!stored) {
-        RSA_free_nid_postfix(rsa);
-        throw std::invalid_argument(std::string(__func__) + ": unwritable input or output pointer");
+    if (out) {
+        const bool wroteOut = GuestCopyOut_nid_no_patch(out, &rsa, sizeof(rsa));
+        if (!wroteOut) {
+            errno = savedErrno;
+            RSA_free_nid_postfix(rsa);
+            throw std::invalid_argument(std::string(__func__) + ": unwritable output pointer");
+        }
+        if (!GuestCopyOut_nid_no_patch(input, &next, sizeof(next))) {
+            GuestCopyOut_nid_no_patch(out, &previous, sizeof(previous));
+            errno = savedErrno;
+            RSA_free_nid_postfix(rsa);
+            throw std::invalid_argument(std::string(__func__) + ": unwritable input pointer");
+        }
+        errno = savedErrno;
+        if (previous) {
+            try {
+                RSA_free_nid_postfix(previous);
+            } catch (...) {
+                const int rollbackErrno = errno;
+                GuestCopyOut_nid_no_patch(out, &previous, sizeof(previous));
+                GuestCopyOut_nid_no_patch(input, &data, sizeof(data));
+                errno = rollbackErrno;
+                RSA_free_nid_postfix(rsa);
+                throw;
+            }
+        }
+        return rsa;
     }
-    if (previous) RSA_free_nid_postfix(previous);
+    const bool wroteInput = GuestCopyOut_nid_no_patch(input, &next, sizeof(next));
+    errno = savedErrno;
+    if (!wroteInput) {
+        RSA_free_nid_postfix(rsa);
+        throw std::invalid_argument(std::string(__func__) + ": unwritable input pointer");
+    }
     return rsa;
 }
 
