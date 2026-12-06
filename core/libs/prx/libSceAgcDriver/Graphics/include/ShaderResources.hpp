@@ -82,6 +82,7 @@ void OverrideCacheBudgetForTest(std::uint64_t bytes);
 void SampledFromStorageForTest(bool enabled);
 std::uint64_t SampledTextureCacheBudget(const Context& context);
 std::shared_ptr<Texture> CachedSampledTexture(const Context& context, std::span<const std::uint32_t> words, VkImageViewType multisampleViewType = VK_IMAGE_VIEW_TYPE_2D);
+std::shared_ptr<Texture> CachedTableTexture(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint64_t guestBytes, bool depthCompare);
 bool SampledTexturesShareEntry(std::span<const std::uint32_t> first, std::span<const std::uint32_t> second);
 bool AnyPendingCpuWrites(const Context& context);
 bool CompletePendingCpuWrites(const Context& context, std::uint64_t address, std::size_t bytes);
@@ -205,6 +206,54 @@ struct ImageTableReuseCounts {
     std::uint64_t entryMemoHits = 0;
 };
 ImageTableReuseCounts ImageTableReuses();
+enum class TableVramClass : std::uint8_t { CompressedKept, Decompressed, Uncompressed, Widened, StorageView, Other, Count };
+enum class TableVramDuplicate : std::uint8_t { StorageCopy, Extent, Layers, Levels, Swizzle, Nothing, Count };
+enum class TableVramMiss : std::uint8_t { DepthCopy, OtherCopy, CopyBesideSnapshot, DepthCompare, Dcc, MinLod, Format, Extent, Pitch, Tile, Layers, Levels, Fits, Count };
+struct TableVramImage {
+    const void* identity = nullptr;
+    std::uint64_t base = 0;
+    std::uint64_t guestBytes = 0;
+    std::uint64_t viewedGuestBytes = 0;
+    std::uint64_t required = 0;
+    std::uint64_t allocated = 0;
+    std::uint32_t format = 0;
+    TableVramClass kind = TableVramClass::Other;
+    bool standalone = false;
+    bool storageCopy = false;
+    std::uint32_t width = 0;
+    std::uint32_t height = 0;
+    std::uint32_t layers = 0;
+    std::uint32_t levels = 0;
+    std::uint32_t swizzle = 0;
+    GuestTextureResource surface{};
+    bool depthCopy = false;
+    bool depthCompare = false;
+    bool residentLevels = false;
+    std::uint32_t viewedLevels = 0;
+};
+TableVramMiss StorageViewMiss(const TableVramImage& view, const TableVramImage& other);
+struct TableVramSummary {
+    std::uint64_t images = 0;
+    std::uint64_t bases = 0;
+    std::uint64_t guest = 0;
+    std::uint64_t viewedGuest = 0;
+    std::uint64_t required = 0;
+    std::uint64_t allocated = 0;
+    std::uint64_t unviewed = 0;
+    std::uint64_t standalone = 0;
+    std::uint64_t standalonePages = 0;
+    std::uint64_t overlapping = 0;
+    std::uint64_t sameBaseFormat = 0;
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramDuplicate::Count)> duplicates{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramDuplicate::Count)> duplicateImages{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramMiss::Count)> misses{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramMiss::Count)> missImages{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramClass::Count)> classImages{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramClass::Count)> classGuest{};
+    std::array<std::uint64_t, static_cast<std::size_t>(TableVramClass::Count)> classAllocated{};
+};
+TableVramSummary SummarizeTableVram(std::vector<TableVramImage> images);
+std::string TableVramLine(std::uint32_t entries, const char* outcome, std::uint64_t bound, const TableVramSummary& summary);
 std::uint64_t SampledTexturesCleared();
 std::uint64_t SampledSnapshotsDigested();
 std::uint64_t SampledTexturesImported();
@@ -247,6 +296,7 @@ public:
         DrawBindings(const DrawBindings&) = delete;
         DrawBindings& operator=(const DrawBindings&) = delete;
         struct Snapshot {
+            std::size_t allocation;
             std::uint64_t address;
             std::shared_ptr<Buffer> buffer;
             VkDeviceSize offset = 0;
@@ -302,7 +352,7 @@ public:
     // Deferred completion: MarkGpuWrites registers the results the recorded work leaves on the GPU
     // (storage images stay there; buffer ranges are noted so CPU reads wait); WriteBackBuffers runs
     // once the work completed.
-    void MarkGpuWrites(Recorder& recorder);
+    void MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings = nullptr);
     void WriteBackBuffers();
     // Whether WriteBackBuffers has anything the CPU must see (copied written buffers, BDA faults).
     bool NeedsCompletion() const { return (bda != nullptr && faultChecks) || guestMemory.HasCopiedWrites(); }
@@ -513,6 +563,7 @@ private:
         std::uint32_t adjustment;
     };
     void writeDataWords(VkCommandBuffer commands, std::size_t allocation, std::span<const std::uint32_t> words) const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> readsLeftInPlace(const DrawBindings& bindings) const;
     bool dataBufferHolds(std::size_t allocation, std::span<const std::uint32_t> words) const;
 
     struct Binding {
@@ -779,7 +830,7 @@ private:
     };
     std::vector<FaultDescriptor> faultDescriptors;
     void prepareFaultSlot() const;
-    void writeDrawSets(DrawBindings& result, std::span<const std::size_t> selected, const BdaResources* faultRecord) const;
+    void writeDrawSets(DrawBindings& result, const BdaResources* faultRecord) const;
     std::shared_ptr<std::atomic<bool>> ownRecordBusy = std::make_shared<std::atomic<bool>>(false);
     mutable std::vector<VkDescriptorPoolSize> drawPoolSizes;
     // Guest buffer elements bound read-only: each use of this object skips that many pending-write
