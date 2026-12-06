@@ -510,6 +510,18 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
             GuestMemory::ChangedComparedPages(span.address, static_cast<std::size_t>(span.bytes), written);
             blocks.insert(blocks.end(), written.begin(), written.end());
         }
+        std::vector<std::byte> edgeBytes;
+        for (const auto& span : spans) {
+            const auto end = span.address + span.bytes;
+            for (auto edge = comparedEdges.lower_bound(span.address & ~std::uint64_t{HostPageBytes - 1}); edge != comparedEdges.end() && edge->first < end; ++edge) {
+                const auto begin = std::max(span.address, edge->first);
+                const auto stop = std::min(end, edge->first + edge->second.size());
+                if (begin >= stop) continue;
+                edgeBytes.resize(static_cast<std::size_t>(stop - begin));
+                readGuest(begin, edgeBytes);
+                if (!std::equal(edgeBytes.begin(), edgeBytes.end(), edge->second.begin() + (begin - edge->first))) blocks.emplace_back(begin, stop);
+            }
+        }
     };
     if (!releasing) collectBlocks();
     auto& driver = DriverDetail::Driver::Get();
@@ -541,18 +553,6 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         releaseRanges = newRanges();
         added = releaseRanges;
         collectBlocks();
-    }
-    std::vector<std::byte> edgeBytes;
-    for (const auto& span : spans) {
-        const auto end = span.address + span.bytes;
-        for (auto edge = comparedEdges.lower_bound(span.address & ~std::uint64_t{HostPageBytes - 1}); edge != comparedEdges.end() && edge->first < end; ++edge) {
-            const auto begin = std::max(span.address, edge->first);
-            const auto stop = std::min(end, edge->first + edge->second.size());
-            if (begin >= stop) continue;
-            edgeBytes.resize(static_cast<std::size_t>(stop - begin));
-            readGuest(begin, edgeBytes);
-            if (!std::equal(edgeBytes.begin(), edgeBytes.end(), edge->second.begin() + (begin - edge->first))) blocks.emplace_back(begin, stop);
-        }
     }
     std::ranges::sort(blocks);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;

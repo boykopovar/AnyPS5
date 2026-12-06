@@ -18,12 +18,30 @@
 #include <string_view>
 #include <span>
 #include <barrier>
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include <new>
 
 namespace AgcDriver {
 
 struct VulkanDeviceTestAccess {
     static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::uint64_t Accept() {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return ++driver.accepted;
+    }
+    static void Complete(std::uint64_t serial) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        driver.markCompleted(serial);
+    }
 };
 
 }
@@ -866,6 +884,64 @@ bool testMapperWindowDeltas(const std::filesystem::path& directory, bool watched
     check(holds(reused, std::byte{0x11}), "restored host code missing at final boundary");
     check(holds(added + Page, std::byte{0x33}), "late host store missing at final boundary");
     return true;
+}
+
+std::atomic<bool> edgeProbed{false};
+std::uint64_t settlementEdge = 0;
+
+void probeSettlementEdge(std::uint64_t begin, std::size_t bytes) {
+    if (begin <= settlementEdge && settlementEdge - begin < bytes) edgeProbed.store(true);
+}
+
+void testMapperWindowEdgeSettlement(const std::filesystem::path& directory) {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    constexpr std::size_t Size = 65536;
+    GuestArena::MapperAccess access;
+    auto* memory = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(mapperAddress()));
+    GuestArena::GuestArenaCommit_nid_postfix(memory, Size, ReadWrite, Size);
+    if (AgcDriver::GuestMemory::Watched(address(memory), Size)) {
+        check(AgcDriver::GuestMemory::ImportWatched(address(memory), Size, [] { return true; }, false), "unwatching edge memory failed");
+    }
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory + 3, 5, true, true, true, true);
+    }
+    std::fill_n(memory + 3, 5, std::byte{0x11});
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    recorder->Suspend([] {});
+    memory[3] = std::byte{0x42};
+    settlementEdge = address(memory + 3);
+    edgeProbed = false;
+    const auto serial = DriverTestAccess::Accept();
+    AgcDriver::GuestMemory::SetFlushHook(&probeSettlementEdge);
+    struct Reset {
+        ~Reset() { AgcDriver::GuestMemory::SetFlushHook(nullptr); }
+    } reset;
+    std::jthread completion([serial](std::stop_token stop) {
+        while (!edgeProbed.load() && !stop.stop_requested()) std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+        DriverTestAccess::Complete(serial);
+    });
+    recorder->Suspend([] {});
+    completion.request_stop();
+    completion.join();
+    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    bool found = false;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind != FrameCallKind::Memory) continue;
+        for (const auto& chunk : reader.Chunks()) {
+            if (chunk.kind != FrameMemoryKind::Delta || chunk.group != call.values.at(0) || chunk.address != settlementEdge) continue;
+            const auto bytes = reader.Read(chunk);
+            if (bytes.empty() || bytes.front() != std::byte{0x42}) continue;
+            check(call.accepted == serial && call.completed == serial, "edge-only delta was published before outstanding work settled");
+            found = true;
+        }
+    }
+    check(found && edgeProbed.load(), "edge-only mutation was not captured");
 }
 
 std::atomic<std::uint32_t*> pendingResult{nullptr};
@@ -1980,6 +2056,7 @@ int main(int argc, char** argv) {
         else if (mode == "mapper_window_deltas" || mode == "mapper_window_deltas_watched") {
             if (!testMapperWindowDeltas(directory, mode == "mapper_window_deltas_watched")) return 77;
         }
+        else if (mode == "mapper_window_edge_settlement") testMapperWindowEdgeSettlement(directory);
         else if (mode == "unwatched") testUnwatched();
         else if (mode == "once") testPagesCollectedOnce(directory);
         else if (mode == "pending_result") testPendingResultRead(directory);
