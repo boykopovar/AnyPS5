@@ -26,6 +26,7 @@
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
 #include "prx/libc/include/general/AtomicSharedPtr.hpp"
+#include <mutex>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -6455,7 +6456,7 @@ void GuestBufferMemory::AddReadable(std::uint64_t address, std::size_t bytes) {
 }
 
 bool GuestBufferMemory::SpaceOnly() const {
-    return space != nullptr && lease.empty() && regions.empty() && space->sparseMirrors.empty() && space->copied.empty();
+    return space != nullptr && lease.empty() && regions.empty() && space->sparseMirrors.empty() && space->copied.empty() && shadowOverlays.empty();
 }
 
 bool GuestBufferMemory::SpaceHeld() const {
@@ -7023,6 +7024,91 @@ GuestBufferMemory::~GuestBufferMemory() {
     }
 }
 
+namespace {
+
+std::vector<ShaderRecompiler::BdaAbi::Range> applyShadowOverlays(std::span<const ShadowBdaOverlay> shadowOverlays, std::vector<ShaderRecompiler::BdaAbi::Range> ranges) {
+    if (shadowOverlays.empty() || ranges.empty()) return ranges;
+    std::vector<ShaderRecompiler::BdaAbi::Range> out;
+    out.reserve(ranges.size() + shadowOverlays.size() * 2u);
+    std::size_t first = 0;
+    for (const auto& range : ranges) {
+        if ((range.permissions & ShaderRecompiler::BdaAbi::Spill) != 0u) {
+            out.push_back(range);
+            continue;
+        }
+        while (first < shadowOverlays.size() && shadowOverlays[first].end <= range.begin) ++first;
+        auto cursor = range.begin;
+        for (auto index = first; index < shadowOverlays.size() && shadowOverlays[index].begin < range.end; ++index) {
+            const auto& ov = shadowOverlays[index];
+            if (ov.importBase > range.begin) continue;
+            if (range.deviceAddress != ov.importAddress + (range.begin - ov.importBase)) continue;
+            const auto subBegin = std::max(cursor, ov.begin);
+            const auto subEnd = std::min(range.end, ov.end);
+            if (subEnd <= subBegin) continue;
+            if (cursor < subBegin) {
+                auto prefix = range;
+                prefix.begin = cursor;
+                prefix.end = subBegin;
+                prefix.deviceAddress = range.deviceAddress + (cursor - range.begin);
+                out.push_back(prefix);
+            }
+            auto piece = range;
+            piece.begin = subBegin;
+            piece.end = subEnd;
+            piece.deviceAddress = ov.deviceAddress + (subBegin - ov.begin);
+            out.push_back(piece);
+            cursor = subEnd;
+        }
+        if (cursor < range.end) {
+            auto suffix = range;
+            suffix.begin = cursor;
+            suffix.end = range.end;
+            suffix.deviceAddress = range.deviceAddress + (cursor - range.begin);
+            out.push_back(suffix);
+        }
+    }
+    return out;
+}
+
+struct ShadowOverlayKey {
+    std::uint64_t begin = 0;
+    std::uint64_t end = 0;
+    VkDeviceAddress deviceAddress = 0;
+    bool operator==(const ShadowOverlayKey&) const = default;
+};
+
+std::uint64_t hashShadowOverlays(std::span<const ShadowBdaOverlay> overlays) {
+    std::uint64_t hash = 14695981039346656037ull;
+    const auto mix = [&](std::uint64_t value) {
+        hash ^= value;
+        hash *= 1099511628211ull;
+    };
+    mix(overlays.size());
+    for (const auto& ov : overlays) {
+        mix(ov.begin);
+        mix(ov.end);
+        mix(static_cast<std::uint64_t>(ov.deviceAddress));
+    }
+    return hash;
+}
+
+struct ShadowTableCache {
+    std::mutex mutex;
+    VkDevice device = VK_NULL_HANDLE;
+    std::uint64_t spaceSerial = 0;
+    std::uint64_t overlayDigest = 0;
+    std::vector<ShadowOverlayKey> key;
+    std::uint64_t serial = 0;
+    std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>> ranges;
+};
+
+ShadowTableCache& shadowTableCache() {
+    static ShadowTableCache cache;
+    return cache;
+}
+
+} // namespace
+
 bool GuestBufferMemory::gpuCopyEligible(const Region& region) const {
     if (!gpuCopiesEnabled() || region.sparse || !(region.hostBacked || region.writable)) return false;
     return region.end - region.begin <= gpuCopyLimit();
@@ -7550,9 +7636,61 @@ void GuestBufferMemory::UploadFinish(bool addressable, std::optional<std::pair<s
         if (profile) copyUs += microsecondsSince(copyStart);
     }
     if (addressable) StoreDepthExpandWrites(context);
-    if (heapsEnd > heapsBegin) StorageTexture::PublishShadowsOnly(heapsBegin, static_cast<std::size_t>(heapsEnd - heapsBegin), PublishScope::Whole, "address-based heaps");
+    if (heapsEnd > heapsBegin) {
+        const auto queried = static_cast<std::size_t>(heapsEnd - heapsBegin);
+        if (shadowOverlayAllowed && context.bufferDeviceAddress && UnitShadowEnabled()) {
+            shadowOverlays = CollectShadowBdaOverlays(context.device, heapsBegin, queried, addressStores);
+            if (recorder != nullptr) {
+                for (const auto& ov : shadowOverlays) recorder->Keep(ov.slab);
+            }
+        } else {
+            StorageTexture::PublishShadowsOnly(heapsBegin, queried, PublishScope::Whole, "address-based heaps");
+        }
+    }
     if (!gpuCopies.empty()) recordGpuCopies(gpuCopies, addressable);
     addAddressStoreSpans();
+    if (!shadowOverlays.empty() && space != nullptr && writes.empty() && regions.empty()) {
+        const auto digest = hashShadowOverlays(shadowOverlays);
+        auto& cache = shadowTableCache();
+        {
+            std::lock_guard lock(cache.mutex);
+            if (cache.device == context.device && cache.spaceSerial == space->serial && cache.overlayDigest == digest && cache.ranges != nullptr && cache.key.size() == shadowOverlays.size()) {
+                bool match = true;
+                for (std::size_t i = 0; i < shadowOverlays.size(); ++i) {
+                    const auto& ov = shadowOverlays[i];
+                    if (cache.key[i].begin != ov.begin || cache.key[i].end != ov.end || cache.key[i].deviceAddress != ov.deviceAddress) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    tableSerial = cache.serial;
+                    tableRanges = cache.ranges;
+                }
+            }
+        }
+        if (tableRanges == nullptr) {
+            auto built = std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(applyShadowOverlays(shadowOverlays, space->ranges));
+            std::vector<ShadowOverlayKey> key;
+            key.reserve(shadowOverlays.size());
+            for (const auto& ov : shadowOverlays) key.push_back({ov.begin, ov.end, ov.deviceAddress});
+            std::lock_guard lock(cache.mutex);
+            if (cache.device == context.device && cache.spaceSerial == space->serial && cache.overlayDigest == digest && cache.ranges != nullptr && cache.key == key) {
+                tableSerial = cache.serial;
+                tableRanges = cache.ranges;
+            } else {
+                const auto serial = Spaces().serials.fetch_add(1, std::memory_order_relaxed) + 1;
+                cache.device = context.device;
+                cache.spaceSerial = space->serial;
+                cache.overlayDigest = digest;
+                cache.key = std::move(key);
+                cache.serial = serial;
+                cache.ranges = built;
+                tableSerial = serial;
+                tableRanges = std::move(built);
+            }
+        }
+    }
     publishIntoMirrors();
     takeHeapReferences();
     ResidentBuffer::FlushChanged(context);
@@ -8527,7 +8665,7 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
         result.reserve(regions.size());
         for (const auto& region : regions) result.push_back(addressRange(region));
     }
-    if (writes.empty()) return result;
+    if (writes.empty()) return applyShadowOverlays(shadowOverlays, std::move(result));
     auto sortedWrites = writes;
     std::sort(sortedWrites.begin(), sortedWrites.end());
     std::vector<std::pair<std::uint64_t, std::uint64_t>> intervals;
@@ -8584,7 +8722,7 @@ std::vector<ShaderRecompiler::BdaAbi::Range> GuestBufferMemory::AddressRanges() 
         }
         append(range.end, false);
     }
-    return merged;
+    return applyShadowOverlays(shadowOverlays, std::move(merged));
 }
 
 std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderRecompiler::BdaAbi::Range>>>> GuestBufferMemory::TrySnapshotAddressSpace() noexcept {
@@ -8600,8 +8738,9 @@ std::optional<std::pair<std::uint64_t, std::shared_ptr<const std::vector<ShaderR
 std::optional<GuestBufferMemory::CachedTable> GuestBufferMemory::CachedAddressTable() const {
     if (space == nullptr) return std::nullopt;
     Require(uploaded && !committed, "guest GPU address ranges are not available");
-    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
     if (tableRanges != nullptr) return CachedTable{tableSerial, tableRanges.get()};
+    if (!shadowOverlays.empty()) return std::nullopt;
+    if (writes.empty() && regions.empty()) return CachedTable{space->serial, &space->ranges};
     const auto& spaceRanges = space->ranges;
     const bool inWritable = regions.empty() && std::all_of(writes.begin(), writes.end(), [&](const auto& written) {
         auto at = std::partition_point(spaceRanges.begin(), spaceRanges.end(), [&](const auto& range) { return range.end <= written.first; });
@@ -8789,8 +8928,16 @@ AddressStoreStats AddressStoreCounters() {
     return {tally.spanBytes.load(std::memory_order_relaxed), tally.comparedBytes.load(std::memory_order_relaxed), tally.copiedReferenceBytes.load(std::memory_order_relaxed), tally.readReferenceBytes.load(std::memory_order_relaxed), tally.gatheredBytes.load(std::memory_order_relaxed), tally.spilledBytes.load(std::memory_order_relaxed), tally.readbackBytes.load(std::memory_order_relaxed), tally.maskedBytes.load(std::memory_order_relaxed)};
 }
 
-void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages) {
+void GuestBufferMemory::FilterShadowOverlayWrites(std::span<const std::pair<std::uint64_t, std::uint64_t>> pages) const {
+    ::AgcDriver::Graphics::FilterShadowOverlayWrites(context.device, shadowOverlays, pages);
+}
+
+void GuestBufferMemory::NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages, std::uint64_t generation) {
     storedPages = mergeWrites(std::move(pages));
+    if (!shadowOverlays.empty() && !storedPages->empty() && generation != 0) {
+        AdvanceShadowOverlayWrites(context.device, shadowOverlays, *storedPages, generation);
+    }
+    for (auto& ov : shadowOverlays) ov.pin.reset();
 }
 
 void GuestBufferMemory::NoteStorePages(std::vector<StorePage> pages) {
@@ -9166,10 +9313,12 @@ void GuestBufferMemory::WriteBack() {
     heapReferenceCopies.clear();
     storedPages.reset();
     storePageEntries.clear();
+    for (auto& ov : shadowOverlays) ov.pin.reset();
+    shadowOverlays.clear();
 }
 
 std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> GuestBufferMemory::DirectRegions() const {
-    if (!uploaded || committed) return std::nullopt;
+    if (!uploaded || committed || !shadowOverlays.empty()) return std::nullopt;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> result;
     if (space != nullptr) {
         for (const auto& region : space->base) {
