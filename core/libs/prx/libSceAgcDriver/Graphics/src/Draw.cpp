@@ -3548,7 +3548,7 @@ std::optional<State> maskedState(const State& state, std::uint32_t fragmentOutpu
 }
 
 void noteDepthRendered(const Context& context, const State& state, const Pipeline& pipeline) {
-    if (!state.depth || state.depth->samples <= 1u || state.depthAnchorSamples != 0) return;
+    if (!state.depth || state.depth->samples <= 1u || state.depthAnchorSamples != 0 || !writesDepthTarget(state)) return;
     NoteDepthSurfaceRendered(context, *state.depth, {state.samples, pipeline.SampleLocationsEnabled(), pipeline.HostSampleLocationGrid(), SampleLocations(state)});
 }
 
