@@ -146,7 +146,7 @@ constexpr std::size_t fieldCount() {
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
 static_assert(fieldCount<BufferResource>() == 12, "BufferResource changed: update the info encoder");
-static_assert(fieldCount<ImageResource>() == 53, "ImageResource changed: update the info encoder");
+static_assert(fieldCount<ImageResource>() == 54, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 8, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
 static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the info encoder");
@@ -846,6 +846,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.written);
         out.Value(image.atomic);
         out.Value(image.atomic64);
+        out.Value(image.narrowAtomicCompatible);
         out.Value(image.depthCompare);
         out.Value(image.cube);
         out.Value(image.r128);
@@ -965,6 +966,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.written);
         in.Value(image.atomic);
         in.Value(image.atomic64);
+        in.Value(image.narrowAtomicCompatible);
         in.Value(image.depthCompare);
         in.Value(image.cube);
         in.Value(image.r128);
@@ -1477,8 +1479,10 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
 
 constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
+    "APS5_SHADER_CACHE_NO_PRUNE",
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
+    "APS5_KEEP_SPECIALIZED_MIB",
     "APS5_NO_CODE_HASH_KEY",
     "APS5_NO_FAILURE_MEMO",
     "APS5_NO_PERF_FRONTEND_PAIR",
@@ -1909,18 +1913,20 @@ private:
         std::ofstream(stamp, std::ios::binary | std::ios::trunc).close();
         refreshWriteTime(stamp);
         const auto now = std::chrono::system_clock::now();
-        const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
-        File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
-            const auto name = entry.filename().native();
-            std::error_code entryError;
-            if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
-                !std::filesystem::is_directory(entry, entryError)) return;
-            auto used = lastWriteTime(entry / "last-used");
-            if (!used) used = lastWriteTime(entry);
-            if (used && now - *used > std::chrono::hours(24 * 14)) {
-                RemoveTree(entry, entryError);
-            }
-        });
+        if (const char* noPrune = std::getenv("APS5_SHADER_CACHE_NO_PRUNE"); noPrune == nullptr || *noPrune == '\0' || std::strcmp(noPrune, "0") == 0) {
+            const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+            File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
+                const auto name = entry.filename().native();
+                std::error_code entryError;
+                if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
+                    !std::filesystem::is_directory(entry, entryError)) return;
+                auto used = lastWriteTime(entry / "last-used");
+                if (!used) used = lastWriteTime(entry);
+                if (used && now - *used > std::chrono::hours(24 * 14)) {
+                    RemoveTree(entry, entryError);
+                }
+            });
+        }
         const auto temporaryMarker = std::filesystem::path(".tmp.").native();
         File::ForEachDirectoryEntry(active, error, [&](const auto& entry) {
             if (entry.filename().native().find(temporaryMarker) == std::filesystem::path::string_type::npos) return;

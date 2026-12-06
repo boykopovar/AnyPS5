@@ -57,6 +57,14 @@ std::uint32_t RuntimeImageSwizzle(SpirvEmitterState& state, std::uint32_t resour
     return Binary(state, spv::OpBitwiseAnd, TypeU32(state), Binary(state, spv::OpShiftRightLogical, TypeU32(state), descriptor, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
 }
 
+std::uint32_t RuntimeImageSwizzleMode(SpirvEmitterState& state, std::uint32_t resource) {
+    const bool table = state.program.Info().images.at(resource).table != NoTable;
+    if (!table && !state.registrationModules) return state.module.SpecializationConstant(TypeU32(state), PipelineSpecialization::PackedStoreSwizzleModeBase + resource, 0u);
+    if (table && !state.tableAccess.active) FailEmit("image table swizzle mode requested outside a table access");
+    const auto descriptor = table ? state.tableAccess.dword3 : RuntimeImageDword(state, resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 3u);
+    return EmitAndConstant(state, Binary(state, spv::OpShiftRightLogical, TypeU32(state), descriptor, ConstantU32(state, 20u)), 0x1fu);
+}
+
 std::uint32_t RuntimeSwizzledComponent(SpirvEmitterState& state, std::uint32_t selector, const std::array<std::uint32_t, 4>& components) {
     auto result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, 1u)), ConstantU32(state, 1u), ConstantU32(state, 0u));
     for (std::uint32_t index = 0u; index < components.size(); ++index) result = Select(state, TypeU32(state), Binary(state, spv::OpIEqual, TypeBool(state), selector, ConstantU32(state, index + 4u)), components[index], result);
@@ -313,6 +321,21 @@ std::uint32_t DrefValueF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& ac
         ctx.Fail(access.inst, "has no depth reference in the image address");
     }
     return AddressF32(ctx, access, layout.dref);
+}
+
+std::uint32_t CompareReferenceF32(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t reference) {
+    auto& state = ctx.state;
+    const auto u32 = TypeU32(state);
+    const auto format = state.registrationModules
+        ? Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, RuntimeImageDword(state, access.mem.resource, offsetof(RuntimeAbi::ResourceMetadata, descriptor) / sizeof(std::uint32_t) + 1u), ConstantU32(state, 20u)), ConstantU32(state, 0x1ffu))
+        : state.module.SpecializationConstant(u32, PipelineSpecialization::CompareReferenceFormatBase + access.mem.resource, 0u);
+    const auto f32 = TypeF32(state);
+    const auto scaled = Binary(state, spv::OpFMul, f32, reference, ConstantF32Value(state, 65535.0f));
+    const auto roundedCode = EmitGlsl<GLSLstd450FClamp, IrType::F32>(state, EmitGlsl<GLSLstd450RoundEven, IrType::F32>(state, scaled), ConstantF32Value(state, 0.0f), ConstantF32Value(state, 65535.0f));
+    const auto normalized = Binary(state, spv::OpFDiv, f32, roundedCode, ConstantF32Value(state, 65535.0f));
+    const auto inRange = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpFOrdGreaterThanEqual, TypeBool(state), reference, ConstantF32Value(state, 0.0f)), Binary(state, spv::OpFOrdLessThanEqual, TypeBool(state), reference, ConstantF32Value(state, 1.0f)));
+    const auto selected = Select(state, f32, inRange, normalized, reference);
+    return Select(state, f32, Binary(state, spv::OpIEqual, TypeBool(state), format, ConstantU32(state, static_cast<std::uint32_t>(IrBufferFormat::Format16UNorm))), selected, reference);
 }
 
 std::uint32_t SampledComponentBits(SpirvValueEmitContext& ctx, std::uint32_t value, IrTextureNumericClass numericClass) {
@@ -1255,7 +1278,8 @@ SpirvBufferFormatInfo SintStorageFormat(const ImageResource& image) {
 std::uint32_t StoreTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, std::uint32_t data, bool integer) {
     auto& state = ctx.state;
     const auto& mem = access.mem;
-    const auto sint = SintStorageFormat(access.image);
+    const bool narrowUint = NarrowImageAtomicBits(access.image) != 0u && !NarrowImageAtomicSigned(access.image);
+    const auto sint = narrowUint ? GetImageFormatInfo(access.image.conversionFormat) : SintStorageFormat(access.image);
     const auto storageFormat = GetImageFormatInfo(access.image.conversionFormat);
     const auto float16 = access.image.resourceClass == ImageResourceClass::Storage && access.image.numericClass == IrTextureNumericClass::Uint &&
         (access.image.conversionFormat == IrBufferFormat::Format16Float || access.image.conversionFormat == IrBufferFormat::Format16_16Float || access.image.conversionFormat == IrBufferFormat::Format16_16_16_16Float);
@@ -1712,14 +1736,28 @@ void EmitPackedByStoreOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& acce
         auto inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpULessThan, TypeBool(state), x, width), Binary(state, spv::OpUGreaterThanEqual, TypeBool(state), Binary(state, spv::OpISub, TypeU32(state), width, x), ConstantU32(state, elements)));
         inside = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, Binary(state, spv::OpULessThan, TypeBool(state), y, height));
         const auto lane = Binary(state, spv::OpBitwiseAnd, TypeU32(state), x, ConstantU32(state, groupTexels - 1u));
+        const auto zOrder = texelBits == 8u ? Binary(state, spv::OpIEqual, TypeBool(state), RuntimeImageSwizzleMode(state, access.mem.resource), ConstantU32(state, 24u)) : 0u;
+        const auto zByte = texelBits == 8u ? Binary(state, spv::OpBitwiseOr, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), x, ConstantU32(state, 1u)), Binary(state, spv::OpShiftLeftLogical, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), y, ConstantU32(state, 1u)), ConstantU32(state, 1u))) : 0u;
         const auto word = state.module.AllocateId();
         state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), word, ctx.Arg(access.inst, 2), 0u);
         const auto mipLod = access.image.mipMode == ImageMipMode::DynamicStorage ? lod : 0u;
         for (std::uint32_t element = 0; element < elements; ++element) {
-            const auto enabled = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, Binary(state, spv::OpULessThan, TypeBool(state), Binary(state, spv::OpIAdd, TypeU32(state), lane, ConstantU32(state, element)), ConstantU32(state, groupTexels)));
+            auto enabled = Binary(state, spv::OpULessThan, TypeBool(state), Binary(state, spv::OpIAdd, TypeU32(state), lane, ConstantU32(state, element)), ConstantU32(state, groupTexels));
+            auto coordX = Binary(state, spv::OpIAdd, TypeU32(state), x, ConstantU32(state, element));
+            auto coordY = y;
+            if (texelBits == 8u) {
+                const auto byte = Binary(state, spv::OpIAdd, TypeU32(state), zByte, ConstantU32(state, element));
+                const auto zX = Binary(state, spv::OpBitwiseOr, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), x, ConstantU32(state, ~1u)), Binary(state, spv::OpBitwiseAnd, TypeU32(state), byte, ConstantU32(state, 1u)));
+                const auto zY = Binary(state, spv::OpBitwiseOr, TypeU32(state), Binary(state, spv::OpBitwiseAnd, TypeU32(state), y, ConstantU32(state, ~1u)), Binary(state, spv::OpShiftRightLogical, TypeU32(state), byte, ConstantU32(state, 1u)));
+                const auto zEnabled = Binary(state, spv::OpLogicalAnd, TypeBool(state), Binary(state, spv::OpULessThan, TypeBool(state), byte, ConstantU32(state, 4u)), Binary(state, spv::OpULessThan, TypeBool(state), zY, height));
+                enabled = Select(state, TypeBool(state), zOrder, zEnabled, enabled);
+                coordX = Select(state, TypeU32(state), zOrder, zX, coordX);
+                coordY = Select(state, TypeU32(state), zOrder, zY, coordY);
+            }
+            enabled = Binary(state, spv::OpLogicalAnd, TypeBool(state), inside, enabled);
             EmitIfCondition(state, enabled, [&]() {
                 const auto coord = state.module.AllocateId();
-                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, Binary(state, spv::OpIAdd, TypeU32(state), x, ConstantU32(state, element)), y);
+                state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 2), coord, coordX, coordY);
                 const auto shifted = element == 0u ? word : Binary(state, spv::OpShiftRightLogical, TypeU32(state), word, ConstantU32(state, element * texelBits));
                 const auto bits = Binary(state, spv::OpBitwiseAnd, TypeU32(state), shifted, ConstantU32(state, (1u << texelBits) - 1u));
                 const auto source = state.module.AllocateId();
@@ -1840,6 +1878,71 @@ std::uint32_t LockedImageAtomic64(SpirvValueEmitContext& ctx, const ImageEmitAcc
     });
 }
 
+std::uint32_t NarrowImageAtomicNext(SpirvEmitterState& state, IrOpcode opcode, std::uint32_t current, std::uint32_t data, std::uint32_t comparator, std::uint32_t bits) {
+    const auto u32 = TypeU32(state);
+    const auto extend = [&](std::uint32_t value) {
+        const auto shift = ConstantU32(state, 32u - bits);
+        return Binary(state, spv::OpShiftRightArithmetic, u32, Binary(state, spv::OpShiftLeftLogical, u32, value, shift), shift);
+    };
+    const auto pick = [&](spv::Op compare, bool signedCompare) {
+        const auto lhs = signedCompare ? extend(data) : data;
+        const auto rhs = signedCompare ? extend(current) : current;
+        return Select(state, u32, Binary(state, compare, TypeBool(state), lhs, rhs), data, current);
+    };
+    std::uint32_t next = 0;
+    switch (opcode) {
+    case IrOpcode::ImageAtomicSwap32: next = data; break;
+    case IrOpcode::ImageAtomicCmpSwap32: next = Select(state, u32, Binary(state, spv::OpIEqual, TypeBool(state), current, comparator), data, current); break;
+    case IrOpcode::ImageAtomicIAdd32: next = Binary(state, spv::OpIAdd, u32, current, data); break;
+    case IrOpcode::ImageAtomicISub32: next = Binary(state, spv::OpISub, u32, current, data); break;
+    case IrOpcode::ImageAtomicSMin32: next = pick(spv::OpSLessThan, true); break;
+    case IrOpcode::ImageAtomicUMin32: next = pick(spv::OpULessThan, false); break;
+    case IrOpcode::ImageAtomicSMax32: next = pick(spv::OpSGreaterThan, true); break;
+    case IrOpcode::ImageAtomicUMax32: next = pick(spv::OpUGreaterThan, false); break;
+    case IrOpcode::ImageAtomicAnd32: next = Binary(state, spv::OpBitwiseAnd, u32, current, data); break;
+    case IrOpcode::ImageAtomicOr32: next = Binary(state, spv::OpBitwiseOr, u32, current, data); break;
+    case IrOpcode::ImageAtomicXor32: next = Binary(state, spv::OpBitwiseXor, u32, current, data); break;
+    case IrOpcode::ImageAtomicInc32: next = AtomicIncrement(state, current, data); break;
+    case IrOpcode::ImageAtomicDec32: next = AtomicDecrement(state, current, data); break;
+    default: FailEmit("opcode is not an integer image atomic an 8- or 16-bit texel can take");
+    }
+    return Binary(state, spv::OpBitwiseAnd, u32, next, ConstantU32(state, (1u << bits) - 1u));
+}
+
+std::uint32_t LockedNarrowImageAtomic(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
+    auto& state = ctx.state;
+    const auto opcode = access.inst.Opcode();
+    const auto bits = NarrowImageAtomicBits(access.image);
+    const auto u32 = TypeU32(state);
+    if (!state.requirements.narrowImageAtomicLocks) ctx.Fail(access.inst, "is an 8- or 16-bit image atomic in a program prepared without its texel locks");
+    if (RdnaImageDimensionInfoFor(access.image.dimension).multisampled != 0u || access.image.table != NoTable) ctx.Fail(access.inst, "is an 8- or 16-bit atomic on a multisampled image or an image table entry, which is not implemented");
+    const auto mask = ConstantU32(state, (1u << bits) - 1u);
+    const auto coord = CoordU32(ctx, access);
+    const auto data = Binary(state, spv::OpBitwiseAnd, u32, ctx.Arg(access.inst, 2), mask);
+    const auto comparator = opcode == IrOpcode::ImageAtomicCmpSwap32 ? Binary(state, spv::OpBitwiseAnd, u32, ctx.Arg(access.inst, 3), mask) : 0u;
+    const auto lock = EmitAtomicLockPointer(state, ImageTexelLockIndex(state, coord, RdnaImageDimensionInfoFor(access.image.dimension).coordinateComponents));
+    return LockedDeviceUpdate(state, lock, u32, ConstantU32(state, 0u), [&]() {
+        const auto image = state.module.AllocateId();
+        state.module.AddFunction(spv::OpLoad, ImageType(state, access.image), image, StorageImageDescriptorPointer(state, access.mem.resource));
+        const auto texel = state.module.AllocateId();
+        state.module.AddFunction(spv::OpImageRead, TypeU32Vector(state, 4), texel, image, coord);
+        const auto component = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeExtract, u32, component, texel, 0u);
+        const auto old = Binary(state, spv::OpBitwiseAnd, u32, component, mask);
+        auto next = NarrowImageAtomicNext(state, opcode, old, data, comparator, bits);
+        if (opcode == IrOpcode::ImageAtomicSwap32) {
+            const auto held = state.module.AllocateId();
+            state.module.AddFunction(spv::OpAtomicLoad, u32, held, lock, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsMaskNone));
+            next = Binary(state, spv::OpBitwiseOr, u32, next, Binary(state, spv::OpBitwiseAnd, u32, old, Binary(state, spv::OpISub, u32, held, ConstantU32(state, 1u))));
+        }
+        const auto zero = ConstantU32(state, 0u);
+        const auto stored = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeU32Vector(state, 4), stored, next, zero, zero, zero);
+        state.module.AddFunction(spv::OpImageWrite, image, coord, stored);
+        return old;
+    });
+}
+
 void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     auto& state = ctx.state;
     const auto opcode = access.inst.Opcode();
@@ -1848,6 +1951,10 @@ void EmitAtomicOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (layeredAddress && !GcnGuestShaders() && !access.image.layerRows && (access.image.dimension == RdnaImageDimension::Dim2D || access.image.dimension == RdnaImageDimension::Dim1D)) {
         const auto layer = AddressU32(ctx, access, AddressDimension(access).coordinateComponents - 1u);
         condition = Binary(state, spv::OpLogicalAnd, TypeBool(state), condition, Binary(state, spv::OpIEqual, TypeBool(state), layer, ConstantU32(state, 0u)));
+    }
+    if (NarrowImageAtomicBits(access.image) != 0u) {
+        ctx.Define(access.inst, EmitValueOrZeroIfCondition(state, condition, [&]() { return LockedNarrowImageAtomic(ctx, access); }));
+        return;
     }
     if (IsImageAtomic64Opcode(opcode) && state.requirements.imageAtomicLocks) {
         ctx.Define(access.inst, EmitValueOrDefaultIfCondition(state, condition, TypeU64(state), ConstantU64(state, 0u), [&]() { return LockedImageAtomic64(ctx, access); }));
@@ -2314,7 +2421,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
     std::uint32_t drefValue = 0;
     if (setup.dref) {
         resultType = TypeF32(state);
-        drefValue = DrefValueF32(ctx, access, setup.layout);
+        drefValue = CompareReferenceF32(ctx, access, DrefValueF32(ctx, access, setup.layout));
     }
     std::uint32_t operandMask = 0;
     std::vector<std::uint32_t> operands;
@@ -2869,7 +2976,10 @@ bool SameImageModeForInstruction(const IrValue& inst, const MemoryInfo& memory, 
         return false;
     }
     const auto opcode = inst.Opcode();
-    if (ImageOpcodeInfoOf(opcode).access == ImageAccess::Atomic || opcode == IrOpcode::ImageQueryDimensions) {
+    if (ImageOpcodeInfoOf(opcode).access == ImageAccess::Atomic) {
+        return NarrowImageAtomicBits(a) == NarrowImageAtomicBits(b);
+    }
+    if (opcode == IrOpcode::ImageQueryDimensions) {
         return true;
     }
     if (opcode == IrOpcode::ImageQueryLod) {

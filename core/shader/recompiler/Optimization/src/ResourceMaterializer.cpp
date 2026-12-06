@@ -284,6 +284,13 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
     return limit != 0u && baseArray <= lastArray && lastArray - baseArray >= limit;
 }
 
+bool unsupportedSampledMipUse(const ImageResource& image, const DescriptorValue& descriptor, const ViewLevelsPastChain& past) {
+    if (image.resourceClass == ImageResourceClass::Storage || (past.levels == 0u && !past.base)) return false;
+    if ((image.levelUses & (ImageLevelUseMipLoad | ImageLevelUseLodQuery)) != 0u) return true;
+    if (past.base && (image.levelUses & ImageLevelUseLoad) != 0u && !ResourceMaterializer::UsesExtraMipLoad(image, descriptor)) return true;
+    return past.levels != 0u && image.table != NoTable && (image.levelUses & ImageLevelUseQuery) != 0u;
+}
+
 ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats) {
     ImageDecode result;
     auto& decoded = result.decoded;
@@ -331,15 +338,14 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     if (base.atomic64 && format != IrBufferFormat::Format32_32UInt && format != IrBufferFormat::Format32_32SInt && format != IrBufferFormat::Format32_32Float) {
         return rejectImage(PoisonReason::InvalidFormat, "64-bit atomic image descriptor uses an unsupported format " + std::to_string(static_cast<std::uint32_t>(format)));
     }
-    if (base.atomic && !base.atomic64 && format != IrBufferFormat::Format32UInt && format != IrBufferFormat::Format32SInt && format != IrBufferFormat::Format32Float) {
+    const bool narrowAtomic = base.atomic && !base.atomic64 && base.narrowAtomicCompatible && (format == IrBufferFormat::Format8UInt || format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt);
+    if (base.atomic && !base.atomic64 && !narrowAtomic && format != IrBufferFormat::Format32UInt && format != IrBufferFormat::Format32SInt && format != IrBufferFormat::Format32Float) {
         return rejectImage(PoisonReason::InvalidFormat, "atomic image descriptor uses an unsupported format " + std::to_string(static_cast<std::uint32_t>(format)));
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
     const bool table = base.table != NoTable;
     const auto past = ResourceMaterializer::LevelsPastChain(base, descriptor);
-    const auto uses = base.levelUses;
-    const bool unsupportedBaseLoad = past.base && (uses & ImageLevelUseLoad) != 0u && !ResourceMaterializer::UsesExtraMipLoad(base, descriptor);
-    if (!storage && (past.levels != 0u || past.base) && ((uses & (ImageLevelUseMipLoad | ImageLevelUseLodQuery)) != 0u || unsupportedBaseLoad || (past.levels != 0u && table && (uses & ImageLevelUseQuery) != 0u))) {
+    if (unsupportedSampledMipUse(base, descriptor, past)) {
         return rejectImage(PoisonReason::UnsupportedOperation, "image_load_mip, image_get_lod, an image_load at a base level past the chain or an image_get_resinfo through an image table of a T# whose levels reach " + std::to_string(past.levels) + " past its extent's full mip chain is not implemented");
     }
     if (decoded.cube && (storage || !base.sampledOnly) && descriptorIsShortCube(descriptor)) {
@@ -434,6 +440,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         if ((rawSintStorage || rawFloat16Storage || (base.atomic && format == IrBufferFormat::Format32SInt)) && !base.packed) {
             decoded.conversionFormat = format;
         }
+        if (narrowAtomic) decoded.conversionFormat = format;
     } else if (decoded.numericClass == IrTextureNumericClass::Unsupported || (base.depthCompare && decoded.numericClass != IrTextureNumericClass::Float)) {
         char words[96];
         std::snprintf(words, sizeof(words), " (T# %08x %08x %08x %08x %08x %08x %08x %08x)", descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2], descriptor.dwords[3], descriptor.dwords[4], descriptor.dwords[5], descriptor.dwords[6], descriptor.dwords[7]);
@@ -2453,7 +2460,7 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
                 offer(declaredArray ? RdnaImageDimension::Dim1DArray : RdnaImageDimension::Dim3D);
             }
             if (declaredArray) offer(RdnaImageDimension::Dim2D);
-            if (!declaredArray && !table && image.read && image.fmaskCompatible && image.cubeFaceCompatible) offer(RdnaImageDimension::Dim2DMsaa);
+            if (!declaredArray && !table && image.read && image.fmaskCompatible && image.cubeFaceCompatible && NarrowImageAtomicBits(mode) == 0u) offer(RdnaImageDimension::Dim2DMsaa);
             auto cube = mode;
             cube.dimension = RdnaImageDimension::Dim2DArray;
             cube.cube = true;
@@ -2609,6 +2616,11 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         constexpr std::array formats{IrBufferFormat::Format32SInt, IrBufferFormat::Format32_32SInt, IrBufferFormat::Format32_32_32_32SInt, IrBufferFormat::Format8SInt, IrBufferFormat::Format16SInt, IrBufferFormat::Format8_8SInt, IrBufferFormat::Format16_16SInt, IrBufferFormat::Format8_8_8_8SInt, IrBufferFormat::Format16_16_16_16SInt};
         for (const auto format : formats) {
             if (image.atomic && format != IrBufferFormat::Format32SInt) continue;
+            append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+        }
+    }
+    if (storage && image.narrowAtomicCompatible && image.atomic && !image.atomic64 && !table && !image.packed) {
+        for (const auto format : {IrBufferFormat::Format8UInt, IrBufferFormat::Format8SInt, IrBufferFormat::Format16UInt, IrBufferFormat::Format16SInt}) {
             append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
         }
     }
@@ -2836,6 +2848,25 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
 
 std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
     return emulatedCompareState(info, snapshot, index);
+}
+
+void ResourceMaterializer::MarkNarrowImageAtomics(IrProgram& program, bool enabled) {
+    auto& resources = program.Resources();
+    auto& images = resources.info.images;
+    std::vector<bool> blocked(images.size(), !enabled);
+    for (const auto& block : program.Blocks()) {
+        for (const auto* inst : block->Instructions()) {
+            const auto opcode = inst->Opcode();
+            if (ImageOpcodeInfoOf(opcode).access != ImageAccess::Atomic) continue;
+            if (opcode != IrOpcode::ImageAtomicFCmpSwap32 && opcode != IrOpcode::ImageAtomicFMin32 && opcode != IrOpcode::ImageAtomicFMax32 && !IsImageAtomic64Opcode(opcode)) continue;
+            const auto resource = resources.memoryInfo.at(inst->Flags<MemoryFlags>().index).resource;
+            if (resource < blocked.size()) blocked[resource] = true;
+        }
+    }
+    for (std::size_t index = 0; index < images.size(); ++index) {
+        auto& image = images[index];
+        image.narrowAtomicCompatible = !blocked[index] && image.atomic && !image.atomic64 && image.resourceClass == ImageResourceClass::Storage && image.table == NoTable && !image.packed && image.byElements == 0u && image.dimension != RdnaImageDimension::Dim2DMsaa && image.dimension != RdnaImageDimension::Dim2DMsaaArray;
+    }
 }
 
 void ResourceMaterializer::ApplyStaticInterface(IrProgram& program, bool nativeSampleOffsets) const {

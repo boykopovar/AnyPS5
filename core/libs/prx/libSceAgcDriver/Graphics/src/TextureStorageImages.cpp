@@ -6,6 +6,27 @@
 
 namespace AgcDriver::Graphics {
 
+VkDeviceSize StorageTexture::AllocationFootprint() const {
+    auto bytes = imageAllocation.Footprint();
+    for (const auto& extra : extraMipImages) bytes += extra->allocation.Footprint();
+    return bytes;
+}
+
+std::uint64_t StorageTexture::StandaloneAllocationCount() const {
+    std::uint64_t count = StandaloneAllocation();
+    for (const auto& extra : extraMipImages) count += extra->allocation && !extra->allocation.Slab();
+    return count;
+}
+
+VkDeviceSize StorageTexture::StandaloneAllocationPages() const {
+    const auto pages = [](const ImageAllocation& allocation) {
+        return allocation && !allocation.Slab() ? (allocation.Footprint() + 0xffffu) & ~VkDeviceSize{0xffffu} : VkDeviceSize{0};
+    };
+    auto bytes = pages(imageAllocation);
+    for (const auto& extra : extraMipImages) bytes += pages(extra->allocation);
+    return bytes;
+}
+
 VkImage StorageTexture::Image(std::uint32_t mip) const {
     Require(mip < descriptor.mipCount, "storage image mip is outside its guest surface");
     return mip < geometry.imageLevels ? image : extraMipImages.at(mip - geometry.imageLevels)->image;
@@ -58,6 +79,16 @@ void StorageTexture::imageBarrier(VkCommandBuffer commands, VkPipelineStageFlags
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, source, destination, flags, memoryCount, memoryBarriers, bufferCount, bufferBarriers, static_cast<std::uint32_t>(extraMipImages.size() + 1u), barriers.data());
 }
 
+void StorageTexture::selectCopyRegions(VkImage target, std::span<const VkBufferImageCopy> regions, std::vector<VkBufferImageCopy>& selected) const {
+    selected.clear();
+    for (const auto& region : regions) {
+        const auto level = region.imageSubresource.mipLevel;
+        if (Image(level) != target) continue;
+        selected.push_back(region);
+        selected.back().imageSubresource.mipLevel = ImageMipLevel(level);
+    }
+}
+
 void StorageTexture::copyBufferToImage(VkCommandBuffer commands, VkBuffer source, VkImage destination, VkImageLayout layout, std::uint32_t count, const VkBufferImageCopy* regions) const {
     Require(destination == image, "storage upload names another image");
     if (extraMipImages.empty()) {
@@ -67,14 +98,8 @@ void StorageTexture::copyBufferToImage(VkCommandBuffer commands, VkBuffer source
     std::vector<VkBufferImageCopy> selected;
     selected.reserve(count);
     for (std::uint32_t physical = 0; physical <= extraMipImages.size(); ++physical) {
-        selected.clear();
         const auto handle = physical == 0u ? image : extraMipImages[physical - 1u]->image;
-        for (std::uint32_t index = 0; index < count; ++index) {
-            const auto level = regions[index].imageSubresource.mipLevel;
-            if (Image(level) != handle) continue;
-            selected.push_back(regions[index]);
-            selected.back().imageSubresource.mipLevel = ImageMipLevel(level);
-        }
+        selectCopyRegions(handle, {regions, count}, selected);
         if (!selected.empty()) context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, source, handle, layout, static_cast<std::uint32_t>(selected.size()), selected.data());
     }
 }
@@ -88,14 +113,8 @@ void StorageTexture::copyImageToBuffer(VkCommandBuffer commands, VkImage source,
     std::vector<VkBufferImageCopy> selected;
     selected.reserve(count);
     for (std::uint32_t physical = 0; physical <= extraMipImages.size(); ++physical) {
-        selected.clear();
         const auto handle = physical == 0u ? image : extraMipImages[physical - 1u]->image;
-        for (std::uint32_t index = 0; index < count; ++index) {
-            const auto level = regions[index].imageSubresource.mipLevel;
-            if (Image(level) != handle) continue;
-            selected.push_back(regions[index]);
-            selected.back().imageSubresource.mipLevel = ImageMipLevel(level);
-        }
+        selectCopyRegions(handle, {regions, count}, selected);
         if (!selected.empty()) context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer")(commands, handle, layout, destination, static_cast<std::uint32_t>(selected.size()), selected.data());
     }
 }

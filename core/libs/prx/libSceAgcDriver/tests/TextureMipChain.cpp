@@ -19,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -61,6 +62,7 @@ struct MockDevice {
     std::map<VkDeviceMemory, std::vector<std::byte>> memories;
     std::map<VkImage, VkDeviceMemory> imageMemories;
     VkDeviceSize imageRequirementBytes = 65536u;
+    VkDeviceSize extraImageRequirementBytes = 0;
     bool failExtraMipAllocation = false;
     bool requireLastPhysicalMip = false;
     std::uint32_t imageAllocationFailures = 0;
@@ -85,8 +87,10 @@ VKAPI_ATTR VkResult VKAPI_CALL createImage(VkDevice, const VkImageCreateInfo* in
     return VK_SUCCESS;
 }
 
-VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements(VkDevice, VkImage, VkMemoryRequirements* requirements) {
-    *requirements = {mock.imageRequirementBytes, 1024, 0x3};
+VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements(VkDevice, VkImage image, VkMemoryRequirements* requirements) {
+    const auto& info = mock.images.at(image);
+    const bool extra = info.mipLevels == 1u && info.extent.width == 1u && info.extent.height == 1u && info.extent.depth == 1u;
+    *requirements = {extra && mock.extraImageRequirementBytes != 0 ? mock.extraImageRequirementBytes : mock.imageRequirementBytes, 1024, 0x3};
 }
 
 VKAPI_ATTR void VKAPI_CALL imageMemoryRequirements2(VkDevice device, const VkImageMemoryRequirementsInfo2* info, VkMemoryRequirements2* requirements) {
@@ -671,6 +675,8 @@ void TestExtraMipAllocationRecovery() {
         mock.failExtraMipAllocation = false;
         Require(mock.imageAllocationFailures == 1u && mock.imageReclaims.size() == 1u, "extra-mip allocation recovery did not exercise its allocation failure");
         Require(texture->AllocationBytes() == 6u * imageBytes, "extra-mip allocation bytes do not include every physical image");
+        Require(texture->AllocationFootprint() == 6u * imageBytes, "extra-mip allocation footprint omits physical images");
+        Require(texture->StandaloneAllocationCount() == 6u && texture->StandaloneAllocationPages() == 6u * imageBytes, "extra-mip standalone accounting omits physical images");
     }
     const auto retained = pool->RetainedImages();
     std::size_t matched = 0;
@@ -694,6 +700,32 @@ void TestExtraMipAllocationRecovery() {
     Require(mock.imageReclaims.front() && retained == 6u && matched == 6u,
         "extra-mip allocation recovery omitted new-image eligibility or allocation identity: new-image=" + std::to_string(mock.imageReclaims.front()) + ", retained=" + std::to_string(retained) + "/6, reused=" + std::to_string(matched) + "/6");
     mock.imageRequirementBytes = 65536u;
+}
+
+void TestExtraMipAllocationAccounting() {
+    const bool slabs = std::getenv("APS5_IMAGE_SLABS") != nullptr && std::getenv("APS5_NO_IMAGE_SLABS") == nullptr;
+    constexpr VkDeviceSize large = 2u * 1024u * 1024u;
+    constexpr VkDeviceSize small = 3000u;
+    for (const auto sizes : {std::pair{large, small}, std::pair{small, large}, std::pair{small, small}}) {
+        auto context = mockContext();
+        TextureDetiler detiler(context);
+        auto descriptor = storageSurface(28u, 1u, 10u);
+        GuestSurface memory(static_cast<std::size_t>(DescribeSurface(descriptor).guestBytes));
+        descriptor.baseAddress = memory.Address();
+        clearRecords();
+        mock.imageRequirementBytes = sizes.first;
+        mock.extraImageRequirementBytes = sizes.second;
+        const auto texture = StorageTexture::Create(context, detiler, descriptor, 0u);
+        const auto footprint = [&](VkDeviceSize bytes) { return slabs && bytes == small ? VkDeviceSize{3072u} : bytes; };
+        const auto standalone = [&](VkDeviceSize bytes) { return !slabs || bytes == large; };
+        const auto pages = [&](VkDeviceSize bytes) { return standalone(bytes) ? (bytes + 0xffffu) & ~VkDeviceSize{0xffffu} : VkDeviceSize{0}; };
+        Require(texture->AllocationBytes() == sizes.first + 5u * sizes.second, "mixed extra-mip allocation requirements are incorrect");
+        Require(texture->AllocationFootprint() == footprint(sizes.first) + 5u * footprint(sizes.second), "mixed extra-mip footprint includes incorrect slab padding");
+        Require(texture->StandaloneAllocationCount() == static_cast<std::uint64_t>(standalone(sizes.first)) + 5u * standalone(sizes.second), "mixed extra-mip standalone allocation count is incorrect");
+        Require(texture->StandaloneAllocationPages() == pages(sizes.first) + 5u * pages(sizes.second), "mixed extra-mip standalone page accounting is incorrect");
+    }
+    mock.imageRequirementBytes = 65536u;
+    mock.extraImageRequirementBytes = 0u;
 }
 
 void TestStorageLevelsPastTheFullChain(const Context& context, TextureDetiler& detiler, std::uint32_t layers) {
@@ -1095,6 +1127,7 @@ void RunTextureMipChainTests() {
         TestSrgbExpansionLevels(context, detiler);
         TestRepackCopyLevels(context, detiler);
         TestExtraMipAllocationRecovery();
+        TestExtraMipAllocationAccounting();
         TestStorageLevelsPastTheFullChain(context, detiler, 1u);
         TestStorageLevelsPastTheFullChain(context, detiler, 3u);
         TestStorageFullChainIsUnchanged(context, detiler);

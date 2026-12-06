@@ -11,7 +11,18 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "Recompiler.hpp"
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -80,7 +91,7 @@ std::size_t TexelOffset(const GuestTextureResource& descriptor, const SurfaceGeo
     return static_cast<std::size_t>(offset) + within;
 }
 
-void ClearAttachment(const Context& context, VkImageView view, VkFormat format, const std::array<std::uint32_t, 4>& value) {
+void ClearAttachment(const Context& context, VkImageView view, VkFormat format, const std::array<std::uint32_t, 4>& value, VkExtent2D extent = {1u, 1u}) {
     struct Objects {
         const Context& context;
         VkRenderPass pass = VK_NULL_HANDLE;
@@ -120,8 +131,8 @@ void ClearAttachment(const Context& context, VkImageView view, VkFormat format, 
     framebufferInfo.renderPass = objects.pass;
     framebufferInfo.attachmentCount = 1;
     framebufferInfo.pAttachments = &view;
-    framebufferInfo.width = 1;
-    framebufferInfo.height = 1;
+    framebufferInfo.width = extent.width;
+    framebufferInfo.height = extent.height;
     framebufferInfo.layers = 1;
     Check(context.Function<PFN_vkCreateFramebuffer>("vkCreateFramebuffer")(context.device, &framebufferInfo, nullptr, &objects.framebuffer), "create extra-mip framebuffer");
     VkClearValue clear{};
@@ -130,7 +141,7 @@ void ClearAttachment(const Context& context, VkImageView view, VkFormat format, 
     VkRenderPassBeginInfo begin{VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO};
     begin.renderPass = objects.pass;
     begin.framebuffer = objects.framebuffer;
-    begin.renderArea.extent = {1u, 1u};
+    begin.renderArea.extent = extent;
     begin.clearValueCount = 1;
     begin.pClearValues = &clear;
     context.Function<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(batch.Handle(), &begin, VK_SUBPASS_CONTENTS_INLINE);
@@ -435,6 +446,161 @@ void CheckMirrorPublication(AgcDriver::VulkanDevice& device) {
     }
 }
 
+struct WatchedGuestBlock {
+    std::byte* registered = nullptr;
+    std::size_t bytes;
+    explicit WatchedGuestBlock(std::size_t surfaceBytes) : bytes(((surfaceBytes + 65535u) & ~std::size_t{65535u}) + 2u * 65536u) {
+#ifdef _WIN32
+        registered = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(bytes, 65536u));
+        if (registered != nullptr) GuestArena::GuestArenaCommit_nid_postfix(registered, bytes, PAGE_READWRITE, bytes);
+#else
+        void* mapped = mmap(nullptr, bytes + 65536u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (mapped != MAP_FAILED) {
+            const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
+            const auto aligned = (begin + 65535u) & ~std::uintptr_t{65535u};
+            if (aligned != begin) munmap(mapped, aligned - begin);
+            if (aligned + bytes != begin + bytes + 65536u) munmap(reinterpret_cast<void*>(aligned + bytes), begin + 65536u - aligned);
+            registered = reinterpret_cast<std::byte*>(aligned);
+            if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(registered, bytes);
+        }
+#endif
+        Require(registered != nullptr, "extra-mip layer-borrow fixture cannot allocate watched guest memory");
+        std::fill_n(registered, bytes, std::byte{0xa5});
+        GuestAllocations::Mutation().Add(registered, bytes, true, true, true);
+    }
+    ~WatchedGuestBlock() {
+        GuestAllocations::Mutation().Remove(registered);
+#ifdef _WIN32
+        GuestArena::GuestArenaReset_nid_postfix(registered, bytes);
+        GuestArena::GuestArenaRelease_nid_postfix(registered, bytes);
+#else
+        if (AgcDriver::GuestMemory::WriteWatched()) GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(registered, bytes);
+        munmap(registered, bytes);
+#endif
+    }
+    WatchedGuestBlock(const WatchedGuestBlock&) = delete;
+    WatchedGuestBlock& operator=(const WatchedGuestBlock&) = delete;
+    std::byte* Surface() const { return registered + 65536u; }
+};
+
+struct BorrowCopy {
+    VkImage source;
+    VkImage destination;
+    VkImageCopy region;
+};
+
+PFN_vkGetDeviceProcAddr borrowDeviceProc = nullptr;
+PFN_vkCmdCopyImage borrowCopyImage = nullptr;
+std::vector<std::pair<VkImage, std::uint32_t>> borrowImages;
+std::vector<BorrowCopy> borrowCopies;
+bool captureBorrow = false;
+
+VKAPI_ATTR void VKAPI_CALL CaptureBorrowCopy(VkCommandBuffer commands, VkImage source, VkImageLayout sourceLayout, VkImage destination, VkImageLayout destinationLayout, std::uint32_t count, const VkImageCopy* regions) {
+    if (captureBorrow) {
+        const auto levels = [](VkImage image) {
+            const auto found = std::ranges::find(borrowImages, image, &std::pair<VkImage, std::uint32_t>::first);
+            Require(found != borrowImages.end(), "extra-mip layer borrow copied an unexpected backing image");
+            return found->second;
+        };
+        for (std::uint32_t index = 0; index < count; ++index) {
+            Require(regions[index].srcSubresource.mipLevel < levels(source) && regions[index].dstSubresource.mipLevel < levels(destination), "extra-mip layer borrow exceeds a physical image's mip chain");
+            borrowCopies.push_back({source, destination, regions[index]});
+        }
+    }
+    borrowCopyImage(commands, source, sourceLayout, destination, destinationLayout, count, regions);
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL BorrowDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkCmdCopyImage") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&CaptureBorrowCopy);
+    return borrowDeviceProc(device, name);
+}
+
+void CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
+    auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    borrowDeviceProc = context.deviceProc;
+    borrowCopyImage = context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage");
+    context.deviceProc = &BorrowDeviceProc;
+    GuestTextureResource descriptor{};
+    descriptor.width = 1u;
+    descriptor.height = 124u;
+    descriptor.mipCount = 16u;
+    descriptor.lastLevel = 15u;
+    descriptor.format = 20u;
+    descriptor.tileMode = TextureTileMode::kLinear;
+    descriptor.dimension = TextureDimension::k2DArray;
+    descriptor.depthOrLastArray = 2u;
+    const auto geometry = DescribeSurface(descriptor);
+    Require(geometry.imageLevels < descriptor.mipCount && geometry.layerBytes % 65536u == 0u, "extra-mip layer-borrow fixture needs whole tracked layers and separate mip backings");
+    WatchedGuestBlock block(static_cast<std::size_t>(geometry.guestBytes));
+    descriptor.baseAddress = reinterpret_cast<std::uintptr_t>(block.Surface());
+    AgcDriver::GuestMemory::CollectWrites(descriptor.baseAddress, block.bytes - 2u * 65536u);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    const std::uint32_t layer = 1u;
+    auto single = descriptor;
+    single.baseAddress += geometry.GuestLayerOffset(layer);
+    single.dimension = TextureDimension::k2D;
+    single.depthOrLastArray = 0u;
+    std::vector<std::byte> expected(block.registered, block.registered + block.bytes);
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    Require(AgcDriver::GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(geometry.guestBytes)), "extra-mip layer-borrow fixture needs write-watched layers");
+    Require(HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(geometry.guestBytes)) != nullptr, "extra-mip layer-borrow fixture needs a host import");
+    auto array = StorageTexture::Create(context, *context.detiler, descriptor, 0u);
+    auto source = StorageTexture::Create(context, *context.detiler, single, 0u);
+    source->SetCached(true);
+    struct Uncache {
+        StorageTexture& source;
+        ~Uncache() { source.SetCached(false); }
+    } uncache{*source};
+    borrowImages.clear();
+    borrowCopies.clear();
+    std::vector<bool> written(expected.size(), false);
+    for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {
+        const auto physicalLevels = level < geometry.imageLevels ? geometry.imageLevels : 1u;
+        borrowImages.emplace_back(array->Image(level), physicalLevels);
+        borrowImages.emplace_back(source->Image(level), physicalLevels);
+        const std::array<std::uint32_t, 4> value{0x71350000u + level, 0u, 0u, 0u};
+        ClearAttachment(context, source->AttachmentView(StorageFormatForGuest(context, single.format), level, 0u, 1u, 0u), StorageFormatForGuest(context, single.format), value, {geometry.mips[level].width, geometry.mips[level].height});
+        const auto& mip = geometry.mips[level];
+        for (std::uint32_t y = 0; y < mip.height; ++y) {
+            for (std::uint32_t x = 0; x < mip.width; ++x) {
+                const auto offset = 65536u + geometry.GuestLayerOffset(layer) + mip.tiledOffset + y * mip.pitchBytes + x * 4u;
+                for (std::size_t byte = 0; byte < 4u; ++byte) {
+                    Require(offset + byte < written.size() && !written[offset + byte], "extra-mip layer-borrow oracle overlaps guest texels");
+                    written[offset + byte] = true;
+                }
+                std::memcpy(expected.data() + offset, value.data(), 4u);
+            }
+        }
+    }
+    source->MarkDirty();
+    struct Capture {
+        Capture() { captureBorrow = true; }
+        ~Capture() { captureBorrow = false; }
+    };
+    {
+        Capture capture;
+        static_cast<void>(array->Refresh());
+    }
+    Require(source->Dirty(), "extra-mip layer borrow stored the source instead of retaining its GPU results");
+    for (std::uint32_t level = 0; level < descriptor.mipCount; ++level) {
+        Require(std::ranges::any_of(borrowCopies, [&](const BorrowCopy& copy) {
+            return copy.source == source->Image(level) && copy.destination == array->Image(level) &&
+                copy.region.srcSubresource.mipLevel == source->ImageMipLevel(level) && copy.region.dstSubresource.mipLevel == array->ImageMipLevel(level) &&
+                copy.region.srcSubresource.baseArrayLayer == 0u && copy.region.dstSubresource.baseArrayLayer == layer;
+        }), "extra-mip layer borrow omitted a backing image or copied another array layer");
+    }
+    array->MarkDirty();
+    array->WriteBack();
+    if (auto* recorder = Recorder::Active()) recorder->Sync();
+    const auto mismatch = std::mismatch(expected.begin(), expected.end(), block.registered);
+    if (mismatch.first != expected.end()) {
+        const auto offset = static_cast<std::size_t>(mismatch.first - expected.begin());
+        std::fprintf(stderr, "extra-mip borrow byte mismatch: offset=0x%zx expected=%02x actual=%02x layerBytes=0x%llx copies=%zu\n", offset, std::to_integer<unsigned>(*mismatch.first), std::to_integer<unsigned>(*mismatch.second), static_cast<unsigned long long>(geometry.layerBytes), borrowCopies.size());
+    }
+    Require(mismatch.first == expected.end(), "extra-mip layer borrow changed a texel, sibling, padding or guest allocation boundary");
+    std::puts("extra-mip layer borrow copied every physical backing and preserved full guest bytes");
+}
+
 struct ReadbackCopy {
     VkImage image;
     VkBufferImageCopy region;
@@ -588,13 +754,14 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc == 2 ? argv[1] : "";
         const bool singlePass = mode == "--single-pass";
-        Require(argc == 1 || mode == "--recorded" || mode == "--immediate" || mode == "--readback" || mode == "--clearmip" || mode == "--mirror" || singlePass, "unknown extra-mip fixture mode");
+        Require(argc == 1 || mode == "--recorded" || mode == "--immediate" || mode == "--readback" || mode == "--clearmip" || mode == "--mirror" || mode == "--layer-borrow" || singlePass, "unknown extra-mip fixture mode");
         if (mode == "--recorded" || mode == "--immediate") {
             SetEnvironmentVariable("APS5_PROFILE_DRAW", "1");
             SetEnvironmentVariable("APS5_SYNC_DRAWS", mode == "--immediate" ? "1" : "");
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (mode == "--layer-borrow") { CheckLayerBorrow(*device); return 0; }
         if (mode == "--readback") { CheckReadback(*device); return 0; }
         if (mode == "--clearmip") { CheckPartialMipClears(*device); return 0; }
         if (mode == "--mirror") { CheckMirrorPublication(*device); return 0; }
