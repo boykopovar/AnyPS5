@@ -95,14 +95,14 @@ Each action keeps its built-in bindings unless the shared file or the current ti
 | `ToggleMute` | F8 |
 | `ReloadInputMapping` | F1 |
 
-For example, this changes Cross to F or Space, moves the left stick to IJKL, uses the mouse buttons for Square and R2, makes the middle mouse button the only `ToggleMouse` input (the line replaces F7), and keeps all other built-in bindings:
+For example, this changes Cross to V or Space, moves the left stick to U (up), J (left), K (down) and L (right), uses the mouse buttons for Square and R2, makes the middle mouse button the only `ToggleMouse` input (the line replaces F7), and keeps all other built-in bindings:
 
 ```ini
-Cross = KEY:F
+Cross = KEY:V
 Cross = KEY:Space
 LeftStickLeft = KEY:J
 LeftStickRight = KEY:L
-LeftStickUp = KEY:I
+LeftStickUp = KEY:U
 LeftStickDown = KEY:K
 Square = MOUSE:Left
 R2 = MOUSE:Right
