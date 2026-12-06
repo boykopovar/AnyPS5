@@ -880,7 +880,8 @@ private:
             }
             const int result = av_read_frame(format, packet);
             if (result < 0) {
-                if (result != AVERROR_EOF && !avio_feof(format->pb)) {
+                const int ioError = format->pb ? format->pb->error : 0;
+                if (result != AVERROR_EOF || (ioError < 0 && ioError != AVERROR_EOF)) {
                     APS5_LOG_ERR("Could not read a packet: %d", result);
                     events.OnError();
                 } else if (looping) {
