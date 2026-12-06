@@ -6,7 +6,7 @@
 
 ## change X9GN6gWabWM, sceMusicFwGetVolume2 and sceMusicFwInitialize2
 
-- [all 37 sceMusicFw exports and the X9GN6gWabWM alias](../../../core/libs/prx/libSceMusicFrameworkInterface/Export.cpp) (libSceMusicFrameworkInterface) - argument counts, widths and validation follow the 12.70 `libSceMusicFrameworkInterface.sprx` disassembly (sha256 `6d7f951cf78c979bd12f0902d0001afb60258fc08c48674d8638dd38ff7c72c1`, read from disassembly, not measured on a console): null pointers and message sizes above `0x40000` return `0x81797001`, unknown 32-bit handles return `0x81797003`. Twenty-six exports forward to the same-shaped `sceMediaFw*` export; results pass through untranslated, as the firmware error table is not replicated. Nine exports throw past validation; `Initialize` and `Initialize2` reset the handle set and return 0.
+- [all 37 sceMusicFw exports and the X9GN6gWabWM alias](../../../core/libs/prx/libSceMusicFrameworkInterface/Export.cpp) (libSceMusicFrameworkInterface) - argument counts, widths and validation follow the 12.70 `libSceMusicFrameworkInterface.sprx` disassembly (sha256 `6d7f951cf78c979bd12f0902d0001afb60258fc08c48674d8638dd38ff7c72c1`, read from disassembly, not measured on a console): null pointers and message sizes above `0x40000` return `0x81797001`, unknown 32-bit handles return `0x81797003`. Twenty-seven exports forward to the same-shaped `sceMediaFw*` export, returning real results now that the media backend implements its init gate, source registry and stored per-handle state; results pass through untranslated, as the firmware error table is not replicated. Eight exports throw past validation; `Initialize` and `Initialize2` reset the handle set and return 0.
 
 ## add Functional
 
@@ -17,7 +17,7 @@
 
 ## change [Additional callable exports]
 
-- [Additional callable exports](../../../core/libs/prx/libSceMediaFrameworkInterface/Export.cpp) (libSceMediaFrameworkInterface) - 177 entries observed in a 3.20-labelled image and a later 13.60-labelled image are import-resolution declarations only. Thirty-one now carry signatures verified against the 12.70 disassembly (sha256 `a97da476136bcc1b07f53ada15c7d71cf1a14894506539d7e6cefa89a6e90cf5`, read from disassembly, not measured on a console): null pointers return `0x81790001`, and past validation every export returns `0x8179000D` until `sceMediaFwInitialize` runs. Six NID aliases resolved to aerolib names and are declared under those names. The rest keep parameterless placeholders. Past the gate every implemented export still throws; per-handle state is not implemented.
+- [Additional callable exports](../../../core/libs/prx/libSceMediaFrameworkInterface/Export.cpp) (libSceMediaFrameworkInterface) - 177 entries observed in a 3.20-labelled image and a later 13.60-labelled image are import-resolution declarations only. Thirty-one now carry signatures verified against the 12.70 disassembly (sha256 `a97da476136bcc1b07f53ada15c7d71cf1a14894506539d7e6cefa89a6e90cf5`, read from disassembly, not measured on a console): null pointers return `0x81790001`, and past validation every export returns `0x8179000D` until `sceMediaFwInitialize` runs. Six NID aliases resolved to aerolib names and are declared under those names. AddSrc allocates a registry handle and writes it to the caller struct, RemoveSrc erases it, and the volume/muted/loop/shuffle/time getters and setters use stored per-handle state; the rest keep placeholders or throw past the gate, as the media internals are not implemented. Initial values and output sizes are unmeasured.
 
 ## change `+teOflV0v-M`
 

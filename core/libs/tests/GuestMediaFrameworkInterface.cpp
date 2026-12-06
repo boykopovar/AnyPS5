@@ -56,12 +56,28 @@ int main() {
     std::uint64_t initParam = 0;
     Require(sceMediaFwInitialize(&initParam) == 0);
 
+    std::int32_t newHandle = 0;
+    Require(sceMediaFwAddSrc(out, out, &newHandle) == 0);
+    Require(newHandle != 0);
+    double volume = 0.0;
+    Require(sceMediaFwGetVolume(newHandle, &volume) == 0);
+    Require(volume == 1.0);
+    Require(sceMediaFwSetVolume(newHandle, 0.5) == 0);
+    Require(sceMediaFwGetVolume(newHandle, &volume) == 0);
+    Require(volume == 0.5);
+    Require(sceMediaFwGetAllVolume(0x200, &volume) == 0);
+    Require(volume == 1.0);
+    Require(sceMediaFwSetAllVolume(0x200, 0.3) == 0);
+    Require(sceMediaFwGetAllVolume(0x200, &volume) == 0);
+    Require(volume == 0.3);
+    Require(sceMediaFwRemoveSrc(newHandle) == 0);
+
     try {
-        sceMediaFwGetVolume(0, out);
+        sceMediaFwGetVolume(newHandle, &volume);
     } catch (const std::runtime_error& error) {
         RequireBackendThrow("sceMediaFwGetVolume", error.what());
         Require(sceMediaFwFinalize() == 0);
-        Require(sceMediaFwGetVolume(0, out) == notInitialized);
+        Require(sceMediaFwGetVolume(newHandle, &volume) == notInitialized);
         return 0;
     }
     std::abort();

@@ -2,6 +2,7 @@
 #include "prx/libSceMusicFrameworkInterface/include/InventoryExports.hpp"
 #include "prx/libSceMusicFrameworkInterface/include/Api.hpp"
 #include "prx/libSceMediaFrameworkInterface/include/InventoryExports.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <mutex>
@@ -87,7 +88,11 @@ int APS5_VABI sceMusicFwIsStopped(std::int32_t handle, void* output) {
 }
 
 int APS5_VABI sceMusicFwRemoveSrc(std::int32_t handle) {
-    return sceMediaFwRemoveSrc(handle);
+    const int result = sceMediaFwRemoveSrc(handle);
+    if (result != 0) return result;
+    std::lock_guard lock(g_mutex);
+    g_handles.erase(handle);
+    return 0;
 }
 
 int APS5_VABI sceMusicFwSendMessageAsynchronously(std::int32_t handle, std::int32_t message, const void* data, std::size_t dataSize, std::size_t a5, const void* a6, const void* a7) {
@@ -144,7 +149,16 @@ extern "C" {
 
 int APS5_VABI sceMusicFwAddSrc(const void* a1, const void* a2, const void* a3) {
     if (a1 == nullptr || a2 == nullptr || a3 == nullptr) return ErrorInvalidArgument;
-    NotImplemented_nid_no_patch(__func__);
+    const int result = sceMediaFwAddSrc(a1, a2, a3);
+    if (result != 0) return result;
+    std::int32_t handle = 0;
+    const int savedErrno = errno;
+    const bool read = GuestCopyIn_nid_no_patch(&handle, a3, sizeof(handle));
+    errno = savedErrno;
+    if (!read) return ErrorInvalidArgument;
+    std::lock_guard lock(g_mutex);
+    g_handles.insert(handle);
+    return 0;
 }
 
 int APS5_VABI sceMusicFwFinalize() {
