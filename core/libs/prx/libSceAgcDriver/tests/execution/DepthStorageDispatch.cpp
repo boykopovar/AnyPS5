@@ -87,6 +87,7 @@ struct FormatFilter {
     bool requireR16UintStorageOnly = false;
     bool refuseTypedFormatList = false;
     bool acceptRawWithTypedList = false;
+    bool sawRawWithTypedList = false;
     bool refuseRawBacking = false;
     std::uint32_t refusedTypedFormatLists = 0;
 };
@@ -111,17 +112,20 @@ VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormat(VkPhysicalDevice, VkFormat for
 
 VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormat2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
     if (RefuseImageFormat(requested->format, requested->usage, requested->flags)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    const bool requireRawPair = formatFilter.acceptRawWithTypedList && requested->format == VK_FORMAT_R16_UINT;
+    if (requireRawPair && requested->pNext == nullptr) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     if (formatFilter.refuseAliasImages && !formatFilter.acceptRawWithTypedList && requested->format == VK_FORMAT_R16_UINT && requested->pNext != nullptr) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    if (formatFilter.refuseTypedFormatList && requested->pNext != nullptr) {
+    if ((formatFilter.refuseTypedFormatList || requireRawPair) && requested->pNext != nullptr) {
         const auto& list = *static_cast<const VkImageFormatListCreateInfo*>(requested->pNext);
         Require(list.sType == VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO && list.viewFormatCount == 2, "raw depth typed query used the wrong view list");
         const std::span formats(list.pViewFormats, list.viewFormatCount);
         Require(std::ranges::find(formats, VK_FORMAT_R16_SFLOAT) != formats.end() && std::ranges::find(formats, VK_FORMAT_R16_UINT) != formats.end(),
             "raw depth typed query did not include both views");
-        if (!formatFilter.acceptRawWithTypedList || requested->format != VK_FORMAT_R16_UINT) {
+        if (!requireRawPair) {
             ++formatFilter.refusedTypedFormatLists;
             return VK_ERROR_FORMAT_NOT_SUPPORTED;
         }
+        formatFilter.sawRawWithTypedList = true;
     }
     if (formatFilter.refuseRawBacking && requested->format == VK_FORMAT_R16_UINT) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     return formatFilter.image2(formatFilter.real, requested, properties);
@@ -594,6 +598,7 @@ AgcDriver::Graphics::Context ForcedContext(AgcDriver::VulkanDevice& device, VkFo
     formatFilter.requireR16UintStorageOnly = false;
     formatFilter.refuseTypedFormatList = false;
     formatFilter.acceptRawWithTypedList = false;
+    formatFilter.sawRawWithTypedList = false;
     formatFilter.refuseRawBacking = false;
     formatFilter.refusedTypedFormatLists = 0;
     return context;
@@ -868,9 +873,9 @@ void RefusedTypedFormatListCase(AgcDriver::VulkanDevice& device, std::uint8_t* b
     device.WaitIdle();
 
     const auto alias = ForcedContext(device, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, true, true);
-    formatFilter.refuseTypedFormatList = true;
     formatFilter.acceptRawWithTypedList = true;
     const auto retained = StorageTexture::CreateRaw16Depth(alias, *alias.detiler, descriptor, 0);
+    Require(formatFilter.sawRawWithTypedList, "the UINT retry did not query the exact typed view list");
     Require(retained->ImageFormat() == VK_FORMAT_R16_UINT &&
         retained->StorageView(0, false, false) != VK_NULL_HANDLE && retained->StorageView(0, false, true) != VK_NULL_HANDLE,
         "the UINT retry did not retain the accepted typed view");
