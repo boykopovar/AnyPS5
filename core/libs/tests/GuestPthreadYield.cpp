@@ -3,7 +3,9 @@
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include <atomic>
 #include <cstdint>
+#include <cstdio>
 #include <cstdlib>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -69,7 +71,48 @@ static void* APS5_VABI PingPong(void* arg) {
     return nullptr;
 }
 
-int main() {
+#ifdef __linux__
+static void* APS5_VABI CheckHostMask(void* arg) {
+    cpu_set_t actual;
+    Require(sched_getaffinity(0, sizeof(actual), &actual) == 0);
+    Require(CPU_EQUAL(&actual, static_cast<const cpu_set_t*>(arg)));
+    return nullptr;
+}
+
+static int TestHostMask() {
+    cpu_set_t inherited;
+    Require(sched_getaffinity(0, sizeof(inherited), &inherited) == 0);
+    int first = -1;
+    int other = -1;
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu) {
+        if (!CPU_ISSET(cpu, &inherited)) continue;
+        if (first < 0 && cpu < 64) first = cpu;
+        else other = cpu;
+    }
+    if (first < 0 || other < 0) return 77;
+    char mask[17];
+    std::snprintf(mask, sizeof(mask), "%llx", 1ull << first);
+    Require(setenv("APS5_GUEST_PTHREAD_CPU_MASK", mask, 1) == 0);
+    for (const auto cpu : {first, other}) {
+        if (cpu == other) Require(PinHostThread(other));
+        cpu_set_t expected;
+        CPU_ZERO(&expected);
+        CPU_SET(cpu, &expected);
+        Pthread worker = nullptr;
+        Require(scePthreadCreate(&worker, nullptr, CheckHostMask, &expected, nullptr) == SCE_OK);
+        Require(scePthreadJoin(worker, nullptr) == SCE_OK);
+    }
+    return 0;
+}
+#endif
+
+int main(int argc, char** argv) {
+#ifdef __linux__
+    if (argc == 2 && std::string_view(argv[1]) == "--host-mask") return TestHostMask();
+#else
+    static_cast<void>(argc);
+    static_cast<void>(argv);
+#endif
     unsigned cpu = CurrentHostCpu();
     Require(PinHostThread(cpu));
 
