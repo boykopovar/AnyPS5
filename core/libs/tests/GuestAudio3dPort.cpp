@@ -397,12 +397,16 @@ void CheckFlush() {
     Require(sceAudioOutClose(nextHandle) == 0, "invalidate the mixed output handle");
     const int invalidHandle = sceAudioOutOutput(nextHandle, nullptr);
     Require(invalidHandle < 0, "AudioOut rejects the closed handle");
-    Require(sceAudio3dPortFlush(0) == invalidHandle, "flush propagates a rejected mixed submission");
+    Require(sceAudioOutOpen(SYSTEM_USER, 0, 0, parameters.granularity * 2, 48000, 1) == nextHandle,
+            "reuse the mixed output handle with a larger block size");
+    Require(sceAudio3dPortFlush(0) == invalidHandle, "flush rejects a replacement mixed output");
     RequireLevel(2, 0, "a failed mixed submission retains both queued frames");
-    Require(sceAudioOutOpen(SYSTEM_USER, 0, 0, parameters.granularity, 48000, 1) == nextHandle, "restore the mixed output handle");
-    Require(sceAudio3dPortFlush(0) == 0, "retry the mixed flush");
+    Require(sceAudio3dPortFlush(0) == 0, "retry the mixed flush with a new Audio3d output");
     RequireLevel(0, 2, "the retry drains the retained frames");
     Require(sceAudio3dPortClose(0) == 0, "close");
+    Require(sceAudioOutGetLastOutputTime(nextHandle, &outputTime) == 0 && outputTime == 0,
+            "the replacement output remains open and received none of the queued frames");
+    Require(sceAudioOutClose(nextHandle) == 0, "close the independently opened output");
 }
 
 void CheckAudioOutPorts() {
@@ -430,9 +434,20 @@ void CheckAudioOutPorts() {
     Require(sceAudioOutClose(handle) == 0, "invalidate the associated output handle");
     const int invalidHandle = sceAudioOutOutput(handle, nullptr);
     Require(invalidHandle < 0, "AudioOut rejects the closed associated handle");
-    Require(sceAudio3dPortFlush(0) == invalidHandle, "flush propagates a rejected associated submission");
-    Require(sceAudioOutOpen(SYSTEM_USER, 0, 0, granularity, 48000, 1) == handle, "restore the associated output handle");
+    Require(sceAudioOutOpen(SYSTEM_USER, 0, 0, granularity, 48000, 1) == handle,
+            "reuse the associated handle with the same format and block size");
+    Require(sceAudio3dPortFlush(0) == invalidHandle, "flush rejects a replacement associated output");
     Require(sceAudio3dAudioOutOutput(handle, block.data()) == NOT_READY, "a full pending queue must be NOT_READY");
+    Require(sceAudio3dPortPush(0, 1) == invalidHandle, "push also rejects the replacement associated output");
+    Require(sceAudio3dAudioOutOutput(handle, block.data()) == NOT_READY, "failed push preserves the pending queue");
+    Require(sceAudio3dAudioOutClose(handle) == invalidHandle, "Audio3d close rejects the replacement output");
+    std::uint64_t outputTime = 0;
+    Require(sceAudioOutGetLastOutputTime(handle, &outputTime) == 0 && outputTime == 0,
+            "the replacement output remains open and received no Audio3d data");
+    Require(sceAudioOutClose(handle) == 0, "close the independently opened output");
+    Require(sceAudio3dAudioOutOpen(0, SYSTEM_USER, 0, 0, granularity, 48000, 1) == handle,
+            "open a new associated output on the same handle");
+    Require(sceAudio3dAudioOutOutput(handle, block.data()) == 0, "queue a block on the new associated output");
     Require(sceAudio3dPortPush(0, 1) == 0, "sync push drains the associated ports");
     Require(sceAudio3dAudioOutOutput(handle, block.data()) == 0, "push drains the pending queue");
     Require(sceAudio3dPortFlush(0) == 0, "flush drains the associated ports");
