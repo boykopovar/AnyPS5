@@ -454,7 +454,7 @@ bool HandleClzero(EXCEPTION_POINTERS* info) {
 }
 
 LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
-    static std::atomic<bool> reported{false};
+    static std::atomic<DWORD> reportingThread{0};
     if (GuestArena::GuestArenaRecoverRead_nid_no_patch(info)) return EXCEPTION_CONTINUE_EXECUTION;
     const auto* fault = info->ExceptionRecord;
     if (fault->ExceptionCode == EXCEPTION_ACCESS_VIOLATION && fault->NumberParameters >= 2 && fault->ExceptionInformation[0] == 1 && GuestArena::GuestArenaHandleWrite_nid_postfix(fault->ExceptionInformation[1])) return EXCEPTION_CONTINUE_EXECUTION;
@@ -473,8 +473,10 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         return EXCEPTION_CONTINUE_SEARCH;
     }
     if (!IsFatal(record->ExceptionCode)) return EXCEPTION_CONTINUE_SEARCH;
-    if (reported.exchange(true)) {
-        // Another thread is already reporting; let it finish before this fault ends the process.
+    DWORD firstReporter = 0;
+    const DWORD currentThread = GetCurrentThreadId();
+    if (!reportingThread.compare_exchange_strong(firstReporter, currentThread)) {
+        if (firstReporter == currentThread) return EXCEPTION_CONTINUE_SEARCH;
         Sleep(INFINITE);
     }
     LibcRunEndFlush_nid_no_patch();
