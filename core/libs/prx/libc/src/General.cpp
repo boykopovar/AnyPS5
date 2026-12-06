@@ -825,7 +825,7 @@ extern "C" void WriteUnbufferedStreamWhole_nid_no_patch(std::FILE* stream) {
 
 namespace {
 std::FILE* writingWhole(std::FILE* stream) {
-    if (reinterpret_cast<const UcrtStreamState*>(stream)->bufferSize == 2) WriteUnbufferedStreamWhole_nid_no_patch(stream);
+    WriteUnbufferedStreamWhole_nid_no_patch(stream);
     return stream;
 }
 }
