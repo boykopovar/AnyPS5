@@ -106,6 +106,9 @@ struct SpirvEmitterState {
     bool spannedWave = false;
     bool spannedAnySubgroup = false;
     bool spannedShuffleThroughMemory = false;
+    bool narrowReadFirstLaneExchange = false;
+    bool usedNarrowReadFirstLaneExchange = false;
+    std::uint32_t narrowReadFirstLaneVariable = 0;
     std::uint32_t spannedExchangeVariable = 0;
     std::uint32_t spannedBallotVariable = 0;
     std::uint32_t spannedBallotParityVariable = 0;
@@ -288,6 +291,7 @@ struct SpirvEmitterState {
     std::vector<std::uint32_t> mergePendingVariables;
     std::uint32_t quadPixelUncovered = 0;
     std::uint32_t sampleMaskInputVariable = 0;
+    std::uint32_t lockHelperVariable = 0;
     std::vector<std::pair<std::uint32_t, std::uint32_t>> sampleMaskCopies;
     std::uint32_t quadSampleCoverage = 0;
     std::uint32_t sampleOrderWord = 0;

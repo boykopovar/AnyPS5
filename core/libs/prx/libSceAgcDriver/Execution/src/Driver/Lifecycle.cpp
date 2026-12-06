@@ -475,6 +475,11 @@ std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     return {accepted, completed};
 }
 
+std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
+    std::lock_guard lock(mutex);
+    return {completed + completedOutOfOrder.size(), packetsDone.load(std::memory_order_relaxed)};
+}
+
 void Driver::CheckFailure() {
     if (failed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
