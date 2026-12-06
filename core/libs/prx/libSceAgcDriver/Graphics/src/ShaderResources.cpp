@@ -2198,10 +2198,13 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
     bool sampledSkipped = false;
     bool storageSkipped = false;
     if (TexturesReleased().load(std::memory_order_acquire)) {
-        std::vector<std::shared_ptr<ShaderResources>> released;
-        SharedResourceCache().TryDropReleasedTextures(&released);
-        released.clear();
-        freed = ImageMemoryReleasedBytes() - releasedBefore;
+        std::unique_lock<GuestMemory::GpuMutexType> gpu(GuestMemory::GpuMutex(), std::try_to_lock);
+        if (gpu.owns_lock()) {
+            std::vector<std::shared_ptr<ShaderResources>> released;
+            SharedResourceCache().TryDropReleasedTextures(&released);
+            released.clear();
+            freed = ImageMemoryReleasedBytes() - releasedBefore;
+        }
     }
     if (freed < bytes) {
         auto& cache = Textures();
@@ -2233,6 +2236,8 @@ std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
                 std::vector<std::shared_ptr<ShaderResources>> dropped;
                 if (!SharedResourceCache().TryDropSampled(256u, dropped) || dropped.empty()) break;
                 dropped.clear();
+                freed = ImageMemoryReleasedBytes() - releasedBefore;
+                if (freed >= bytes) break;
                 sawPinned = evictUnusedSampled();
             }
         }
