@@ -1104,6 +1104,14 @@ int ChangeHold(int how, int guest) {
 
 }
 
+extern "C" {
+static int RaiseWithCode(int guest, std::int32_t code);
+}
+
+void RaiseBrokenPipeSignal_nid_no_patch() {
+    RaiseWithCode(13, GuestSiKernel);
+}
+
 bool SiginfoFaultHandlerInstalled(int guest) {
     return guest >= 1 && guest <= MaxSignal && siginfoHandlers[guest].load() > 1 && !SignalBlocked(guest);
 }
