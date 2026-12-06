@@ -1,0 +1,368 @@
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <exception>
+#include <stdexcept>
+#include <string_view>
+
+extern "C" {
+extern const void* const _ZTVSt8bad_cast_nid_postfix[5];
+}
+
+namespace {
+
+using GuestLibcxxLocale = GuestLocale::LibcxxLocale;
+
+struct GuestLibcxxString { std::array<unsigned char, 24> bytes; };
+
+void Require(bool condition, int line) {
+    if (condition) return;
+    std::fprintf(stderr, "guest libc++ locale check failed at line %d\n", line);
+    std::exit(1);
+}
+#define REQUIRE(value) Require((value), __LINE__)
+
+int zeroSharedCalls = 0;
+GuestLocale::LibcxxFacet* zeroSharedFacet = nullptr;
+const GuestLocale::LibcxxLocale* observedLocale = nullptr;
+GuestLocale::LibcxxLocaleImp* observedImp = nullptr;
+
+void APS5_VABI FailFacetCall(GuestLocale::LibcxxFacet*) { std::abort(); }
+
+void APS5_VABI CountZeroShared(GuestLocale::LibcxxFacet* self) {
+    ++zeroSharedCalls;
+    zeroSharedFacet = self;
+    if (observedLocale != nullptr) observedImp = observedLocale->imp;
+}
+
+const GuestLocale::LibcxxFacetVtable guestFacetVtable {FailFacetCall, FailFacetCall, CountZeroShared};
+const GuestLocale::LibcxxFacetVtable noZeroSharedVtable {FailFacetCall, FailFacetCall, nullptr};
+
+GuestLibcxxLocale Default() {
+    GuestLibcxxLocale locale {};
+    _ZNSt3__16localeC1Ev_nid_postfix(&locale);
+    return locale;
+}
+
+GuestLibcxxLocale Copy(const GuestLibcxxLocale& source) {
+    GuestLibcxxLocale locale {};
+    _ZNSt3__16localeC1ERKS0__nid_postfix(&locale, &source);
+    return locale;
+}
+
+GuestLibcxxLocale Install(const GuestLibcxxLocale& source, GuestLocale::LibcxxFacet* facet, std::int64_t id) {
+    GuestLibcxxLocale locale {};
+    _ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl_nid_postfix(&locale, &source, facet, id);
+    return locale;
+}
+
+void Destroy(GuestLibcxxLocale& locale) {
+    _ZNSt3__16localeD1Ev_nid_postfix(&locale);
+}
+
+const GuestLibcxxLocale& Classic() {
+    return *_ZNSt3__16locale7classicEv_nid_postfix();
+}
+
+bool Equal(const GuestLibcxxLocale& left, const GuestLibcxxLocale& right) {
+    return _ZNKSt3__16localeeqERKS0__nid_postfix(&left, &right);
+}
+
+bool HasFacet(const GuestLibcxxLocale& locale, GuestLocale::LibcxxLocaleId& id) {
+    return _ZNKSt3__16locale9has_facetERNS0_2idE_nid_postfix(&locale, &id);
+}
+
+GuestLocale::LibcxxFacet* UseFacet(const GuestLibcxxLocale& locale, GuestLocale::LibcxxLocaleId& id) {
+    return _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, &id);
+}
+
+void RequireName(const GuestLibcxxLocale& locale, std::string_view expected) {
+    GuestLibcxxString name {};
+    name.bytes.fill(0xa5);
+    REQUIRE(_ZNKSt3__16locale4nameEv_nid_postfix(&name, &locale) == &name);
+    REQUIRE((name.bytes[0] & 1u) == 0);
+    REQUIRE(name.bytes[0] >> 1u == expected.size());
+    REQUIRE(std::memcmp(name.bytes.data() + 1, expected.data(), expected.size()) == 0);
+    REQUIRE(name.bytes[1 + expected.size()] == 0);
+}
+
+const char* TypeName(const void* object) {
+    const void* vtable = *static_cast<const void* const*>(object);
+    return static_cast<const LibcException::TypeRecord*>(static_cast<const void* const*>(vtable)[-1])->name;
+}
+
+void RequireBadCast(const GuestLibcxxLocale& locale, GuestLocale::LibcxxLocaleId& id) {
+    bool caught = false;
+    try { UseFacet(locale, id); }
+    catch (const std::runtime_error&) { std::abort(); }
+    catch (const std::invalid_argument&) { std::abort(); }
+    catch (const std::exception& error) {
+        caught = true;
+        REQUIRE(*reinterpret_cast<const void* const*>(&error) == &_ZTVSt8bad_cast_nid_postfix[2]);
+        REQUIRE(std::strcmp(TypeName(&error), "St8bad_cast") == 0);
+    }
+    REQUIRE(caught);
+}
+
+void RequireUnprovided(const GuestLibcxxLocale& locale, GuestLocale::LibcxxLocaleId& id) {
+    const std::uint64_t before = NotImplementedCalls_nid_no_patch();
+    bool caught = false;
+    try { UseFacet(locale, id); }
+    catch (const std::runtime_error&) { caught = true; }
+    REQUIRE(caught);
+    REQUIRE(NotImplementedCalls_nid_no_patch() == before + 1);
+}
+
+template<typename TCall>
+void RequireInvalid(TCall call) {
+    bool caught = false;
+    try { call(); }
+    catch (const std::invalid_argument&) { caught = true; }
+    REQUIRE(caught);
+}
+
+GuestLocale::LibcxxLocaleId* const classicIds[] {
+    &_ZNSt3__15ctypeIcE2idE_nid_postfix,
+    &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix,
+    &_ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix,
+    &_ZNSt3__17collateIcE2idE_nid_postfix,
+    &_ZNSt3__18messagesIcE2idE_nid_postfix,
+    &_ZNSt3__18numpunctIcE2idE_nid_postfix,
+    &_ZNSt3__18numpunctIwE2idE_nid_postfix,
+    &_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
+};
+
+GuestLocale::LibcxxLocaleId guestFacetId {};
+GuestLocale::LibcxxLocaleId unusedFacetId {};
+
+GuestLocale::LibcxxFacet MakeGuestFacet() {
+    return GuestLocale::LibcxxFacet {&guestFacetVtable, -1};
+}
+
+void CheckClassic() {
+    const GuestLibcxxLocale& classic = Classic();
+    REQUIRE(&Classic() == &classic);
+    REQUIRE(classic.imp != nullptr);
+    RequireName(classic, "C");
+    REQUIRE(Equal(classic, classic));
+    for (GuestLocale::LibcxxLocaleId* id : classicIds) {
+        REQUIRE(HasFacet(classic, *id));
+        RequireUnprovided(classic, *id);
+    }
+    REQUIRE(!HasFacet(classic, guestFacetId));
+    RequireBadCast(classic, guestFacetId);
+}
+
+void CheckDefaultCopyAssign() {
+    GuestLibcxxLocale first = Default();
+    REQUIRE(first.imp == Classic().imp);
+    REQUIRE(Equal(first, Classic()));
+    RequireName(first, "C");
+    GuestLibcxxLocale second = Copy(first);
+    REQUIRE(second.imp == first.imp);
+    REQUIRE(Equal(second, first));
+    REQUIRE(_ZNSt3__16localeaSERKS0__nid_postfix(&second, &second) == &second);
+    REQUIRE(second.imp == first.imp);
+    Destroy(first);
+    Destroy(second);
+    GuestLibcxxLocale third = Default();
+    REQUIRE(third.imp == Classic().imp);
+    REQUIRE(HasFacet(third, _ZNSt3__15ctypeIcE2idE_nid_postfix));
+    Destroy(third);
+}
+
+void CheckInstalledFacet() {
+    GuestLocale::LibcxxFacet facet = MakeGuestFacet();
+    const std::int64_t id = _ZNSt3__16locale2id5__getEv_nid_postfix(&guestFacetId);
+    GuestLibcxxLocale installed = Install(Classic(), &facet, id);
+    REQUIRE(installed.imp != nullptr && installed.imp != Classic().imp);
+    REQUIRE(facet.sharedOwners == 0);
+    RequireName(installed, "*");
+    REQUIRE(Equal(installed, installed));
+    REQUIRE(!Equal(installed, Classic()));
+    REQUIRE(!Equal(Classic(), installed));
+    REQUIRE(HasFacet(installed, guestFacetId));
+    REQUIRE(UseFacet(installed, guestFacetId) == &facet);
+    REQUIRE(HasFacet(installed, _ZNSt3__15ctypeIcE2idE_nid_postfix));
+    RequireUnprovided(installed, _ZNSt3__15ctypeIcE2idE_nid_postfix);
+    REQUIRE(!HasFacet(installed, unusedFacetId));
+    RequireBadCast(installed, unusedFacetId);
+    REQUIRE(!HasFacet(Classic(), guestFacetId));
+
+    GuestLibcxxLocale copy = Copy(installed);
+    REQUIRE(copy.imp == installed.imp && Equal(copy, installed));
+    REQUIRE(facet.sharedOwners == 0);
+
+    GuestLibcxxLocale sibling = Install(Classic(), &facet, id);
+    REQUIRE(sibling.imp != installed.imp);
+    REQUIRE(facet.sharedOwners == 1);
+    REQUIRE(!Equal(sibling, installed));
+
+    GuestLibcxxLocale assigned = Default();
+    REQUIRE(_ZNSt3__16localeaSERKS0__nid_postfix(&assigned, &installed) == &assigned);
+    REQUIRE(assigned.imp == installed.imp && Equal(assigned, installed));
+    REQUIRE(UseFacet(assigned, guestFacetId) == &facet);
+
+    GuestLocale::LibcxxFacet replacement = MakeGuestFacet();
+    GuestLibcxxLocale replaced = Install(installed, &replacement, id);
+    REQUIRE(UseFacet(replaced, guestFacetId) == &replacement);
+    REQUIRE(UseFacet(installed, guestFacetId) == &facet);
+    REQUIRE(replacement.sharedOwners == 0);
+    REQUIRE(facet.sharedOwners == 1);
+
+    GuestLibcxxLocale same = Install(installed, &facet, id);
+    REQUIRE(facet.sharedOwners == 2);
+    REQUIRE(UseFacet(same, guestFacetId) == &facet);
+    Destroy(same);
+    REQUIRE(facet.sharedOwners == 1);
+
+    Destroy(installed);
+    Destroy(copy);
+    REQUIRE(facet.sharedOwners == 1);
+    REQUIRE(UseFacet(assigned, guestFacetId) == &facet);
+    Destroy(assigned);
+    REQUIRE(facet.sharedOwners == 0);
+    REQUIRE(zeroSharedCalls == 0);
+    Destroy(replaced);
+    REQUIRE(replacement.sharedOwners == -1);
+    REQUIRE(zeroSharedCalls == 1 && zeroSharedFacet == &replacement);
+    Destroy(sibling);
+    REQUIRE(facet.sharedOwners == -1);
+    REQUIRE(zeroSharedCalls == 2 && zeroSharedFacet == &facet);
+}
+
+void CheckStandardSlotReplacement() {
+    GuestLocale::LibcxxFacet facet = MakeGuestFacet();
+    auto& ctypeId = _ZNSt3__15ctypeIcE2idE_nid_postfix;
+    GuestLibcxxLocale installed = Install(Classic(), &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(&ctypeId));
+    REQUIRE(UseFacet(installed, ctypeId) == &facet);
+    RequireUnprovided(Classic(), ctypeId);
+    RequireUnprovided(installed, _ZNSt3__18numpunctIcE2idE_nid_postfix);
+    const int before = zeroSharedCalls;
+    Destroy(installed);
+    REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &facet);
+}
+
+void CheckNullFacetShares() {
+    GuestLocale::LibcxxFacet facet = MakeGuestFacet();
+    GuestLibcxxLocale installed = Install(Classic(), &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(&guestFacetId));
+    GuestLibcxxLocale shared = Install(installed, nullptr, 0);
+    REQUIRE(shared.imp == installed.imp && Equal(shared, installed));
+    RequireName(shared, "*");
+    Destroy(installed);
+    REQUIRE(UseFacet(shared, guestFacetId) == &facet);
+    const int before = zeroSharedCalls;
+    Destroy(shared);
+    REQUIRE(zeroSharedCalls == before + 1);
+
+    GuestLibcxxLocale classicShare = Install(Classic(), nullptr, 0);
+    REQUIRE(classicShare.imp == Classic().imp);
+    RequireName(classicShare, "C");
+    Destroy(classicShare);
+}
+
+void CheckLargeId() {
+    GuestLocale::LibcxxFacet facet = MakeGuestFacet();
+    const std::int64_t id = _ZNSt3__16locale2id5__getEv_nid_postfix(&unusedFacetId) + 64;
+    GuestLibcxxLocale installed = Install(Classic(), &facet, id);
+    REQUIRE(!HasFacet(installed, unusedFacetId));
+    REQUIRE(facet.sharedOwners == 0);
+    Destroy(installed);
+    REQUIRE(facet.sharedOwners == -1);
+}
+
+void Assign(GuestLibcxxLocale& target, const GuestLibcxxLocale& source) {
+    REQUIRE(_ZNSt3__16localeaSERKS0__nid_postfix(&target, &source) == &target);
+}
+
+void CheckAssignReleasesLastOwner() {
+    GuestLocale::LibcxxFacet facet = MakeGuestFacet();
+    GuestLibcxxLocale installed = Install(Classic(), &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(&guestFacetId));
+    const int before = zeroSharedCalls;
+    observedLocale = &installed;
+    Assign(installed, Classic());
+    observedLocale = nullptr;
+    REQUIRE(observedImp == Classic().imp);
+    REQUIRE(installed.imp == Classic().imp);
+    REQUIRE(facet.sharedOwners == -1);
+    REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &facet);
+    REQUIRE(!HasFacet(installed, guestFacetId));
+    Destroy(installed);
+}
+
+void CheckInstallFailureReleasesFacet() {
+    GuestLocale::LibcxxFacet fresh = MakeGuestFacet();
+    const int before = zeroSharedCalls;
+    bool caught = false;
+    try { Install(Classic(), &fresh, INT64_MAX); }
+    catch (const std::length_error&) { caught = true; }
+    REQUIRE(caught);
+    REQUIRE(fresh.sharedOwners == -1);
+    REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &fresh);
+
+    GuestLocale::LibcxxFacet held = MakeGuestFacet();
+    GuestLibcxxLocale installed = Install(Classic(), &held, _ZNSt3__16locale2id5__getEv_nid_postfix(&guestFacetId));
+    caught = false;
+    try { Install(installed, &held, INT64_MAX); }
+    catch (const std::length_error&) { caught = true; }
+    REQUIRE(caught);
+    REQUIRE(held.sharedOwners == 0);
+    REQUIRE(zeroSharedCalls == before + 1);
+    Destroy(installed);
+    REQUIRE(zeroSharedCalls == before + 2 && zeroSharedFacet == &held);
+}
+
+void CheckInvalid() {
+    GuestLocale::LibcxxFacet facet = MakeGuestFacet();
+    GuestLibcxxLocale empty {};
+    GuestLibcxxLocale target {};
+    RequireInvalid([&] { _ZNSt3__16localeC1Ev_nid_postfix(nullptr); });
+    RequireInvalid([&] { _ZNSt3__16localeC1ERKS0__nid_postfix(&target, nullptr); });
+    RequireInvalid([&] { _ZNSt3__16localeC1ERKS0__nid_postfix(&target, &empty); });
+    RequireInvalid([&] { Destroy(empty); });
+    RequireInvalid([&] { Install(Classic(), &facet, -1); });
+    RequireInvalid([&] { Install(empty, &facet, 0); });
+    RequireInvalid([&] {
+        Install(Classic(), reinterpret_cast<GuestLocale::LibcxxFacet*>(reinterpret_cast<std::uintptr_t>(&facet) + 1), 0);
+    });
+    RequireInvalid([&] { Equal(empty, Classic()); });
+    RequireInvalid([&] { Equal(Classic(), empty); });
+    RequireInvalid([&] { _ZNSt3__16localeC1ERKS0__nid_postfix(nullptr, &Classic()); });
+    RequireInvalid([&] { _ZNSt3__16localeaSERKS0__nid_postfix(nullptr, &Classic()); });
+    RequireInvalid([&] { _ZNSt3__16localeaSERKS0__nid_postfix(&target, nullptr); });
+    RequireInvalid([&] {
+        _ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl_nid_postfix(nullptr, &Classic(), &facet, 0);
+    });
+    RequireInvalid([&] { Install(empty, nullptr, 0); });
+    RequireInvalid([&] { UseFacet(empty, guestFacetId); });
+    RequireInvalid([&] { RequireName(empty, ""); });
+    RequireInvalid([&] { _ZNKSt3__16locale4nameEv_nid_postfix(nullptr, &Classic()); });
+    GuestLocale::LibcxxFacet noVtable {nullptr, -1};
+    GuestLocale::LibcxxFacet noZeroShared {&noZeroSharedVtable, -1};
+    RequireInvalid([&] { Install(Classic(), &noVtable, 0); });
+    RequireInvalid([&] { Install(Classic(), &noZeroShared, 0); });
+    REQUIRE(noVtable.sharedOwners == -1 && noZeroShared.sharedOwners == -1);
+    RequireInvalid([&] { HasFacet(empty, guestFacetId); });
+    RequireInvalid([&] { _ZNKSt3__16locale9has_facetERNS0_2idE_nid_postfix(&Classic(), nullptr); });
+    REQUIRE(facet.sharedOwners == -1);
+}
+
+}
+
+int main() {
+    CheckClassic();
+    CheckDefaultCopyAssign();
+    CheckInstalledFacet();
+    CheckStandardSlotReplacement();
+    CheckNullFacetShares();
+    CheckLargeId();
+    CheckAssignReleasesLastOwner();
+    CheckInstallFailureReleasesFacet();
+    CheckInvalid();
+    std::puts("guest libc++ locale tests passed");
+    return 0;
+}

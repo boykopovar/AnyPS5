@@ -1,4 +1,5 @@
 #include "prx/libSceVoice/include/Api.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstddef>
 #include <cstring>
@@ -111,12 +112,15 @@ bool VoiceFrame(std::int32_t bitrate, std::uint16_t& frameSize, std::uint16_t& f
 extern "C" {
 
 int APS5_VABI sceVoiceInit(const VoiceInitParam* param, std::int32_t version) {
+    static_assert(offsetof(VoiceInitParam, app_type) == 0);
     auto& voice = State();
     std::lock_guard lock(voice.mutex);
     if (voice.initialized) return static_cast<std::int32_t>(0x804e0802u);
     if (!param || version != 100) return InvalidArgument;
-    if (param->app_type != 4 && param->app_type != 0x08000000 && param->app_type != 0x10000000 && param->app_type != 0x20000000) return InvalidArgument;
-    voice.appType = param->app_type;
+    std::int32_t appType = 0;
+    if (!ReadGuest(&param->app_type, appType)) return InvalidArgument;
+    if (appType != 4 && appType != 0x08000000 && appType != 0x10000000 && appType != 0x20000000) return InvalidArgument;
+    voice.appType = appType;
     voice.freePorts.clear();
     for (std::uint32_t id = 0; id < 128; ++id) voice.freePorts.push_back(id);
     voice.initialized = true;
@@ -248,6 +252,7 @@ int APS5_VABI sceVoiceDeletePort(uint32_t port_id) {
 int APS5_VABI sceVoiceConnectIPortToOPort(uint32_t input_port_id, uint32_t output_port_id) {
     auto& voice = State();
     std::lock_guard lock(voice.mutex);
+    if (!voice.initialized) return NotInitialized;
     if (!IsInput(RequirePort(voice, input_port_id, __func__).type)) Fail(__func__, "first port is not an input port");
     if (IsInput(RequirePort(voice, output_port_id, __func__).type)) Fail(__func__, "second port is not an output port");
     voice.connections.emplace(input_port_id, output_port_id);
@@ -257,6 +262,7 @@ int APS5_VABI sceVoiceConnectIPortToOPort(uint32_t input_port_id, uint32_t outpu
 int APS5_VABI sceVoiceDisconnectIPortFromOPort(uint32_t input_port_id, uint32_t output_port_id) {
     auto& voice = State();
     std::lock_guard lock(voice.mutex);
+    if (!voice.initialized) return NotInitialized;
     RequirePort(voice, input_port_id, __func__);
     if (output_port_id > 127) Fail(__func__, "the result for a second port id above 127 is unknown");
     if (!voice.ports.contains(output_port_id) || voice.connections.erase({input_port_id, output_port_id}) == 0) return PortNotFound;

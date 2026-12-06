@@ -248,7 +248,7 @@ class TimelineTests(unittest.TestCase):
         slices = trace_timeline_slices(items)
         for limit in (0, 1, 2, 3, 4, 6, 8):
             with self.subTest(limit=limit):
-                laid = trace_timeline.layout(slices, 0, 10000, 1000, max_slices=limit)
+                laid = trace_timeline.layout(iter(slices), 0, 10000, 1000, max_slices=limit)
                 expected = sorted(slices, key=lambda entry: -entry["dur"])[:limit]
                 self.assertEqual([bar["name"] for bar in laid["bars"]], [entry["name"] for entry in expected])
                 self.assertEqual(laid["left_out"], len(slices) - len(expected))
