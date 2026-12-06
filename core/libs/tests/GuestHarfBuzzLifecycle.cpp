@@ -24,6 +24,7 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
 #endif
 
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
@@ -93,6 +94,41 @@ static bool NotImplemented(const std::string& message) {
 static bool Faults(const std::string& message) {
     return message.find(" called with an input the console module faults on") != std::string::npos;
 }
+
+struct ReadOnlyFace {
+    static constexpr std::size_t size = 65536;
+    FreeType::GuestFaceRec* face = nullptr;
+
+    explicit ReadOnlyFace(const FreeType::GuestFaceRec& source) {
+        static_assert(sizeof(FreeType::GuestFaceRec) <= size);
+#ifdef _WIN32
+        void* memory = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(memory != nullptr);
+#else
+        void* memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(memory != MAP_FAILED);
+#endif
+        std::memcpy(memory, &source, sizeof(source));
+        face = static_cast<FreeType::GuestFaceRec*>(memory);
+#ifdef _WIN32
+        DWORD previous;
+        Require(VirtualProtect(memory, size, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(memory, size, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyFace() {
+#ifdef _WIN32
+        Require(VirtualFree(face, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(face, size) == 0);
+#endif
+    }
+
+    ReadOnlyFace(const ReadOnlyFace&) = delete;
+    ReadOnlyFace& operator=(const ReadOnlyFace&) = delete;
+};
 
 static void CheckData(hb_blob_t* blob, const char* expected, unsigned expectedLength) {
     unsigned length = 99;
@@ -383,10 +419,14 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     auto copy = *first;
     copy.stream = nullptr;
     Require(NotImplemented(Rejection([&] { api.cachedFace(&copy); })) && copy.generic.data == cached);
+    const ReadOnlyFace readOnlyCopy(copy);
+    Require(NotImplemented(Rejection([&] { api.cachedFace(readOnlyCopy.face); })));
     std::array<std::uint64_t, 8> stream{};
     FreeType::GuestFaceRec foreign{};
     foreign.stream = stream.data();
     Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })) && !foreign.generic.data);
+    const ReadOnlyFace readOnlyForeign(foreign);
+    Require(Faults(Rejection([&] { api.cachedFace(readOnlyForeign.face); })));
 
     FT_Library nativeLibrary = nullptr;
     FT_Face nativeFace = nullptr;

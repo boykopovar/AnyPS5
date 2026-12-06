@@ -69,9 +69,12 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
     if (!face) GuestFault_nid_no_patch(__func__);
     FreeType::GuestFaceRec guestFace{};
     if (!GuestCopyInPreservingErrno(guestFace, face)) GuestFault_nid_no_patch(__func__);
+    auto* const genericAddress = reinterpret_cast<unsigned char*>(face) + offsetof(FreeType::GuestFaceRec, generic);
     const auto* owner = static_cast<const FreeType::GuestFace*>(guestFace.internal);
     if (!owner || &owner->rec != face) {
-        if (!guestFace.stream && (!guestFace.generic.data || guestFace.generic.finalizer != FinalizeCachedFace)) GuestFault_nid_no_patch(__func__);
+        if (!guestFace.generic.data || guestFace.generic.finalizer != FinalizeCachedFace) {
+            if (!guestFace.stream || !HostWriteGuard(genericAddress, sizeof(guestFace.generic)).writable) GuestFault_nid_no_patch(__func__);
+        }
         NotImplemented_nid_no_patch(__func__);
     }
     FT_Face host = nullptr;
@@ -84,7 +87,6 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
 
     auto generic = guestFace.generic;
     if (!generic.data || generic.finalizer != FinalizeCachedFace) {
-        auto* const genericAddress = reinterpret_cast<unsigned char*>(face) + offsetof(FreeType::GuestFaceRec, generic);
         const HostWriteGuard writeGuard(genericAddress, sizeof(generic));
         if (!writeGuard.writable) GuestFault_nid_no_patch(__func__);
         if (generic.finalizer) generic.finalizer(face);
