@@ -175,12 +175,13 @@ public:
     explicit InstructionStarts(const std::vector<Domain::ProgramHeader>& headers) {
         for (const auto& header : headers)
             if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0)
-                segments.push_back({header.MappedAddress, header.FileSize, std::vector<std::uint64_t>(static_cast<std::size_t>((header.FileSize + 63) / 64))});
+                segments.push_back({header.MappedAddress, header.FileSize, {}});
     }
 
     void Add(const std::uint64_t address) {
         for (auto& segment : segments) {
             if (address < segment.Begin || address - segment.Begin >= segment.Size) continue;
+            if (segment.Bits.empty()) segment.Bits.resize(static_cast<std::size_t>((segment.Size + 63) / 64));
             const auto offset = address - segment.Begin;
             auto& word = segment.Bits[static_cast<std::size_t>(offset / 64)];
             const auto bit = std::uint64_t{1} << (offset % 64);
