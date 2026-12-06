@@ -229,6 +229,10 @@ void resolveFlipBuffer(FlipRequest& request, const VideoOutConfig& cfg) {
     request.height = request.group.attribute.height;
 }
 
+struct FlipModeMismatch final : std::runtime_error {
+    FlipModeMismatch() : std::runtime_error("flip mode does not match the port's flip master") {}
+};
+
 class RenderingWait final : public AgcDriver::IRenderingWait {
     std::shared_ptr<VideoOutConfig> _config;
     std::uint32_t _index;
@@ -288,7 +292,7 @@ public:
         if (limited && queue->reservations.load() >= VIDEO_OUT_FLIP_QUEUE_CAPACITY) return {};
         std::lock_guard lock(cfg->mutex);
         checkConfig(*cfg);
-        require(cfg->FlipModeMatchesLink(static_cast<int>(info.mode)), "flip mode does not match the port's flip master");
+        if (!cfg->FlipModeMatchesLink(static_cast<int>(info.mode))) throw FlipModeMismatch{};
         request->generation = cfg->generation;
         request->flipRate = cfg->flipRate;
         if (info.index >= 0) {
@@ -419,7 +423,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
     // presentation failure reaches the worker through ReportFailure at its next packet. Debug aid:
     // APS5_SYNC_FLIP=1 parks the worker until the presenter is done, as before.
     static const bool syncFlip = std::getenv("APS5_SYNC_FLIP") != nullptr;
-    if (!syncFlip) return;
+    if (!syncFlip || master != nullptr) return;
     std::unique_lock lock(cfg->mutex);
     cfg->vblankCond.wait(lock, cfg->shutdownToken, [&] { return gpuComplete || cfg->failure || cfg->closing; });
     checkConfig(*cfg);
@@ -611,6 +615,10 @@ bool VideoOutDriver::close(int handle) {
             return request == nullptr || request->cfg == cfg;
         });
     }
+    if (!dropped.empty()) {
+        std::lock_guard cfgLock(cfg->mutex);
+        for (const auto& request : dropped) request->ReleaseLocked();
+    }
     if (master) {
         std::lock_guard masterLock(master->mutex);
         --master->flipSlaves;
@@ -670,7 +678,11 @@ int VideoOutDriver::SubmitFlip(int handle, int index, int flipMode, int64_t flip
         if (flipQueue->stopping || LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
         if (!room) return VIDEO_OUT_ERROR_FLIP_QUEUE_FULL;
     }
-    AgcDriverSubmitFlip_nid_postfix(AgcDriver::FlipInfo{static_cast<std::uint32_t>(handle), index, static_cast<std::uint32_t>(flipMode), flipArg});
+    try {
+        AgcDriverSubmitFlip_nid_postfix(AgcDriver::FlipInfo{static_cast<std::uint32_t>(handle), index, static_cast<std::uint32_t>(flipMode), flipArg});
+    } catch (const FlipModeMismatch&) {
+        return VIDEO_OUT_ERROR_INVALID_FLIP_MODE;
+    }
     return 0;
 }
 
