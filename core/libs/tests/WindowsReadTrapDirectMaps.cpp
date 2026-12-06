@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include <atomic>
@@ -33,6 +34,9 @@ std::atomic<bool> lateFailed{false};
 std::atomic<bool> lateBlocked{false};
 HANDLE lateStarted = nullptr;
 HANDLE lateDone = nullptr;
+GuestAllocations::Lease firstLease;
+std::atomic<bool> pinWaited{false};
+std::atomic<bool> trappedWhilePinned{false};
 
 void Require(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
@@ -82,6 +86,12 @@ void StoreWhileMapping(std::uintptr_t begin, std::uintptr_t end) {
     Store(begin, end);
 }
 
+bool TrapWhilePinned(std::uintptr_t, std::size_t) {
+    if (!pinWaited.exchange(true)) trappedWhilePinned.store(GuestWriteWatchTrapReads_nid_postfix(reinterpret_cast<std::uintptr_t>(firstView), Page));
+    firstLease.clear();
+    return true;
+}
+
 void CheckAlias() {
     Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Store), "cannot set the read trap resolver");
     firstView = Map(physical, 2 * Block);
@@ -113,16 +123,31 @@ void CheckConcurrent() {
     Require(std::memcmp(lateView, both + Block, Block) == 0, "the mappings of one direct memory range read different bytes");
 }
 
+void CheckPinned() {
+    Require(GuestWriteWatchSetReadTrapResolver_nid_postfix(&Store), "cannot set the read trap resolver");
+    firstView = Map(physical, Block);
+    std::memset(firstView, Fresh, Block);
+    firstLease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&TrapWhilePinned);
+    const auto* second = Map(physical, Block);
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    Require(pinWaited.load(), "mapping direct memory again did not wait for its pinned first mapping");
+    Require(resolvedUnderLock.load() == 0, "a trap set while a direct memory map waited for its first mapping was stored under the direct memory lock");
+    Require(!trappedWhilePinned.load() && resolved.load() == 0, "a trap was set on a direct memory mapping after its traps were stored for a second mapping");
+    Require(firstView[0] == Fresh && second[0] == Fresh, "the mappings of one direct memory range read different bytes");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected alias or concurrent");
+        Require(argc == 2, "expected alias, concurrent or pinned");
         const std::string mode = argv[1];
-        Require(mode == "alias" || mode == "concurrent", "expected alias or concurrent");
+        Require(mode == "alias" || mode == "concurrent" || mode == "pinned", "expected alias, concurrent or pinned");
         Require(sceKernelAllocateDirectMemory(0, DirectMemoryEnd, 2 * Block, Block, 0, &physical) == 0, "cannot allocate direct memory");
         if (mode == "alias") CheckAlias();
-        else CheckConcurrent();
+        else if (mode == "concurrent") CheckConcurrent();
+        else CheckPinned();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "%s\n", error.what());
         std::fflush(stderr);
