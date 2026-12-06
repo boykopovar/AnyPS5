@@ -48,7 +48,14 @@ int APS5_VABI sceMusicFwGetCurrentTime(std::int32_t handle, void* output) {
 int APS5_VABI sceMusicFwGetLoop(std::int32_t handle, std::int32_t* output) {
     if (output == nullptr) return ErrorInvalidArgument;
     if (const int error = CheckHandle(handle)) return error;
-    NotImplemented_nid_no_patch(__func__);
+    std::int32_t temp = 0;
+    const int result = sceMediaFwGetLoop(handle, &temp);
+    if (result != 0) return result;
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(output, &temp, sizeof(temp));
+    errno = savedErrno;
+    if (!written) return ErrorInvalidArgument;
+    return 0;
 }
 
 int APS5_VABI sceMusicFwGetMuted(std::int32_t handle, void* output) {
