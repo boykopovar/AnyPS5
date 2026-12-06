@@ -23,6 +23,22 @@ void Check(bool condition, const char* what) {
     ++failures;
 }
 
+#ifdef __APPLE__
+const auto macOSBootEnvironment = AgcDriver::BootFeatureEnvironment();
+
+void TestMacOSBootFeatureStartup() {
+    constexpr std::string_view value = "/host-report-test/private-cache";
+    const std::string entry = "ANYPS5_SHADER_CACHE_DIR=" + std::string(value);
+    Check(std::find(macOSBootEnvironment.begin(), macOSBootEnvironment.end(), entry) != macOSBootEnvironment.end(),
+            "the startup environment missed the shader cache path");
+
+    const auto manifest = AgcDriver::FormatBootFeatureManifest(macOSBootEnvironment, AgcDriver::BootFeatureSwitches, {});
+    const auto redacted = "[features] ANYPS5_SHADER_CACHE_DIR=<set> length=" + std::to_string(value.size()) + '\n';
+    Check(manifest.find(redacted) != std::string::npos, "the startup manifest did not report the redacted shader cache path");
+    Check(manifest.find(value) == std::string::npos, "the startup manifest exposed the shader cache path");
+}
+#endif
+
 void SetVariable(const char* name, const char* value) {
 #ifdef _WIN32
     Check(_putenv_s(name, value) == 0, "could not set a boot feature test variable");
@@ -234,6 +250,17 @@ void TestBootFeatureManifest() {
             "an empty revision or an uncomputed cache version was not named");
     const std::string longRevision(400, 'f');
     Check(AgcDriver::FormatBootFeatureManifest({}, known, {}, {longRevision, 0, 1, 2}).find(" revision=" + longRevision + " dirty=0 ") != std::string::npos, "a long revision was cut");
+    Check(Line({"ANYPS5_SHADER_CACHE_DIR=123456"}) == "[features] ANYPS5_SHADER_CACHE_DIR=<set> length=6\n", "a numeric shader cache path was printed");
+    Check(Line({"APS5_EBOOT=123456"}) == "[features] APS5_EBOOT=<set> length=6\n", "a numeric executable path was printed");
+#ifdef __linux__
+    SetVariable("APS5_BOOT_MANIFEST_SCAN", "changed");
+    SetVariable("ANYPS5_BOOT_MANIFEST_GONE", "1");
+    Check(Scanned("APS5_BOOT_MANIFEST_SCAN=scan=value"), "the initial process environment missed a boot switch");
+    Check(!Scanned("ANYPS5_BOOT_MANIFEST_GONE="), "the boot manifest included a runtime addition");
+    ClearVariable("APS5_BOOT_MANIFEST_SCAN");
+    ClearVariable("ANYPS5_BOOT_MANIFEST_GONE");
+    Check(Scanned("APS5_BOOT_MANIFEST_SCAN=scan=value"), "the boot manifest lost a boot switch after a runtime removal");
+#else
     SetVariable("APS5_BOOT_MANIFEST_SCAN", "scan=value");
     SetVariable("ANYPS5_BOOT_MANIFEST_GONE", "1");
     const auto scanned = AgcDriver::BootFeatureEnvironment();
@@ -252,6 +279,7 @@ void TestBootFeatureManifest() {
     Check(Scanned("APS5_BOOT_MANIFEST_WIDE=wide\xc3\xa9"), "the environment scan missed a variable set with SetEnvironmentVariableW");
     Check(::SetEnvironmentVariableW(L"aps5_boot_manifest_wide", nullptr) != 0, "could not clear a wide boot feature test variable");
     Check(!Scanned("APS5_BOOT_MANIFEST_WIDE="), "the environment scan kept a variable cleared with SetEnvironmentVariableW");
+#endif
 #endif
 }
 
@@ -633,6 +661,9 @@ void ShaderCacheIsMeasured() {
 }
 
 int main() {
+#ifdef __APPLE__
+    TestMacOSBootFeatureStartup();
+#endif
     TestBootFeatureManifest();
     GoldenOutput();
     OrderIsStable();

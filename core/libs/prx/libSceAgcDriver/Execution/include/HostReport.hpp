@@ -103,7 +103,7 @@ struct BootFeatureSwitch {
 };
 
 std::string UppercaseEnvironmentName(std::string entry);
-std::vector<std::string> BootFeatureEnvironment();
+std::vector<std::string> BootFeatureEnvironment(std::vector<std::string>* redactions = nullptr);
 std::string FormatBootFeatureManifest(const std::vector<std::string>& environment, std::span<const BootFeatureSwitch> known, const std::vector<std::string>& redactions, const BootFeatureBuild& build);
 
 

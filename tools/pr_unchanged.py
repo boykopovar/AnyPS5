@@ -175,10 +175,13 @@ def main(argv=None):
                 if not args.dry_run:
                     pr_labels.gh("pr", "edit", str(pr["number"]), "-R", repo, "--add-label" if hit else "--remove-label", LABEL)
                     time.sleep(WRITE_PAUSE)
-            if hit and not args.dry_run and not commented(repo, pr["number"]):
-                pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={comment(pr['base'])}")
-                print(f"commented on #{pr['number']}")
-                time.sleep(WRITE_PAUSE)
+            if hit and not commented(repo, pr["number"]):
+                if args.dry_run:
+                    print(f"would comment on #{pr['number']}")
+                else:
+                    pr_labels.gh("api", "-X", "POST", f"repos/{repo}/issues/{pr['number']}/comments", "-f", f"body={comment(pr['base'])}")
+                    print(f"commented on #{pr['number']}")
+                    time.sleep(WRITE_PAUSE)
         except subprocess.CalledProcessError as error:
             failed.append(pr["number"])
             print(f"cannot check #{pr['number']}: {(error.stderr or '').strip()}", file=sys.stderr)
