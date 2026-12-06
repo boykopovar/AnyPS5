@@ -899,6 +899,9 @@ static void CheckConnectedDatagramSendto() {
     }
 }
 
+static bool ipv6Unavailable = false;
+static bool HostIpv6LoopbackUnavailable();
+
 static void CheckUnboundDatagramReceive() {
     const int waiting = sceNetSocket("unbound-receive", 2, 2, 17);
     const int peer = sceNetSocket("unbound-peer", 2, 2, 17);
@@ -960,7 +963,12 @@ static void CheckUnboundDatagramReceive() {
                     local[1] = static_cast<std::uint8_t>(family);
                     if (family == 2) { local[4] = 127; local[7] = 1; }
                     else local[23] = 1;
-                    Require(sceNetBind_nid_postfix(socket, local.data(), addressSize) == 0);
+                    if (sceNetBind_nid_postfix(socket, local.data(), addressSize) != 0) {
+                        Require(family == 28 && *sceNetErrnoLoc() == 49 && HostIpv6LoopbackUnavailable());
+                        Require(sceNetSocketClose(socket) == 0);
+                        ipv6Unavailable = unavailable = true;
+                        break;
+                    }
                 }
                 const auto receiveDatagram = [socket, viaRecvfrom] {
                     char ignored[4];
@@ -2474,8 +2482,6 @@ static void CheckTcpNoDelay() {
     Require(Failed(sceNetSetsockopt(datagram, 6, 2, &on, sizeof(on)), 22));
     Require(sceNetSocketClose(stream) == 0 && sceNetSocketClose(datagram) == 0);
 }
-
-static bool ipv6Unavailable = false;
 
 static bool HostIpv6LoopbackUnavailable() {
     const auto hostSocket = ::socket(AF_INET6, SOCK_DGRAM, IPPROTO_UDP);
