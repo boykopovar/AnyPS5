@@ -352,20 +352,35 @@ void verifyUnmodelledDirectedRounding() {
     for (std::uint32_t directed = 1; directed < 4; ++directed) {
         const std::array<std::uint32_t, 3> f32{roundMode(directed), vAddF32, endProgram};
         expectRejected(f32, ShaderFloatMode{0xc0}, "does not model directed rounding", 4);
-        const std::array<std::uint32_t, 3> f16{roundMode(directed << 2u), vAddF16, endProgram};
-        expectRejected(f16, ShaderFloatMode{0xc0}, "does not model directed rounding", 4);
     }
 }
 
 void verifyDirectedF16Conversion() {
-    for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
-        const std::array<std::uint32_t, 3> runtime{roundMode(rounding << 2u), vCvtF16F32, endProgram};
-        const std::array<std::uint32_t, 2> declared{vCvtF16F32, endProgram};
-        const auto converted = opcodeSequence(translate(runtime, ShaderFloatMode{0xc0}));
-        require(converted == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f16 rounding does not match the declared rounding");
-        const auto flushed = opcodeSequence(translate(runtime, ShaderFloatMode{0x00}));
-        require(flushed == opcodeSequence(translate(declared, ShaderFloatMode{rounding << 2u})), "runtime f16 rounding with flushed denormals does not match the declared rounding");
+    for (const auto instruction : {vCvtF16F32, vAddF16}) {
+        for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
+            const std::array<std::uint32_t, 3> runtime{roundMode(rounding << 2u), instruction, endProgram};
+            const std::array<std::uint32_t, 2> declared{instruction, endProgram};
+            const auto converted = opcodeSequence(translate(runtime, ShaderFloatMode{0xc0}));
+            require(converted == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f16 rounding does not match the declared rounding");
+            require(converted != opcodeSequence(translate(declared, ShaderFloatMode{0xc0})), "runtime f16 rounding did not change the translation");
+            const auto flushed = opcodeSequence(translate(runtime, ShaderFloatMode{0x00}));
+            require(flushed == opcodeSequence(translate(declared, ShaderFloatMode{rounding << 2u})), "runtime f16 rounding with flushed denormals does not match the declared rounding");
+        }
     }
+}
+
+void expectF64Rounding(const IrProgram& program, std::uint32_t expected) {
+    std::uint32_t found = 0;
+    for (const auto& block : program.Blocks()) {
+        for (const auto* instruction : block->Instructions()) {
+            const auto opcode = instruction->Opcode();
+            if (opcode != IrOpcode::FPAddRound64 && opcode != IrOpcode::FPMulRound64 && opcode != IrOpcode::FPFmaRound64) continue;
+            const auto* rounding = instruction->Argument(instruction->ArgumentCount() - 1u);
+            require(rounding->HasImmediate() && rounding->ImmediateU32() == expected, "runtime f64 rounding did not reach the rounded operation as mode " + std::to_string(expected));
+            ++found;
+        }
+    }
+    require(found != 0u, "runtime f64 rounding did not emit a rounded operation");
 }
 
 void verifyDirectedF64Arithmetic() {
@@ -379,7 +394,9 @@ void verifyDirectedF64Arithmetic() {
         for (std::uint32_t rounding = 1; rounding < 4; ++rounding) {
             const std::array<std::uint32_t, 4> runtime{roundMode(rounding << 2u), form.first, form.second, endProgram};
             const std::array<std::uint32_t, 3> declared{form.first, form.second, endProgram};
-            const auto rounded = opcodeSequence(translate(runtime, ShaderFloatMode{0xc0}));
+            const auto program = translate(runtime, ShaderFloatMode{0xc0});
+            expectF64Rounding(program, rounding);
+            const auto rounded = opcodeSequence(program);
             require(rounded == opcodeSequence(translate(declared, ShaderFloatMode{0xc0u | (rounding << 2u)})), "runtime f64 rounding does not match the declared rounding");
             require(rounded != opcodeSequence(translate(declared, ShaderFloatMode{0xc0})), "runtime f64 rounding did not change the arithmetic");
         }
