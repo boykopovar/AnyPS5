@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryAccounting.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include <algorithm>
 #include <atomic>
@@ -361,6 +362,7 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
     allocation.allocationSize = blockBytes;
     allocation.memoryTypeIndex = memoryType;
     block->memory = AllocateMemory(allocation, "vkAllocateMemory buffer slab");
+    PerformanceTrace::Allocated(AllocationPool::BufferPool, blockBytes);
     if ((context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) != 0) {
         void* mapping = nullptr;
         const auto mapped = mapMemory(device, block->memory, 0, VK_WHOLE_SIZE, 0, &mapping);
@@ -386,6 +388,7 @@ SlabSlot BufferPool::TakeSlot(const Context& context, std::uint32_t memoryType, 
 void BufferPool::freeBlock(SlabBlock& block) noexcept {
     if (block.mapping != nullptr) unmap(device, block.memory);
     MemoryAccounting::Free(freeMemory, device, block.memory);
+    PerformanceTrace::Freed(AllocationPool::BufferPool, SlabBlockBytes(block.slotBytes));
 }
 
 VkDeviceSize BufferPool::PutSlot(VkDeviceMemory memory, VkDeviceSize offset) noexcept {
@@ -456,6 +459,7 @@ VkDeviceSize BufferPool::destroy(const BufferAllocation& allocation, bool retain
     if (allocation.mapping != nullptr) unmap(device, allocation.memory);
     if (allocation.buffer != VK_NULL_HANDLE) destroyBuffer(device, allocation.buffer, nullptr);
     MemoryAccounting::Free(freeMemory, device, allocation.memory);
+    if (allocation.buffer != VK_NULL_HANDLE) PerformanceTrace::Freed(AllocationPool::BufferPool, allocation.allocationBytes);
     return allocation.allocationBytes;
 }
 
@@ -709,6 +713,10 @@ ImageAllocation& ImageAllocation::operator=(ImageAllocation&& other) noexcept {
     slab = std::exchange(other.slab, false);
     dedicated = std::exchange(other.dedicated, false);
     return *this;
+}
+
+VkDeviceSize ImageAllocation::Footprint() const noexcept {
+    return slab ? (bytes + BufferPool::imageUnitBytes - 1u) / BufferPool::imageUnitBytes * BufferPool::imageUnitBytes : bytes;
 }
 
 void ImageAllocation::Reset() noexcept {
