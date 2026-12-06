@@ -351,6 +351,7 @@ public:
     void Flush(const char* reason = "cache eviction");
     void Detach();
     bool Dirty() const;
+    bool CanReclaimCompleted(const Recorder& recorder) const;
     // Stores every pending image overlapping the range, except `except`; returns whether any was.
     // Stores into host-imported memory are recorded (not waited for): a CPU reader syncs afterwards.
     // Then the unit shadows over the range are published into their imports as `scope` says (see

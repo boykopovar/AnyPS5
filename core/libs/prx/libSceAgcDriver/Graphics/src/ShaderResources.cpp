@@ -1949,6 +1949,7 @@ std::shared_ptr<StorageTexture> cachedStorageTexture(const Context& context, std
                     }
                 }
                 if (overBudget && hasRecordedWork && (back->texture.use_count() > 1 || back->texture->Dirty())) {
+                    if (GuestMemory::GpuMutex().HeldByThisThread()) recorder->RequestStorageReclaim();
                     scan = back;
                     continue;
                 }
@@ -2172,6 +2173,28 @@ void ClearCachedTextures(VkDevice device) {
 
 std::uint64_t StorageReclaimScans() {
     return StorageTextures().reclaimScans.load(std::memory_order_relaxed);
+}
+
+bool ReclaimCompletedStorageImage(const Context& context, const Recorder& recorder) {
+    if (storageCacheHeld != 0 || sampledCacheHeld != 0 || Recorder::InCompletion()) return true;
+    const auto budget = storageBudget(context);
+    if (StorageTexture::LiveBudgetBytes() <= budget) return false;
+    auto& cache = StorageTextures();
+    std::shared_ptr<StorageTexture> evicted;
+    {
+        std::unique_lock lock(cache.mutex, std::try_to_lock);
+        if (!lock.owns_lock()) return true;
+        const CacheHold held(storageCacheHeld);
+        for (auto it = cache.entries.rbegin(); it != cache.entries.rend(); ++it) {
+            const auto& image = it->texture;
+            if (it->key.device != context.device || image.use_count() != 1 || !image->Dirty() || !image->CanReclaimCompleted(recorder)) continue;
+            evicted = evictStorage(cache, std::prev(it.base()));
+            break;
+        }
+    }
+    if (evicted != nullptr) SharedResourceCache().RemoveImage(evicted.get());
+    evicted.reset();
+    return StorageTexture::LiveBudgetBytes() > budget;
 }
 
 std::uint64_t ReleaseTextureCaches(std::uint64_t bytes, bool newImage) {
