@@ -109,19 +109,26 @@ void Run(std::string_view mode) {
     constexpr std::size_t offset = 0x123;
     constexpr std::size_t length = 5 * GuestMemory::DigestPageBytes + 77;
     const auto address = fixture.Address() + offset;
-    std::vector<std::uint64_t> digests;
-    GuestMemory::PageDigests(address, std::span<const std::byte>(fixture.source + offset, length), digests);
+    GuestMemory::DigestMemo state;
+    const std::span snapshot(fixture.source + offset, length);
+    state.Reset(address, snapshot);
     GuestMemory::BumpCollectEpoch();
     Require(GuestMemory::CollectEpoch() != 0, "the test thread has no collect epoch");
-    GuestMemory::DigestMemo state;
     auto* const byte = fixture.source + offset + 3 * GuestMemory::DigestPageBytes + 5;
-    const auto check = [&](bool pending = false) { return GuestMemory::EqualsCommittedDigestsOnce(address, length, digests, state, pending); };
+    const auto check = [&](bool pending = false) { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, pending); };
 
     Require(check(), "unchanged guest memory did not match its digests");
     auto before = GuestMemory::DigestMemoCounted();
     Require(check(), "a repeat check of unchanged guest memory did not match");
     auto after = GuestMemory::DigestMemoCounted();
     Require(after.hits - before.hits == (memo ? 1u : 0u), memo ? "a repeat check inside one collect epoch was not answered from the memo" : "the memo answered with the switch off");
+
+    const std::vector<std::byte> different(length);
+    state.Reset(address, different);
+    Require(!check(), "replacing the expected digests reused an earlier match");
+    Require(GuestMemory::DigestMemoCounted().mismatches == after.mismatches, "changing the expected digests registered as a verify mismatch");
+    state.Reset(address, snapshot);
+    Require(check(), "restoring the expected digests did not match");
 
     *byte ^= std::byte{0x40};
     before = GuestMemory::DigestMemoCounted();
@@ -248,11 +255,7 @@ void Run(std::string_view mode) {
     Require(after.hits == before.hits, "a check under a pending GPU write was answered from the memo");
 
     Require(check(), "unchanged guest memory did not match before a shorter range");
-    std::vector<std::uint64_t> shorter;
-    GuestMemory::PageDigests(address, std::span<const std::byte>(fixture.source + offset, length - 1), shorter);
-    *byte ^= std::byte{0x01};
-    Require(!GuestMemory::EqualsCommittedDigestsOnce(address, length - 1, shorter, state, false), "a memo taken over one range answered for another");
-    *byte ^= std::byte{0x01};
+    Require(!GuestMemory::EqualsCommittedDigestsOnce(address, length - 1, state, false), "a memo taken over one range answered for another");
 
     Require(check(), "unchanged guest memory did not match before another thread's check");
     bool otherEqual = false;
@@ -262,11 +265,11 @@ void Run(std::string_view mode) {
     std::thread other([&] {
         GuestMemory::AdoptLatestCollectEpoch();
         adopted = GuestMemory::CollectEpoch();
-        GuestMemory::DigestMemo copied;
+        auto copied = state;
         const auto start = GuestMemory::DigestMemoCounted();
-        otherEqual = GuestMemory::EqualsCommittedDigestsOnce(address, length, digests, copied, false);
+        otherEqual = GuestMemory::EqualsCommittedDigestsOnce(address, length, copied, false);
         otherNoEpoch = GuestMemory::DigestMemoCounted().noEpoch - start.noEpoch;
-        otherEmpty = copied == GuestMemory::DigestMemo{};
+        otherEmpty = !copied.HasMatch();
     });
     other.join();
     Require(otherEqual, "unchanged guest memory did not match on a thread that adopted a collect epoch");
@@ -308,14 +311,13 @@ void RunUnwatchedAlias(std::string_view mode) {
         std::puts("mapped alias digest test skipped: shared views could not be watched");
         return;
     }
-    std::vector<std::uint64_t> digests;
-    GuestMemory::PageDigests(first.Address(), std::span<const std::byte>(first.source, Bytes), digests);
     GuestMemory::DigestMemo state;
+    state.Reset(first.Address(), std::span(first.source, Bytes));
     GuestMemory::BumpCollectEpoch();
-    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(first.Address(), Bytes, digests, state, false); };
-    Require(check() && state.epoch != 0, "a complete alias listing did not permit a digest memo");
+    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(first.Address(), Bytes, state, false); };
+    Require(check() && state.HasMatch(), "a complete alias listing did not permit a digest memo");
     GuestMemory::Unwatch(peer.Address(), Bytes);
-    Require(check() && state.epoch == 0, "a digest memo was kept while a mapped peer was unwatched");
+    Require(check() && !state.HasMatch(), "a digest memo was kept while a mapped peer was unwatched");
     peer.source[17] ^= std::byte{1};
     Require(!check(), "a write through a mapped unwatched peer was hidden by a digest memo");
     std::puts("mapped unwatched alias digest test passed");
@@ -342,11 +344,11 @@ void RunAliases(std::string_view mode) {
     constexpr std::size_t offset = 0x40;
     constexpr std::size_t length = 2 * GuestMemory::DigestPageBytes;
     const auto address = reinterpret_cast<std::uintptr_t>(view + offset);
-    std::vector<std::uint64_t> digests;
-    GuestMemory::PageDigests(address, std::span<const std::byte>(view + offset, length), digests);
-    GuestMemory::BumpCollectEpoch();
     GuestMemory::DigestMemo state;
-    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, digests, state, false); };
+    const std::span snapshot(view + offset, length);
+    state.Reset(address, snapshot);
+    GuestMemory::BumpCollectEpoch();
+    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false); };
     auto* const shared = alias + offset + GuestMemory::DigestPageBytes + 9;
 
     Require(check(), "the first view did not match its digests");
@@ -383,7 +385,7 @@ void RunAliases(std::string_view mode) {
     }
     Require(check(), "the first view changed back after a driver store through the alias did not match");
 
-    const auto checkPending = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, digests, state, false, &PendingOver); };
+    const auto checkPending = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false, &PendingOver); };
     Require(checkPending(), "the first view did not match before a GPU write was pending through the alias");
     auto* const device = static_cast<std::byte*>(MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, Bytes));
     Require(device != nullptr, "cannot map a host view of the alias backing");
@@ -401,7 +403,8 @@ void RunAliases(std::string_view mode) {
     auto* const late = memory + 2 * Bytes;
     const auto lateAddress = reinterpret_cast<std::uintptr_t>(late + offset);
     GuestMemory::DigestMemo lateState;
-    const auto checkLate = [&] { return GuestMemory::EqualsCommittedDigestsOnce(lateAddress, length, digests, lateState, false); };
+    lateState.Reset(lateAddress, snapshot);
+    const auto checkLate = [&] { return GuestMemory::EqualsCommittedDigestsOnce(lateAddress, length, lateState, false); };
     bool lateMatched = false;
     bool lateStale = true;
     std::uint64_t lateRefused = 0;
@@ -466,11 +469,10 @@ void RunAliasReuse(std::string_view mode, bool reuse) {
     constexpr std::size_t offset = 0x40;
     constexpr std::size_t length = 2 * GuestMemory::DigestPageBytes;
     const auto address = reinterpret_cast<std::uintptr_t>(view + offset);
-    std::vector<std::uint64_t> digests;
-    GuestMemory::PageDigests(address, std::span<const std::byte>(view + offset, length), digests);
-    GuestMemory::BumpCollectEpoch();
     GuestMemory::DigestMemo state;
-    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, digests, state, false, &PendingOver, reuse); };
+    state.Reset(address, std::span(view + offset, length));
+    GuestMemory::BumpCollectEpoch();
+    const auto check = [&] { return GuestMemory::EqualsCommittedDigestsOnce(address, length, state, false, &PendingOver, reuse); };
     const auto start = GuestMemory::DigestMemoCounted();
 
     Require(check(), arm + "the first view did not match its digests");

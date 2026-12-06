@@ -4462,11 +4462,11 @@ DigestMemoCounters& digestMemoCounters() {
     return counters;
 }
 
-DigestMemo currentDigestMemo(std::uint64_t address, std::size_t bytes) {
+DigestMemo::Stamp currentDigestMemo(std::uint64_t address, std::size_t bytes) {
     return {static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(CurrentThreadToken())), address, bytes, HostThreadSlot<std::uint64_t, OwnCollectEpochSlot>::Get() != 0 ? CollectEpoch() : 0, GuestArena::GuestArenaWriteSerial_nid_no_patch(), UnwatchSerial(), GuestAllocations::GuestAllocationsGeneration_nid_postfix(), guestSignalSerial.load(std::memory_order_acquire)};
 }
 
-std::atomic<std::uint64_t>& digestMemoMiss(const DigestMemo& memo, const DigestMemo& now, bool gpuWritePending, int written) {
+std::atomic<std::uint64_t>& digestMemoMiss(const DigestMemo::Stamp& memo, const DigestMemo::Stamp& now, bool gpuWritePending, int written) {
     auto& counters = digestMemoCounters();
     if (now.epoch == 0) return counters.noEpoch;
     if (gpuWritePending) return counters.pending;
@@ -4550,35 +4550,42 @@ static AliasWrites aliasWritePending(std::uint64_t address, std::size_t bytes, b
     return AliasWrites::None;
 }
 
-bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t, std::size_t), bool reuseAliases) {
+void DigestMemo::Reset(std::uint64_t address, std::span<const std::byte> bytes) {
+    stamp = {};
+    PageDigests(address, bytes, digests);
+}
+
+bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t, std::size_t), bool reuseAliases) {
+    const auto& digests = memo.digests;
+    auto& stamp = memo.stamp;
     const auto mode = DigestEpochMemo();
     if (mode == DigestMemoMode::Off) return EqualsCommittedDigests(address, bytes, digests);
     auto& counters = digestMemoCounters();
     if (bytes != 0) FlushGpuWrites(address, bytes);
     const auto now = currentDigestMemo(address, bytes);
-    auto unwritten = memo;
+    auto unwritten = stamp;
     unwritten.writes = now.writes;
     unwritten.aliases = now.aliases;
     const auto end = static_cast<std::uintptr_t>(bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes);
-    const bool candidate = now.epoch != 0 && !gpuWritePending && unwritten == now;
-    const int written = candidate ? GuestArena::GuestArenaWrittenOverSince_nid_no_patch(memo.writes, now.writes, static_cast<std::uintptr_t>(address), end) : GuestArena::NotWritten;
-    const auto aliases = candidate && written == GuestArena::NotWritten ? aliasWritePending(address, bytes, writePendingOver, memo.aliases, reuseAliases, counters.aliasesListed) : AliasWrites::None;
+    const bool candidate = memo.HasMatch() && !gpuWritePending && unwritten == now;
+    const int written = candidate ? GuestArena::GuestArenaWrittenOverSince_nid_no_patch(stamp.writes, now.writes, static_cast<std::uintptr_t>(address), end) : GuestArena::NotWritten;
+    const auto aliases = candidate && written == GuestArena::NotWritten ? aliasWritePending(address, bytes, writePendingOver, stamp.aliases, reuseAliases, counters.aliasesListed) : AliasWrites::None;
     if (aliases == AliasWrites::Pending) gpuWritePending = true;
     if (candidate && written == GuestArena::NotWritten && aliases == AliasWrites::None) {
-        memo.writes = now.writes;
+        stamp.writes = now.writes;
         counters.hits.fetch_add(1, std::memory_order_relaxed);
         if (mode != DigestMemoMode::Verify) return true;
         counters.verified.fetch_add(1, std::memory_order_relaxed);
         if (EqualsCommittedDigestsUnsynced(address, bytes, digests)) return true;
         const auto mismatches = counters.mismatches.fetch_add(1, std::memory_order_relaxed) + 1;
         if (mismatches <= 16 || (mismatches & (mismatches - 1)) == 0) std::fprintf(stderr, "[digest-memo] verify: 0x%llx+%zu matched its page digests earlier in collect epoch %llu with no ordering point, overlapping store or host write (through any alias), unwatch, mapping change or guest signal since, but its guest bytes differ now; %llu such hits\n", static_cast<unsigned long long>(address), bytes, static_cast<unsigned long long>(now.epoch), static_cast<unsigned long long>(mismatches));
-        memo = {};
+        stamp = {};
         return false;
     }
-    (aliases == AliasWrites::Unlisted ? counters.unlisted : digestMemoMiss(memo, now, gpuWritePending, written)).fetch_add(1, std::memory_order_relaxed);
+    (aliases == AliasWrites::Unlisted ? counters.unlisted : digestMemoMiss(stamp, now, gpuWritePending, written)).fetch_add(1, std::memory_order_relaxed);
     const bool equal = EqualsCommittedDigestsUnsynced(address, bytes, digests);
     if (!equal) counters.unequal.fetch_add(1, std::memory_order_relaxed);
-    memo = {};
+    stamp = {};
     if (!equal || now.epoch == 0 || gpuWritePending) return equal;
     DigestAliases listed;
     if (const auto kept = aliasWritePending(address, bytes, writePendingOver, listed, false, counters.aliasesKeptListed); kept != AliasWrites::None) {
@@ -4587,8 +4594,8 @@ bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, std::s
     }
     if (GuestArena::GuestArenaWriteOpenOver_nid_no_patch(static_cast<std::uintptr_t>(address), end)) counters.openWrites.fetch_add(1, std::memory_order_relaxed);
     else {
-        memo = now;
-        memo.aliases = listed;
+        stamp = now;
+        stamp.aliases = listed;
     }
     return equal;
 }
