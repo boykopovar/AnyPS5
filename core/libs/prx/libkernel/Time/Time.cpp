@@ -800,11 +800,10 @@ int APS5_VABI clock_gettime_nid_postfix(int clockId, KernelTimespec* tp) {
     } else if (ReadClock(clockId, &value) != 0) {
         return -1;
     }
-    if (tp == nullptr) {
+    if (tp == nullptr || !GuestCopyOut_nid_no_patch(tp, &value, sizeof(value))) {
         *__error_nid_postfix() = GUEST_EFAULT;
         return -1;
     }
-    *tp = value;
     return 0;
 }
 
@@ -838,8 +837,7 @@ int APS5_VABI gettimeofday_nid_postfix(KernelTimeval* output, KernelTimezone* zo
     return 0;
 }
 
-int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
-    if (res == nullptr) return 0;
+static int ReadClockResolution(int clockId, KernelTimespec* res) {
     if (IsCpuClock(clockId)) clockId = GUEST_CLOCK_THREAD_CPUTIME_ID;
     switch (clockId) {
         case 0:
@@ -868,6 +866,17 @@ int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
             *__error_nid_postfix() = GUEST_EINVAL;
             return -1;
     }
+}
+
+int APS5_VABI clock_getres_nid_postfix(int clockId, KernelTimespec* res) {
+    if (res == nullptr) return 0;
+    KernelTimespec value{};
+    if (ReadClockResolution(clockId, &value) != 0) return -1;
+    if (!GuestCopyOut_nid_no_patch(res, &value, sizeof(value))) {
+        *__error_nid_postfix() = GUEST_EFAULT;
+        return -1;
+    }
+    return 0;
 }
 
 int APS5_VABI clock_settime_nid_postfix(int clockId, const KernelTimespec* tp) {
