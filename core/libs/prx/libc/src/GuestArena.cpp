@@ -1155,6 +1155,26 @@ void GuestArenaPrepareHostRead_nid_no_patch(const void* pointer, std::size_t byt
     if (const auto hook = hostReadHook.load(std::memory_order_acquire)) hook(address, bytes);
 }
 
+bool GuestArenaAliasRanges_nid_no_patch(std::uintptr_t address, std::size_t bytes, std::uintptr_t* ranges, std::size_t capacity, std::size_t* count, std::uint64_t* stamp) {
+    *count = 0;
+    if (stamp != nullptr) *stamp = 0;
+    if (bytes > std::numeric_limits<std::uintptr_t>::max() - address) return false;
+#ifdef _WIN32
+    return WindowsMappings::Get().AliasRanges(address, bytes, ranges, capacity, count, stamp);
+#else
+    static_cast<void>(ranges);
+    static_cast<void>(capacity);
+    return false;
+#endif
+}
+
+std::uint64_t GuestArenaAliasSerial_nid_no_patch() {
+#ifdef _WIN32
+    return WindowsMappings::Get().AliasSerial();
+#else
+    return 0;
+#endif
+}
 bool GuestArenaBeginHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
     if (const auto hook = hostWriteHook.load(std::memory_order_acquire); hook != nullptr && bytes != 0) hook(reinterpret_cast<std::uintptr_t>(pointer), bytes);
 #ifdef __APPLE__

@@ -19,6 +19,8 @@
 
 namespace AgcDriver::Graphics {
 
+std::uint64_t GuestAliasSerial();
+
 void ShutdownGuestBufferWorkers();
 
 struct GuestMemorySnapshot {
@@ -494,7 +496,7 @@ public:
     // never calls it (a synchronous draw) stores the staging bytes from the CPU in WriteBack.
     void RecordCopyBacks(Recorder& recorder);
     void DeferCopyBacks(Recorder& recorder);
-    void NotePassShadows(const Recorder& recorder);
+    void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {});
     struct PassStagingCounts {
         std::uint64_t joined = 0;
         std::uint64_t deferred = 0;
@@ -516,7 +518,7 @@ public:
         return false;
     }
     void MarkStagedWrites() const;
-    void NoteCarriedShadows(const Recorder& recorder) const;
+    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) const;
     static std::uint64_t CarriedShadowCopies();
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
@@ -603,6 +605,7 @@ private:
         VkBuffer copySource = VK_NULL_HANDLE;
         std::uint64_t copySourceBase = 0;
         VkDeviceAddress copySourceAddress = 0;
+        std::optional<std::uint64_t> carriedAliasGeneration;
         bool copiedBack = false;
         std::shared_ptr<Buffer> shadowCopy;
         std::weak_ptr<Buffer> releasedShadowCopy;
