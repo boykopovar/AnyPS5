@@ -1473,6 +1473,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
 
 constexpr std::string_view NeutralSwitches[] = {
     "APS5_PROFILE_DRAW",
+    "APS5_SHADER_CACHE_NO_PRUNE",
     "APS5_DUMP_IR",
     "APS5_DUMP_SPIRV",
     "APS5_KEEP_SPECIALIZED_MIB",
@@ -1906,18 +1907,20 @@ private:
         std::ofstream(stamp, std::ios::binary | std::ios::trunc).close();
         refreshWriteTime(stamp);
         const auto now = std::chrono::system_clock::now();
-        const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
-        File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
-            const auto name = entry.filename().native();
-            std::error_code entryError;
-            if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
-                !std::filesystem::is_directory(entry, entryError)) return;
-            auto used = lastWriteTime(entry / "last-used");
-            if (!used) used = lastWriteTime(entry);
-            if (used && now - *used > std::chrono::hours(24 * 14)) {
-                RemoveTree(entry, entryError);
-            }
-        });
+        if (const char* noPrune = std::getenv("APS5_SHADER_CACHE_NO_PRUNE"); noPrune == nullptr || *noPrune == '\0' || std::strcmp(noPrune, "0") == 0) {
+            const auto hexDigits = std::filesystem::path("0123456789abcdef").native();
+            File::ForEachDirectoryEntry(cacheRoot, error, [&](const auto& entry) {
+                const auto name = entry.filename().native();
+                std::error_code entryError;
+                if (entry == active || name.size() != 16 || name.find_first_not_of(hexDigits) != name.npos ||
+                    !std::filesystem::is_directory(entry, entryError)) return;
+                auto used = lastWriteTime(entry / "last-used");
+                if (!used) used = lastWriteTime(entry);
+                if (used && now - *used > std::chrono::hours(24 * 14)) {
+                    RemoveTree(entry, entryError);
+                }
+            });
+        }
         const auto temporaryMarker = std::filesystem::path(".tmp.").native();
         File::ForEachDirectoryEntry(active, error, [&](const auto& entry) {
             if (entry.filename().native().find(temporaryMarker) == std::filesystem::path::string_type::npos) return;

@@ -20116,7 +20116,7 @@ void bandedDetileTests(Device& device) {
         const auto format = TextureDetiler::ImageElementFormat(elementBytes);
         VkFormatProperties properties{};
         context.formatProperties(context.physical, format, &properties);
-        if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0) continue;
+        if (!context.singlePassStorage || (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0) continue;
         StorageImage image(context, format, mip.width, mip.height);
         Buffer imageRetiled(context, tiledBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         fillSentinel(imageRetiled.Bytes());
