@@ -1,5 +1,7 @@
 import argparse
+import base64
 import hashlib
+import json
 import os
 import random
 import statistics
@@ -174,6 +176,8 @@ class Image:
                 begin = self.framed_function(min(400, int(rng.expovariate(1 / 30)) + 2))
             self.functions.append((begin, len(self.code) - begin))
             self.code += b"\xcc" * (align(len(self.code), 16) - len(self.code))
+        if not self.functions:
+            raise ValueError("code size is too small to generate any functions")
         self.plt = len(self.code)
 
     def layout(self):
@@ -371,16 +375,35 @@ def measure_windows(command):
     return process.returncode, stdout, stderr, wall, (ticks[2] + ticks[3]) / 1e7, counters.PeakWorkingSetSize, counters.PeakPagefileUsage
 
 
+_POSIX_RUNNER = (
+    "import base64,json,os,subprocess,sys,tempfile,time\n"
+    "with tempfile.TemporaryFile() as err:\n"
+    "    start=time.perf_counter()\n"
+    "    proc=subprocess.Popen(sys.argv[1:],stdout=subprocess.DEVNULL,stderr=err)\n"
+    "    _,status,usage=os.wait4(proc.pid,0)\n"
+    "    wall=time.perf_counter()-start\n"
+    "    err.seek(0)\n"
+    "    raw=err.read()\n"
+    "print(json.dumps({"
+    "'code':os.waitstatus_to_exitcode(status),"
+    "'wall':wall,"
+    "'cpu':usage.ru_utime+usage.ru_stime,"
+    "'peak':usage.ru_maxrss,"
+    "'err':base64.b64encode(raw[-8192:]).decode('ascii')"
+    "}))\n"
+)
+
+
 def measure_posix(command):
-    start = time.perf_counter()
-    process = subprocess.Popen(command, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    _, status, usage = os.wait4(process.pid, 0)
-    wall = time.perf_counter() - start
-    stderr = process.stderr.read()
-    process.stderr.close()
-    process.returncode = os.waitstatus_to_exitcode(status)
+    completed = subprocess.run(
+        [sys.executable, "-I", "-S", "-c", _POSIX_RUNNER, *command],
+        capture_output=True,
+        check=True,
+        text=True,
+    )
+    payload = json.loads(completed.stdout)
     scale = 1 if sys.platform == "darwin" else 1024
-    return process.returncode, b"", stderr, wall, usage.ru_utime + usage.ru_stime, usage.ru_maxrss * scale, 0
+    return payload["code"], b"", base64.b64decode(payload["err"]), payload["wall"], payload["cpu"], payload["peak"] * scale, 0
 
 
 def convert(relinker, source, work, arguments):
@@ -436,6 +459,9 @@ def report(relinkers, results, identical):
             print("  " + summary("commit", [value.peak_commit for value in values], "MiB", 2**20))
     for index in range(1, len(relinkers)):
         for name in ("wall", "cpu", "peak_working_set"):
+            if any(getattr(base, name) == 0 for base, _ in zip(results[0], results[index])):
+                print("arm %d / arm 0 %-17s unavailable (zero baseline)" % (index, name))
+                continue
             ratios = [getattr(change, name) / getattr(base, name) for base, change in zip(results[0], results[index])]
             print("arm %d / arm 0 %-17s median x%.3f  min x%.3f  max x%.3f" % (index, name, statistics.median(ratios), min(ratios), max(ratios)))
     for name, digest in sorted(results[0][0].outputs.items()):

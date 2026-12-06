@@ -41,6 +41,20 @@ def main():
         assert measurement.wall > 0 and measurement.cpu >= 0 and measurement.peak_working_set > 0, vars(measurement)
         assert {"output.exe", "output.registry.json"} <= set(measurement.outputs), measurement.outputs
         assert sorted(path.name for path in work.iterdir()) == [], list(work.iterdir())
+    try:
+        relinker_benchmark.generate(0.0005)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("tiny code size unexpectedly succeeded")
+    relinker_benchmark.report(
+        ["arm0", "arm1"],
+        {
+            0: [relinker_benchmark.Measurement(1.0, 0.0, 1024, 0, {"out": "0"})],
+            1: [relinker_benchmark.Measurement(1.0, 0.1, 1024, 0, {"out": "0"})],
+        },
+        True,
+    )
     print("Large synthetic input tests passed")
 
 
