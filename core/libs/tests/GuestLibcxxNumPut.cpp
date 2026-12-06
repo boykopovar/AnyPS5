@@ -909,8 +909,10 @@ void TestStreamFailures() {
 
     stream.ios.base.state = 0;
     stream.ios.base.flags = BoolAlpha;
+    const int previousWrites = buffer.xsputnCalls;
     InsertBool(stream, true);
-    Require(stream.ios.base.state == (BadBit | FailBit) && buffer.overflowCalls == 1);
+    Require(stream.ios.base.state == (BadBit | FailBit) && stream.ios.base.width == 4);
+    Require(buffer.xsputnCalls == previousWrites + 1 && buffer.overflowCalls == 0);
 
     stream.ios.base.state = 0;
     stream.ios.base.exceptions = BadBit;
