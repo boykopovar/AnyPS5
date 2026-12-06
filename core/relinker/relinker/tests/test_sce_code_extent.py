@@ -27,6 +27,19 @@ UNSUPPORTED_TLS = bytes.fromhex("64 2d 65 6c 66 2e c3")
 INVALID = bytes.fromhex("41 41 41 41 41 41 66 66 66 66 2e 0f 1f 84 00 00 00 00 00")
 TLS_LOAD = bytes.fromhex("64 48 8b 04 25 00 00 00 00 c3")
 FS_SUBTRACT = bytes.fromhex("64 2d 65 6c 66 2e")
+UNDECODABLE = b"\x5c" * 16 + b"\x36" * 32
+ROOT_ARRAY = 0x6F0
+ROOT_TAGS = {
+    "fini": lambda root: [(13, root)],
+    "os-init": lambda root: [(0x6000000C, root)],
+    "os-fini": lambda root: [(0x6000000D, root)],
+    "init-array": lambda root: [(25, ROOT_ARRAY), (27, 8)],
+    "os-fini-array": lambda root: [(0x6000001A, ROOT_ARRAY), (0x6000001C, 8)],
+    "preinit-array": lambda root: [(32, ROOT_ARRAY), (33, 8)],
+}
+CLWB_TRAILING = bytes.fromhex("66 0f ae 37 c3")
+EXTRQ_ENTRY = bytes.fromhex("66 0f 78 c0 07 03 c3")
+TRAILING_DATA = b"\x5c" * 32 + b"\x36" * 32 + bytes.fromhex("66 0f 78 c0 07 03")
 LATER_FUNCTION = 0x300
 
 
@@ -198,6 +211,46 @@ def lea_into_tls_fixture():
     return image, plt
 
 
+def trailing_data_fixture():
+    image, plt = fixture()
+    data = plt + 0x20
+    image[data:data + 0x30] = b"\x90" * 0x30
+    image[data:data + len(TRAILING_DATA)] = TRAILING_DATA
+    return image, plt
+
+
+def entry_extrq_after_code_fixture():
+    image, plt = fixture(plt_at=PLT_BEFORE_CODE, gap_entry=True)
+    entry = FUNCTION + FUNCTION_SIZE
+    image[entry:entry + 0x30] = b"\x90" * 0x30
+    image[entry:entry + len(EXTRQ_ENTRY)] = EXTRQ_ENTRY
+    return image, plt
+
+
+def trailing_flush_fixture():
+    image, plt = fixture()
+    data = plt + 0x20
+    image[data:data + 0x30] = b"\x90" * 0x30
+    image[data:data + len(CLWB_TRAILING)] = CLWB_TRAILING
+    return image, plt
+
+
+def root_extrq_after_code_fixture(root_tags):
+    image, plt = fixture(plt_at=PLT_BEFORE_CODE)
+    root = FUNCTION + FUNCTION_SIZE
+    image[root:root + 0x30] = b"\x90" * 0x30
+    image[root:root + len(EXTRQ_ENTRY)] = EXTRQ_ENTRY
+    image[root + 0x20:root + 0x20 + len(UNDECODABLE)] = UNDECODABLE
+    struct.pack_into("<Q", image, ROOT_ARRAY, root)
+    tags = root_tags(root)
+    count = struct.unpack_from("<Q", image, 120 + 32)[0] // 16
+    for index, tag in enumerate(tags + [(0, 0)]):
+        struct.pack_into("<qQ", image, 0x400 + (count - 1 + index) * 16, *tag)
+    size = (count + len(tags)) * 16
+    struct.pack_into("<QQ", image, 120 + 32, size, size)
+    return image, plt
+
+
 def lea_fixture(target, gap_bytes):
     image, plt = fixture(early_function=True, gap_bytes=gap_bytes)
     image[FUNCTION:FUNCTION + 8] = lea_function(target) + b"\xc3"
@@ -230,8 +283,22 @@ def main():
             "PLT overlaps an unwind function")
         run(relinker, work, "sysv-data-after-plt", fixture(sce_block=False),
             "Cannot decode instruction")
+        for system, flags in (("linux", []), ("windows", ["--windows"])):
+            run(relinker, work, "sce-trailing-flush-" + system, trailing_flush_fixture(), flags=flags)
+            assert CLWB_TRAILING not in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
         for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
                               ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
+            run(relinker, work, "sce-trailing-data-" + system, trailing_data_fixture(), flags=flags)
+            assert TRAILING_DATA in (work / ("sce-trailing-data-" + system + ".out")).read_bytes(), system
+            run(relinker, work, "sce-entry-extrq-after-code-" + system, entry_extrq_after_code_fixture(), flags=flags)
+            assert EXTRQ_ENTRY not in (work / ("sce-entry-extrq-after-code-" + system + ".out")).read_bytes(), system
+            for root, root_tags in ROOT_TAGS.items():
+                if root.endswith("-array") and system != "linux-to-intel":
+                    continue
+                name = "sce-" + root + "-extrq-after-code-" + system
+                run(relinker, work, name, root_extrq_after_code_fixture(root_tags), flags=flags)
+                output = (work / (name + ".out")).read_bytes()
+                assert EXTRQ_ENTRY not in output and UNDECODABLE in output, name
             for name, sce_block in (("sce", True), ("sysv", False)):
                 built = fixture(sce_block=sce_block, gap_embedded_data=True)
                 run(relinker, work, name + "-gap-embedded-data-" + system, built, flags=flags)
