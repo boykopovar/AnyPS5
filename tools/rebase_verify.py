@@ -69,6 +69,227 @@ def changed_lines(root, base, tip):
     return added, deleted
 
 
+def added_hunks(root, base, tip):
+    hunks = collections.defaultdict(lambda: collections.defaultdict(list))
+    positions = collections.defaultdict(lambda: collections.defaultdict(list))
+    new_path, in_hunk, old_range, new_line = None, False, None, 0
+    diff = git(root, "diff", "-U0", "--inter-hunk-context=0", "--no-renames", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv",
+               "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+               "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
+               base, tip, "--", raw=True)
+    lines = diff.decode("utf-8", "surrogateescape").split("\n")
+    for index, line in enumerate(lines):
+        if line.startswith("diff --git "):
+            new_path, in_hunk, old_range = None, False, None
+        elif not in_hunk and line.startswith("+++ "):
+            new_path = patch_path(line, "b/")
+        elif line.startswith("@@"):
+            in_hunk = True
+            old_token, new_token = line.split()[1:3]
+            old_start, separator, count = old_token[1:].partition(",")
+            old_range = int(old_start), int(count) if separator else 1
+            new_start, _, _ = new_token[1:].partition(",")
+            new_line = int(new_start)
+        elif in_hunk and line.startswith("+") and new_path is not None:
+            text = line[1:]
+            if lines[index + 1:index + 2] == [NO_NEWLINE]:
+                text += "\n" + NO_NEWLINE
+            hunks[new_path][old_range].append(text)
+            positions[new_path][old_range].append(new_line)
+            new_line += 1
+    return hunks, positions
+
+
+def deleted_line_numbers(root, base, tip):
+    deleted = collections.defaultdict(set)
+    old_path, in_hunk, old_line = None, False, 0
+    diff = git(root, "diff", "-U0", "--inter-hunk-context=0", "--no-renames", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv",
+               "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+               "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
+               base, tip, "--", raw=True)
+    lines = diff.decode("utf-8", "surrogateescape").split("\n")
+    for line in lines:
+        if line.startswith("diff --git "):
+            old_path, in_hunk = None, False
+        elif not in_hunk and line.startswith("--- "):
+            old_path = patch_path(line, "a/")
+        elif line.startswith("@@"):
+            in_hunk = True
+            token = line.split(maxsplit=2)[1][1:]
+            old_line = int(token.partition(",")[0])
+        elif in_hunk and line.startswith("-") and old_path is not None:
+            deleted[old_path].add(old_line)
+            old_line += 1
+    return deleted
+
+def changed_line_ranges(root, base, tip):
+    ranges = collections.defaultdict(list)
+    new_path = None
+    in_hunk = False
+    diff = git(root, "diff", "-U0", "--inter-hunk-context=0", "--no-renames", "--no-relative", "--no-color", "--no-ext-diff", "--no-textconv",
+               "--ignore-submodules=none", "--submodule=short", "--src-prefix=a/", "--dst-prefix=b/",
+               "--output-indicator-new=+", "--output-indicator-old=-", "--output-indicator-context= ",
+               base, tip, "--", raw=True)
+    for line in diff.decode("utf-8", "surrogateescape").split("\n"):
+        if line.startswith("diff --git "):
+            new_path = None
+            in_hunk = False
+        elif not in_hunk and line.startswith("+++ "):
+            new_path = patch_path(line, "b/")
+        elif line.startswith("@@") and new_path is not None:
+            in_hunk = True
+            old_token, new_token = line.split()[1:3]
+            old_start, old_separator, old_count = old_token[1:].partition(",")
+            _, new_separator, new_count = new_token[1:].partition(",")
+            ranges[new_path].append((int(old_start), int(old_count) if old_separator else 1,
+                                     int(new_count) if new_separator else 1))
+    return ranges
+
+
+def line_after_diff(line_number, ranges):
+    offset = 0
+    for old_start, old_count, new_count in ranges:
+        if old_count == 0:
+            if line_number > old_start:
+                offset += new_count
+        elif line_number < old_start:
+            break
+        elif line_number < old_start + old_count:
+            return None
+        else:
+            offset += new_count - old_count
+    return line_number + offset
+
+
+def addition_order_differences(root, old_base, old, new_base, new, expected_added, new_added, credited_order):
+    original, original_positions = added_hunks(root, old_base, old)
+    rebased, rebased_positions = added_hunks(root, new_base, new)
+    line_ranges = changed_line_ranges(root, new_base, new)
+    problems = []
+    for path in original:
+        credits = credited_order.get(path, {})
+        if expected_added.get(path, collections.Counter()) != new_added.get(path, collections.Counter()):
+            continue
+        positions_by_text = collections.defaultdict(list)
+        branch_tokens = []
+        branch_text_by_position = {}
+        for old_range, lines in original.get(path, {}).items():
+            for text, branch_position in zip(lines, original_positions[path][old_range]):
+                branch_tokens.append((branch_position, text))
+                branch_text_by_position[branch_position] = text
+        for old_range, lines in rebased.get(path, {}).items():
+            for text, position in zip(lines, rebased_positions[path][old_range]):
+                positions_by_text[text].append(position)
+        credited_positions = {}
+        valid = True
+        for branch_position, upstream_position in credits.items():
+            if branch_position not in branch_text_by_position:
+                valid = False
+                break
+            position = line_after_diff(upstream_position, line_ranges.get(path, ()))
+            if position is None:
+                valid = False
+                break
+            credited_positions[branch_position] = position
+        if not valid:
+            continue
+        for positions in positions_by_text.values():
+            positions.sort()
+        next_position = collections.defaultdict(int)
+        tokens = []
+        for branch_position, text in sorted(branch_tokens):
+            if branch_position in credited_positions:
+                position = credited_positions[branch_position]
+            else:
+                positions = positions_by_text.get(text, ())
+                index = next_position[text]
+                if index >= len(positions):
+                    valid = False
+                    break
+                position = positions[index]
+                next_position[text] += 1
+            tokens.append((branch_position, position))
+        if not valid or any(next_position[text] != len(positions)
+                            for text, positions in positions_by_text.items()):
+            continue
+        if any(before[1] >= after[1] for before, after in zip(tokens, tokens[1:])):
+            problems.append(f"{path}: branch-added lines are out of order after rebase")
+    return problems
+
+
+def prefix_suffix_overlaps(pattern, sequence):
+    if not pattern:
+        return []
+    prefix = [0] * len(pattern)
+    for index in range(1, len(pattern)):
+        matched = prefix[index - 1]
+        while matched and pattern[index] != pattern[matched]:
+            matched = prefix[matched - 1]
+        if pattern[index] == pattern[matched]:
+            matched += 1
+        prefix[index] = matched
+    matched = 0
+    for value in sequence:
+        while matched and (matched == len(pattern) or pattern[matched] != value):
+            matched = prefix[matched - 1]
+        if pattern[matched] == value:
+            matched += 1
+    overlaps = []
+    while matched:
+        overlaps.append(matched)
+        matched = prefix[matched - 1]
+    return overlaps
+
+
+def additions_satisfied_upstream(root, old_base, old, new_base):
+    if old_base == new_base:
+        return {}, {}, {}, {}
+    original, original_positions = added_hunks(root, old_base, old)
+    upstream, upstream_positions = added_hunks(root, old_base, new_base)
+    satisfied = collections.defaultdict(collections.Counter)
+    credited = collections.defaultdict(set)
+    credited_order = collections.defaultdict(dict)
+    ambiguous = collections.defaultdict(collections.Counter)
+    for path, hunks in original.items():
+        upstream_hunks = upstream.get(path, {})
+        if not upstream_hunks:
+            continue
+        upstream_by_start = collections.defaultdict(list)
+        upstream_by_end = collections.defaultdict(list)
+        for upstream_range, upstream_lines in upstream_hunks.items():
+            upstream_start, upstream_count = upstream_range
+            if upstream_count:
+                upstream_by_start[upstream_start].append((upstream_range, upstream_lines))
+                upstream_by_end[upstream_start + upstream_count - 1].append((upstream_range, upstream_lines))
+
+        for branch_range, lines in sorted(hunks.items()):
+            upstream_lines = upstream_hunks.get(branch_range)
+            if upstream_lines is not None:
+                if lines == upstream_lines:
+                    branch_line_positions = original_positions[path][branch_range]
+                    upstream_line_positions = upstream_positions[path][branch_range]
+                    for text, branch_position, upstream_position in zip(lines, branch_line_positions,
+                                                                         upstream_line_positions):
+                        satisfied[path][text] += 1
+                        credited[path].add(upstream_position)
+                        credited_order[path][branch_position] = upstream_position
+                else:
+                    ambiguous[path].update(lines)
+                continue
+
+            start, count = branch_range
+            if count:
+                continue
+            for _, candidate_lines in upstream_by_start.get(start + 1, ()):
+                overlaps = prefix_suffix_overlaps(candidate_lines, lines)
+                if overlaps:
+                    ambiguous[path].update(lines[-max(overlaps):])
+            for _, candidate_lines in upstream_by_end.get(start, ()):
+                overlaps = prefix_suffix_overlaps(lines, candidate_lines)
+                if overlaps:
+                    ambiguous[path].update(lines[:max(overlaps)])
+    return satisfied, credited, credited_order, ambiguous
+
 def differences(old, new, deleted=False):
     problems = []
     for path in sorted(set(old) | set(new)):
@@ -184,8 +405,23 @@ def verify(root, old, new, onto):
         problems.append(f"the branch has {count_new} commits on {onto}, and had {count_old} on its old base")
     old_added, old_deleted = changed_lines(root, old_base, old)
     new_added, new_deleted = changed_lines(root, new_base, new)
-    problems += differences(old_added, new_added)
-    upstream_added, upstream_deleted = changed_lines(root, old_base, new_base) if old_deleted else ({}, {})
+    upstream_added, upstream_deleted = changed_lines(root, old_base, new_base) if old_added or old_deleted else ({}, {})
+    satisfied_added, credited_upstream, credited_order, ambiguous_added = additions_satisfied_upstream(root, old_base, old, new_base) if old_added else ({}, {}, {}, {})
+    expected_added = {
+        path: lines - satisfied_added.get(path, collections.Counter())
+        for path, lines in old_added.items()
+    }
+    problems += differences(expected_added, new_added)
+    for path, lines in ambiguous_added.items():
+        missing = expected_added.get(path, collections.Counter()) - new_added.get(path, collections.Counter())
+        if lines & missing:
+            problems.append(f"{path}: overlapping upstream additions make branch preservation ambiguous; manual review required")
+    problems += addition_order_differences(root, old_base, old, new_base, new, expected_added, new_added, credited_order)
+    if credited_upstream:
+        removed_upstream = deleted_line_numbers(root, new_base, new)
+        for path, line_numbers in credited_upstream.items():
+            for line_number in sorted(line_numbers & removed_upstream.get(path, set())):
+                problems.append(f"{path}: an upstream-added line credited for a branch addition was removed at line {line_number}")
     expected_deleted = {
         path: lines - (upstream_deleted.get(path, collections.Counter()) - text_only(upstream_added.get(path, collections.Counter())))
         for path, lines in old_deleted.items()

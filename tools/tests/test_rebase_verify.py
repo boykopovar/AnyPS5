@@ -6,6 +6,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -68,6 +69,7 @@ class RebaseVerifyTests(unittest.TestCase):
         git("init", "-q", "-b", "main")
         git("config", "core.autocrlf", "false")
         git("config", "core.filemode", "false")
+        git("config", "rebase.updateRefs", "false")
         write("f.txt", "a\nb\nc\n")
         git("add", "f.txt")
         git("commit", "-q", "-m", "fix(tools): base")
@@ -98,6 +100,7 @@ class RebaseVerifyTests(unittest.TestCase):
         (self.root / name).write_bytes(text.encode("utf-8"))
 
     def commit_tree_file(self, parent, name, content, message):
+        name = os.fsencode(name)
         blob = self.git("hash-object", "-w", "--stdin", input_bytes=content).encode("ascii")
         entries = self.git("ls-tree", "-z", parent, raw=True).split(b"\0")
         retained = [entry for entry in entries if entry and entry.split(b"\t", 1)[1] != name]
@@ -107,6 +110,13 @@ class RebaseVerifyTests(unittest.TestCase):
 
     def verify(self):
         return rebase_verify.verify(self.root, "old", "new", "main")[3]
+
+    def assert_ambiguous_upstream_requires_review(self, *lines):
+        problems = self.verify()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        for line in lines:
+            self.assertTrue(any("an added line is missing" in problem and line in problem
+                                for problem in problems), problems)
 
     def amend_mode(self, path, executable):
         self.git("update-index", "--chmod=+x" if executable else "--chmod=-x", "--", path)
@@ -215,7 +225,7 @@ class RebaseVerifyTests(unittest.TestCase):
         self.write(path, "second\nfirst\n")
         self.git("commit", "-qa", "--amend", "--no-edit")
         self.assertEqual(self.verify(), [
-            f"{path}: rebased content differs although the base content is unchanged",
+            f"{path}: branch-added lines are out of order after rebase",
         ])
 
     def test_changed_lines_keep_repository_paths_from_a_subdirectory(self):
@@ -338,6 +348,559 @@ class RebaseVerifyTests(unittest.TestCase):
         self.git("commit", "-q", "-a", "--amend", "--no-edit")
         problems = self.verify()
         self.assertTrue(any("a line is added that the branch did not add" in problem for problem in problems), problems)
+
+    def test_a_nonidentical_upstream_hunk_requires_review_for_a_missing_branch_line(self):
+        self.git("checkout", "-q", "old")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", "a\nshared\nbranch-only\nb\nc\n")
+        self.git("commit", "-q", "-am", "feat(tools): add shared lines")
+        self.git("checkout", "-q", "main")
+        self.write("f.txt", "a\nshared\nb\nc\n")
+        self.git("commit", "-q", "-am", "docs(tools): add the shared line upstream")
+        self.git("checkout", "-q", "new")
+        self.git("reset", "-q", "--hard", "main")
+        self.write("f.txt", "a\nshared\nbranch-only\nb\nc\n")
+        self.git("commit", "-q", "-am", "feat(tools): add shared lines")
+        self.assert_ambiguous_upstream_requires_review("shared")
+
+    def test_a_branch_copy_is_kept_when_the_upstream_hunk_is_not_identical(self):
+        self.git("checkout", "-q", "old")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", "a\nshared\nbranch-only\nb\nc\n")
+        self.git("commit", "-q", "-am", "feat(tools): add shared lines")
+        self.git("checkout", "-q", "main")
+        self.write("f.txt", "a\nshared\nb\nc\n")
+        self.git("commit", "-q", "-am", "docs(tools): add the shared line upstream")
+        self.git("checkout", "-q", "new")
+        self.git("reset", "-q", "--hard", "main")
+        self.write("f.txt", "a\nshared\nshared\nbranch-only\nb\nc\n")
+        self.git("commit", "-q", "-am", "feat(tools): add shared lines")
+        self.assertEqual(self.verify(), [])
+
+    def test_large_duplicate_hunk_is_matched_without_recursion(self):
+        base = "header\nsection B\nfooter\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add duplicate scale fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        repeated = "repeated entry\n" * 100_001
+        self.write("f.txt", "header\n" + repeated + "section B\nbranch-only\nfooter\n")
+        self.git("commit", "-q", "-am", "feat(tools): add repeated and unique lines")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "header\n" + repeated + "section B\nfooter\n")
+        self.git("commit", "-q", "-am", "docs(tools): add repeated lines upstream")
+        self.git("checkout", "-q", "-B", "new", "old")
+        self.git("rebase", "-q", "main")
+        started = time.perf_counter()
+        self.assertEqual(self.verify(), [])
+        self.assertLess(time.perf_counter() - started, 10.0)
+    def prepare_reordered_block_rebase(self, preserve_branch_block):
+        base = "start\nend\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add ordered block fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "start\nlock();\nuse();\nend\n")
+        self.git("commit", "-q", "-am", "feat(tools): add ordered lock block")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream = "start\nuse();\nlock();\nend\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): add reversed block upstream")
+        resolved = (upstream if not preserve_branch_block
+                    else "start\nuse();\nlock();\nlock();\nuse();\nend\n")
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): add ordered lock block")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_reordered_upstream_block_does_not_satisfy_branch_additions(self):
+        self.prepare_reordered_block_rebase(False)
+        problems = self.verify()
+        self.assertTrue(any("an added line is missing" in problem and "lock();" in problem
+                            for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "use();" in problem
+                            for problem in problems), problems)
+
+    def test_reordered_upstream_block_does_not_duplicate_a_preserved_branch_block(self):
+        self.prepare_reordered_block_rebase(True)
+        self.assertEqual(self.verify(), [])
+
+    def prepare_partially_credited_block_rebase(self, preserve_branch_order):
+        base = "start\nend\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add partial-credit order fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "start\nlock();\nuse();\nend\n")
+        self.git("commit", "-q", "-am", "feat(tools): add ordered lock block")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "start\nuse();\nend\n")
+        self.git("commit", "-q", "-am", "docs(tools): add the shared use line upstream")
+        resolved = ("start\nlock();\nuse();\nend\n" if preserve_branch_order
+                    else "start\nuse();\nlock();\nend\n")
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): add ordered lock block")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_partial_same_range_overlap_cannot_hide_a_missing_branch_line(self):
+        self.prepare_partially_credited_block_rebase(False)
+        self.assert_ambiguous_upstream_requires_review("use();")
+
+    def test_partial_same_range_overlap_requires_review_when_branch_order_is_kept(self):
+        self.prepare_partially_credited_block_rebase(True)
+        self.assert_ambiguous_upstream_requires_review("use();")
+
+    def prepare_if_block_rebase(self, preserve_branch_block):
+        base = "start\nend\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add if-block fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        branch_block = "if (feature) {\n  lock();\n  use();\n}\n"
+        self.write("f.txt", "start\n" + branch_block + "end\n")
+        self.git("commit", "-q", "-am", "feat(tools): add branch if block")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream_block = "if (feature) {\n  use();\n  lock();\n}\n"
+        upstream = "start\n" + upstream_block + "end\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): add a different if block upstream")
+        resolved = (upstream if not preserve_branch_block
+                    else "start\n" + upstream_block + branch_block + "end\n")
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): add branch if block")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_reordered_upstream_if_block_does_not_replace_the_branch_block(self):
+        self.prepare_if_block_rebase(False)
+        problems = self.verify()
+        self.assertTrue(any("an added line is missing" in problem and "lock();" in problem
+                            for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "use();" in problem
+                            for problem in problems), problems)
+
+    def test_branch_if_block_is_preserved_beside_a_reordered_upstream_block(self):
+        self.prepare_if_block_rebase(True)
+        self.assertEqual(self.verify(), [])
+
+    def prepare_same_range_partial_overlap_rebase(self, branch_line, upstream_lines):
+        base = "top\np\nq\nbottom\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add same-range overlap fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "top\n" + branch_line + "\nq\nbottom\n")
+        self.git("commit", "-q", "-am", "feat(tools): replace p")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream = "top\n" + "\n".join(upstream_lines) + "\nq\nbottom\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): wrap p upstream")
+        new_commit = self.commit_tree_file("main", "f.txt", upstream.encode("utf-8"),
+                                           "feat(tools): replace p")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_identical_same_range_upstream_hunk_can_satisfy_branch_hunk(self):
+        self.prepare_same_range_partial_overlap_rebase("shared", ["shared"])
+        self.assertEqual(self.verify(), [])
+
+    def test_nonidentical_same_range_without_shared_lines_requires_review(self):
+        self.prepare_same_range_partial_overlap_rebase(
+            "branch_only();", ["if (c) {", "}"])
+        problems = self.verify()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "branch_only();" in problem
+                            for problem in problems), problems)
+
+    def test_nonidentical_same_range_wrapper_does_not_hide_lost_unlock(self):
+        self.prepare_same_range_partial_overlap_rebase(
+            "unlock();", ["void other() {", "unlock();", "}"])
+        problems = self.verify()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "unlock();" in problem
+                            for problem in problems), problems)
+
+    def test_nonidentical_same_range_wrapper_does_not_hide_lost_assignment(self):
+        self.prepare_same_range_partial_overlap_rebase(
+            "x = 2;", ["if (c) {", "x = 2;", "}"])
+        problems = self.verify()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "x = 2;" in problem
+                            for problem in problems), problems)
+
+    def test_keep_both_if_block_and_upstream_closing_brace_is_accepted(self):
+        base = "top\nbottom\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add brace overlap fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "top\nif (a) {\n  f();\n}\nbottom\n")
+        self.git("commit", "-q", "-am", "feat(tools): add if block")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream = "top\n}\nbottom\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): add closing brace upstream")
+        resolved = "top\nif (a) {\n  f();\n}\n}\nbottom\n"
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): add if block")
+        self.git("update-ref", "refs/heads/new", new_commit)
+        self.assertEqual(self.verify(), [])
+
+    def prepare_contained_block_rebase(self):
+        base = "start\nend\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add contained block fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "start\nlock();\nuse();\nend\n")
+        self.git("commit", "-q", "-am", "feat(tools): add ordered lock block")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream = "start\nprefix();\nlock();\nuse();\nsuffix();\nend\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): add the ordered block upstream")
+        new_commit = self.commit_tree_file("main", "f.txt", upstream.encode("utf-8"),
+                                           "feat(tools): add ordered lock block")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_a_nonidentical_contained_upstream_hunk_requires_review(self):
+        self.prepare_contained_block_rebase()
+        self.assert_ambiguous_upstream_requires_review("lock();", "use();")
+
+    def prepare_shorter_overlap_rebase(self):
+        base = "a\npivot\nb\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add repeated overlap fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "a\nX\npivot\nX\nX\nb\n")
+        self.git("commit", "-q", "-am", "feat(tools): add repeated boundary lines")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "a\nX\nX\nb\n")
+        self.git("commit", "-q", "-am", "docs(tools): replace pivot with repeated lines")
+        new_commit = self.commit_tree_file("main", "f.txt", "a\nX\nX\nX\nb\n".encode("utf-8"),
+                                           "feat(tools): add repeated boundary lines")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_shorter_boundary_overlap_requires_manual_review(self):
+        self.prepare_shorter_overlap_rebase()
+        self.assert_ambiguous_upstream_requires_review("X")
+
+    def test_large_boundary_overlap_requires_manual_review_without_quadratic_work(self):
+        count = 50_000
+        base = "a\npivot\nb\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add large boundary overlap fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "a\nX\npivot\n" + "X\n" * count + "b\n")
+        self.git("commit", "-q", "-am", "feat(tools): add repeated boundary lines")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "a\n" + "X\n" * count + "b\n")
+        self.git("commit", "-q", "-am", "docs(tools): replace pivot with repeated lines")
+        new_commit = self.commit_tree_file("main", "f.txt", ("a\n" + "X\n" * (count + 1) + "b\n").encode("utf-8"),
+                                           "feat(tools): add repeated boundary lines")
+        self.git("update-ref", "refs/heads/new", new_commit)
+        started = time.perf_counter()
+        self.assert_ambiguous_upstream_requires_review("X")
+        self.assertLess(time.perf_counter() - started, 10.0)
+    def prepare_duplicate_upstream_line_rebase(self):
+        base = "a\nb\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add duplicate credit fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "a\nA\nX\nA\nX\nb\n")
+        self.git("commit", "-q", "-am", "feat(tools): add duplicate boundary lines")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "a\nX\nb\n")
+        self.git("commit", "-q", "-am", "docs(tools): add one shared X upstream")
+        new_commit = self.commit_tree_file("main", "f.txt", "a\nA\nX\nA\nX\nb\n".encode("utf-8"),
+                                           "feat(tools): add duplicate boundary lines")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def prepare_duplicate_credit_occurrence_rebase(self, preserve_order):
+        base = "a\nb\nc\nd\ne\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add duplicate credit fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "a\nX\nb\nY\nc\nX\nd\ne\n")
+        self.git("commit", "-q", "-am", "feat(tools): add duplicate lines around Y")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "a\nX\nb\nc\nd\ne\n")
+        self.git("commit", "-q", "-am", "docs(tools): add first X upstream")
+        resolved = ("a\nX\nb\nY\nc\nX\nd\ne\n" if preserve_order
+                    else "X\na\nY\nX\nb\nc\nd\ne\n")
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): add duplicate lines around Y")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_duplicate_credit_occurrence_cannot_be_reassigned_to_a_new_copy(self):
+        self.prepare_duplicate_credit_occurrence_rebase(False)
+        problems = self.verify()
+        self.assertTrue(any("branch-added lines are out of order after rebase" in problem
+                            for problem in problems), problems)
+
+    def test_duplicate_credit_occurrence_is_accepted_in_branch_order(self):
+        self.prepare_duplicate_credit_occurrence_rebase(True)
+        self.assertEqual(self.verify(), [])
+
+    def test_duplicate_upstream_overlap_requires_manual_review(self):
+        self.prepare_duplicate_upstream_line_rebase()
+        self.assert_ambiguous_upstream_requires_review("X")
+
+    def prepare_separated_shared_line_rebase(self):
+        base = "section A\na1\na2\na3\nsection B\nb1\nb2\nb3\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add separated sections")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "section A\nshared\nbranch-only\na1\na2\na3\nsection B\nb1\nb2\nb3\n")
+        self.git("commit", "-q", "-am", "feat(tools): add shared branch behavior")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        self.write("f.txt", "section A\na1\na2\na3\nsection B\nshared\nb1\nb2\nb3\n")
+        self.git("commit", "-q", "-am", "docs(tools): add distant shared text upstream")
+        self.git("checkout", "-q", "-B", "new", "old")
+        self.git("rebase", "-q", "main")
+
+    def test_a_distant_upstream_copy_does_not_replace_a_branch_addition(self):
+        self.prepare_separated_shared_line_rebase()
+        self.assertEqual(self.verify(), [])
+
+    def test_dropping_a_branch_addition_with_a_distant_upstream_copy_is_reported(self):
+        self.prepare_separated_shared_line_rebase()
+        self.write("f.txt", "section A\nbranch-only\na1\na2\na3\nsection B\nshared\nb1\nb2\nb3\n")
+        self.git("commit", "-q", "-a", "--amend", "--no-edit")
+        problems = self.verify()
+        self.assertTrue(any("an added line is missing" in problem and "shared" in problem for problem in problems), problems)
+
+    def prepare_moved_shared_line_rebase(self, keep_upstream_copy):
+        base = "section A\nshared\nsection B\nextra\nsection C\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add moved-line fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        self.write("f.txt", "section A\nsection B\nsection C\nshared\nbranch-only\n")
+        self.git("commit", "-q", "-am", "feat(tools): move shared line and remove extra")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream = "section A\nshared\nsection B\nextra\nsection C\nshared\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): add the moved line upstream")
+        resolved = ("section A\nsection B\nsection C\nshared\nbranch-only\n" if keep_upstream_copy
+                    else "section A\nshared\nsection B\nsection C\nbranch-only\n")
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): move shared line and remove extra")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def verify_with_inter_hunk_context(self):
+        global_config = self.root / "empty-global-config"
+        global_config.write_text("")
+        environment = {
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": str(global_config),
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "diff.interHunkContext",
+            "GIT_CONFIG_VALUE_0": "1",
+        }
+        previous = {key: os.environ.get(key) for key in environment}
+        try:
+            os.environ.update(environment)
+            return self.verify()
+        finally:
+            for key, value in previous.items():
+                if value is None:
+                    os.environ.pop(key, None)
+                else:
+                    os.environ[key] = value
+
+    def test_moved_line_with_nonidentical_upstream_hunk_requires_review(self):
+        self.prepare_moved_shared_line_rebase(True)
+        problems = self.verify_with_inter_hunk_context()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "shared" in problem for problem in problems), problems)
+
+    def test_moved_line_with_removed_upstream_copy_requires_review(self):
+        self.prepare_moved_shared_line_rebase(False)
+        problems = self.verify_with_inter_hunk_context()
+        self.assertTrue(any("manual review required" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "shared" in problem for problem in problems), problems)
+
+    def prepare_adjacent_shared_line_rebase(self, side, replacement, shared_at_boundary=True, branch_only_at_boundary=False,
+                                            boundary_lines=("shared",), upstream_boundary_lines=None):
+        base = "line 1\nline 2\nline 3\nline 4\nline 5\nsection B\nb1\nb2\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add adjacent-rebase fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        branch_additions = list(boundary_lines)
+        upstream_boundary_lines = tuple(boundary_lines if upstream_boundary_lines is None else upstream_boundary_lines)
+        if branch_only_at_boundary:
+            branch_additions = (["branch-only"] + list(boundary_lines) if side == "following"
+                                else list(boundary_lines) + ["branch-only"])
+        topic = ["line 1", "line 2", "line 3", *branch_additions, "line 4", "line 5", "section B"]
+        if not branch_only_at_boundary:
+            topic.append("branch-only")
+        topic.extend(["b1", "b2"])
+        self.write("f.txt", "\n".join(topic) + "\n")
+        self.git("commit", "-q", "-am", "feat(tools): add shared branch behavior")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        if side == "following":
+            replacement_lines = (list(upstream_boundary_lines) + ["upstream replacement"] if shared_at_boundary
+                                 else ["upstream replacement"] + list(upstream_boundary_lines)) if replacement else list(upstream_boundary_lines)
+            upstream = ["line 1", "line 2", "line 3", *replacement_lines, "line 5", "section B", "b1", "b2"]
+        else:
+            replacement_lines = (["upstream replacement"] + list(upstream_boundary_lines) if shared_at_boundary
+                                 else list(upstream_boundary_lines) + ["upstream replacement"]) if replacement else list(upstream_boundary_lines)
+            upstream = ["line 1", "line 2", *replacement_lines, "line 4", "line 5", "section B", "b1", "b2"]
+        upstream_text = "\n".join(upstream) + "\n"
+        self.write("f.txt", upstream_text)
+        self.git("commit", "-q", "-am", "docs(tools): change the adjacent line upstream")
+        self.git("checkout", "-q", "-B", "new", "old")
+        environment = {**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_EDITOR": "true"}
+        result = subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Rebase Test", "-c", "user.email=test@example.com",
+                                 "-c", "commit.gpgsign=false", "rebase", "main"], capture_output=True, text=True, env=environment)
+        self.assertNotEqual(result.returncode, 0, (side, replacement, result.stdout, result.stderr))
+        if branch_only_at_boundary:
+            if side == "following":
+                resolved = upstream_text.replace(boundary_lines[0] + "\n", "branch-only\n" + boundary_lines[0] + "\n", 1)
+            else:
+                resolved = upstream_text.replace(boundary_lines[-1] + "\n",
+                                                  boundary_lines[-1] + "\nbranch-only\n", 1)
+        else:
+            resolved = upstream_text.replace("section B\n", "section B\nbranch-only\n", 1)
+        self.write("f.txt", resolved)
+        self.git("add", "f.txt")
+        self.git("-c", "core.editor=true", "rebase", "--continue")
+
+    def test_following_replacement_boundary_overlap_requires_review(self):
+        self.prepare_adjacent_shared_line_rebase("following", True)
+        self.assert_ambiguous_upstream_requires_review("shared")
+
+    def test_following_deletion_boundary_overlap_requires_review(self):
+        self.prepare_adjacent_shared_line_rebase("following", False)
+        self.assert_ambiguous_upstream_requires_review("shared")
+
+    def test_preceding_replacement_boundary_overlap_requires_review(self):
+        self.prepare_adjacent_shared_line_rebase("preceding", True)
+        self.assert_ambiguous_upstream_requires_review("shared")
+
+    def test_preceding_deletion_boundary_overlap_requires_review(self):
+        self.prepare_adjacent_shared_line_rebase("preceding", False)
+        self.assert_ambiguous_upstream_requires_review("shared")
+
+    def test_branch_only_before_following_boundary_overlap_requires_review(self):
+        self.prepare_adjacent_shared_line_rebase("following", True, branch_only_at_boundary=True)
+        self.assert_ambiguous_upstream_requires_review("shared")
+
+    def test_branch_only_after_preceding_boundary_overlap_requires_review(self):
+        self.prepare_adjacent_shared_line_rebase("preceding", True, branch_only_at_boundary=True)
+        self.assert_ambiguous_upstream_requires_review("shared")
+
+    def test_two_following_boundary_lines_require_manual_review(self):
+        self.prepare_adjacent_shared_line_rebase("following", True, boundary_lines=("first", "second"))
+        self.assert_ambiguous_upstream_requires_review("first", "second")
+
+    def test_two_preceding_boundary_lines_require_manual_review(self):
+        self.prepare_adjacent_shared_line_rebase("preceding", True, boundary_lines=("first", "second"))
+        self.assert_ambiguous_upstream_requires_review("first", "second")
+
+    def test_two_following_boundary_lines_in_wrong_order_do_not_match(self):
+        self.prepare_adjacent_shared_line_rebase("following", True, shared_at_boundary=False,
+                                                 boundary_lines=("first", "second"),
+                                                 upstream_boundary_lines=("second", "first"))
+        problems = self.verify()
+        self.assertTrue(any("an added line is missing" in problem and "first" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "second" in problem for problem in problems), problems)
+        self.assertFalse(any("overlapping upstream additions make branch preservation ambiguous" in problem
+                             for problem in problems), problems)
+
+    def test_two_preceding_boundary_lines_in_wrong_order_do_not_match(self):
+        self.prepare_adjacent_shared_line_rebase("preceding", True, shared_at_boundary=False,
+                                                 boundary_lines=("first", "second"),
+                                                 upstream_boundary_lines=("second", "first"))
+        problems = self.verify()
+        self.assertTrue(any("an added line is missing" in problem and "first" in problem for problem in problems), problems)
+        self.assertTrue(any("an added line is missing" in problem and "second" in problem for problem in problems), problems)
+        self.assertFalse(any("overlapping upstream additions make branch preservation ambiguous" in problem
+                             for problem in problems), problems)
+
+    def test_branch_only_before_two_following_boundary_lines_requires_review(self):
+        self.prepare_adjacent_shared_line_rebase("following", True, branch_only_at_boundary=True,
+                                                 boundary_lines=("first", "second"))
+        self.assert_ambiguous_upstream_requires_review("first", "second")
+
+    def test_branch_only_after_two_preceding_boundary_lines_requires_review(self):
+        self.prepare_adjacent_shared_line_rebase("preceding", True, branch_only_at_boundary=True,
+                                                 boundary_lines=("first", "second"))
+        self.assert_ambiguous_upstream_requires_review("first", "second")
+
+    def prepare_double_credit_boundary_rebase(self, keep_branch_copy):
+        base = "line 1\nline 2\nline 3\nold pivot\nline 5\nsection B\nb1\nb2\n"
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", base)
+        self.git("commit", "-q", "-am", "docs(tools): add double-credit fixture")
+        fixture_base = self.git("rev-parse", "HEAD")
+        self.git("checkout", "-q", "-B", "old", fixture_base)
+        topic = ("line 1\nline 2\nline 3\nmatching line\nold pivot\nmatching line\n"
+                 "line 5\nsection B\nbranch-only\nb1\nb2\n")
+        self.write("f.txt", topic)
+        self.git("commit", "-q", "-am", "feat(tools): add matching boundary lines")
+        self.git("checkout", "-q", "-B", "main", fixture_base)
+        upstream = "line 1\nline 2\nline 3\nmatching line\nline 5\nsection B\nb1\nb2\n"
+        self.write("f.txt", upstream)
+        self.git("commit", "-q", "-am", "docs(tools): replace pivot upstream")
+        resolved = ("line 1\nline 2\nline 3\nmatching line\nmatching line\nline 5\n"
+                    "section B\nbranch-only\nb1\nb2\n" if keep_branch_copy
+                    else "line 1\nline 2\nline 3\nmatching line\nline 5\nsection B\nbranch-only\nb1\nb2\n")
+        new_commit = self.commit_tree_file("main", "f.txt", resolved.encode("utf-8"),
+                                           "feat(tools): add matching boundary lines")
+        self.git("update-ref", "refs/heads/new", new_commit)
+
+    def test_one_upstream_occurrence_cannot_satisfy_two_branch_additions_when_one_is_lost(self):
+        self.prepare_double_credit_boundary_rebase(keep_branch_copy=False)
+        problems = self.verify()
+        self.assertTrue(any("an added line is missing" in problem and "matching line" in problem for problem in problems), problems)
+        self.assertFalse(any("a line is added that the branch did not add" in problem and "matching line" in problem for problem in problems), problems)
+
+    def test_one_upstream_occurrence_with_partial_hunk_overlap_requires_review(self):
+        self.prepare_double_credit_boundary_rebase(keep_branch_copy=True)
+        self.assert_ambiguous_upstream_requires_review("matching line")
+
+    def test_following_replacement_only_satisfies_its_boundary_prefix(self):
+        self.prepare_adjacent_shared_line_rebase("following", True, shared_at_boundary=False)
+        problems = self.verify()
+        self.assertTrue(any("an added line is missing" in problem and "shared" in problem for problem in problems), problems)
+
+    def test_preceding_replacement_only_satisfies_its_boundary_suffix(self):
+        self.prepare_adjacent_shared_line_rebase("preceding", True, shared_at_boundary=False)
+        problems = self.verify()
+        self.assertTrue(any("an added line is missing" in problem and "shared" in problem for problem in problems), problems)
 
     def amend_bytes(self, branch, data):
         self.git("checkout", "-q", branch)
