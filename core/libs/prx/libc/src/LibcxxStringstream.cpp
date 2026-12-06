@@ -1,6 +1,7 @@
 #include "prx/libc/include/LibcxxStringstream.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#include "prx/libc/include/LibcxxIosInit.hpp"
 #include "prx/libc/include/LibcxxIstreamDestructors.hpp"
 #include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <cstdint>
