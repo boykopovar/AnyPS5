@@ -1541,6 +1541,7 @@ Recorder::~Recorder() {
     holdKept.clear();
     if (activeRecorder == this) {
         activeRecorder = nullptr;
+        BdaResources::DropRetiredTables(context.device);
         pendingWrites.store(nullptr, std::memory_order_release);
         publishGeneration.fetch_add(1, std::memory_order_release);
         pendingLabelSince.store(NoPendingLabel, std::memory_order_release);
@@ -1849,6 +1850,7 @@ Recorder* Recorder::Active() {
 
 void Recorder::Activate() {
     activeRecorder = this;
+    BdaResources::ServeRetiredTables(context.device);
     {
         std::lock_guard tableLock(labelTableMutex);
         labelTableOwner = this;

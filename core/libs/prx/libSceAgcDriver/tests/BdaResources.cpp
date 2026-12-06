@@ -28,6 +28,7 @@
 #include <new>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -161,6 +162,167 @@ void snapshotTableTests(const Context& context, const BdaTestAccess& access) {
         Require(serial(0) == kept, "the most recently used BDA table of a space was evicted");
         Require(serial(1) != evicted, "the least recently used BDA table of a space was kept past 64 tables");
         for (auto& item : builds) item.memory->WriteBack();
+    }
+    ClearSnapshotCopies(importing.device);
+    ClearUploadCopies(importing.device);
+    change(false);
+    ::operator delete(block, std::align_val_t{piece});
+}
+
+void retiredTableTests(const Context& context) {
+    constexpr std::size_t piece = 65536;
+    void* block = ::operator new(piece, std::align_val_t{piece});
+    std::memset(block, 0x5a, piece);
+    auto importing = context;
+    importing.hostImportAlignment = piece;
+    const auto change = [&](bool add) {
+        auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+        if (add) GuestAllocations::GuestAllocationsAdd_nid_postfix(mutation, block, piece, true, true, true);
+        else GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
+        GuestAllocations::GuestAllocationsEnd_nid_postfix(mutation);
+    };
+    change(true);
+    alignas(256) static std::array<std::byte, 2048> source{};
+    const auto address = reinterpret_cast<std::uint64_t>(source.data());
+    struct Build {
+        std::unique_ptr<GuestBufferMemory> memory;
+        std::unique_ptr<BdaResources> bda;
+        std::vector<std::byte> fresh;
+    };
+    const auto build = [&](std::uint8_t fill, std::uint64_t shift, bool second = false) {
+        std::array<std::byte, 512> bytes{};
+        bytes.fill(static_cast<std::byte>(fill));
+        Build result;
+        result.memory = std::make_unique<GuestBufferMemory>(importing);
+        result.memory->AcquireRegistered();
+        result.memory->AddSnapshot({address + shift, bytes});
+        if (second) result.memory->AddSnapshot({address + shift + 512, bytes});
+        result.memory->Upload(true);
+        const auto ranges = result.memory->AddressRanges();
+        const ShaderRecompiler::BdaAbi::Header header{ShaderRecompiler::BdaAbi::Version, static_cast<std::uint32_t>(ranges.size()), sizeof(ShaderRecompiler::BdaAbi::Range), 0};
+        result.fresh.resize(sizeof(header) + ranges.size() * sizeof(ranges.front()));
+        std::memcpy(result.fresh.data(), &header, sizeof(header));
+        std::memcpy(result.fresh.data() + sizeof(header), ranges.data(), ranges.size() * sizeof(ranges.front()));
+        result.bda = std::make_unique<BdaResources>(importing, *result.memory);
+        return result;
+    };
+    const auto exact = [](const Build& built) {
+        const auto bytes = built.bda->TableBytes();
+        return bytes.size() == built.fresh.size() && std::memcmp(bytes.data(), built.fresh.data(), bytes.size()) == 0;
+    };
+    const auto release = [](Build& built) {
+        built.memory->WriteBack();
+        built.bda.reset();
+        built.memory.reset();
+    };
+    const auto patched = [] {
+        const auto counters = BdaResources::TableCacheCounters();
+        return std::pair{counters.patchedTables, counters.patchedRanges};
+    };
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        Require(BdaResources::RetiredTableBytes() == 0, "a recorder began with retired BDA tables");
+        const auto start = patched();
+        auto a = build(0x61, 0);
+        auto b = build(0x62, 0);
+        Require(exact(a) && exact(b), "a BDA table does not hold its build's ranges");
+        Require(a.fresh.size() == b.fresh.size() && a.fresh != b.fresh, "two snapshots with other bytes did not give two tables of one size");
+        Require(patched() == start && BdaResources::RetiredTableBytes() == 0, "a BDA table was built into the buffer of a table that a build still owns");
+        const auto size = a.fresh.size();
+        release(a);
+        Require(BdaResources::RetiredTableBytes() == size, "a BDA table released with the GPU mutex held was not kept: " + std::to_string(BdaResources::RetiredTableBytes()) + " bytes kept instead of " + std::to_string(size));
+        auto c = build(0x63, 256);
+        Require(patched().first == start.first + 1, "a BDA table that differs from a retired one in one range was not built into its buffer");
+        Require(patched().second == start.second + 1, "a BDA table built into a retired one wrote " + std::to_string(patched().second - start.second) + " ranges where one differs");
+        Require(BdaResources::RetiredTableBytes() == 0, "a retired BDA table that a build took is still counted as kept");
+        Require(exact(c), "a BDA table built into a retired table differs from a new one");
+        Require(exact(b), "building into a retired BDA table changed a table that a build owns");
+        const auto taken = c.bda->Table().buffer;
+        release(c);
+        auto d = build(0x64, 0, true);
+        Require(d.fresh.size() != size && exact(d), "a BDA table with one more range does not hold its build's ranges");
+        Require(patched().first == start.first + 1 && BdaResources::RetiredTableBytes() == size, "a BDA table was built into a retired table of another range count");
+        auto e = build(0x65, 768);
+        Require(patched() == std::pair{start.first + 2, start.second + 2} && e.bda->Table().buffer == taken, "a retired BDA table was not kept past a table of another range count");
+        Require(exact(e) && exact(d) && exact(b), "a BDA table built past a table of another range count differs from a new one");
+        release(b);
+        release(d);
+        release(e);
+    }
+    Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables outlived the recorder of their device");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        auto a = build(0x71, 0);
+        auto b = build(0x72, 0);
+        const auto start = patched();
+        const auto size = a.fresh.size();
+        a.memory->WriteBack();
+        bool held = true;
+        std::thread([&] {
+            held = AgcDriver::GuestMemory::GpuMutex().HeldByThisThread();
+            a.bda.reset();
+        }).join();
+        Require(!held, "the releasing thread holds the GPU mutex");
+        Require(BdaResources::RetiredTableBytes() == size, "a BDA table released without the GPU mutex was not kept: " + std::to_string(BdaResources::RetiredTableBytes()) + " bytes kept instead of " + std::to_string(size));
+        a.memory.reset();
+        auto c = build(0x73, 256);
+        Require(patched().first == start.first + 1, "a BDA table was not built into one that was released without the GPU mutex");
+        Require(patched().second == start.second + 1, "a BDA table built into one released without the GPU mutex wrote " + std::to_string(patched().second - start.second) + " ranges where one differs");
+        Require(BdaResources::RetiredTableBytes() == 0, "a BDA table released without the GPU mutex is still counted as kept after a build took it");
+        Require(exact(c), "a BDA table built into one released without the GPU mutex differs from a new one");
+        Require(exact(b), "building into a BDA table released without the GPU mutex changed a table that a build owns");
+        b.memory->WriteBack();
+        c.memory->WriteBack();
+        std::thread([&] {
+            b.bda.reset();
+            c.bda.reset();
+        }).join();
+        Require(BdaResources::RetiredTableBytes() == 2 * size, "two BDA tables released without the GPU mutex were not both kept");
+        b.memory.reset();
+        c.memory.reset();
+    }
+    Require(BdaResources::RetiredTableBytes() == 0, "BDA tables released without the GPU mutex outlived the recorder of their device");
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Recorder recorder(importing);
+        recorder.Activate();
+        auto large = build(0x81, 0, true);
+        auto first = build(0x82, 0);
+        auto second = build(0x83, 256);
+        const auto largeBytes = large.fresh.size();
+        const auto smallBytes = first.fresh.size();
+        Require(largeBytes > smallBytes && second.fresh.size() == smallBytes, "the tables of the retired table cap test do not have the sizes it needs");
+        BdaResources::ServeRetiredTables(importing.device, largeBytes + smallBytes);
+        const auto start = patched();
+        release(large);
+        release(first);
+        Require(BdaResources::RetiredTableBytes() == largeBytes + smallBytes, "retired BDA tables within the cap were not all kept");
+        release(second);
+        Require(BdaResources::RetiredTableBytes() == 2 * smallBytes, "a retired BDA table past the cap did not release the oldest one: " + std::to_string(BdaResources::RetiredTableBytes()) + " bytes kept");
+        auto other = build(0x84, 512, true);
+        Require(patched() == start && exact(other), "a BDA table was built into the retired table that the cap released");
+        auto next = build(0x85, 768);
+        Require(patched().first == start.first + 1 && BdaResources::RetiredTableBytes() == smallBytes && exact(next), "the newest retired BDA table did not serve a build after the cap released the oldest");
+        BdaResources::ServeRetiredTables(importing.device, smallBytes);
+        Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables were kept across a change of their cap");
+        release(other);
+        Require(BdaResources::RetiredTableBytes() == 0, "a BDA table larger than the cap was kept");
+        release(next);
+        Require(BdaResources::RetiredTableBytes() == smallBytes, "a BDA table as large as the cap was not kept");
+    }
+    Require(BdaResources::RetiredTableBytes() == 0, "retired BDA tables outlived the recorder that set their cap");
+    {
+        const auto start = patched();
+        auto f = build(0x66, 0);
+        Require(exact(f), "a BDA table built without a recorder does not hold its build's ranges");
+        release(f);
+        auto g = build(0x67, 256);
+        Require(patched() == start && BdaResources::RetiredTableBytes() == 0 && exact(g), "a BDA table was retired without a recorder serving its device");
+        release(g);
     }
     ClearSnapshotCopies(importing.device);
     ClearUploadCopies(importing.device);
@@ -6020,6 +6182,7 @@ void RunBdaResourceTests(const Context& context, const BdaTestAccess& access) {
     fixedReadOnlyRangeMirrorTests(context, access);
     addressTableKeyTests();
     snapshotTableTests(context, access);
+    retiredTableTests(context);
     importSpanTests(context);
     importRunGrowthTests(context);
     importRunReplacedTests(context);
