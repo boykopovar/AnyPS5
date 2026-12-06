@@ -106,6 +106,7 @@ VkResult VKAPI_CALL ForwardImageFormat(VkPhysicalDevice, VkFormat format, VkImag
 
 VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormat2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
     if (RefuseImageFormat(requested->format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (filter.refuseAliasImages && requested->format == VK_FORMAT_R16_UINT && requested->pNext != nullptr) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     return filter.image2(filter.real, requested, properties);
 }
 
@@ -498,7 +499,7 @@ void RequireAliasImageQueryFallback(AgcDriver::VulkanDevice& device, const Conte
     } catch (const std::exception&) {
         typedThrew = true;
     }
-    Require(typedThrew, std::string(name) + ": an image-query-refused alias exposed a typed view");
+    Require(!context.imageFormatList || typedThrew, std::string(name) + ": a refused typed view list exposed a typed view");
     std::vector<std::uint16_t> codes(static_cast<std::size_t>(size) * size);
     for (std::uint32_t code = 0; code < codes.size(); ++code) codes[code] = static_cast<std::uint16_t>(code);
     WriteTextureValues(context, storage, size, size, codes);

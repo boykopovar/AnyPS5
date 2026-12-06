@@ -89,6 +89,7 @@ VKAPI_ATTR VkResult VKAPI_CALL TableForwardImageFormat(VkPhysicalDevice, VkForma
 
 VKAPI_ATTR VkResult VKAPI_CALL TableForwardImageFormat2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
     if (TableRefusesImageFormat(requested->format)) return VK_ERROR_FORMAT_NOT_SUPPORTED;
+    if (tableFormatFilter.refuseSnorm && requested->format == VK_FORMAT_R16_UINT && requested->pNext != nullptr) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     return tableFormatFilter.image2(tableFormatFilter.real, requested, properties);
 }
 

@@ -2000,16 +2000,6 @@ bool StorageImageFitsWithUsage(const Context& context, VkFormat format, const Gu
     return StorageImageFitsWithUsage(context, image);
 }
 
-bool StorageImageFits(const Context& context, VkFormat format, const GuestTextureResource& descriptor) {
-    return StorageImageFitsWithUsage(context, format, descriptor, StorageImageUsage(context, format, descriptor.dimension));
-}
-
-[[noreturn]] void ReportUnsupportedRawDepthBacking(VkFormat typed, VkImageUsageFlags typedUsage, VkImageUsageFlags rawUsage) {
-    const auto reason = "raw depth typed format " + std::to_string(typed) + " with usage " + std::to_string(typedUsage) +
-        " and backing format " + std::to_string(VK_FORMAT_R16_UINT) + " with usage " + std::to_string(rawUsage);
-    NotImplemented_nid_no_patch(reason.c_str());
-}
-
 }
 
 bool StorageImageFormatCache::ColorAttachment(const Context& context, VkFormat format) {
@@ -2177,12 +2167,9 @@ std::shared_ptr<StorageTexture> StorageTexture::Create(const Context& context, T
 std::shared_ptr<StorageTexture> StorageTexture::CreateRaw16Depth(const Context& context, TextureDetiler& detiler, const GuestTextureResource& descriptor, std::uint32_t mipLevel) {
     const auto typed = ResolveTextureFormat(descriptor.format);
     Require(typed == VK_FORMAT_R16_SNORM || typed == VK_FORMAT_R16_SINT || typed == VK_FORMAT_R16_SFLOAT, "raw depth alias storage needs a signed or float R16 format");
-    const bool typedStorage = typed != VK_FORMAT_R16_SINT && StorageFormatOrUndefined(context, typed) == typed && StorageImageFits(context, typed, descriptor);
+    const bool typedStorage = typed != VK_FORMAT_R16_SINT && StorageFormatOrUndefined(context, typed) == typed;
     const auto backing = typedStorage ? typed : VK_FORMAT_R16_UINT;
     Require(StorageFormatOrUndefined(context, VK_FORMAT_R16_UINT) == VK_FORMAT_R16_UINT, "raw depth storage needs R16_UINT storage support");
-    if (!typedStorage && !StorageImageFits(context, backing, descriptor)) {
-        ReportUnsupportedRawDepthBacking(typed, StorageImageUsage(context, typed, descriptor.dimension), StorageImageUsage(context, backing, descriptor.dimension));
-    }
     return CreateWithStorageFormat(context, detiler, descriptor, mipLevel, backing, typedStorage ? typed : VK_FORMAT_UNDEFINED, VK_FORMAT_R16_UINT);
 }
 
@@ -2300,18 +2287,22 @@ StorageTexture::StorageTexture(const Context& context, TextureDetiler& detiler, 
         };
         if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && storageViewFormatCount > 1 && context.imageFormatList) restrictViews();
         if (!StorageImageFitsWithUsage(context, imageInfo)) {
-            if (rawUINTViewFormat != VK_FORMAT_UNDEFINED && guestTypedStorageViewFormat != VK_FORMAT_UNDEFINED) {
-                const auto typedFormat = guestTypedStorageViewFormat;
-                const auto typedUsage = imageInfo.usage;
+            if (rawUINTViewFormat != VK_FORMAT_UNDEFINED) {
+                const bool hadTypedView = guestTypedStorageViewFormat != VK_FORMAT_UNDEFINED;
                 imageFormat = imageInfo.format = rawUINTViewFormat;
-                if (!StorageImageFitsWithUsage(context, imageInfo)) {
+                if (!hadTypedView || !StorageImageFitsWithUsage(context, imageInfo)) {
                     storageFormat = imageFormat;
                     guestTypedStorageViewFormat = VK_FORMAT_UNDEFINED;
                     imageInfo.usage = StorageImageUsage(context, imageFormat, descriptor.dimension);
                     attachable = (imageInfo.usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) != 0;
                     allowedViewFormatCount = 0;
                     imageInfo.pNext = nullptr;
-                    if (!StorageImageFitsWithUsage(context, imageInfo)) ReportUnsupportedRawDepthBacking(typedFormat, typedUsage, imageInfo.usage);
+                    if (!hadTypedView || !StorageImageFitsWithUsage(context, imageInfo)) {
+                        const auto typed = ResolveTextureFormat(descriptor.format);
+                        const auto reason = "raw depth typed format " + std::to_string(typed) + " with usage " + std::to_string(StorageImageUsage(context, typed, descriptor.dimension)) +
+                            " and backing format " + std::to_string(imageFormat) + " with usage " + std::to_string(imageInfo.usage);
+                        NotImplemented_nid_no_patch(reason.c_str());
+                    }
                 }
             } else {
                 const auto reportUnsupported = [&] {
