@@ -210,14 +210,14 @@ int APS5_VABI sceNpUniversalDataSystemIntCreateRecordData(const char* recordType
     if (!g_initialized.load()) return kNotInitialized;
     std::string type;
     if (const int copied = CopyKey(recordType, type, kInvalidName); copied != 0) return copied;
-    recordType = type.c_str();
     if (record == nullptr) return kInvalidArgument;
     NpUniversalDataSystemEventPropertyObject* data = nullptr;
     try {
         data = g_objects.Adopt(std::make_unique<NpUniversalDataSystemEventPropertyObject>());
-        data->Set("recordType", std::string(recordType));
+        data->Set("recordType", std::move(type));
         data->Set("context", std::make_shared<NpUniversalDataSystemEventPropertyObject>());
     } catch (const std::bad_alloc&) {
+        if (data != nullptr) g_objects.Release(data);
         return kOutOfMemory;
     }
     const bool copied = GuestCopyOut_nid_no_patch(record, &data, sizeof(data));
