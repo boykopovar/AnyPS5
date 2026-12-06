@@ -28,6 +28,25 @@ Export Address Table -- Ordinal Base 1
   00176fd0  45  __emutls_get_address
 """
 
+EXPORT_AFTER_LIBGCC_BLANK = """
+The Import Tables (interpreted .idata section contents):
+  DLL Name: libgcc_s_seh-1.dll
+  vma:  Hint/Ord Member-Name Bound-To
+  00176fd0  45  __gcc_personality_v0
+
+Export Address Table -- Ordinal Base 1
+  00176fd0  45  __emutls_get_address
+"""
+
+EXPORT_AFTER_LIBGCC_NO_BLANK = """
+The Import Tables (interpreted .idata section contents):
+  DLL Name: libgcc_s_seh-1.dll
+  vma:  Hint/Ord Member-Name Bound-To
+  00176fd0  45  __gcc_personality_v0
+Export Address Table -- Ordinal Base 1
+  00176fd0  45  __emutls_get_address
+"""
+
 
 class ImportedFromTests(unittest.TestCase):
     def test_libgcc_import(self):
@@ -38,6 +57,12 @@ class ImportedFromTests(unittest.TestCase):
 
     def test_symbol_outside_import_table(self):
         self.assertIsNone(check_emutls_imports.imported_from(OUTSIDE_IMPORTS))
+
+    def test_export_after_libgcc_import_block_with_blank_line(self):
+        self.assertIsNone(check_emutls_imports.imported_from(EXPORT_AFTER_LIBGCC_BLANK))
+
+    def test_export_after_libgcc_import_block_without_blank_line(self):
+        self.assertIsNone(check_emutls_imports.imported_from(EXPORT_AFTER_LIBGCC_NO_BLANK))
 
 
 class PeModulesTests(unittest.TestCase):
