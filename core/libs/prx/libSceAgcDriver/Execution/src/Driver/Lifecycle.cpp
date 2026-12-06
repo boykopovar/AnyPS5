@@ -367,7 +367,7 @@ bool Driver::WaitIdleFor(std::chrono::milliseconds timeout) {
     return idle;
 }
 
-bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
+bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout, bool* titleWaited) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     std::unique_lock lock(mutex);
     const auto target = accepted;
@@ -380,8 +380,10 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
         });
     };
     ++idleWaiters;
-    while (!idle() && !titleWaits() && std::chrono::steady_clock::now() < deadline) changed.wait_for(lock, std::chrono::milliseconds(1));
+    bool waits = false;
+    while (!idle() && !(waits = titleWaits()) && std::chrono::steady_clock::now() < deadline) changed.wait_for(lock, std::chrono::milliseconds(1));
     --idleWaiters;
+    if (titleWaited != nullptr) *titleWaited = waits && !idle();
     rethrowFailure();
     checkStopping();
     return idle();
@@ -468,6 +470,13 @@ void Driver::WaitForPipelineJournal() {
         localDevice = device;
     }
     localDevice->WaitForPipelineJournalReplay();
+}
+
+void Driver::ResetReplayQueueState() {
+    std::lock_guard lock(mutex);
+    require(completed == accepted, "cannot reset replay queue state with submissions in flight");
+    queues.clear();
+    resetGraphics = false;
 }
 
 std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
