@@ -483,6 +483,22 @@ void RelocationIntoAReadOnlyOwnerIsRefused() {
     }
 }
 
+void LoadRangeOverflowIsRefused() {
+    auto source = Fixture(0x3000);
+    Write<std::uint64_t>(source, 24, 0x2000);
+    const std::vector<Domain::ProgramHeader> headers{
+        Load(0, 0, 0x2000, 0x2000, 7),
+        Load(0x2000, 0x2000, 0x1000, 0xfffffffffffff000ull, 7),
+    };
+    bool refused = false;
+    try {
+        (void)Patcher().Patch(source, headers, {}, 0, "$ORIGIN/libs", false, false, {});
+    } catch (const Domain::RelinkerException& error) {
+        refused = std::string_view(error.what()).find("memory range beyond the address space") != std::string_view::npos;
+    }
+    Require(refused, "a PT_LOAD whose memory range wraps the address space was accepted");
+}
+
 }
 
 int main() {
@@ -506,6 +522,7 @@ int main() {
         RepairsIncongruentLargeAlignmentAtPageStart();
         LargeAlignmentAtAFixedBaseIsRefused();
         RelocationIntoAReadOnlyOwnerIsRefused();
+        LoadRangeOverflowIsRefused();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

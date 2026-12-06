@@ -149,6 +149,8 @@ void RequireLoaded(const std::vector<Domain::ProgramHeader>& headers, const std:
     const auto coveredUntil = [&](const std::uint64_t vaddr) {
         const auto* segment = owner(vaddr);
         if (!segment || (segment->Flags != 0 && (segment->Flags & flags) != flags)) reject();
+        if (segment->MappedAddress > std::numeric_limits<std::uint64_t>::max() - segment->MemorySize)
+            throw Domain::RelinkerException("PT_LOAD at " + Hex(segment->MappedAddress) + " has a memory range beyond the address space");
         return std::min(segment->MappedAddress + segment->MemorySize, nextStart(vaddr));
     };
     if (size == 0) {
