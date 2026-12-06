@@ -406,6 +406,7 @@ public:
     // it was then.
     static std::uint64_t PendingSerial();
     static bool PendingClearOnThread(std::uint64_t address, std::size_t bytes);
+    static bool AccessMayWait(std::uint64_t address, std::size_t bytes);
     static std::uint64_t OwnPendingMoves();
     static std::uint64_t OwnRefreshWork();
     static void NoteRefreshWork();
