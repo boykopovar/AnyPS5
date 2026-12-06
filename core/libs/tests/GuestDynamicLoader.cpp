@@ -305,6 +305,15 @@ int main(int argc, char** argv) {
         Require(sceKernelLoadStartModule(path, 0, nullptr, 0, &loadOpt, &started) == static_cast<int>(0x80020016u) && started == -1);
         const int system = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &started);
         Require(system > 0 && started == 0);
+        const int reloaded = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
+        Require(reloaded > 0);
+        for (const int handle : {system, reloaded}) {
+            ModuleInfo info{};
+            info.st_size = sizeof(ModuleInfo);
+            Require(sceKernelGetModuleInfo(handle, &info) == 0);
+            Require(std::strstr(info.name, "anyps5-system-module-for-test") != nullptr);
+        }
+        Require(sceKernelStopUnloadModule(reloaded, 0, nullptr, 0, nullptr, nullptr) == 0);
         KernelUnloadModuleOpt unloadOpt{};
         int stopped = -1;
         Require(sceKernelStopUnloadModule(system, 0, nullptr, 1, nullptr, &stopped) == static_cast<int>(0x80020016u) && stopped == -1);
