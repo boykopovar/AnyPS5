@@ -12,6 +12,7 @@
 #include <limits>
 #include <set>
 #include <source_location>
+#include <string_view>
 #include <vector>
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -216,6 +217,41 @@ void InaccessibleRanges(Mapping& mapping) {
     Require(destination[0] == u'X' && destination[1] == u'Y' && destination[2] == 0xa55a);
 }
 
+template<typename TCall>
+bool Faults(TCall call) {
+    try { call(); }
+    catch (const std::exception& error) { return std::string_view(error.what()).find("faults on") != std::string_view::npos; }
+    return false;
+}
+
+void UnreadableStrings(Mapping& mapping) {
+    mapping.Fill();
+    auto* tail = mapping.At(Page - 2 * sizeof(char16_t));
+    tail[0] = u'x';
+    tail[1] = u'y';
+    Require(sceKernelMprotect(mapping.At(Page), Page, 0) == 0);
+    std::array<char16_t, 8> output{};
+    output.fill(0xa55a);
+    Require(u_strncpy_nid_postfix(output.data(), tail, 2) == output.data());
+    Require(output[0] == u'x' && output[1] == u'y' && output[2] == 0xa55a);
+    output = {u'P', 0, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a, 0xa55a};
+    Require(u_strncat_nid_postfix(output.data(), tail, 2) == output.data());
+    Require(output[0] == u'P' && output[1] == u'x' && output[2] == u'y' && output[3] == 0 && output[4] == 0xa55a);
+    Require(Faults([&] { u_strcpy_nid_postfix(output.data(), tail); }));
+    Require(Faults([&] { u_strncpy_nid_postfix(output.data(), tail, 3); }));
+    Require(Faults([&] { u_strcat_nid_postfix(output.data(), tail); }));
+    Require(Faults([&] { u_strncat_nid_postfix(output.data(), tail, 3); }));
+    Require(Faults([&] { u_strcat_nid_postfix(tail, u"z"); }));
+    Require(Faults([&] { u_strncat_nid_postfix(tail, u"z", 1); }));
+    Require(Faults([&] { u_strcpy_nid_postfix(nullptr, u"z"); }));
+    Require(Faults([&] { u_strcpy_nid_postfix(output.data(), nullptr); }));
+    Require(Faults([&] { u_strcat_nid_postfix(nullptr, u"z"); }));
+    Require(Faults([&] { u_strncpy_nid_postfix(output.data(), nullptr, 1); }));
+    Require(Faults([&] { u_memcpy_nid_postfix(output.data(), mapping.At(Page), 1); }));
+    Require(Faults([&] { u_memcpy_nid_postfix(nullptr, u"z", 1); }));
+    Require(sceKernelMprotect(mapping.At(Page), Page, 3) == 0);
+}
+
 } // namespace
 
 int main() {
@@ -225,5 +261,6 @@ int main() {
     PreciseRanges(mapping, watch);
     ReadOnly(mapping, watch);
     InaccessibleRanges(mapping);
+    UnreadableStrings(mapping);
     std::printf("guest-mapped copy and readonly no-op checks passed; write-watch %s\n", watch.enabled ? "verified" : "unavailable on this host");
 }
