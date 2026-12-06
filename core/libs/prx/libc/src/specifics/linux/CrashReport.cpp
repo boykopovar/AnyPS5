@@ -46,6 +46,7 @@ std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
 std::atomic<bool> g_reporting{false};
 bool g_monitorxEmulation = true;
+std::atomic<bool> g_sigillOneshotDispatched{false};
 alignas(16) unsigned char g_alternateStack[64 * 1024];
 
 bool IsEnvironmentSet(const char* name) {
@@ -301,7 +302,7 @@ void ReportCallTrace() {
 
 bool TryEmulateMonitorx(const siginfo_t* info, void* context) noexcept {
     if (!g_monitorxEmulation || info == nullptr || context == nullptr) return false;
-    if (info->si_code != ILL_ILLOPC) return false;
+    if (info->si_code != ILL_ILLOPN && info->si_code != ILL_ILLOPC) return false;
     auto* machine = static_cast<ucontext_t*>(context);
     if (machine->uc_mcontext.gregs[REG_TRAPNO] != 6) return false;
     const auto rip = static_cast<std::uint64_t>(machine->uc_mcontext.gregs[REG_RIP]);
@@ -331,18 +332,26 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     std::size_t slot = 0;
     while (slot < std::size(FatalSignals) && FatalSignals[slot] != signal) ++slot;
     const struct sigaction& previous = g_previous[slot];
+    bool forwardPrevious = true;
     if (signal == SIGILL && g_monitorxEmulation && (previous.sa_flags & SA_RESETHAND) != 0) {
-        struct sigaction reset{};
-        reset.sa_handler = SIG_DFL;
-        sigemptyset(&reset.sa_mask);
-        sigaction(signal, &reset, nullptr);
+        if (g_sigillOneshotDispatched.exchange(true, std::memory_order_acq_rel)) {
+            forwardPrevious = false;
+        } else {
+            struct sigaction current{};
+            if (sigaction(signal, nullptr, &current) == 0 && (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == OnFatalSignal) {
+                struct sigaction reset{};
+                reset.sa_handler = SIG_DFL;
+                sigemptyset(&reset.sa_mask);
+                sigaction(signal, &reset, nullptr);
+            }
+        }
     }
     errno = savedErrno;
-    if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
+    if (forwardPrevious && (previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) {
         previous.sa_sigaction(signal, info, context);
         return;
     }
-    if (previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
+    if (forwardPrevious && previous.sa_handler != SIG_DFL && previous.sa_handler != SIG_IGN && previous.sa_handler != nullptr) {
         previous.sa_handler(signal);
         return;
     }
