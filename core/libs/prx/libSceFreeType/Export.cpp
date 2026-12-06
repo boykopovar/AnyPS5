@@ -191,7 +191,7 @@ int APS5_VABI FT_Init_FreeType_nid_postfix(GuestLibrary** alibrary) {
 int APS5_VABI FreeTypeNewLibrary_nid_no_patch(GuestMemoryRec* memory, GuestLibrary** alibrary) {
     if (!memory || !alibrary) return FT_Err_Invalid_Argument;
     GuestMemoryRec record{};
-    if (!CopyGuestIn(&record, memory, sizeof(record))) NotImplemented_nid_no_patch("FT_New_Library");
+    if (!CopyGuestIn(&record, memory, sizeof(record))) GuestFault_nid_no_patch("FT_New_Library");
     if (!record.alloc || !record.free || !record.realloc) {
         throw std::runtime_error("FT_New_Library: a guest FT_Memory with a null alloc, free or realloc callback is not implemented");
     }
