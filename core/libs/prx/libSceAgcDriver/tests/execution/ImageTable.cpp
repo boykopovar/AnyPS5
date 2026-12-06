@@ -1408,7 +1408,10 @@ void RunSelectedRecordTests(AgcDriver::VulkanDevice& device) {
     }
 
     Keys[3] = 1000u;
+    expectBindlessTables = false;
     const auto beyond = Run(device, SelectedTableCode, 1, Lanes, 64);
+    expectBindlessTables = true;
+    Require(beyond.bindlessTables.empty(), "image table selected record: a key past the table was registered");
     Require(!Faulted(beyond) && Zeros(beyond), "image table selected record: a key past the table faulted or did not sample zeros:\n" + beyond.log);
 
     Keys[3] = 7u;
