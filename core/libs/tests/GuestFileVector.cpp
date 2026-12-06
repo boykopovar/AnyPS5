@@ -209,8 +209,11 @@ static void LargeTransfers(const std::filesystem::path& root) {
     KernelAioResult result{-1, 0};
     KernelAioRwRequest request{0, Span, region, &result, file};
     std::int32_t id = 0;
+    std::int32_t state = -1;
     std::int32_t removed = -1;
-    Require(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0 && result.state == 3 && result.return_value == Length);
+    Require(sceKernelAioSubmitReadCommands(&request, 1, 1, &id) == 0);
+    Require(sceKernelAioWaitRequest(id, &state, nullptr) == 0 && state == 3);
+    Require(result.state == 3 && result.return_value == Length);
     Require(sceKernelAioDeleteRequest(id, &removed) == 0 && removed == 0);
 
     char marks[32] = {};
