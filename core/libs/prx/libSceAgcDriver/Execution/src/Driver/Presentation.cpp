@@ -110,7 +110,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     std::shared_ptr<VulkanDevice> presenting;
     timing.Mark("validate");
     try {
-        if (const auto bindless = device.Load(); bindless != nullptr && bindless->TextureServiceRunning()) {
+        if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
             bindless->BindlessPresentWait();
             timing.Mark("bindless_wait");
         }
