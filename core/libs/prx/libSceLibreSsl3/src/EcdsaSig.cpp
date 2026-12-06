@@ -97,7 +97,7 @@ void ClearAndFree(void* data, std::size_t size) {
 void FreeString(Asn1String* value) {
     if (!value) return;
     if (value->data && !(value->flags & NoFreeFlag)) {
-        if (value->length < 0) NotImplemented_nid_no_patch(__func__);
+        if (value->length < 0) GuestFault_nid_no_patch(__func__);
         ClearAndFree(value->data, static_cast<std::size_t>(value->length));
     }
     value->data = nullptr;
@@ -138,7 +138,7 @@ void FreeObject(LibreSslAsn1Object* object) {
         object->longName = nullptr;
     }
     if (object->flags & 0x08) {
-        if (object->data && object->length < 0) NotImplemented_nid_no_patch(__func__);
+        if (object->data && object->length < 0) GuestFault_nid_no_patch(__func__);
         ClearAndFree(const_cast<unsigned char*>(object->data), static_cast<std::size_t>(object->length));
         object->data = nullptr;
         object->length = 0;
