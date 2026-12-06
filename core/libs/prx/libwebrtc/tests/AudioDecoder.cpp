@@ -1,5 +1,7 @@
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -65,6 +67,14 @@ struct GuardedPage {
     }
 };
 
+template<typename T>
+struct MappedObject {
+    GuardedPage page;
+    T* get() const { return page.As<T>(); }
+    T& operator*() const { return *get(); }
+    T* operator->() const { return get(); }
+};
+
 unsigned char decoderStorage[64];
 unsigned char bufferStorage[32];
 std::int16_t samples[64];
@@ -117,22 +127,25 @@ template<typename TException, typename TAction> void RequireThrows(TAction actio
 
 void TestParseResultMove() {
     int frame = 0;
-    WebRtcAudioDecoderParseResult source {0x12345678u, -3, &frame};
-    WebRtcAudioDecoderParseResult moved;
-    std::memset(&moved, 0xA5, sizeof(moved));
-    _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(&moved, &source);
-    Require(moved.timestamp == 0x12345678u && moved.priority == -3 && moved.frame == &frame);
-    Require(source.frame == nullptr && source.timestamp == 0x12345678u && source.priority == -3);
+    MappedObject<WebRtcAudioDecoderParseResult> source;
+    *source = WebRtcAudioDecoderParseResult {0x12345678u, -3, &frame};
+    MappedObject<WebRtcAudioDecoderParseResult> moved;
+    std::memset(moved.get(), 0xA5, sizeof(WebRtcAudioDecoderParseResult));
+    _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(moved.get(), source.get());
+    Require(moved->timestamp == 0x12345678u && moved->priority == -3 && moved->frame == &frame);
+    Require(source->frame == nullptr && source->timestamp == 0x12345678u && source->priority == -3);
 
-    WebRtcAudioDecoderParseResult empty {7, 1, nullptr};
-    _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(&moved, &empty);
-    Require(moved.timestamp == 7 && moved.priority == 1 && moved.frame == nullptr);
+    MappedObject<WebRtcAudioDecoderParseResult> empty;
+    *empty = WebRtcAudioDecoderParseResult {7, 1, nullptr};
+    _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(moved.get(), empty.get());
+    Require(moved->timestamp == 7 && moved->priority == 1 && moved->frame == nullptr);
 
-    WebRtcAudioDecoderParseResult self {9, 2, &frame};
-    _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(&self, &self);
-    Require(self.timestamp == 9 && self.priority == 2 && self.frame == &frame);
-    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(nullptr, &empty); });
-    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(&moved, nullptr); });
+    MappedObject<WebRtcAudioDecoderParseResult> self;
+    *self = WebRtcAudioDecoderParseResult {9, 2, &frame};
+    _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(self.get(), self.get());
+    Require(self->timestamp == 9 && self->priority == 2 && self->frame == &frame);
+    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(nullptr, empty.get()); });
+    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(moved.get(), nullptr); });
 }
 
 void TestParseResultDestructor() {
@@ -173,12 +186,13 @@ void TestParseResultDestructorDeletesFrame() {
     WebRtcAudioDecoderParseResult other {6, 2, &second};
     _ZN6webrtc12AudioDecoder11ParseResultD1Ev_nid_postfix(&other);
     Require(g_firstDeleted == 1 && g_secondDeleted == 1 && second.deleted == 1);
-    WebRtcAudioDecoderParseResult moved;
-    WebRtcAudioDecoderParseResult source {7, 3, &first};
-    _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(&moved, &source);
-    _ZN6webrtc12AudioDecoder11ParseResultD1Ev_nid_postfix(&source);
+    MappedObject<WebRtcAudioDecoderParseResult> moved;
+    MappedObject<WebRtcAudioDecoderParseResult> source;
+    *source = WebRtcAudioDecoderParseResult {7, 3, &first};
+    _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(moved.get(), source.get());
+    _ZN6webrtc12AudioDecoder11ParseResultD1Ev_nid_postfix(source.get());
     Require(g_firstDeleted == 1);
-    _ZN6webrtc12AudioDecoder11ParseResultD1Ev_nid_postfix(&moved);
+    _ZN6webrtc12AudioDecoder11ParseResultD1Ev_nid_postfix(moved.get());
     Require(g_firstDeleted == 2 && first.deleted == 2);
 }
 
@@ -191,14 +205,16 @@ void TestInaccessibleGuestPointersThrow() {
     GuardedPage readOnly;
     *readOnly.As<Result>() = Result{3, 4, &frame};
     readOnly.Protect(Access::ReadOnly);
-    Result source{1, 2, &frame};
-    Result target{9, 9, nullptr};
-    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(none.As<Result>(), &source); });
-    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(readOnly.As<Result>(), &source); });
-    Require(source.timestamp == 1 && source.priority == 2 && source.frame == &frame);
-    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(&target, none.As<Result>()); });
-    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(&target, readOnly.As<Result>()); });
-    Require(target.timestamp == 9 && target.priority == 9 && target.frame == nullptr && readOnly.As<Result>()->frame == &frame);
+    MappedObject<Result> source;
+    *source = Result{1, 2, &frame};
+    MappedObject<Result> target;
+    *target = Result{9, 9, nullptr};
+    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(none.As<Result>(), source.get()); });
+    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(readOnly.As<Result>(), source.get()); });
+    Require(source->timestamp == 1 && source->priority == 2 && source->frame == &frame);
+    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(target.get(), none.As<Result>()); });
+    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(target.get(), readOnly.As<Result>()); });
+    Require(target->timestamp == 9 && target->priority == 9 && target->frame == nullptr && readOnly.As<Result>()->frame == &frame);
 
     const int deletedBefore = g_firstDeleted;
     RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultD1Ev_nid_postfix(none.As<Result>()); });
@@ -211,6 +227,48 @@ void TestInaccessibleGuestPointersThrow() {
     Require(g_firstDeleted == deletedBefore + 1 && frame.deleted == 1);
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    using Result = WebRtcAudioDecoderParseResult;
+    GuardedPage readOnly;
+    *readOnly.As<Result>() = Result{3, 4, nullptr};
+    readOnly.Protect(Access::ReadOnly);
+    MappedObject<Result> valid;
+    *valid = Result{1, 2, nullptr};
+
+    const ScopedHostWriteHook hook;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.base);
+    g_expectedHostWriteSize = sizeof(Result);
+
+    g_expectedHostWriteHits = 0;
+    errno = 71;
+    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(valid.get(), readOnly.As<Result>()); });
+    Require(g_expectedHostWriteHits == 1 && errno == 71);
+
+    g_expectedHostWriteHits = 0;
+    errno = 71;
+    RequireThrows<std::invalid_argument>([&] { _ZN6webrtc12AudioDecoder11ParseResultC1EOS1__nid_postfix(readOnly.As<Result>(), valid.get()); });
+    Require(g_expectedHostWriteHits == 1 && errno == 71);
+}
+
 int main() {
     TestPlc();
     TestErrorCode();
@@ -218,5 +276,6 @@ int main() {
     TestParseResultDestructor();
     TestParseResultDestructorDeletesFrame();
     TestInaccessibleGuestPointersThrow();
+    TestHostWriteGuards();
     return 0;
 }
