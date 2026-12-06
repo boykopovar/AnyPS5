@@ -42,6 +42,8 @@ struct VulkanObjects {
     std::uint32_t createdPools = 0;
     bool failAfterLayout = false;
     bool failAfterPool = false;
+    bool rejectChainPool = false;
+    std::uint32_t rejectedChainPools = 0u;
     std::array<bool, 32> poolUsed{};
 } objects;
 
@@ -64,7 +66,11 @@ VKAPI_ATTR void VKAPI_CALL DestroyLayout(VkDevice, VkDescriptorSetLayout, const 
     --objects.layouts;
 }
 
-VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo*, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
+VKAPI_ATTR VkResult VKAPI_CALL CreatePool(VkDevice, const VkDescriptorPoolCreateInfo* info, const VkAllocationCallbacks*, VkDescriptorPool* pool) {
+    if (objects.rejectChainPool && info->maxSets > 1u) {
+        ++objects.rejectedChainPools;
+        return VK_ERROR_FRAGMENTATION;
+    }
     RequireTest(objects.next < objects.poolUsed.size(), "mock pool capacity exceeded");
     *pool = reinterpret_cast<VkDescriptorPool>(objects.next++);
     ++objects.pools;
@@ -166,6 +172,32 @@ bool PoolFailure(bool updateAfterBind, bool grow) {
     return objects.layouts == 0 && objects.pools == 0;
 }
 
+bool PoolLimits() {
+    objects = {};
+    {
+        auto context = TestContext();
+        context.limits.maxDescriptorSetStorageBuffers = 4;
+        context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageBuffers = 2;
+        context.limits.maxDescriptorSetSampledImages = context.limits.maxPerStageDescriptorSampledImages = 1;
+        context.limits.maxDescriptorSetStorageImages = context.limits.maxPerStageDescriptorStorageImages = 1;
+        context.limits.maxDescriptorSetSamplers = context.limits.maxPerStageDescriptorSamplers = 1;
+        context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindSampledImages = context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindSampledImages = 4;
+        context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindStorageImages = context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindStorageImages = 4;
+        context.descriptorIndexingLimits.maxDescriptorSetUpdateAfterBindSamplers = context.descriptorIndexingLimits.maxPerStageDescriptorUpdateAfterBindSamplers = 4;
+        DescriptorCache cache(context);
+        for (const auto type : {VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER}) {
+            const VkDescriptorSetLayoutBinding binding{0, type, 3, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+            const std::array<std::uint32_t, 4> key{binding.binding, binding.descriptorType, binding.descriptorCount, binding.stageFlags};
+            const VkDescriptorPoolSize size{type, 3};
+            const auto layout = cache.Layout(key, std::span(&binding, 1), true);
+            const auto allocated = cache.Allocate(layout, std::span(&size, 1), true);
+            RequireTest(allocated.set != VK_NULL_HANDLE, "pool rejected the limit its layout accepted");
+            cache.Free(allocated);
+        }
+    }
+    return objects.layouts == 0 && objects.pools == 0;
+}
+
 bool KeptSetFailure() {
     objects = {};
     {
@@ -197,7 +229,17 @@ bool KeptSetFailure() {
 }
 
 int main() {
-    int failures = 0;
+    int failures = PoolLimits() ? 0 : 1;
+    objects = {};
+    {
+        DescriptorCache cache(TestContext());
+        const auto layout = cache.Layout(key, std::span(&binding, 1), true);
+        objects.rejectChainPool = true;
+        const auto allocation = cache.Allocate(layout, std::span(&size, 1), true);
+        RequireTest(objects.rejectedChainPools != 0u && allocation.set != VK_NULL_HANDLE && cache.Counters().dedicatedPools == 1u, "an update-after-bind pool under pressure did not allocate the exact set");
+        cache.Free(allocation);
+    }
+    RequireTest(objects.layouts == 0u && objects.pools == 0u, "the fallback pool was leaked");
     for (const bool updateAfterBind : {false, true}) {
         if (!LayoutFailure(updateAfterBind)) ++failures;
         for (const bool grow : {false, true}) if (!PoolFailure(updateAfterBind, grow)) ++failures;

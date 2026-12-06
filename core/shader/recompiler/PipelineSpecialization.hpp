@@ -2,6 +2,8 @@
 #define CORE_SHADER_RECOMPILER_PIPELINESPECIALIZATION_HPP
 
 #include <cstdint>
+#include <cstdlib>
+#include <string_view>
 
 namespace ShaderRecompiler {
 
@@ -26,6 +28,7 @@ inline constexpr std::uint32_t ImageComponentBits = 2u;
 inline constexpr std::uint32_t NormalizedImageBase = 65664u;
 inline constexpr std::uint32_t CompareReferenceFormatBase = 65920u;
 inline constexpr std::uint32_t D16TowardZeroBase = 65792u;
+inline constexpr std::uint32_t RectListCullNan = 69632u;
 inline constexpr std::uint32_t ImageNormalizedValues = 1u << (4u * ImageComponentBits);
 enum class ImageComponentConstant : std::uint32_t { None, Zero, IntegerOne, FloatOne };
 inline constexpr std::uint32_t VertexBase = 4096u;
@@ -81,6 +84,66 @@ inline constexpr bool IsDispatchSupplied(std::uint32_t id) {
 
 inline constexpr bool IsAtomicLockTable(std::uint32_t id) {
     return id >= AtomicLockTableBase && id < AtomicLockTableBase + AtomicLockTableWords;
+}
+
+inline bool SwitchValueOn(const char* value) {
+    return value != nullptr && std::string_view(value) != "" && std::string_view(value) != "0";
+}
+
+inline bool SwitchOn(const char* name) {
+    return SwitchValueOn(std::getenv(name));
+}
+
+inline constexpr const char* RuntimeDescriptorFieldsSwitch = "APS5_RUNTIME_DESCRIPTOR_FIELDS";
+inline constexpr const char* RuntimeGraphicsFieldsSwitch = "APS5_RUNTIME_GRAPHICS_FIELDS";
+
+inline bool RuntimeDescriptorFields(bool compute) {
+    static const bool enabled = SwitchOn(RuntimeDescriptorFieldsSwitch);
+    return compute && enabled;
+}
+
+inline constexpr std::string_view RuntimeGraphicsStrideValue = "stride";
+
+inline const char* RuntimeGraphicsFieldsValue(const char* value) {
+    if (!SwitchValueOn(value)) return nullptr;
+    return std::string_view(value) == RuntimeGraphicsStrideValue ? RuntimeGraphicsStrideValue.data() : "1";
+}
+
+inline bool RuntimeGraphicsFields(bool compute) {
+    static const bool enabled = SwitchOn(RuntimeGraphicsFieldsSwitch);
+    return !compute && enabled;
+}
+
+inline bool RuntimeGraphicsFormats(bool compute) {
+    static const bool enabled = [] {
+        const char* value = RuntimeGraphicsFieldsValue(std::getenv(RuntimeGraphicsFieldsSwitch));
+        return value != nullptr && std::string_view(value) == "1";
+    }();
+    return !compute && enabled;
+}
+
+inline bool RuntimeBufferWords(bool compute) {
+    return compute || RuntimeGraphicsFields(compute);
+}
+
+inline bool RuntimeBufferStride(bool compute) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_STRIDE") == nullptr;
+    return RuntimeBufferWords(compute) && enabled;
+}
+
+inline bool RuntimeBufferFormat(bool compute, bool descriptorFormatted, bool typed, bool readOnly) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_FORMAT") == nullptr;
+    static const bool typedFormat = std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
+    static const bool formattedFormat = std::getenv("APS5_RUNTIME_FORMATTED_BUFFER_FORMAT") != nullptr;
+    if (!RuntimeBufferWords(compute) || !enabled) return false;
+    if (descriptorFormatted) return (compute ? formattedFormat : RuntimeGraphicsFormats(compute)) && readOnly;
+    return !typed || (compute ? typedFormat : RuntimeGraphicsFormats(compute));
+}
+
+inline bool RuntimeBufferAlignment(bool compute, bool readOnly) {
+    static const bool enabled = std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv("APS5_NO_RUNTIME_BUFFER_ALIGNMENT") == nullptr;
+    static const bool written = std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr;
+    return RuntimeBufferWords(compute) && enabled && (readOnly || written);
 }
 
 }

@@ -26,6 +26,12 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pipeline_enqueue_report COMMAND agc_driver_pipeline_profile_tests enqueue-report)
     set_tests_properties(agc_driver_pipeline_enqueue_report PROPERTIES TIMEOUT 20
         ENVIRONMENT "APS5_PIPELINE_STATS=1;APS5_PIPELINED_DRAWS=8")
+    add_test(NAME agc_driver_draw_data_candidates COMMAND agc_driver_pipeline_profile_tests --data-candidates)
+    set_tests_properties(agc_driver_draw_data_candidates PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(agc_driver_draw_data_candidates PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAgcDriver>")
+    endif()
     add_test(NAME agc_driver_decode_drain_skip COMMAND agc_driver_pipeline_profile_tests decode-drain-skip)
     set_tests_properties(agc_driver_decode_drain_skip PROPERTIES TIMEOUT 20
         ENVIRONMENT "APS5_DRAW_PIPELINE=1;APS5_PIPELINED_DRAWS=8")

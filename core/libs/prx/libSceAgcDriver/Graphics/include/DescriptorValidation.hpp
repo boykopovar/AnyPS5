@@ -16,6 +16,8 @@ struct Context;
 
 std::string DescriptorLimitError(std::string_view description, std::uint64_t required, std::uint64_t limit);
 
+std::uint32_t UpdateAfterBindPoolLimit(std::uint32_t regular, std::uint32_t updateAfterBind);
+
 void ValidateDescriptorLayout(const Context& context, std::span<const VkDescriptorSetLayoutBinding> bindings, bool updateAfterBind = false);
 
 }
