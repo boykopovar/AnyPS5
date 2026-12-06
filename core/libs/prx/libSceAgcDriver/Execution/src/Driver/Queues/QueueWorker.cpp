@@ -80,7 +80,7 @@ void Driver::deferCompletion(const Submission& submission) {
     }, {});
 }
 
-void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress) {
+void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress, SubmitCause cause) {
     const bool work = !deferredLabels().labels.empty() || Graphics::Recorder::PendingLabelSince().has_value() || Graphics::Recorder::RecordedWorkSinceSubmit() != 0;
     if (!work && !progress) return;
     ++submissionCosts(0).endSubmits;
@@ -89,6 +89,7 @@ void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress)
     const auto localDevice = device.Load();
     if (work) {
         recordDeferredLabels(localDevice.get(), 0);
+        const PerformanceTrace::SubmitCauseScope scope(cause);
         if (localDevice != nullptr) localDevice->SubmitRecorded(true);
     }
     if (progress) progress->Publish(localDevice, localDevice ? localDevice->SubmittedEpoch() : 0);
@@ -100,11 +101,19 @@ void Driver::wakeQueueZeroForCompletions() {
     changed.notify_all();
 }
 
-std::uint64_t Driver::submitFlipWork(std::uint32_t queue) {
+void Driver::WakeDormantQueue0() {
+    std::lock_guard lock(mutex);
+    if (!queue0Dormant.load(std::memory_order_relaxed)) return;
+    idleEpoch.fetch_add(1, std::memory_order_release);
+    changed.notify_all();
+}
+
+std::uint64_t Driver::submitFlipWork(std::uint32_t queue, SubmitCause cause) {
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::End);
     std::lock_guard gpuLock(GuestMemory::GpuMutex());
     const auto localDevice = device.Load();
     recordDeferredLabels(localDevice.get(), queue);
+    const PerformanceTrace::SubmitCauseScope scope(cause);
     return localDevice != nullptr ? localDevice->SubmitAndEpoch() : 0;
 }
 
@@ -127,8 +136,8 @@ void Driver::completeSubmission(std::uint64_t serial, std::uint64_t received, st
         }
     } complete{*this, serial, received, labelWrites};
     try {
-        if (flipWork != nullptr) finishFlipWork(flipWork, submitFlipWork(0));
-        else submitOpenWork(progress);
+        if (flipWork != nullptr) finishFlipWork(flipWork, submitFlipWork(0, SubmitCause::EndOfSubmission));
+        else submitOpenWork(progress, SubmitCause::EndOfSubmission);
     } catch (const ProcessShutdown&) {
         throw;
     } catch (...) {
@@ -331,7 +340,7 @@ void Driver::run(std::uint32_t id) noexcept {
             }
             retireLabelTakes(id, submission.received);
             execute(submission);
-            if (submission.progress && submission.rewindTail == nullptr && !completionDeferred()) submitOpenWork(submission.progress);
+            if (submission.progress && submission.rewindTail == nullptr && !completionDeferred()) submitOpenWork(submission.progress, SubmitCause::EndOfSubmission);
             if (traceGpu) std::fprintf(stderr, "[gpu] %.1f done serial=%llu queue=0x%x\n", TraceMs(), static_cast<unsigned long long>(submission.serial), id);
             const auto completeStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
             PerformanceContext completionContext(id == 0 ? frameTiming() : FrameTiming::Async());

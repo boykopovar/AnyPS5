@@ -1,7 +1,9 @@
 #pragma once
 
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -40,7 +42,15 @@ public:
             const std::size_t bytes = region.end - region.start;
             region.words.resize((bytes + sizeof(T) - 1) / sizeof(T));
             if (!GuestCopyIn_nid_no_patch(region.words.data(), reinterpret_cast<const void*>(region.start), bytes)) Fail("unreadable");
-            if (region.writes && !GuestWritable_nid_no_patch(reinterpret_cast<void*>(region.start), bytes)) Fail("unwritable");
+            if (region.writes) {
+                bool writable = false;
+                {
+                    SavedErrno savedErrno;
+                    const GuestArena::HostWrite write(reinterpret_cast<void*>(region.start), bytes);
+                    writable = write.Open() && GuestWritable_nid_no_patch(reinterpret_cast<void*>(region.start), bytes);
+                }
+                if (!writable) Fail("unwritable");
+            }
         }
     }
 
@@ -53,13 +63,21 @@ public:
 
     void Store() const {
         for (const Region& region : regions) {
-            if (region.writes && !GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(region.start), region.words.data(), region.end - region.start)) {
-                Fail("unwritable");
+            if (!region.writes) continue;
+            bool copied = false;
+            {
+                SavedErrno savedErrno;
+                copied = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(region.start), region.words.data(), region.end - region.start);
             }
+            if (!copied) Fail("unwritable");
         }
     }
 
 private:
+    struct SavedErrno {
+        int value = errno;
+        ~SavedErrno() { errno = value; }
+    };
     struct Span {
         std::uintptr_t start;
         std::size_t count;
