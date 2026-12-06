@@ -14,9 +14,17 @@ using FreeType::GuestLibrary;
 
 namespace {
 
+struct ErrnoGuard {
+    int savedErrno = errno;
+    ~ErrnoGuard() { errno = savedErrno; }
+};
+
 bool ReadGuestLibrary(GuestLibrary* library, FT_Library& host) {
     host = nullptr;
-    return !library || (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) == 0 && GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host)));
+    if (!library) return true;
+    if (reinterpret_cast<std::uintptr_t>(library) % alignof(GuestLibrary) != 0) return false;
+    const ErrnoGuard guard{};
+    return GuestCopyIn_nid_no_patch(&host, &library->host, sizeof(host));
 }
 
 FT_Library ReadGuestLibraryVersion(GuestLibrary* library) {
@@ -40,6 +48,10 @@ void APS5_VABI FT_Library_Version_nid_postfix(FreeType::GuestLibrary* library, s
     FT_Int hostMinor = 0;
     FT_Int hostPatch = 0;
     FT_Library_Version(ReadGuestLibraryVersion(library), &hostMajor, &hostMinor, &hostPatch);
+    const std::int32_t outMajor = hostMajor;
+    const std::int32_t outMinor = hostMinor;
+    const std::int32_t outPatch = hostPatch;
+    const ErrnoGuard guard{};
     GuestArena::HostWrite majorWrite(major, major ? sizeof(*major) : 0);
     GuestArena::HostWrite minorWrite(minor, minor ? sizeof(*minor) : 0);
     GuestArena::HostWrite patchWrite(patch, patch ? sizeof(*patch) : 0);
@@ -48,9 +60,11 @@ void APS5_VABI FT_Library_Version_nid_postfix(FreeType::GuestLibrary* library, s
         (patch && (!patchWrite.Open() || !GuestWritable_nid_no_patch(patch, sizeof(*patch))))) {
         throw std::invalid_argument("FT_Library_Version: unwritable output");
     }
-    if (major) *major = hostMajor;
-    if (minor) *minor = hostMinor;
-    if (patch) *patch = hostPatch;
+    if ((major && !GuestCopyOut_nid_no_patch(major, &outMajor, sizeof(outMajor))) ||
+        (minor && !GuestCopyOut_nid_no_patch(minor, &outMinor, sizeof(outMinor))) ||
+        (patch && !GuestCopyOut_nid_no_patch(patch, &outPatch, sizeof(outPatch)))) {
+        throw std::invalid_argument("FT_Library_Version: unwritable output");
+    }
 }
 
 std::int32_t APS5_VABI FT_Get_TrueType_Engine_Type_nid_postfix(FreeType::GuestLibrary* library) {
