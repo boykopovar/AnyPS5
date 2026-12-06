@@ -217,6 +217,18 @@ void ReleasePages(unsigned char* base, std::size_t pages) {
 #endif
 }
 
+template <typename T>
+void StoreSlot(void* slot, T value) {
+    std::memcpy(slot, &value, sizeof(value));
+}
+
+template <typename T>
+T LoadSlot(const void* slot) {
+    T value{};
+    std::memcpy(&value, slot, sizeof(value));
+    return value;
+}
+
 constexpr unsigned char SignedMessage[] = {
     0x30, 0x82, 0x03, 0x5e, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x07, 0x02, 0xa0,
     0x82, 0x03, 0x4f, 0x30, 0x82, 0x03, 0x4b, 0x02, 0x01, 0x01, 0x31, 0x0f, 0x30, 0x0d, 0x06, 0x09,
@@ -1351,12 +1363,12 @@ void TestGuestPointerProbes() {
     unsigned char* const splitOutputPages = ReservePages(2);
     unsigned char* const splitOutputSecond = splitOutputPages + PageSize();
     LibreSsl3Pkcs7** const splitOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitOutputSecond - 4);
-    *splitOutputSlot = nullptr;
+    StoreSlot<LibreSsl3Pkcs7*>(splitOutputSlot, nullptr);
     const unsigned char* splitOutputCursor = der.data();
     allocationWatchPage = splitOutputSecond;
     RequireThrowsInvalid([&] { d2i_PKCS7_nid_postfix(splitOutputSlot, &splitOutputCursor, static_cast<std::int64_t>(der.size())); });
     Require(splitOutputCursor == der.data());
-    Require(*splitOutputSlot == nullptr);
+    Require(LoadSlot<LibreSsl3Pkcs7*>(splitOutputSlot) == nullptr);
     Require(allocations.empty());
     ProtectReadWrite(splitOutputSecond);
     ReleasePages(splitOutputPages, 2);
@@ -1364,13 +1376,13 @@ void TestGuestPointerProbes() {
     unsigned char* const splitCursorPages = ReservePages(2);
     unsigned char* const splitCursorSecond = splitCursorPages + PageSize();
     const unsigned char** const splitCursorSlot = reinterpret_cast<const unsigned char**>(splitCursorSecond - 4);
-    *splitCursorSlot = der.data();
+    StoreSlot<const unsigned char*>(splitCursorSlot, der.data());
     unsigned char* const splitCursorOutputPage = ReservePage();
     LibreSsl3Pkcs7** const splitCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(splitCursorOutputPage);
     *splitCursorOutputSlot = nullptr;
     allocationWatchPage = splitCursorSecond;
     RequireThrowsInvalid([&] { d2i_PKCS7_nid_postfix(splitCursorOutputSlot, splitCursorSlot, static_cast<std::int64_t>(der.size())); });
-    Require(*splitCursorSlot == der.data());
+    Require(LoadSlot<const unsigned char*>(splitCursorSlot) == der.data());
     Require(*splitCursorOutputSlot == nullptr);
     Require(allocations.empty());
     ProtectReadWrite(splitCursorSecond);
@@ -1382,7 +1394,7 @@ void TestGuestPointerProbes() {
     unsigned char* const unverifiedOutputPages = ReservePages(2);
     unsigned char* const unverifiedOutputSecond = unverifiedOutputPages + PageSize();
     LibreSsl3Pkcs7** const unverifiedOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(unverifiedOutputSecond - 4);
-    *unverifiedOutputSlot = retained;
+    StoreSlot<LibreSsl3Pkcs7*>(unverifiedOutputSlot, retained);
     const unsigned char* unverifiedOutputCursor = malformed.data();
     allocationWatchNonePage = unverifiedOutputSecond;
     RequireThrowsRuntime([&] {
@@ -1390,7 +1402,7 @@ void TestGuestPointerProbes() {
     });
     Require(unverifiedOutputCursor == malformed.data());
     ProtectReadWrite(unverifiedOutputSecond);
-    Require(*unverifiedOutputSlot == retained);
+    Require(LoadSlot<LibreSsl3Pkcs7*>(unverifiedOutputSlot) == retained);
     PKCS7_free_nid_postfix(retained);
     Require(allocations.empty());
     ReleasePages(unverifiedOutputPages, 2);
@@ -1398,7 +1410,7 @@ void TestGuestPointerProbes() {
     unsigned char* const unverifiedCursorPages = ReservePages(2);
     unsigned char* const unverifiedCursorSecond = unverifiedCursorPages + PageSize();
     const unsigned char** const unverifiedCursorSlot = reinterpret_cast<const unsigned char**>(unverifiedCursorSecond - 4);
-    *unverifiedCursorSlot = der.data();
+    StoreSlot<const unsigned char*>(unverifiedCursorSlot, der.data());
     unsigned char* const unverifiedCursorOutputPage = ReservePage();
     LibreSsl3Pkcs7** const unverifiedCursorOutputSlot = reinterpret_cast<LibreSsl3Pkcs7**>(unverifiedCursorOutputPage);
     *unverifiedCursorOutputSlot = nullptr;
@@ -1407,7 +1419,7 @@ void TestGuestPointerProbes() {
         d2i_PKCS7_nid_postfix(unverifiedCursorOutputSlot, unverifiedCursorSlot, static_cast<std::int64_t>(der.size()));
     });
     ProtectReadWrite(unverifiedCursorSecond);
-    Require(*unverifiedCursorSlot == der.data());
+    Require(LoadSlot<const unsigned char*>(unverifiedCursorSlot) == der.data());
     Require(*unverifiedCursorOutputSlot == nullptr);
     Require(allocations.empty());
     ReleasePages(unverifiedCursorPages, 2);

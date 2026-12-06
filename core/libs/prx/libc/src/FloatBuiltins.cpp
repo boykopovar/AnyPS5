@@ -668,11 +668,6 @@ __complex__ double APS5_VABI cexp_nid_postfix(__complex__ double z) {
     return MakeComplex(result.real(), result.imag());
 }
 
-__complex__ double APS5_VABI clog_nid_postfix(__complex__ double z) {
-    const auto result = std::log(std::complex<double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
 __complex__ double APS5_VABI csin_nid_postfix(__complex__ double z) {
     const auto result = std::sin(std::complex<double>(__real__ z, __imag__ z));
     return MakeComplex(result.real(), result.imag());
@@ -896,11 +891,6 @@ __complex__ long double APS5_VABI ccoshl_nid_postfix(__complex__ long double z) 
 
 __complex__ long double APS5_VABI cexpl_nid_postfix(__complex__ long double z) {
     const auto result = std::exp(std::complex<long double>(__real__ z, __imag__ z));
-    return MakeComplex(result.real(), result.imag());
-}
-
-__complex__ long double APS5_VABI clogl_nid_postfix(__complex__ long double z) {
-    const auto result = std::log(std::complex<long double>(__real__ z, __imag__ z));
     return MakeComplex(result.real(), result.imag());
 }
 
