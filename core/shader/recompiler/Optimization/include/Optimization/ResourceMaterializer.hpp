@@ -78,6 +78,7 @@ public:
     void ApplyStaticInterface(IrProgram& program, bool nativeSampleOffsets = true) const;
     static void MarkNarrowImageAtomics(IrProgram& program, bool enabled);
     static std::vector<ImageResource> RuntimeImageModes(const ImageResource& image);
+    static std::string RuntimeImageModeName(const ImageResource& mode);
     static RuntimeImageModeMatch TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
     static std::uint32_t RuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes);
     static void PrepareImageModes(ShaderInfo& info);
