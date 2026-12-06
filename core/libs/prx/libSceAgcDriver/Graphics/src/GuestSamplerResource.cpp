@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include <algorithm>
 #include <array>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -68,7 +69,9 @@ std::uint64_t BorderColorTableEntry(std::uint64_t base, std::uint32_t index) {
     return base + static_cast<std::uint64_t>(index) * sizeof(BorderColor);
 }
 
-GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor) {
+namespace {
+
+GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor) {
     Require(words.size() == 4, "guest sampler descriptor must contain 4 dwords");
 
     const auto clampX = (words[0] >> 0u) & 0x7u;
@@ -193,6 +196,19 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
         result.maxAnisotropy = 1.0f;
     }
     return result;
+}
+
+}
+
+GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor) {
+    try {
+        return decodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor);
+    } catch (const std::runtime_error& error) {
+        if (words.size() != 4) throw;
+        char suffix[48];
+        std::snprintf(suffix, sizeof(suffix), " (S# %08x %08x %08x %08x)", words[0], words[1], words[2], words[3]);
+        throw std::runtime_error(error.what() + std::string(suffix));
+    }
 }
 
 bool HoldsLodAtZero(std::span<const std::uint32_t, 4> words) {
