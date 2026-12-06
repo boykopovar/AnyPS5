@@ -2,7 +2,7 @@ add_library(libSceLibreSsl3 SHARED EXCLUDE_FROM_ALL ${CMAKE_CURRENT_SOURCE_DIR}/
 target_include_directories(libSceLibreSsl3 PRIVATE ${LIBS_INCLUDE_DIR})
 target_link_libraries(libSceLibreSsl3 PRIVATE libSceLibreSsl libc mbedcrypto)
 configure_windows_unwind(libSceLibreSsl3)
-target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Ssl.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/X509.cpp)
+target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/Ssl.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/X509.cpp ${CMAKE_CURRENT_SOURCE_DIR}/src/X509Create.cpp)
 
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/AdditionalExports.cpp)
 target_sources(libSceLibreSsl3 PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src/InitSsl.cpp)
@@ -735,6 +735,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_libressl3_x509_validity PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_libressl3_x509_validity PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
+    endif()
+
+    add_test_executable(guest_libressl3_x509_create_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/X509Create.cpp)
+    target_include_directories(guest_libressl3_x509_create_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_libressl3_x509_create_tests PRIVATE libSceLibreSsl3 libSceLibreSsl libc)
+    configure_windows_unwind(guest_libressl3_x509_create_tests)
+    add_test(NAME guest_libressl3_x509_create COMMAND guest_libressl3_x509_create_tests)
+    set_tests_properties(guest_libressl3_x509_create PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_libressl3_x509_create PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceLibreSsl3>")
     endif()
 endif()
