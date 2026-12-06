@@ -404,6 +404,7 @@ int APS5_VABI StringbufOverflow(void* self, int character) {
     Write(stream.putCurrent, static_cast<char>(byte));
     ++stream.putCurrent;
     if (LessAddress(stream.highWater, stream.putCurrent)) stream.highWater = stream.putCurrent;
+    if ((stream.mode & Input) != 0) stream.getEnd = stream.highWater;
     StorePointers(guest, stream);
     return static_cast<int>(byte);
 }

@@ -141,6 +141,35 @@ void TestVirtualDispatch() {
     methods->destroy(&buf);
 }
 
+void TestOverflowUpdatesGetEnd() {
+    GuestStringbuf buf{};
+    _ZNSt3__16localeC1Ev_nid_postfix(&buf.locale);
+    const auto* methods = buf.vtable;
+
+    Require(methods->overflow(&buf, 'A') == 'A');
+    Require(buf.getStart != nullptr && buf.getStart == buf.putStart);
+    Require(buf.getCurrent == buf.getStart);
+    Require(buf.getEnd == buf.highWater && buf.getEnd - buf.getCurrent == 1);
+
+    Require(methods->overflow(&buf, 'B') == 'B');
+    Require(buf.getCurrent == buf.getStart);
+    Require(buf.getEnd == buf.highWater && buf.getEnd - buf.getCurrent == 2);
+
+    ++buf.getCurrent;
+    Require(methods->overflow(&buf, 'C') == 'C');
+    Require(buf.getCurrent == buf.getStart + 1);
+    Require(buf.getEnd == buf.highWater && buf.getEnd - buf.getCurrent == 2);
+    Require(buf.getCurrent[0] == 'B' && buf.getCurrent[1] == 'C');
+    methods->destroy(&buf);
+
+    GuestStringbuf outputOnly{};
+    outputOnly.mode = Output;
+    _ZNSt3__16localeC1Ev_nid_postfix(&outputOnly.locale);
+    Require(outputOnly.vtable->overflow(&outputOnly, 'X') == 'X');
+    Require(outputOnly.getStart == nullptr && outputOnly.getCurrent == nullptr && outputOnly.getEnd == nullptr);
+    outputOnly.vtable->destroy(&outputOnly);
+}
+
 void TestDeletingDestructor() {
     auto* buf = static_cast<GuestStringbuf*>(_Znwm_nid_postfix(sizeof(GuestStringbuf)));
     new (buf) GuestStringbuf{};
@@ -159,6 +188,7 @@ int main() {
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
     TestVtableMetadataAndDynamicCast();
     TestVirtualDispatch();
+    TestOverflowUpdatesGetEnd();
     TestDeletingDestructor();
     return 0;
 }
