@@ -40,6 +40,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 #ifdef __linux__
+#include <sys/resource.h>
 #include <dlfcn.h>
 #include <link.h>
 #include <pthread.h>
@@ -687,7 +688,7 @@ static int ReadClock(int clockId, KernelTimespec* tp) {
     }
 #endif
     if (nativeId == CLOCK_MONOTONIC) {
-        const std::uint64_t nanos = PausedRawMonotonicNanos();
+        const std::uint64_t nanos = GetMonotonicNanos();
         tp->tv_sec = static_cast<std::int64_t>(nanos / 1000000000ULL);
         tp->tv_nsec = static_cast<std::int64_t>(nanos % 1000000000ULL);
         return 0;

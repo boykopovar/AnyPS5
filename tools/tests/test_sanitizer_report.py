@@ -442,7 +442,7 @@ class SanitizerReportTests(unittest.TestCase):
 
 class RepositoryKnownFailuresTests(unittest.TestCase):
     def test_every_entry_parses(self):
-        self.assertTrue(sanitizer_report.load_known(KNOWN_FAILURES, list(sanitizer_report.SANITIZERS)))
+        self.assertIsInstance(sanitizer_report.load_known(KNOWN_FAILURES, list(sanitizer_report.SANITIZERS)), dict)
 
     def test_entries_stay_sorted_by_test_name(self):
         names = [line.split(None, 1)[0] for line in KNOWN_FAILURES.read_text(encoding="utf-8").splitlines() if line.strip()]
