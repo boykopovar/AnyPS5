@@ -830,14 +830,36 @@ struct ExitReporter {
     }
 } g_exitReporter;
 
+struct InstalledHandlers {
+    PVOID vectored = nullptr;
+    bool abortInstalled = false;
+    void (*previousAbort)(int) = SIG_DFL;
+    _invalid_parameter_handler previousInvalidParameter = nullptr;
+
+    void Install() {
+        vectored = AddVectoredExceptionHandler(1, ReportCrash);
+        const auto abort = std::signal(SIGABRT, AbortSignalHandler);
+        abortInstalled = abort != SIG_ERR;
+        if (abortInstalled) previousAbort = abort;
+        previousInvalidParameter = _set_invalid_parameter_handler(InvalidParameterHandler);
+    }
+
+    ~InstalledHandlers() {
+        if (vectored != nullptr) RemoveVectoredExceptionHandler(vectored);
+        if (abortInstalled) {
+            const auto current = std::signal(SIGABRT, previousAbort);
+            if (current != AbortSignalHandler && current != SIG_ERR) std::signal(SIGABRT, current);
+        }
+        if (_get_invalid_parameter_handler() == InvalidParameterHandler) _set_invalid_parameter_handler(previousInvalidParameter);
+    }
+} g_installedHandlers;
+
 const bool g_crashReportInstalled = [] {
     InstallEndDeadline();
     g_sse4aEmulation = !IsEnvironmentSet("APS5_NO_SSE4A_EMULATION");
     g_sse4aTrace = IsEnvironmentSet("APS5_TRACE_SSE4A");
     g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
-    AddVectoredExceptionHandler(1, ReportCrash);
-    std::signal(SIGABRT, AbortSignalHandler);
-    _set_invalid_parameter_handler(InvalidParameterHandler);
+    g_installedHandlers.Install();
     InstallWatch();
     if (const char* hang = std::getenv("APS5_HANG_DUMP_SECS")) {
         unsigned long long seconds = 0;
