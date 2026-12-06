@@ -1302,7 +1302,11 @@ struct VulkanDevice::State {
         }
         Graphics::ResetCheckpointSnapshots();
         if (compileOnly && device != VK_NULL_HANDLE) {
-            computePipelines.clear();
+            {
+                std::lock_guard pipelines(computePipelinesMutex);
+                computePipelines.clear();
+                computePipelinesBuilding.clear();
+            }
             if (workgroupMemoryLayout != VK_NULL_HANDLE) DeviceFunction<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(device, workgroupMemoryLayout, nullptr);
             if (!retranslatedPipelines.empty()) Graphics::WaitForOptimizedPipelines(device);
             retranslatedPipelines.clear();

@@ -129,7 +129,8 @@ struct InputStoreStamp {
 constexpr std::uint64_t GraphicsWritePending = 0;
 constexpr std::uint64_t GraphicsWriteFailed = 1;
 
-using GraphicsInputRequests = std::array<std::optional<PipelineInputId>, static_cast<std::size_t>(ShaderRecompiler::ShaderStage::Mesh) + 1u>;
+using RequestKey = std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t, ShaderRecompiler::PipelineIdentity>;
+using GraphicsInputRequests = std::array<std::optional<RequestKey>, static_cast<std::size_t>(ShaderRecompiler::ShaderStage::Mesh) + 1u>;
 struct GraphicsInputKey {
     GraphicsInputRequests requests;
     std::array<VkColorComponentFlags, 8> writeMasks{};
@@ -175,15 +176,14 @@ struct InputWriteResult {
 };
 
 InputWriteResult writeInputs(std::span<const InputRequest> requests, const PipelineInputCompute* compute, const PipelineInputGraphics* graphics) {
-    using RequestKey = std::tuple<PipelineInputId, ShaderRecompiler::ShaderStage, std::uint64_t>;
     using ComputeKey = std::tuple<PipelineInputId, ShaderRecompiler::PipelineIdentity, bool>;
     const auto requestKey = [](const PipelineInputRequest& request) {
-        return RequestKey{request.id, request.stage, request.sourceVersion};
+        return RequestKey{request.id, request.stage, request.sourceVersion, request.output};
     };
     struct Index {
         std::set<RequestKey> requests;
         std::set<ComputeKey> compute;
-        std::set<PipelineInputId> graphics;
+        std::set<std::pair<PipelineInputId, PipelineInputId>> graphics;
         std::map<ShaderRecompiler::PipelineIdentity, std::uint64_t> requestsByModule;
         std::set<std::pair<ShaderRecompiler::PipelineIdentity, bool>> computePipelines;
         std::map<PipelineInputId, std::uint64_t> graphicsByRecipe;
@@ -217,8 +217,9 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
             current.computePipelines.emplace(entry.output, entry.pushConstants);
         }
         for (const auto& entry : previous.graphics) {
-            current.graphics.insert(entry.id);
-            ++current.graphicsByRecipe[PipelineInputRecipeId(entry.recipe)];
+            const auto recipe = PipelineInputRecipeId(entry.recipe);
+            current.graphics.emplace(entry.id, recipe);
+            ++current.graphicsByRecipe[recipe];
         }
         current.size = size;
         current.validBytes = previous.validBytes;
@@ -239,8 +240,8 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
     };
     const auto computeKey = compute ? ComputeKey{compute->id, compute->output, compute->pushConstants} : ComputeKey{};
     if (compute && index.compute.contains(computeKey)) return duplicate();
-    const bool addGraphics = graphics && !index.graphics.contains(graphics->id);
     const auto recipe = graphics ? PipelineInputRecipeId(graphics->recipe) : PipelineInputId{};
+    const bool addGraphics = graphics && !index.graphics.contains({graphics->id, recipe});
     const auto recordedGraphics = index.graphicsByRecipe.find(recipe);
     const auto graphicsCount = recordedGraphics == index.graphicsByRecipe.end() ? 0u : recordedGraphics->second;
     if (addGraphics && graphicsCount >= inputLimit()) {
@@ -266,7 +267,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         additions.push_back(request.get());
     }
     if (graphics && std::ranges::any_of(graphics->stages, [&](const PipelineInputStage& stage) {
-        const RequestKey key{stage.request, stage.stage, sourceVersion};
+        const RequestKey key{stage.request, stage.stage, sourceVersion, stage.output};
         return !stage.Generated() && !index.requests.contains(key) &&
             std::ranges::none_of(additions, [&](const auto* request) { return requestKey(*request) == key; });
     })) {
@@ -306,7 +307,7 @@ InputWriteResult writeInputs(std::span<const InputRequest> requests, const Pipel
         index.computePipelines.emplace(compute->output, compute->pushConstants);
     }
     if (addGraphics) {
-        index.graphics.insert(graphics->id);
+        index.graphics.emplace(graphics->id, recipe);
         ++index.graphicsByRecipe[recipe];
     }
     return {observeInputStore(path, {index.stamp, index.size}, false)};
@@ -418,7 +419,7 @@ std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineS
         const auto previous = found == registered.entries.end() ? nullptr : found->second.object.lock();
         if (previous) {
             const auto request = found->second.request.lock();
-            if (request && request->id == input.id) return previous;
+            if (request && request->id == input.id && request->sourceVersion == input.sourceVersion && request->output == input.output) return previous;
         }
         const auto bytes = requestBytes(input);
         const auto owner = std::make_shared<const CapturedStage>(*result, std::make_shared<const PipelineInputRequest>(std::move(input)));
@@ -488,7 +489,9 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 const auto found = registered.entries.find(program);
                 if (found == registered.entries.end() || found->second.object.expired()) continue;
                 captured[index] = found->second.request.lock();
-                if (captured[index]) key.requests[index] = captured[index]->id;
+                if (const auto& request = captured[index]) {
+                    key.requests[index].emplace(request->id, request->stage, request->sourceVersion, request->output);
+                }
             }
             auto& recorded = registered.graphics[pipeline];
             const auto current = [&](const auto& publication) {
@@ -502,15 +505,15 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
             requests.reserve(shaders.size());
             for (std::size_t index = 0; index < shaders.size(); ++index) {
                 const auto& shader = shaders[index];
-                const auto& request = key.requests[index];
+                const auto& request = captured[index];
                 PipelineInputStage stage;
                 stage.stage = shader.stage;
                 stage.output = shader.program->Identity();
                 stage.pushConstantOffset = shader.pushConstantOffset;
-                if (GeneratedPipelineStage(state, shaders, shader.stage) || !request) stage.generator = generatorOf(state, shaders, shader, request.has_value());
+                if (GeneratedPipelineStage(state, shaders, shader.stage) || !request) stage.generator = generatorOf(state, shaders, shader, static_cast<bool>(request));
                 if (stage.Generated()) stage.parameters = generatorParameters(context, state);
                 else if (request) {
-                    stage.request = *request;
+                    stage.request = request->id;
                     requests.push_back(std::move(captured[index]));
                 } else return;
                 for (const auto& constant : shader.program->specialization) stage.specialization.emplace_back(constant.id, constant.value);
