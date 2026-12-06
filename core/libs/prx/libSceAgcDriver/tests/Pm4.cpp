@@ -54,6 +54,8 @@
 
 namespace {
 
+std::chrono::steady_clock::time_point mainStart;
+
 void check(bool condition, const char* reason) {
     if (!condition) throw std::runtime_error(reason);
 }
@@ -1652,7 +1654,7 @@ void testGcnReleaseMemSystemCounter() {
     const auto label = AgcDriver::Pm4::DecodeLabelWrite(release);
     const auto stores = AgcDriver::Pm4::DecodeStores(release);
     ShaderRecompiler::SetGcnGuestShaders(false);
-    check(first < 60ull * 800000000ull, "the GCN DATA_SEL 4 counter did not start near zero");
+    check(first >= ticks(firstStart - mainStart) && first <= ticks(firstEnd - mainStart) + 60ull * 800000000ull, "the GCN DATA_SEL 4 counter did not start within 60 s before main");
     check(second - first + 1 >= ticks(secondStart - firstEnd) && second - first <= ticks(secondEnd - firstStart) + 1, "the GCN DATA_SEL 4 counter does not advance at 800 MHz");
     check(label.has_value() && label->Bytes().size() == 8, "a GCN DATA_SEL 4 RELEASE_MEM did not resolve as an 8-byte label");
     check(stores.size() == 1 && stores[0].value == AgcDriver::Pm4::PacketStore::Value::RunTime && stores[0].bytes == 8, "a GCN DATA_SEL 4 RELEASE_MEM did not decode as an 8-byte run-time store");
@@ -3484,6 +3486,7 @@ void testPredicatedIndirectBufferKeepsBusyPipeline() {
 }
 
 int main(int argc, char** argv) {
+    mainStart = std::chrono::steady_clock::now();
     try {
         if (argc == 2 && std::string_view(argv[1]) == "context-reg-rmw") {
             testContextRegRmw();

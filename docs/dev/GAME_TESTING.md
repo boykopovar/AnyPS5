@@ -4,6 +4,11 @@ Running a game is a big effort for the community: a legally dumped title, a suit
 
 For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE](ARCHITECTURE.md).
 
+Before rebasing a branch used for testing, save its tip as a local ref or record its hash. Run
+`python3 tools/rebase_verify.py <old> <new>` before collecting results on the rebased tip. The verifier defaults
+to the first available ref among `upstream/main`, `origin/main` and `main`. Pass `--onto <ref>` if you rebased
+onto a different target. Exit status 1 lists differences to review. Status 2 means the comparison could not run.
+
 ## Before a run
 
 - Build `main` or the PR head in a clean worktree. With `BUILD_TESTING=OFF`, build the `libs` target explicitly. With `BUILD_TESTING=ON`, the default build includes it. If a new test breaks the build, `cmake --build build --target libs relinker` is enough to convert and run a title.
@@ -22,6 +27,8 @@ For user options see [USAGE](../user/USAGE.md); for internals see [ARCHITECTURE]
   unwrapping, the conversion with `--registry` and the audit in one step, from every module folder above and `.prx`
   files beside `eboot.bin`, into a temporary directory (or `--work <dir>`), reading the dump only. `--trap-sdk-syscall-stubs`
   and `--function-symbol-roots` pass the relinker options of the same name, for a title converted with them.
+  Use a dedicated `--work` directory. The audit clears its `source/` and `output/` subdirectories before reuse.
+  Save a machine-readable result with `--json` using a path outside the dump and those generated directories.
 - Run one title at a time. Titles share the GPU and the controller file. Some titles start a second process (Peace Walker's `mgspw.mgspw.elf`) that can outlive a time cap on the first: check that every process of the previous run is gone.
 
 ## Launch
@@ -96,6 +103,7 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
 - **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with nested slice bars on each thread's track and a track for presents. Use `--from-ms` and `--to-ms` to narrow the time window, `--thread` to select threads and `--max-slices` to cap slice bars. Present markers remain visible when filtering threads. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
   Use `--a-frames START:COUNT` and `--b-frames START:COUNT` to select the same scene in each capture.
   The zero-based start indexes complete frames in that capture, so `0:1` needs at least two present markers.
+  `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
 ## Measuring performance
 

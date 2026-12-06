@@ -78,21 +78,25 @@ public:
 
     [[nodiscard]] std::optional<Placement> Island(const std::size_t index) {
         const auto store = _address(index);
-        for (std::size_t distance = 1;; ++distance) {
-            bool inReach = false;
-            for (const bool before : {true, false}) {
-                if (before ? distance > index : index + distance >= _matches.size())
-                    continue;
-                const auto start = before ? index - distance : index + distance;
-                if (_address(start) + kIslandSearchBytes < store || _address(start) > store + kIslandSearchBytes)
-                    continue;
-                inReach = true;
-                if (auto placement = _islandAt(index, start))
-                    return placement;
+        for (const bool useReturnPadding : {false, true}) {
+            for (std::size_t distance = 1;; ++distance) {
+                bool inReach = false;
+                for (const bool before : {true, false}) {
+                    if (before ? distance > index : index + distance >= _matches.size())
+                        continue;
+                    const auto start = before ? index - distance : index + distance;
+                    if (_address(start) + kIslandSearchBytes < store || _address(start) > store + kIslandSearchBytes)
+                        continue;
+                    inReach = true;
+                    auto placement = useReturnPadding ? _returnPaddingAt(index, start) : _islandAt(index, start);
+                    if (placement)
+                        return placement;
+                }
+                if (!inReach)
+                    break;
             }
-            if (!inReach)
-                return std::nullopt;
         }
+        return std::nullopt;
     }
 
 private:
@@ -248,12 +252,43 @@ private:
         return std::nullopt;
     }
 
+    [[nodiscard]] std::optional<Placement> _returnPaddingAt(const std::size_t index, const std::size_t start) {
+        using Amd64OnlySubstitutionTable::kJmpRel32;
+        if (start == 0 || start + kJmpRel32.Size >= _matches.size() ||
+            _info(start - 1).FlowKind != ControlFlowKind::Return || !_int3(start) ||
+            _end(start - 1) != _address(start))
+            return std::nullopt;
+
+        const auto first = start + 1;
+        const auto island = _address(first);
+        const auto reach = _distance(island, _address(index) + kShortJumpSize);
+        if (reach < std::numeric_limits<std::int8_t>::min() || reach > std::numeric_limits<std::int8_t>::max())
+            return std::nullopt;
+
+        const auto target = _branchTargets.lower_bound(island);
+        if (target != _branchTargets.end() && *target < island + kJmpRel32.Size)
+            return std::nullopt;
+
+        Placement placement;
+        for (std::size_t byte = 0; byte < kJmpRel32.Size; ++byte) {
+            const auto padding = first + byte;
+            if (!_int3(padding) || !_movable(padding, true) || _address(padding) != island + byte)
+                return std::nullopt;
+            placement.Claimed.push_back(padding);
+        }
+        try {
+            _appendIsland(placement, index, island);
+        } catch (const CodegenException&) {
+            return std::nullopt;
+        }
+        return placement;
+    }
+
     [[nodiscard]] Placement _buildIsland(const std::size_t index, const std::size_t start, const std::size_t last, const std::size_t head) {
         using Amd64OnlySubstitutionTable::kJmpRel32;
         const auto windowStart = _address(start);
         const auto windowEnd = _end(last);
         const auto island = windowStart + head;
-        const auto store = _address(index);
         Placement placement;
 
         StubBodyBuilder moved;
@@ -264,7 +299,13 @@ private:
         if (!_blocksFollowing(last))
             moved.JumpTo(static_cast<std::int64_t>(windowEnd - windowStart));
         placement.Sites.push_back(_site(windowStart, head, moved.Finish()));
+        _appendIsland(placement, index, island);
+        return placement;
+    }
 
+    void _appendIsland(Placement& placement, const std::size_t index, const std::uint64_t island) {
+        using Amd64OnlySubstitutionTable::kJmpRel32;
+        const auto store = _address(index);
         StubBodyBuilder lowered;
         lowered.Seek(_distance(store, island));
         _matcher.EmitOutOfLine(lowered, _bytes(index));
@@ -277,7 +318,6 @@ private:
         std::fill_n(_seg.begin() + static_cast<std::ptrdiff_t>(offset), _matches[index].Length, Amd64OnlySubstitutionTable::kTrapFill);
         _seg[offset] = X64OpcodeConstants::OneByteJmpRel8;
         _seg[offset + 1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(_distance(island, store + kShortJumpSize)));
-        return placement;
     }
 };
 
