@@ -27,6 +27,7 @@ UNSUPPORTED_TLS = bytes.fromhex("64 2d 65 6c 66 2e c3")
 INVALID = bytes.fromhex("41 41 41 41 41 41 66 66 66 66 2e 0f 1f 84 00 00 00 00 00")
 TLS_LOAD = bytes.fromhex("64 48 8b 04 25 00 00 00 00 c3")
 FS_SUBTRACT = bytes.fromhex("64 2d 65 6c 66 2e")
+CLWB_TRAILING = bytes.fromhex("66 0f ae 37 c3")
 EXTRQ_ENTRY = bytes.fromhex("66 0f 78 c0 07 03 c3")
 TRAILING_DATA = b"\x5c" * 32 + b"\x36" * 32 + bytes.fromhex("66 0f 78 c0 07 03")
 LATER_FUNCTION = 0x300
@@ -216,6 +217,14 @@ def entry_extrq_after_code_fixture():
     return image, plt
 
 
+def trailing_flush_fixture():
+    image, plt = fixture()
+    data = plt + 0x20
+    image[data:data + 0x30] = b"\x90" * 0x30
+    image[data:data + len(CLWB_TRAILING)] = CLWB_TRAILING
+    return image, plt
+
+
 def fini_extrq_after_code_fixture():
     image, plt = fixture(plt_at=PLT_BEFORE_CODE)
     fini = FUNCTION + FUNCTION_SIZE
@@ -259,6 +268,9 @@ def main():
             "PLT overlaps an unwind function")
         run(relinker, work, "sysv-data-after-plt", fixture(sce_block=False),
             "Cannot decode instruction")
+        for system, flags in (("linux", []), ("windows", ["--windows"])):
+            run(relinker, work, "sce-trailing-flush-" + system, trailing_flush_fixture(), flags=flags)
+            assert CLWB_TRAILING not in (work / ("sce-trailing-flush-" + system + ".out")).read_bytes(), system
         for system, flags in (("linux-to-intel", ["--to-intel"]), ("windows-to-intel", ["--windows", "--to-intel"]),
                               ("macos-to-rosetta", ["--macos", "--to-rosetta"])):
             run(relinker, work, "sce-trailing-data-" + system, trailing_data_fixture(), flags=flags)
