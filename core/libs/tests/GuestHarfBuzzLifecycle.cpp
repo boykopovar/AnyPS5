@@ -396,6 +396,10 @@ static void APS5_VABI FinalizeGuestGeneric(void* object) {
     Require(face == state.face && state.calls++ == 0);
 }
 
+static std::uint64_t APS5_VABI ReadNothing(FreeType::GuestStreamRec*, std::uint64_t, std::uint8_t*, std::uint64_t) {
+    return 0;
+}
+
 static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     constexpr auto tag = HB_TAG('T', 'E', 'S', 'T');
     const auto payload = FontFixture::Words({0, 0x1234, 0xFEFF});
@@ -421,12 +425,29 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     Require(NotImplemented(Rejection([&] { api.cachedFace(&copy); })) && copy.generic.data == cached);
     const ReadOnlyFace readOnlyCopy(copy);
     Require(NotImplemented(Rejection([&] { api.cachedFace(readOnlyCopy.face); })));
-    std::array<std::uint64_t, 8> stream{};
+    FreeType::GuestStreamRec stream{};
     FreeType::GuestFaceRec foreign{};
-    foreign.stream = stream.data();
+    foreign.stream = &stream;
     Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })) && !foreign.generic.data);
     const ReadOnlyFace readOnlyForeign(foreign);
     Require(Faults(Rejection([&] { api.cachedFace(readOnlyForeign.face); })));
+    auto* const unreadable = reinterpret_cast<std::uint8_t*>(std::uintptr_t{0x10});
+    foreign.stream = unreadable;
+    Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
+    foreign.stream = &stream;
+    stream.base = unreadable;
+    for (const std::uint64_t size : {std::uint64_t{3}, std::uint64_t{1} << 32}) {
+        stream.size = size;
+        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    }
+    stream.size = 4;
+    Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
+    std::array<std::uint8_t, 4> data{};
+    stream.base = data.data();
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    stream.base = unreadable;
+    stream.read = ReadNothing;
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })) && !foreign.generic.data);
 
     FT_Library nativeLibrary = nullptr;
     FT_Face nativeFace = nullptr;

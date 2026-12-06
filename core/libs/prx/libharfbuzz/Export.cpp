@@ -53,6 +53,22 @@ struct HostWriteGuard {
     HostWriteGuard& operator=(const HostWriteGuard&) = delete;
 };
 
+bool CreatingFromStreamFaults(const void* stream) {
+    if (!stream) return true;
+    const auto* record = static_cast<const unsigned char*>(stream);
+    FreeType::GuestStreamIoFunc read = nullptr;
+    if (!GuestCopyInPreservingErrno(read, record + offsetof(FreeType::GuestStreamRec, read))) return true;
+    if (read) return false;
+    std::uint8_t* base = nullptr;
+    std::uint64_t size = 0;
+    if (!GuestCopyInPreservingErrno(base, record + offsetof(FreeType::GuestStreamRec, base)) ||
+        !GuestCopyInPreservingErrno(size, record + offsetof(FreeType::GuestStreamRec, size))) {
+        return true;
+    }
+    std::uint32_t tag = 0;
+    return base && static_cast<std::uint32_t>(size) >= sizeof(tag) && !GuestCopyInPreservingErrno(tag, base);
+}
+
 void APS5_VABI FinalizeCachedFace(void* object) {
     if (!object) return;
     std::remove_reference_t<decltype(FreeType::GuestFaceRec::generic)> generic{};
@@ -73,7 +89,7 @@ hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec
     const auto* owner = static_cast<const FreeType::GuestFace*>(guestFace.internal);
     if (!owner || &owner->rec != face) {
         if (!guestFace.generic.data || guestFace.generic.finalizer != FinalizeCachedFace) {
-            if (!guestFace.stream || !HostWriteGuard(genericAddress, sizeof(guestFace.generic)).writable) GuestFault_nid_no_patch(__func__);
+            if (CreatingFromStreamFaults(guestFace.stream) || !HostWriteGuard(genericAddress, sizeof(guestFace.generic)).writable) GuestFault_nid_no_patch(__func__);
         }
         NotImplemented_nid_no_patch(__func__);
     }
