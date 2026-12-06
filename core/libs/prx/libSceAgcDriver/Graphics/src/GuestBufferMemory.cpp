@@ -7160,8 +7160,6 @@ void GuestBufferMemory::resolveOverlays() {
         first = last;
     }
     if (dissolve) {
-        // Dissolve before mutating `regions` so an allocation failure in dissolveSpace leaves both
-        // `space` and the partialOverlay markers intact. Compaction below does not allocate.
         dissolveSpace(false);
         Spaces().dissolvedOverlap.fetch_add(1, std::memory_order_relaxed);
         std::size_t kept = 0;

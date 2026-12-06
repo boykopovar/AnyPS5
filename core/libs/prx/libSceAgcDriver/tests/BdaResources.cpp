@@ -1135,9 +1135,6 @@ void failedJoinDissolvedOverlayTests(const Context& context, const BdaTestAccess
         Require(low != nullptr && low->buffer == firstBuffer && high != nullptr && high->buffer == secondBuffer && ExistingHostImportFor(importing, second - 16, 32) == nullptr, "the join over the import limit retired the imports it would have replaced before it failed");
         memory.WriteBack();
     }
-    // An import budget the merged range fits in: the join fails at vkAllocateMemory alone, so the
-    // crossing written view dissolves the space (with the budget spent it would stay a partial
-    // overlay instead, see partialOverlayUnderBudgetTests).
     SetHostImportBudget(4 * large);
     Require(HostImportFor(importing, first, 16) != nullptr && HostImportFor(importing, second, 16) != nullptr, "the ranges of the failed join were not imported apart again");
     {
@@ -1175,12 +1172,6 @@ void failedJoinDissolvedOverlayTests(const Context& context, const BdaTestAccess
     ::operator delete(block, std::align_val_t{2 * piece});
 }
 
-// Two adjacent registered ranges imported apart with the import budget spent, so the join their
-// crossing views would need cannot be made: a written view across them stays a partial overlay of
-// the cached space instead of dissolving it into one copy of both ranges. Its descriptor and the
-// BDA table resolve to the same overlay bytes, and its writes on either side of the boundary reach
-// guest memory. Without device staging (a draw using BDA page tables, which leaves the views bound
-// inside the base untracked) the same view dissolves the space instead.
 void partialOverlayUnderBudgetTests(const Context& context, const BdaTestAccess& access) {
     if (!AddressSpaceCounters().enabled) return;
     constexpr std::size_t piece = 65536;
@@ -1234,10 +1225,6 @@ void partialOverlayUnderBudgetTests(const Context& context, const BdaTestAccess&
     std::memcpy(&keptLow, block + large - 16, sizeof(keptLow));
     std::memcpy(&keptHigh, block + large, sizeof(keptHigh));
     Require(keptLow == low && keptHigh == high, "a write through a partial overlay across two imports did not reach guest memory");
-    // When the import epoch changes between UploadPrepare and UploadFinish, UploadFinish dissolves
-    // the cached space after resolveOverlays kept the partial overlay: every descriptor view inside
-    // the overlay and the BDA table must still resolve to the same overlay bytes, not to the
-    // underlying base imports.
     constexpr std::uint32_t lateLow = 0x31a7e101u;
     constexpr std::uint32_t lateHigh = 0x41a7e202u;
     {
