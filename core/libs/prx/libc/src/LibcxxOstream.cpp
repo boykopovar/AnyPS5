@@ -1,0 +1,249 @@
+#include "prx/libc/include/LibcxxIosInit.hpp"
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
+#include "prx/libc/include/exceptions/Runtime.hpp"
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
+#include <typeinfo>
+
+namespace {
+
+using GuestLocale::LibcxxIosBase;
+
+constexpr std::uint32_t BadBit = 0x1;
+constexpr std::uint32_t UnitBuffered = 0x2000;
+constexpr int StreamError = 1;
+constexpr int Eof = -1;
+constexpr std::ptrdiff_t VirtualBaseOffsetSlot = -24;
+
+struct BasicIos {
+    LibcxxIosBase base;
+    void* tie;
+    int fill;
+};
+
+static_assert(offsetof(BasicIos, tie) == 0x88);
+static_assert(offsetof(BasicIos, fill) == 0x90);
+static_assert(sizeof(BasicIos) == 0x98);
+
+struct Streambuf;
+
+struct StreambufVtable {
+    std::uintptr_t beforeSync[6];
+    int (APS5_VABI* sync)(Streambuf*);
+    std::uintptr_t beforeXsputn[5];
+    std::int64_t (APS5_VABI* xsputn)(Streambuf*, const char*, std::int64_t);
+    int (APS5_VABI* overflow)(Streambuf*, int);
+};
+
+static_assert(offsetof(StreambufVtable, sync) == 0x30);
+static_assert(offsetof(StreambufVtable, xsputn) == 0x60);
+static_assert(offsetof(StreambufVtable, overflow) == 0x68);
+
+struct Streambuf {
+    const StreambufVtable* vtable;
+    GuestLocale::LibcxxLocale locale;
+    char* getStart;
+    char* getCurrent;
+    char* getEnd;
+    char* putStart;
+    char* putCurrent;
+    char* putEnd;
+};
+
+static_assert(offsetof(Streambuf, putCurrent) == 0x30);
+static_assert(offsetof(Streambuf, putEnd) == 0x38);
+static_assert(sizeof(Streambuf) == 0x40);
+
+struct Sentry {
+    bool ok;
+    void* stream;
+};
+
+static_assert(offsetof(Sentry, stream) == 0x8);
+static_assert(sizeof(Sentry) == 0x10);
+
+class InaccessibleObject : public std::invalid_argument {
+public:
+    using std::invalid_argument::invalid_argument;
+};
+
+[[noreturn]] void Inaccessible(const char* what) {
+    throw InaccessibleObject(what);
+}
+
+template <typename T>
+T Read(const T* address) {
+    T value{};
+    if (!GuestPtr<const T>(address).CopyIn(value)) Inaccessible("libc++ ostream: unreadable guest object");
+    return value;
+}
+
+template <typename T>
+void Write(T* address, const T& value) {
+    if (!GuestPtr<T>(address).CopyOut(value)) Inaccessible("libc++ ostream: unwritable guest object");
+}
+
+template <typename TMethod>
+TMethod Virtual(Streambuf* buffer, TMethod StreambufVtable::*slot) {
+    if (buffer == nullptr) Inaccessible("libc++ ostream: null stream buffer");
+    const auto* vtable = Read(&buffer->vtable);
+    if (vtable == nullptr) Inaccessible("libc++ ostream: null stream buffer vtable");
+    const auto method = Read(vtable).*slot;
+    if (method == nullptr) Inaccessible("libc++ ostream: missing stream buffer virtual function");
+    return method;
+}
+
+BasicIos* IosOf(void* stream) {
+    if (stream == nullptr) Inaccessible("libc++ ostream: null object");
+    const auto* vtable = Read(static_cast<const std::byte* const*>(stream));
+    if (vtable == nullptr) Inaccessible("libc++ ostream: null vtable");
+    const auto offset = Read(reinterpret_cast<const std::ptrdiff_t*>(vtable + VirtualBaseOffsetSlot));
+    return reinterpret_cast<BasicIos*>(static_cast<std::byte*>(stream) + offset);
+}
+
+Streambuf* BufferOf(BasicIos* ios) {
+    return static_cast<Streambuf*>(Read(&ios->base.buffer));
+}
+
+[[noreturn]] void ThrowFailure(const char* what) {
+    const LibcException::LibcxxErrorCode code{StreamError, 0, _ZNSt3__117iostream_categoryEv_nid_postfix()};
+    auto* object = static_cast<LibcException::LibcxxSystemErrorObject*>(
+        __cxa_allocate_exception_nid_postfix(sizeof(LibcException::LibcxxSystemErrorObject)));
+    try {
+        _ZNSt3__18ios_base7failureC1EPKcRKNS_10error_codeE_nid_postfix(object, what, &code);
+    } catch (...) {
+        __cxa_free_exception_nid_postfix(object);
+        throw;
+    }
+    __cxa_throw_nid_postfix(object,
+        reinterpret_cast<std::type_info*>(const_cast<LibcException::TypeRecord*>(&_ZTINSt3__18ios_base7failureE_nid_postfix)),
+        reinterpret_cast<void (*)(void*)>(&_ZNSt3__18ios_base7failureD1Ev_nid_postfix));
+}
+
+void Clear(LibcxxIosBase* ios, std::uint32_t state) {
+    const bool buffered = Read(&ios->buffer) != nullptr;
+    Write(&ios->state, buffered ? state : state | BadBit);
+    if (((state | (buffered ? 0u : BadBit)) & Read(&ios->exceptions)) != 0) ThrowFailure("ios_base::clear");
+}
+
+void SetState(BasicIos* ios, std::uint32_t state) {
+    Clear(&ios->base, Read(&ios->base.state) | state);
+}
+
+void SetBadBitAndConsiderRethrow(BasicIos* ios) {
+    Write(&ios->base.state, Read(&ios->base.state) | BadBit);
+    if ((Read(&ios->base.exceptions) & BadBit) != 0) throw;
+}
+
+void* Flush(void* stream);
+
+bool Prefix(BasicIos* ios) {
+    if (Read(&ios->base.state) != 0) return false;
+    if (auto* const tie = Read(&ios->tie)) Flush(tie);
+    return true;
+}
+
+void Suffix(BasicIos* ios) {
+    auto* const buffer = BufferOf(ios);
+    if (buffer == nullptr || Read(&ios->base.state) != 0 || (Read(&ios->base.flags) & UnitBuffered) == 0 ||
+        __cxa_uncaught_exception_nid_postfix())
+        return;
+    try {
+        if (Virtual(buffer, &StreambufVtable::sync)(buffer) == Eof) SetState(ios, BadBit);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+    }
+}
+
+int PutCharacter(Streambuf* buffer, char value) {
+    auto* const current = Read(&buffer->putCurrent);
+    if (current == Read(&buffer->putEnd))
+        return Virtual(buffer, &StreambufVtable::overflow)(buffer, static_cast<unsigned char>(value));
+    Write(current, value);
+    Write(&buffer->putCurrent, current + 1);
+    return static_cast<unsigned char>(value);
+}
+
+void* Flush(void* stream) {
+    auto* const ios = IosOf(stream);
+    try {
+        if (BufferOf(ios) != nullptr) {
+            if (Prefix(ios)) {
+                auto* const buffer = BufferOf(ios);
+                if (Virtual(buffer, &StreambufVtable::sync)(buffer) == Eof) SetState(ios, BadBit);
+            }
+            Suffix(ios);
+        }
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return stream;
+}
+
+}
+
+extern "C" {
+
+void APS5_VABI _ZNSt3__18ios_base5clearEj_nid_postfix(void* self, std::uint32_t state) {
+    Clear(static_cast<LibcxxIosBase*>(self), state);
+}
+
+void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryC1ERS3__nid_postfix(void* self, void* stream) {
+    auto* const sentry = static_cast<Sentry*>(self);
+    Write(sentry, Sentry{false, stream});
+    if (Prefix(IosOf(stream))) Write(&sentry->ok, true);
+}
+
+void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE6sentryD1Ev_nid_postfix(void* self) {
+    Suffix(IosOf(Read(&static_cast<const Sentry*>(self)->stream)));
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE3putEc_nid_postfix(void* self, char value) {
+    auto* const ios = IosOf(self);
+    try {
+        if (Prefix(ios)) {
+            auto* const buffer = BufferOf(ios);
+            if (buffer == nullptr || PutCharacter(buffer, value) == Eof) SetState(ios, BadBit);
+        }
+        Suffix(ios);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return self;
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl_nid_postfix(void* self, const char* data, std::int64_t count) {
+    auto* const ios = IosOf(self);
+    try {
+        if (Prefix(ios) && count != 0) {
+            auto* const buffer = BufferOf(ios);
+            if (Virtual(buffer, &StreambufVtable::xsputn)(buffer, data, count) != count) SetState(ios, BadBit);
+        }
+        Suffix(ios);
+    } catch (const InaccessibleObject&) {
+        throw;
+    } catch (...) {
+        SetBadBitAndConsiderRethrow(ios);
+    }
+    return self;
+}
+
+void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5flushEv_nid_postfix(void* self) {
+    return Flush(self);
+}
+
+void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(IosOf(self));
+}
+
+void APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEED2Ev_nid_postfix(void*, const void* const*) {}
+
+}
