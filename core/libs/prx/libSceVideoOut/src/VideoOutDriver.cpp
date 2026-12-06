@@ -18,6 +18,7 @@
 
 #include "SDL.h"
 #include "SDL_vulkan.h"
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/HostThread.hpp"
 #include "prx/libSceVideoOut/include/MainThread.hpp"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
@@ -271,7 +272,7 @@ public:
 
     std::shared_ptr<AgcDriver::IFlipRequest> Reserve(const AgcDriver::FlipInfo& info, bool limited) {
         // All flip modes are presented at the next vsync.
-        require(info.mode >= VIDEO_OUT_FLIP_MODE_VSYNC && info.mode <= 6, "unsupported flip mode");
+        require(ValidVideoOutFlipMode(info.mode), "unsupported flip mode");
         require(info.index >= VIDEO_OUT_BUFFER_INDEX_BLACK && info.index < VIDEO_OUT_BUFFER_NUM_MAX, "invalid flip index");
         auto request = std::make_shared<FlipRequest>();
         request->cfg = cfg;
@@ -280,12 +281,14 @@ public:
         request->outputHandle = info.handle;
         request->flipMode = static_cast<int>(info.mode);
         request->flipArg = info.argument;
+        std::vector<std::shared_ptr<FlipRequest>> held;
         std::lock_guard queueLock(queue->mutex);
         if (queue->failure) std::rethrow_exception(queue->failure);
         if (queue->stopping || cfg->shutdownToken.stop_requested()) throw ProcessShutdown{};
         if (limited && queue->reservations.load() >= VIDEO_OUT_FLIP_QUEUE_CAPACITY) return {};
         std::lock_guard lock(cfg->mutex);
         checkConfig(*cfg);
+        require(cfg->FlipModeMatchesLink(static_cast<int>(info.mode)), "flip mode does not match the port's flip master");
         request->generation = cfg->generation;
         request->flipRate = cfg->flipRate;
         if (info.index >= 0) {
@@ -300,6 +303,42 @@ public:
             request->groupCaptured = true;
         }
         request->reserved = true;
+        request->id = ++queue->nextFlipId;
+        if (cfg->flipMaster) {
+            request->master = cfg->flipMaster;
+            for (auto it = queue->uncapturedSlaveFlips.begin(); it != queue->uncapturedSlaveFlips.end();) {
+                auto earlier = it->lock();
+                if (earlier && earlier->cfg != cfg) {
+                    held.push_back(std::move(earlier));
+                    ++it;
+                    continue;
+                }
+                if (earlier) {
+                    earlier->replaced = true;
+                    earlier->ReleaseLocked();
+                    queue->parkedSlaveFlips.remove(earlier);
+                    held.push_back(std::move(earlier));
+                }
+                it = queue->uncapturedSlaveFlips.erase(it);
+            }
+            queue->uncapturedSlaveFlips.push_back(request);
+        }
+        if (cfg->flipSlaves != 0) {
+            for (auto it = queue->uncapturedSlaveFlips.begin(); it != queue->uncapturedSlaveFlips.end();) {
+                auto slave = it->lock();
+                if (slave && slave->master != cfg) {
+                    held.push_back(std::move(slave));
+                    ++it;
+                    continue;
+                }
+                if (slave) {
+                    slave->captor = request;
+                    slave->captured = true;
+                    held.push_back(std::move(slave));
+                }
+                it = queue->uncapturedSlaveFlips.erase(it);
+            }
+        }
         return request;
     }
 
@@ -365,6 +404,7 @@ void FlipRequest::GpuReady(const std::shared_ptr<AgcDriver::FrameTiming>& frameT
             ReleaseLocked();
             return;
         }
+        if (replaced) return;
         require(reserved && !ready && !terminal && cfg->generation == generation, "invalid flip readiness transition");
         resolveFlipBuffer(*this, *cfg);
         readiness.Mark("locks_validate");
@@ -523,6 +563,10 @@ int VideoOutDriver::Open(int busType) {
 bool VideoOutDriver::Close(int handle) {
     std::lock_guard lock(mutex);
     if (LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
+    if (handle > 0 && handle < VIDEO_OUT_NUM_MAX && contexts[handle] != nullptr) {
+        std::lock_guard cfgLock(contexts[handle]->mutex);
+        if (contexts[handle]->flipSlaves != 0) NotImplemented_nid_no_patch("sceVideoOutClose");
+    }
     return close(handle);
 }
 
@@ -531,26 +575,46 @@ bool VideoOutDriver::close(int handle) {
     AgcDriverUnregisterVideoOutput_nid_postfix(static_cast<uint32_t>(handle), outputs[handle]);
     outputs[handle].reset();
     auto cfg = contexts[handle];
-    std::lock_guard cfgLock(cfg->mutex);
-    cfg->opened = false;
-    cfg->closing = true;
-    const auto removeEvents = [](const auto& events, int kind) {
-        for (const auto& event : events) {
-            const auto result = EqueueDeleteEvent_nid_postfix(event.eq, static_cast<uintptr_t>(kind), EVFILT_VIDEO_OUT);
-            require(result == EQUEUE_OK || result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT, "event removal during close failed");
+    std::list<std::shared_ptr<FlipRequest>> dropped;
+    std::shared_ptr<VideoOutConfig> master;
+    {
+        std::lock_guard cfgLock(cfg->mutex);
+        cfg->opened = false;
+        cfg->closing = true;
+        master = std::move(cfg->flipMaster);
+        const auto removeEvents = [](const auto& events, int kind) {
+            for (const auto& event : events) {
+                const auto result = EqueueDeleteEvent_nid_postfix(event.eq, static_cast<uintptr_t>(kind), EVFILT_VIDEO_OUT);
+                require(result == EQUEUE_OK || result == SCE_KERNEL_ERROR_EBADF || result == SCE_KERNEL_ERROR_ENOENT, "event removal during close failed");
+            }
+        };
+        removeEvents(cfg->flipEvents, VIDEO_OUT_EVENT_FLIP);
+        removeEvents(cfg->vblankEvents, VIDEO_OUT_EVENT_VBLANK);
+        removeEvents(cfg->preVblankEvents, VIDEO_OUT_EVENT_PRE_VBLANK_START);
+        removeEvents(cfg->outputModeEvents, VIDEO_OUT_EVENT_SET_MODE);
+        removeEvents(cfg->vrrStatusEvents, VIDEO_OUT_EVENT_VRR_STATUS);
+        cfg->flipEvents.clear();
+        cfg->vblankEvents.clear();
+        cfg->preVblankEvents.clear();
+        cfg->outputModeEvents.clear();
+        cfg->vrrStatusEvents.clear();
+        cfg->vblankCond.notify_all();
+    }
+    {
+        std::lock_guard queueLock(flipQueue->mutex);
+        for (auto it = flipQueue->parkedSlaveFlips.begin(); it != flipQueue->parkedSlaveFlips.end();) {
+            if ((*it)->cfg == cfg) dropped.splice(dropped.end(), flipQueue->parkedSlaveFlips, it++);
+            else ++it;
         }
-    };
-    removeEvents(cfg->flipEvents, VIDEO_OUT_EVENT_FLIP);
-    removeEvents(cfg->vblankEvents, VIDEO_OUT_EVENT_VBLANK);
-    removeEvents(cfg->preVblankEvents, VIDEO_OUT_EVENT_PRE_VBLANK_START);
-    removeEvents(cfg->outputModeEvents, VIDEO_OUT_EVENT_SET_MODE);
-    removeEvents(cfg->vrrStatusEvents, VIDEO_OUT_EVENT_VRR_STATUS);
-    cfg->flipEvents.clear();
-    cfg->vblankEvents.clear();
-    cfg->preVblankEvents.clear();
-    cfg->outputModeEvents.clear();
-    cfg->vrrStatusEvents.clear();
-    cfg->vblankCond.notify_all();
+        flipQueue->uncapturedSlaveFlips.remove_if([&](const std::weak_ptr<FlipRequest>& weak) {
+            const auto request = weak.lock();
+            return request == nullptr || request->cfg == cfg;
+        });
+    }
+    if (master) {
+        std::lock_guard masterLock(master->mutex);
+        --master->flipSlaves;
+    }
     flipQueue->changed.NotifyAll();
     return true;
 }
@@ -613,12 +677,13 @@ int VideoOutDriver::SubmitFlip(int handle, int index, int flipMode, int64_t flip
 int VideoOutDriver::SubmitEopFlip(int handle, int index, int flipMode, int64_t flipArg, std::uint32_t* token) {
     std::lock_guard lock(mutex);
     if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX || !outputs[handle]) return VIDEO_OUT_ERROR_INVALID_HANDLE;
-    if (flipMode < VIDEO_OUT_FLIP_MODE_VSYNC || flipMode > 6) return VIDEO_OUT_ERROR_INVALID_VALUE;
+    if (!ValidVideoOutFlipMode(flipMode)) return VIDEO_OUT_ERROR_INVALID_VALUE;
     if (index < VIDEO_OUT_BUFFER_INDEX_BLACK || index >= VIDEO_OUT_BUFFER_NUM_MAX) return VIDEO_OUT_ERROR_INVALID_INDEX;
     const auto cfg = contexts[handle];
     {
         std::lock_guard cfgLock(cfg->mutex);
         checkConfig(*cfg);
+        if (!cfg->FlipModeMatchesLink(flipMode)) return VIDEO_OUT_ERROR_INVALID_FLIP_MODE;
         if (index >= 0 && !cfg->buffers[index].Occupied()) return VIDEO_OUT_ERROR_INVALID_INDEX;
     }
     const AgcDriver::FlipInfo info{static_cast<std::uint32_t>(handle), index, static_cast<std::uint32_t>(flipMode), flipArg};
@@ -813,12 +878,24 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
     }
     require(!req.terminal && req.cfg->generation == req.generation, "flip cancelled during presentation");
     require(req.gpuComplete, "flip submitted before GPU completion");
+    finishFlipLocked(req);
+    const auto sequence = req.cfg->flipStatus.count;
+    const auto processTimeUs = req.cfg->flipStatus.processTime;
+    timing.Mark("notify_game");
+    const bool mainOutput = req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN;
+    lock.unlock();
+    if (mainOutput) {
+        if (auto* telemetry = VideoOutTelemetry::Instance()) {
+            telemetry->EmitCompletedFlip(req.generation, sequence, processTimeUs);
+        }
+    }
+}
+
+void VideoOutDriver::finishFlipLocked(FlipRequest& req) {
     require(req.cfg->flipStatus.count != std::numeric_limits<uint64_t>::max(), "flip counter overflow");
     triggerEvents(*req.cfg, VIDEO_OUT_EVENT_FLIP, reinterpret_cast<void*>(req.flipArg));
     ++req.cfg->flipStatus.count;
-    const auto sequence = req.cfg->flipStatus.count;
-    const auto processTimeUs = sceKernelGetProcessTime();
-    req.cfg->flipStatus.processTime = processTimeUs;
+    req.cfg->flipStatus.processTime = sceKernelGetProcessTime();
     req.cfg->flipStatus.processTimeCounter = sceKernelGetProcessTimeCounter();
     req.cfg->flipStatus.flipArg = req.flipArg;
     const auto previous = req.cfg->flipStatus.currentBuffer;
@@ -836,16 +913,108 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         req.cfg->bufferReuse[req.index].Complete(req.reuseTicket);
     }
     req.terminal = true;
+    req.flipped = true;
     req.cfg->vblankCond.notify_all();
     KernelWakeSleepers_nid_no_patch();
-    timing.Mark("notify_game");
-    const bool mainOutput = req.cfg->busType == VIDEO_OUT_BUS_TYPE_MAIN;
-    lock.unlock();
-    if (mainOutput) {
-        if (auto* telemetry = VideoOutTelemetry::Instance()) {
-            telemetry->EmitCompletedFlip(req.generation, sequence, processTimeUs);
+}
+
+void VideoOutDriver::completeSlaveFlip(FlipRequest& req, bool shown) {
+    std::lock_guard lock(req.cfg->mutex);
+    req.cfg->CheckAlive();
+    if (!shown || req.cfg->Closed() || req.terminal) {
+        req.ReleaseLocked();
+        return;
+    }
+    require(req.ready && req.generation == req.cfg->generation, "stale or incomplete slave flip request");
+    finishFlipLocked(req);
+}
+
+void VideoOutDriver::parkSlaveFlip(std::shared_ptr<FlipRequest> req) {
+    std::shared_ptr<FlipRequest> captor;
+    bool shown = false;
+    {
+        std::lock_guard queueLock(flipQueue->mutex);
+        if (req->replaced) return;
+        bool closed = false;
+        {
+            std::lock_guard lock(req->cfg->mutex);
+            closed = req->cfg->Closed();
+            if (closed) req->ReleaseLocked();
+        }
+        if (closed) {
+            flipQueue->changed.NotifyAll();
+            return;
+        }
+        captor = req->captor;
+        if (!req->captured || !captor->settled) {
+            flipQueue->parkedSlaveFlips.push_back(std::move(req));
+            return;
+        }
+        shown = captor->shown;
+    }
+    completeSlaveFlip(*req, shown);
+    flipQueue->changed.NotifyAll();
+}
+
+void VideoOutDriver::settleCapturedFlips(FlipRequest& captor) {
+    bool shown = false;
+    {
+        std::lock_guard lock(captor.cfg->mutex);
+        shown = captor.flipped;
+    }
+    std::list<std::shared_ptr<FlipRequest>> captured;
+    {
+        std::lock_guard queueLock(flipQueue->mutex);
+        captor.settled = true;
+        captor.shown = shown;
+        for (auto it = flipQueue->parkedSlaveFlips.begin(); it != flipQueue->parkedSlaveFlips.end();) {
+            if ((*it)->captured && (*it)->captor.get() == &captor) captured.splice(captured.end(), flipQueue->parkedSlaveFlips, it++);
+            else ++it;
         }
     }
+    for (const auto& req : captured) completeSlaveFlip(*req, shown);
+    if (!captured.empty()) flipQueue->changed.NotifyAll();
+}
+
+int VideoOutDriver::SetFlipMaster(int handle, int masterHandle) {
+    std::lock_guard lock(mutex);
+    if (LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
+    const auto port = [&](int value) -> std::shared_ptr<VideoOutConfig> {
+        if (value <= 0 || value >= VIDEO_OUT_NUM_MAX) return nullptr;
+        return contexts[value];
+    };
+    const auto slave = port(handle);
+    const auto master = port(masterHandle);
+    if (slave == nullptr || master == nullptr || slave == master) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    std::scoped_lock cfgLock(slave->mutex, master->mutex);
+    slave->CheckAlive();
+    master->CheckAlive();
+    if (slave->Closed() || master->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (slave->flipMaster != nullptr || slave->flipSlaves != 0 || master->flipMaster != nullptr) return VIDEO_OUT_ERROR_UNSUPPORTED_OPERATION;
+    if (slave->flipStatus.flipPendingNum != 0 || master->flipStatus.flipPendingNum != 0) return VIDEO_OUT_ERROR_RESOURCE_BUSY;
+    slave->flipMaster = master;
+    ++master->flipSlaves;
+    return 0;
+}
+
+int VideoOutDriver::ClearFlipMaster(int handle) {
+    std::lock_guard lock(mutex);
+    if (LibcShutdownToken_nid_postfix().stop_requested()) throw ProcessShutdown{};
+    if (handle <= 0 || handle >= VIDEO_OUT_NUM_MAX || contexts[handle] == nullptr) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    const auto slave = contexts[handle];
+    const auto master = slave->flipMaster;
+    if (master == nullptr) {
+        std::lock_guard cfgLock(slave->mutex);
+        slave->CheckAlive();
+        return slave->Closed() ? VIDEO_OUT_ERROR_INVALID_HANDLE : VIDEO_OUT_ERROR_UNSUPPORTED_OPERATION;
+    }
+    std::scoped_lock cfgLock(slave->mutex, master->mutex);
+    slave->CheckAlive();
+    if (slave->Closed()) return VIDEO_OUT_ERROR_INVALID_HANDLE;
+    if (slave->flipStatus.flipPendingNum != 0) NotImplemented_nid_no_patch("sceVideoOutClearFlipMaster");
+    slave->flipMaster.reset();
+    --master->flipSlaves;
+    return 0;
 }
 
 std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::overlayPlane() {
@@ -920,6 +1089,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                     flipQueue->requests.pop_front();
                 }
             }
+            if (current && current->master) parkSlaveFlip(std::move(current));
 
             const bool quit = OnMainThread([&] {
                 SDL_Event event;
@@ -961,6 +1131,7 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
                 const bool dialogShown = !keyboardShown && ModalDialogReadView_nid_postfix(dialogView);
                 AgcDriverSetSystemDialog_nid_postfix(dialogShown ? &dialogView : nullptr);
                 processFlip(*current);
+                settleCapturedFlips(*current);
                 int windowWidth = 0;
                 int windowHeight = 0;
                 if (window.Handle() != nullptr) OnMainThread([&] { SDL_GetWindowSize(window.Handle(), &windowWidth, &windowHeight); });
@@ -1007,9 +1178,11 @@ void VideoOutDriver::presentLoop(std::stop_token token, std::promise<void>& star
     current.reset();
     {
         std::list<std::shared_ptr<FlipRequest>> cancelled;
+        std::list<std::shared_ptr<FlipRequest>> parked;
         {
             std::lock_guard lock(flipQueue->mutex);
             cancelled.swap(flipQueue->requests);
+            parked.swap(flipQueue->parkedSlaveFlips);
         }
     }
     try {
