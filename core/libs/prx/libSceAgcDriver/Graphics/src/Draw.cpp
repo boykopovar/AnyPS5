@@ -1829,8 +1829,11 @@ std::shared_ptr<const std::vector<std::uint32_t>> meshGroupTableFor(const Pm4::D
         std::uint32_t count, size, vertexLimit, primitiveLimit;
         std::shared_ptr<const std::vector<std::uint32_t>> table;
     };
+    constexpr std::size_t tableBudgetBytes = std::size_t{256} << 20u;
     static std::mutex snapshotMutex;
     static auto& snapshotTables = *new std::unordered_map<const Buffer*, SnapshotTable>();
+    static std::size_t snapshotTableBytes = 0;
+    const auto tableBytes = [](const std::shared_ptr<const std::vector<std::uint32_t>>& table) { return table->size() * sizeof(std::uint32_t); };
     const auto sameSnapshot = [&](const SnapshotTable& entry) {
         return entry.snapshot.lock() == snapshot && entry.count == draw.indexCount && entry.size == draw.indexSize && entry.vertexLimit == mesh.reuseVertexLimit && entry.primitiveLimit == mesh.reusePrimitiveLimit;
     };
@@ -1841,8 +1844,25 @@ std::shared_ptr<const std::vector<std::uint32_t>> meshGroupTableFor(const Pm4::D
     const auto rememberSnapshot = [&](const std::shared_ptr<const std::vector<std::uint32_t>>& table) {
         if (snapshot == nullptr) return;
         std::lock_guard lock(snapshotMutex);
-        if (snapshotTables.size() >= 8192u) std::erase_if(snapshotTables, [](const auto& entry) { return entry.second.snapshot.expired(); });
-        snapshotTables[snapshot.get()] = SnapshotTable{snapshot, draw.indexCount, draw.indexSize, mesh.reuseVertexLimit, mesh.reusePrimitiveLimit, table};
+        const auto bytes = tableBytes(table);
+        if (bytes > tableBudgetBytes) return;
+        if (const auto found = snapshotTables.find(snapshot.get()); found != snapshotTables.end()) {
+            snapshotTableBytes -= tableBytes(found->second.table);
+            snapshotTables.erase(found);
+        }
+        if (snapshotTables.size() >= 8192u || snapshotTableBytes + bytes > tableBudgetBytes) {
+            std::erase_if(snapshotTables, [&](const auto& entry) {
+                if (!entry.second.snapshot.expired()) return false;
+                snapshotTableBytes -= tableBytes(entry.second.table);
+                return true;
+            });
+        }
+        if (snapshotTables.size() >= 8192u || snapshotTableBytes + bytes > tableBudgetBytes) {
+            snapshotTables.clear();
+            snapshotTableBytes = 0;
+        }
+        snapshotTables.emplace(snapshot.get(), SnapshotTable{snapshot, draw.indexCount, draw.indexSize, mesh.reuseVertexLimit, mesh.reusePrimitiveLimit, table});
+        snapshotTableBytes += bytes;
     };
     std::vector<std::uint32_t> indices(draw.indexCount);
     if (draw.indexed) {
@@ -1886,6 +1906,7 @@ std::shared_ptr<const std::vector<std::uint32_t>> meshGroupTableFor(const Pm4::D
         std::shared_ptr<const std::vector<std::uint32_t>> table;
     };
     static std::unordered_map<TableKey, CachedTable, TableKeyHash> cache;
+    static std::size_t cacheBytes = 0;
     {
         std::lock_guard lock(cacheMutex);
         if (const auto found = cache.find(key); found != cache.end() && found->second.indices == indices) {
@@ -1898,8 +1919,19 @@ std::shared_ptr<const std::vector<std::uint32_t>> meshGroupTableFor(const Pm4::D
     std::shared_ptr<const std::vector<std::uint32_t>> table = std::make_shared<const std::vector<std::uint32_t>>(PackMeshGroupTable(grouped));
     {
         std::lock_guard lock(cacheMutex);
-        if (cache.size() >= 8192u) cache.clear();
-        cache.insert_or_assign(key, CachedTable{indices, table});
+        const auto bytes = indices.size() * sizeof(std::uint32_t) + tableBytes(table);
+        if (bytes <= tableBudgetBytes) {
+            if (const auto found = cache.find(key); found != cache.end()) {
+                cacheBytes -= found->second.indices.size() * sizeof(std::uint32_t) + tableBytes(found->second.table);
+                cache.erase(found);
+            }
+            if (cache.size() >= 8192u || cacheBytes + bytes > tableBudgetBytes) {
+                cache.clear();
+                cacheBytes = 0;
+            }
+            cache.emplace(key, CachedTable{indices, table});
+            cacheBytes += bytes;
+        }
     }
     rememberSnapshot(table);
     return table;

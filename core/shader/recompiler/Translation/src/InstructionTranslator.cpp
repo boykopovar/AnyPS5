@@ -366,8 +366,9 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         };
         IrValue& always = entryIr.ConstantBool(true);
         IrValue& groupBase = reuse ? entryIr.IAdd(entryIr.IMul(group, u32(MeshGroupDwords)), u32(MeshGroupHeaderDwords)) : u32(0u);
-        IrValue& groupCounts = reuse ? groupWord(entryIr.IAdd(groupBase, u32(2u)), always) : u32(0u);
-        IrValue& firstPrimitive = reuse ? groupWord(groupBase, always) : entryIr.IMul(group, u32(mesh.primitivesPerGroup));
+        IrValue& listed = reuse ? entryIr.ULessThan(group, groupWord(u32(0u), always)) : always;
+        IrValue& groupCounts = reuse ? groupWord(entryIr.IAdd(groupBase, u32(2u)), listed) : u32(0u);
+        IrValue& firstPrimitive = reuse ? groupWord(groupBase, listed) : entryIr.IMul(group, u32(mesh.primitivesPerGroup));
         IrValue& step = u32(stepCount);
         IrValue& firstVertex = entryIr.IMul(firstPrimitive, step);
         IrValue& indirect = entryIr.INotEqual(entryIr.BitwiseOr(draw(MeshArgumentAddressDword), draw(MeshArgumentAddressDword + 1u)), u32(0u));
