@@ -57,6 +57,10 @@ void APS5_VABI cairo_pattern_set_matrix(CairoPattern* pattern, const CairoMatrix
     aps5_cairo_pattern_set_matrix(Backend(pattern), &backend);
 }
 
+CairoPattern* APS5_VABI cairo_pattern_reference(CairoPattern* pattern) {
+    return Guest(aps5_cairo_pattern_reference(Backend(pattern)));
+}
+
 void APS5_VABI cairo_pattern_destroy(CairoPattern* pattern) {
     aps5_cairo_pattern_destroy(Backend(pattern));
 }
