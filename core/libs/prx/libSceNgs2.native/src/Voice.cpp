@@ -143,13 +143,28 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
     switch (eventId) {
         case SCE_NGS2_VOICE_EVENT_PLAY:
             if (IsSampler() && (state == Ngs2PlayState::Playing || state == Ngs2PlayState::Paused) &&
-                std::any_of(filters.begin(), filters.end(), [](const Ngs2Filter& filter) { return filter.enabled; })) {
+                (rack->rackId == SCE_NGS2_RACK_ID_SAMPLER ||
+                 std::any_of(filters.begin(), filters.end(), [](const Ngs2Filter& filter) { return filter.enabled; }))) {
                 state = Ngs2PlayState::Stopped;
                 stateFlags = SCE_NGS2_VOICE_STATE_FLAG_INUSE;
             }
             if (state == Ngs2PlayState::Empty || state == Ngs2PlayState::Stopped) {
                 Ngs2ClearCustomReverb(*this);
                 Ngs2ResetCustomFilterHistory(*this);
+                for (auto& delay : customDelay) {
+                    for (auto& ring : delay.ring) std::fill(ring.begin(), ring.end(), 0.0f);
+                    delay.writePos = 0;
+                }
+                for (auto& conv : customConvolution) {
+                    for (auto& partitions : conv.fdlReal) {
+                        for (auto& partition : partitions) std::fill(partition.begin(), partition.end(), 0.0f);
+                    }
+                    for (auto& partitions : conv.fdlImag) {
+                        for (auto& partition : partitions) std::fill(partition.begin(), partition.end(), 0.0f);
+                    }
+                    for (auto& overlap : conv.overlap) std::fill(overlap.begin(), overlap.end(), 0.0f);
+                    conv.fdlCursor = 0;
+                }
                 if (IsSampler()) {
                     Ngs2ReplaySampler(*this);
                     Ngs2ResetFilterHistory(*this);
@@ -446,6 +461,8 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
     }
     const bool accepts = (param.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_CONTINUE) != 0;
     const bool allowsSilence = (param.flags & SCE_NGS2_WAVEFORM_BLOCKS_FLAG_SILENCE) != 0;
+    const bool streamablePcm = shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L ||
+                               (!PS4_LIBRARY && shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_F32L);
     for (std::uint32_t i = 0; i < param.num_blocks; i++) {
         const auto& block = param.blocks[i];
         if (block.num_samples == 0 && block.data_size == 0) continue;
@@ -456,7 +473,7 @@ static void CheckBlocks(const Ngs2SamplerShape& shape, const Ngs2SamplerVoiceWav
         const std::uint64_t bytes = atrac9 ? Ngs2Atrac9BlockBytes(shape.frame, block)
                                   : vag ? Ngs2VagBlockBytes(shape.channels, block)
                                   : (static_cast<std::uint64_t>(block.num_skip_samples) + block.num_samples) * frameBytes;
-        const bool streaming = block.num_samples != 0 && bytes > block.data_size && shape.waveformType == SCE_NGS2_WAVEFORM_TYPE_PCM_I16L &&
+        const bool streaming = block.num_samples != 0 && bytes > block.data_size && streamablePcm &&
                                block.num_skip_samples == 0 && block.num_repeats == 0 && block.data_size >= frameBytes && block.data_size % frameBytes == 0;
         const bool compressedStream = atrac9 && accepts && block.num_repeats == 0;
         const bool loopsPastData = bytes > block.data_size && !compressed && block.num_repeats == UINT32_MAX && block.num_skip_samples == 0 &&
@@ -655,6 +672,10 @@ static Ngs2SamplerVoiceFilterParam SamplerFilterParam(const Ngs2VoiceParamHeader
 }
 
 static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceParamHeader& param) {
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_DELAY) {
+        Ngs2CheckDelayControl(voice, param);
+        return CopyParam(param);
+    }
     if (param.id == SCE_NGS2_VOICE_PARAM_EVENT) {
         const auto event = ParamAs<Ngs2VoiceEventParam>(param).event_id;
         ValidateDeferredEvent(voice, event);
@@ -697,6 +718,9 @@ static Ngs2PendingControl CaptureParamControl(Ngs2Voice& voice, const Ngs2VoiceP
         const auto index = param.id & 0x1fu;
         if (index >= voice.customPitchShift.size() || voice.rack->customModuleIds[index] != SCE_NGS2_CUSTOM_MODULE_ID_PITCH_SHIFT) APS5_INVALID_ARG_EX;
         return ParamAs<Ngs2CustomVoicePitchShiftParam>(param);
+    }
+    if ((param.id & ~0xffu) == SCE_NGS2_CUSTOM_VOICE_PARAM_CONVOLUTION) {
+        return Ngs2CaptureConvolutionControl(voice, param);
     }
     if (voice.rack->rackId == SCE_NGS2_RACK_ID_SUBMIXER && param.id == SCE_NGS2_SUBMIXER_VOICE_PARAM_USER_FX)
         return ParamAs<Ngs2SubmixerVoiceUserFxParam>(param);
@@ -863,6 +887,9 @@ void Ngs2Voice::ApplyPendingControls() {
                         port.detachedDest = 0;
                         port.destInput = patch.dest_input_id;
                     } else ApplyParam(*this, param);
+                } else if constexpr (std::is_same_v<TValue, Ngs2ConvolutionControl>) {
+                    applyEvents();
+                    Ngs2ApplyConvolutionControl(*this, std::move(value));
                 } else Ngs2ApplyCustomParam(*this, value.header);
             }, control);
             ++applied;
@@ -1335,6 +1362,10 @@ int APS5_VABI sceNgs2VoiceRunCommands(uintptr_t voice_handle, const Ngs2VoiceCom
     return SCE_NGS2_OK;
 }
 
+static std::uint32_t QueriedStateFlags(const Ngs2Voice& voice) {
+    return voice.pendingPlay ? SCE_NGS2_VOICE_STATE_FLAG_INUSE : voice.stateFlags;
+}
+
 int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state, size_t state_size) {
     if (PS4_LIBRARY && state_size < sizeof(state->state_flags)) return SCE_NGS2_ERROR_PS4_INVALID_STATE_SIZE;
     const Ngs2Lock lock;
@@ -1376,14 +1407,14 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
         case SCE_NGS2_RACK_ID_REVERB: {
             if (state_size != sizeof(Ngs2VoiceState)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
             Ngs2VoiceState reverb{};
-            reverb.state_flags = voice.stateFlags;
+            reverb.state_flags = QueriedStateFlags(voice);
             if (!WriteGuest(state, reverb)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
         case SCE_NGS2_RACK_ID_SUBMIXER: {
             if (state_size != sizeof(Ngs2SubmixerVoiceState)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
             Ngs2SubmixerVoiceState submixer{};
-            submixer.voice_state.state_flags = voice.stateFlags;
+            submixer.voice_state.state_flags = QueriedStateFlags(voice);
             submixer.peak_height = voice.peakHeight;
             if (!WriteGuestBytes(state, &submixer, sizeof(submixer))) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
@@ -1408,7 +1439,7 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
             if (state_size != sizeof(Ngs2VoiceState) && !(meter && state_size >= SCE_NGS2_CUSTOM_PEAK_METER_VOICE_STATE_SIZE)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
             if (state_size > sizeof(Ngs2VoiceState) && voice.peakMeterMode != 0) throw std::runtime_error("NGS2: the peak meter module state of mode " + std::to_string(voice.peakMeterMode) + " is not implemented");
             Ngs2VoiceState common{};
-            common.state_flags = voice.stateFlags;
+            common.state_flags = QueriedStateFlags(voice);
             if (!WriteGuest(state, common)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             static constexpr std::array<std::uint8_t, 4096> zeros{};
             auto* tail = reinterpret_cast<std::uint8_t*>(state) + sizeof(common);
@@ -1491,7 +1522,7 @@ int APS5_VABI sceNgs2VoiceGetStateFlags(uintptr_t voice_handle, uint32_t* state_
         return SCE_NGS2_ERROR_PS4_INVALID_VOICE_HANDLE;
     }
     if (found == nullptr) return SCE_NGS2_ERROR_INVALID_VOICE_HANDLE;
-    const std::uint32_t flags = found->pendingPlay ? SCE_NGS2_VOICE_STATE_FLAG_INUSE : found->stateFlags;
+    const std::uint32_t flags = QueriedStateFlags(*found);
     if (!WriteGuest(state_flags, flags)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     return SCE_NGS2_OK;
 }
