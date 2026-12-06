@@ -6,6 +6,7 @@ add_library(libSceAudioOut SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Low.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2PadMix.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Port.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2PcmTrace.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2SpeakerArray.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2User.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/AudioOut2Mastering.cpp
@@ -18,7 +19,7 @@ target_include_directories(libSceAudioOut PRIVATE
         ${LIBS_INCLUDE_DIR}
         ${ANYPS5_SDL2_INCLUDE_DIR}
 )
-target_link_libraries(libSceAudioOut PRIVATE libc libkernel libScePad SDL2-static)
+target_link_libraries(libSceAudioOut PRIVATE libc libkernel libScePad SDL2-static ${CMAKE_DL_LIBS})
 configure_windows_unwind(libSceAudioOut)
 
 if(BUILD_TESTING)
@@ -325,8 +326,12 @@ if(BUILD_TESTING)
     target_link_libraries(audio_out2_port_buffers_tests PRIVATE libSceAudioOut libc)
     configure_windows_unwind(audio_out2_port_buffers_tests)
     add_test(NAME audio_out2_port_buffers COMMAND audio_out2_port_buffers_tests)
+    foreach(mode IN ITEMS trace error limit)
+        add_test(NAME audio_out2_pcm_${mode} COMMAND audio_out2_port_buffers_tests --pcm-${mode})
+        set_tests_properties(audio_out2_pcm_${mode} PROPERTIES TIMEOUT 20)
+    endforeach()
     if(WIN32)
-        set_tests_properties(audio_out2_port_buffers PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(audio_out2_port_buffers audio_out2_pcm_trace audio_out2_pcm_error audio_out2_pcm_limit PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
     add_test_executable(audio_out2_mastering_state_tests tests/GuestAudioOut2MasteringState.cpp)

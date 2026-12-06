@@ -20,6 +20,12 @@
 #include <string>
 #include <thread>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Require(bool value) { if (!value) std::abort(); }
 
@@ -413,11 +419,118 @@ void TestSetAttributesRejectsUnreadablePointers() {
     Require(sceAudioOut2ContextDestroy(context) == 0);
 }
 
+void TestPortRejectsPcmCrossingUnreadablePage() {
+    constexpr int invalidArgument = static_cast<int>(0x80260502);
+#ifdef _WIN32
+    SYSTEM_INFO system{};
+    GetSystemInfo(&system);
+    const std::size_t page = system.dwPageSize;
+    auto* memory = static_cast<std::byte*>(VirtualAlloc(nullptr, page * 2, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(memory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    const auto page = static_cast<std::size_t>(pageSize);
+    void* mapping = mmap(nullptr, page * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapping != MAP_FAILED);
+    auto* memory = static_cast<std::byte*>(mapping);
+    Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    const std::vector<float> samples(grain * channels, 0.25f);
+    const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+        SetData(port, samples.data());
+        const void* crossing = memory + page - sizeof(float);
+        const AudioOut2Attribute attribute{attributeData, 0, &crossing, sizeof(crossing)};
+        errno = 71;
+        Require(sceAudioOut2PortSetAttributes(port, &attribute, 1) == invalidArgument && errno == 71);
+        Require(sceAudioOut2ContextAdvance(context) == 0);
+        Require(sceAudioOut2ContextPush(context, 1) == 0);
+    }, true);
+    RequirePlayed(played, {&samples});
+#ifdef _WIN32
+    Require(VirtualFree(memory, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(memory, page * 2) == 0);
+#endif
 }
 
-int main() {
+void TestContextRejectsAnOversizedGrain() {
+    constexpr int invalidArgument = static_cast<int>(0x80260502);
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0);
+    params.num_grains = std::numeric_limits<std::uint32_t>::max();
+    AudioOut2ContextHandle context = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == invalidArgument && context == 0);
+}
+
+void TestPcmTraceFile(const std::string& mode) {
+    constexpr std::uintmax_t limit = 1u << 20;
+    const auto root = std::filesystem::temp_directory_path() / ("anyps5_audio_out2_pcm-" + std::to_string(std::random_device{}()));
+    Require(std::filesystem::create_directory(root));
+    const auto path = mode == "--pcm-error" ? root / "missing" / "trace.txt" : root / "trace.txt";
+    if (mode == "--pcm-limit") {
+        std::ofstream file(path, std::ios::binary);
+        Require(static_cast<bool>(file));
+        file.close();
+        std::filesystem::resize_file(path, limit - 1);
+    }
+    SetEnvironment("APS5_TRACE_AUDIOOUT2_PCM_FILE", path.string());
+    const bool trace = mode == "--pcm-trace";
+    const std::vector<float> f32(grain * channels, 0.25f);
+    const std::vector<std::int16_t> s16(grain * channels, 8192);
+    const auto played = Play([&](AudioOut2ContextHandle context, AudioOut2PortHandle port) {
+        SetData(port, f32.data());
+        AudioOut2PortHandle signedPort = 0;
+        if (trace) {
+            AudioOut2PortParam params{};
+            params.port_type = portTypeMain;
+            params.data_format = formatStereoFloat | 1;
+            params.sampling_freq = frequency;
+            Require(sceAudioOut2PortCreate(context, &params, &signedPort) == 0);
+            SetData(signedPort, s16.data());
+        }
+        Require(sceAudioOut2ContextAdvance(context) == 0);
+        Require(sceAudioOut2ContextPush(context, 1) == 0);
+        if (trace) Require(sceAudioOut2PortDestroy(signedPort) == 0);
+    }, true);
+    const std::vector<float> expected(grain * channels, trace ? 0.5f : 0.25f);
+    RequirePlayed(played, {&expected});
+    if (trace) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        bool complete = false;
+        do {
+            std::ifstream file(path, std::ios::binary);
+            const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+            complete = text.find("stage=set") != std::string::npos && text.find("stage=mix") != std::string::npos &&
+                       text.find("channels=2 format=f32 frames=256 peak=0.25 rms=0.25 nonfinite=0") != std::string::npos &&
+                       text.find("channels=2 format=s16 frames=256 peak=0.25 rms=0.25 nonfinite=0") != std::string::npos;
+            if (!complete) std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        } while (!complete && std::chrono::steady_clock::now() < until);
+        Require(complete);
+    } else if (mode == "--pcm-limit") {
+        Require(std::filesystem::file_size(path) == limit - 1);
+    } else {
+        Require(!std::filesystem::exists(path));
+    }
+    std::filesystem::remove(path);
+    std::filesystem::remove(root);
+}
+
+}
+
+int main(int argc, char** argv) {
     UnsetEnvironment(AUDIO_PAD_SPEAKER_FALLBACK_ENV);
     SetEnvironment("SDL_AUDIODRIVER", "disk");
+    if (argc == 2) {
+        const std::string mode(argv[1]);
+        if (mode != "--pcm-trace" && mode != "--pcm-error" && mode != "--pcm-limit") return 2;
+        TestPcmTraceFile(mode);
+        return 0;
+    }
+    if (argc != 1) return 2;
+    UnsetEnvironment("APS5_TRACE_AUDIOOUT2_PCM_FILE");
     TestAdvanceRetainsRewrittenBuffer();
     TestAdvanceRetainsVolume();
     TestAdvanceKeepsTheGrainSetBeforeTheBufferIsCleared();
@@ -433,5 +546,7 @@ int main() {
     TestBufferReusedAcrossPortsKeepsEachPortsGrain(true);
     TestNonFiniteContributionsDoNotPoisonStereoMix();
     TestSetAttributesRejectsUnreadablePointers();
+    TestPortRejectsPcmCrossingUnreadablePage();
+    TestContextRejectsAnOversizedGrain();
     return 0;
 }
