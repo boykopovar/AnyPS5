@@ -643,7 +643,8 @@ EnvironmentVariables ProcessEnvironment() {
         const auto equals = entry.find('=');
         if (equals == std::string::npos || equals == 0u) continue;
         const auto name = entry.substr(0, equals);
-        if (RecipeVariableAllowed(name)) all.emplace_back(name, entry.substr(equals + 1u));
+        if (!RecipeVariableAllowed(name) || std::ranges::any_of(all, [&](const auto& kept) { return kept.first == name; })) continue;
+        all.emplace_back(name, entry.substr(equals + 1u));
     }
     return RecipeEnvironment(all);
 }

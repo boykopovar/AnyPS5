@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <opus.h>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1765,9 +1766,9 @@ struct ResampleInfo {
 };
 static_assert(sizeof(ResampleInfo) == 48);
 
-std::uint32_t CreateOpus(std::uint32_t context) {
+std::uint32_t CreateOpus(std::uint32_t context, std::uint64_t encoding = 0) {
     std::uint32_t instance = 0;
-    Require(sceAjmInstanceCreate(context, 24, 0, &instance) == 0);
+    Require(sceAjmInstanceCreate(context, 24, encoding << 7, &instance) == 0);
     const std::uint32_t parameters[3] = {2, 48000, 0};
     std::vector<std::uint8_t> batch(4096);
     AjmBatchInfo info{};
@@ -1777,6 +1778,57 @@ std::uint32_t CreateOpus(std::uint32_t context) {
     Submit(context, info);
     Require(result[0] == 0);
     return instance;
+}
+
+void TestOpusIntegerOutput(std::uint32_t context) {
+    const auto s16 = CreateOpus(context, 0);
+    const auto s32 = CreateOpus(context, 1);
+    const auto floating = CreateOpus(context, 2);
+    constexpr int frames = 960;
+    constexpr int channels = 2;
+    int error = OPUS_OK;
+    auto* encoder = opus_encoder_create(48000, channels, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
+    Require(encoder && error == OPUS_OK);
+    float memory[channels]{};
+    bool exceedsFullScale = false;
+    for (int block = 0; block < 4; ++block) {
+        float samples[frames * channels];
+        for (int frame = 0; frame < frames; ++frame) {
+            const int at = block * frames + frame;
+            samples[frame * channels] = 1.4f * std::sin(at * 0.031f);
+            samples[frame * channels + 1] = 0.25f * std::cos(at * 0.073f);
+        }
+        std::uint8_t packet[1277];
+        const int bytes = opus_encode_float(encoder, samples, frames, packet + 2, sizeof(packet) - 2);
+        Require(bytes > 0);
+        packet[0] = static_cast<std::uint8_t>(bytes);
+        packet[1] = static_cast<std::uint8_t>(bytes >> 8);
+        const auto decode = [&](std::uint32_t instance, auto& pcm) {
+            DecodeSideband sideband{};
+            RunDecode(context, instance, packet, bytes + 2, pcm, sizeof(pcm), sideband);
+            Require(sideband.result == 0 && sideband.inputConsumed == bytes + 2 && sideband.outputWritten == sizeof(pcm));
+        };
+        decode(floating, samples);
+        std::int16_t narrow[frames * channels];
+        std::int32_t wide[frames * channels];
+        decode(s32, wide);
+        for (int i = 0; i < frames * channels; ++i) {
+            if (std::abs(samples[i]) > 1.0f) exceedsFullScale = true;
+            const auto expected32 = std::clamp(std::llrint(samples[i] * 2147483648.0), -2147483648LL, 2147483647LL);
+            Require(wide[i] == expected32);
+        }
+        opus_pcm_soft_clip(samples, frames, channels, memory);
+        decode(s16, narrow);
+        for (int i = 0; i < frames * channels; ++i) {
+            const auto expected = std::clamp(std::lrint(samples[i] * 32768.0), -32768L, 32767L);
+            if (narrow[i] != expected)
+                throw std::runtime_error("AJM Opus s16 block " + std::to_string(block) + ", sample " + std::to_string(i) +
+                                         ": expected " + std::to_string(expected) + ", got " + std::to_string(narrow[i]));
+        }
+    }
+    Require(exceedsFullScale);
+    opus_encoder_destroy(encoder);
+    for (const auto instance : {s16, s32, floating}) Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
 void TestInstanceHandleLifetime(std::uint32_t context) {
@@ -3205,6 +3257,7 @@ int main(int argc, char** argv) {
     TestOpusInputBeyondStatedData(context, false);
     TestOpusInputBeyondStatedData(context, true);
     TestOpusPacketPastReadableInput(context);
+    TestOpusIntegerOutput(context);
     TestDecodeSingle(context);
     TestDecodeSplit(context);
     TestGaplessDecode(context);
