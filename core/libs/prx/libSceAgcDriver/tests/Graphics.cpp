@@ -45,6 +45,7 @@
 #ifdef _WIN32
 #include <windows.h>
 #else
+#include <cerrno>
 #include <sys/mman.h>
 #endif
 #ifdef __APPLE__
@@ -948,7 +949,7 @@ void msaaEnableClearOneSampleTargetTests() {
     queue = drawC();
     queue.context[0x1b3] |= ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::Ancillary);
     requireOneSample(queue, "draw C with an enabled but unaddressed ANCILLARY input");
-    constexpr std::string_view refused = "a one-sample color target under a multisampled rasterizer without MSAA_ENABLE is unsupported with a sample index input under PS_ITER_SAMPLE, a coverage input, or a sample-mask export";
+    constexpr std::string_view refused = "a one-sample color target under a multisampled rasterizer without MSAA_ENABLE is unsupported with a coverage input or a sample-mask export";
     queue = drawC();
     queue.context[0x1b3] = queue.context[0x1b4] = 2u | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::Ancillary);
     requireOneSample(queue, "draw C whose pixel program reads ANCILLARY without PS_ITER_SAMPLE");
@@ -959,7 +960,7 @@ void msaaEnableClearOneSampleTargetTests() {
     requireOneSample(queue, "draw C with PS_ITER_SAMPLE and a sample-interpolated input");
     Require(!DecodeState(queue).perSampleShading, "PS_ITER_SAMPLE into a one-sample color target without MSAA_ENABLE asked for sample shading");
     queue.context[0x1b3] = queue.context[0x1b4] = 2u | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::Ancillary);
-    expectFailure([&] { DecodeState(queue); }, refused);
+    requireOneSample(queue, "draw C whose pixel program reads ANCILLARY under PS_ITER_SAMPLE");
     queue = drawC();
     queue.context[0x1c4] = 9;
     queue.context[0x203] |= 0x100u;
@@ -2416,7 +2417,7 @@ void ReversedComponentOrderBlendTests() {
         {0x65050302u, "with factors the host blend cannot form from copies of the export is not implemented"},
         {0x6004000du, "with a constant blend factor beside a factor of the export or the destination in the same operand"},
         {0x40000513u, "with a constant blend factor and factors the host blend forms through a changed export"},
-        {0x4000000fu, "with a second-source factor is not implemented, as dual-source blending into a component-swapped color target is unsupported"},
+        {0x4000000fu, "with a second-source factor is not implemented"},
         {0x65240504u, "with different color and alpha operations"},
         {0x40000544u, "with a MIN or MAX operation whose factors are not ONE"},
     }};
@@ -2693,8 +2694,14 @@ void Color1555TargetTests() {
     for (std::uint32_t i = 0; i < 4; ++i) queue.context[0x105 + i] = std::bit_cast<std::uint32_t>(float(i + 1) / 8.0f);
     queue.context[0x1e0] = (1u << 30u) | 13u;
     Require(AgcDriver::Graphics::DecodeState(queue).blendConstants == std::array<float, 4>{0.375f, 0.25f, 0.125f, 0.5f}, "a 1_5_5_5 target did not exchange its red and blue blend constants with the export");
+    queue.context[0x31c] |= 1u << 11u;
+    const auto alternate = AgcDriver::Graphics::DecodeState(queue);
+    Require(AgcDriver::Graphics::ExportMappings(alternate)[0] == 0xe4u, "the alternate 1_5_5_5 target reordered its color exports");
+    Require(alternate.blendConstants == std::array<float, 4>{0.125f, 0.25f, 0.375f, 0.5f}, "the alternate 1_5_5_5 target reordered its blend constants");
+    queue.context[0x8e] = 0x9u;
+    Require(AgcDriver::Graphics::DecodeState(queue).blends[0].colorWriteMask == (VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_A_BIT), "the alternate 1_5_5_5 target did not preserve its red and alpha write mask");
     queue.context[0x1e0] = 0;
-    for (const auto& [number, swap] : {std::pair{1u, 0u}, std::pair{4u, 0u}, std::pair{0u, 1u}}) {
+    for (const auto& [number, swap] : {std::pair{1u, 0u}, std::pair{4u, 0u}, std::pair{1u, 1u}, std::pair{0u, 2u}, std::pair{0u, 3u}}) {
         queue.context[0x31c] = (queue.context[0x31c] & ~((7u << 8u) | (3u << 11u))) | (number << 8u) | (swap << 11u);
         expectFailure([&] { AgcDriver::Graphics::DecodeState(queue); }, "unsupported color format 17 number type " + std::to_string(number) + " component swap " + std::to_string(swap));
     }
@@ -3169,6 +3176,98 @@ void VolumeColorMipTests() {
     expectFailure([&] { AgcDriver::Graphics::DecodeColorBuffer(queue.context, 0u); }, "DCC of mipmapped 3D color targets");
     queue.context[0x31c] = 0x00072428u;
     expectFailure([&] { AgcDriver::Graphics::DecodeColorBuffer(queue.context, 0u); }, "CMASK fast clears of mipmapped 3D color targets");
+}
+
+void tableVramSummaryTests() {
+    using AgcDriver::Graphics::TableVramClass;
+    using AgcDriver::Graphics::TableVramImage;
+    using AgcDriver::Graphics::TableVramDuplicate;
+    using AgcDriver::Graphics::TableVramMiss;
+    const int first = 0, second = 0, third = 0, fourth = 0, view = 0, copy = 0;
+    std::vector<TableVramImage> images{
+        {&first, 0x10000, 0x4000, 0x4000, 0x5000, 0x5000, 177u, TableVramClass::CompressedKept, true, false, 64u, 64u, 1u, 0x70006u, 0u},
+        {&first, 0x10000, 0x4000, 0x4000, 0x5000, 0x5000, 177u, TableVramClass::CompressedKept, true, false, 64u, 64u, 1u, 0x70006u, 0u},
+        {&second, 0x10000, 0x2000, 0x800, 0x5000, 0x5100, 177u, TableVramClass::CompressedKept, false, false, 64u, 64u, 1u, 0x70206u, 0u},
+        {&third, 0x12000, 0x1000, 0x1000, 0x2000, 0x2000, 56u, TableVramClass::Uncompressed, true},
+        {&fourth, 0x20000, 0x10000, 0x10000, 0x60000, 0x60000, 128u, TableVramClass::Widened, true},
+        {&view, 0x40000, 0x8000, 0x2000, 0x8000, 0x8000, 56u, TableVramClass::StorageView, false, false, 128u, 128u, 1u, 0x30002u, 0u},
+        {&copy, 0x40000, 0x4000, 0x4000, 0x3000, 0x3000, 56u, TableVramClass::Uncompressed, false, true, 128u, 128u, 1u, 0x30002u, 0u},
+    };
+    const auto summary = AgcDriver::Graphics::SummarizeTableVram(images);
+    Require(summary.images == 6u, "the table VRAM summary counts one image per identity");
+    Require(summary.bases == 4u, "the table VRAM summary counts distinct guest base addresses");
+    Require(summary.guest == 0x4000u + 0x2000u + 0x1000u + 0x10000u + 0x8000u + 0x4000u, "the table VRAM summary sums each image's guest bytes once");
+    Require(summary.allocated == 0x5000u + 0x5100u + 0x2000u + 0x60000u + 0x8000u + 0x3000u, "the table VRAM summary sums each image's allocation once");
+    Require(summary.overlapping == 0x5100u + 0x2000u + 0x3000u, "an image starting inside another image's guest range is counted as overlapping");
+    Require(summary.sameBaseFormat == 0x5100u + 0x3000u, "a second image with the same base and format is counted as a same-base copy");
+    Require(summary.duplicates[static_cast<std::size_t>(TableVramDuplicate::Levels)] == 0x5100u && summary.duplicateImages[static_cast<std::size_t>(TableVramDuplicate::Levels)] == 1u, "a same-base snapshot of other levels is counted as a level duplicate");
+    Require(summary.duplicates[static_cast<std::size_t>(TableVramDuplicate::StorageCopy)] == 0x3000u && summary.duplicateImages[static_cast<std::size_t>(TableVramDuplicate::StorageCopy)] == 1u, "a copy beside its storage image is counted as a storage duplicate");
+    Require(summary.standalone == 3u && summary.standalonePages == 0x10000u + 0x10000u + 0x60000u, "standalone allocations are rounded up to 64 KiB pages");
+    Require(summary.unviewed == 0x6000u, "only a storage image or its copy holds unviewed levels, and they take their share of its allocation");
+    Require(summary.classImages[static_cast<std::size_t>(TableVramClass::CompressedKept)] == 2u && summary.classAllocated[static_cast<std::size_t>(TableVramClass::Widened)] == 0x60000u, "the table VRAM summary splits images by format class");
+    const auto line = AgcDriver::Graphics::TableVramLine(2048u, "reused", 6u, summary);
+    Require(line.starts_with("[table-vram] table of 2048 entries (reused): 6 bound, 6 images, 4 bases;") && line.find(" widened 1 0.1/0.4 MiB") != std::string::npos && line.find("; same base and format, differing in: storage view beside a copy or snapshot 1 0.0 MiB, extent 0 0.0 MiB, layers 0 0.0 MiB, levels 1 0.0 MiB, swizzle 0 0.0 MiB, nothing 0 0.0 MiB") != std::string::npos, "unexpected table VRAM line: " + line);
+    Require(summary.missImages[static_cast<std::size_t>(TableVramMiss::OtherCopy)] == 1u && summary.misses[static_cast<std::size_t>(TableVramMiss::OtherCopy)] == 0x3000u, "a copy that is no depth copy beside its storage image is counted as another copy");
+
+    const std::array<int, 11> owners{};
+    const auto make = [&](std::size_t owner, std::uint64_t base, std::uint64_t bytes, TableVramClass kind, std::uint32_t mips) {
+        TableVramImage image{&owners[owner], base, bytes, bytes, bytes, bytes, 56u, kind};
+        image.surface.baseAddress = base;
+        image.surface.format = 56u;
+        image.surface.width = 64u;
+        image.surface.height = 64u;
+        image.surface.dimension = AgcDriver::Graphics::TextureDimension::k2D;
+        image.surface.mipCount = mips;
+        return image;
+    };
+    std::vector<TableVramImage> paired{make(0, 0x100000, 0x10000, TableVramClass::StorageView, 7u), make(1, 0x100000, 0x1000, TableVramClass::Uncompressed, 7u), make(2, 0x100000, 0x2000, TableVramClass::Uncompressed, 7u), make(3, 0x100000, 0x3000, TableVramClass::Uncompressed, 8u), make(4, 0x100000, 0x4000, TableVramClass::Uncompressed, 7u), make(5, 0x100000, 0x5000, TableVramClass::Uncompressed, 7u), make(6, 0x100000, 0x6000, TableVramClass::Uncompressed, 7u), make(7, 0x200000, 0x10000, TableVramClass::Uncompressed, 7u), make(8, 0x200000, 0x7000, TableVramClass::Uncompressed, 7u), make(9, 0x300000, 0x10000, TableVramClass::Uncompressed, 7u), make(10, 0x300000, 0x8000, TableVramClass::StorageView, 3u)};
+    {
+        auto onlyFirst = paired.front();
+        onlyFirst.surface.mipCount = 3u;
+        onlyFirst.viewedLevels = 1u;
+        onlyFirst.viewedGuestBytes = onlyFirst.guestBytes / 2u;
+        auto rest = onlyFirst;
+        rest.viewedLevels = 6u;
+        const auto combined = AgcDriver::Graphics::SummarizeTableVram({onlyFirst, rest, onlyFirst});
+        Require(combined.images == 1u && combined.viewedGuest == onlyFirst.guestBytes && combined.unviewed == 0u, "overlapping views did not count the complete backing mip chain once");
+    }
+    {
+        auto mipOne = make(0, 0x100000, 9728u, TableVramClass::StorageView, 3u);
+        mipOne.surface.width = 16u;
+        mipOne.surface.height = 16u;
+        mipOne.surface.depthOrLastArray = 7u;
+        mipOne.surface.lastLevel = 2u;
+        mipOne.surface.tileMode = AgcDriver::Graphics::TextureTileMode::kGcnThick1D;
+        mipOne.surface.dimension = AgcDriver::Graphics::TextureDimension::k3D;
+        mipOne.surface.format = 20u;
+        mipOne.surface.gcnPitch = 16u;
+        mipOne.viewedLevels = 2u;
+        mipOne.viewedGuestBytes = 1024u;
+        auto mipTwo = mipOne;
+        mipTwo.viewedLevels = 4u;
+        mipTwo.viewedGuestBytes = 512u;
+        const auto volume = AgcDriver::Graphics::SummarizeTableVram({mipOne, mipTwo});
+        Require(volume.viewedGuest == 1536u && volume.unviewed == 8192u, "thick volume coverage did not count each mip's slabs");
+    }
+    paired[2].surface.dccAddress = 0x900000;
+    paired[4].storageCopy = paired[4].depthCopy = true;
+    paired[5].residentLevels = true;
+    paired[6].surface.width = 32u;
+    paired[8].storageCopy = true;
+    const auto split = AgcDriver::Graphics::SummarizeTableVram(paired);
+    const auto expect = [&](TableVramMiss miss, std::uint64_t images, std::uint64_t bytes, const char* what) {
+        Require(split.missImages[static_cast<std::size_t>(miss)] == images && split.misses[static_cast<std::size_t>(miss)] == bytes, std::string("the storage view split miscounts ") + what);
+    };
+    expect(TableVramMiss::Fits, 1u, 0x1000u, "a snapshot the storage image could serve");
+    expect(TableVramMiss::Dcc, 1u, 0x2000u, "a snapshot read through DCC keys");
+    expect(TableVramMiss::Levels, 2u, 0x3000u + 0x8000u, "a snapshot of more levels than the storage image, as the second image or as the first");
+    expect(TableVramMiss::DepthCopy, 1u, 0x4000u, "a depth copy");
+    expect(TableVramMiss::MinLod, 1u, 0x5000u, "a snapshot of the min-LOD resident levels");
+    expect(TableVramMiss::Extent, 1u, 0x6000u, "a snapshot of another extent");
+    expect(TableVramMiss::CopyBesideSnapshot, 1u, 0x7000u, "a copy beside a snapshot with no storage view");
+    Require(split.duplicateImages[static_cast<std::size_t>(TableVramDuplicate::StorageCopy)] == 8u, "every pair of a storage view, copy or snapshot gets one reason");
+    const auto splitLine = AgcDriver::Graphics::TableVramLine(4096u, "built", 11u, split);
+    Require(splitLine.find("; storage view beside, by why the other image is no view of it: depth copy 1 0.0 MiB, other copy 0 0.0 MiB, copy beside a snapshot 1 0.0 MiB, depth compare 0 0.0 MiB, DCC 1 0.0 MiB, min-LOD residency 1 0.0 MiB, format 0 0.0 MiB, extent 1 0.0 MiB, pitch 0 0.0 MiB, tile 0 0.0 MiB, layers 0 0.0 MiB, levels 2 0.0 MiB, fits 1 0.0 MiB") != std::string::npos, "unexpected storage view split: " + splitLine);
 }
 
 void LinearVolumeNonResidentTests() {
@@ -4069,14 +4168,31 @@ void metadataPassTests() {
 alignas(4096) std::array<std::uint8_t, 4096> cmaskMemory{};
 
 constexpr std::size_t GcnSliceBytes = 64u * 64u * 4u;
+constexpr std::size_t GcnSlicesBytes = 3u * GcnSliceBytes;
 
 void gcnColorSliceTests() {
     using AgcDriver::Graphics::DecodeColorBuffer;
-    void* block = GuestHeap::GuestHeapAlignForGpu_nid_postfix(256, 3u * GcnSliceBytes);
+#ifdef ANYPS5_ENABLE_ASAN
+    void* block = MAP_FAILED;
+    int mapError = 0;
+    for (std::uintptr_t hint = 0x60000000; hint < (std::uintptr_t{1} << 40u); hint += std::uintptr_t{1} << 12u) {
+        block = mmap(reinterpret_cast<void*>(hint), GcnSlicesBytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+        if (block != MAP_FAILED) break;
+        mapError = errno;
+        if (mapError != EEXIST) break;
+    }
+    Require(block != MAP_FAILED, mapError == EEXIST ? "cannot map the GCN color slices below the 40-bit PS4 GPU address space" : "mmap of the GCN color slices failed with an error other than an occupied address");
+    struct Release {
+        void* block;
+        ~Release() { munmap(block, GcnSlicesBytes); }
+    } release{block};
+#else
+    void* block = GuestHeap::GuestHeapAlignForGpu_nid_postfix(256, GcnSlicesBytes);
     struct Release {
         void* block;
         ~Release() { GuestHeap::GuestHeapFree_nid_postfix(block); }
     } release{block};
+#endif
     const auto base = reinterpret_cast<std::uintptr_t>(block);
     Require(base < (std::uintptr_t{1} << 40u), "guest heap memory is beyond the 40-bit PS4 GPU address space");
     auto queue = makeState();
@@ -7482,6 +7598,25 @@ void oversizedDescriptorTests() {
     }
     expectSingleFailure(oversized(block), "descriptor range limit");
     expectSingleAccepted(oversized(reinterpret_cast<const void*>(0x1000)), "an unregistered V# past the range limit");
+    for (const bool nullDescriptors : {true, false}) {
+        ShaderRecompiler::RecompileResult vertex;
+        ShaderRecompiler::RecompileResult fragment;
+        vertex.bindings.push_back(oversized(reinterpret_cast<const void*>(0x1000)));
+        mock = MockVulkan{};
+        auto context = mockContext();
+        context.nullDescriptors = nullDescriptors;
+        context.emptyBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x1000});
+        context.oversizedBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x2000});
+        const VkDescriptorBufferInfo expected = nullDescriptors ? VkDescriptorBufferInfo{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE} : VkDescriptorBufferInfo{context.oversizedBuffer, 0, AgcDriver::Graphics::EmptyBufferBytes};
+        const auto color = AgcDriver::Graphics::DecodeState(makeState()).color;
+        {
+            AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
+            const auto& write = findWrite(0);
+            Require(write.buffers.size() == 1 && write.buffers[0].buffer == expected.buffer && write.buffers[0].offset == expected.offset && write.buffers[0].range == expected.range,
+                    std::string("an unregistered V# past the range limit was not bound as ") + (nullDescriptors ? "a null descriptor with nullDescriptor" : "the oversized placeholder without nullDescriptor"));
+        }
+        Require(mock.live == 0, "an unregistered V# past the range limit leaked Vulkan objects");
+    }
     {
         auto* mutation = GuestAllocations::GuestAllocationsBegin_nid_postfix();
         GuestAllocations::GuestAllocationsRemove_nid_postfix(mutation, block);
@@ -9866,6 +10001,7 @@ void sampleLocationGridFallbackTests() {
     sampleZero.sampleLocations = {};
     for (std::uint32_t pixel = 0; pixel < 4; ++pixel) sampleZero.sampleLocations[pixel * 8u] = checkerboard.sampleLocations[pixel * 8u];
     const auto previousDepthSamples = depthSampleCounts;
+    const bool previousWide = RuntimeSwitches::Set(RuntimeSwitch::WideLibraryKeys);
     depthSampleCounts = VK_SAMPLE_COUNT_2_BIT;
     ShaderRecompiler::RecompileResult vertex, fragment;
     vertex.spirv = makeModule({});
@@ -9874,8 +10010,10 @@ void sampleLocationGridFallbackTests() {
     fragment.variantId = 2;
     const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
     const std::array<std::uint32_t, 1> mainKey{41};
+    bool wide = false;
     const auto draw = [&](const State& decoded, VkSampleCountFlags gridSamples, bool libraries, bool depth) {
         mock = MockVulkan{};
+        RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, wide);
         pipelineSampleLocations.clear();
         passSampleLocations.clear();
         auto context = mockContext();
@@ -9914,7 +10052,7 @@ void sampleLocationGridFallbackTests() {
         }
         ClearPipelineLibraries(context.device);
         Require(mock.live == 0, "sample location grid fallback tests leaked Vulkan objects");
-        Require(pipelineSampleLocations.size() == 1u && passSampleLocations.empty(), "the pipeline or its output library did not take its sample locations once, or the render pass begin carried sample locations");
+        Require(pipelineSampleLocations.size() == (libraries && wide ? 2u : 1u) && passSampleLocations.empty(), "the pipeline or its libraries did not take their sample locations once per pipeline or library keyed by them, or the render pass begin carried sample locations");
         auto uses = pipelineSampleLocations;
         uses.insert(uses.end(), passSampleLocations.begin(), passSampleLocations.end());
         return uses;
@@ -9929,15 +10067,19 @@ void sampleLocationGridFallbackTests() {
     const std::array<VkSampleLocationEXT, 8> grid{{{0.75f, 0.5f}, {0.25f, 0.5f}, {0.75f, 0.5f}, {0.25f, 0.5f}, {0.25f, 0.5f}, {0.75f, 0.5f}, {0.25f, 0.5f}, {0.75f, 0.5f}}};
     const std::array<VkSampleLocationEXT, 1> sampleZeroPixelZero{{{0.75f, 0.5f}}};
     const std::array<VkSampleLocationEXT, 4> sampleZeroGrid{{{0.75f, 0.5f}, {0.75f, 0.5f}, {0.25f, 0.5f}, {0.25f, 0.5f}}};
-    for (const bool libraries : {true, false}) {
-        for (const bool depth : {false, true}) {
-            for (const VkSampleCountFlags gridSamples : {VkSampleCountFlags{0}, VkSampleCountFlags{VK_SAMPLE_COUNT_4_BIT}}) expect(draw(checkerboard, gridSamples, libraries, depth), {1, 1}, pixelZero, "a 2x checkerboard on a device without a 2x2 grid for 2 samples");
-            expect(draw(checkerboard, VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, libraries, depth), {2, 2}, grid, "a 2x checkerboard on a device with a 2x2 grid for 2 samples");
-            for (const VkSampleCountFlags gridSamples : {VkSampleCountFlags{0}, VkSampleCountFlags{VK_SAMPLE_COUNT_2_BIT}}) expect(draw(uniform, gridSamples, libraries, depth), {1, 1}, pixelZero, "a uniform 2x pattern");
+    for (const bool keys : {false, true}) {
+        wide = keys;
+        for (const bool libraries : {true, false}) {
+            for (const bool depth : {false, true}) {
+                for (const VkSampleCountFlags gridSamples : {VkSampleCountFlags{0}, VkSampleCountFlags{VK_SAMPLE_COUNT_4_BIT}}) expect(draw(checkerboard, gridSamples, libraries, depth), {1, 1}, pixelZero, "a 2x checkerboard on a device without a 2x2 grid for 2 samples");
+                expect(draw(checkerboard, VK_SAMPLE_COUNT_2_BIT | VK_SAMPLE_COUNT_4_BIT, libraries, depth), {2, 2}, grid, "a 2x checkerboard on a device with a 2x2 grid for 2 samples");
+                for (const VkSampleCountFlags gridSamples : {VkSampleCountFlags{0}, VkSampleCountFlags{VK_SAMPLE_COUNT_2_BIT}}) expect(draw(uniform, gridSamples, libraries, depth), {1, 1}, pixelZero, "a uniform 2x pattern");
+            }
+            expect(draw(sampleZero, VK_SAMPLE_COUNT_2_BIT, libraries, false), {1, 1}, sampleZeroPixelZero, "one sample at sample 0's checkerboard locations on a device without a one-sample grid");
+            expect(draw(sampleZero, VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, libraries, false), {2, 2}, sampleZeroGrid, "one sample at sample 0's checkerboard locations on a device with a one-sample grid");
         }
-        expect(draw(sampleZero, VK_SAMPLE_COUNT_2_BIT, libraries, false), {1, 1}, sampleZeroPixelZero, "one sample at sample 0's checkerboard locations on a device without a one-sample grid");
-        expect(draw(sampleZero, VK_SAMPLE_COUNT_1_BIT | VK_SAMPLE_COUNT_2_BIT, libraries, false), {2, 2}, sampleZeroGrid, "one sample at sample 0's checkerboard locations on a device with a one-sample grid");
     }
+    RuntimeSwitches::Assign(RuntimeSwitch::WideLibraryKeys, previousWide);
     depthSampleCounts = previousDepthSamples;
     mock = MockVulkan{};
 }
@@ -13603,6 +13745,19 @@ void DualSourceBlendTests() {
     changed = queue;
     changed.context[0x31c] = 0x8804u;
     expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "component-swapped color target");
+    changed = queue;
+    changed.context[0x31c] = 0x28f30u;
+    const auto swapped = AgcDriver::Graphics::DecodeState(changed);
+    const auto swappedMappings = AgcDriver::Graphics::ExportMappings(swapped);
+    Require(swapped.dualSourceBlend && swapped.colors.size() == 1 && swapped.colors.front().format == VK_FORMAT_R16G16B16A16_SFLOAT && swapped.colors.front().componentMapping == 0xc6u, "dual-source blending into a SWAP_ALT 16_16_16_16 float target did not decode with mapping 0xc6");
+    Require(swappedMappings[0] == 0xc6u && swappedMappings[1] == 0xc6u && std::all_of(swappedMappings.begin() + 2, swappedMappings.end(), [](std::uint8_t mapping) { return mapping == 0xe4u; }), "the second source of a dual-source blend into a SWAP_ALT target did not take the target's component swap");
+    for (const auto info : {0x28040u, 0x28044u}) {
+        changed = queue;
+        changed.context[0x31c] = info;
+        const auto reordered = AgcDriver::Graphics::DecodeState(changed);
+        const auto reorderedMappings = AgcDriver::Graphics::ExportMappings(reordered);
+        Require(reordered.dualSourceBlend && reordered.colors.front().componentMapping == 0xc6u && reorderedMappings[0] == 0xc6u && reorderedMappings[1] == 0xc6u, "dual-source blending into a 5_6_5 or 1_5_5_5 target did not reorder both sources into the host layout");
+    }
 
     constexpr std::array<std::uint32_t, 5> code{0xf800000fu, 0x07060504u, 0xf800181fu, 0x0b0a0908u, 0xbf810000u};
     ShaderRecompiler::RecompileRequest request{};
@@ -15851,6 +16006,21 @@ void commandStateTests() {
     {
         CommandState tracker;
         tracker.Begin(commands);
+        const auto drawLines = stateTrackedDrawLines(pipelineA);
+        stateTrackedDraw(tracker, context, pipelineA);
+        expectStateLog(drawLines, "the initial primary draw state");
+        stateTrackedDraw(tracker, context, pipelineA);
+        expectStateLog({}, "an identical primary draw state before secondary execution");
+        const auto secondary = makeHandle<VkCommandBuffer>();
+        tracker.ExecuteCommands(context, 1, &secondary);
+        expectStateLog({stateLine("execute", 1u)}, "executing a secondary command buffer");
+        stateTrackedDraw(tracker, context, pipelineA);
+        expectStateLog(drawLines, "the primary draw state after secondary execution");
+    }
+
+    {
+        CommandState tracker;
+        tracker.Begin(commands);
         for (const auto mode : {1u, 1u, 2u, 2u, 1u}) tracker.SetCullMode(context, mode);
         expectStateLog({stateLine("cull", 1u), stateLine("cull", 2u), stateLine("cull", 1u)}, "unknown, unchanged and changed cull modes");
         CommandState unsuppressed;
@@ -16249,6 +16419,10 @@ int main(int argc, char** argv) {
     setenv("APS5_HEAP_MIRROR_MIB", "4", 1);
 #endif
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--table-vram-summary") {
+            tableVramSummaryTests();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--push-constant-assembly") {
             pushConstantTests();
             return 0;
