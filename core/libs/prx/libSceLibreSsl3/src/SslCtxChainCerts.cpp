@@ -50,15 +50,13 @@ int APS5_VABI SSL_CTX_add0_chain_cert_nid_postfix(LibreSslCtx* context, LibreSsl
     if (!context || !certificate) return 0;
     LibreSslCtx guestCtx{};
     LibreSsl3X509 guestCert{};
+    const RestoreErrno restore;
     const GuestArena::HostWrite write(&context->extraCerts, sizeof(context->extraCerts));
-    {
-        const RestoreErrno restore;
-        if (!write.Open() ||
-            !GuestCopyIn_nid_no_patch(&guestCtx, context, sizeof(guestCtx)) ||
-            !GuestWritable_nid_no_patch(&context->extraCerts, sizeof(context->extraCerts)) ||
-            !GuestCopyIn_nid_no_patch(&guestCert, certificate, sizeof(guestCert))) {
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        }
+    if (!write.Open() ||
+        !GuestCopyIn_nid_no_patch(&guestCtx, context, sizeof(guestCtx)) ||
+        !GuestWritable_nid_no_patch(&context->extraCerts, sizeof(context->extraCerts)) ||
+        !GuestCopyIn_nid_no_patch(&guestCert, certificate, sizeof(guestCert))) {
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
 
     auto* stack = static_cast<LibreSslStack*>(guestCtx.extraCerts);
@@ -95,14 +93,12 @@ int APS5_VABI SSL_CTX_add0_chain_cert_nid_postfix(LibreSslCtx* context, LibreSsl
 int APS5_VABI SSL_CTX_clear_chain_certs_nid_postfix(LibreSslCtx* context) {
     if (!context) return 0;
     LibreSslCtx guestCtx{};
+    const RestoreErrno restore;
     const GuestArena::HostWrite write(&context->extraCerts, sizeof(context->extraCerts));
-    {
-        const RestoreErrno restore;
-        if (!write.Open() ||
-            !GuestCopyIn_nid_no_patch(&guestCtx, context, sizeof(guestCtx)) ||
-            !GuestWritable_nid_no_patch(&context->extraCerts, sizeof(context->extraCerts))) {
-            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        }
+    if (!write.Open() ||
+        !GuestCopyIn_nid_no_patch(&guestCtx, context, sizeof(guestCtx)) ||
+        !GuestWritable_nid_no_patch(&context->extraCerts, sizeof(context->extraCerts))) {
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
 
     auto* const stack = static_cast<LibreSslStack*>(guestCtx.extraCerts);
