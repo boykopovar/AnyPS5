@@ -872,14 +872,30 @@ void RefusedTypedFormatListCase(AgcDriver::VulkanDevice& device, std::uint8_t* b
     ExpectRefusal([&] { static_cast<void>(storage->StorageView(0, false, false)); }, "raw depth storage has no typed shader view", "a typed view after the format-list refusal");
     device.WaitIdle();
 
-    const auto alias = ForcedContext(device, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, true, true);
-    formatFilter.acceptRawWithTypedList = true;
-    const auto retained = StorageTexture::CreateRaw16Depth(alias, *alias.detiler, descriptor, 0);
-    Require(formatFilter.sawRawWithTypedList, "the UINT retry did not query the exact typed view list");
-    Require(retained->ImageFormat() == VK_FORMAT_R16_UINT &&
-        retained->StorageView(0, false, false) != VK_NULL_HANDLE && retained->StorageView(0, false, true) != VK_NULL_HANDLE,
-        "the UINT retry did not retain the accepted typed view");
-    device.WaitIdle();
+    VkFormatProperties typedFeatures{};
+    base.formatProperties(base.physical, VK_FORMAT_R16_SFLOAT, &typedFeatures);
+    VkImageUsageFlags pairedUsage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT;
+    if ((typedFeatures.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0) pairedUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
+    constexpr std::array pairedViews{VK_FORMAT_R16_SFLOAT, VK_FORMAT_R16_UINT};
+    const VkImageFormatListCreateInfo pairedList{VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, nullptr, pairedViews.size(), pairedViews.data()};
+    const VkPhysicalDeviceImageFormatInfo2 pairedInfo{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, &pairedList,
+        VK_FORMAT_R16_UINT, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, pairedUsage, VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT};
+    VkImageFormatProperties2 pairedProperties{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+    const auto& limits = pairedProperties.imageFormatProperties;
+    if (base.imageFormatProperties2(base.physical, &pairedInfo, &pairedProperties) == VK_SUCCESS &&
+        limits.maxExtent.width >= descriptor.width && limits.maxExtent.height >= descriptor.height && limits.maxExtent.depth >= 1u &&
+        limits.maxMipLevels >= descriptor.mipCount && limits.maxArrayLayers >= 1u && (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT) != 0) {
+        const auto alias = ForcedContext(device, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, true, true);
+        formatFilter.acceptRawWithTypedList = true;
+        const auto retained = StorageTexture::CreateRaw16Depth(alias, *alias.detiler, descriptor, 0);
+        Require(formatFilter.sawRawWithTypedList, "the UINT retry did not query the exact typed view list");
+        Require(retained->ImageFormat() == VK_FORMAT_R16_UINT &&
+            retained->StorageView(0, false, false) != VK_NULL_HANDLE && retained->StorageView(0, false, true) != VK_NULL_HANDLE,
+            "the UINT retry did not retain the accepted typed view");
+        device.WaitIdle();
+    } else {
+        std::puts("raw depth retained-view case skipped: the exact R16_UINT image with both views is unsupported");
+    }
 
     const auto refusing = ForcedContext(device, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, true, true);
     formatFilter.acceptRawWithTypedList = true;

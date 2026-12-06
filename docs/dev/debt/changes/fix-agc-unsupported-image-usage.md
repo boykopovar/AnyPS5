@@ -6,6 +6,8 @@
 
 ## add Functional
 
+- [Storage image mip counts](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp) (libSceAgcDriver) - mip counts past the extent's full chain are passed to the driver as on main, within the reported image format limit.
+
 - [11_11_10 storage image views](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp) (libSceAgcDriver) - creating the default R32_UINT view of an R8G8B8A8_UINT backing can throw on devices without `imageViewFormatReinterpretation`.
 
 - [Raw depth storage backing](../../../core/libs/prx/libSceAgcDriver/Graphics/src/Texture.cpp) (libSceAgcDriver) - an R16_UINT retry preserves the typed view when the driver accepts the pair. If both backing formats are refused, the operation reports their formats and usage masks as not implemented.

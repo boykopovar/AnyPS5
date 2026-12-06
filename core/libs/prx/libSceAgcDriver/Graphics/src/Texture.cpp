@@ -1820,11 +1820,10 @@ std::optional<VkImageFormatProperties> QueryStorageImageFormat(const Context& co
 }
 
 bool StorageImageFitsWithUsage(const Context& context, const VkImageCreateInfo& image) {
-    const auto extentMipLevels = static_cast<std::uint32_t>(std::bit_width(std::max({image.extent.width, image.extent.height, image.extent.depth})));
-    if (context.imageFormatProperties2 == nullptr && context.imageFormatProperties == nullptr) return image.mipLevels <= extentMipLevels;
+    if (context.imageFormatProperties2 == nullptr && context.imageFormatProperties == nullptr) return true;
     const auto properties = context.storageImageFormats != nullptr ? context.storageImageFormats->Properties(context, image) : QueryStorageImageFormat(context, image);
     return properties && properties->maxExtent.width >= image.extent.width && properties->maxExtent.height >= image.extent.height &&
-        properties->maxExtent.depth >= image.extent.depth && std::min(properties->maxMipLevels, extentMipLevels) >= image.mipLevels &&
+        properties->maxExtent.depth >= image.extent.depth && properties->maxMipLevels >= image.mipLevels &&
         properties->maxArrayLayers >= image.arrayLayers && (properties->sampleCounts & image.samples) != 0;
 }
 

@@ -939,6 +939,7 @@ void CheckPacked16Clear(AgcDriver::VulkanDevice& device, std::uint32_t format) {
 constexpr VkFormat PackedTestFormat = VK_FORMAT_A1R5G5B5_UNORM_PACK16;
 constexpr VkImageCreateFlags PackedTestFlags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT | VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
 enum class PackedStorageCase { Fallback, Refuse, Portability, MipExtent, UintOnly };
+struct PackedStorageCreateIntercept {};
 
 struct PackedStorageProbe {
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -951,6 +952,8 @@ struct PackedStorageProbe {
     bool refuseFallback = false;
     bool refuseCreation = false;
     bool useList = false;
+    std::uint32_t mipLimit = 0;
+    std::uint32_t expectedInterceptedMips = 0;
     std::uint32_t nativeQueries = 0;
     std::uint32_t fallbackQueries = 0;
     std::uint32_t creations = 0;
@@ -965,8 +968,8 @@ VKAPI_ATTR void VKAPI_CALL ProbePackedStorageFeatures(VkPhysicalDevice, VkFormat
     probe.features(probe.physical, format, properties);
     constexpr VkFormatFeatureFlags copies = VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
     if (probe.uintOnly && format == VK_FORMAT_R5G5B5A1_UNORM_PACK16) properties->optimalTilingFeatures &= ~copies;
-    if ((probe.refuseFallback || probe.acceptNative) && format == PackedTestFormat) properties->optimalTilingFeatures |= copies | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
-    if ((probe.refuseFallback || probe.acceptNative) && format == VK_FORMAT_R16_UINT) properties->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if (probe.refuseFallback && format == PackedTestFormat) properties->optimalTilingFeatures |= copies | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (probe.refuseFallback && format == VK_FORMAT_R16_UINT) properties->optimalTilingFeatures |= VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
 }
 
 void CheckPackedFormatList(const void* chain, bool expected) {
@@ -987,15 +990,15 @@ VKAPI_ATTR VkResult VKAPI_CALL ProbePackedStorageFormat(VkPhysicalDevice, const 
     if (requested->format == PackedTestFormat) {
         ++probe.nativeQueries;
         CheckPackedFormatList(requested->pNext, false);
-        if (!probe.acceptNative) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-        properties->imageFormatProperties = {{256u, 128u, 1u}, 1u, 1u, VK_SAMPLE_COUNT_1_BIT, BlockBytes};
-        return VK_SUCCESS;
+        return probe.acceptNative ? probe.query(probe.physical, requested, properties) : VK_ERROR_FORMAT_NOT_SUPPORTED;
     }
     Require(requested->format == VK_FORMAT_R16_UINT, "packed storage queried an unexpected fallback");
     ++probe.fallbackQueries;
     CheckPackedFormatList(requested->pNext, probe.useList);
     if (probe.refuseFallback) return VK_ERROR_FORMAT_NOT_SUPPORTED;
-    return probe.query(probe.physical, requested, properties);
+    const auto result = probe.query(probe.physical, requested, properties);
+    if (result == VK_SUCCESS && probe.mipLimit != 0) properties->imageFormatProperties.maxMipLevels = std::min(properties->imageFormatProperties.maxMipLevels, probe.mipLimit);
+    return result;
 }
 
 VKAPI_ATTR VkResult VKAPI_CALL ProbePackedStorageCreate(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator, VkImage* image) {
@@ -1004,6 +1007,10 @@ VKAPI_ATTR VkResult VKAPI_CALL ProbePackedStorageCreate(VkDevice device, const V
     Require(!probe.refuseCreation && info->format == (probe.acceptNative ? PackedTestFormat : VK_FORMAT_R16_UINT) && info->usage == probe.usage && info->flags == PackedTestFlags,
         "packed storage created an image with unsupported parameters");
     CheckPackedFormatList(info->pNext, probe.useList);
+    if (probe.expectedInterceptedMips != 0) {
+        Require(info->mipLevels == probe.expectedInterceptedMips, "packed storage changed the requested mip count");
+        throw PackedStorageCreateIntercept{};
+    }
     const auto create = reinterpret_cast<PFN_vkCreateImage>(probe.deviceProc(device, "vkCreateImage"));
     const auto result = create(device, info, allocator, image);
     if (result == VK_SUCCESS) probe.image = *image;
@@ -1039,7 +1046,7 @@ void CheckPackedStorageRejection(const AgcDriver::Graphics::Context& context, co
         "packed storage rejection did not report " + std::string(expected) + ": " + error);
 }
 
-void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCase test) {
+int CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCase test) {
     using namespace AgcDriver::Graphics;
     auto context = device.graphicsContext();
     auto& probe = packedStorageProbe;
@@ -1051,21 +1058,44 @@ void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCa
     probe.acceptNative = test == PackedStorageCase::Portability;
     probe.uintOnly = test == PackedStorageCase::UintOnly;
     probe.useList = context.imageFormatList && !probe.uintOnly && !probe.acceptNative;
-    if (probe.refuseFallback || probe.acceptNative || probe.uintOnly) {
+    if (probe.refuseFallback || probe.uintOnly) {
         context.physical = reinterpret_cast<VkPhysicalDevice>(&probe);
         context.formatProperties = ProbePackedStorageFeatures;
         context.memoryProperties2 = nullptr;
         context.imageViewFormatReinterpretation = probe.refuseFallback;
     }
+    if (probe.acceptNative) context.imageViewFormatReinterpretation = false;
+    if (test == PackedStorageCase::MipExtent) probe.mipLimit = 2;
     const auto format = probe.uintOnly ? 135u : 134u;
     const auto storageFormat = probe.uintOnly ? VK_FORMAT_R16_UINT : PackedTestFormat;
-    Require(HostStorageFormat(context, ResolveTextureFormat(format)) == storageFormat, "the packed storage fixture selected the wrong storage format");
+    const auto selectedFormat = HostStorageFormat(context, ResolveTextureFormat(format));
+    if (!probe.refuseFallback && !probe.uintOnly && selectedFormat != storageFormat) {
+        std::puts("packed storage case skipped: needs native packed sampling and transfers and R16_UINT storage");
+        return VulkanTestSkipped;
+    }
+    Require(selectedFormat == storageFormat, "the packed storage fixture selected the wrong storage format");
     VkFormatProperties formatProperties{};
     context.formatProperties(context.physical, storageFormat, &formatProperties);
     const bool colorAttachment = (formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     probe.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
         (colorAttachment ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
-    if (probe.acceptNative) probe.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+    if (probe.acceptNative) {
+        if (!colorAttachment) {
+            std::puts("packed storage portability case skipped: needs native packed color attachments");
+            return VulkanTestSkipped;
+        }
+        probe.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
+        const VkPhysicalDeviceImageFormatInfo2 requested{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, nullptr,
+            PackedTestFormat, VK_IMAGE_TYPE_2D, VK_IMAGE_TILING_OPTIMAL, probe.usage, PackedTestFlags};
+        VkImageFormatProperties2 properties{VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+        const auto result = probe.query(probe.physical, &requested, &properties);
+        const auto& limits = properties.imageFormatProperties;
+        if (result != VK_SUCCESS || limits.maxExtent.width < 256u || limits.maxExtent.height < 128u || limits.maxExtent.depth < 1u ||
+            limits.maxMipLevels < 1u || limits.maxArrayLayers < 1u || (limits.sampleCounts & VK_SAMPLE_COUNT_1_BIT) == 0) {
+            std::puts("packed storage portability case skipped: the exact native packed attachment image is unsupported");
+            return VulkanTestSkipped;
+        }
+    }
     context.imageFormatProperties2 = ProbePackedStorageFormat;
     context.deviceProc = ProbePackedStorageProc;
 
@@ -1073,7 +1103,7 @@ void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCa
         GuestBlock block;
         CheckPackedStorageRejection(context, PackedClearDescriptor(block.Data(), format), "storage image format " + std::to_string(PackedTestFormat) + " with usage ");
         Require(probe.nativeQueries == 1 && probe.fallbackQueries == 1, "refusing both formats missed a query");
-        return;
+        return 0;
     }
     if (test == PackedStorageCase::Portability) {
         GuestBlock block;
@@ -1093,7 +1123,7 @@ void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCa
         Require(probe.views.size() == views &&
             reason == "storage image view format " + std::to_string(VK_FORMAT_R16_UINT) + " for backing format " + std::to_string(PackedTestFormat) + " not implemented",
             "the packed image did not refuse the incompatible UINT view at creation");
-        return;
+        return 0;
     }
 
     const auto createAndClear = [&](std::uint32_t height) {
@@ -1117,16 +1147,25 @@ void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCa
     createAndClear(128);
     if (probe.uintOnly) {
         Require(probe.nativeQueries == 0 && probe.fallbackQueries == 1 && probe.creations == 1, "UINT-only packed storage tried a packed backing");
-        return;
+        return 0;
     }
     if (test == PackedStorageCase::MipExtent) {
         GuestBlock block;
         auto descriptor = PackedClearDescriptor(block.Data(), format, 1);
         descriptor.width = 1;
-        descriptor.mipCount = 2;
+        descriptor.mipCount = probe.mipLimit;
+        probe.expectedInterceptedMips = descriptor.mipCount;
+        try {
+            static_cast<void>(StorageTexture::Create(context, *context.detiler, descriptor, 0));
+            Require(false, "the over-chain mip request bypassed the creation probe");
+        } catch (const PackedStorageCreateIntercept&) {
+        }
+        probe.expectedInterceptedMips = 0;
+        Require(probe.creations == 2, "the over-chain mip request did not reach creation");
+        descriptor.mipCount = probe.mipLimit + 1u;
         CheckPackedStorageRejection(context, descriptor, "storage image format " + std::to_string(PackedTestFormat) + " with usage ");
-        Require(probe.nativeQueries == 1 && probe.fallbackQueries == 1, "the invalid mip extent repeated a cached query");
-        return;
+        Require(probe.nativeQueries == 1 && probe.fallbackQueries == 1, "the mip requests repeated a cached query");
+        return 0;
     }
     createAndClear(64);
     Require(probe.nativeQueries == 1 && probe.fallbackQueries == 1 && probe.creations == 2, "packed storage did not reuse the queried limits across image extents");
@@ -1136,6 +1175,7 @@ void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCa
         createAndClear(128);
         Require(probe.nativeQueries == 1 && probe.fallbackQueries == 2 && probe.creations == 3, "the packed fallback without a format list did not get its own cached query");
     }
+    return 0;
 }
 
 bool SameDepth24(std::uint32_t bits, std::uint32_t depth) {
@@ -1274,8 +1314,7 @@ int main(int argc, char** argv) {
                 std::puts("packed storage case skipped: needs imageViewFormatReinterpretation");
                 return VulkanTestSkipped;
             }
-            CheckPackedStorageFallback(*device, test);
-            return 0;
+            return CheckPackedStorageFallback(*device, test);
         }
         if (argc == 3 && std::string(argv[1]) == "--packed16") {
             const auto format = static_cast<std::uint32_t>(std::stoul(argv[2]));
