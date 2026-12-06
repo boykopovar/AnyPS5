@@ -755,6 +755,19 @@ void htileDescriptorProofTests() {
     }
     forget();
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a dropped pending fill must leave the descriptor's proof as it was");
+    const auto unlockedKeys = [&](std::uint32_t word) {
+        std::fill(words.begin(), words.end(), word);
+        return TextureClearKeys(descriptor, extent.width * extent.height * BytesPerElement(descriptor.format));
+    };
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        Require(unlockedKeys(0u) == DccKeys::Uncompressed, "a pipe-aligned Z descriptor under a fill whose dispatch is not recorded yet, read without the GPU lock, must read the texels as stored, not uniform DCC keys");
+    }
+    forget();
+    NoteCopyDestination(address + bytes / 2u, 16u);
+    Require(unlockedKeys(0u) == DccKeys::Uncompressed, "a pipe-aligned Z descriptor over copied words, read without the GPU lock, must read the texels as stored, not uniform DCC keys");
+    forgetCopies();
 
     for (const std::uint32_t format : {7u, 22u}) {
         auto resource = descriptor;
@@ -772,6 +785,19 @@ void htileDescriptorProofTests() {
     stored(descriptor, "a pipe-aligned Z descriptor whose copied words were pushed out of the newest 256 copy ranges");
     forgetCopies();
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill containing an evicted copy must give the descriptor its clear again");
+
+    const auto beyond = address + bytes;
+    const std::size_t span = static_cast<std::size_t>(beyond - address) + 400u * 0x1000u + 64u;
+    NoteCopyDestination(address + bytes - 16u, 16u);
+    for (std::uint64_t index = 0u; index < 400u; ++index) NoteCopyDestination(beyond + index * 0x1000u, 16u);
+    stored(descriptor, "a pipe-aligned Z descriptor whose evicted copy was merged with copies outside its metadata");
+    forgetCopies();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill over the metadata must cut it out of an evicted copy range merged with copies outside it");
+    NoteHtileDepthClear(address - 32u, span);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address - 32u), span);
+    }
 }
 
 void packedFloatDccClearTests() {

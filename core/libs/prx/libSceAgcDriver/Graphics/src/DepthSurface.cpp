@@ -3975,8 +3975,6 @@ std::uint64_t newestCopyDestination() {
     return copyDestinationSerial();
 }
 
-// Copy ranges pushed out of the newest 256. A descriptor proof must not read an evicted copy as no
-// copy, so they are kept here; past 64 the two closest are merged into one range covering both.
 std::vector<CopyDestination>& evictedCopyDestinations() {
     static auto* ranges = new std::vector<CopyDestination>();
     return *ranges;
@@ -4018,7 +4016,18 @@ void forgetCopiesInside(std::uint64_t address, std::size_t bytes, std::uint64_t 
     const auto inside = [&](const auto& range) { return range.serial <= notAfter && address <= range.first && range.second <= address + bytes; };
     std::lock_guard lock(copyDestinationsMutex());
     std::erase_if(copyDestinations(), inside);
-    std::erase_if(evictedCopyDestinations(), inside);
+    const auto end = address + bytes;
+    std::vector<CopyDestination> kept;
+    for (const auto& range : evictedCopyDestinations()) {
+        if (range.serial > notAfter || range.second <= address || end <= range.first) {
+            kept.push_back(range);
+            continue;
+        }
+        if (range.first < address) kept.push_back({range.first, address, range.serial});
+        if (end < range.second) kept.push_back({end, range.second, range.serial});
+    }
+    std::ranges::sort(kept, {}, &CopyDestination::first);
+    evictedCopyDestinations() = std::move(kept);
 }
 
 struct PendingFillSpan {
@@ -5365,10 +5374,8 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     if (!descriptorHtile && (registeredHtileFills.load(std::memory_order_acquire) == 0u || !covered())) return HtileSample::Unknown;
     if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || resource.baseArray != 0u || resource.samples != 1u || ((resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::k1DArray) && resource.depthOrLastArray > resource.baseArray)) return HtileSample::Unknown;
     if (resource.mipCount > 1u || resource.lastLevel > resource.baseLevel) return HtileSample::Unknown;
-    // Only a recorded fill shows that the words are HTILE. Without one, a descriptor's words that
-    // prove no clear may be DCC keys (a colour texture can have this swizzle and pipe-aligned DCC),
-    // so they go to the DCC key path as before.
-    const auto notProved = [&] { return descriptorHtile && (registeredHtileFills.load(std::memory_order_acquire) == 0u || !covered()) ? HtileSample::Unknown : HtileSample::Stored; };
+    const auto guarded = [&] { return descriptorHtile && (HtileFillPendingOver(resource.dccAddress, bytes) || Recorder::SnapshotWriteOverlaps(resource.dccAddress, bytes) || copiedOverOrEvicted(resource.dccAddress, bytes)); };
+    const auto notProved = [&] { return descriptorHtile && !guarded() && (registeredHtileFills.load(std::memory_order_acquire) == 0u || !covered()) ? HtileSample::Unknown : HtileSample::Stored; };
     if (AnyShadowedOverlaps(resource.dccAddress, bytes)) {
         if (!GuestMemory::GpuMutex().HeldByThisThread()) return notProved();
         PublishShadow(resource.dccAddress, bytes, PublishScope::Whole, PublishReason::Keys);
@@ -5378,7 +5385,7 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     }
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return notProved();
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return notProved();
-    if (descriptorHtile && (HtileFillPendingOver(resource.dccAddress, bytes) || Recorder::SnapshotWriteOverlaps(resource.dccAddress, bytes) || copiedOverOrEvicted(resource.dccAddress, bytes))) return HtileSample::Stored;
+    if (guarded()) return HtileSample::Stored;
     const std::span words(reinterpret_cast<const std::uint32_t*>(resource.dccAddress), bytes / sizeof(std::uint32_t));
     const auto proves = [&](float depth) { return std::ranges::any_of(std::array{true, false}, [&](bool depthOnly) { return std::ranges::all_of(words, [&](std::uint32_t word) { return htileProvesClear(word, depthOnly, depth); }); }); };
     const bool zero = proves(0.0f);
