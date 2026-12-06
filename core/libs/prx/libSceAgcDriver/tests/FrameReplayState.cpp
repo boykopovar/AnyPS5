@@ -526,6 +526,89 @@ void testUnwatched() {
     check(false, "a capture started without the write watch");
 }
 
+std::uint64_t mapperAddress() {
+    std::uintptr_t window = 0;
+    std::size_t windowBytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&window, &windowBytes, &error);
+    check(window != 0 && windowBytes != 0, "the mapper window is not reserved");
+    return window + windowBytes / 2;
+}
+
+bool testMapperWindowDeltas(const std::filesystem::path& directory, bool watched) {
+    constexpr std::size_t Size = 1u << 20;
+    constexpr std::size_t AddedBytes = FrameCaptureWriter::BlockBytes;
+    constexpr std::size_t TotalBytes = Size + AddedBytes;
+    constexpr std::size_t Page = 4096;
+    auto* const memory = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(mapperAddress()));
+    auto* const added = memory + Size;
+    const auto configureWatch = [&](std::byte* range, std::size_t bytes) {
+#ifdef __linux__
+        if (watched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(range, bytes);
+#endif
+        if (watched) {
+            if (!AgcDriver::GuestMemory::Watched(address(range), bytes)) return false;
+        } else if (AgcDriver::GuestMemory::Watched(address(range), bytes)) {
+            check(AgcDriver::GuestMemory::ImportWatched(address(range), bytes, [] { return true; }, false), "unwatching the mapper window range failed");
+        }
+        check(AgcDriver::GuestMemory::Watched(address(range), bytes) == watched, "the mapper window range has the wrong write-watch state");
+        return true;
+    };
+    GuestArena::MapperAccess access;
+    GuestArena::GuestArenaCommit_nid_postfix(memory, Size, 0x04, Size);
+    if (!configureWatch(memory, Size)) return false;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(memory, Size, true, true, true, true);
+    }
+    std::fill_n(memory, Size, std::byte{0x11});
+    auto* const early = memory + 3 * Page;
+    auto* const late = memory + 9 * Page;
+    auto* const reused = memory + 12 * Page;
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    std::fill_n(early, Page, std::byte{0x5a});
+    GuestArena::GuestArenaCommit_nid_postfix(added, AddedBytes, 0x04, AddedBytes);
+    check(configureWatch(added, AddedBytes), "the late mapper window range could not configure its write-watch state");
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(added, AddedBytes, true, true, true, true);
+    }
+    std::fill_n(added, AddedBytes, std::byte{0x22});
+    recorder->Suspend([] {});
+    std::fill_n(late, Page, std::byte{0x6b});
+    std::fill_n(reused, Page, std::byte{0x7c});
+    std::fill_n(added + Page, Page, std::byte{0x33});
+    recorder->Suspend([] {});
+    std::fill_n(reused, Page, std::byte{0x11});
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    std::vector<std::byte> replayed(TotalBytes);
+    std::vector<std::uint64_t> groups;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Range) continue;
+        const auto begin = std::max(address(memory), chunk.address);
+        const auto end = std::min(address(memory) + TotalBytes, chunk.address + chunk.bytes);
+        if (begin >= end) continue;
+        const auto data = reader.Read(chunk);
+        std::memcpy(replayed.data() + (begin - address(memory)), data.data() + (begin - chunk.address), end - begin);
+        if (chunk.kind == FrameMemoryKind::Delta && std::find(groups.begin(), groups.end(), chunk.group) == groups.end()) groups.push_back(chunk.group);
+    }
+    const auto holds = [&](const std::byte* page, std::byte value) {
+        const auto offset = static_cast<std::size_t>(page - memory);
+        return std::all_of(replayed.begin() + offset, replayed.begin() + offset + Page, [&](std::byte byte) { return byte == value; });
+    };
+    check(!groups.empty(), "the stores into the GPU-visible mapper window range after the snapshot are in no memory delta");
+    check(holds(memory, std::byte{0x11}), "the captured mapper window range lost the bytes written before the capture");
+    check(holds(early, std::byte{0x5a}), "the replay does not see the store into the mapper window range before the first suspend point");
+    check(holds(late, std::byte{0x6b}), "the replay does not see the store into the mapper window range before the second suspend point");
+    check(holds(reused, std::byte{0x11}), "the replay does not see the store that restored a mapper window page to its snapshot bytes");
+    check(holds(added, std::byte{0x22}), "the replay does not see the initial bytes of a mapper window range registered during the capture");
+    check(holds(added + Page, std::byte{0x33}), "the replay does not see the store into a mapper window range registered during the capture");
+    return true;
+}
+
 std::atomic<std::uint32_t*> pendingResult{nullptr};
 
 void storePendingResult(std::uint64_t begin, std::size_t bytes) {
@@ -1604,6 +1687,9 @@ int main(int argc, char** argv) {
             if (!testUntouchedGpuOwner(directory)) return 77;
         }
         else if (mode == "host_neighbors") testHostNeighbors(directory);
+        else if (mode == "mapper_window_deltas" || mode == "mapper_window_deltas_watched") {
+            if (!testMapperWindowDeltas(directory, mode == "mapper_window_deltas_watched")) return 77;
+        }
         else if (mode == "unwatched") testUnwatched();
         else if (mode == "once") testPagesCollectedOnce(directory);
         else if (mode == "pending_result") testPendingResultRead(directory);
