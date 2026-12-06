@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
+#include "Optimization/ResourceMaterializer.hpp"
 #include "Recompiler.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -169,6 +170,19 @@ int main() {
             auto fitting = resource;
             AgcDriver::Graphics::FlattenLargeOneDimensionalArray(fitting, 8u);
             Require(fitting.dimension == AgcDriver::Graphics::TextureDimension::k2D && fitting.height == 8u && fitting.depthOrLastArray == 0u, "a flattened 1D array that fits maxImageDimension2D was not converted to a 2D view");
+        }
+        {
+            using namespace ShaderRecompiler;
+            ImageResource image{};
+            image.resourceClass = ImageResourceClass::Storage;
+            image.dimension = RdnaImageDimension::Dim1DArray;
+            image.atomic = true;
+            image.narrowAtomicCompatible = true;
+            image.flattenAllowed = true;
+            const auto modes = ResourceMaterializer::RuntimeImageModes(image);
+            Require(std::ranges::any_of(modes, [](const ImageResource& mode) { return NarrowImageAtomicBits(mode) != 0u; }), "an 8- or 16-bit atomic 1D array was not offered its narrow modes");
+            Require(std::ranges::any_of(modes, [](const ImageResource& mode) { return mode.flattened1DArray; }), "a 32-bit atomic 1D array lost its flattened mode");
+            Require(std::ranges::none_of(modes, [](const ImageResource& mode) { return mode.flattened1DArray && NarrowImageAtomicBits(mode) != 0u; }), "an 8- or 16-bit atomic 1D array was flattened");
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;

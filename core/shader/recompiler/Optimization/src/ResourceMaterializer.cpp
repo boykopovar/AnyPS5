@@ -2452,7 +2452,7 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         mode.shaderSwizzle = ShaderImageIdentitySwizzle;
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
-        if (!table && image.flattenAllowed && mode.dimension == RdnaImageDimension::Dim1DArray) {
+        if (!table && image.flattenAllowed && mode.dimension == RdnaImageDimension::Dim1DArray && NarrowImageAtomicBits(mode) == 0u) {
             auto flattened = mode;
             flattened.dimension = RdnaImageDimension::Dim2D;
             flattened.flattened1DArray = true;
