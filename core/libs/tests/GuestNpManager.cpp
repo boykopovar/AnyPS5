@@ -991,7 +991,8 @@ void CheckValueClasses() {
     constexpr int AccountIdMissing = static_cast<int>(0x80559E2Bu);
     constexpr int GuestUser = 0x20000000;
 
-    Require(sceUserServiceInitialize(nullptr) == 0, "the value classes need an initialized user service");
+    const int userServiceState = sceUserServiceInitialize(nullptr);
+    Require(userServiceState == USER_SERVICE_OK || userServiceState == USER_SERVICE_ERROR_ALREADY_INITIALIZED, "the value classes need an initialized user service");
 
     NpOnlineIdObject onlineId;
     _ZN3sce2np10NpOnlineIdC1Ev(&onlineId);
@@ -1437,6 +1438,7 @@ void CheckIpcMemoryAllocator() {
 }
 
 int main() {
+    Require(sceUserServiceInitialize(nullptr) == USER_SERVICE_OK, "user service init failed");
     CheckNpOfflineGetters();
     CheckRequestIds();
     CheckAsmLifecycle();
