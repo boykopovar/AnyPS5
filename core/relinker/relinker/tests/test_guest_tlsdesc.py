@@ -66,6 +66,16 @@ def relocations(image, address_tag, size_tag):
     return [struct.unpack_from("<QQq", image, position) for position in range(offset, offset + size, 24)]
 
 
+def tls_descriptors(image):
+    tags = dynamic_tags(image)
+    result = []
+    for address, size in ((7, 8), (23, 2)):
+        for index, entry in enumerate(relocations(image, address, size)):
+            if entry[1] & 0xffffffff == TLSDESC:
+                result.append((file_offset(image, tags[address]) + index * 24, entry))
+    return result
+
+
 def check_tls(module, suffix):
     finalized = ctypes.c_uint()
     with ThreadPoolExecutor(max_workers=1) as worker:
@@ -97,8 +107,7 @@ def lifecycle_arrays(image):
 
 def local_tls_symbol(image):
     tags = dynamic_tags(image)
-    [index] = [info >> 32 for _, info, _ in relocations(image, 23, 2)
-               if info & 0xffffffff == TLSDESC and info >> 32 != 0]
+    [index] = [info >> 32 for _, (_, info, _) in tls_descriptors(image) if info >> 32 != 0]
     assert index == 1 and symbol_name(image, tags, index) == "visible_count"
     result = bytearray(image)
     symbol = file_offset(image, tags[6]) + index * 24
@@ -158,7 +167,8 @@ def main():
         checked_run(sys.executable, __file__, "--load", library, "")
         image = library.read_bytes()
         plt = relocations(image, 23, 2)
-        descriptors = [entry for entry in plt if entry[1] & 0xffffffff == TLSDESC]
+        positions = [position for position, _ in tls_descriptors(image)]
+        descriptors = [entry for _, entry in tls_descriptors(image)]
         jump_slots = [entry for entry in plt if entry[1] & 0xffffffff == JUMP_SLOT]
         assert len(descriptors) == 3 and len(jump_slots) == 1, plt
         local_offsets = {addend for _, info, addend in descriptors if info >> 32 == 0}
@@ -203,8 +213,6 @@ def main():
             reject(relinker, work / target_name, image, "TLS descriptors in guest modules require Linux output",
                    "--" + target_name)
 
-        table = file_offset(image, tags[23])
-        positions = [table + index * 24 for index, entry in enumerate(plt) if entry[1] & 0xffffffff == TLSDESC]
         writable_end = max(header[3] + header[6] for header in elf_loads(image) if header[1] & 2)
         short = bytearray(image)
         struct.pack_into("<Q", short, positions[-1], (writable_end - 8) // 8 * 8)
