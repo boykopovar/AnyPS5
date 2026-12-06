@@ -11,6 +11,7 @@
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
+#include "prx/libc/include/Shutdown.hpp"
 #include "prx/libc/include/RunReport.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
@@ -753,8 +754,13 @@ struct Replay {
             const auto& wait = awaited[slot];
             if (wait.address == 0) continue;
             char entry[128];
-            std::snprintf(entry, sizeof(entry), " 0x%llx (function %u, reference 0x%llx, mask 0x%llx, now 0x%llx)", static_cast<unsigned long long>(wait.address), static_cast<unsigned>(wait.function),
-                          static_cast<unsigned long long>(wait.reference), static_cast<unsigned long long>(wait.mask), static_cast<unsigned long long>(load(wait.address, wait.bytes == 8 ? 8 : 4)));
+            if (rewindWait(wait)) {
+                std::snprintf(entry, sizeof(entry), " 0x%llx (REWIND, control 0x%llx)", static_cast<unsigned long long>(wait.address),
+                              static_cast<unsigned long long>(load(wait.address, 4)));
+            } else {
+                std::snprintf(entry, sizeof(entry), " 0x%llx (function %u, reference 0x%llx, mask 0x%llx, now 0x%llx)", static_cast<unsigned long long>(wait.address), static_cast<unsigned>(wait.function),
+                              static_cast<unsigned long long>(wait.reference), static_cast<unsigned long long>(wait.mask), static_cast<unsigned long long>(load(wait.address, wait.bytes == 8 ? 8 : 4)));
+            }
             text += entry;
         }
         return text.empty() ? " nothing" : text;
@@ -1296,7 +1302,9 @@ int usage() {
                          "  --submits <n>       replays nothing; lists the first n submissions and flips of the captured frames with\n"
                          "                      their queue and serials, the packets of each and the fields of its waits and releases\n"
                          "  --dump              writes guest memory to a file after the replay (hexadecimal or decimal)\n"
-                         "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp\n");
+                         "  --frames <dir>      writes each recorded and replayed display buffer as reference-<n>.bmp and replay-<n>.bmp,\n"
+                         "                      as opaque previews; pixels_identical and max_channel_diff compare all four bytes\n"
+                         "                      of each pixel, alpha included\n");
     return 2;
 }
 
@@ -1840,17 +1848,19 @@ int main(int argc, char** argv) {
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
     }
-    if (!listing) {
+    if (!listing && code == 0) {
         try {
             AgcDriverShutdown_nid_postfix();
         } catch (const std::exception& error) {
             std::fprintf(stderr, "agc_frame_replay: %s\n", error.what());
-            if (code == 0) code = 2;
+            code = 2;
+        }
+        if (code == 0) {
+            LibcRunReportFinishExit_nid_no_patch(code);
+            return 0;
         }
     }
-    LibcRunReportFinishExit_nid_no_patch(code);
-    if (!listing && code == 0) return 0;
     std::fflush(stdout);
     std::fflush(stderr);
-    std::_Exit(code);
+    LibcTerminate_nid_no_patch(code);
 }
