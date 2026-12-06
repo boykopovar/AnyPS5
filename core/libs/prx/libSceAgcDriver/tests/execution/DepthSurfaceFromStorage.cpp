@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -17,6 +18,7 @@
 #include <sys/mman.h>
 #endif
 #include <array>
+#include <bit>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -52,11 +54,15 @@ constexpr std::uint32_t TileDepth64KB = 0x18;
 constexpr std::uint32_t Type2D = 9;
 constexpr std::uint32_t Type2DArray = 13;
 constexpr std::size_t PlaneBytes = 65536;
-constexpr std::size_t BlockBytes = 23 * PlaneBytes;
+constexpr std::size_t BlockBytes = 54 * PlaneBytes;
 constexpr std::uint32_t RowPasses = 15;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> StoreRowCode{
     0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0xf0201108, 0x0001141e, 0xbf810000, 0xbf810000,
+};
+
+alignas(256) constexpr std::array<std::uint32_t, 11> StoreRowInSecondGroupCode{
+    0x7e280d00, 0x102828ff, 0x3cf80000, 0x7e3c0300, 0x7e3e0280, 0xbf068110, 0xbf840002, 0xf0201108, 0x0001141e, 0xbf810000, 0xbf810000,
 };
 
 alignas(256) constexpr std::array<std::uint32_t, 7> StoreStencilRowCode{
@@ -135,11 +141,11 @@ void Fill(std::uint8_t* plane, VkFormat format) {
     for (std::size_t offset = 0; offset < PlaneBytes; offset += sizeof(quarter)) std::memcpy(plane + offset, &quarter, sizeof(quarter));
 }
 
-void Store(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& view, std::span<const std::uint32_t> code) {
+void Store(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& view, std::span<const std::uint32_t> code, std::uint32_t groups = 1u, bool groupId = false) {
     std::vector<std::uint32_t> userData(16, 0u);
     std::copy(view.begin(), view.end(), userData.begin() + 4);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {groupId, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -148,13 +154,32 @@ void Store(AgcDriver::VulkanDevice& device, const std::array<std::uint32_t, 8>& 
     };
     request.useCache = false;
     const auto program = ShaderRecompiler::Recompile(request);
-    device.Dispatch(program, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+    device.Dispatch(program, groups, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
 }
 
 void StoreRow(AgcDriver::VulkanDevice& device, std::uint8_t* plane, VkFormat format, std::uint32_t layers, std::uint32_t level = 0) {
     const std::span<const std::uint32_t> code = layers > 1u ? std::span<const std::uint32_t>(StoreRowLayerCode) : std::span<const std::uint32_t>(StoreRowCode);
     Store(device, StorageView(Address(plane), format == VK_FORMAT_D16_UNORM ? Format16Unorm : Format32Float, layers, level, level), code);
+}
+
+void StoreIndependent(AgcDriver::VulkanDevice& device, std::uint8_t* plane, float depth) {
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    auto* const previous = AgcDriver::Graphics::Recorder::Active();
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::Graphics::Recorder recorder(context);
+        recorder.Activate();
+        const auto storage = AgcDriver::Graphics::StorageTexture::Create(context, *context.detiler, AgcDriver::Graphics::DecodeTextureResource(StorageView(Address(plane), Format32Float, 1)), 0);
+        const auto bits = std::bit_cast<std::uint32_t>(depth);
+        const std::array<std::uint32_t, 4> pattern{bits, bits, bits, bits};
+        const char* refusal = nullptr;
+        Require(storage->FillClear(pattern, AgcDriver::Graphics::StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the fill of an R32F storage image over a depth plane was refused");
+        Require(AgcDriver::Graphics::DepthSurfaceStoreBack(context, *storage, true), "the whole-plane storage fill was not stored back");
+        recorder.Submit();
+    }
+    if (previous != nullptr) previous->Activate();
+    device.WaitIdle();
 }
 
 void StoreStencilRow(AgcDriver::VulkanDevice& device, std::uint8_t* stencil) {
@@ -267,6 +292,62 @@ void RetiredSurfaceCase(AgcDriver::VulkanDevice& device, const DepthFastClearHar
     RequireCount(DepthFastClearHarness::Draw(device, shaders, Plane(plane, VK_FORMAT_D32_SFLOAT, htile), {}), clearFirst ? RowPasses : Covered, what);
 }
 
+void DisplacedSurfaceCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint8_t* metadata, const std::string& what) {
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    std::memset(metadata, 0xff, DepthFastClearHarness::HtileBytes);
+    const auto htile = Address(metadata);
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, Plane(plane, VK_FORMAT_D32_SFLOAT, htile), {}));
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, Plane(plane, VK_FORMAT_D16_UNORM), {}));
+    Require(AgcDriver::Graphics::DepthSurfaceAt(Address(plane)), what + ": the D16 surface over the plane is not live");
+    AgcDriver::Graphics::NoteHtileDepthClear(htile, DepthFastClearHarness::HtileBytes);
+    StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 1);
+    Require(AgcDriver::Graphics::StorageTexture::FindPending(Address(plane), PlaneBytes) != nullptr, what + ": the stored row is not pending in a storage image");
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, Plane(plane, VK_FORMAT_D32_SFLOAT, htile), {}), RowPasses, what);
+}
+
+void ShadowedOwnerCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint8_t* stencil, std::uint8_t* other, const std::string& what) {
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    Fill(other, VK_FORMAT_D32_SFLOAT);
+    const DepthFastClearHarness::Surface depthOwner{Address(plane), Address(stencil), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    const DepthFastClearHarness::Surface stencilOwner{Address(other), Address(plane), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, depthOwner, {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}));
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, depthOwner, {}), 0, what + ", before the write");
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, stencilOwner, {}));
+    StoreIndependent(device, plane, 0.75f);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, depthOwner, {}), Covered, what);
+}
+
+void CreationOrderCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint8_t* stencil, std::uint8_t* metadata, bool retiredCreatedLast, bool independent, const std::string& what) {
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    std::memset(metadata, 0xff, DepthFastClearHarness::HtileBytes);
+    const auto htile = Address(metadata);
+    const auto retired = Plane(plane, VK_FORMAT_D32_SFLOAT, htile);
+    const DepthFastClearHarness::Surface owner{Address(plane), Address(stencil), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    if (retiredCreatedLast) static_cast<void>(DepthFastClearHarness::Draw(device, shaders, owner, {}));
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, retired, {}));
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, owner, {.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f}));
+    AgcDriver::Graphics::NoteHtileDepthClear(htile, DepthFastClearHarness::HtileBytes);
+    if (independent) StoreIndependent(device, plane, 0.125f);
+    else StoreRow(device, plane, VK_FORMAT_D32_SFLOAT, 1);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, retired, {}), independent ? 0u : Covered, what);
+}
+
+void ConditionalStoreCase(AgcDriver::VulkanDevice& device, const DepthFastClearHarness::Shaders& shaders, std::uint8_t* plane, std::uint8_t* stencil, std::uint8_t* metadata, std::uint32_t groups, const std::string& what) {
+    Fill(plane, VK_FORMAT_D32_SFLOAT);
+    std::memset(metadata, 0xff, DepthFastClearHarness::HtileBytes);
+    const auto htile = Address(metadata);
+    const auto retired = Plane(plane, VK_FORMAT_D32_SFLOAT, htile);
+    const DepthFastClearHarness::Surface owner{Address(plane), Address(stencil), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
+    const DepthFastClearHarness::DrawOptions initialize{.depthTest = true, .depthWrite = true, .depthCompare = VK_COMPARE_OP_ALWAYS, .minDepth = 0.25f, .maxDepth = 0.25f};
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, retired, initialize));
+    static_cast<void>(DepthFastClearHarness::Draw(device, shaders, owner, initialize));
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, owner, {}), 0, what + ", the owner before the dispatch");
+    AgcDriver::Graphics::NoteHtileDepthClear(htile, DepthFastClearHarness::HtileBytes);
+    if (groups != 0u) Store(device, StorageView(Address(plane), Format32Float, 1), StoreRowInSecondGroupCode, groups, true);
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, owner, {}), groups > 1u ? RowPasses : 0u, what + ", the owner");
+    RequireCount(DepthFastClearHarness::Draw(device, shaders, retired, {}), Covered, what + ", the retired surface");
+}
+
 }
 
 int main() {
@@ -298,6 +379,18 @@ int main() {
         RetireStoresDepthCase(*device, shaders, block.Plane(9), block.Plane(10));
         RetiredSurfaceCase(*device, shaders, block.Plane(19), block.Plane(20), true, "a retired D32 surface with HTILE, a depth clear noted on it, then a storage write over its whole plane, bound again");
         RetiredSurfaceCase(*device, shaders, block.Plane(21), block.Plane(22), false, "a retired D32 surface with HTILE, a storage write over its whole plane, then a depth clear noted on it, bound again");
+        DisplacedSurfaceCase(*device, shaders, block.Plane(23), block.Plane(24), "a D32 surface with HTILE displaced by a live D16 surface over its plane, a depth clear noted on it, then an R32F storage write over its whole plane, bound again");
+        ShadowedOwnerCase(*device, shaders, block.Plane(25), block.Plane(26), block.Plane(27), "a live D32S8 surface owning a depth plane that a newer D32S8 surface binds as its stencil plane, an independent R32F storage image over the whole plane, bound again");
+        for (const bool independent : {false, true}) {
+            for (const bool retiredCreatedLast : {false, true}) {
+                const std::size_t first = 28u + (independent ? 6u : 0u) + (retiredCreatedLast ? 3u : 0u);
+                CreationOrderCase(*device, shaders, block.Plane(first), block.Plane(first + 1u), block.Plane(first + 2u), retiredCreatedLast, independent, std::string("a retired D32 surface with HTILE created ") + (retiredCreatedLast ? "after" : "before") + " the D32S8 surface that took its plane back, a depth clear noted on it, then " + (independent ? "an independent R32F storage image" : "a storage write through the owner") + " over the whole plane, bound again");
+            }
+        }
+        for (const std::uint32_t groups : {0u, 1u, 2u}) {
+            const std::size_t first = 44u + 3u * groups;
+            ConditionalStoreCase(*device, shaders, block.Plane(first), block.Plane(first + 1u), block.Plane(first + 2u), groups, std::string("a retired D32 surface with HTILE displaced by a D32S8 owner, a depth clear noted on it, then ") + (groups == 0u ? "no dispatch" : groups == 1u ? "a dispatch through the owner's plane storage whose only store is in a second workgroup it does not launch" : "a dispatch through the owner's plane storage that stores a row in its second workgroup") + ", bound again");
+        }
 
         constexpr VkStencilOpState equalOne{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_EQUAL, 0xffu, 0u, 1u};
         const DepthFastClearHarness::Surface fresh{Address(block.Plane(11)), Address(block.Plane(12)), 0, false, VK_FORMAT_D32_SFLOAT_S8_UINT};
