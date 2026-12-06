@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -16,6 +17,12 @@
 #include <span>
 #include <string>
 #include <vector>
+
+namespace AgcDriver {
+struct VulkanDeviceTestAccess {
+    static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+}
 
 namespace {
 
@@ -84,7 +91,64 @@ std::shared_ptr<StorageTexture> Store(AgcDriver::VulkanDevice& device, std::uint
     return StorageTexture::FindLive(address, SurfaceBytes);
 }
 
-int RetainedBatch() {
+enum class RetainedBatchCase { Budget, ReleaseOpen, ReleaseSubmitted, EvictSubmitted, ClearSubmitted, WrapperSubmitted };
+
+void CheckReleasedUpload(AgcDriver::VulkanDevice& device, Recorder& recorder, std::uint64_t address, RetainedBatchCase scenario) {
+    const bool submitted = scenario != RetainedBatchCase::ReleaseOpen;
+    std::weak_ptr<StorageTexture> uploaded;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto resource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(address));
+        const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+        auto image = AgcDriver::Graphics::CachedStorageSurface(context, resource);
+        Require(image && image->Cached() && !image->Dirty() && Recorder::Presents() == 0, "expected a clean cached upload before the first present");
+        const auto bytes = image->BudgetBytes();
+        uploaded = image;
+        image.reset();
+        if (submitted) recorder.Submit();
+        const auto retainedBytes = [&] { return submitted ? recorder.InFlightKeptBytes() : recorder.OpenKeptBytes(); };
+        const auto before = retainedBytes();
+        if (scenario == RetainedBatchCase::EvictSubmitted) {
+            const auto replacement = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(address - SurfaceBytes));
+            const auto next = AgcDriver::Graphics::CachedStorageSurface(context, replacement);
+            Require(next && next->Cached(), "replacement upload was not cached");
+        } else if (scenario == RetainedBatchCase::ClearSubmitted) {
+            AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        } else {
+            Require(AgcDriver::Graphics::ReleaseTextureCaches(bytes) == 0, "cache release physically freed an upload still held by a batch");
+        }
+        const auto held = uploaded.lock();
+        Require(held && !held->Cached(), "cache release did not evict the batch's upload");
+        const auto charged = retainedBytes();
+        Require(scenario == RetainedBatchCase::ClearSubmitted ? charged >= before + bytes : charged == before + bytes, "cache release did not charge the evicted upload to its batch");
+        Require((scenario != RetainedBatchCase::ReleaseSubmitted && scenario != RetainedBatchCase::ClearSubmitted) || !recorder.Recording(), "cache release opened a new batch for a submitted upload");
+    }
+    device.WaitIdle();
+    Require(uploaded.expired(), "the evicted upload survived completion of its batch");
+}
+
+void CheckWrapperHeld(AgcDriver::VulkanDevice& device, Recorder& recorder, std::uint64_t base, std::uint32_t surface) {
+    auto image = Store(device, base, surface);
+    Require(image && image->Cached(), "the stored surface has no cached storage image");
+    const auto bytes = image->BudgetBytes();
+    const std::weak_ptr<StorageTexture> used = image;
+    image.reset();
+    Record(device, base + surface * Stride);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(recorder.Recording(), "the dispatch over the cached image was not left in an open batch");
+        recorder.Submit();
+        const auto before = recorder.InFlightKeptBytes();
+        AgcDriver::Graphics::ClearCachedTextures(device.Device());
+        const auto held = used.lock();
+        Require(held && !held->Cached(), "clearing the cache did not evict the image the submitted dispatch uses");
+        Require(recorder.InFlightKeptBytes() == before + bytes, "an evicted image held by a submitted batch only through its shader resources was not charged to that batch");
+    }
+    device.WaitIdle();
+    Require(used.expired(), "the evicted image survived completion of its batch");
+}
+
+int RetainedBatch(RetainedBatchCase scenario) {
 #ifdef _WIN32
     Require(_putenv_s("APS5_TEXTURE_CACHE_MIB", "32") == 0, "cannot set the test cache budget");
     Require(_putenv_s("APS5_NO_RESOURCE_CACHE", "1") == 0, "cannot disable the resource cache for the retained-batch test");
@@ -115,13 +179,27 @@ int RetainedBatch() {
         const auto retainedBytes = retained->BudgetBytes();
         auto* recorder = Recorder::Active();
         Require(recorder != nullptr && recorder->Recording(), "the surface dispatch was not left in an open batch");
-        const auto beforeEviction = recorder->OpenKeptBytes();
-        const auto capacity = static_cast<std::uint32_t>(TestBudget / retainedBytes);
-        Require(capacity + 1u < MaxSurfaces, "the eviction set exceeds the test storage");
-        retained.reset();
-        for (std::uint32_t surface = 1; surface <= capacity; ++surface) Record(*device, base + surface * Stride);
-        Require(StorageTexture::FindLive(base, SurfaceBytes) == nullptr, "surface 0 remained cached after the storage budget was exceeded");
-        Require(recorder->OpenKeptBytes() >= beforeEviction + retainedBytes, "an evicted storage image held by a batch without a shared resource-cache entry was not charged to that batch");
+        if (scenario == RetainedBatchCase::Budget) {
+            const auto beforeEviction = recorder->OpenKeptBytes();
+            {
+                std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+                recorder->KeepBytes(retained.get(), retainedBytes);
+                Require(recorder->OpenKeptBytes() == beforeEviction + retainedBytes, "the batch already counted the newly cached storage image");
+                recorder->ForgetKeptBytes(retained.get());
+            }
+            const auto capacity = static_cast<std::uint32_t>(TestBudget / retainedBytes);
+            Require(capacity + 1u < MaxSurfaces, "the eviction set exceeds the test storage");
+            retained.reset();
+            for (std::uint32_t surface = 1; surface <= capacity; ++surface) Record(*device, base + surface * Stride);
+            Require(StorageTexture::FindLive(base, SurfaceBytes) == nullptr, "surface 0 remained cached after the storage budget was exceeded");
+            Require(recorder->OpenKeptBytes() >= beforeEviction + retainedBytes, "an evicted storage image held by a batch without a shared resource-cache entry was not charged to that batch");
+        } else if (scenario == RetainedBatchCase::WrapperSubmitted) {
+            retained.reset();
+            device->WaitIdle();
+            CheckWrapperHeld(*device, *recorder, base, MaxSurfaces - 1u);
+        } else {
+            CheckReleasedUpload(*device, *recorder, base + (MaxSurfaces - 1u) * Stride, scenario);
+        }
     } catch (...) {
         release();
         throw;
@@ -241,7 +319,12 @@ int Stalled(bool enabled) {
 
 int main(int argc, char** argv) {
     try {
-        if (argc == 2 && std::string(argv[1]) == "--retained-batch") return RetainedBatch();
+        if (argc == 2 && std::string(argv[1]) == "--retained-batch") return RetainedBatch(RetainedBatchCase::Budget);
+        if (argc == 2 && std::string(argv[1]) == "--release-open") return RetainedBatch(RetainedBatchCase::ReleaseOpen);
+        if (argc == 2 && std::string(argv[1]) == "--release-submitted") return RetainedBatch(RetainedBatchCase::ReleaseSubmitted);
+        if (argc == 2 && std::string(argv[1]) == "--evict-submitted") return RetainedBatch(RetainedBatchCase::EvictSubmitted);
+        if (argc == 2 && std::string(argv[1]) == "--clear-submitted") return RetainedBatch(RetainedBatchCase::ClearSubmitted);
+        if (argc == 2 && std::string(argv[1]) == "--wrapper-submitted") return RetainedBatch(RetainedBatchCase::WrapperSubmitted);
         if (argc == 2 && std::string(argv[1]) == "--stalled") return Stalled(true);
         if (argc == 2 && std::string(argv[1]) == "--stalled-unset") return Stalled(false);
         const bool budgetOnly = argc == 2 && std::string(argv[1]) == "--budget-only";
