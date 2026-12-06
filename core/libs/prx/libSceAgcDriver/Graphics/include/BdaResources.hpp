@@ -30,6 +30,7 @@ public:
     VkDescriptorBufferInfo Fault() const;
     void CheckFault() const;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeWrittenPages() const;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> TakeCoarseWrittenPages() const;
     std::vector<GuestBufferMemory::StorePage> TakeStorePages() const;
     bool StorePages() const { return pages != nullptr; }
     void RecordStorePageGather(Recorder& recorder) const;
@@ -87,6 +88,8 @@ private:
     void markWrittenPages(const BdaResources& record) const;
     void collectStorePages() const;
     void attachStorePages() const;
+    void buildTable(const Context& context, const GuestBufferMemory& memory);
+    void buildStoreTargets(const Context& context, const std::vector<GuestBufferMemory::StoreSpan>& spans);
     void checkSrtGuard(const BdaResources& faults) const;
     std::span<std::byte> faultBytes() const;
     std::shared_ptr<Buffer> table;
@@ -110,6 +113,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> imageTableRanges;
     std::vector<SrtGuardFaults> srtGuards;
     mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> writtenPages;
+    mutable std::vector<std::pair<std::uint64_t, std::uint64_t>> coarseWrittenPages;
 };
 
 }
