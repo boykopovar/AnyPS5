@@ -1,7 +1,8 @@
 #include "prx/libSceXml/src/Node.hpp"
 
 #include "prx/libSceXml/src/Document.hpp"
-#include "prx/libSceXml/src/WritableTree.hpp"
+#include "prx/libSceXml/src/NodeList.hpp"
+
 #include "prx/libc/include/General.hpp"
 
 #include <cerrno>
@@ -13,7 +14,15 @@ namespace XmlDom {
 
 namespace {
 
-constexpr std::uint32_t InvalidNodeType = 0xffffffffu;
+constexpr std::uint32_t InvalidNodeType = 0xffffffff;
+
+Generation* GenerationOf(const XmlNode* self) {
+    if (self->id.first == nullptr) return nullptr;
+    Generation* generation = static_cast<Generation*>(self->id.first);
+    if (!generation->alive) throw std::logic_error("sce::Xml::Dom::Node: reading a node after its builder parsed again or terminated reads freed memory in 13.42");
+    return generation;
+}
+
 constexpr std::size_t XmlNodeIdFieldsSize = offsetof(XmlNodeId, flag) + sizeof(std::uint8_t);
 
 template <typename T>
@@ -39,13 +48,6 @@ XmlNode ReadGuestNode(const XmlNode* self, const char* function) {
     return local;
 }
 
-Generation* GenerationOf(const XmlNode& local, const char* function) {
-    if (local.id.first == nullptr) return nullptr;
-    auto* generation = static_cast<Generation*>(local.id.first);
-    if (!generation->alive) throw std::logic_error(std::string(function) + ": reading a node after its builder parsed again or terminated reads freed memory in 13.42");
-    return generation;
-}
-
 void WriteNodeId(XmlNodeId* result, XmlNodeId value, const char* function) {
     if (result == nullptr) throw std::invalid_argument(std::string(function) + ": null result");
     if (!CopyOutGuest(result, value, XmlNodeIdFieldsSize)) throw std::logic_error(std::string(function) + ": writing to an unwritable NodeId result");
@@ -55,61 +57,126 @@ void WriteInvalidNodeId(XmlNodeId* result, const char* function) {
     WriteNodeId(result, XmlNodeId{nullptr, nullptr, 0}, function);
 }
 
-void WriteString(XmlString* result, XmlString value, const char* function) {
-    if (result == nullptr) throw std::invalid_argument(std::string(function) + ": null result");
-    if (!CopyOutGuest(result, value)) throw std::logic_error(std::string(function) + ": writing to an unwritable String result");
-}
-
 }
 
 void NodeCreate(XmlNode* self, const XmlNodeId& id) {
-    if (self == nullptr) return;
-    XmlNode local{};
-    local.id.first = id.first;
-    local.id.second = id.second;
-    local.id.flag = id.flag;
-    local.document = id.first;
-    local.node = id.second;
-    for (int i = 0; i < 3; ++i) local.state[i] = 0;
-    if (!CopyOutGuest(self, local, XmlNodeIdFieldsSize)) {
-        throw std::logic_error("sce::Xml::Dom::Node::Node: writing to an unwritable Node");
-    }
-    const auto* srcTail = reinterpret_cast<const std::uint8_t*>(&local) + offsetof(XmlNode, document);
-    auto* dstTail = reinterpret_cast<std::uint8_t*>(self) + offsetof(XmlNode, document);
-    if (!CopyOutGuest(dstTail, *srcTail, sizeof(XmlNode) - offsetof(XmlNode, document))) {
-        throw std::logic_error("sce::Xml::Dom::Node::Node: writing to an unwritable Node");
-    }
+    self->id.first = id.first;
+    self->id.second = id.second;
+    self->id.flag = id.flag;
+    self->document = id.first;
+    self->node = id.second;
+    for (int i = 0; i < 3; ++i) self->state[i] = 0;
 }
 
 void NodeDestroy(XmlNode*) {
 }
 
 std::uint32_t NodeTypeOf(const XmlNode* self) {
-    const XmlNode local = ReadGuestNode(self, "sce::Xml::Dom::Node::getNodeType");
-    const Generation* generation = GenerationOf(local, "sce::Xml::Dom::Node::getNodeType");
+    const Generation* generation = GenerationOf(self);
     if (generation == nullptr) return InvalidNodeType;
-    return GenerationNodeType(*generation, local.id);
+    return GenerationNodeType(*generation, self->id);
 }
 
 bool NodeHasChildNodes(const XmlNode* self) {
-    const XmlNode local = ReadGuestNode(self, "sce::Xml::Dom::Node::hasChildNodes");
-    const Generation* generation = GenerationOf(local, "sce::Xml::Dom::Node::hasChildNodes");
+    const Generation* generation = GenerationOf(self);
     if (generation == nullptr) return false;
-    return GenerationHasChildNodes(*generation, local.id);
+    return GenerationHasChildNodes(*generation, self->id);
 }
 
 bool NodeHasAttributes(const XmlNode* self) {
-    const XmlNode local = ReadGuestNode(self, "sce::Xml::Dom::Node::hasAttributes");
-    const Generation* generation = GenerationOf(local, "sce::Xml::Dom::Node::hasAttributes");
+    const Generation* generation = GenerationOf(self);
     if (generation == nullptr) return false;
-    return GenerationHasAttributes(*generation, local.id);
+    return GenerationHasAttributes(*generation, self->id);
+}
+
+XmlNodeId* NodeRelative(XmlNodeId* result, const XmlNode* self, NodeQuery query) {
+    if (self == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Node: null object");
+    if (self->document == nullptr) {
+        result->first = nullptr;
+        result->second = nullptr;
+        result->flag = 0;
+        return result;
+    }
+    Generation* generation = static_cast<Generation*>(self->document);
+    if (!generation->alive) throw std::logic_error("sce::Xml::Dom::Node: reading a node after its builder parsed again or terminated reads freed memory in 13.42");
+    return GenerationNode(result, *generation, query, self->id);
+}
+
+namespace {
+
+constexpr std::uint32_t DeclarationNode = 0;
+constexpr std::uint32_t AttributeNode = 1;
+constexpr std::uint32_t ElementNode = 4;
+constexpr char DeclarationName[] = "xml";
+constexpr char DeclarationValue[] = "version=\"1.0\"";
+
+Generation* LiveGeneration(XmlString* result, const XmlNode* self) {
+    if (self == nullptr || result == nullptr) throw std::invalid_argument("sce::Xml::Dom::Node: null object");
+    if (self->document == nullptr) return nullptr;
+    Generation* generation = static_cast<Generation*>(self->document);
+    if (!generation->alive) throw std::logic_error("sce::Xml::Dom::Node: reading a node after its builder parsed again or terminated reads freed memory in 13.42");
+    return generation;
+}
+
+XmlString* SetConstant(XmlString* result, const char* text, std::size_t size) {
+    result->buffer = text;
+    result->size = size;
+    return result;
+}
+
+}
+
+XmlString* NodeName(XmlString* result, const XmlNode* self) {
+    Generation* generation = LiveGeneration(result, self);
+    if (generation == nullptr) return SetConstant(result, nullptr, 0);
+    switch (GenerationNodeType(*generation, self->id)) {
+    case DeclarationNode: return SetConstant(result, DeclarationName, sizeof(DeclarationName) - 1);
+    case ElementNode: return GenerationString(result, *generation, StringQuery::NodeName, self->id);
+    case AttributeNode: return GenerationString(result, *generation, StringQuery::AttributeName, self->id);
+    default: return SetConstant(result, nullptr, 0);
+    }
+}
+
+XmlString* NodeValue(XmlString* result, const XmlNode* self) {
+    Generation* generation = LiveGeneration(result, self);
+    if (generation == nullptr) return SetConstant(result, nullptr, 0);
+    switch (GenerationNodeType(*generation, self->id)) {
+    case DeclarationNode: return SetConstant(result, DeclarationValue, sizeof(DeclarationValue) - 1);
+    case AttributeNode: return GenerationString(result, *generation, StringQuery::AttributeValue, self->id);
+    default: return GenerationString(result, *generation, StringQuery::Text, self->id);
+    }
+}
+
+namespace {
+
+constexpr int NodeListMissing = static_cast<int>(0x80850003);
+constexpr int NodeWithoutDocument = static_cast<int>(0x80850002);
+
+int FillNodeList(const XmlNode* self, XmlHandle* list, int (*fill)(Generation&, XmlNodeId, XmlHandle*)) {
+    if (self == nullptr) throw std::invalid_argument("sce::Xml::Dom::Node: null object");
+    if (list == nullptr) return NodeListMissing;
+    if (self->document == nullptr) return NodeWithoutDocument;
+    if (list->impl == nullptr) return ListNotInitialized;
+    Generation* generation = static_cast<Generation*>(self->document);
+    if (!generation->alive) throw std::logic_error("sce::Xml::Dom::Node: reading a node after its builder parsed again or terminated reads freed memory in 13.42");
+    return fill(*generation, self->id, list);
+}
+
+}
+
+int NodeChildNodes(const XmlNode* self, XmlHandle* list) {
+    return FillNodeList(self, list, &GenerationChildren);
+}
+
+int NodeAttributes(const XmlNode* self, XmlHandle* list) {
+    return FillNodeList(self, list, &GenerationAttributes);
 }
 
 XmlNodeId* NodeAppendChild(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
     constexpr const char* fn = "sce::Xml::Dom::Node::appendChild";
     if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
     const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
+    Generation* generation = GenerationOf(&local);
     if (generation == nullptr) {
         WriteInvalidNodeId(result, fn);
         return result;
@@ -122,7 +189,7 @@ XmlNodeId* NodeRemoveChild(XmlNodeId* result, XmlNode* self, XmlNodeId child) {
     constexpr const char* fn = "sce::Xml::Dom::Node::removeChild";
     if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
     const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
+    Generation* generation = GenerationOf(&local);
     if (generation == nullptr) {
         WriteInvalidNodeId(result, fn);
         return result;
@@ -135,7 +202,7 @@ XmlNodeId* NodeInsertBefore(XmlNodeId* result, XmlNode* self, XmlNodeId newChild
     constexpr const char* fn = "sce::Xml::Dom::Node::insertBefore";
     if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
     const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
+    Generation* generation = GenerationOf(&local);
     if (generation == nullptr) {
         WriteInvalidNodeId(result, fn);
         return result;
@@ -144,120 +211,11 @@ XmlNodeId* NodeInsertBefore(XmlNodeId* result, XmlNode* self, XmlNodeId newChild
     return result;
 }
 
-XmlString* NodeGetNodeName(XmlString* result, const XmlNode* self) {
-    constexpr const char* fn = "sce::Xml::Dom::Node::getNodeName";
-    if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
-    const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
-    if (generation == nullptr) {
-        WriteString(result, XmlString{nullptr, 0}, fn);
-        return result;
-    }
-    const std::uint32_t type = GenerationNodeType(*generation, local.id);
-    const StringQuery query = type == NodeTypeAttribute ? StringQuery::AttributeName : StringQuery::NodeName;
-    WriteString(result, GenerationQueryString(*generation, query, local.id), fn);
-    return result;
-}
-
-XmlString* NodeGetNodeValue(XmlString* result, const XmlNode* self) {
-    constexpr const char* fn = "sce::Xml::Dom::Node::getNodeValue";
-    if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
-    const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
-    if (generation == nullptr) {
-        WriteString(result, XmlString{nullptr, 0}, fn);
-        return result;
-    }
-    const std::uint32_t type = GenerationNodeType(*generation, local.id);
-    if (type == NodeTypeAttribute) {
-        WriteString(result, GenerationQueryString(*generation, StringQuery::AttributeValue, local.id), fn);
-        return result;
-    }
-    if (type == NodeTypeText) {
-        WriteString(result, GenerationQueryString(*generation, StringQuery::Text, local.id), fn);
-        return result;
-    }
-    if ((~type & 7u) == 0 && type != InvalidNodeType) {
-        WriteString(result, GenerationQueryString(*generation, StringQuery::SkippedText, local.id), fn);
-        return result;
-    }
-    WriteString(result, XmlString{nullptr, 0}, fn);
-    return result;
-}
-
-XmlNodeId* NodeGetFirstChild(XmlNodeId* result, const XmlNode* self) {
-    constexpr const char* fn = "sce::Xml::Dom::Node::getFirstChild";
-    if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
-    const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
-    if (generation == nullptr) {
-        WriteInvalidNodeId(result, fn);
-        return result;
-    }
-    WriteNodeId(result, GenerationQueryNode(*generation, NodeQuery::FirstChild, local.id), fn);
-    return result;
-}
-
-XmlNodeId* NodeGetLastChild(XmlNodeId* result, const XmlNode* self) {
-    constexpr const char* fn = "sce::Xml::Dom::Node::getLastChild";
-    if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
-    const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
-    if (generation == nullptr) {
-        WriteInvalidNodeId(result, fn);
-        return result;
-    }
-    WriteNodeId(result, GenerationQueryNode(*generation, NodeQuery::LastChild, local.id), fn);
-    return result;
-}
-
-XmlNodeId* NodeGetNextSibling(XmlNodeId* result, const XmlNode* self) {
-    constexpr const char* fn = "sce::Xml::Dom::Node::getNextSibling";
-    if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
-    const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
-    if (generation == nullptr) {
-        WriteInvalidNodeId(result, fn);
-        return result;
-    }
-    WriteNodeId(result, GenerationQueryNode(*generation, NodeQuery::Sibling, local.id), fn);
-    return result;
-}
-
-XmlNodeId* NodeGetParentNode(XmlNodeId* result, const XmlNode* self) {
-    constexpr const char* fn = "sce::Xml::Dom::Node::getParentNode";
-    if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
-    const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
-    if (generation == nullptr) {
-        WriteInvalidNodeId(result, fn);
-        return result;
-    }
-    WriteNodeId(result, GenerationQueryNode(*generation, NodeQuery::Parent, local.id), fn);
-    return result;
-}
-
-int NodeGetChildNodes(const XmlNode* self, XmlHandle* list) {
-    constexpr const char* fn = "sce::Xml::Dom::Node::getChildNodes";
-    const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
-    if (generation == nullptr) return static_cast<int>(0x80850002);
-    return GenerationChildNodes(*generation, local.id, list);
-}
-
-int NodeGetAttributes(const XmlNode* self, XmlHandle* list) {
-    constexpr const char* fn = "sce::Xml::Dom::Node::getAttributes";
-    const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
-    if (generation == nullptr) return static_cast<int>(0x80850002);
-    return GenerationAttributes(*generation, local.id, list);
-}
-
 XmlHandle* NodeGetOwnerDocument(XmlHandle* result, const XmlNode* self) {
     constexpr const char* fn = "sce::Xml::Dom::Node::getOwnerDocument";
     if (result == nullptr) throw std::invalid_argument(std::string(fn) + ": null result");
     const XmlNode local = ReadGuestNode(self, fn);
-    Generation* generation = GenerationOf(local, fn);
+    Generation* generation = GenerationOf(&local);
     if (generation == nullptr) {
         const XmlHandle empty{nullptr};
         if (!CopyOutGuest(result, empty)) throw std::logic_error(std::string(fn) + ": unwritable result");

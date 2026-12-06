@@ -1,0 +1,191 @@
+#include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestLocale.hpp"
+
+#include <algorithm>
+#include <array>
+#include <atomic>
+#include <cstdint>
+#include <cstring>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace GuestLocale {
+LibcxxFacet* LibcxxClassicCtype_nid_no_patch();
+}
+
+struct GuestLocale::LibcxxLocaleImp {
+    std::atomic<std::int64_t> sharedOwners;
+    std::vector<GuestLocale::LibcxxFacet*> facets;
+    const char* name;
+};
+
+namespace {
+
+using GuestLocale::LibcxxFacet;
+using GuestLocale::LibcxxLocale;
+using GuestLocale::LibcxxLocaleId;
+using GuestLocale::LibcxxLocaleImp;
+
+LibcxxFacet unprovidedFacet {};
+
+LibcxxLocaleId* const classicFacetIds[] {
+    &_ZNSt3__15ctypeIcE2idE_nid_postfix,
+    &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix,
+    &_ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix,
+    &_ZNSt3__17collateIcE2idE_nid_postfix,
+    &_ZNSt3__18messagesIcE2idE_nid_postfix,
+    &_ZNSt3__18numpunctIcE2idE_nid_postfix,
+    &_ZNSt3__18numpunctIwE2idE_nid_postfix,
+    &_ZNSt3__18time_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix,
+};
+
+bool IsInstallableFacet(const LibcxxFacet* facet) {
+    return facet != nullptr && reinterpret_cast<std::uintptr_t>(facet) % alignof(std::int64_t) == 0
+        && facet->vtable != nullptr && facet->vtable->onZeroShared != nullptr;
+}
+
+void AddShared(LibcxxFacet* facet) {
+    if (facet == &unprovidedFacet) return;
+    std::atomic_ref<std::int64_t>(facet->sharedOwners).fetch_add(1, std::memory_order_relaxed);
+}
+
+void ReleaseShared(LibcxxFacet* facet) {
+    if (facet == &unprovidedFacet) return;
+    if (std::atomic_ref<std::int64_t>(facet->sharedOwners).fetch_sub(1, std::memory_order_acq_rel) == 0)
+        facet->vtable->onZeroShared(facet);
+}
+
+void Acquire(LibcxxLocaleImp* imp) {
+    imp->sharedOwners.fetch_add(1, std::memory_order_relaxed);
+}
+
+void Release(LibcxxLocaleImp* imp) {
+    if (imp->sharedOwners.fetch_sub(1, std::memory_order_acq_rel) != 0) return;
+    std::unique_ptr<LibcxxLocaleImp> owned(imp);
+    for (LibcxxFacet* facet : owned->facets)
+        if (facet != nullptr) ReleaseShared(facet);
+}
+
+LibcxxLocaleImp* MakeClassic() {
+    auto imp = std::make_unique<LibcxxLocaleImp>(0, std::vector<LibcxxFacet*>{}, "C");
+    for (LibcxxLocaleId* id : classicFacetIds) {
+        const auto index = static_cast<std::size_t>(_ZNSt3__16locale2id5__getEv_nid_postfix(id));
+        if (index >= imp->facets.size()) imp->facets.resize(index + 1);
+        imp->facets[index] = id == &_ZNSt3__15ctypeIcE2idE_nid_postfix
+            ? GuestLocale::LibcxxClassicCtype_nid_no_patch()
+            : &unprovidedFacet;
+    }
+    return imp.release();
+}
+
+const LibcxxLocale& Classic() {
+    static const LibcxxLocale classic {MakeClassic()};
+    return classic;
+}
+
+LibcxxLocaleImp* ImpOf(const LibcxxLocale* locale) {
+    if (locale == nullptr || locale->imp == nullptr) APS5_INVALID_ARG_EX;
+    return locale->imp;
+}
+
+LibcxxFacet* FacetAt(const LibcxxLocale* locale, LibcxxLocaleId* id) {
+    const LibcxxLocaleImp* imp = ImpOf(locale);
+    const auto index = static_cast<std::size_t>(_ZNSt3__16locale2id5__getEv_nid_postfix(id));
+    return index < imp->facets.size() ? imp->facets[index] : nullptr;
+}
+
+}
+
+extern "C" {
+
+void APS5_VABI _ZNSt3__16localeC1Ev_nid_postfix(LibcxxLocale* self) {
+    if (self == nullptr) APS5_INVALID_ARG_EX;
+    self->imp = Classic().imp;
+    Acquire(self->imp);
+}
+
+void APS5_VABI _ZNSt3__16localeC1ERKS0__nid_postfix(LibcxxLocale* self, const LibcxxLocale* other) {
+    if (self == nullptr) APS5_INVALID_ARG_EX;
+    LibcxxLocaleImp* imp = ImpOf(other);
+    self->imp = imp;
+    Acquire(imp);
+}
+
+void APS5_VABI _ZNSt3__16localeD1Ev_nid_postfix(LibcxxLocale* self) {
+    Release(ImpOf(self));
+}
+
+const LibcxxLocale* APS5_VABI _ZNSt3__16localeaSERKS0__nid_postfix(LibcxxLocale* self, const LibcxxLocale* other) {
+    LibcxxLocaleImp* previous = ImpOf(self);
+    LibcxxLocaleImp* imp = ImpOf(other);
+    Acquire(imp);
+    self->imp = imp;
+    Release(previous);
+    return self;
+}
+
+void APS5_VABI _ZNSt3__16locale14__install_ctorERKS0_PNS0_5facetEl_nid_postfix(
+    LibcxxLocale* self, const LibcxxLocale* other, LibcxxFacet* facet, std::int64_t id
+) {
+    if (self == nullptr) APS5_INVALID_ARG_EX;
+    const LibcxxLocaleImp* source = ImpOf(other);
+    if (facet == nullptr) {
+        self->imp = other->imp;
+        Acquire(self->imp);
+        return;
+    }
+    if (!IsInstallableFacet(facet) || id < 0) APS5_INVALID_ARG_EX;
+    const auto index = static_cast<std::size_t>(id);
+    std::unique_ptr<LibcxxLocaleImp> imp;
+    try {
+        imp = std::make_unique<LibcxxLocaleImp>(0, source->facets, "*");
+        imp->facets.resize(std::max(imp->facets.size(), index + 1));
+    } catch (...) {
+        AddShared(facet);
+        ReleaseShared(facet);
+        throw;
+    }
+    for (LibcxxFacet* installed : imp->facets)
+        if (installed != nullptr) AddShared(installed);
+    AddShared(facet);
+    LibcxxFacet* replaced = std::exchange(imp->facets[index], facet);
+    if (replaced != nullptr) ReleaseShared(replaced);
+    self->imp = imp.release();
+}
+
+const LibcxxLocale* APS5_VABI _ZNSt3__16locale7classicEv_nid_postfix() {
+    return &Classic();
+}
+
+void* APS5_VABI _ZNKSt3__16locale4nameEv_nid_postfix(void* result, const LibcxxLocale* self) {
+    const char* name = ImpOf(self)->name;
+    const std::size_t size = std::strlen(name);
+    std::array<char, 24> representation{};
+    representation[0] = static_cast<char>(2 * size);
+    std::memcpy(representation.data() + 1, name, size);
+    if (!GuestCopyOut_nid_no_patch(result, representation.data(), representation.size())) APS5_INVALID_ARG_EX;
+    return result;
+}
+
+bool APS5_VABI _ZNKSt3__16localeeqERKS0__nid_postfix(const LibcxxLocale* self, const LibcxxLocale* other) {
+    const LibcxxLocaleImp* left = ImpOf(self);
+    const LibcxxLocaleImp* right = ImpOf(other);
+    return left == right || (std::strcmp(left->name, "*") != 0 && std::strcmp(left->name, right->name) == 0);
+}
+
+bool APS5_VABI _ZNKSt3__16locale9has_facetERNS0_2idE_nid_postfix(const LibcxxLocale* self, LibcxxLocaleId* id) {
+    return FacetAt(self, id) != nullptr;
+}
+
+LibcxxFacet* APS5_VABI _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(const LibcxxLocale* self, LibcxxLocaleId* id) {
+    LibcxxFacet* facet = FacetAt(self, id);
+    if (facet == nullptr) __cxa_bad_cast_nid_postfix();
+    if (facet == &unprovidedFacet) NotImplemented_nid_no_patch(__func__);
+    return facet;
+}
+
+}

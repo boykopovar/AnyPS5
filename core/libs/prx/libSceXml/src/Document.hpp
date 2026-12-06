@@ -51,10 +51,14 @@ enum class NodeQuery { Root, DocRoot, FirstChild, Sibling, Parent, LastChild, Fi
 enum class StringQuery { NodeName, Text, SkippedText, AttributeName, AttributeValue, Entity };
 enum class NumberQuery { NodeType, EntityType, HasChildNodes, HasAttributes };
 
+XmlNodeId* GenerationNode(XmlNodeId* result, Generation& generation, NodeQuery query, XmlNodeId node);
 XmlNodeId* DocumentNode(XmlNodeId* result, const XmlHandle* document, NodeQuery query, XmlNodeId node);
+XmlString* GenerationString(XmlString* result, Generation& generation, StringQuery query, XmlNodeId node);
 XmlString* DocumentString(XmlString* result, const XmlHandle* document, StringQuery query, XmlNodeId node);
 XmlString* DocumentAttribute(XmlString* result, const XmlHandle* document, XmlNodeId node, const XmlString* name);
 std::uint32_t DocumentNumber(const XmlHandle* document, NumberQuery query, XmlNodeId node);
+int GenerationChildren(Generation& generation, XmlNodeId node, XmlHandle* list);
+int GenerationAttributes(Generation& generation, XmlNodeId node, XmlHandle* list);
 int DocumentChildNodes(const XmlHandle* document, XmlNodeId node, XmlHandle* list);
 int DocumentAttributes(const XmlHandle* document, XmlNodeId node, XmlHandle* list);
 XmlNodeId NodeListFindByName(const XmlHandle* list, const std::string& name);
@@ -65,10 +69,6 @@ std::uint32_t GenerationNodeType(const Generation& generation, XmlNodeId id);
 bool GenerationHasChildNodes(const Generation& generation, XmlNodeId id);
 bool GenerationHasAttributes(const Generation& generation, XmlNodeId id);
 const char* GenerationNodeName(const Generation& generation, XmlNodeId id);
-XmlNodeId GenerationQueryNode(Generation& generation, NodeQuery query, XmlNodeId node);
-XmlString GenerationQueryString(Generation& generation, StringQuery query, XmlNodeId node);
-int GenerationChildNodes(Generation& generation, XmlNodeId node, XmlHandle* list);
-int GenerationAttributes(Generation& generation, XmlNodeId node, XmlHandle* list);
 XmlNodeId GenerationAppendChild(Generation& generation, XmlNodeId parent, XmlNodeId child);
 XmlNodeId GenerationRemoveChild(Generation& generation, XmlNodeId parent, XmlNodeId child);
 XmlNodeId GenerationInsertBefore(Generation& generation, XmlNodeId parent, XmlNodeId newChild, XmlNodeId refChild);

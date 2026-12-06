@@ -101,14 +101,14 @@ class ExportGapTests(unittest.TestCase):
             inventory = Path(directory) / "expected.txt"
             inventory.write_text("\n".join(sorted([present, missing, unknown])), encoding="utf-8")
             args = ["--module", MODULE, "--db", str(db)]
-            expected = run_tool(root, prx, args + ["--nids", str(inventory)])
+            expected = run_tool_with_stderr(root, prx, args + ["--nids", str(inventory)])
             self.assertEqual(expected[0], 0)
-            self.assertIn("1 missing, 1 already provided, 1 unknown", expected[1])
+            self.assertIn("1 missing, 1 already provided, 1 unknown", expected[2])
             elf = Path(directory) / "module.prx"
             for build in (build_elf, build_sce_module):
                 with self.subTest(build=build.__name__):
                     elf.write_bytes(build(symbols))
-                    self.assertEqual(run_tool(root, prx, args + ["--elf", str(elf)]), expected)
+                    self.assertEqual(run_tool_with_stderr(root, prx, args + ["--elf", str(elf)]), expected)
 
     def test_elf_input_errors_preserve_output(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -674,6 +674,20 @@ class ExportGapTests(unittest.TestCase):
             for line in out.read_text(encoding="utf-8").split("\n"):
                 if line:
                     self.assertEqual(len(line), 11)
+
+    def test_standard_output_without_out_holds_only_missing_nids(self):
+        first = nid_names.compute_nid("sceExampleAlpha")
+        second = nid_names.compute_nid("sceExampleBeta")
+        with tempfile.TemporaryDirectory() as directory:
+            root, prx, tables = tree(directory)
+            write_module(prx, MODULE, {"Export.cpp": "int APS5_VABI sceExampleAlpha(void) { return 0; }\n"})
+            write_table(tables, MODULE, [first, second])
+            db = write_db(directory, [(first, "sceExampleAlpha"), (second, "sceExampleBeta")])
+            code, output, error = run_tool_with_stderr(root, prx, ["--module", MODULE, "--export-table", str(tables), "--db", str(db)])
+            self.assertEqual(code, 0)
+            self.assertEqual(output.splitlines(), [second])
+            self.assertIn(f"{MODULE}: 1 missing", error)
+            self.assertIn(f"missing {second} sceExampleBeta", error)
 
     def test_self_call_in_header_is_reported(self):
         nid = nid_names.compute_nid("sceExampleHeaderCall")

@@ -872,7 +872,7 @@ int APS5_VABI _ZNK3sce3Xml13AttributeList9getLengthEv(const XmlHandle* self) {
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom4Node11getNodeNameEv(XmlString* result, const XmlNode* self) {
-    return XmlDom::NodeGetNodeName(result, self);
+    return XmlDom::NodeName(result, self);
 }
 
 std::uint32_t APS5_VABI _ZNK3sce3Xml3Dom4Node11getNodeTypeEv(const XmlNode* self) {
@@ -887,15 +887,15 @@ bool APS5_VABI _ZNK3sce3Xml3Dom4Node11isAvailableEv(const XmlNode* self) {
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node12getLastChildEv(XmlNodeId* result, const XmlNode* self) {
-    return XmlDom::NodeGetLastChild(result, self);
+    return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::LastChild);
 }
 
 XmlString* APS5_VABI _ZNK3sce3Xml3Dom4Node12getNodeValueEv(XmlString* result, const XmlNode* self) {
-    return XmlDom::NodeGetNodeValue(result, self);
+    return XmlDom::NodeValue(result, self);
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom4Node13getAttributesEPNS1_8NodeListE(const XmlNode* self, XmlHandle* list) {
-    return XmlDom::NodeGetAttributes(self, list);
+    return XmlDom::NodeAttributes(self, list);
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom4Node13getAttributesEv() {
@@ -903,7 +903,7 @@ int APS5_VABI _ZNK3sce3Xml3Dom4Node13getAttributesEv() {
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom4Node13getChildNodesEPNS1_8NodeListE(const XmlNode* self, XmlHandle* list) {
-    return XmlDom::NodeGetChildNodes(self, list);
+    return XmlDom::NodeChildNodes(self, list);
 }
 
 int APS5_VABI _ZNK3sce3Xml3Dom4Node13getChildNodesEv() {
@@ -911,11 +911,11 @@ int APS5_VABI _ZNK3sce3Xml3Dom4Node13getChildNodesEv() {
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node13getFirstChildEv(XmlNodeId* result, const XmlNode* self) {
-    return XmlDom::NodeGetFirstChild(result, self);
+    return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::FirstChild);
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node13getParentNodeEv(XmlNodeId* result, const XmlNode* self) {
-    return XmlDom::NodeGetParentNode(result, self);
+    return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::Parent);
 }
 
 bool APS5_VABI _ZNK3sce3Xml3Dom4Node13hasAttributesEv(const XmlNode* self) {
@@ -927,7 +927,7 @@ bool APS5_VABI _ZNK3sce3Xml3Dom4Node13hasChildNodesEv(const XmlNode* self) {
 }
 
 XmlNodeId* APS5_VABI _ZNK3sce3Xml3Dom4Node14getNextSiblingEv(XmlNodeId* result, const XmlNode* self) {
-    return XmlDom::NodeGetNextSibling(result, self);
+    return XmlDom::NodeRelative(result, self, XmlDom::NodeQuery::Sibling);
 }
 
 XmlHandle* APS5_VABI _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv(XmlHandle* result, const XmlNode* self) {
