@@ -643,7 +643,8 @@ EnvironmentVariables ProcessEnvironment() {
         const auto equals = entry.find('=');
         if (equals == std::string::npos || equals == 0u) continue;
         const auto name = entry.substr(0, equals);
-        if (RecipeVariableAllowed(name)) all.emplace_back(name, entry.substr(equals + 1u));
+        if (!RecipeVariableAllowed(name) || std::ranges::any_of(all, [&](const auto& kept) { return kept.first == name; })) continue;
+        all.emplace_back(name, entry.substr(equals + 1u));
     }
     return RecipeEnvironment(all);
 }
@@ -1758,8 +1759,10 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 }
             }
             if (exit != Exit::Abort) {
-                if (written) std::fprintf(stderr, "[run-report] wrote %s\n", reportPath.filename().string().c_str());
-                else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
+                if (written) {
+                    const auto shown = reportPath.u8string();
+                    std::fprintf(stderr, "[run-report] wrote %s\n", reinterpret_cast<const char*>(shown.c_str()));
+                } else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
             }
         } catch (const std::exception& failure) {
             if (exit != Exit::Abort) std::fprintf(stderr, "[run-report] could not write the report: %s\n", failure.what());

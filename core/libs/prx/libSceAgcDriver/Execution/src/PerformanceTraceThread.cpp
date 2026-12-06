@@ -14,6 +14,24 @@ void PerformanceTrace::CountOwnedDraw(const char* scope, std::uint64_t amount) {
 std::uint64_t PerformanceTrace::OwnedDrawUnbound() {
     return ownedDrawUnbound.load(std::memory_order_relaxed);
 }
+
+std::array<std::array<std::atomic<std::uint64_t>, 4>, AllocationPoolNames.size()> PerformanceTrace::allocationCounts{};
+
+void PerformanceTrace::AddAllocation(AllocationPool pool, std::uint64_t bytes, bool freed) noexcept {
+    auto& counts = allocationCounts[static_cast<std::size_t>(pool)];
+    const std::size_t first = freed ? 2 : 0;
+    counts[first].fetch_add(1, std::memory_order_relaxed);
+    counts[first + 1].fetch_add(bytes, std::memory_order_relaxed);
+}
+
+Allocations PerformanceTrace::AllocationTotals() {
+    Allocations totals{};
+    for (std::size_t index = 0; index < totals.size(); ++index) {
+        const auto& counts = allocationCounts[index];
+        totals[index] = {counts[0].load(std::memory_order_relaxed), counts[1].load(std::memory_order_relaxed), counts[2].load(std::memory_order_relaxed), counts[3].load(std::memory_order_relaxed)};
+    }
+    return totals;
+}
 thread_local TraceThread* PerformanceTrace::local = nullptr;
 thread_local const char* PerformanceTrace::localName = nullptr;
 std::atomic<TraceThread* (*)()> PerformanceTrace::binder{nullptr};
