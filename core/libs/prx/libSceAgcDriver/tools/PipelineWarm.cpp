@@ -90,11 +90,16 @@ public:
 #else
         if (setpriority(PRIO_PROCESS, 0, 10) != 0) throw std::runtime_error("setpriority failed");
         static_cast<void>(options);
+#ifdef __APPLE__
+        memoryCap = capBytes;
+        CheckMemoryCap();
+#else
         if (capBytes == 0) return;
         rlimit limit{};
         if (getrlimit(RLIMIT_DATA, &limit) != 0) throw std::runtime_error("getrlimit RLIMIT_DATA failed");
         limit.rlim_cur = std::min({limit.rlim_cur, limit.rlim_max, static_cast<rlim_t>(capBytes)});
         if (setrlimit(RLIMIT_DATA, &limit) != 0) throw std::runtime_error("setrlimit RLIMIT_DATA failed");
+#endif
 #endif
     }
 
@@ -106,6 +111,23 @@ public:
 
     ProcessBounds(const ProcessBounds&) = delete;
     ProcessBounds& operator=(const ProcessBounds&) = delete;
+
+    void CheckMemoryCap() const {
+#ifdef __APPLE__
+        if (memoryCap == 0) return;
+        task_vm_info_data_t memory{};
+        mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+        if (task_info(mach_task_self(), TASK_VM_INFO, reinterpret_cast<task_info_t>(&memory), &count) != KERN_SUCCESS ||
+                count < TASK_VM_INFO_REV1_COUNT) {
+            throw std::runtime_error("process memory footprint could not be measured");
+        }
+        if (memory.phys_footprint > memoryCap) {
+            std::fprintf(stderr, "pipeline warm: process footprint %llu bytes exceeds the %llu-byte memory cap\n",
+                static_cast<unsigned long long>(memory.phys_footprint), static_cast<unsigned long long>(memoryCap));
+            Kill();
+        }
+#endif
+    }
 
     [[noreturn]] void Kill() const {
         std::fflush(stdout);
@@ -127,13 +149,19 @@ public:
 #else
         rusage usage{};
         if (getrusage(RUSAGE_SELF, &usage) != 0) return 0;
+#ifdef __APPLE__
+        return static_cast<std::uint64_t>(usage.ru_maxrss);
+#else
         return static_cast<std::uint64_t>(usage.ru_maxrss) * 1024u;
+#endif
 #endif
     }
 
 private:
 #ifdef _WIN32
     HANDLE job = nullptr;
+#elif defined(__APPLE__)
+    std::uint64_t memoryCap = 0;
 #endif
 };
 
@@ -203,6 +231,7 @@ private:
             lock.unlock();
             std::uint64_t available;
             try {
+                bounds.CheckMemoryCap();
                 available = AvailableBytes();
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "pipeline warm: memory sampling failed: %s\n", error.what());
