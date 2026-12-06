@@ -43,7 +43,7 @@ static void ExpectFailure(auto&& action) {
     Require(failed);
 }
 
-int main() {
+static int GuestMain(int, char**) {
     VideoOutTestEnvironment environment;
     VideoOutColorSpaceConversionSettings* settingsPage = AllocateSettings();
     Require(settingsPage != nullptr);
@@ -127,3 +127,5 @@ int main() {
     LibcRunShutdown_nid_postfix();
     return 0;
 }
+
+int main(int argc, char** argv) { return RunAsGuest(argc, argv, GuestMain); }
