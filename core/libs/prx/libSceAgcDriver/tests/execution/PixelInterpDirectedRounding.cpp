@@ -189,12 +189,17 @@ std::uint32_t FmaF32Exact(std::uint32_t a, std::uint32_t b, std::uint32_t c, std
         return zeroSign;
     }
     const bool negative = hi != 0.0 ? std::signbit(hi) : std::signbit(err);
-    const float nearest = static_cast<float>(hi);
-    if (std::isinf(nearest)) return OverflowBits(negative ? 0x80000000u : 0u, rounding);
-    const double residual = (hi - static_cast<double>(nearest)) + err;
-    const float below = residual >= 0.0 ? nearest : std::nextafterf(nearest, -std::numeric_limits<float>::infinity());
-    const float above = residual > 0.0 ? std::nextafterf(nearest, std::numeric_limits<float>::infinity()) : nearest;
-    const float picked = rounding == 1u ? above : (rounding == 2u ? below : (negative ? above : below));
+    float picked;
+    if (rounding == 0u) {
+        picked = std::fma(std::bit_cast<float>(a), std::bit_cast<float>(b), std::bit_cast<float>(c));
+    } else {
+        const float nearest = static_cast<float>(hi);
+        if (std::isinf(nearest)) return OverflowBits(negative ? 0x80000000u : 0u, rounding);
+        const double residual = (hi - static_cast<double>(nearest)) + err;
+        const float below = residual >= 0.0 ? nearest : std::nextafterf(nearest, -std::numeric_limits<float>::infinity());
+        const float above = residual > 0.0 ? std::nextafterf(nearest, std::numeric_limits<float>::infinity()) : nearest;
+        picked = rounding == 1u ? above : (rounding == 2u ? below : (negative ? above : below));
+    }
     std::uint32_t result = Bits(picked);
     if (Magnitude(result) == 0u) result = negative ? 0x80000000u : 0u;
     if (flushResult) {
