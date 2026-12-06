@@ -25,6 +25,7 @@
 #include <cstring>
 #include <map>
 #include <mutex>
+#include <new>
 #include <optional>
 #include <set>
 #include <stdexcept>
@@ -986,6 +987,19 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const std::uint64_t prepareThreads = lateItem || recipeLess ? dispatchThreads : 0;
         const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         const auto queueId = submission.queue;
+        try {
+            if (localDevice->ComputePipelineAhead(*compiledResult) == VulkanDevice::PipelineAhead::Start) {
+                bool submitted = false;
+                try {
+                    submitted = TrySubmitComputePrebuild([localDevice, compiledResult, address] {
+                        try { localDevice->PrebuildComputePipeline(*compiledResult, address); } catch (const std::exception&) {}
+                    });
+                } catch (const std::bad_alloc&) {
+                }
+                if (!submitted) localDevice->AbandonComputePipelineAhead(*compiledResult);
+            }
+        } catch (const std::bad_alloc&) {
+        }
         itemCommits.fetch_add(1, std::memory_order_relaxed);
         DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader] {
             DrawPipeline::FollowEpoch(epoch);
