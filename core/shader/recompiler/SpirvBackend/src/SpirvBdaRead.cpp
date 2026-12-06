@@ -378,6 +378,16 @@ bool RoutesApertures(const SpirvEmitterState& state, const MemoryInfo& mem) {
     return mem.kind == ResourceKind::Flat && state.program.Resources().stage == IrShaderStage::Compute;
 }
 
+SharedAccess WaveLdsAccessOf(const SpirvEmitterState& state, const IrValue& inst) {
+    const auto access = SharedAccessOf(inst.Opcode());
+    if (access != SharedAccess::None) return access;
+    const auto address = AddressOpcodeInfoOf(inst.Opcode()).access;
+    const auto index = inst.Flags<MemoryFlags>().index;
+    const auto& memory = state.program.Resources().memoryInfo;
+    if (address == AddressAccess::None || index >= memory.size() || !RoutesApertures(state, memory[index])) return SharedAccess::None;
+    return address == AddressAccess::Read ? SharedAccess::Read : address == AddressAccess::Write ? SharedAccess::Write : SharedAccess::Atomic;
+}
+
 std::uint32_t BdaInstructionPc(SpirvEmitterState& state, const IrValue& inst) {
     return state.bdaPcOverride != 0u ? state.bdaPcOverride : ConstantU32(state, inst.Flags<MemoryFlags>().pc);
 }

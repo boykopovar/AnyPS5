@@ -1297,7 +1297,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
             emittedNonPhi = true;
         }
         if (state.waveLdsScope != 0) {
-            const auto access = SharedAccessOf(inst->Opcode());
+            const auto access = WaveLdsAccessOf(state, *inst);
             if (inst->Opcode() == IrOpcode::Barrier) {
                 ldsWritten = false;
                 ldsRead = false;
