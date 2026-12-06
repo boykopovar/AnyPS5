@@ -74,6 +74,32 @@ static void OutOfRangeResolutionIsInvalid() {
     Require(sceKernelClockGetres(32, nullptr) == fault);
 }
 
+static void UnwritableClockOutputsAreFaults() {
+    auto* const badTimespec = reinterpret_cast<KernelTimespec*>(static_cast<std::uintptr_t>(0x10));
+    constexpr int fault = static_cast<int>(0x8002000eu);
+    constexpr int einval = static_cast<int>(0x80020016u);
+    constexpr int eio = static_cast<int>(0x80020005u);
+    for (const int clockId : {GUEST_CLOCK_REALTIME, GUEST_CLOCK_MONOTONIC, GUEST_CLOCK_PROCESS_CPUTIME_ID}) {
+        *__error_nid_postfix() = 77;
+        Require(clock_gettime_nid_postfix(clockId, badTimespec) == -1 && *__error_nid_postfix() == 14);
+        Require(sceKernelClockGettime(clockId, badTimespec) == fault);
+    }
+    for (const int clockId : {GUEST_CLOCK_REALTIME, GUEST_CLOCK_SECOND, GUEST_CLOCK_THREAD_CPUTIME_ID}) {
+        *__error_nid_postfix() = 77;
+        Require(clock_getres_nid_postfix(clockId, badTimespec) == -1 && *__error_nid_postfix() == 14);
+        Require(sceKernelClockGetres(clockId, badTimespec) == fault);
+    }
+    *__error_nid_postfix() = 77;
+    Require(clock_gettime_nid_postfix(3, badTimespec) == -1 && *__error_nid_postfix() == 22);
+    Require(sceKernelClockGettime(3, badTimespec) == einval);
+    *__error_nid_postfix() = 77;
+    Require(clock_gettime_nid_postfix(16, badTimespec) == -1 && *__error_nid_postfix() == 5);
+    Require(sceKernelClockGettime(16, badTimespec) == eio);
+    *__error_nid_postfix() = 77;
+    Require(clock_getres_nid_postfix(32, badTimespec) == -1 && *__error_nid_postfix() == 22);
+    Require(sceKernelClockGetres(32, badTimespec) == einval);
+}
+
 static void OmittedTimeIsFaultAfterClockValidation() {
     constexpr int fault = static_cast<int>(0x8002000eu);
     for (const int clockId : {GUEST_CLOCK_REALTIME, GUEST_CLOCK_VIRTUAL, GUEST_CLOCK_PROF, GUEST_CLOCK_MONOTONIC,
@@ -517,6 +543,7 @@ int main() {
     KernelTimezoneIsUtc();
     OutOfRangeResolutionIsInvalid();
     OmittedTimeIsFaultAfterClockValidation();
+    UnwritableClockOutputsAreFaults();
     InvalidClockIdFailsGettime();
     ClockIoErrorIds();
     Clock20UsesScaledMonotonicTime();
