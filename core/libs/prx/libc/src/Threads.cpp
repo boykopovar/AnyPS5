@@ -2,6 +2,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestTime.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <atomic>
@@ -511,12 +512,24 @@ int APS5_VABI _Thrd_yield_nid_postfix() {
     return threadSuccess;
 }
 
+static std::atomic<void (APS5_VABI*)(std::uint64_t)> registeredRelativeSleep{nullptr};
+
+void LibcSetRelativeSleep_nid_no_patch(void (APS5_VABI* sleep)(std::uint64_t nanos)) {
+    registeredRelativeSleep.store(sleep, std::memory_order_release);
+}
+
 void APS5_VABI _ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE_nid_postfix(const std::int64_t* nanoseconds) {
     std::int64_t remaining{};
     if (!GuestCopyIn_nid_no_patch(&remaining, nanoseconds, sizeof(remaining))) throw std::invalid_argument("this_thread::sleep_for: unreadable duration");
     constexpr std::int64_t maxChunk = longestSleepSeconds * nanosPerSecond;
+    const auto relativeSleep = registeredRelativeSleep.load(std::memory_order_acquire);
     while (remaining > 0) {
         const auto chunk = std::min(remaining, maxChunk);
+        if (relativeSleep != nullptr) {
+            relativeSleep(static_cast<std::uint64_t>(chunk));
+            remaining -= chunk;
+            continue;
+        }
         const auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(chunk);
         for (;;) {
             const auto now = std::chrono::steady_clock::now();
