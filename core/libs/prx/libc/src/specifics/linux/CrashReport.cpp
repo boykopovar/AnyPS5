@@ -4,6 +4,7 @@
 #include "prx/libc/include/CrashText.hpp"
 #include "prx/libc/include/FailureReport.hpp"
 #include "prx/libc/include/LogFile.hpp"
+#include "prx/libc/include/MonitorxEmulation.hpp"
 #include "prx/libc/include/specifics/linux/GuestFaultCopy.hpp"
 
 #include <atomic>
@@ -43,7 +44,13 @@ Mapping g_mappings[MappingCapacity];
 std::size_t g_mappingCount = 0;
 bool g_mappingsTruncated = false;
 std::atomic<bool> g_reporting{false};
+bool g_monitorxEmulation = true;
 alignas(16) unsigned char g_alternateStack[64 * 1024];
+
+bool IsEnvironmentSet(const char* name) {
+    const char* value = std::getenv(name);
+    return value != nullptr && *value != '\0' && !(value[0] == '0' && value[1] == '\0');
+}
 
 class ReportLine {
 public:
@@ -293,6 +300,20 @@ void ReportCallTrace() {
 
 void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     if (GuestFaultCopy::Resume(info, context)) return;
+    if (g_monitorxEmulation && signal == SIGILL && context != nullptr) {
+        auto* machine = static_cast<ucontext_t*>(context);
+        const auto rip = static_cast<std::uint64_t>(machine->uc_mcontext.gregs[REG_RIP]);
+        const int savedErrno = errno;
+        std::uint8_t bytes[monitorx::kMaxInstructionSize]{};
+        std::size_t available = sizeof(bytes);
+        while (available != 0 && !ReadMemory(rip, bytes, available)) --available;
+        errno = savedErrno;
+        std::uint64_t nextRip = rip;
+        if (monitorx::EmulateRip(bytes, available, nextRip)) {
+            machine->uc_mcontext.gregs[REG_RIP] = static_cast<greg_t>(nextRip);
+            return;
+        }
+    }
     const int savedErrno = errno;
     if (!g_reporting.exchange(true, std::memory_order_acq_rel)) {
         Report(signal, info, static_cast<const ucontext_t*>(context));
@@ -522,6 +543,7 @@ void StartHangWatchdog() {
 }
 
 const bool g_installed = [] {
+    g_monitorxEmulation = !IsEnvironmentSet("APS5_NO_MONITORX_EMULATION");
     stack_t alternate{};
     if (sigaltstack(nullptr, &alternate) != 0) {
         constexpr char message[] = "[libc] crash report: cannot query alternate signal stack\n";
