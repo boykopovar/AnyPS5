@@ -2,6 +2,7 @@
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include <algorithm>
 #include <array>
 #include <cstddef>
@@ -646,4 +647,129 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_
     if (state.currentMode & Out) return SyncOutput(buffer, state);
     if (state.currentMode & In) return SyncInput(buffer, state);
     return 0;
+}
+
+extern "C" {
+extern const void* const _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix[];
+}
+
+namespace {
+
+constexpr std::int64_t DefaultFilebufBufferSize = 4096;
+
+void APS5_VABI UnimplementedFilebufDestroy(void*) {
+    NotImplemented_nid_no_patch("_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev");
+}
+
+void APS5_VABI UnimplementedFilebufDelete(void*) {
+    NotImplemented_nid_no_patch("_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED0Ev");
+}
+
+const LibcException::TypeRecord FilebufType{
+    _ZTVN10__cxxabiv120__si_class_type_infoE_nid_postfix + 2,
+    "NSt3__113basic_filebufIcNS_11char_traitsIcEEEE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
+struct FilebufCompleteVtable {
+    std::ptrdiff_t offsetToTop;
+    const LibcException::TypeRecord* type;
+    struct {
+        void (APS5_VABI* destroy)(void*);
+        void (APS5_VABI* deleteObject)(void*);
+        void (APS5_VABI* imbue)(void*, const GuestLocale::LibcxxLocale*);
+        void* (APS5_VABI* setbuf)(void*, char*, std::int64_t);
+        GuestLibcxxFilePosition (APS5_VABI* seekoff)(void*, std::int64_t, std::uint32_t, std::uint32_t);
+        GuestLibcxxFilePosition (APS5_VABI* seekpos)(void*, GuestLibcxxFilePosition, std::uint32_t);
+        int (APS5_VABI* sync)(void*);
+        std::int64_t (APS5_VABI* showmanyc)(void*);
+        std::int64_t (APS5_VABI* xsgetn)(LibcxxStreambuf*, char*, std::int64_t);
+        int (APS5_VABI* underflow)(void*);
+        int (APS5_VABI* uflow)(LibcxxStreambuf*);
+        int (APS5_VABI* pbackfail)(void*, int);
+        std::int64_t (APS5_VABI* xsputn)(LibcxxStreambuf*, const char*, std::int64_t);
+        int (APS5_VABI* overflow)(void*, int);
+    } methods;
+};
+
+static_assert(offsetof(FilebufCompleteVtable, methods) == 0x10);
+static_assert(offsetof(FilebufCompleteVtable, methods.setbuf) == 0x28);
+static_assert(offsetof(FilebufCompleteVtable, methods.sync) == 0x40);
+static_assert(offsetof(FilebufCompleteVtable, methods.underflow) == 0x58);
+static_assert(offsetof(FilebufCompleteVtable, methods.overflow) == 0x78);
+static_assert(sizeof(FilebufCompleteVtable) == 0x80);
+
+constinit const FilebufCompleteVtable FilebufVtableObject{
+    0,
+    &FilebufType,
+    {
+        UnimplementedFilebufDestroy,
+        UnimplementedFilebufDelete,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekoffExNS_8ios_base7seekdirEj_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekposENS_4fposI11__mbstate_tEEj_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE9showmanycEv_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsgetnEPcl_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE5uflowEv_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9pbackfailEi_nid_postfix,
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEE6xsputnEPKcl_nid_postfix,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix,
+    },
+};
+
+struct StreambufRollback {
+    LibcxxStreambuf* base;
+    ~StreambufRollback() {
+        if (base != nullptr) _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(base);
+    }
+};
+
+}
+
+extern "C" void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    if (buffer == nullptr)
+        throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+    auto* const base = reinterpret_cast<LibcxxStreambuf*>(buffer);
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(Filebuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(Filebuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEEC2Ev_nid_postfix(base);
+    }
+    StreambufRollback rollback{base};
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(Filebuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(Filebuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        buffer->vtable = reinterpret_cast<const FilebufVtable*>(&FilebufVtableObject.methods);
+        buffer->external = nullptr;
+        buffer->externalWindow = {};
+        std::fill(std::begin(buffer->smallBuffer), std::end(buffer->smallBuffer), std::byte{0});
+        buffer->externalSize = 0;
+        buffer->internal = nullptr;
+        buffer->internalSize = 0;
+        buffer->file = nullptr;
+        buffer->codecvt = nullptr;
+        buffer->conversion.fill(std::byte{0});
+        buffer->previousConversion.fill(std::byte{0});
+        buffer->openMode = 0;
+        buffer->currentMode = 0;
+        buffer->ownsExternal = 0;
+        buffer->ownsInternal = 0;
+        buffer->alwaysNoconv = 0;
+    }
+    const auto locale = Read(&buffer->locale);
+    if (_ZNKSt3__16locale9has_facetERNS0_2idE_nid_postfix(&locale, &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix)) {
+        const auto* const facet = reinterpret_cast<const Codecvt*>(
+            _ZNKSt3__16locale9use_facetERNS0_2idE_nid_postfix(&locale, &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix));
+        const bool noConversion = Callable(Read(Read(&facet->vtable)).alwaysNoconv)(facet);
+        Write(&buffer->codecvt, facet);
+        Write(&buffer->alwaysNoconv, static_cast<std::uint8_t>(noConversion ? 1 : 0));
+    }
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(buffer, nullptr, DefaultFilebufBufferSize);
+    rollback.base = nullptr;
 }
