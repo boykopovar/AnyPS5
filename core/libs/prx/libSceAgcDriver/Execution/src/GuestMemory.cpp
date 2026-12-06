@@ -4621,11 +4621,11 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
     require(current.size() == original.size(), "write-back snapshot sizes differ");
     BreakProofs();
     if (current.empty()) return 0;
+    const ReadSiteScope site(ReadSite::Store);
+    FlushGpuWrites(address, current.size());
 #if defined(__linux__)
     if (std::memcmp(current.data(), original.data(), current.size()) == 0) return 0;
 #endif
-    const ReadSiteScope site(ReadSite::Store);
-    FlushGpuWrites(address, current.size());
     const TimedAccess timed(CounterChangedWrite, current.size());
     auto* destination = reinterpret_cast<std::uint8_t*>(address);
     const auto size = current.size();
@@ -4649,6 +4649,12 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
             publication = GuestWriteWatch::GuestWriteWatchBeginPublication_nid_no_patch(address, size);
             if (publication) {
                 if (!GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(address, size, &MarkPublicationWrite, &publicationWrite) || publicationWrite.written) {
+                    if (publicationWrite.written) {
+                        auto& tracker = Tracker();
+                        ++tracker.generation;
+                        StampRuns runs{tracker, StampKind::Cpu};
+                        for (const auto& [begin, end] : publicationWrite.runs) stampWrittenRun(&runs, begin, end);
+                    }
                     lost = size;
                     return std::pair<std::uint64_t, std::uint64_t>{0, 0};
                 }
@@ -4672,8 +4678,14 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
                 firstChanged = std::min(firstChanged, index);
                 lastChanged = std::max(lastChanged, index + 1);
             }
-            if (firstChanged < lastChanged && !writeOwnBytesAlias(address, current)) lost = size;
-            return firstChanged < lastChanged ? std::pair<std::uint64_t, std::uint64_t>{address + firstChanged, address + lastChanged} : std::pair<std::uint64_t, std::uint64_t>{0, 0};
+            if (firstChanged < lastChanged) {
+                if (!writeOwnBytesAlias(address, current)) {
+                    lost = size;
+                    return std::pair<std::uint64_t, std::uint64_t>{0, 0};
+                }
+                return std::pair<std::uint64_t, std::uint64_t>{address + firstChanged, address + lastChanged};
+            }
+            return std::pair<std::uint64_t, std::uint64_t>{0, 0};
         }
         const auto exchange = [&](std::size_t index) {
             if (current[index] == original[index]) return;
@@ -4697,10 +4709,6 @@ std::size_t WriteChangedIfHeld(std::uint64_t address, std::span<const std::byte>
         for (; at < size && lost == 0; ++at) exchange(at);
         return firstChanged < lastChanged ? std::pair<std::uint64_t, std::uint64_t>{address + firstChanged, address + lastChanged} : std::pair<std::uint64_t, std::uint64_t>{0, 0};
     }, false);
-    if (publicationWrite.written) {
-        StampRuns runs{Tracker(), StampKind::Cpu};
-        for (const auto& [begin, end] : publicationWrite.runs) stampWrittenRun(&runs, begin, end);
-    }
     return lost;
 }
 
