@@ -653,7 +653,9 @@ The report lists observed per-case outcomes, added and missing names, diagnostic
 In JSON, inspect `cases[NAME]` to separate outcome, diagnostic and content changes. `case_equal` compares the
 retained testcase element, including attributes such as duration. `diagnostics_equal` compares the recorded status,
 outcome details and captured output. `output_equal` compares only the captured stdout and stderr. The three
-fingerprint comparisons are null when the case was observed on only one side.
+fingerprint comparisons are null when the case was observed on only one side. The text report shows up to 50
+noteworthy cases and up to 20 entries each for context differences, unknown fields and evidence gaps. Use
+`--json` for the full lists, including unchanged passing cases.
 
 ## Checker scripts
 
