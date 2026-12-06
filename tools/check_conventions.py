@@ -247,6 +247,7 @@ class Check:
             source = raw.split("\n")
             stripped = cpp_text(raw)
             expanded = expand_abi_aliases(stripped).split("\n")
+            plain = stripped.split("\n")
             masked = cpp_text(raw, preserve_comments=True).split("\n")
             assembly = asm_exports(raw) if core and path.startswith("core/libs/prx/") else {}
             constants, starts = None, None
@@ -254,7 +255,7 @@ class Check:
                 bare = masked[number - 1]
                 if ("//" in bare or "/*" in bare) and not ALLOWED_COMMENT.match(bare) and not license_run(source, expanded, number - 1):
                     self.report("comment", path, number)
-                ext = EXTENSION.search(bare)
+                ext = EXTENSION.search(plain[number - 1])
                 if ext:
                     self.report("extension", path, number, ext.group(0))
                 if "alignas" in bare:
@@ -408,8 +409,9 @@ class Check:
         for path, lines in self.files(lambda p: p.name == "CMakeLists.txt" or p.suffix == ".cmake"):
             if path == "cmake/SystemDeps.cmake":
                 continue
+            code = cmake_code(self.show(path)).split("\n")
             for number, text in lines:
-                if SYSTEM_DEPENDENCY.search(text.split("#", 1)[0]):
+                if SYSTEM_DEPENDENCY.search(code[number - 1] if 0 < number <= len(code) else text.split("#", 1)[0]):
                     self.report("system-dependency", path, number, text.strip())
         for number, text in self.added.get(".gitmodules", []):
             match = re.match(r"\s*path\s*=\s*(\S+)", text)
@@ -1057,6 +1059,10 @@ def cmake_comments(text):
 
 def _blank_span(raw):
     return _NON_NEWLINE.sub(lambda match: " " * (match.end() - match.start()), raw) if "\n" in raw else " " * len(raw)
+
+
+def cmake_code(text):
+    return CMAKE_TOKEN.sub(lambda match: match.group() if match.group().startswith("\\") else _blank_span(match.group()), text)
 
 
 def _numeric_token_end(text, pos, floor):

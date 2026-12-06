@@ -323,7 +323,6 @@ std::vector<std::uint32_t> SpirvEmitter::Emit(const IrProgram& program, const Sh
         state.requirements.subgroupBallot = true;
         state.requirements.subgroupLocalInvocationId = true;
     }
-
     if (HostSubgroupSingleLane(state)) {
         state.requirements.subgroupBallot = false;
         state.requirements.subgroupShuffle = false;
