@@ -622,6 +622,21 @@ class EnvReferenceTests(unittest.TestCase):
         self.assertEqual(found["APS5_FALLBACK_DB"], [(
             (root / "core" / "Fallback.cpp").as_posix(), 3, "string", "")])
 
+    def test_reads_resolve_a_character_array_constant_passed_to_a_reader(self):
+        declarations = {
+            "APS5_CONSTEXPR_ARRAY": 'constexpr char NAME[] = "APS5_CONSTEXPR_ARRAY";\n',
+            "APS5_CONST_ARRAY": 'static const char NAME [16] = "APS5_CONST_ARRAY";\n',
+            "APS5_WIDE_ARRAY": 'constexpr const wchar_t NAME[] = L"APS5_WIDE_ARRAY";\n',
+        }
+        for name, declaration in declarations.items():
+            with self.subTest(name=name):
+                root = self.fixture()
+                (root / "core" / "Array.cpp").write_text(
+                    declaration + "bool on() { return std::getenv(NAME) != nullptr; }\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertIn(name, found)
+                self.assertEqual([read[:2] for read in found[name]], [((root / "core" / "Array.cpp").as_posix(), 2)])
+
     def test_a_parameter_with_a_constant_name_is_not_a_read_of_that_constant(self):
         root = self.fixture()
         (root / "core" / "Names.hpp").write_text('static constexpr const char* MODE = "APS5_REAL_MODE";\n', encoding="utf-8")
@@ -639,6 +654,54 @@ class EnvReferenceTests(unittest.TestCase):
             "const char* pick() { const char* MODE = dynamic_name(); return std::getenv(MODE); }\n", encoding="utf-8")
         found = env_reference.reads([root / "core"])
         self.assertNotIn("APS5_REAL_MODE", found)
+
+    def test_a_local_with_a_concatenated_literal_is_not_a_read_of_that_constant(self):
+        for local in ('const char* MODE = "APS5_LOCAL_" "MODE";', 'const char MODE[] = "APS5_LOCAL_" "MODE";',
+                      'static const char MODE [16] = "APS5_LOCAL_" "MODE";'):
+            with self.subTest(local=local):
+                root = self.fixture()
+                (root / "core" / "Names.hpp").write_text('static constexpr const char* MODE = "APS5_REAL_MODE";\n',
+                                                          encoding="utf-8")
+                (root / "core" / "Other.cpp").write_text(
+                    '#include "Names.hpp"\n'
+                    f"const char* pick() {{ {local} return std::getenv(MODE); }}\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertNotIn("APS5_REAL_MODE", found)
+
+    def test_a_constant_whose_initializer_ends_on_the_next_line_is_read(self):
+        for declaration in ('static const char* NAME = "APS5_SPLIT_NAME"\n;', 'static const char NAME[] =\n    "APS5_SPLIT_NAME";',
+                            'static const char NAME[\n16] = "APS5_SPLIT_NAME";'):
+            with self.subTest(declaration=declaration):
+                root = self.fixture()
+                (root / "core" / "Split.cpp").write_text(
+                    f"{declaration}\n"
+                    "const char* value = std::getenv(NAME);\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertIn("APS5_SPLIT_NAME", found)
+
+    def test_a_local_array_with_a_long_extent_is_a_constant(self):
+        body = ("const char* pick() {\n    static const char NAME[\n" + " " * 64 + "32] = \"APS5_LOCAL_NAME\";\n"
+                "    return std::getenv(NAME);\n}\n")
+        root = self.fixture()
+        (root / "core" / "Local.cpp").write_text(body, encoding="utf-8")
+        self.assertIn("APS5_LOCAL_NAME", env_reference.reads([root / "core"]))
+        root = self.fixture()
+        (root / "core" / "Names.hpp").write_text('static const char NAME[] = "APS5_HEADER_NAME";\n', encoding="utf-8")
+        (root / "core" / "Other.cpp").write_text('#include "Names.hpp"\n' + body, encoding="utf-8")
+        self.assertNotIn("APS5_HEADER_NAME", env_reference.reads([root / "core"]))
+
+    def test_a_member_array_assignment_is_not_a_constant(self):
+        for target in ("config.MODE[0]", "config->MODE[0]", "Config::MODE[0]"):
+            with self.subTest(target=target):
+                root = self.fixture()
+                (root / "core" / "Names.hpp").write_text('static const char MODE[] = "APS5_REAL_MODE";\n', encoding="utf-8")
+                (root / "core" / "Other.cpp").write_text(
+                    '#include "Names.hpp"\n'
+                    f'void set() {{ {target} = "APS5_OTHER_MODE"; }}\n'
+                    "const char* value = std::getenv(MODE);\n", encoding="utf-8")
+                found = env_reference.reads([root / "core"])
+                self.assertIn("APS5_REAL_MODE", found)
+                self.assertNotIn("APS5_OTHER_MODE", found)
 
     def test_a_commented_out_declaration_is_not_a_constant(self):
         root = self.fixture()
