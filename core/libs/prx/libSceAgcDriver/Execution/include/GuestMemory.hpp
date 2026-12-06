@@ -44,20 +44,32 @@ bool EqualsCommittedUnsynced(std::uint64_t address, std::span<const std::byte> b
 void PageDigests(std::uint64_t address, std::span<const std::byte> bytes, std::vector<std::uint64_t>& digests);
 bool EqualsCommittedDigests(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
 bool EqualsCommittedDigestsUnsynced(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests);
-struct DigestMemo {
-    std::uint64_t thread = 0;
-    std::uint64_t address = 0;
-    std::uint64_t bytes = 0;
-    std::uint64_t epoch = 0;
-    std::uint64_t writes = 0;
-    std::uint64_t unwatched = 0;
-    std::uint64_t mapping = 0;
-    std::uint64_t signals = 0;
-    bool operator==(const DigestMemo&) const = default;
+class DigestMemo {
+public:
+    struct Stamp {
+        std::uint64_t thread = 0;
+        std::uint64_t address = 0;
+        std::uint64_t bytes = 0;
+        std::uint64_t epoch = 0;
+        std::uint64_t writes = 0;
+        std::uint64_t unwatched = 0;
+        std::uint64_t mapping = 0;
+        std::uint64_t signals = 0;
+        bool operator==(const Stamp&) const = default;
+    };
+
+    void Reset(std::uint64_t address, std::span<const std::byte> bytes);
+    const std::vector<std::uint64_t>& Digests() const { return digests; }
+    bool HasMatch() const { return stamp.epoch != 0 && !digests.empty(); }
+
+private:
+    friend bool EqualsCommittedDigestsOnce(std::uint64_t, std::size_t, DigestMemo&, bool, bool (*)(std::uint64_t, std::size_t));
+    std::vector<std::uint64_t> digests;
+    Stamp stamp;
 };
 enum class DigestMemoMode : std::uint8_t { Off, On, Verify };
 DigestMemoMode DigestEpochMemo();
-bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, std::span<const std::uint64_t> digests, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t address, std::size_t bytes) = nullptr);
+bool EqualsCommittedDigestsOnce(std::uint64_t address, std::size_t bytes, DigestMemo& memo, bool gpuWritePending, bool (*writePendingOver)(std::uint64_t address, std::size_t bytes) = nullptr);
 void NoteGuestSignal();
 struct DigestMemoCounts {
     std::uint64_t hits = 0, verified = 0, mismatches = 0, unequal = 0;

@@ -204,7 +204,6 @@ struct CachedTexture {
     std::array<std::uint64_t, 4> untracked{};
     std::uint64_t surfaceBytes = 0;
     std::optional<CommittedSlabs> slabs;
-    std::vector<std::uint64_t> digests;
     GuestMemory::DigestMemo digestMemo;
 };
 
@@ -443,8 +442,8 @@ SnapshotsHeld snapshotsHeld(const TextureCache& cache) {
     for (const auto& entry : cache.entries) {
         held.copyEntries += entry.bytes.capacity() != 0 ? 1u : 0u;
         held.copyBytes += entry.bytes.capacity();
-        held.digestEntries += entry.digests.capacity() != 0 ? 1u : 0u;
-        held.digestBytes += entry.digests.capacity() * sizeof(std::uint64_t);
+        held.digestEntries += entry.digestMemo.Digests().capacity() != 0 ? 1u : 0u;
+        held.digestBytes += entry.digestMemo.Digests().capacity() * sizeof(std::uint64_t);
     }
     return held;
 }
@@ -1306,7 +1305,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
             // pages. The compare goes through the flush hook: it waits for recorded work over the
             // surface (counted, and named for the [hooksync] line).
             const auto equalsCommitted = [&] {
-                const bool digested = !it->slabs.has_value() && it->digests.size() == GuestMemory::DigestPages(address, bytes) && !it->digests.empty();
+                const bool digested = !it->slabs.has_value() && it->digestMemo.Digests().size() == GuestMemory::DigestPages(address, bytes) && !it->digestMemo.Digests().empty();
                 if (!digested && (it->slabs.has_value() ? it->bytes.size() != snapshotBytes(it->slabs, bytes) : it->bytes.empty())) return false;
                 const bool gpuWritePending = Recorder::SnapshotWriteOverlaps(address, bytes);
                 if (gpuWritePending) counters.pendingReads.fetch_add(1, std::memory_order_relaxed);
@@ -1314,7 +1313,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
                 if (it->slabs.has_value()) return equalsCommittedSlabs(address, *it->slabs, it->bytes);
                 if (!digested) return GuestMemory::EqualsCommitted(address, it->bytes);
                 counters.digestCompares.fetch_add(1, std::memory_order_relaxed);
-                return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, it->digests, it->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps);
+                return GuestMemory::EqualsCommittedDigestsOnce(address, bytes, it->digestMemo, gpuWritePending, &Recorder::SnapshotWriteOverlaps);
             };
             const auto unchanged = [&] {
                 if (it->committed != committed) return false;
@@ -1438,7 +1437,7 @@ std::shared_ptr<Texture> lookupSampledTexture(const Context& context, std::span<
         return texture;
     }
     if (!entry.bytes.empty() && snapshotDigested(*keys, entry.generation, entry.slabs.has_value(), entry.bytes.size())) {
-        GuestMemory::PageDigests(address, entry.bytes, entry.digests);
+        entry.digestMemo.Reset(address, entry.bytes);
         if (entry.bytes.size() > SnapshotCompareBytes) parkSnapshot(cache, entry.bytes);
         else entry.bytes = std::vector<std::byte>{};
         counters.digested.fetch_add(1, std::memory_order_relaxed);
