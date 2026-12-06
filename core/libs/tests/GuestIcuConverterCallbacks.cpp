@@ -414,6 +414,46 @@ void RequireRuntimeErrorKeepingErrno(TCall call, const char* message) {
     Require(threw && errno == 71, message);
 }
 
+void GetterRoundTrip() {
+    std::int32_t error = 0;
+    UConverter* converter = u_getDefaultConverter_nid_postfix(&error);
+    Require(error == 0 && converter, "getter converter opens");
+    Icu::ConverterFromUCallback fromAction = nullptr;
+    Icu::ConverterToUCallback toAction = nullptr;
+    Icu::ConverterFromUCallback previousFrom = nullptr;
+    Icu::ConverterToUCallback previousTo = nullptr;
+    const void* context = &error;
+    const void* previous = nullptr;
+    const char* first = "first";
+
+    ucnv_setFromUCallBack(converter, UCNV_FROM_U_CALLBACK_SKIP_nid_postfix, first, &previousFrom, &previous, &error);
+    errno = 71;
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(errno == 71 && fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix && context == first, "FROM getter default pair");
+    ucnv_setFromUCallBack(converter, CountingSkip, &fromCalls, &previousFrom, &previous, &error);
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(fromAction == CountingSkip && context == &fromCalls, "FROM getter guest pair");
+    ucnv_setFromUCallBack(converter, previousFrom, previous, nullptr, nullptr, &error);
+    ucnv_getFromUCallBack_nid_postfix(converter, &fromAction, &context);
+    Require(error == 0 && fromAction == UCNV_FROM_U_CALLBACK_SKIP_nid_postfix && context == first, "FROM getter restored pair");
+
+    ucnv_setToUCallBack(converter, UCNV_TO_U_CALLBACK_STOP_nid_postfix, first, &previousTo, &previous, &error);
+    ucnv_getToUCallBack_nid_postfix(converter, &toAction, &context);
+    Require(error == 0 && toAction == UCNV_TO_U_CALLBACK_STOP_nid_postfix && context == first, "TO getter pair");
+
+    auto* badContext = reinterpret_cast<const void**>(std::uintptr_t{0x10});
+    auto* badAction = reinterpret_cast<Icu::ConverterToUCallback*>(std::uintptr_t{0x10});
+    toAction = UCNV_TO_U_CALLBACK_SKIP_nid_postfix;
+    errno = 71;
+    Require(Rejects([&] { ucnv_getToUCallBack_nid_postfix(converter, &toAction, badContext); }) && errno == 71,
+            "getter rejects an unwritable context");
+    Require(toAction == UCNV_TO_U_CALLBACK_SKIP_nid_postfix, "rejected getter leaves the action unchanged");
+    context = first;
+    Require(Rejects([&] { ucnv_getToUCallBack_nid_postfix(converter, badAction, &context); }) && context == first,
+            "getter rejects an unwritable action");
+    u_releaseDefaultConverter_nid_postfix(converter);
+}
+
 void SetterHostWrite() {
 #ifdef _WIN32
     const std::size_t pageSize = 4096;
@@ -528,6 +568,7 @@ int main() {
     ReplacementCallbacks();
     SetterArguments();
     SetterRoundTrip();
+    GetterRoundTrip();
     WriteBytes();
     SetterHostWrite();
 }
