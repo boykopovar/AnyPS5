@@ -1,8 +1,10 @@
 #include <relinker/parsing/RelrRelocations.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
+#include <algorithm>
 #include <iterator>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace Relinker {
 
@@ -48,38 +50,44 @@ std::map<Domain::VirtualAddress, std::uint64_t> ReadRelrRelocations(
         }
         return found;
     };
-    const auto fileSegmentAt = [&](const std::uint64_t vaddr) -> const Domain::ProgramHeader* {
-        const Domain::ProgramHeader* found = nullptr;
-        for (const auto& header : headers) {
-            if (header.Type != PT_LOAD || vaddr < header.MappedAddress || vaddr - header.MappedAddress >= header.FileSize) continue;
-            if (found && header.MappedAddress == found->MappedAddress) throw Domain::RelinkerException("Ambiguous RELR load mapping", vaddr);
-            if (!found || header.MappedAddress > found->MappedAddress) found = &header;
-        }
-        return found;
-    };
     if (*address > std::numeric_limits<std::uint64_t>::max() - *size)
         throw Domain::RelinkerException("RELR table exceeds file-backed load segment", *address);
-    std::uint64_t covered = *address;
     const std::uint64_t tableEnd = *address + *size;
-    bool progress = true;
-    while (progress && covered < tableEnd) {
-        progress = false;
+    struct TableRun {
+        std::uint64_t Start;
+        std::uint64_t Length;
+        std::uint64_t FileOffset;
+    };
+    std::vector<TableRun> runs;
+    {
+        std::vector<std::uint64_t> cuts{*address, tableEnd};
         for (const auto& header : headers) {
             if (header.Type != PT_LOAD) continue;
-            if (header.MappedAddress <= covered && covered < header.MappedAddress + header.FileSize) {
-                covered = header.MappedAddress + header.FileSize;
-                progress = true;
+            for (const auto edge : {header.MappedAddress, header.MappedAddress + header.FileSize})
+                if (edge > *address && edge < tableEnd) cuts.push_back(edge);
+        }
+        std::sort(cuts.begin(), cuts.end());
+        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+        for (std::size_t index = 0; index + 1 < cuts.size(); ++index) {
+            const auto start = cuts[index];
+            const Domain::ProgramHeader* owner = nullptr;
+            for (const auto& header : headers) {
+                if (header.Type != PT_LOAD || start < header.MappedAddress || start - header.MappedAddress >= header.FileSize) continue;
+                if (owner && header.MappedAddress == owner->MappedAddress) throw Domain::RelinkerException("Ambiguous RELR load mapping", start);
+                if (!owner || header.MappedAddress > owner->MappedAddress) owner = &header;
             }
+            if (!owner) throw Domain::RelinkerException("RELR table exceeds file-backed load segment", start);
+            runs.push_back({start, cuts[index + 1] - start, owner->Offset + (start - owner->MappedAddress)});
         }
     }
-    if (covered < tableEnd)
-        throw Domain::RelinkerException("RELR table exceeds file-backed load segment", covered);
-    const auto readWord = [&](const std::uint64_t vaddr) {
+    auto readWord = [&, run = std::size_t{0}](const std::uint64_t vaddr) mutable {
         std::uint64_t result = 0;
         for (std::size_t index = 0; index < 8; ++index) {
-            const auto* segment = fileSegmentAt(vaddr + index);
-            if (!segment) throw Domain::RelinkerException("RELR table exceeds file-backed load segment", vaddr + index);
-            result |= static_cast<std::uint64_t>(bytes[segment->Offset + (vaddr + index - segment->MappedAddress)]) << (index * 8);
+            const auto position = vaddr + index;
+            while (run < runs.size() && runs[run].Start + runs[run].Length <= position) ++run;
+            if (run == runs.size() || position < runs[run].Start)
+                throw Domain::RelinkerException("RELR table exceeds file-backed load segment", position);
+            result |= static_cast<std::uint64_t>(bytes[runs[run].FileOffset + (position - runs[run].Start)]) << (index * 8);
         }
         return result;
     };
