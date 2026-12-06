@@ -209,7 +209,7 @@ void Driver::execute(Submission& submission) {
         }
         void Finish() {
             if (!working) return;
-            const auto workSerial = driver.submitFlipWork(queue);
+            const auto workSerial = driver.submitFlipWork(queue, SubmitCause::EndOfSubmission);
             working = false;
             driver.finishFlipWork(work, workSerial);
         }
@@ -723,8 +723,8 @@ void Driver::execute(Submission& submission) {
         if ((std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(submission.rewindTail - 1)).load(std::memory_order_acquire) & 0x80000000u) != 0) {
             const bool holdsFlip = std::exchange(flipHold.working, false);
             DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::SubmitEnd, [this, holdsFlip, flipWork = submission.flipWork, progress = submission.progress] {
-                if (holdsFlip) finishFlipWork(flipWork, submitFlipWork(0));
-                else submitOpenWork(progress);
+                if (holdsFlip) finishFlipWork(flipWork, submitFlipWork(0, SubmitCause::OpenWork));
+                else submitOpenWork(progress, SubmitCause::OpenWork);
                 wakeQueueZeroForCompletions();
             }, {});
             endTiming.Finish();
@@ -746,12 +746,13 @@ void Driver::execute(Submission& submission) {
         const auto localDevice = device.Load();
 
         recordDeferredLabels(localDevice.get(), submission.queue);
+        const PerformanceTrace::SubmitCauseScope cause(SubmitCause::EndOfSubmission);
         if (localDevice != nullptr) localDevice->SubmitRecorded(submission.queue == 0);
     }
     flipHold.Finish();
     endTiming.Finish();
     if (submission.rewindTail != nullptr) {
-        if (submission.progress) submitOpenWork(submission.progress);
+        if (submission.progress) submitOpenWork(submission.progress, SubmitCause::OpenWork);
         executeRewindTail(submission);
     }
 }

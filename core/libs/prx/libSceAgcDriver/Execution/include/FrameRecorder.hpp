@@ -15,6 +15,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <set>
 #include <span>
 #include <string>
@@ -48,6 +49,7 @@ public:
     void PresentBuffer(const DisplayBuffer& buffer);
     void FrameBoundary();
     void RewindTailFlips(std::uint64_t flips);
+    void RewindReleased(std::uint32_t queue);
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
     static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
     std::chrono::milliseconds Stall() const { return stall; }
@@ -76,10 +78,10 @@ private:
     FrameCall make(FrameCallKind kind);
     void record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders = {}, const std::function<void()>& accept = {});
     void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders);
-    void emitDelta();
+    void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt);
     static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages);
     void emitShaderDelta(std::span<const Shader* const> shaders);
-    void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {});
+    void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {}, std::optional<std::uint32_t> releasing = std::nullopt);
     void frameBoundaryLocked();
     bool triggered();
     void start();
@@ -129,6 +131,7 @@ private:
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t lateRanges = 0;
+    std::atomic<std::uint64_t> releasesLeftToNextCall{0};
     std::vector<std::string> warnings;
     std::chrono::steady_clock::time_point origin;
     std::chrono::steady_clock::time_point startedAt;

@@ -23,6 +23,7 @@
 #include <optional>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -3148,7 +3149,10 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
         addressed = 1u;
     } else if (samplerClass == BindlessImageAbi::DirectSamplerClass) {
         const auto words = BindlessDirectSampler(ctx, inst);
-        samplerWords = BindlessVector(state, ctx.Def(words[0]), ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
+        const auto raw0 = ctx.Def(words[0]);
+        const auto reduction = Binary(state, spv::OpBitwiseAnd, u32, raw0, ConstantU32(state, 3u << 29u));
+        const auto word0 = Select(state, u32, Binary(state, spv::OpIEqual, boolean, reduction, ConstantU32(state, 3u << 29u)), Binary(state, spv::OpBitwiseAnd, u32, raw0, ConstantU32(state, ~(3u << 29u))), raw0);
+        samplerWords = BindlessVector(state, word0, ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
     }
     const auto id = ResourceMaterializer::BindlessInterfaceId(info.images.at(memory.resource), info.runtimeImageModes.at(memory.resource));
     const auto counts = Binary(state, spv::OpBitwiseOr, u32, image.count, Binary(state, spv::OpShiftLeftLogical, u32, samplerCount, ConstantU32(state, 4u)));
@@ -3643,6 +3647,39 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
         }
     }
     const auto components = BindlessLoopComponents(state.program);
+    const auto writesGuestMemory = [](IrOpcode opcode) {
+        const auto buffer = BufferAccessOf(opcode);
+        const auto address = AddressOpcodeInfoOf(opcode).access;
+        const auto image = ImageOpcodeInfoOf(opcode).access;
+        return buffer == BufferAccess::Write || buffer == BufferAccess::Atomic || address == AddressAccess::Write || address == AddressAccess::Atomic || image == ImageAccess::Write || image == ImageAccess::Atomic || opcode == IrOpcode::Barrier;
+    };
+    std::unordered_set<const IrBlock*> writeBlocks;
+    for (const IrBlock* candidate : order) {
+        for (const IrValue* inst : candidate->Instructions()) {
+            if (writesGuestMemory(inst->Opcode())) {
+                writeBlocks.insert(candidate);
+                break;
+            }
+        }
+    }
+    const auto hasWriteBetween = [&](const IrBlock* from, const IrBlock* to) {
+        if (writeBlocks.empty()) return false;
+        if (writeBlocks.contains(to)) return true;
+        std::vector<const IrBlock*> work;
+        std::unordered_set<const IrBlock*> visited{to};
+        for (const IrBlock* pred : to->Predecessors()) {
+            if (pred != from && visited.insert(pred).second) work.push_back(pred);
+        }
+        while (!work.empty()) {
+            const IrBlock* current = work.back();
+            work.pop_back();
+            if (writeBlocks.contains(current)) return true;
+            for (const IrBlock* pred : current->Predecessors()) {
+                if (pred != from && visited.insert(pred).second) work.push_back(pred);
+            }
+        }
+        return false;
+    };
     const auto& info = state.program.Info();
     const auto stage = state.program.Resources().stage;
     for (const IrBlock* block : order) {
@@ -3654,7 +3691,7 @@ void PlanBindlessHoists(SpirvValueEmitContext& ctx) {
             const auto found = idom.find(target);
             target = found == idom.end() || found->second == target ? nullptr : found->second;
         }
-        if (target == nullptr) continue;
+        if (target == nullptr || hasWriteBetween(target, block)) continue;
         for (const IrValue* inst : block->Instructions()) {
             if (ImageOpcodeInfoOf(inst->Opcode()).access == ImageAccess::None) continue;
             const auto& memory = ctx.Memory(*inst);
