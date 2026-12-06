@@ -369,6 +369,7 @@ struct SpirvTarget {
     bool featureDigestSealed = false;
     bool nonConstantImageOffsets = false;
     std::uint32_t srgbDecodeFormats = 0;
+    std::array<std::uint64_t, 2> storageReadFormats{};
     std::uint32_t maxImageArrayLayers = 0;
     bool narrowSubgroupClock = false;
     bool fixedPushSlots = false;
@@ -377,9 +378,11 @@ struct SpirvTarget {
     std::uint32_t registrationWordLimit = 200000u;
     bool vertexSubgroups = true;
     bool tessellationEvaluationSubgroups = true;
+    bool pixelWave32Subgroups = false;
     bool float16DenormPreserve = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
+    bool windowSelects = false;
     bool robustBufferAccess2 = false;
     bool exactRobustLoads = false;
     bool depthRangeRemap = false;
@@ -401,6 +404,8 @@ struct SpirvTarget {
     bool float16HostNans = false;
     bool meshInlineFunctions = false;
     bool spannedShuffleThroughMemory = false;
+    bool spannedUnreachableStays = false;
+    bool spannedUnreachableVerify = false;
 };
 
 struct BindingLayout {
@@ -942,6 +947,7 @@ struct CompiledShaderArtifact {
     bool instanceOffsetConflict = false;
     std::uint32_t hostSubgroupSize = 0;
     bool fullSubgroups = false;
+    bool windowSelects = false;
     bool functionLdsBuffer = false;
     bool meshWindowBuffer = false;
     bool dispatchThreadLimit = false;
@@ -991,10 +997,12 @@ struct PipelineIdentity {
 
 struct ResultKeyMemo {
     mutable AtomicSharedPtr<const std::vector<std::uint32_t>> words;
+    mutable std::atomic<const std::vector<std::uint32_t>*> raw{nullptr};
     ResultKeyMemo() = default;
     ResultKeyMemo(const ResultKeyMemo&) {}
     ResultKeyMemo& operator=(const ResultKeyMemo&) {
         words.store(nullptr, std::memory_order_relaxed);
+        raw.store(nullptr, std::memory_order_relaxed);
         return *this;
     }
 };

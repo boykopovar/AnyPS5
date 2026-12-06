@@ -189,35 +189,35 @@ int APS5_VABI sceFiosArchiveSetDecompressorThreadCount(std::uint8_t count) {
 }
 
 SceFiosOp APS5_VABI sceFiosArchiveGetMountBufferSize(const SceFiosOpAttr*, const char*, SceFiosSize*) {
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 SceFiosSize APS5_VABI sceFiosArchiveGetMountBufferSizeSync(const SceFiosOpAttr*, const char*, SceFiosSize*) {
-    return SCE_FIOS_ERROR_UNIMPLEMENTED;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 SceFiosOp APS5_VABI sceFiosArchiveMount(const SceFiosOpAttr*, SceFiosFH*, const char*, const char*, const void*, std::uint64_t, const void*) {
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceFiosArchiveMountSync(const SceFiosOpAttr*, SceFiosFH*, const char*, const char*, const void*, std::uint64_t, const void*) {
-    return SCE_FIOS_ERROR_UNIMPLEMENTED;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 SceFiosOp APS5_VABI sceFiosArchiveMountWithOrder(const SceFiosOpAttr*, SceFiosFH*, const char*, const char*, const void*, std::uint64_t, const void*, std::uint32_t) {
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceFiosArchiveMountWithOrderSync(const SceFiosOpAttr*, SceFiosFH*, const char*, const char*, const void*, std::uint64_t, const void*, std::uint32_t) {
-    return SCE_FIOS_ERROR_UNIMPLEMENTED;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 SceFiosOp APS5_VABI sceFiosArchiveUnmount(const SceFiosOpAttr*, SceFiosFH) {
-    return 0;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceFiosArchiveUnmountSync(const SceFiosOpAttr*, SceFiosFH) {
-    return SCE_FIOS_ERROR_UNIMPLEMENTED;
+    NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI sceFiosIOFilterAdd(std::int32_t index, SceFiosIOFilterCallback callback, void* context) {

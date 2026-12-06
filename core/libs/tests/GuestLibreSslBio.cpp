@@ -18,6 +18,7 @@
 #include <initializer_list>
 #include <fstream>
 #include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -207,6 +208,11 @@ void RequireData(Bio* bio, const std::string& expected) {
     Require(expected.empty() || (bytes && std::memcmp(bytes, expected.data(), expected.size()) == 0), "buffer data bytes");
     Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == static_cast<std::int64_t>(expected.size()), "pending bytes");
     Require(BIO_ctrl_nid_postfix(bio, 2, 0, nullptr) == expected.empty(), "EOF flag");
+}
+
+std::filesystem::path UniqueTempPath(const char* name) {
+    static const std::string prefix = std::to_string(std::random_device{}()) + "-";
+    return std::filesystem::temp_directory_path() / (prefix + name);
 }
 
 void TestWritable() {
@@ -600,6 +606,45 @@ void TestSslMethod() {
         "unattached get-SSL returns zero without writing its output");
     Require(BIO_ctrl_nid_postfix(bio, 119, 1, nullptr) == 0, "unattached SSL mode returns zero");
     Require(BIO_ctrl_nid_postfix(bio, 126, 0, nullptr) == 0, "unattached renegotiate count returns zero");
+    Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 13, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 11, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 101, 0, nullptr) == 0,
+        "unattached pending, wpending, flush and handshake return zero");
+    RequireError(0);
+    Require(BIO_write_nid_postfix(bio, "abc", 3) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_write_nid_postfix(bio, nullptr, 1) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write with null buffer fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, nullptr) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts with null string fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->puts(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "direct SSL puts on unattached BIO fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->read(bio, nullptr, 1) == 0 && method->write(bio, nullptr, 1) == 0,
+        "direct SSL read and write with null buffer on unattached BIO return zero");
+    char sslOutput[4]{};
+    bio->flags = 0xf;
+    bio->retryReason = 3;
+    bool directReadThrew = false;
+    try { method->read(bio, sslOutput, sizeof(sslOutput)); }
+    catch (const std::invalid_argument& error) { directReadThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directReadThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL read on unattached BIO throws before clearing flags");
+    bool directWriteThrew = false;
+    try { method->write(bio, "abc", 3); }
+    catch (const std::invalid_argument& error) { directWriteThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directWriteThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL write on unattached BIO throws before clearing flags");
+    RequireError(0);
+    bio->flags = 0;
+    bio->retryReason = 0;
     bool nullSetThrew = false;
     try { BIO_ctrl_nid_postfix(bio, 109, 0, nullptr); }
     catch (const std::invalid_argument&) { nullSetThrew = true; }
@@ -1104,8 +1149,8 @@ void TestPrivateKeyFilenameControl(const std::filesystem::path& path, const std:
 
 void TestPrivateKeyFileErrorPaths() {
     constexpr int SslFileTypePem = 1;
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-private-key-test.pem";
-    const auto missingPath = std::filesystem::temp_directory_path() / "anyps5-libressl-private-key-missing.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-private-key-test.pem");
+    const auto missingPath = UniqueTempPath("anyps5-libressl-private-key-missing.pem");
     constexpr const char* AliasPrefix = "/anyps5-privatekey-test";
     const std::string guestFilename = std::string(AliasPrefix) + "/" + path.filename().string();
     const std::string guestMissingFilename = std::string(AliasPrefix) + "/" + missingPath.filename().string();
@@ -1173,8 +1218,8 @@ void AddChainFilePriorErrors() {
 }
 
 void TestCertificateChainFileErrorPaths() {
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-chain-test.pem";
-    const auto missingPath = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-chain-missing.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-certificate-chain-test.pem");
+    const auto missingPath = UniqueTempPath("anyps5-libressl-certificate-chain-missing.pem");
     constexpr const char* AliasPrefix = "/anyps5-chainfile-test";
     const std::string guestFilename = std::string(AliasPrefix) + "/" + path.filename().string();
     const std::string guestMissingFilename = std::string(AliasPrefix) + "/" + missingPath.filename().string();
@@ -1287,7 +1332,7 @@ void TestCertificateFileLoadPaths() {
     constexpr int BioControlSetFilename = 108;
     constexpr int BioClose = 0x01;
     constexpr int SslFileTypePem = 1;
-    const auto path = std::filesystem::temp_directory_path() / "anyps5-libressl-certificate-test.pem";
+    const auto path = UniqueTempPath("anyps5-libressl-certificate-test.pem");
     const auto directory = path.parent_path().string();
     AddPathAlias_nid_no_patch("/anyps5-cert-test", directory.c_str());
     const std::string filename = "/anyps5-cert-test/" + path.filename().string();

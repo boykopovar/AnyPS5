@@ -371,6 +371,7 @@ private:
         append(key, value.tessellation);
         append(key, value.nonConstantImageOffsets);
         append(key, value.srgbDecodeFormats);
+        append(key, value.storageReadFormats);
         append(key, value.maxImageArrayLayers);
         append(key, value.narrowSubgroupClock);
         append(key, value.fragmentBarycentricBuiltins);
@@ -380,9 +381,11 @@ private:
         append(key, value.registrationWordLimit);
         append(key, value.vertexSubgroups);
         append(key, value.tessellationEvaluationSubgroups);
+        append(key, value.pixelWave32Subgroups);
         append(key, value.float16DenormPreserve);
         append(key, value.spannedWaves);
         append(key, value.spannedAnySubgroup);
+        append(key, value.windowSelects);
         append(key, value.robustBufferAccess2);
         append(key, value.float32FlushToZero);
         append(key, value.waveLdsMemoryBarriers);
@@ -402,6 +405,8 @@ private:
         append(key, value.float16HostNans);
         append(key, value.meshInlineFunctions);
         append(key, value.spannedShuffleThroughMemory);
+        append(key, value.spannedUnreachableStays);
+        append(key, value.spannedUnreachableVerify);
     }
 };
 

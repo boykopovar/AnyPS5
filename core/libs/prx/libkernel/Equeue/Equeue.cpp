@@ -122,7 +122,8 @@ void KernelEqueuePrivate::Close() {
 
 void KernelEqueuePrivate::TriggerExpiredTimers(uint64_t nowNs) {
     for (auto& ev : m_events) {
-        if (ev.enabled && ev.deadlineNs != 0 && ev.deadlineNs <= nowNs) {
+        const bool periodicTimer = ev.event.filter == EVFILT_TIMER && ev.intervalNs != 0;
+        if ((ev.enabled || periodicTimer) && ev.deadlineNs != 0 && ev.deadlineNs <= nowNs) {
             if (ev.event.filter == EVFILT_TIMER) {
                 const uint64_t count = ev.intervalNs == 0
                     ? (ev.triggered ? 0 : 1)
@@ -130,7 +131,7 @@ void KernelEqueuePrivate::TriggerExpiredTimers(uint64_t nowNs) {
                 ev.event.data += static_cast<intptr_t>(count);
                 ev.deadlineNs += count * ev.intervalNs;
             }
-            if (!ev.triggered) ++m_activations;
+            if (ev.enabled && !ev.triggered) ++m_activations;
             ev.triggered = true;
         }
     }
@@ -298,6 +299,17 @@ void KernelEqueuePrivate::WaitForDescriptors(std::unique_lock<std::mutex>& lock,
     }
 }
 
+static void DispatchEvent(KernelEqueueEvent& event) {
+    event.enabled = false;
+    if (event.event.filter == EVFILT_USER && event.filter.resetFunc != nullptr) {
+        event.filter.resetFunc(&event);
+        return;
+    }
+    event.triggered = false;
+    event.event.fflags = 0;
+    event.event.data = 0;
+}
+
 int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
     if (m_reportOncePerWait) {
         return CollectOncePerWait(ev, num);
@@ -322,10 +334,7 @@ int KernelEqueuePrivate::CollectTriggered(KernelEvent* ev, int num) {
                 break;
             }
             if ((e.event.flags & EV_DISPATCH) != 0) {
-                e.enabled = false;
-                e.triggered = false;
-                e.event.fflags = 0;
-                e.event.data = 0;
+                DispatchEvent(e);
                 break;
             }
             if (e.filter.resetFunc != nullptr) {
@@ -374,10 +383,7 @@ int KernelEqueuePrivate::CollectOncePerWait(KernelEvent* ev, int num) {
             continue;
         }
         if ((e.event.flags & EV_DISPATCH) != 0) {
-            e.enabled = false;
-            e.triggered = false;
-            e.event.fflags = 0;
-            e.event.data = 0;
+            DispatchEvent(e);
         } else if (e.filter.resetFunc != nullptr) {
             e.filter.resetFunc(&e);
         } else if ((e.event.flags & EV_CLEAR) != 0) {
@@ -691,7 +697,11 @@ KernelEqueueRef EqueuePin_nid_postfix(KernelEqueue eq) {
     if (descriptor == 0 || descriptor > static_cast<std::uint32_t>(std::numeric_limits<int>::max())) {
         return {};
     }
-    return FindKqueueDescriptor(static_cast<int>(descriptor));
+    auto owner = FindKqueueDescriptor(static_cast<int>(descriptor));
+    if (owner && owner->Handle() != eq) {
+        owner = nullptr;
+    }
+    return owner;
 }
 
 int APS5_VABI EqueueAddEvent_nid_postfix(KernelEqueue eq, const KernelEqueueEvent& event) {
@@ -1039,7 +1049,7 @@ KernelEqueueEvent EqueueDescriptorEvent(int descriptor, int16_t filter, uint16_t
         std::int64_t data = 0;
         bool eof = false;
         if (!GuestSockets::Ready(static_cast<int>(e->event.ident), e->event.filter == EVFILT_WRITE, &data, &eof)) {
-            if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident))) {
+            if (!e->lowWaterAlwaysMet || GuestSockets::Listening(static_cast<int>(e->event.ident)) || (e->event.filter == EVFILT_WRITE && !GuestSockets::Sendable(static_cast<int>(e->event.ident)))) {
                 return false;
             }
             data = 0;
