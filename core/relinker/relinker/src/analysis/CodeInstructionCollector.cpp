@@ -170,6 +170,53 @@ bool UsedAsCodeAddress(const std::uint8_t* code, const std::size_t available, co
     return false;
 }
 
+class InstructionStarts {
+public:
+    explicit InstructionStarts(const std::vector<Domain::ProgramHeader>& headers) {
+        for (const auto& header : headers)
+            if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0)
+                segments.push_back({header.MappedAddress, header.FileSize, std::vector<std::uint64_t>(static_cast<std::size_t>((header.FileSize + 63) / 64))});
+    }
+
+    void Add(const std::uint64_t address) {
+        for (auto& segment : segments) {
+            if (address < segment.Begin || address - segment.Begin >= segment.Size) continue;
+            const auto offset = address - segment.Begin;
+            auto& word = segment.Bits[static_cast<std::size_t>(offset / 64)];
+            const auto bit = std::uint64_t{1} << (offset % 64);
+            if ((word & bit) == 0) {
+                word |= bit;
+                ++count;
+            }
+            return;
+        }
+        throw Domain::RelinkerException("Code analysis: instruction outside the executable segments", address);
+    }
+
+    std::vector<std::uint64_t> Sorted() const {
+        std::vector<const Segment*> order;
+        for (const auto& segment : segments) order.push_back(&segment);
+        std::stable_sort(order.begin(), order.end(), [](const Segment* left, const Segment* right) { return left->Begin < right->Begin; });
+        std::vector<std::uint64_t> result;
+        result.reserve(count);
+        for (const auto* segment : order)
+            for (std::size_t index = 0; index < segment->Bits.size(); ++index)
+                for (auto word = segment->Bits[index]; word != 0; word &= word - 1)
+                    result.push_back(segment->Begin + index * 64 + static_cast<std::uint64_t>(std::countr_zero(word)));
+        if (!std::is_sorted(result.begin(), result.end())) std::sort(result.begin(), result.end());
+        return result;
+    }
+
+private:
+    struct Segment {
+        std::uint64_t Begin;
+        std::uint64_t Size;
+        std::vector<std::uint64_t> Bits;
+    };
+    std::vector<Segment> segments;
+    std::size_t count = 0;
+};
+
 }
 
 std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std::vector<std::uint8_t>& bytes, const std::vector<Domain::ProgramHeader>& headers, const std::function<void(std::uint64_t, std::uint64_t)>& progress, std::set<Domain::VirtualAddress>* entryRoots, const std::function<void(std::string_view)>& message, const bool functionSymbolRoots) const {
@@ -581,7 +628,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         std::erase_if(roots, inTable);
     }
     if (roots.empty()) throw Domain::RelinkerException("Code analysis: no code entry points");
-    std::vector<std::uint64_t> instructionList;
+    InstructionStarts instructionStarts(headers);
     const Codegen::X64InstructionDecoder decoder;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> skipped;
     std::vector<std::uint64_t> staticTargets;
@@ -643,7 +690,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
             }
             if (info.Length == 0 || info.Length > end - address)
                 throw Domain::RelinkerException("Code analysis: instruction crosses function boundary", address);
-            instructionList.push_back(address);
+            instructionStarts.Add(address);
             addAddressTakenRoot(address, bytes.data() + offset + address - begin, info);
             if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
                 const auto target = address + info.Length + static_cast<std::uint64_t>(info.BranchDisp);
@@ -758,7 +805,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                 if (offset >= decoded.size()) throw Domain::RelinkerException("Code analysis: reachable address outside its section", address);
                 if (decoded[offset]) continue;
                 decoded[offset] = true;
-                instructionList.push_back(address);
+                instructionStarts.Add(address);
                 const auto info = decoder.DecodeInstruction(text.data() + offset, text.size() - offset);
                 addAddressTakenRoot(address, text.data() + offset, info);
                 if (info.HasBranchTarget && !info.HasRipRelativeDisp) {
@@ -787,8 +834,7 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         }
     } while (roots.size() != previousRoots);
     report(8500);
-    std::sort(instructionList.begin(), instructionList.end());
-    instructionList.erase(std::unique(instructionList.begin(), instructionList.end()), instructionList.end());
+    auto instructionList = instructionStarts.Sorted();
     const auto& instructions = instructionList;
     std::uint64_t checked = 0;
     std::uint64_t previousEnd = 0;
