@@ -11,6 +11,7 @@
 #include <utility>
 #include <vector>
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -275,7 +276,11 @@ void CopyGuestOutPreservingErrno(void* guestAddress, const void* hostValue, std:
 
 void RequireGuestWritablePreservingErrno(void* guestAddress, std::size_t bytes, const char* caller) {
     const int savedErrno = errno;
-    const bool ok = GuestWritable_nid_no_patch(guestAddress, bytes);
+    bool ok = false;
+    {
+        const GuestArena::HostWrite write(guestAddress, bytes);
+        ok = write.Open() && GuestWritable_nid_no_patch(guestAddress, bytes);
+    }
     errno = savedErrno;
     if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }

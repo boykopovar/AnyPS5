@@ -496,8 +496,12 @@ int main(int argc, char** argv) {
         std::puts("a two-sample stencil target under a four-sample rasterizer kept the coverage of the first two samples for draws that write no color, gave color-writing draws each coverage sample's nearest stored sample, and refused a pixel shader that stores to memory");
         return 0;
     } catch (const std::exception& error) {
-        std::cerr << error.what() << '\n';
         try { AgcDriverShutdown_nid_postfix(); } catch (...) {}
+        if (std::string_view(error.what()).find("cannot hold 2 samples on this device") != std::string_view::npos) {
+            std::puts("skipped, the device does not offer 2 samples for the depth/stencil format the test target uses");
+            return VulkanTestSkipped;
+        }
+        std::cerr << error.what() << '\n';
         return 1;
     }
 }
