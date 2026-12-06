@@ -386,7 +386,7 @@ void DefineInputs(SpirvEmitterState& state) {
             state.module.AddAnnotation(spv::OpDecorate, state.sampleMaskInputVariable, spv::DecorationFlat);
         }
     }
-    const bool locks = state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks;
+    const bool locks = state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks || state.requirements.gdsAtomicLocks;
     if (state.program.Resources().stage == IrShaderStage::Pixel && locks && !DemoteToHelperAvailable(state)) {
         const auto read = std::find_if(state.inputs.begin(), state.inputs.end(), [](const SpirvInputBinding& input) { return input.kind == StageInputKind::HelperInvocation && input.variableId != 0u; });
         if (read != state.inputs.end()) {
@@ -593,7 +593,7 @@ void DefineDescriptors(SpirvEmitterState& state) {
         case DescriptorBindingKind::Gds:
             state.gdsVariable = Define(StorageBufferBlockType(state), "gds");
             state.module.AddAnnotation(spv::OpDecorate, state.gdsVariable, spv::DecorationCoherent);
-            if (state.requirements.gdsInt64Atomics) {
+            if (state.requirements.gdsInt64Atomics && !state.requirements.gdsAtomicLocks) {
                 state.gdsU64Variable = Define(StorageBufferU64BlockType(state), "gds_u64");
                 state.module.AddAnnotation(spv::OpDecorate, state.gdsU64Variable, spv::DecorationCoherent);
                 state.module.AddAnnotation(spv::OpDecorate, state.gdsU64Variable, spv::DecorationAliased);

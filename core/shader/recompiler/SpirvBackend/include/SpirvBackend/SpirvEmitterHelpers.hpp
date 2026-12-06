@@ -130,6 +130,7 @@ std::uint32_t EmitLdsLockPointer(SpirvEmitterState& state);
 std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t index);
 bool DemoteToHelperAvailable(const SpirvEmitterState& state);
 std::uint32_t EmitLockSkipsInvocation(SpirvEmitterState& state);
+std::uint32_t EmitGdsAtomicLockPointer(SpirvEmitterState& state);
 std::uint32_t EmitQwordAtomicLockPointer(SpirvEmitterState& state, std::uint32_t guest);
 std::uint32_t EmitLdsBufferU64Pointer(SpirvEmitterState& state, std::uint32_t index);
 MemoryResourceAccess PrepareMemoryResourceAccess(SpirvEmitterState& state, const MemoryInfo& mem);
