@@ -668,7 +668,7 @@ def main(argv=None):
             for nid in missing_nids:
                 print(nid)
         for line in report:
-            print(line)
+            print(line, file=sys.stdout if args.out is not None else sys.stderr)
     except GapError as error:
         print(f"FAIL: {error}", file=sys.stderr)
         return 2
