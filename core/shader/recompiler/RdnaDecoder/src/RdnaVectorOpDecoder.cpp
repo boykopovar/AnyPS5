@@ -2391,7 +2391,7 @@ RdnaInstruction DecodeRdnaVopc(std::uint32_t programCounter, std::span<const std
     SetRdnaRawWords(instruction, code, wordIndex, 1);
 
     if (src0 == 249u) {
-        instruction.op = lookupVectorOpcode(vopcOpcodes, opcode, "VOPC", opcode, "VOPC SDWA modifier is not supported for opcode");
+        instruction.op = lookupVectorOpcode(vopcOpcodes, opcode, "VOPC", opcode, "VOPC SDWA opcode is not implemented");
         if (isVopcFloat64CompareOpcode(instruction.op)) {
             throw std::invalid_argument("VOPC SDWA modifier is not supported for opcode");
         }
