@@ -10,6 +10,12 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_pipeline_journal_compute_input agc_driver_pipeline_journal_compute_input_recover_header agc_driver_pipeline_journal_graphics_input agc_driver_pipeline_journal_graphics_input_admission agc_driver_pipeline_journal_graphics_input_stage_retry PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
     add_test(NAME agc_driver_pipeline_journal_undecodable_module COMMAND agc_driver_pipeline_journal_tests --undecodable-module)
     add_test(NAME agc_driver_pipeline_journal_compile_only COMMAND agc_driver_pipeline_journal_tests --compile-only)
+    if(APPLE AND (NOT ANYPS5_AGC_EXECUTION_TESTS OR "PipelineJournal" IN_LIST ANYPS5_AGC_EXECUTION_TESTS))
+        add_dependencies(agc_driver_pipeline_journal_tests agc_pipeline_warm)
+        add_test(NAME agc_pipeline_warm_macos_memory_cap
+            COMMAND agc_driver_pipeline_journal_tests --warm-memory-cap $<TARGET_FILE:agc_pipeline_warm>)
+        set_tests_properties(agc_pipeline_warm_macos_memory_cap PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    endif()
     if(WIN32 OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_test(NAME agc_driver_compute_pipeline_host_reserve COMMAND agc_driver_pipeline_journal_tests --compile-reserve)
         set_tests_properties(agc_driver_compute_pipeline_host_reserve PROPERTIES
