@@ -7568,6 +7568,7 @@ void ShaderResources::resolveImageTables() {
                     } else {
                         reused->bound[element] = resolveLive(element, words);
                     }
+                    unresolvedLiveTableEntry |= !reused->bound[element].empty();
                 } else if (entry.live) {
                     auto message = resolveLive(element, words);
                     unresolvedLiveTableEntry |= !message.empty();
@@ -7629,6 +7630,7 @@ void ShaderResources::resolveImageTables() {
             return candidate;
         };
         const auto recordRejected = [&](std::uint32_t element, const std::string& message) {
+            unresolvedLiveTableEntry |= isCandidate(element) || needsSource(element);
             if (!reusable) return;
             if (isCandidate(element)) record(element) = candidateEntry(element);
             else if (needsSource(element)) record(element).live = true;
@@ -7666,6 +7668,7 @@ void ShaderResources::resolveImageTables() {
                         record(element) = std::move(shared);
                     }
                     fresh.bound[element] = bind(element, words, textures[index], partnerResource, DescribeSurface(partnerResource).guestBytes, false);
+                    unresolvedLiveTableEntry |= !fresh.bound[element].empty();
                     if (fresh.bound[element].empty()) {
                         arrayViewTextures.insert(textures.size() - 1u);
                         counters.arrayViewsShared.fetch_add(1, std::memory_order_relaxed);
@@ -7756,6 +7759,7 @@ void ShaderResources::resolveImageTables() {
                 }
             }
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
+            unresolvedLiveTableEntry |= !fresh.bound[element].empty() && (isCandidate(element) || needsSource(element));
         }
         for (const auto element : substitutes) {
             bindSubstitute(element, representatives[element]);
