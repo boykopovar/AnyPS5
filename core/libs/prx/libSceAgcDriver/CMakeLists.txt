@@ -504,6 +504,11 @@ set(agcDriverSources
         ${CMAKE_CURRENT_SOURCE_DIR}/Execution/src/Screenshot.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/Draw.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DepthSurface.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DeviceImageKeys.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/DescriptorHeap.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BindlessTable.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/TextureService.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/BindlessResolvers.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/MultisampleTarget.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/FirstSampleCopy.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Graphics/src/ColorTargetLayout.cpp
@@ -684,6 +689,20 @@ endforeach()
 
 set(agcSampleLodShaderSource ${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/SampleLod.comp)
 set(agcTestShaderGeneratedRoot ${CMAKE_CURRENT_BINARY_DIR}/generated-tests)
+set(agcBindlessLookupSource ${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/BindlessLookup.comp)
+set(agcBindlessLookupSpv ${agcTestShaderGeneratedRoot}/BindlessLookup.spv)
+set(agcBindlessLookupHeader ${agcTestShaderGeneratedRoot}/BindlessLookup_spv.h)
+add_custom_command(
+        OUTPUT "${agcBindlessLookupHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTestShaderGeneratedRoot}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.2 -o "${agcBindlessLookupSpv}" "${agcBindlessLookupSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcBindlessLookupSpv} -DOUTPUT=${agcBindlessLookupHeader}
+        -DSYMBOL=BINDLESS_LOOKUP_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcBindlessLookupSource}" "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake" glslang-standalone
+        VERBATIM
+)
+add_custom_target(agc_bindless_lookup_shader DEPENDS "${agcBindlessLookupHeader}")
+
 set(agcSampleLodShaderSpv ${agcTestShaderGeneratedRoot}/SampleLod.spv)
 set(agcSampleLodShaderHeader ${agcTestShaderGeneratedRoot}/SampleLod_spv.h)
 add_custom_command(
@@ -1231,7 +1250,7 @@ endif()
 
 if(BUILD_TESTING)
     get_directory_property(agcRegisteredTests TESTS)
-    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority)$")
+    list(FILTER agcRegisteredTests EXCLUDE REGEX "^(agc_pipeline_journal(_long_paths|_extended_paths)?|agc_driver_pipeline_journal(_undecodable_module|_bindless_switch)?|agc_pipeline_store_replay_growth|agc_pipeline_journal_replay_priority)$")
     set_property(TEST ${agcRegisteredTests} APPEND PROPERTY ENVIRONMENT "APS5_NO_PIPELINE_JOURNAL=1")
 endif()
 
