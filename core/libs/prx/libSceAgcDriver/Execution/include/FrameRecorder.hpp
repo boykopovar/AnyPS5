@@ -26,6 +26,8 @@ namespace AgcDriver {
 class FrameRecorder {
 public:
     static constexpr std::uint64_t DefaultFrames = 10;
+    static constexpr std::uint64_t DefaultStallMilliseconds = 60000;
+    static constexpr std::uint64_t MaximumStallMilliseconds = 86400000;
     static constexpr std::size_t ReservationHistory = 256;
     static constexpr std::size_t SnapshotPieceBytes = 64u * 1024u * 1024u;
     static constexpr std::uint64_t MinimumFreeBytes = std::uint64_t{4} << 30;
@@ -49,6 +51,8 @@ public:
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
     static void SetBeforeSnapshotValidationForTest(std::function<void()> action, std::function<void()> before = {});
     static void SetSnapshotReadForTest(std::function<void(std::uint64_t, std::span<std::byte>)> action);
+    static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
+    std::chrono::milliseconds Stall() const { return stall; }
 
 private:
     enum class State { Waiting, Recording, Done };
@@ -124,6 +128,7 @@ private:
     std::uint64_t snapshotBytes = 0;
     std::uint64_t recordedCalls = 0;
     std::uint64_t startAttempts = 0;
+    std::chrono::milliseconds stall{DefaultStallMilliseconds};
     StartRefusal reportedRefusal = StartRefusal::None;
     std::vector<std::uint64_t> finishedBeforeStart;
     std::uint64_t inFlightAtStart = 0;

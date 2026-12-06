@@ -158,7 +158,21 @@ FrameRecorder* FrameRecorder::Active() {
 
 FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
     : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0),
-      busyStart(std::chrono::milliseconds(readNumber(std::getenv("APS5_FRAME_CAPTURE_BUSY_START_MS"), 0))), origin(std::chrono::steady_clock::now()) {}
+      busyStart(std::chrono::milliseconds(readNumber(std::getenv("APS5_FRAME_CAPTURE_BUSY_START_MS"), 0))), origin(std::chrono::steady_clock::now()) {
+    const auto stallMilliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_STALL_MS"), DefaultStallMilliseconds);
+    if (stallMilliseconds == 0 || stallMilliseconds > MaximumStallMilliseconds) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_STALL_MS must be from 1 to 86400000");
+    stall = std::chrono::milliseconds(stallMilliseconds);
+}
+
+bool FrameRecorder::WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall) {
+    auto seen = progress();
+    while (!wait(stall)) {
+        const auto now = progress();
+        if (now == seen) return false;
+        seen = now;
+    }
+    return true;
+}
 
 FrameCall FrameRecorder::make(FrameCallKind kind) {
     FrameCall call;
@@ -262,8 +276,9 @@ void FrameRecorder::writeReferenceFrames() {
         presented = displayBuffers;
     }
     if (presented.empty()) return;
-    if (!DriverDetail::Driver::Get().WaitIdleFor(std::chrono::seconds(10))) {
-        warnings.push_back("no reference frames: the driver did not go idle after the last frame");
+    auto& driver = DriverDetail::Driver::Get();
+    if (!WaitWhileProgressing([&](std::chrono::milliseconds timeout) { return driver.WaitIdleFor(timeout); }, [&] { return driver.WorkProgress(); }, stall)) {
+        warnings.push_back("no reference frames: the driver did not go idle after the last frame and made no progress for " + std::to_string(stall.count()) + " ms");
         return;
     }
     std::uint64_t index = 0;
@@ -481,8 +496,9 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     } hold{driver};
     auto [accepted, completed] = progress();
     if (completed < accepted && (!added.empty() || !blocks.empty())) {
-        if (!driver.WaitSettledFor(std::chrono::seconds(10))) {
-            stop("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within 10 s");
+        if (!WaitWhileProgressing([&](std::chrono::milliseconds timeout) { return driver.WaitSettledFor(timeout); }, [&] { return driver.WorkProgress(); }, stall)) {
+            const auto reason = "stopped: the GPU work submitted before a memory delta neither finished nor waited for the title, and made no progress for " + std::to_string(stall.count()) + " ms";
+            stop(reason.c_str());
             return;
         }
         std::tie(accepted, completed) = progress();
