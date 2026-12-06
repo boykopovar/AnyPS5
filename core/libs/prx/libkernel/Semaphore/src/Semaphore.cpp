@@ -3,6 +3,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
@@ -102,77 +103,107 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
  if (need <= 0 || need > sem->maxCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
-
- std::unique_lock<std::mutex> lock(sem->mutex);
- const void* caller = __builtin_return_address(0);
- if (TraceSync()) std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), need, sem->tokenCount, time ? static_cast<long long>(*time) : -1LL, caller);
- const auto traceSyncWaitEnd = [&](int result) {
-  if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x have=%d caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), result, sem->tokenCount, caller);
- };
- if (sem->deleted) {
-  traceSyncWaitEnd(SCE_KERNEL_ERROR_EACCES);
-  return SCE_KERNEL_ERROR_EACCES;
- }
- if (sem->tokenCount >= need) {
-  sem->tokenCount -= need;
-  traceSyncWaitEnd(KERNEL_SEMA_OK);
-  return KERNEL_SEMA_OK;
- }
- if (time != nullptr && *time == 0) {
-  if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("sema", caller, 0, true);
-  traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
-  return SCE_KERNEL_ERROR_ETIMEDOUT;
- }
- const std::uint64_t generation = sem->cancelGeneration;
- KernelSemaWaiter waiter{need};
- if (sem->priorityQueue && scePthreadGetprio(scePthreadSelf(), &waiter.priority) == 0) {
-  const auto lower = std::find_if(sem->queue.begin(), sem->queue.end(), [&](const KernelSemaWaiter* queued) { return queued->priority > waiter.priority; });
-  sem->queue.insert(lower, &waiter);
- } else {
-  sem->queue.push_back(&waiter);
- }
- ++sem->waiterCount;
- struct WaiterGuard {
-  KernelSemaPrivate* sem;
-  KernelSemaWaiter* waiter;
-  ~WaiterGuard() {
-   --sem->waiterCount;
-   if (!waiter->released) {
-    sem->queue.remove(waiter);
-   }
-   sem->condition.NotifyAll();
+ KernelUseconds requestedTimeout = 0;
+ if (time != nullptr) {
+  const int savedErrno = errno;
+  const bool readable = GuestCopyIn_nid_no_patch(&requestedTimeout, time, sizeof(requestedTimeout));
+  errno = savedErrno;
+  if (!readable) {
+   return SCE_KERNEL_ERROR_EFAULT;
   }
- } waiterGuard{sem, &waiter};
+ }
 
- const bool traceWaits = KernelTraceWaitEnabled();
- const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
- const auto traceWait = [&](bool timedOut) {
-  if (traceWaits) KernelTraceWait_nid_postfix("sema", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
- };
- const auto released = [&] { return waiter.released || sem->deleted || sem->cancelGeneration != generation; };
- bool acquired = true;
- if (time == nullptr) {
-  sem->condition.Wait(lock, released);
- } else {
-  const std::uint64_t deadline = TimedWait::DeadlineNanos(*time);
-  acquired = sem->condition.WaitUntil(lock, deadline, released);
-  *time = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+ int result = SCE_KERNEL_ERROR_ETIMEDOUT;
+ KernelUseconds remainingTimeout = 0;
+ bool hasRemainingTimeout = false;
+ std::string traceName;
+ const void* caller = nullptr;
+ {
+  std::unique_lock<std::mutex> lock(sem->mutex);
+  caller = __builtin_return_address(0);
+  if (TraceSync()) {
+   traceName = sem->name;
+   std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(sem), traceName.c_str(), need, sem->tokenCount, time ? static_cast<long long>(requestedTimeout) : -1LL, caller);
+  }
+  const auto traceSyncWaitEnd = [&](int waitResult) {
+   if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x have=%d caller=%p\n", static_cast<void*>(sem), traceName.c_str(), waitResult, sem->tokenCount, caller);
+  };
+  if (sem->deleted) {
+   traceSyncWaitEnd(SCE_KERNEL_ERROR_EACCES);
+   return SCE_KERNEL_ERROR_EACCES;
+  }
+  if (sem->tokenCount >= need) {
+   sem->tokenCount -= need;
+   traceSyncWaitEnd(KERNEL_SEMA_OK);
+   return KERNEL_SEMA_OK;
+  }
+  if (time != nullptr && requestedTimeout == 0) {
+   if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("sema", caller, 0, true);
+   traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
+   return SCE_KERNEL_ERROR_ETIMEDOUT;
+  }
+  const std::uint64_t generation = sem->cancelGeneration;
+  KernelSemaWaiter waiter{need};
+  if (sem->priorityQueue && scePthreadGetprio(scePthreadSelf(), &waiter.priority) == 0) {
+   const auto lower = std::find_if(sem->queue.begin(), sem->queue.end(), [&](const KernelSemaWaiter* queued) { return queued->priority > waiter.priority; });
+   sem->queue.insert(lower, &waiter);
+  } else {
+   sem->queue.push_back(&waiter);
+  }
+  ++sem->waiterCount;
+  struct WaiterGuard {
+   KernelSemaPrivate* sem;
+   KernelSemaWaiter* waiter;
+   ~WaiterGuard() {
+    --sem->waiterCount;
+    if (!waiter->released) {
+     sem->queue.remove(waiter);
+    }
+    sem->condition.NotifyAll();
+   }
+  } waiterGuard{sem, &waiter};
+
+  const bool traceWaits = KernelTraceWaitEnabled();
+  const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+  const auto traceWait = [&](bool timedOut) {
+   if (traceWaits) KernelTraceWait_nid_postfix("sema", caller, static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - waitStart).count()), timedOut);
+  };
+  const auto released = [&] { return waiter.released || sem->deleted || sem->cancelGeneration != generation; };
+  bool acquired = true;
+  if (time == nullptr) {
+   sem->condition.Wait(lock, released);
+  } else {
+   const std::uint64_t deadline = TimedWait::DeadlineNanos(requestedTimeout);
+   acquired = sem->condition.WaitUntil(lock, deadline, released);
+   remainingTimeout = static_cast<KernelUseconds>(TimedWait::RemainingMicros(deadline));
+   hasRemainingTimeout = true;
+  }
+  traceWait(!acquired);
+  if (waiter.released) {
+   result = KERNEL_SEMA_OK;
+  } else if (sem->deleted) {
+   result = SCE_KERNEL_ERROR_EACCES;
+  } else if (sem->cancelGeneration != generation) {
+   result = SCE_KERNEL_ERROR_ECANCELED;
+  } else {
+   result = SCE_KERNEL_ERROR_ETIMEDOUT;
+  }
+  if (!hasRemainingTimeout || result == KERNEL_SEMA_OK) {
+   traceSyncWaitEnd(result);
+  }
  }
- traceWait(!acquired);
- if (waiter.released) {
-  traceSyncWaitEnd(KERNEL_SEMA_OK);
-  return KERNEL_SEMA_OK;
+ if (hasRemainingTimeout) {
+  const int savedErrno = errno;
+  const bool copied = GuestCopyOut_nid_no_patch(time, &remainingTimeout, sizeof(remainingTimeout));
+  errno = savedErrno;
+  if (result != KERNEL_SEMA_OK) {
+   if (!copied) {
+    result = SCE_KERNEL_ERROR_EFAULT;
+   }
+   if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x caller=%p\n", static_cast<void*>(sem), traceName.c_str(), result, caller);
+  }
  }
- if (sem->deleted) {
-  traceSyncWaitEnd(SCE_KERNEL_ERROR_EACCES);
-  return SCE_KERNEL_ERROR_EACCES;
- }
- if (sem->cancelGeneration != generation) {
-  traceSyncWaitEnd(SCE_KERNEL_ERROR_ECANCELED);
-  return SCE_KERNEL_ERROR_ECANCELED;
- }
- traceSyncWaitEnd(SCE_KERNEL_ERROR_ETIMEDOUT);
- return SCE_KERNEL_ERROR_ETIMEDOUT;
+ return result;
 }
 
 int APS5_VABI sceKernelCancelSema(KernelSema sem, int count, int* threads) {
