@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -400,12 +401,12 @@ void FrameRecorder::emitDelta(std::optional<std::uint32_t> releasing) {
         spans.push_back({range.address, range.bytes, range.since});
         owners.push_back(index);
     }
-    const auto added = releasing ? std::vector<Range>{} : newRanges();
+    const auto added = releasing ? std::vector<std::size_t>{} : newRanges();
     writeDelta(spans, {}, added, releasing);
     for (std::size_t index = 0; index < owners.size(); ++index) ranges[owners[index]].since = spans[index].since;
 }
 
-std::vector<FrameRecorder::Range> FrameRecorder::newRanges() {
+std::vector<std::size_t> FrameRecorder::newRanges() {
     const auto current = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (current == allocationsGeneration) return {};
     allocationsGeneration = current;
@@ -419,7 +420,7 @@ std::vector<FrameRecorder::Range> FrameRecorder::newRanges() {
         const auto end = ranges[index].address + ranges[index].bytes;
         if (end > entry.end) entry = {end, index};
     }
-    std::vector<Range> added;
+    std::vector<std::size_t> added;
     for (const auto& range : committedRanges()) {
         const auto end = range.address + range.bytes;
         for (auto at = range.address; at < end;) {
@@ -427,8 +428,13 @@ std::vector<FrameRecorder::Range> FrameRecorder::newRanges() {
             if (next != covered.begin() && std::prev(next)->second.end > at) {
                 auto& stored = ranges[std::prev(next)->second.index];
                 if ((stored.access | range.access) != stored.access) {
+                    const bool compared = comparesPages(stored);
                     stored.access |= range.access;
-                    writer->WriteRange(stored.address, stored.bytes, stored.kind, stored.protection, stored.access);
+                    if (!compared && comparesPages(stored)) {
+                        added.push_back(std::prev(next)->second.index);
+                    } else {
+                        writer->WriteRange(stored.address, stored.bytes, stored.kind, stored.protection, stored.access);
+                    }
                 }
                 at = std::prev(next)->second.end;
                 continue;
@@ -436,7 +442,9 @@ std::vector<FrameRecorder::Range> FrameRecorder::newRanges() {
             auto piece = range;
             piece.address = at;
             piece.bytes = (next == covered.end() ? end : std::min(end, next->first)) - at;
-            added.push_back(piece);
+            added.push_back(ranges.size());
+            ranges.push_back(piece);
+            ++lateRanges;
             at += piece.bytes;
         }
     }
@@ -499,10 +507,22 @@ std::uint64_t FrameRecorder::blockSince(std::uint64_t block) const {
     return covered == FrameCaptureWriter::BlockBytes ? std::max(mark, since) : mark;
 }
 
-void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added, std::optional<std::uint32_t> releasing) {
+void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const std::size_t> added, std::optional<std::uint32_t> releasing) {
     if (abandonIfDiskLow()) return;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> blocks;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> written;
+    struct Edge {
+        std::uint64_t address;
+        std::span<const std::byte> baseline;
+    };
+    std::vector<Edge> deferred;
+    std::vector<std::byte> edgeBytes;
+    const auto compareEdge = [&](const Edge& edge, bool settled) {
+        edgeBytes.resize(edge.baseline.size());
+        if (settled) readGuest(edge.address, edgeBytes);
+        else hostOnlySampleBytes += ReadAroundRanges(edge.address, edgeBytes, Graphics::HostOnlySampleRanges(edge.address, edgeBytes.size()), GuestMemory::ReadCommittedUnsynced);
+        if (!std::ranges::equal(edgeBytes, edge.baseline)) blocks.emplace_back(edge.address, edge.address + edgeBytes.size());
+    };
     const auto collectBlocks = [&] {
         for (auto& span : spans) {
             span.since = GuestMemory::CollectWrittenBlocks(span.address, static_cast<std::size_t>(span.bytes), span.since, written);
@@ -510,16 +530,16 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
             GuestMemory::ChangedComparedPages(span.address, static_cast<std::size_t>(span.bytes), written);
             blocks.insert(blocks.end(), written.begin(), written.end());
         }
-        std::vector<std::byte> edgeBytes;
         for (const auto& span : spans) {
             const auto end = span.address + span.bytes;
             for (auto edge = comparedEdges.lower_bound(span.address & ~std::uint64_t{HostPageBytes - 1}); edge != comparedEdges.end() && edge->first < end; ++edge) {
                 const auto begin = std::max(span.address, edge->first);
                 const auto stop = std::min(end, edge->first + edge->second.size());
                 if (begin >= stop) continue;
-                edgeBytes.resize(static_cast<std::size_t>(stop - begin));
-                readGuest(begin, edgeBytes);
-                if (!std::equal(edgeBytes.begin(), edgeBytes.end(), edge->second.begin() + (begin - edge->first))) blocks.emplace_back(begin, stop);
+                const Edge sample{begin, std::span(edge->second).subspan(begin - edge->first, stop - begin)};
+                if (releasing) compareEdge(sample, true);
+                else if (Graphics::Recorder::CanReadWithoutFlush(begin, sample.baseline.size())) compareEdge(sample, false);
+                else deferred.push_back(sample);
             }
         }
     };
@@ -530,8 +550,9 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         ~Hold() { driver.ReleaseSettled(); }
     } hold{driver};
     auto [accepted, completed] = driver.SerialProgress();
-    if (completed < accepted && (!added.empty() || !blocks.empty() || releasing)) {
+    if (completed < accepted && (!added.empty() || !blocks.empty() || !deferred.empty() || !hostPages.empty() || releasing)) {
         const auto wait = [&](std::chrono::milliseconds timeout) {
+            if (settlementWaitObserver) settlementWaitObserver();
             return releasing ? driver.WaitSettledAtReleasedRewindFor(*releasing, timeout) : driver.WaitSettledFor(timeout);
         };
         if (!WaitWhileProgressing(wait, [&] { return driver.WorkProgress(); }, stall)) {
@@ -548,12 +569,13 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         if (releasing && wait.bytes == 0) releaseControls.emplace_back(wait.address, static_cast<std::uint32_t>(Pm4::LoadLabel(wait.address, sizeof(std::uint32_t))));
     }
     std::ranges::sort(parked);
-    std::vector<Range> releaseRanges;
+    std::vector<std::size_t> releaseRanges;
     if (releasing) {
         releaseRanges = newRanges();
         added = releaseRanges;
         collectBlocks();
     }
+    for (const auto& edge : deferred) compareEdge(edge, true);
     std::ranges::sort(blocks);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
     for (const auto& [begin, end] : blocks) {
@@ -575,14 +597,13 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     const auto group = deltaGroups + 1;
     bool any = false;
     std::vector<std::byte> bytes;
-    for (const auto& range : added) {
-        auto& stored = ranges.emplace_back(range);
-        settleTrapped(stored);
-        writer->WriteRange(stored.address, stored.bytes, stored.kind, stored.protection, stored.access);
-        const bool collected = collectsDeltas(stored);
-        if (collected) stored.since = GuestMemory::CollectWrittenBlocks(stored.address, static_cast<std::size_t>(stored.bytes), std::numeric_limits<std::uint64_t>::max(), written);
-        ++lateRanges;
-        if (!stored.readable) {
+    for (const auto index : added) {
+        auto& range = ranges[index];
+        settleTrapped(range);
+        writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
+        const bool collected = collectsDeltas(range);
+        if (collected) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
+        if (!range.readable) {
             unreadableBytes += range.bytes;
             continue;
         }
@@ -590,7 +611,7 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
             bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(FrameCaptureWriter::BlockBytes, range.bytes - at)));
             readGuest(range.address + at, bytes);
             if (!controlsMatch(range.address + at, bytes)) return;
-            if (comparesPages(stored)) seedComparedBytes(range.address + at, bytes);
+            if (comparesPages(range)) seedComparedBytes(range.address + at, bytes);
             const bool zero = std::all_of(bytes.begin(), bytes.end(), [](std::byte value) { return value == std::byte{0}; });
             if (!zero || collected) {
                 updateCapturedBytes(range.address + at, bytes);
@@ -703,6 +724,10 @@ void FrameRecorder::stop(const char* reason) {
     }
     writer.reset();
     state = State::Done;
+}
+
+void FrameRecorder::SetSettlementWaitObserverForTest(std::function<void()> observer) {
+    settlementWaitObserver = std::move(observer);
 }
 
 void FrameRecorder::SetStartIdleWaitForTest(std::function<bool()> wait) {

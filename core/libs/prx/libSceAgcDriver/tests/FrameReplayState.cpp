@@ -886,11 +886,16 @@ bool testMapperWindowDeltas(const std::filesystem::path& directory, bool watched
     return true;
 }
 
-std::atomic<bool> edgeProbed{false};
-std::uint64_t settlementEdge = 0;
-
-void probeSettlementEdge(std::uint64_t begin, std::size_t bytes) {
-    if (begin <= settlementEdge && settlementEdge - begin < bytes) edgeProbed.store(true);
+std::uint64_t groupBeforeSuspend(const FrameCaptureReader& reader, std::size_t index) {
+    const FrameCall* previous = nullptr;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind == FrameCallKind::Suspend) {
+            if (index == 0) return previous != nullptr && previous->kind == FrameCallKind::Memory ? previous->values.at(0) : 0;
+            --index;
+        }
+        previous = &call;
+    }
+    return 0;
 }
 
 void testMapperWindowEdgeSettlement(const std::filesystem::path& directory) {
@@ -912,36 +917,76 @@ void testMapperWindowEdgeSettlement(const std::filesystem::path& directory) {
     recorder->FrameBoundary();
     recorder->Suspend([] {});
     memory[3] = std::byte{0x42};
-    settlementEdge = address(memory + 3);
-    edgeProbed = false;
+    const auto settlementEdge = address(memory + 3);
     const auto serial = DriverTestAccess::Accept();
-    AgcDriver::GuestMemory::SetFlushHook(&probeSettlementEdge);
-    struct Reset {
-        ~Reset() { AgcDriver::GuestMemory::SetFlushHook(nullptr); }
-    } reset;
-    std::jthread completion([serial](std::stop_token stop) {
-        while (!edgeProbed.load() && !stop.stop_requested()) std::this_thread::yield();
-        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    recorder->SetSettlementWaitObserverForTest([&] {
+        memory[4] = std::byte{0x73};
         DriverTestAccess::Complete(serial);
     });
     recorder->Suspend([] {});
-    completion.request_stop();
-    completion.join();
-    AgcDriver::GuestMemory::SetFlushHook(nullptr);
+    recorder->SetSettlementWaitObserverForTest({});
     recorder->FrameBoundary();
     const FrameCaptureReader reader(directory);
-    bool found = false;
-    for (const auto& call : reader.Calls()) {
-        if (call.kind != FrameCallKind::Memory) continue;
-        for (const auto& chunk : reader.Chunks()) {
-            if (chunk.kind != FrameMemoryKind::Delta || chunk.group != call.values.at(0) || chunk.address != settlementEdge) continue;
-            const auto bytes = reader.Read(chunk);
-            if (bytes.empty() || bytes.front() != std::byte{0x42}) continue;
-            check(call.accepted == serial && call.completed == serial, "edge-only delta was published before outstanding work settled");
-            found = true;
-        }
+    const auto group = groupBeforeSuspend(reader, 1);
+    check(group != 0, "edge-only delta missing before the second suspend");
+    const auto call = std::ranges::find_if(reader.Calls(), [&](const auto& entry) {
+        return entry.kind == FrameCallKind::Memory && entry.values.at(0) == group;
+    });
+    check(call != reader.Calls().end() && call->accepted == serial && call->completed == serial, "edge-only delta has unsettled serials");
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind != FrameMemoryKind::Delta || chunk.group != group || chunk.address != settlementEdge) continue;
+        const auto bytes = reader.Read(chunk);
+        check(bytes.size() >= 2 && bytes[0] == std::byte{0x42} && bytes[1] == std::byte{0x73}, "edge delta has pre-settlement bytes");
+        return;
     }
-    check(found && edgeProbed.load(), "edge-only mutation was not captured");
+    check(false, "settled edge missing from suspend delta");
+}
+
+void testMapperWindowAccessUpgrade(const std::filesystem::path& directory) {
+    constexpr std::size_t Size = 65536;
+    GuestArena::MapperAccess access;
+    auto* memory = reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(mapperAddress()));
+    GuestArena::GuestArenaCommit_nid_postfix(memory, Size, ReadWrite, Size);
+    if (AgcDriver::GuestMemory::Watched(address(memory), Size)) {
+        check(AgcDriver::GuestMemory::ImportWatched(address(memory), Size, [] { return true; }, false), "unwatching upgrade memory failed");
+    }
+    auto* begin = memory + 3;
+    constexpr auto bytes = Size - 6;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(begin, bytes, true, true, false, false);
+    }
+    std::fill_n(begin, bytes, std::byte{0x11});
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Protect(begin, bytes, true, true, true, true, [] {});
+    }
+    std::fill_n(begin, bytes, std::byte{0});
+    recorder->Suspend([] {});
+    begin[0] = std::byte{0x42};
+    memory[4096] = std::byte{0x53};
+    begin[bytes - 1] = std::byte{0x64};
+    recorder->Suspend([] {});
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    std::vector<std::byte> replayed(bytes, std::byte{0x11});
+    for (std::size_t suspend = 0; suspend < 2; ++suspend) {
+        const auto group = groupBeforeSuspend(reader, suspend);
+        check(group != 0, "upgraded host range missing a suspend delta");
+        for (const auto& chunk : reader.Chunks()) {
+            if (chunk.kind != FrameMemoryKind::Delta || chunk.group != group) continue;
+            const auto first = std::max(chunk.address, address(begin));
+            const auto end = std::min(chunk.address + chunk.bytes, address(begin) + bytes);
+            if (first >= end) continue;
+            const auto data = reader.Read(chunk);
+            std::copy_n(data.begin() + (first - chunk.address), end - first, replayed.begin() + (first - address(begin)));
+        }
+        if (suspend == 0) check(std::ranges::all_of(replayed, [](auto byte) { return byte == std::byte{0}; }), "upgrade delta did not clear the captured range");
+        else check(std::equal(replayed.begin(), replayed.end(), begin), "upgraded page or boundary writes missing");
+    }
 }
 
 std::atomic<std::uint32_t*> pendingResult{nullptr};
@@ -951,18 +996,6 @@ void storePendingResult(std::uint64_t begin, std::size_t bytes) {
     if (result == nullptr || begin >= address(result) + sizeof(std::uint32_t) || address(result) >= begin + bytes) return;
     *result = 1;
     pendingResult = nullptr;
-}
-
-std::uint64_t groupBeforeSuspend(const FrameCaptureReader& reader, std::size_t index) {
-    const FrameCall* previous = nullptr;
-    for (const auto& call : reader.Calls()) {
-        if (call.kind == FrameCallKind::Suspend) {
-            if (index == 0) return previous != nullptr && previous->kind == FrameCallKind::Memory ? previous->values.at(0) : 0;
-            --index;
-        }
-        previous = &call;
-    }
-    return 0;
 }
 
 std::vector<std::uint64_t> deltaGroupsHolding(const FrameCaptureReader& reader, const std::byte* page) {
@@ -2056,6 +2089,7 @@ int main(int argc, char** argv) {
         else if (mode == "mapper_window_deltas" || mode == "mapper_window_deltas_watched") {
             if (!testMapperWindowDeltas(directory, mode == "mapper_window_deltas_watched")) return 77;
         }
+        else if (mode == "mapper_window_access_upgrade") testMapperWindowAccessUpgrade(directory);
         else if (mode == "mapper_window_edge_settlement") testMapperWindowEdgeSettlement(directory);
         else if (mode == "unwatched") testUnwatched();
         else if (mode == "once") testPagesCollectedOnce(directory);
