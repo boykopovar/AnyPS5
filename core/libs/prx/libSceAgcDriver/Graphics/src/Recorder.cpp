@@ -4947,6 +4947,11 @@ void Recorder::KeepHighestIndex(std::uint64_t address, std::size_t bytes, Snapsh
     }
 }
 
+void Recorder::OweHostRead() {
+    ensureOpen();
+    open->hostReadOwed = true;
+}
+
 void Recorder::OnComplete(std::function<void()> action) {
     ensureOpen();
     open->hostReadsUnknown = true;
@@ -5950,6 +5955,7 @@ void Recorder::Submit() {
     if (batch->guestWork) LibcRunReportMilestone_nid_no_patch(2);
     batch->submitted = true;
     batch->serial = ++submissions;
+    AgcDriver::PerformanceTrace::Submitted();
     if (hold != VK_NULL_HANDLE) heldSerial = batch->serial;
     batch->submittedAt = std::chrono::steady_clock::now();
     CaptureTrace::Log("submit-confirmed batch=%llu tokens=%s", static_cast<unsigned long long>(batch->serial), tokensStr.c_str());
@@ -6340,7 +6346,8 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
             }
         }
     }
-    const auto start = profile || trace ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const bool counted = AgcDriver::PerformanceTrace::CountsSubmitWaits();
+    const auto start = profile || trace || counted ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     auto waited = start;
     auto& mutex = GuestMemory::GpuMutex();
     VkResult result = VK_SUCCESS;
@@ -6357,8 +6364,9 @@ bool Recorder::syncThroughUnlocked(std::uint64_t address, std::uint64_t end, int
             state.hookWaitMs += MicrosecondsBetween(statsStart, std::chrono::steady_clock::now()) / 1000;
         }
         // Read before the relock: the GPU wait, not the wait for the mutex behind it.
-        if (profile || trace) waited = std::chrono::steady_clock::now();
+        if (profile || trace || counted) waited = std::chrono::steady_clock::now();
     }
+    if (counted) AgcDriver::PerformanceTrace::WaitedForGpuWrite(waited - start);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Hook);
     mutex.lock();
     const auto ms = std::chrono::duration<double, std::milli>(waited - start).count();
