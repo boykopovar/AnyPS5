@@ -163,7 +163,13 @@ void HostWriteAndErrno() {
     expectHostWrite(badVector, sizeof(GuestVector));
     errno = 74;
     Require(Throws([&] { sceFreeTypeOtVectorRotate_nid_no_patch(badVector, 90 * Degree); }), "rotate bad vector throws");
-    Require(g_expectedHostWriteHits == 1 && errno == 74, "rotate bad vector opens HostWrite and preserves errno");
+    Require(g_expectedHostWriteHits == 0 && errno == 74, "rotate reads the vector before it opens HostWrite, as FreeType 2.4.11 reads vec first");
+
+    static const GuestVector readOnlyVector{7, -9};
+    auto* const readOnly = const_cast<GuestVector*>(&readOnlyVector);
+    sceFreeTypeOtVectorRotate_nid_no_patch(readOnly, 0);
+    Require(readOnlyVector.x == 7 && readOnlyVector.y == -9, "rotate by a zero angle does not write the vector");
+    Require(Throws([&] { sceFreeTypeOtVectorRotate_nid_no_patch(readOnly, 90 * Degree); }), "rotate faults on a read-only vector it has to write");
 
     GuestVector rotVector{Degree, 0};
     expectHostWrite(&rotVector, sizeof(rotVector));
