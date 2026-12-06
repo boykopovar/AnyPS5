@@ -255,6 +255,22 @@ class PreflightTests(ReplayFixture):
         self.assertIn("capture warning: unverified host memory", result.stderr)
         self.assertEqual(result.stdout, "")
 
+    def test_accepts_a_recipe_saved_with_a_utf8_bom(self):
+        self.recipe_path.write_text(json.dumps(self.recipe), encoding="utf-8-sig")
+        result = self.preflight()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Input preflight passed.", result.stdout)
+
+    def test_rejects_an_oversized_recipe_with_a_utf8_bom(self):
+        text = json.dumps(self.recipe)
+        self.recipe_path.write_bytes("\ufeff".encode("utf-8") + text.encode("utf-8") + b" !")
+        with mock.patch.object(runner.evidence, "MAX_JSON_BYTES", len(text) + 2):
+            with self.assertRaisesRegex(ValueError, "exceeds"):
+                runner._read_json(self.recipe_path, strip_bom=True)
+        with mock.patch.object(runner.evidence, "MAX_JSON_BYTES", len(text) + 5):
+            with self.assertRaises(ValueError):
+                runner._read_json(self.recipe_path, strip_bom=True)
+
     @unittest.skipUnless(os.name == "nt", "Windows case-insensitive path matching")
     def test_accepts_recipe_tool_paths_with_different_file_case(self):
         if not (self.root / "candidate" / "REPLAY.EXE").is_file():
@@ -543,6 +559,16 @@ class ProcessTests(unittest.TestCase):
         self.assertIsNone(missing["returncode"])
         self.assertTrue(missing["io_errors"])
         self.assertTrue((self.root / "missing" / "process.json").is_file())
+
+    def test_assessment_reads_a_log_up_to_the_largest_recipe_bound(self):
+        commit = "a" * 40
+        limit = runner.LIMITS["log_mib"][1] * 1024 * 1024
+        report = host_report(commit).encode("utf-8")
+        filler = b"validation layer output\n"
+        (self.root / "stdout.txt").write_text(json.dumps(native_result()), encoding="utf-8")
+        (self.root / "stderr.txt").write_bytes(report + filler * ((limit - len(report)) // len(filler)))
+        self.assertGreater((self.root / "stderr.txt").stat().st_size, limit - len(filler))
+        self.assertEqual(runner._assess_replay(self.root, commit, False)["issues"], [])
 
     def test_log_limit_stops_running_child_after_partial_block(self):
         limit = 1024 * 1024
