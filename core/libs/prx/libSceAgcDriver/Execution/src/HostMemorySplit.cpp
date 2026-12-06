@@ -252,8 +252,9 @@ const char* KindName(HostHeapKind kind) {
 
 }
 
-HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRanges, std::uintptr_t guestModule) {
+HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRanges, std::uintptr_t guestModule, std::vector<HostHeapAllocation>* heapAllocations) {
     HostMemorySplit split;
+    if (heapAllocations != nullptr) heapAllocations->clear();
     const auto start = std::chrono::steady_clock::now();
     const auto inside = [&](std::uintptr_t address, std::uintptr_t base) {
         if (guestModule != 0 && base == guestModule) return true;
@@ -414,6 +415,7 @@ HostMemorySplit MeasureHostMemorySplit(std::span<const HostMemoryRange> guestRan
             ++count.count;
             count.bytes += allocation.committed;
             split.heaps += allocation.committed;
+            if (heapAllocations != nullptr) heapAllocations->push_back({allocation.base, heap.handle, allocation.committed, allocation.large});
             classOf[index] = HostMemoryClass::Heaps;
             continue;
         }
