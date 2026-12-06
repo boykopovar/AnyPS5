@@ -23,9 +23,26 @@
 #include <condition_variable>
 #include <algorithm>
 #include <thread>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include "prx/libSceSystemService/LanguageLocale.hpp"
 #include "prx/libSceUserService/UserService.hpp"
 
 namespace {
+
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_OFF = 1;
+constexpr std::uint32_t GAME_PRESETS_SUBTITLES_ON = 2;
+
+std::uint32_t ConfiguredSubtitlesPreset() {
+    const char* configured = std::getenv("ANYPS5_SUBTITLES");
+    if (configured == nullptr || configured[0] == '\0') return GAME_PRESETS_SUBTITLES_ON;
+    const std::string_view text(configured);
+    if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "on")) return GAME_PRESETS_SUBTITLES_ON;
+    if (SystemServiceLocale::Detail::EqualsIgnoringCase(text, "off")) return GAME_PRESETS_SUBTITLES_OFF;
+    throw std::runtime_error("sceUserServiceGetGamePresets: ANYPS5_SUBTITLES must be on or off, not \"" + std::string(text) + "\"");
+}
 
 std::atomic<bool> initialized{false};
 bool terminating{};
@@ -406,6 +423,7 @@ int APS5_VABI sceUserServiceGetGamePresets(int user_id, UserServiceGamePresets* 
   return USER_SERVICE_ERROR_NOT_LOGGED_IN;
  }
  UserServiceGamePresets localPresets{};
+ localPresets.display_sub_titles = ConfiguredSubtitlesPreset();
  const int savedErrno = errno;
  const bool copied = GuestCopyOut_nid_no_patch(presets, &localPresets, sizeof(localPresets));
  errno = savedErrno;
