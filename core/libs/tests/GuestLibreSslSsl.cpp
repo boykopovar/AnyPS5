@@ -186,6 +186,7 @@ static void TestGetPeerCertificateNullPaths() {
     std::memcpy(before, &ssl, sizeof(ssl));
     Require(SSL_get_peer_certificate_nid_postfix(nullptr) == nullptr);
     Require(SSL_get_peer_certificate_nid_postfix(Ssl(&ssl)) == nullptr);
+    RequireThrows([] { SSL_get_peer_certificate_nid_postfix(reinterpret_cast<const LibreSslSsl*>(std::uintptr_t{0x10})); });
     Require(std::memcmp(&ssl, before, sizeof(ssl)) == 0);
     Require(ERR_peek_error_nid_postfix() == ((std::uint64_t{1} << 24) | (std::uint64_t{2} << 12) | 3));
     Require(ERR_get_error_nid_postfix() == ((std::uint64_t{1} << 24) | (std::uint64_t{2} << 12) | 3));
@@ -292,6 +293,7 @@ static void TestGetPeerCertChain() {
     unsigned char before[sizeof(ssl)];
     std::memcpy(before, &ssl, sizeof(ssl));
     Require(SSL_get_peer_cert_chain_nid_postfix(Ssl(&ssl)) == nullptr);
+    RequireThrows([] { SSL_get_peer_cert_chain_nid_postfix(reinterpret_cast<const LibreSslSsl*>(std::uintptr_t{0x10})); });
     Require(std::memcmp(&ssl, before, sizeof(ssl)) == 0);
     Require(ERR_peek_error_nid_postfix() == firstError);
     int session = 0;

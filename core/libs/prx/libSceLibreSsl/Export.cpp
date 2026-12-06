@@ -492,12 +492,18 @@ void* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
 
 
 LibreSslStack* APS5_VABI SSL_get_peer_cert_chain_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl || !ssl->session) return nullptr;
+    if (!ssl) return nullptr;
+    void* session = nullptr;
+    CopyGuestIn(&session, reinterpret_cast<const unsigned char*>(ssl) + offsetof(LibreSslSsl, session), sizeof(session), __func__);
+    if (!session) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
 
 LibreSslX509* APS5_VABI SSL_get_peer_certificate_nid_postfix(const LibreSslSsl* ssl) {
-    if (!ssl || !ssl->session) return nullptr;
+    if (!ssl) return nullptr;
+    void* session = nullptr;
+    CopyGuestIn(&session, reinterpret_cast<const unsigned char*>(ssl) + offsetof(LibreSslSsl, session), sizeof(session), __func__);
+    if (!session) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
 
