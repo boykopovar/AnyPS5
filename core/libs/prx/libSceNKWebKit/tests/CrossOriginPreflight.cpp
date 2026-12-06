@@ -979,6 +979,18 @@ static void TestGuestPointers() {
     }, kAppendSymbol));
     Require(terminatingTablePtr == &terminatingTableItem && terminatingEntry.refCount == 2);
 
+    for (const unsigned badRefCount : {0u, 1u, 3u}) {
+        StringImpl badRefEntry{badRefCount, 0, nullptr, 4};
+        fakeTable[0] = &badRefEntry;
+        CrossOriginPreflightResultCacheItem badRefItem{Now() + 60, doNotUse, fakeTable, nullptr};
+        auto* badRefPtr = &badRefItem;
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore31CrossOriginPreflightResultCache11appendEntryERKN3WTF6StringERKNS1_3URLESt10unique_ptrINS_35CrossOriginPreflightResultCacheItemESt14default_deleteIS9_EE(
+                Cache(), &origin, &url, &badRefPtr);
+        }, kAppendSymbol));
+        Require(badRefPtr == &badRefItem && badRefEntry.refCount == badRefCount);
+    }
+
     auto* const externalEntry = static_cast<StringImpl*>(_ZN8Gigacage6mallocENS_4KindEm(0, sizeof(StringImpl)));
     alignas(16) unsigned char unallocatedText[32]{};
     unallocatedText[16] = 'a';
