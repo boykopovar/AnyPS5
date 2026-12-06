@@ -99,6 +99,12 @@ extern "C" void AgcDriverWaitIdle_nid_postfix() try {
     LibcAwaitExit_nid_postfix();
 }
 
+extern "C" void AgcDriverWaitSubmissionPaced_nid_postfix(std::uint32_t milliseconds) try {
+    AgcDriver::DriverDetail::Driver::Get().WaitSubmissionPacedFor(std::chrono::milliseconds(milliseconds));
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
 extern "C" void AgcDriverSubmitGraphics_nid_postfix(std::uint32_t* commands, std::uint32_t dwords) {
     const Packet packet{commands, dwords, 0, {}};
     AgcDriver::Submit(&packet, 0);
@@ -243,6 +249,10 @@ extern "C" void AgcDriverRegisterVideoOutput_nid_postfix(std::uint32_t handle, c
 
 extern "C" void AgcDriverUnregisterVideoOutput_nid_postfix(std::uint32_t handle, const std::shared_ptr<AgcDriver::IVideoOutput>& output) {
     AgcDriver::UnregisterVideoOutput(handle, output);
+}
+
+extern "C" bool AgcDriverVideoOutputRegistered_nid_postfix(std::uint32_t handle) {
+    return AgcDriver::DriverDetail::Driver::Get().VideoOutputRegistered(handle);
 }
 
 extern "C" void AgcDriverAttachWindow_nid_postfix(const AgcDriver::PresentationWindow& window) {
