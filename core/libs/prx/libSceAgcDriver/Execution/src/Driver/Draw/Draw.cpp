@@ -1578,6 +1578,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         return drawn();
     }
     if (drawParameters.indirect) drainBeforeInline();
+    auto pipeline = recipe != nullptr ? recipe->pipeline.lock() : nullptr;
+    if (pipeline == nullptr && !gpuLock.owns_lock()) pipeline = localDevice->PrebuildDrawPipeline(graphics, stages);
     lockForDraw();
     runCaptureCheckHook();
     if (tail.queue != nullptr && capturedMemoryChanged(memory, snapshots)) {
