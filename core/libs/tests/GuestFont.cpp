@@ -1382,6 +1382,7 @@ int main() {
     Require(sceFontWritingInit(&writing, string, characters) == SCE_FONT_OK);
     Require(sceFontWritingRefersRenderStepCharacter(&writing, &out.letter) == nullptr && out.letter == nullptr);
     Require(sceFontWritingRefersRenderStep(&writing) != nullptr);
+    Require(sceFontWritingRefersRenderStepCharacter(&writing, reinterpret_cast<const FontWritingLetterStep**>(0x10)) == nullptr);
     Require(sceFontWritingRefersRenderStepCharacter(&writing, nullptr) == characters);
     Require(sceFontWritingRefersRenderStepCharacter(&writing, &out.letter) == nullptr && out.letter == nullptr);
     Require(sceFontWritingInit(&writing, string, characters) == SCE_FONT_OK);

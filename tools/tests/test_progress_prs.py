@@ -83,6 +83,24 @@ class OpenPrProgressTests(unittest.TestCase):
         self.assertEqual(excluded, {})
         self.assertEqual(progress_prs.measure(self.root, combined), baseline)
 
+    def test_estimate_scans_many_libraries_in_parallel(self):
+        for name in ("libSceOther", "libSceThird"):
+            path = self.root / "core/libs/prx" / name / "Export.cpp"
+            path.parent.mkdir(parents=True)
+            path.write_text("int APS5_VABI other() { NotImplemented_nid_no_patch(__func__); return 0; }\n",
+                            encoding="utf-8")
+        self.git("add", ".")
+        self.git("commit", "-m", "more libraries")
+        self.base = self.git("rev-parse", "HEAD").stdout.strip()
+        first = self.branch(1, {"first": "1"})
+        with patch.object(progress_prs, "collect_open_prs", return_value=({1: first}, self.base)), \
+                patch("os.cpu_count", return_value=4):
+            result = progress_prs.estimate("boykopovar/AnyPS5", self.root)
+        self.assertTrue(result["available"], result.get("reason"))
+        self.assertEqual((result["baseline"]["done"], result["baseline"]["total"]), (0, 4))
+        self.assertEqual((result["potential"]["done"], result["potential"]["total"]), (1, 4))
+        self.assertEqual(result["pull_requests"], {"open": 1, "included": 1, "excluded": 0})
+
     def test_identical_implementation_is_only_counted_once(self):
         first = self.branch(1, {"first": "1"})
         second = self.branch(2, {"first": "1"})
