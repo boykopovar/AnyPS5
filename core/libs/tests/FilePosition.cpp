@@ -65,15 +65,18 @@ static void CheckRejectedBufferedSeeks() {
     const int endOfFile = feof_nid_postfix(reader);
     const int error = ferror_nid_postfix(reader);
     const std::int64_t negative = -1;
-    for (int attempt = 0; attempt < 5; ++attempt) {
+    const std::int64_t belowNegativeOne = -2;
+    for (int attempt = 0; attempt < 7; ++attempt) {
         errno = UntouchedErrno;
         const int result = attempt == 0 ? fsetpos_nid_postfix(reader, &negative) :
             attempt == 1 ? fseeko_nid_postfix(reader, -1, SEEK_SET) :
-            attempt == 2 ? fseek_nid_postfix(reader, -5, SEEK_CUR) :
-            attempt == 3 ? fseeko_nid_postfix(reader, -9, SEEK_END) :
+            attempt == 2 ? fsetpos_nid_postfix(reader, &belowNegativeOne) :
+            attempt == 3 ? fseeko_nid_postfix(reader, -2, SEEK_SET) :
+            attempt == 4 ? fseek_nid_postfix(reader, -5, SEEK_CUR) :
+            attempt == 5 ? fseeko_nid_postfix(reader, -9, SEEK_END) :
             fseeko_nid_postfix(reader, std::numeric_limits<std::int64_t>::max(), SEEK_CUR);
         Require(result == -1);
-        Require(errno == (attempt < 2 ? UntouchedErrno : attempt == 4 ? 84 : 22));
+        Require(errno == (attempt < 2 ? UntouchedErrno : attempt == 6 ? 84 : 22));
         Require(ftello_nid_postfix(reader) == 4);
         Require(feof_nid_postfix(reader) == endOfFile);
         Require(ferror_nid_postfix(reader) == error);
@@ -89,6 +92,8 @@ static void CheckRejectedBufferedSeeks() {
     Require(ungetc_nid_postfix('X', reader) == 'X');
     errno = UntouchedErrno;
     Require(fseeko_nid_postfix(reader, -1, SEEK_SET) == -1 && errno == UntouchedErrno);
+    errno = 0;
+    Require(fseeko_nid_postfix(reader, -2, SEEK_SET) == -1 && errno == 22);
     Require(ftello_nid_postfix(reader) == 4);
     Require(feof_nid_postfix(reader) == endOfFile);
     Require(ferror_nid_postfix(reader) == error);
@@ -131,6 +136,9 @@ static void CheckFailedSeekKeepsPosition() {
     const std::int64_t negative = -1;
     errno = UntouchedErrno;
     Require(fsetpos_nid_postfix(&file, &negative) == -1 && errno == UntouchedErrno);
+    const std::int64_t belowNegativeOne = -2;
+    errno = 0;
+    Require(fsetpos_nid_postfix(&file, &belowNegativeOne) == -1 && errno == EINVAL);
     Require(fgetpos_nid_postfix(&file, &position) == 0 && position == 4);
     Require(fgetc_nid_postfix(&file) == '4');
     errno = 0;
