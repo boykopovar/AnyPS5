@@ -485,6 +485,35 @@ void testHostNeighbors(const std::filesystem::path& directory) {
 #endif
 }
 
+void testHostOrder(const std::filesystem::path& directory) {
+#ifdef _WIN32
+    constexpr std::size_t Granularity = 64u * 1024u;
+    constexpr std::size_t Page = 4096u;
+    void* region = VirtualAlloc(nullptr, 4 * Granularity, MEM_RESERVE | MEM_TOP_DOWN, PAGE_NOACCESS);
+    check(region != nullptr, "host region reservation failed");
+    const auto low = address(region);
+    const auto high = low + 2 * Granularity;
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    writer.WriteRange(high, Page, FrameRangeKind::Host, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable);
+    writer.WriteRange(low, Page, FrameRangeKind::Host, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    const FrameCaptureReader reader(directory);
+    check(VirtualFree(region, 0, MEM_RELEASE) != 0, "host region release failed");
+    const auto skipped = restoreMemory(reader);
+    check(skipped.bytes == 0, "a host range listed after a higher one was skipped");
+    for (const auto page : {low, high}) {
+        MEMORY_BASIC_INFORMATION info{};
+        check(VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(page)), &info, sizeof(info)) != 0, "host range query failed");
+        check(info.State == MEM_COMMIT, "a host range listed in descending order is not committed");
+    }
+#else
+    static_cast<void>(directory);
+#endif
+}
+
 void testUnwatched() {
     auto* recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "frame recorder is disabled");
@@ -1405,6 +1434,61 @@ std::string describeRecorded(const std::optional<std::pair<std::uint64_t, std::b
     return where + " with byte " + std::to_string(static_cast<int>(last->second));
 }
 
+std::atomic<std::byte*> trappedImage{nullptr};
+std::atomic<bool> trappedStoreDeferred{false};
+
+void storeTrappedImage(std::uint64_t begin, std::size_t bytes) {
+    auto* const image = trappedImage.load();
+    if (trappedStoreDeferred || image == nullptr || begin >= address(image) + FrameCaptureWriter::BlockBytes || address(image) >= begin + bytes) return;
+    trappedImage = nullptr;
+    GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address(image), FrameCaptureWriter::BlockBytes);
+    GuestArena::HostWrite write(image, FrameCaptureWriter::BlockBytes);
+    std::fill_n(image, FrameCaptureWriter::BlockBytes, std::byte{0xa5});
+}
+
+bool testReadTrappedPages(const std::filesystem::path& directory, bool deferred) {
+    if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) return false;
+    constexpr std::size_t Size = FrameCaptureWriter::BlockBytes;
+    auto* bytes = allocate(Size);
+    std::fill_n(bytes, Size, std::byte{0x5a});
+    check(GuestWriteWatch::GuestWriteWatchSetReadTrapResolver_nid_postfix([](std::uintptr_t begin, std::uintptr_t end) { AgcDriver::GuestMemory::FlushGpuWrites(begin, end - begin); }), "the write watch has no read trap resolver");
+    struct FlushHookReset {
+        std::byte* image = nullptr;
+        ~FlushHookReset() {
+            AgcDriver::GuestMemory::SetFlushHook(nullptr);
+            trappedImage = nullptr;
+            trappedStoreDeferred = false;
+            GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(address(image), FrameCaptureWriter::BlockBytes);
+        }
+    } reset{bytes};
+    AgcDriver::GuestMemory::SetFlushHook(&storeTrappedImage);
+    trappedImage = bytes;
+    trappedStoreDeferred = deferred;
+    check(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(address(bytes), Size), "the guest pages could not be read-trapped");
+    auto* recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "frame recorder is disabled");
+    recorder->FrameBoundary();
+    recorder->FrameBoundary();
+    const FrameCaptureReader reader(directory);
+    const bool covered = std::any_of(reader.Chunks().begin(), reader.Chunks().end(), [&](const FrameMemoryChunk& chunk) {
+        return chunk.kind == FrameMemoryKind::Range && chunk.address <= address(bytes) && address(bytes) + Size <= chunk.address + chunk.bytes && (chunk.access & FrameRangeAccess::Gpu) != 0;
+    });
+    check(covered, "read-trapped guest pages were left out of the capture's ranges");
+    if (deferred) {
+        for (const auto* at : {bytes, bytes + Size - 1}) {
+            const auto last = lastRecorded(reader, at);
+            if (last) throw std::runtime_error("a read-trapped byte whose store was deferred is " + describeRecorded(last) + ", not left unreadable");
+        }
+        if (reader.Header().find("\"unreadable_bytes\":" + std::to_string(Size)) == std::string::npos) throw std::runtime_error("the capture header does not count the read-trapped pages whose store was deferred as unreadable: " + reader.Header());
+        return true;
+    }
+    for (const auto* at : {bytes, bytes + Size - 1}) {
+        const auto last = lastRecorded(reader, at);
+        if (!last || last->second != std::byte{0xa5}) throw std::runtime_error("a read-trapped byte is " + describeRecorded(last) + ", not the 165 the store at its trap left");
+    }
+    return true;
+}
+
 void testStoreWindow(const std::filesystem::path& directory) {
     constexpr std::size_t Size = 1u << 20;
     constexpr std::size_t Page = 4096;
@@ -1533,6 +1617,7 @@ int main(int argc, char** argv) {
         else if (mode == "store_window_stopped") testStoreWindowStopped(directory);
 #ifdef _WIN32
         else if (mode == "fresh_note") testFreshNote(directory);
+        else if (mode == "host_order") testHostOrder(directory);
 #endif
         else if (mode == "gpu_write_before_delta") testGpuWriteBeforeDelta(directory);
         else if (mode == "calls_v1") testVersionOneRefused(directory);
@@ -1540,6 +1625,9 @@ int main(int argc, char** argv) {
         else if (mode == "tokens") testEopTokens();
         else if (mode == "reservations" || mode == "reservation_failure") testRepeatedReservations(directory, mode == "reservation_failure");
         else if (mode == "blocking") testBlockingSubmission(directory);
+        else if (mode == "read_trapped" || mode == "read_trapped_deferred") {
+            if (!testReadTrappedPages(directory, mode == "read_trapped_deferred")) return 77;
+        }
         else if (mode == "environment") testColdPipelines();
         else if (mode == "shader" || mode == "shader_host") testShaderCode(directory, mode == "shader_host");
         else throw std::runtime_error("unknown test");
