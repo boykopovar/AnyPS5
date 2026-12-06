@@ -387,18 +387,28 @@ std::vector<FrameRecorder::Range> FrameRecorder::newRanges() {
     const auto current = GuestAllocations::GuestAllocationsGeneration_nid_postfix();
     if (current == allocationsGeneration) return {};
     allocationsGeneration = current;
-    std::map<std::uint64_t, std::uint64_t> covered;
-    for (const auto& range : ranges) {
-        auto& end = covered[range.address];
-        end = std::max(end, range.address + range.bytes);
+    struct Covered {
+        std::uint64_t end = 0;
+        std::size_t index = 0;
+    };
+    std::map<std::uint64_t, Covered> covered;
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        auto& entry = covered[ranges[index].address];
+        const auto end = ranges[index].address + ranges[index].bytes;
+        if (end > entry.end) entry = {end, index};
     }
     std::vector<Range> added;
     for (const auto& range : committedRanges()) {
         const auto end = range.address + range.bytes;
         for (auto at = range.address; at < end;) {
             const auto next = covered.upper_bound(at);
-            if (next != covered.begin() && std::prev(next)->second > at) {
-                at = std::prev(next)->second;
+            if (next != covered.begin() && std::prev(next)->second.end > at) {
+                auto& stored = ranges[std::prev(next)->second.index];
+                if ((stored.access | range.access) != stored.access) {
+                    stored.access |= range.access;
+                    writer->WriteRange(stored.address, stored.bytes, stored.kind, stored.protection, stored.access);
+                }
+                at = std::prev(next)->second.end;
                 continue;
             }
             auto piece = range;
@@ -649,16 +659,27 @@ void FrameRecorder::start() {
     for (const auto page : prologueHostPages) {
         const auto* address = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(page));
         if (!GuestMemory::Accessible(address, HostPageBytes)) continue;
-        const bool covered = std::ranges::any_of(ranges, [&](const auto& range) {
-            return range.readable && range.address <= page && page - range.address <= range.bytes && HostPageBytes <= range.bytes - (page - range.address);
-        });
-        if (covered) continue;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> uncovered{{page, page + HostPageBytes}};
+        for (const auto& range : ranges) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> remaining;
+            for (const auto& [begin, end] : uncovered) {
+                if (range.address >= end || range.address + range.bytes <= begin) {
+                    remaining.emplace_back(begin, end);
+                    continue;
+                }
+                if (begin < range.address) remaining.emplace_back(begin, range.address);
+                if (range.address + range.bytes < end) remaining.emplace_back(range.address + range.bytes, end);
+            }
+            uncovered = std::move(remaining);
+        }
         const bool writable = GuestMemory::Accessible(address, HostPageBytes, true);
-        Range range{page, HostPageBytes, FrameRangeKind::Host, writable ? 0x04u : 0x02u,
-            FrameRangeAccess::Readable | (writable ? FrameRangeAccess::Writable : 0u), true};
-        snapshot(range);
-        if (!writer) return;
-        ranges.push_back(range);
+        for (const auto& [begin, end] : uncovered) {
+            Range range{begin, end - begin, FrameRangeKind::Host, writable ? 0x04u : 0x02u,
+                FrameRangeAccess::Readable | (writable ? FrameRangeAccess::Writable : 0u), true};
+            snapshot(range);
+            if (!writer) return;
+            ranges.push_back(range);
+        }
     }
     prologueHostPages.clear();
     for (const auto& call : prologue) writer->WriteCall(call);
@@ -711,7 +732,7 @@ std::string FrameRecorder::header() const {
     std::string text = "{\"magic\":\"aps5-frame-capture 1\"";
     text += ",\"commit\":" + jsonString(APS5_TRACE_COMMIT);
     text += std::string(",\"dirty\":") + (APS5_TRACE_DIRTY < 0 ? "null" : APS5_TRACE_DIRTY != 0 ? "true" : "false");
-    text += ",\"arena_base\":" + std::to_string(arenaBase) + ",\"arena_bytes\":" + std::to_string(arenaBytes);
+    text += ",\"arena_base\":" + std::to_string(arenaBase) + ",\"arena_bytes\":" + std::to_string(arenaBytes) + ",\"gpu_write_access\":1";
     text += ",\"start_boundary\":" + std::to_string(startBoundary) + ",\"frames\":" + std::to_string(recordedFrames);
     text += ",\"calls\":" + std::to_string(recordedCalls) + ",\"prologue_calls\":" + std::to_string(prologue.size());
     text += ",\"ranges\":" + std::to_string(ranges.size()) + ",\"late_ranges\":" + std::to_string(lateRanges) + ",\"snapshot_bytes\":" + std::to_string(snapshotBytes) + ",\"unreadable_bytes\":" + std::to_string(unreadableBytes) + ",\"host_only_sample_bytes\":" + std::to_string(hostOnlySampleBytes);
@@ -746,7 +767,7 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
         const auto end = first + allocation->bytes;
         const auto firstRange = result.size();
         const bool host = first < base || end > base + size;
-        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
+        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u) | (allocation->gpuWritable ? FrameRangeAccess::GpuWritable : 0u);
         for (auto address = first; address < end;) {
             MEMORY_BASIC_INFORMATION info{};
             if (VirtualQuery(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), &info, sizeof(info)) == 0) throw std::runtime_error("frame capture: VirtualQuery failed inside the guest arena");
@@ -782,7 +803,7 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
         const auto end = first + allocation->bytes;
         const auto firstRange = result.size();
         const bool host = first < base || end > base + size;
-        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
+        const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u) | (allocation->gpuWritable ? FrameRangeAccess::GpuWritable : 0u);
         HostMapping::Walk(first, end, "frame capture", [&](const HostMapping::Mapping& mapping) {
             const auto add = [&](std::uint64_t address, std::uint64_t regionEnd, bool readable, std::uint32_t protection, bool trapped) {
                 if (address >= regionEnd) return;
