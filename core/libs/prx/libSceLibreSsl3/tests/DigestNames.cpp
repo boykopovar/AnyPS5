@@ -512,9 +512,8 @@ void CheckPkeyGet1Rsa() {
     LibreSsl3EvpPkey emptyRsa{};
     emptyRsa.type = 912;
     emptyRsa.references = 1;
-    RequireThrowsPreservingErrno<std::invalid_argument>(71, [&] {
-        EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&emptyRsa);
-    });
+    Require(EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(&emptyRsa) == nullptr);
+    Require(ERR_peek_last_error_nid_postfix() == 0);
 }
 
 void CheckPkeySet1EcKeyAtomic() {

@@ -72,8 +72,7 @@ LibreSsl3Rsa* APS5_VABI EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(LibreSsl3Evp
         return nullptr;
     }
     auto* rsa = static_cast<LibreSsl3Rsa*>(value.key);
-    if (!rsa)
-        throw std::invalid_argument(std::string(__func__) + ": RSA key is null");
+    if (!rsa) return nullptr;
     RSA_up_ref_nid_postfix(rsa);
     return rsa;
 }
