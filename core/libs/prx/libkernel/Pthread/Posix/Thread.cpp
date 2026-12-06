@@ -271,10 +271,14 @@ void APS5_VABI pthread_exit_nid_postfix(void* value) {
 
 int APS5_VABI scePthreadGetschedparam(Pthread thread, int* policy, KernelSchedParam* param) {
     if (!policy || !param) return SCE_KERNEL_ERROR_EINVAL;
-    const auto live = LockLiveGuestThread(thread);
-    if (!live) return SCE_KERNEL_ERROR_ESRCH;
-    const int currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
-    const KernelSchedParam current{thread->priority.load(std::memory_order_relaxed)};
+    int currentPolicy = 0;
+    KernelSchedParam current{};
+    {
+        const auto live = LockLiveGuestThread(thread);
+        if (!live) return SCE_KERNEL_ERROR_ESRCH;
+        currentPolicy = thread->schedPolicy.load(std::memory_order_relaxed);
+        current.sched_priority = thread->priority.load(std::memory_order_relaxed);
+    }
     if (!GuestCopyOut_nid_no_patch(param, &current, sizeof(current)) ||
         !GuestCopyOut_nid_no_patch(policy, &currentPolicy, sizeof(currentPolicy)))
         return SCE_KERNEL_ERROR_EFAULT;
