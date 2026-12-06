@@ -1061,14 +1061,20 @@ const NKWebKit::HttpAbi::HTTPHeaderMap& HeaderFields(const LegacyResourceRequest
 template<class TVector>
 void ValidateCopySource(const TVector& source, const char* function = "WebCore::ResourceRequestBase") {
     if (source.size > source.capacity) throw std::invalid_argument("invalid WTF::Vector size in a WebCore::ResourceRequest");
-    if (source.size && !source.buffer) throw std::invalid_argument("null WTF::Vector storage in a WebCore::ResourceRequest");
-    if (source.size) {
+    if (source.capacity && !source.buffer) throw std::invalid_argument("null WTF::Vector storage in a WebCore::ResourceRequest");
+    if (source.capacity) {
         using RawEntry = std::remove_pointer_t<decltype(source.buffer)>;
         constexpr std::size_t entrySize = std::is_void_v<RawEntry> ? sizeof(String) : sizeof(std::conditional_t<std::is_void_v<RawEntry>, char, RawEntry>);
-        if (source.size > std::numeric_limits<std::size_t>::max() / entrySize)
+        if (source.capacity > std::numeric_limits<std::size_t>::max() / entrySize)
             NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-        RequireReadableGuestBytes(source.buffer, static_cast<std::size_t>(source.size) * entrySize, function);
+        RequireReadableGuestBytes(source.buffer, static_cast<std::size_t>(source.capacity) * entrySize, function);
     }
+}
+
+void OpenCopiedString(NKWebKit::WtfAbi::StringImpl* impl, std::deque<GuestWriteScope>& scopes, const char* function) {
+    if (!impl) return;
+    ValidateGuestStringImpl(impl, function);
+    scopes.emplace_back(impl, sizeof(*impl), function, "null WTF::StringImpl");
 }
 
 template<class TEntry, class TVector>
@@ -1083,18 +1089,31 @@ void CopyVector(TVector& target, const TVector& source) {
     target.size = source.size;
 }
 
-LegacyResourceRequestBase CopyRequest(const LegacyResourceRequestBase& source) {
+LegacyResourceRequestBase CopyRequest(
+    const LegacyResourceRequestBase& source, std::deque<GuestWriteScope>& stringScopes, const char* function) {
     const auto& sourceHeaders = HeaderFields(source);
-    ValidateCopySource(sourceHeaders.common, __func__);
-    ValidateCopySource(sourceHeaders.uncommon, __func__);
-    ValidateCopySource(source.responseContentDispositionEncodingFallbackArray, __func__);
-    ValidateGuestStringImpl(source.firstPartyForCookies.impl, __func__);
-    ValidateGuestStringImpl(source.httpMethod.impl, __func__);
-    ValidateGuestStringImpl(source.initiatorIdentifier.impl, __func__);
-    ValidateGuestStringImpl(source.cachePartition.impl, __func__);
+    ValidateCopySource(sourceHeaders.common, function);
+    ValidateCopySource(sourceHeaders.uncommon, function);
+    ValidateCopySource(source.responseContentDispositionEncodingFallbackArray, function);
+    OpenCopiedString(source.firstPartyForCookies.impl, stringScopes, function);
+    OpenCopiedString(source.httpMethod.impl, stringScopes, function);
+    OpenCopiedString(source.initiatorIdentifier.impl, stringScopes, function);
+    OpenCopiedString(source.cachePartition.impl, stringScopes, function);
+    for (unsigned index = 0; index < sourceHeaders.common.size; ++index)
+        OpenCopiedString(sourceHeaders.common.buffer[index].value.impl, stringScopes, function);
+    for (unsigned index = 0; index < sourceHeaders.uncommon.size; ++index) {
+        OpenCopiedString(sourceHeaders.uncommon.buffer[index].key.impl, stringScopes, function);
+        OpenCopiedString(sourceHeaders.uncommon.buffer[index].value.impl, stringScopes, function);
+    }
+    const auto* fallbackEntries = static_cast<const String*>(source.responseContentDispositionEncodingFallbackArray.buffer);
+    for (unsigned index = 0; index < source.responseContentDispositionEncodingFallbackArray.size; ++index)
+        OpenCopiedString(fallbackEntries[index].impl, stringScopes, function);
+    std::optional<GuestWriteScope> bodyAccess;
+    if (source.httpBody)
+        bodyAccess.emplace(source.httpBody, sizeof(NKWebKit::WebCoreAbi::FormData), function, "null WebCore::FormData");
     LegacyResourceRequestBase copy{};
     copy.timeoutInterval = source.timeoutInterval;
-    Assign(copy.firstPartyForCookies, source.firstPartyForCookies);
+    Assign(copy.firstPartyForCookies, source.firstPartyForCookies, function);
     copy.httpMethod = source.httpMethod;
     copy.initiatorIdentifier = source.initiatorIdentifier;
     copy.cachePartition = source.cachePartition;
@@ -1103,10 +1122,7 @@ LegacyResourceRequestBase CopyRequest(const LegacyResourceRequestBase& source) {
     CopyVector<NKWebKit::HttpAbi::UncommonHeader>(headers.uncommon, sourceHeaders.uncommon);
     CopyVector<String>(copy.responseContentDispositionEncodingFallbackArray, source.responseContentDispositionEncodingFallbackArray);
     copy.httpBody = source.httpBody;
-    if (copy.httpBody) {
-        GuestWriteScope bodyAccess(copy.httpBody, sizeof(NKWebKit::WebCoreAbi::FormData), __func__, "null WebCore::FormData");
-        static_cast<NKWebKit::WebCoreAbi::FormData*>(copy.httpBody)->ref();
-    }
+    if (copy.httpBody) static_cast<NKWebKit::WebCoreAbi::FormData*>(copy.httpBody)->ref();
     copy.cachePolicy = source.cachePolicy;
     copy.sameSiteDisposition = source.sameSiteDisposition;
     copy.priority = source.priority;
@@ -1179,13 +1195,18 @@ extern "C" LegacyResourceRequestBase APS5_VABI _ZNK7WebCore19ResourceRequestBase
     const String ownURL(std::exchange(target.impl, nullptr));
     target.impl = ownURL.impl;
 
-    LegacyResourceRequestBase request = CopyRequest(source);
+    std::deque<GuestWriteScope> stringScopes;
+    LegacyResourceRequestBase request = CopyRequest(source, stringScopes, __func__);
     auto& headers = HeaderFields(request);
     request.resourceRequestUpdated = true;
     Assign(request.url, target, __func__);
     if (ShouldUseGet(source.httpMethod, statusCode)) {
         request.httpMethod = DefaultHTTPMethod();
-        if (auto* body = static_cast<NKWebKit::WebCoreAbi::FormData*>(std::exchange(request.httpBody, nullptr))) body->deref();
+        if (auto* body = static_cast<NKWebKit::WebCoreAbi::FormData*>(std::exchange(request.httpBody, nullptr))) {
+            std::deque<GuestWriteScope> releaseBodyScopes;
+            OpenReleasedBody(body, releaseBodyScopes, __func__);
+            body->deref();
+        }
         request.resourceRequestBodyUpdated = true;
         request.platformRequestBodyUpdated = false;
         for (const HTTPHeaderName name : {HTTPHeaderName::ContentLength, HTTPHeaderName::ContentLanguage, HTTPHeaderName::ContentEncoding,

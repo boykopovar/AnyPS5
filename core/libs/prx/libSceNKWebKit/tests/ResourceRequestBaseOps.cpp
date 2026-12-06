@@ -1,5 +1,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 #include "prx/libSceNKWebKit/src/WtfVector.hpp"
@@ -1223,6 +1224,15 @@ static bool ThrowsInvalidArgument(TFunction function) {
     return false;
 }
 
+static std::uintptr_t gBodyWriteWatchStart = 0;
+static std::uintptr_t gBodyWriteWatchEnd = 0;
+static unsigned gBodyWriteWatchHits = 0;
+
+static void CountBodyWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 0 || gBodyWriteWatchStart == 0) return;
+    if (address < gBodyWriteWatchEnd && address + bytes > gBodyWriteWatchStart) ++gBodyWriteWatchHits;
+}
+
 static void TestGuestPointers() {
     GuardedPages pages;
     auto* guardReq = reinterpret_cast<ResourceRequestBase*>(pages.Guard());
@@ -1327,6 +1337,119 @@ static void TestGuestPointers() {
     req.httpBody = reinterpret_cast<void*>(pages.Guard());
     Require(ThrowsNotImplemented([&] { _ZNK7WebCore19ResourceRequestBase9hasUploadEv(&req); }));
     req.httpBody = nullptr;
+
+    {
+        NKWebKit::WebCoreAbi::ResourceResponseStatusLayout response302{};
+        response302.httpStatusCode = 302;
+        auto postMethod = Make("POST");
+        String postText(&postMethod);
+        postMethod.refCount += 2;
+        auto okValue = Make("ok");
+        String okText(&okValue);
+        okValue.refCount += 2;
+
+        LegacyResourceRequestBase redirectSource = MakeLegacyRequest();
+        redirectSource.httpMethod = postText;
+
+        auto& sourceHeaders = Headers(redirectSource);
+        NKWebKit::HttpAbi::CommonHeader oneCommon{HTTPHeaderName::Accept, okText};
+        sourceHeaders.common = {&oneCommon, 0xFFFFFFFFu, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        sourceHeaders.common = {nullptr, 0xFFFFFFFFu, 0};
+        Require(ThrowsInvalidArgument([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        sourceHeaders.common = {};
+
+        NKWebKit::HttpAbi::UncommonHeader oneUncommon{okText, okText};
+        sourceHeaders.uncommon = {&oneUncommon, 0xFFFFFFFFu, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        sourceHeaders.uncommon = {};
+
+        String oneFallback = okText;
+        redirectSource.responseContentDispositionEncodingFallbackArray = {&oneFallback, 0xFFFFFFFFu, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        redirectSource.responseContentDispositionEncodingFallbackArray = {};
+
+        auto* readOnlyImpl = reinterpret_cast<StringImpl*>(pages.ReadOnly());
+        NKWebKit::HttpAbi::CommonHeader badCommon{HTTPHeaderName::Accept, String()};
+        badCommon.value.impl = guardImplPtr;
+        sourceHeaders.common = {&badCommon, 1, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        badCommon.value.impl = readOnlyImpl;
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        badCommon.value.impl = nullptr;
+        sourceHeaders.common = {};
+
+        NKWebKit::HttpAbi::UncommonHeader badUncommon{String(), String()};
+        badUncommon.key.impl = guardImplPtr;
+        badUncommon.value.impl = okText.impl;
+        sourceHeaders.uncommon = {&badUncommon, 1, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        badUncommon.key.impl = readOnlyImpl;
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        badUncommon.key.impl = okText.impl;
+        badUncommon.value.impl = readOnlyImpl;
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        badUncommon.key.impl = nullptr;
+        badUncommon.value.impl = nullptr;
+        sourceHeaders.uncommon = {};
+
+        String badFallback{};
+        badFallback.impl = guardImplPtr;
+        redirectSource.responseContentDispositionEncodingFallbackArray = {&badFallback, 1, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        badFallback.impl = readOnlyImpl;
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+        badFallback.impl = nullptr;
+        redirectSource.responseContentDispositionEncodingFallbackArray = {};
+
+        redirectSource.httpBody = pages.ReadOnly();
+        Require(ThrowsNotImplemented([&] {
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        }));
+
+        auto bodyRef = _ZN7WebCore8FormData6createEPKvm("abc", 3);
+        FormData* postBody = std::exchange(bodyRef.m_ptr, nullptr);
+        redirectSource.httpBody = postBody;
+        gBodyWriteWatchStart = reinterpret_cast<std::uintptr_t>(postBody);
+        gBodyWriteWatchEnd = gBodyWriteWatchStart + sizeof(FormData);
+        gBodyWriteWatchHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CountBodyWriteHook);
+        LegacyResourceRequestBase redirected =
+            _ZNK7WebCore19ResourceRequestBase17redirectedRequestERKNS_16ResourceResponseEb(&redirectSource, &response302.head, false);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        gBodyWriteWatchStart = 0;
+        gBodyWriteWatchEnd = 0;
+        Require(gBodyWriteWatchHits >= 2);
+        Require(redirected.httpBody == nullptr);
+        Require(postBody->refCount == 1);
+        Clear(redirected);
+        redirectSource.httpBody = nullptr;
+        postBody->deref();
+        Clear(redirectSource);
+    }
+
     ReleaseRequest(req);
     Clear(legacy);
 }
