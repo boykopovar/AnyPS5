@@ -1,4 +1,5 @@
 #include "WriterState.hpp"
+#include "prx/libScePngParser/include/WriteMetadata.hpp"
 #include <cstring>
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libScePngParser/include/InventoryExports.hpp"
@@ -77,7 +78,7 @@ bool CopyIn(void* destination, const void* source, std::size_t bytes) {
 }
 
 template <typename Function>
-Function ReadVirtual(void* object, std::size_t slot) {
+Function ReadVirtual(const void* object, std::size_t slot) {
     std::uintptr_t table = 0;
     if (!CopyIn(&table, object, sizeof(table)))
         throw std::invalid_argument("MBQfjtzRyh0: unreadable Metadata object");
@@ -351,6 +352,45 @@ APS5_DUMMY_FUN
 
 }
 
+namespace {
+
+int ReadMetadata(const void* path, const void* request, void* output) {
+    if (path == nullptr || request == nullptr || output == nullptr)
+        throw std::invalid_argument("MBQfjtzRyh0: null argument");
+    {
+        const std::lock_guard<std::mutex> lock(g_configMutex);
+        std::uintptr_t allocate = 0;
+        std::memcpy(&allocate, g_config.data(), sizeof(allocate));
+        if (allocate == 0)
+            throw std::logic_error("MBQfjtzRyh0: no allocator configured through vJpgNFIBlCk");
+    }
+    const std::string pathText = ReadGuestString(path);
+    const RtcModuleUse rtc;
+    if (ReadVirtual<MetadataFieldCount>(request, kFieldCountSlot)(const_cast<void*>(request)) > 0)
+        NotImplemented_nid_no_patch(kReadName);
+    ReadFields fields;
+    if (const int result = ReadPngMetadata(pathText, fields); result != 0)
+        return result;
+    const MetadataSetField setField = ReadVirtual<MetadataSetField>(output, kSetFieldSlot);
+    for (const ReadField& field : fields.Fields()) {
+        const GuestString key = MakeKey(field.key);
+        MetadataValue value{field.type, 8, field.number};
+        if (field.type == kValueText) {
+            value.size = static_cast<std::int64_t>(field.text.size());
+            value.payload = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(field.text.c_str()));
+        }
+        static_cast<void>(setField(output, &key, &value));
+    }
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(static_cast<std::byte*>(output) + kOutputStatus, &kReadDone, sizeof(kReadDone));
+    errno = savedErrno;
+    if (!written)
+        throw std::invalid_argument("MBQfjtzRyh0: unwritable output Metadata");
+    return 0;
+}
+
+}
+
 extern "C" {
 
 int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser17pngParserFinalizeEv() {
@@ -386,38 +426,7 @@ int APS5_VABI libScePngParserUnknown_5XfcHLzGE6E_nid_no_patch() {
 APS5_EXPORT("5XfcHLzGE6E", libScePngParserUnknown_5XfcHLzGE6E_nid_no_patch);
 
 int APS5_VABI libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch(const void* path, void* request, void* output) {
-    if (path == nullptr || request == nullptr || output == nullptr)
-        throw std::invalid_argument("MBQfjtzRyh0: null argument");
-    {
-        const std::lock_guard<std::mutex> lock(g_configMutex);
-        std::uintptr_t allocate = 0;
-        std::memcpy(&allocate, g_config.data(), sizeof(allocate));
-        if (allocate == 0)
-            throw std::logic_error("MBQfjtzRyh0: no allocator configured through vJpgNFIBlCk");
-    }
-    const std::string pathText = ReadGuestString(path);
-    const RtcModuleUse rtc;
-    if (ReadVirtual<MetadataFieldCount>(request, kFieldCountSlot)(request) > 0)
-        NotImplemented_nid_no_patch(__func__);
-    ReadFields fields;
-    if (const int result = ReadPngMetadata(pathText, fields); result != 0)
-        return result;
-    const MetadataSetField setField = ReadVirtual<MetadataSetField>(output, kSetFieldSlot);
-    for (const ReadField& field : fields.Fields()) {
-        const GuestString key = MakeKey(field.key);
-        MetadataValue value{field.type, 8, field.number};
-        if (field.type == kValueText) {
-            value.size = static_cast<std::int64_t>(field.text.size());
-            value.payload = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(field.text.c_str()));
-        }
-        static_cast<void>(setField(output, &key, &value));
-    }
-    const int savedErrno = errno;
-    const bool written = GuestCopyOut_nid_no_patch(static_cast<std::byte*>(output) + kOutputStatus, &kReadDone, sizeof(kReadDone));
-    errno = savedErrno;
-    if (!written)
-        throw std::invalid_argument("MBQfjtzRyh0: unwritable output Metadata");
-    return 0;
+    return ReadMetadata(path, request, output);
 }
 APS5_EXPORT("MBQfjtzRyh0", libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch);
 
@@ -425,12 +434,12 @@ int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser19pngParserInitializeEv() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser21pngParserReadMetadataERKSsRKNS_8MetadataERS3_() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser21pngParserReadMetadataERKSsRKNS_8MetadataERS3_(const void* path, const void* request, void* output) {
+    return ReadMetadata(path, request, output);
 }
 
-int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser22pngParserWriteMetadataERKSsRKNS_8MetadataE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser22pngParserWriteMetadataERKSsRKNS_8MetadataE(const void* path, const void* metadata) {
+    return libScePngParserWriteMetadata_nid_no_patch(path, const_cast<void*>(metadata));
 }
 
 int APS5_VABI libScePngParserUnknown_G6G_minus_KRVQEwI_nid_no_patch() {

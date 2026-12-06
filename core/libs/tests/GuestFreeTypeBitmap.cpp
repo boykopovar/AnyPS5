@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceFreeType/include/Api.hpp"
 #include "FontFixture.hpp"
 #include "prx/libSceFreeType/include/GuestObjects.hpp"
@@ -12,6 +13,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <new>
 #include <stdexcept>
 #include <unordered_set>
@@ -126,7 +128,8 @@ static void TestFormat(GuestLibrary* library, FT_Library oracle, unsigned char m
         for (const int flow : {-1, 0, 1}) {
             FT_Bitmap native{};
             native.pitch = flow;
-            GuestBitmap target{};
+            auto targetPtr = std::make_unique<GuestBitmap>();
+            auto& target = *targetPtr;
             target.pitch = flow;
             Require(FT_Bitmap_Copy_nid_postfix(library, &guestSource, &target) == FT_Bitmap_Copy(oracle, &source, &native));
             Require(target.buffer != source.buffer && native.buffer != source.buffer && target.buffer != native.buffer);
@@ -190,7 +193,8 @@ static void TestAllocationFailure() {
     unsigned char pixels[]{1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
     const FT_Bitmap source{2, 5, 5, pixels, 256, FT_PIXEL_MODE_GRAY, 0, nullptr};
     const GuestBitmap guestSource = Guest(source);
-    GuestBitmap target{};
+    auto targetPtr = std::make_unique<GuestBitmap>();
+    auto& target = *targetPtr;
     FT_Bitmap native{};
     for (const bool convert : {false, true}) {
         Require(FT_Bitmap_Copy_nid_postfix(&library, &guestSource, &target) == 0);
@@ -245,7 +249,8 @@ static void TestGlyphSlot(GuestLibrary* library, FT_Library oracle) {
     Require(FT_Bitmap_Copy_nid_postfix(library, &guestSource, &target) == FT_Bitmap_Copy(oracle, &source, &native));
     Matches(target, native, true);
     Require(face.host->glyph->bitmap.buffer == target.buffer && face.host->glyph->bitmap.width == 5);
-    GuestBitmap retained{};
+    auto retainedPtr = std::make_unique<GuestBitmap>();
+    auto& retained = *retainedPtr;
     Require(FT_Bitmap_Copy_nid_postfix(library, &target, &retained) == 0);
     Require(retained.buffer != target.buffer && std::memcmp(retained.buffer, target.buffer, 10) == 0);
     Require(FT_Bitmap_Done_nid_postfix(library, &target) == FT_Bitmap_Done(oracle, &native));
@@ -268,6 +273,25 @@ static void TestGlyphSlot(GuestLibrary* library, FT_Library oracle) {
     Require(finalizer.called);
 }
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 static void TestUnreadableGuestPointers(GuestLibrary* library) {
     auto* const unreadableLibrary = reinterpret_cast<GuestLibrary*>(std::uintptr_t{0x10});
     auto* const unreadable = reinterpret_cast<GuestBitmap*>(std::uintptr_t{0x10});
@@ -288,7 +312,14 @@ static void TestUnreadableGuestPointers(GuestLibrary* library) {
     const GuestBitmap record{1, 2, 3, nullptr, 4, 5, 6, nullptr};
     const ReadOnlyBitmap readOnly(record);
     Require(RefusesUnreadable([&] { FT_Bitmap_New_nid_postfix(readOnly.Get()); }));
-    Require(RefusesUnreadable([&] { FT_Bitmap_Copy_nid_postfix(library, &source, readOnly.Get()); }));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly.Get());
+        g_expectedHostWriteSize = sizeof(GuestBitmap);
+        g_expectedHostWriteHits = 0;
+        Require(RefusesUnreadable([&] { FT_Bitmap_Copy_nid_postfix(library, &source, readOnly.Get()); }));
+        Require(g_expectedHostWriteHits == 1);
+    }
     Require(RefusesUnreadable([&] { FT_Bitmap_Convert_nid_postfix(library, &source, readOnly.Get(), 1); }));
     Require(RefusesUnreadable([&] { FT_Bitmap_Embolden_nid_postfix(library, readOnly.Get(), 0, 0); }));
     Require(RefusesUnreadable([&] { FT_Bitmap_Done_nid_postfix(library, readOnly.Get()); }));
@@ -320,7 +351,8 @@ int main() {
     Require(FT_Init_FreeType(&oracle) == 0);
     TestUnreadableGuestPointers(library);
 
-    GuestBitmap empty{1, 2, 3, nullptr, 4, 5, 6, nullptr};
+    auto emptyPtr = std::make_unique<GuestBitmap>(GuestBitmap{1, 2, 3, nullptr, 4, 5, 6, nullptr});
+    auto& empty = *emptyPtr;
     FT_Bitmap_New_nid_postfix(&empty);
     FT_Bitmap nativeEmpty{};
     Matches(empty, nativeEmpty, true);
@@ -340,7 +372,8 @@ int main() {
                                   {FT_PIXEL_MODE_GRAY, 8}, {FT_PIXEL_MODE_LCD, 8}, {FT_PIXEL_MODE_LCD_V, 8}, {FT_PIXEL_MODE_BGRA, 32}}) {
         TestFormat(library, oracle, static_cast<unsigned char>(mode), bits);
     }
-    GuestBitmap target{};
+    auto targetPtr = std::make_unique<GuestBitmap>();
+    auto& target = *targetPtr;
     const GuestBitmap unsupported{0, 0, 0, nullptr, 0, FT_PIXEL_MODE_NONE, 0, nullptr};
     Require(FT_Bitmap_Copy_nid_postfix(library, &unsupported, &target) == 0);
     Require(target.buffer == nullptr);
@@ -354,8 +387,10 @@ int main() {
     }
     Require(overlapThrew);
     unsigned char sharedPixel = 17;
-    GuestBitmap shared{1, 1, 1, &sharedPixel, 256, FT_PIXEL_MODE_GRAY, 0, nullptr};
-    GuestBitmap alias = shared;
+    auto sharedPtr = std::make_unique<GuestBitmap>(GuestBitmap{1, 1, 1, &sharedPixel, 256, FT_PIXEL_MODE_GRAY, 0, nullptr});
+    auto& shared = *sharedPtr;
+    auto aliasPtr = std::make_unique<GuestBitmap>(shared);
+    auto& alias = *aliasPtr;
     for (const bool convert : {false, true}) {
         overlapThrew = false;
         try {
