@@ -257,6 +257,7 @@ struct ScannedRecord {
 struct Scan {
     bool present = false;
     bool headerValid = false;
+    bool oversizedRecord = false;
     std::uint32_t format = 0;
     std::uint64_t size = 0;
     std::uint64_t validBytes = 0;
@@ -298,7 +299,10 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         RecordHeader record{};
         in.read(reinterpret_cast<char*>(&record), sizeof(record));
         if (in.gcount() != sizeof(record)) break;
-        if (record.payloadBytes > MaxEncodedRecordBytes) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
+        if (record.payloadBytes > MaxEncodedRecordBytes) {
+            scan.oversizedRecord = true;
+            break;
+        }
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (record.payloadBytes > scan.size - payloadOffset ||
             record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -522,6 +526,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path) {
     contents.format = scan.format;
     contents.validBytes = scan.validBytes;
     contents.bytes = scan.size;
+    if (scan.oversizedRecord) skipped("unreadable: the encoded pipeline input record exceeds 128 MiB");
     if (scan.present && !scan.headerValid) skipped(scan.size < sizeof(FileHeader) ? std::string("unreadable: file header missing") : "incompatible: file format " + std::to_string(scan.format) + ", this build reads " + std::to_string(PipelineInputsFormat));
     if (scan.headerValid && scan.validBytes < scan.size) skipped("unreadable: torn tail");
     return contents;

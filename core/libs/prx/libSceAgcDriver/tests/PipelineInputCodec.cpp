@@ -72,20 +72,30 @@ int main() try {
     Require(decoded.id == request.id && decoded.request == request.request && decoded.switches == request.switches &&
             decoded.target == request.target && decoded.context == request.context && decoded.imageViews == request.imageViews,
             "request metadata changed during encoding");
-    {
+    for (const bool withPrefix : {false, true}) {
         std::ofstream out(file, std::ios::binary | std::ios::trunc);
         const auto header = EncodePipelineInputsHeader();
+        const auto prefix = withPrefix ? EncodePipelineInputRequest(request) : std::vector<std::byte>{};
         auto oversized = EncodePipelineInputCompute(compute);
         const std::uint64_t payloadBytes = (std::uint64_t{128} << 20u) + 8;
         std::memcpy(oversized.data() + 2 * sizeof(std::uint32_t), &payloadBytes, sizeof(payloadBytes));
         out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        if (withPrefix) out.write(reinterpret_cast<const char*>(prefix.data()), static_cast<std::streamsize>(prefix.size()));
         out.write(reinterpret_cast<const char*>(oversized.data()), static_cast<std::streamsize>(oversized.size()));
         out.close();
         Require(static_cast<bool>(out), "could not write an oversized record header");
-        std::filesystem::resize_file(file, header.size() + oversized.size() + payloadBytes);
+        const auto validBytes = header.size() + prefix.size();
+        if (!withPrefix) std::filesystem::resize_file(file, validBytes + oversized.size() + payloadBytes);
         const auto rejected = ReadPipelineInputs(file);
         Require(rejected.skipped.contains("unreadable: the encoded pipeline input record exceeds 128 MiB"),
                 "the reader did not reject an oversized encoded record before reading its payload");
+        Require(rejected.headerValid && rejected.format == PipelineInputsFormat && rejected.validBytes == validBytes,
+                "the oversized record discarded the valid prefix metadata");
+        Require(rejected.skipped.contains("unreadable: torn tail"), "the reader did not report the truncated record stream");
+        if (withPrefix) {
+            Require(rejected.records == 1 && rejected.requests.size() == 1 && rejected.requests.front().id == request.id,
+                    "the oversized record discarded the decoded prefix");
+        }
     }
     return 0;
 } catch (const std::exception& error) {
