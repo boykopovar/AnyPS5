@@ -659,16 +659,27 @@ void FrameRecorder::start() {
     for (const auto page : prologueHostPages) {
         const auto* address = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(page));
         if (!GuestMemory::Accessible(address, HostPageBytes)) continue;
-        const bool covered = std::ranges::any_of(ranges, [&](const auto& range) {
-            return range.readable && range.address <= page && page - range.address <= range.bytes && HostPageBytes <= range.bytes - (page - range.address);
-        });
-        if (covered) continue;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> uncovered{{page, page + HostPageBytes}};
+        for (const auto& range : ranges) {
+            std::vector<std::pair<std::uint64_t, std::uint64_t>> remaining;
+            for (const auto& [begin, end] : uncovered) {
+                if (range.address >= end || range.address + range.bytes <= begin) {
+                    remaining.emplace_back(begin, end);
+                    continue;
+                }
+                if (begin < range.address) remaining.emplace_back(begin, range.address);
+                if (range.address + range.bytes < end) remaining.emplace_back(range.address + range.bytes, end);
+            }
+            uncovered = std::move(remaining);
+        }
         const bool writable = GuestMemory::Accessible(address, HostPageBytes, true);
-        Range range{page, HostPageBytes, FrameRangeKind::Host, writable ? 0x04u : 0x02u,
-            FrameRangeAccess::Readable | (writable ? FrameRangeAccess::Writable : 0u), true};
-        snapshot(range);
-        if (!writer) return;
-        ranges.push_back(range);
+        for (const auto& [begin, end] : uncovered) {
+            Range range{begin, end - begin, FrameRangeKind::Host, writable ? 0x04u : 0x02u,
+                FrameRangeAccess::Readable | (writable ? FrameRangeAccess::Writable : 0u), true};
+            snapshot(range);
+            if (!writer) return;
+            ranges.push_back(range);
+        }
     }
     prologueHostPages.clear();
     for (const auto& call : prologue) writer->WriteCall(call);

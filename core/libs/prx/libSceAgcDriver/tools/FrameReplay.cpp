@@ -164,6 +164,7 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
 }
 
 bool recordedGpuWrites(const std::string& header) {
+    if (header.empty()) throw std::runtime_error("frame replay: missing capture header; GPU write policy is unknown");
     std::optional<bool> recorded;
     std::size_t depth = 0;
     for (std::size_t at = 0; at < header.size(); ++at) {
@@ -191,8 +192,10 @@ bool recordedGpuWrites(const std::string& header) {
                         if (parsed.ec != std::errc{} || parsed.ptr != header.data() + at + 5) throw std::runtime_error("frame replay: invalid capture header escape");
                         character = value < 128 ? static_cast<char>(value) : '?';
                         at += 4;
-                    } else if (std::string_view("\"\\/bfnrt").find(character) == std::string_view::npos) {
-                        throw std::runtime_error("frame replay: invalid capture header escape");
+                    } else {
+                        const auto escape = std::string_view("\"\\/bfnrt").find(character);
+                        if (escape == std::string_view::npos) throw std::runtime_error("frame replay: invalid capture header escape");
+                        character = std::string_view("\"\\/\b\f\n\r\t")[escape];
                     }
                 }
                 key += character;

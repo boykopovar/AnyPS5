@@ -668,10 +668,11 @@ void testGpuWriteHeader() {
     check(recordedGpuWrites(R"({"gpu_write_access" : 1})"), "spaced GPU write metadata was ignored");
     check(recordedGpuWrites("{\n\"gpu_write_access\"\t:\r1\n}"), "formatted GPU write metadata was ignored");
     check(recordedGpuWrites(R"({"\u0067pu_write_access":1})"), "escaped GPU write metadata was ignored");
+    check(!recordedGpuWrites(R"({"gpu_wri\te_access":1})"), "short JSON escape selected the permission policy");
     check(!recordedGpuWrites(R"({"env":{"gpu_write_access":1}})"), "nested metadata selected the permission policy");
     check(!recordedGpuWrites(R"({"warning":"\"gpu_write_access\":1"})"), "string contents selected the permission policy");
     check(!recordedGpuWrites("{}") && !recordedGpuWrites(R"({"gpu_write_access":0})"), "legacy metadata was not recognized");
-    for (const auto* header : {R"({"gpu_write_access":10})", R"({"gpu_write_access":true})", R"({"gpu_write_access":"1"})", R"({"gpu_write_access":1,"gpu_write_access":0})"}) {
+    for (const auto* header : {"", R"({"gpu_write_access":10})", R"({"gpu_write_access":true})", R"({"gpu_write_access":"1"})", R"({"gpu_write_access":1,"gpu_write_access":0})"}) {
         bool refused = false;
         try {
             recordedGpuWrites(header);
@@ -1479,6 +1480,10 @@ void testShaderCode(const std::filesystem::path& directory, bool host, std::stri
             GuestAllocations::Mutation mutation;
             mutation.Add(memory, CodeBytes + 4096, true, true, true);
         }
+        if (mode == "shader_prologue_partial") {
+            GuestAllocations::Mutation mutation;
+            mutation.Add(memory + 1024, 1024, true, false, false);
+        }
         hostMemory = memory;
         if (hostHeader) shader = reinterpret_cast<Shader*>(memory);
         code = memory + 256;
@@ -1510,6 +1515,7 @@ void testShaderCode(const std::filesystem::path& directory, bool host, std::stri
     recorder->FrameBoundary();
     if (prologue) recorder->FrameBoundary();
     const FrameCaptureReader reader(directory);
+    if (mode == "shader_prologue_partial") validateRangeOverlaps(reader);
     std::vector<std::byte> captured(CodeBytes);
     std::vector<std::byte> capturedHeader(sizeof(Shader));
     const auto applyBytes = [&](const FrameMemoryChunk& chunk, std::uint64_t target, std::span<std::byte> bytes) {
