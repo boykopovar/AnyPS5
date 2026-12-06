@@ -204,16 +204,27 @@ bool TranslationContext::dsSrc2(const RdnaInstruction& inst, IrOpcode opcode) {
         throw std::runtime_error("GDS src2 operations are not supported");
     }
     const MemoryInfo memory = sharedMemoryInfoFromInstruction(inst);
-    const IrU32 address = readU32(inst.source0);
+    const IrU32 rawAddress = readU32(inst.source0);
+    const std::uint32_t alignment = memory.dataDwords * 4u - 1u;
+    const IrU32 address = inst.offsetFromAddress ? IrU32(ir.BitwiseAnd(rawAddress.Value(), ir.Constant(0xffffu))) : rawAddress;
+    const std::uint32_t validMask = inst.offsetFromAddress ? (0x30000u | alignment) : alignment;
+    IrValue& active = ir.LogicalAnd(ir.GetExec(), ir.IEqual(ir.BitwiseAnd(rawAddress.Value(), ir.Constant(validMask)), ir.Constant(0u)));
+    IrU32 sourceAddress = address;
     MemoryInfo source = memory;
-    source.offset = memory.secondaryOffset;
+    if (inst.offsetFromAddress) {
+        IrValue& hasHigh = ir.UGreaterThan(rawAddress.Value(), ir.Constant(0xffffu));
+        IrValue& extra = ir.BitwiseOr(ir.ShiftRightLogical(ir.BitwiseAnd(rawAddress.Value(), ir.Constant(0xfff00000u)), ir.Constant(15u)), ir.Constant(8u));
+        sourceAddress = IrU32(ir.IAdd(address.Value(), ir.Select(hasHigh, extra, ir.Constant(0u))));
+        source.offset = 0u;
+    } else {
+        source.offset = memory.secondaryOffset;
+    }
     source.secondaryOffset = 0u;
-    IrValue* value = loadSharedU32(1u, address, source, inst.programCounter);
+    IrValue* value = loadSharedU32(1u, sourceAddress, source, inst.programCounter);
     MemoryInfo target = memory;
     target.secondaryOffset = 0u;
     target.flushDenormals = floatAtomicFlush(opcode);
     target.flushDenormalResults = opcode == IrOpcode::SharedAtomicFAdd32 && (!floatMode.has_value() || ((floatMode->floatMode >> 5u) & 1u) == 0u);
-    IrValue& active = ir.GetExec();
     (void)ir.Emit(opcode, IrOpcodeType(opcode), {&address.Value(), value, &active}, addMemoryInfo(target, inst.programCounter));
     return true;
 }

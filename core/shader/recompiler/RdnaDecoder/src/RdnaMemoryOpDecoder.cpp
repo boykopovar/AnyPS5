@@ -1046,11 +1046,9 @@ RdnaInstruction DecodeRdnaDs(std::uint32_t programCounter, std::span<const std::
         instruction.memoryOffset = offset0 * 512u;
         instruction.secondaryOffset = offset1 * 512u;
     } else if (isDsSrc2Opcode(instruction.op)) {
-        if ((offset1 & 0x80u) != 0u) {
-            throw std::runtime_error("DS src2 operation with the offset taken from the address is not supported");
-        }
         instruction.memoryOffset = 0u;
-        instruction.secondaryOffset = signExtend(combinedOffset & 0x7fffu, 15u) * 4u;
+        instruction.offsetFromAddress = (offset1 & 0x80u) != 0u;
+        instruction.secondaryOffset = instruction.offsetFromAddress ? 0u : signExtend(combinedOffset & 0x7fffu, 15u) * 4u;
     }
 
     instruction.destination = d16Half(vectorRegister(vdst), instruction.op);
