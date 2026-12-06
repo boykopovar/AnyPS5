@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Acb.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
@@ -396,6 +397,17 @@ void testParkedResumesRefuseUnsavedState() {
     AgcDriverWaitIdle_nid_postfix();
     check(inheritedRefusal.find("with queue state left by earlier submissions") != std::string::npos,
           "capturing a parked submission that inherited changed queue registers: " + inheritedRefusal);
+
+    gate.store(0, std::memory_order_release);
+    auto* const compute = reinterpret_cast<std::uint32_t*>(block + 7168);
+    std::ranges::copy(wait, compute);
+    const Packet computeWait{compute, static_cast<std::uint32_t>(wait.size()), 0, {}};
+    check(sceAgcDriverSubmitAcb(0x20, &computeWait) == 0, "the compute wait could not be submitted");
+    const auto idleRefusal = refusal();
+    gate.store(1, std::memory_order_release);
+    AgcDriverWaitIdle_nid_postfix();
+    check(idleRefusal.find("idle queue 0x0 retains queue state left by earlier submissions") != std::string::npos,
+          "capturing with changed registers on an idle graphics queue: " + idleRefusal);
 }
 
 void testWaitingRecorderAdmitsBesideBlockedFlip() {

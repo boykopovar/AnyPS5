@@ -6,8 +6,8 @@
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "SceShaders.hpp"
 #include "SceTypes.hpp"
-#include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <deque>
 #include <filesystem>
@@ -49,6 +49,7 @@ public:
     void FrameBoundary();
     void RewindTailFlips(std::uint64_t flips);
     static void SetStartIdleWaitForTest(std::function<bool()> wait);
+    static void SetAdmissionWaitForTest(std::function<void()> wait);
     static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
     std::chrono::milliseconds Stall() const { return stall; }
 
@@ -83,9 +84,10 @@ private:
     void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {});
     void refuseStart(StartRefusal kind, const std::string& reason);
     std::pair<std::uint64_t, std::uint64_t> progress() const;
-    bool frameBoundaryLocked(bool mayStart = true);
+    std::unique_lock<std::mutex> lockAdmissions();
+    bool frameBoundaryLocked(std::unique_lock<std::mutex>& lock, bool mayStart = true);
     bool triggered();
-    void start();
+    void start(std::unique_lock<std::mutex>& lock);
     void finish();
     void snapshot(const Range& range, const std::function<void(std::uint64_t, std::span<const std::byte>)>& inspect);
     static void settleTrapped(Range& range);
@@ -105,6 +107,8 @@ private:
     bool beforeFirstSubmit = false;
     std::chrono::milliseconds busyStart{0};
     std::mutex mutex;
+    std::condition_variable admissionsChanged;
+    bool holdingAdmissions = false;
     State state = State::Waiting;
     std::unique_ptr<FrameCaptureWriter> writer;
     std::vector<FrameCall> prologue;
@@ -130,8 +134,9 @@ private:
     StartRefusal reportedRefusal = StartRefusal::None;
     std::vector<std::uint64_t> finishedBeforeStart;
     std::uint64_t inFlightAtStart = 0;
-    std::atomic<std::uint64_t> unrecordedAccepts{0};
+    std::uint64_t unrecordedAccepts = 0;
     inline static std::function<bool()> startIdleWaitForTest;
+    inline static std::function<void()> admissionWaitForTest;
     std::uint64_t unreadableBytes = 0;
     std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t allocationsGeneration = 0;
