@@ -130,6 +130,12 @@ static void TestModuleWrapperGuestPointers() {
     REQUIRE(errno == 71);
     REQUIRE(writableBlock == nullptr);
     REQUIRE(gCountingFreeCalls == 1);
+
+    void* allocOut = &dummyAlloc;
+    errno = 71;
+    REQUIRE(sceFreeTypeOlAlloc_nid_postfix(unmappedMemory, 16, &allocOut) == 6);
+    REQUIRE(errno == 71);
+    REQUIRE(allocOut == nullptr);
 }
 
 int main() {
