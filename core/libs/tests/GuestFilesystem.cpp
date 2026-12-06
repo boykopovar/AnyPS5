@@ -3,6 +3,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/RenameDot.hpp"
 #include "prx/libc/include/WindowsVerbatimPath.hpp"
@@ -34,6 +35,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #else
+#include <sys/mman.h>
 #include <unistd.h>
 #endif
 #ifdef __linux__
@@ -945,10 +947,52 @@ int main() {
     Require(sceKernelStat(".", nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelDebugOutText(-1, "text") == static_cast<int>(0x80020016u));
     std::uint64_t throttling[4] = {1, 2, 3, 4};
+    static int throttlingHostWrites = 0;
+    const auto throttlingHook = [](std::uintptr_t, std::size_t) {
+        ++throttlingHostWrites;
+        errno = 99;
+    };
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(throttlingHook);
+    errno = 71;
+    *__error_nid_postfix() = 71;
     Require(sceKernelWriteThrottlingStatus(throttling) == static_cast<int>(0x80020003u));
+    Require(throttlingHostWrites > 0);
+    Require(errno == 71 && *__error_nid_postfix() == 71);
     Require(throttling[0] == 1 && throttling[1] == 2 && throttling[2] == 3 && throttling[3] == 4);
     Require(sceKernelWriteThrottlingStatus(nullptr) == static_cast<int>(0x80020016u));
+    throttlingHostWrites = 0;
+    errno = 71;
+    *__error_nid_postfix() = 71;
     Require(sceKernelWriteThrottlingStatus(reinterpret_cast<std::uint64_t*>(0x10)) == static_cast<int>(0x8002000eu));
+    Require(throttlingHostWrites > 0);
+    Require(errno == 71 && *__error_nid_postfix() == 71);
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t roSize = sysInfo.dwPageSize;
+    void* const roPage = VirtualAlloc(nullptr, roSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(roPage != nullptr);
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, roSize, PAGE_READONLY, &oldProtect) != 0);
+#else
+    const long pageSize = sysconf(_SC_PAGESIZE);
+    Require(pageSize > 0);
+    const std::size_t roSize = static_cast<std::size_t>(pageSize);
+    void* const roPage = mmap(nullptr, roSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(roPage != MAP_FAILED);
+#endif
+    throttlingHostWrites = 0;
+    errno = 71;
+    *__error_nid_postfix() = 71;
+    Require(sceKernelWriteThrottlingStatus(static_cast<std::uint64_t*>(roPage)) == static_cast<int>(0x8002000eu));
+    Require(throttlingHostWrites > 0);
+    Require(errno == 71 && *__error_nid_postfix() == 71);
+#ifdef _WIN32
+    Require(VirtualFree(roPage, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPage, roSize) == 0);
+#endif
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     Require(sceKernelDebugOutText(0, nullptr) == static_cast<int>(0x8002000eu));
     Require(sceKernelDebugOutText(0, reinterpret_cast<const char*>(0x10)) == static_cast<int>(0x8002000eu));
     auto* captured = TemporaryFile::Open();
@@ -2050,6 +2094,16 @@ int main() {
         Require(close_nid_postfix(directoryShared) == 0 && close_nid_postfix(directoryOther) == 0);
         const int directoryExclusive = open_nid_postfix(rootName.c_str(), SCE_KERNEL_O_RDONLY | exclusiveNonblocking, 0);
         Require(directoryExclusive >= 0 && close_nid_postfix(directoryExclusive) == 0);
+#ifdef __APPLE__
+        for (const int lock : {SCE_KERNEL_O_SHLOCK, SCE_KERNEL_O_EXLOCK}) {
+            const int seed = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_WRONLY, 0);
+            Require(seed >= 0 && write_nid_postfix(seed, "sample", 6) == 6 && close_nid_postfix(seed) == 0);
+            const int fd = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | lock, 0);
+            Require(fd >= 0 && std::filesystem::file_size(lockedFile) == 0);
+            Require(write_nid_postfix(fd, "x", 1) == -1 && *__error_nid_postfix() == 9);
+            Require(close_nid_postfix(fd) == 0);
+        }
+#else
         bool truncateThrew = false;
         try {
             open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | SCE_KERNEL_O_SHLOCK, 0);
@@ -2057,6 +2111,7 @@ int main() {
             truncateThrew = true;
         }
         Require(truncateThrew);
+#endif
         constexpr int readTruncateShared = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | SCE_KERNEL_O_SHLOCK;
         const int probe = open_nid_postfix(lockedName.c_str(), SCE_KERNEL_O_RDONLY, 0);
         Require(probe >= 0 && close_nid_postfix(probe) == 0);

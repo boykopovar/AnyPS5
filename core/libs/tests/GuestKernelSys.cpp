@@ -101,6 +101,10 @@ void ThreadAndSessionTests(int descriptor) {
     Require(socketDescriptor >= 0);
     Require(tcsetsid_nid_postfix(socketDescriptor, session) == -1 && Error() == 49);
     Require(close_nid_postfix(socketDescriptor) == 0);
+    int localPair[2] = {-1, -1};
+    Require(socketpair_nid_postfix(1, 1, 0, localPair) == 0);
+    Require(tcsetsid_nid_postfix(localPair[0], session) == -1 && Error() == 45);
+    Require(close_nid_postfix(localPair[0]) == 0 && close_nid_postfix(localPair[1]) == 0);
 }
 
 bool ChrootThrows(const std::string& path) {
@@ -1207,6 +1211,7 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
     Require(std::filesystem::remove(original) && std::filesystem::remove(moved) && std::filesystem::remove(fixture));
 #ifndef _WIN32
     if (::geteuid() != 0) {
+#ifndef __APPLE__
         const auto nativeSource = parent / "native-rename-source";
         const auto nativeTarget = parent / "native-rename-target";
         Require(std::filesystem::create_directory(nativeSource));
@@ -1214,6 +1219,7 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
         std::filesystem::permissions(nativeTarget, std::filesystem::perms::none);
         Require(::rename(nativeSource.c_str(), nativeTarget.c_str()) == 0);
         Require(!std::filesystem::exists(nativeSource) && std::filesystem::is_directory(nativeTarget));
+#endif
         const auto guestSource = parent / "guest-rename-source";
         const auto guestTarget = parent / "guest-rename-target";
         Require(std::filesystem::create_directory(guestSource));
@@ -1227,10 +1233,32 @@ void DirectoryRenameTests(const std::filesystem::path& parent) {
         const auto directSource = parent / "direct-rename-source";
         const auto directTarget = parent / "direct-rename-target";
         Require(std::filesystem::create_directory(directSource));
+        const auto directMode = std::filesystem::status(directSource).permissions();
         Require(std::filesystem::create_directory(directTarget));
         std::filesystem::permissions(directTarget, std::filesystem::perms::none);
         Require(rename_nid_postfix(directSource.string().c_str(), directTarget.string().c_str()) == 0);
         Require(!std::filesystem::exists(directSource) && std::filesystem::is_directory(directTarget));
+        Require(std::filesystem::status(directTarget).permissions() == directMode);
+        const auto lockedSource = parent / "locked-rename-source";
+        const auto otherParent = parent / "locked-rename-parent";
+        const auto keptTarget = otherParent / "target";
+        constexpr auto keptMode = std::filesystem::perms::owner_read | std::filesystem::perms::owner_exec;
+        Require(std::filesystem::create_directory(lockedSource));
+        Require(std::filesystem::create_directories(keptTarget));
+        std::filesystem::permissions(keptTarget, keptMode);
+        std::filesystem::permissions(otherParent, keptMode);
+        struct stat keptBefore{};
+        struct stat keptAfter{};
+        Require(::stat(keptTarget.c_str(), &keptBefore) == 0);
+        Require(rename_nid_postfix(lockedSource.string().c_str(), keptTarget.string().c_str()) == -1 && Error() == 13);
+        Require(::stat(keptTarget.c_str(), &keptAfter) == 0 && keptAfter.st_ino == keptBefore.st_ino && keptAfter.st_mode == keptBefore.st_mode);
+        const int lockedBase = sceKernelOpen(parent.string().c_str(), SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0);
+        Require(lockedBase >= 0);
+        Require(renameat_nid_postfix(lockedBase, "locked-rename-source", lockedBase, "locked-rename-parent/target") == -1 && Error() == 13);
+        Require(sceKernelClose(lockedBase) == 0);
+        Require(::stat(keptTarget.c_str(), &keptAfter) == 0 && keptAfter.st_ino == keptBefore.st_ino && keptAfter.st_mode == keptBefore.st_mode);
+        std::filesystem::permissions(otherParent, std::filesystem::perms::owner_all);
+        Require(std::filesystem::remove(lockedSource) && std::filesystem::remove(keptTarget) && std::filesystem::remove(otherParent));
     }
 #endif
 }
