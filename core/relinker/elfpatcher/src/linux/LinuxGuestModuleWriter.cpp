@@ -90,7 +90,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         if (header.Type != 1 && header.Type != 7 && header.Type != 0x6474e550 && header.Type != PT_GNU_STACK) continue;
         if (header.Type == 1) {
             end = std::max(end, header.MappedAddress + header.MemorySize);
-            if (header.Flags == 0) continue;
+            if (header.Flags == 0 || header.MemorySize == 0) continue;
             header.Flags |= 4;
         }
         if (header.Type == 7) header.Alignment = std::max<std::uint64_t>(header.Alignment, 1);
