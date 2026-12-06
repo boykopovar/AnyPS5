@@ -131,7 +131,7 @@ private:
     IrU1 anyHalfNan(IrU32 word);
     IrValue* nanResultF32(std::initializer_list<IrValue*> sources, IrValue* result, IrValue* invalidProduct = nullptr, bool multiplication = false);
     IrValue* propagatedNanResultF32(std::initializer_list<IrValue*> sources, IrValue* result);
-    IrValue& invalidProductF32(IrValue* lhs, IrValue* rhs);
+    IrValue& invalidProductF32(IrValue* lhs, IrValue* rhs, bool flushInputs = false);
     IrValue& invalidOperationF32(std::initializer_list<IrValue*> sources, IrValue& invalidProduct);
     std::array<IrU32, 2> quietNan64(const std::array<IrU32, 2>& bits);
     IrValue& ldexpF64(const std::array<IrU32, 2>& argument, IrValue& exponent);
@@ -270,6 +270,7 @@ private:
     IrU32 float16BinaryNan(const RdnaInstruction& inst, IrOpcode opcode, bool reverse, IrU32 result);
     bool float16NativeFma(const RdnaInstruction& inst, bool accumulator);
     IrF32 fmaF16RoundedToOdd(IrF32 lhs, IrF32 rhs, IrF32 addend);
+    IrF32 directedF16Result(IrOpcode opcode, const IrF32& lhs, const IrF32& rhs, const IrF32* addend);
     IrF32 floatUnaryValue(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnary(const RdnaInstruction& inst, IrOpcode opcode);
     bool floatUnaryClampInfinity(const RdnaInstruction& inst, IrOpcode opcode);
