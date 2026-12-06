@@ -31,6 +31,7 @@ struct Forwards {
     int (*bind)(int descriptor, const void* address, std::uint32_t length);
     int (*connect)(int descriptor, const void* address, std::uint32_t length);
     int (*getsockname)(int descriptor, void* address, std::uint32_t* length);
+    int (*accept)(int descriptor, void* address, std::uint32_t* length, int* error);
     std::int64_t (*sendto)(int descriptor, const void* buffer, std::uint64_t length, int flags, const void* address, std::uint32_t addressLength, int* error);
     std::int64_t (*recvfrom)(int descriptor, void* buffer, std::uint64_t length, int flags, void* address, std::uint32_t* addressLength, int* error);
     int (*shutdown)(int descriptor, int how);
@@ -72,6 +73,7 @@ extern "C" bool KernelControlSocketIoctl_nid_no_patch(int descriptor, std::uint3
 extern "C" void KernelSetSocketNativeLookup_nid_no_patch(KernelSocketPoll::NativeLookup lookup);
 extern "C" bool KernelFindSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native);
 extern "C" bool KernelLookupSocketNative_nid_no_patch(int descriptor, std::shared_ptr<void>* owner, std::uintptr_t* native);
+extern "C" bool KernelSocketUrgentPending_nid_no_patch(std::uintptr_t native);
 extern "C" int KernelReserveSocketNumber_nid_no_patch(std::uintptr_t native);
 extern "C" void KernelReleaseSocketNumber_nid_no_patch(int number);
 extern "C" bool KernelDescribeSocket_nid_no_patch(int descriptor, KernelSocketPoll::Description* description);

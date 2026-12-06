@@ -30,6 +30,7 @@ constexpr int RUDP_ERROR_INVALID_OPTION = static_cast<int>(0x80770005u);
 constexpr int RUDP_ERROR_INVALID_MUXMODE = static_cast<int>(0x80770006u);
 constexpr int RUDP_ERROR_MEMORY = static_cast<int>(0x80770007u);
 constexpr int RUDP_ERROR_CONN_REFUSED = static_cast<int>(0x8077000Au);
+constexpr int RUDP_ERROR_INTERNAL_IO_THREAD_ENABLED = static_cast<int>(0x80770010u);
 constexpr int RUDP_ERROR_NOT_ACCEPTABLE = static_cast<int>(0x80770011u);
 constexpr int RUDP_ERROR_NOT_BOUND = static_cast<int>(0x80770013u);
 constexpr int RUDP_ERROR_CANCELLED = static_cast<int>(0x80770014u);
@@ -92,6 +93,7 @@ enum RudpOption {
 
 std::mutex g_mutex;
 bool g_inited = false;
+bool g_internal_io_thread_enabled = false;
 uint16_t g_max_segment_size = RUDP_MAX_SEGMENT_SIZE;
 int g_next_ctx = 0;
 struct RudpContext {
@@ -135,6 +137,8 @@ struct RudpSocket {
 std::map<int, RudpSocket> g_sockets;
 std::vector<std::pair<int, uint16_t>> g_held_bindings;
 TimedWait::Condition g_accept_changed;
+int g_accept_waiters = 0;
+bool g_ending = false;
 
 struct RudpPoll {
     std::size_t capacity;
@@ -175,6 +179,17 @@ struct RudpPollWaitRegistration {
     }
 };
 
+struct RudpAcceptWaitRegistration {
+    std::unique_lock<std::mutex>& lock;
+
+    ~RudpAcceptWaitRegistration() {
+        if (!lock.owns_lock()) {
+            lock.lock();
+        }
+        if (--g_accept_waiters == 0) g_accept_changed.NotifyAll();
+    }
+};
+
 bool valid_ctx(int ctx) {
     return g_ctx.count(ctx) != 0;
 }
@@ -196,12 +211,22 @@ void release_binding(int socketId, uint16_t vport) {
         g_sockets.erase(socket);
     }
 }
+
+int enable_internal_io_thread() {
+    if (!g_inited) return RUDP_ERROR_NOT_INITIALIZED;
+    if (!g_ctx.empty()) return RUDP_ERROR_NOT_ACCEPTABLE;
+    if (g_internal_io_thread_enabled) return RUDP_ERROR_INTERNAL_IO_THREAD_ENABLED;
+    g_internal_io_thread_enabled = true;
+    return 0;
+}
+
 }  // namespace
 
 extern "C" {
 
 int APS5_VABI sceRudpInit_nid_postfix(void* mem_pool, int mem_pool_size) {
-    std::lock_guard<std::mutex> lk(g_mutex);
+    std::unique_lock<std::mutex> lk(g_mutex);
+    g_polls_changed.Wait(lk, [] { return !g_ending; });
     if (g_inited) {
         return RUDP_ERROR_ALREADY_INITIALIZED;
     }
@@ -211,6 +236,7 @@ int APS5_VABI sceRudpInit_nid_postfix(void* mem_pool, int mem_pool_size) {
     if (mem_pool_size < RUDP_POOL_MIN_SIZE || reinterpret_cast<std::uintptr_t>(mem_pool) % RUDP_POOL_ALIGNMENT != 0) {
         return RUDP_ERROR_MEMORY;
     }
+    g_internal_io_thread_enabled = false;
     g_inited = true;
     return 0;
 }
@@ -258,6 +284,7 @@ int APS5_VABI sceRudpEnd(void) {
         if (const int inside = waiters_inside(poll)) leaving.emplace(id, inside);
     }
     g_inited = false;
+    g_ending = true;
     g_ctx.clear();
     g_polls.clear();
     g_handler = nullptr;
@@ -268,6 +295,9 @@ int APS5_VABI sceRudpEnd(void) {
     g_polls_changed.NotifyAll();
     g_accept_changed.NotifyAll();
     g_polls_changed.Wait(lk, [] { return g_polls_leaving.empty(); });
+    g_accept_changed.Wait(lk, [] { return g_accept_waiters == 0; });
+    g_ending = false;
+    g_polls_changed.NotifyAll();
     return 0;
 }
 
@@ -295,7 +325,7 @@ int APS5_VABI sceRudpEnableInternalIOThread(uint32_t stack_size, uint32_t priori
     (void)stack_size;
     (void)priority;
     std::lock_guard<std::mutex> lk(g_mutex);
-    return g_inited ? 0 : RUDP_ERROR_NOT_INITIALIZED;
+    return enable_internal_io_thread();
 }
 
 int APS5_VABI sceRudpEnableInternalIOThread2(uint32_t stack_size, uint32_t priority, uint64_t affinity) {
@@ -303,7 +333,7 @@ int APS5_VABI sceRudpEnableInternalIOThread2(uint32_t stack_size, uint32_t prior
     (void)priority;
     (void)affinity;
     std::lock_guard<std::mutex> lk(g_mutex);
-    return g_inited ? 0 : RUDP_ERROR_NOT_INITIALIZED;
+    return enable_internal_io_thread();
 }
 
 int APS5_VABI sceRudpSetEventHandler(GuestRudpEventHandler handler, void* arg) {
@@ -575,6 +605,9 @@ int APS5_VABI sceRudpProcessEvents(std::uint64_t timeout) {
     if (!g_inited) {
         return RUDP_ERROR_NOT_INITIALIZED;
     }
+    if (g_internal_io_thread_enabled) {
+        return RUDP_ERROR_INTERNAL_IO_THREAD_ENABLED;
+    }
     for (const auto& [socketId, vport] : g_held_bindings) {
         release_binding(socketId, vport);
     }
@@ -746,10 +779,9 @@ int APS5_VABI sceRudpAccept(int ctxId, GuestRudpEventHandler handler, void* hand
     if (g_ctx.at(ctxId).options.at(RUDP_OPTION_NONBLOCK) != 0) {
         return RUDP_ERROR_WOULDBLOCK;
     }
+    ++g_accept_waiters;
+    const RudpAcceptWaitRegistration registration{lk};
     g_accept_changed.Wait(lk, [ctxId] { return !g_inited || !valid_ctx(ctxId); });
-    if (!g_inited) {
-        throw std::runtime_error("sceRudpAccept: a waiting accept ended by sceRudpEnd");
-    }
     return RUDP_ERROR_CANCELLED;
 }
 

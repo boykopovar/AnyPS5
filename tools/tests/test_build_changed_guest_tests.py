@@ -95,6 +95,14 @@ class GuestTestTargets(unittest.TestCase):
         guest = self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")
         self.assertEqual(self.selections(self.fixture([guest]), ["core/libs/prx/libc/src/FloatBuiltins.cpp"]), [])
 
+    def test_a_product_library_source_change_selects_its_guest_consumer(self):
+        guest = self.target("guest_pad_tests", source="core/libs/tests/GuestPad.cpp", fragment="libc.prx")
+        unrelated = self.target("guest_http_tests", source="core/libs/tests/GuestHttp.cpp", fragment="libc.prx")
+        product = self.target("libScePad", target_type="SHARED_LIBRARY", source="core/libs/prx/libScePad/Export.cpp")
+        guest["dependencies"] = [{"id": product["id"]}]
+        build = self.fixture([guest, unrelated, product])
+        self.assertEqual(self.selections(build, ["core/libs/prx/libScePad/Export.cpp"]), ["guest_pad_tests"])
+
     def test_changed_static_fixture_selects_its_guest_consumer(self):
         guest = self.target("guest_jxr_tests", source="core/libs/tests/GuestJxr.cpp", fragment="libc.prx")
         unrelated = self.target("guest_pad_tests", fragment="libc.prx")
@@ -276,6 +284,8 @@ class Main(unittest.TestCase):
         run_cmd = [cmd for cmd in calls if cmd[0] == "ctest" and not any("--show-only" in part for part in cmd)][0]
         self.assertEqual(selections, ["0,0,0,1,2,3\n"])
         self.assertIn("--no-tests=error", run_cmd)
+        self.assertIn("--repeat", run_cmd)
+        self.assertEqual(run_cmd[run_cmd.index("--repeat") + 1], "until-pass:2")
 
     def test_cmake_wrapper_is_not_owned_by_its_guest_client_argument(self):
         build = self.fixture([
@@ -435,6 +445,61 @@ class Main(unittest.TestCase):
             'add_test("nid_one" "/old/nid_one_tests")\nadd_test("removed" "/old/removed_tests")\n', encoding="utf-8")
         self.assertEqual(build_changed_guest_tests.registered_test_commands(build), {
             "a b": ["/x/a_tests", 'arg "q"'], "nid_one": ["/x/nid_one_tests"]})
+
+    def test_changed_python_wrapper_matches_its_absolute_source_path(self):
+        root = Path(self.temporary.name).resolve()
+        script = "core/libs/prx/libc/tests/GuestLibcxxVerboseAbort.py"
+        tests = [
+            {"name": "guest_libcxx", "command": ["python", (root / script).as_posix(), "/b/guest_libcxx_tests"]},
+            {"name": "same_filename", "command": ["python", (root / "other" / Path(script).name).as_posix()]},
+            {"name": "guest_pad", "command": ["/b/guest_pad_tests"]},
+        ]
+        changes = [script, "core/libs/tests/Guest.cpp", "tools/Guest.py"]
+        wrappers = build_changed_guest_tests.changed_python_wrappers(root, changes)
+        self.assertEqual(wrappers, {root / script})
+        with mock.patch.object(build_changed_guest_tests, "ctest_tests", return_value=tests):
+            self.assertEqual(build_changed_guest_tests.script_test_indices(root / "build", (), wrappers), [1])
+
+    @unittest.skipUnless(shutil.which("cmake") and shutil.which("ctest") and shutil.which("ninja")
+                         and (shutil.which("gcc") or shutil.which("cc")), "requires CMake, CTest, Ninja and a C compiler")
+    def test_changed_python_wrapper_runs_only_its_cases_and_builds_both_executables(self):
+        source = Path(self.temporary.name)
+        build = source / "build"
+        script = "core/libs/tests/test_timed_join_imports.py"
+        wrapper = source / script
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text(
+            "from pathlib import Path\n"
+            "import subprocess\n"
+            "import sys\n"
+            "subprocess.run([sys.argv[1]], check=True)\n"
+            "subprocess.run([sys.argv[3]], check=True)\n"
+            "Path(sys.argv[2]).touch()\n", encoding="utf-8")
+        (source / "CMakeLists.txt").write_text(
+            """cmake_minimum_required(VERSION 3.20)
+project(ChangedWrapper LANGUAGES C)
+enable_testing()
+add_custom_target(libs)
+add_executable(relinker EXCLUDE_FROM_ALL main.c)
+add_executable(guest_timed_join_tests EXCLUDE_FROM_ALL main.c)
+foreach(provider libkernel_sys libkernel_web)
+    add_test(NAME guest_timed_join_import_${provider} COMMAND "${wrapper_python}"
+        "${CMAKE_CURRENT_SOURCE_DIR}/core/libs/tests/test_timed_join_imports.py"
+        $<TARGET_FILE:relinker> ${provider} $<TARGET_FILE:guest_timed_join_tests>)
+endforeach()
+add_test(NAME unrelated COMMAND "${wrapper_python}" -c "raise SystemExit(1)" $<TARGET_FILE:relinker>)
+""", encoding="utf-8")
+        (source / "main.c").write_text("int main(void) { return 0; }\n", encoding="utf-8")
+        query = build / ".cmake" / "api" / "v1" / "query" / "codemodel-v2"
+        query.parent.mkdir(parents=True)
+        query.touch()
+        compiler = shutil.which("gcc") or shutil.which("cc")
+        subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}", f"-Dwrapper_python={Path(sys.executable).as_posix()}"],
+                       check=True, capture_output=True, text=True)
+        self.assertEqual(self.main(build, [script]), 0)
+        for provider in ("libkernel_sys", "libkernel_web"):
+            self.assertTrue((build / provider).is_file(), provider)
 
     def test_registered_commands_preserve_empty_arguments(self):
         build = Path(self.temporary.name)
@@ -616,7 +681,7 @@ int main(int argc, char **argv) {
     return fclose(marker);
 }
 """, encoding="utf-8")
-        compiler = shutil.which("gcc") or shutil.which("cc")
+        compiler = Path(shutil.which("gcc") or shutil.which("cc")).as_posix()
         subprocess.run(["cmake", "-S", str(source), "-B", str(build), "-G", "Ninja",
                         f"-DCMAKE_C_COMPILER={compiler}"], check=True, capture_output=True)
         targets = {name: name for name in ("producer", "aux_producer", "validator", "verifier", "cleaner", "unrelated")}
@@ -656,6 +721,42 @@ int main(int argc, char **argv) {
                 self.assertTrue(all((build / f"ran-host-{index}").exists() for index in range(2)))
                 self.assertFalse((build / "unrelated").exists())
         self.assertEqual(builds, [["libs"], ["host_tests"], ["libs"], ["host_tests"]])
+
+    def test_changed_shared_test_library_selects_registered_commands_and_builds_their_inputs(self):
+        source = "core/libs/tests/SharedFixture.cpp"
+        fixture = self.target("fixture", "SHARED_LIBRARY", source)
+        fixture["artifacts"] = [{"path": "modules/fixture.prx"}]
+        companion = self.target("companion", "MODULE_LIBRARY", "core/libs/tests/Companion.cpp")
+        companion["artifacts"] = [{"path": "modules/companion.prx"}]
+        runner = self.target("runner", source="core/relinker/Runner.cpp")
+        build = self.fixture([fixture, companion, runner])
+        program = (build / "tests/runner.exe").as_posix()
+        library = (build / "modules/fixture.prx").as_posix()
+        other = (build / "elsewhere/fixture.prx").as_posix()
+        dependency = (build / "modules/companion.prx").as_posix()
+        names = ["argument.one", "argument[2]", "unrelated"]
+        (build / "CTestTestfile.cmake").write_text(
+            f'add_test("argument.one" "{program}" "{library}" "{dependency}")\n'
+            f'add_test("argument[2]" "{program}" "-DLIB={library}")\n'
+            f'add_test("unrelated" "{program}" "{other}")\n', encoding="utf-8")
+        builds, selections = [], []
+
+        def execute(command, **kwargs):
+            if "--target" in command:
+                builds.append(command[command.index("--target") + 1:])
+            elif "--show-only=json-v1" in command:
+                scheduled = names[:2] if "-I" in command else names
+                return run_result(json.dumps({"tests": [{"name": name} for name in scheduled]}))
+            elif runs_selected_tests(command):
+                selections.append(Path(command[command.index("-I") + 1]).read_text())
+            return run_result()
+
+        output = io.StringIO()
+        with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), contextlib.redirect_stdout(output):
+            self.assertEqual(self.main(build, [source]), 0)
+        self.assertEqual(selections, ["0,0,0,1,2\n"])
+        self.assertEqual(builds, [["libs"], ["companion", "fixture", "runner"]])
+        self.assertIn("(3 targets, 2 tests)", output.getvalue())
 
     def test_a_production_only_change_still_builds_libs_and_runs_nothing(self):
         build = self.fixture([self.target("guest_pad_tests", source="core/libs/tests/Guest.cpp", fragment="libc.prx")])
@@ -884,6 +985,54 @@ class CtestResolutionsTests(unittest.TestCase):
 
     def test_document_without_tests_resolves_nothing(self):
         self.assertEqual(self.resolve([]), {})
+
+
+class NinjaBuildTimings(unittest.TestCase):
+    def test_only_lists_the_ten_slowest_new_commands_after_log_compaction(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            log = build / ".ninja_log"
+            header = b"# ninja log v7\n"
+            old = b"1\t9000\t123\told.obj\t1a\n"
+            log.write_bytes(header + old * 2)
+            previous = build_changed_guest_tests.ninja_log_entries(build)
+            rows = [f"5\t{5 + i}\t123\tstep {i}.obj\t{i:x}\n".encode() for i in range(12)]
+            log.write_bytes(header + old + b"".join(rows) + b"5\t16\t124\tsecond output.lib\tb\n"
+                            + b"99\t0\t123\tbackwards.obj\tc\n" + b"0\t99000\t123\tpartial.obj\td")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                build_changed_guest_tests.report_ninja_steps(build, previous, "libs")
+            self.assertEqual(output.getvalue().splitlines(),
+                             [f"[ci-timing] libs Ninja step: {i} ms 'step {i}.obj'" for i in range(11, 1, -1)])
+
+    def test_each_build_phase_reports_its_own_completed_commands_after_failure(self):
+        with tempfile.TemporaryDirectory() as directory:
+            build = Path(directory)
+            log = build / ".ninja_log"
+            phases = {"libs": "libs", "selected": "selected test targets", "additional": "additional test owners"}
+            for failing in phases:
+                with self.subTest(failing=failing):
+                    log.write_bytes(b"# ninja log v5\n1\t9000\t23\tprepass.obj\tff\n")
+                    expected = []
+
+                    def execute(command, **_):
+                        self.assertEqual(command[0], "cmake")
+                        target = command[-1]
+                        with log.open("ab") as stream:
+                            stream.write(f"3\t15\t23\t{target}.obj\t{len(expected):x}\n".encode())
+                        expected.append(f"[ci-timing] {phases[target]} Ninja step: 12 ms '{target}.obj'")
+                        if target == failing:
+                            raise subprocess.CalledProcessError(7, command)
+
+                    output = io.StringIO()
+                    with mock.patch.object(build_changed_guest_tests.subprocess, "run", side_effect=execute), \
+                            mock.patch.object(build_changed_guest_tests, "ctest_resolutions", return_value={"test": ("selected", 1)}), \
+                            mock.patch.object(build_changed_guest_tests, "scheduled_test_owners", return_value={"additional"}), \
+                            contextlib.redirect_stdout(output), self.assertRaises(subprocess.CalledProcessError) as error:
+                        build_changed_guest_tests.run(build, ["selected"], {})
+                    self.assertEqual(error.exception.returncode, 7)
+                    self.assertEqual(error.exception.cmd[-1], failing)
+                    self.assertEqual([line for line in output.getvalue().splitlines() if "Ninja step:" in line], expected)
 
 
 if __name__ == "__main__":
