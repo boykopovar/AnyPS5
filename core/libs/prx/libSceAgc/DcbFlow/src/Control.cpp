@@ -8,6 +8,28 @@
 #include <cstddef>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
+#include "prx/libSceAgcDriver/include/AgcDriver.hpp"
+#include "prx/libSceAgc/Command/include/RegisterDefaults.hpp"
+#include <cstring>
+#include <initializer_list>
+
+namespace {
+
+bool DrawResetPacket(CommandBuffer* buffer, std::initializer_list<std::uint32_t> words) {
+    auto* packet = Agc::Command::TryAllocate(buffer, static_cast<std::uint32_t>(words.size()), __func__);
+    if (packet == nullptr) return false;
+    std::memcpy(packet, words.begin(), words.size() * sizeof(std::uint32_t));
+    return true;
+}
+
+bool DrawResetRegisters(CommandBuffer* buffer, std::uint32_t header, std::span<const ShaderRegister> registers) {
+    const auto pointer = reinterpret_cast<std::uintptr_t>(registers.data());
+    return DrawResetPacket(buffer, {header, static_cast<std::uint32_t>(pointer) & ~3u, static_cast<std::uint32_t>(pointer >> 32u), 0x80000000u, static_cast<std::uint32_t>(registers.size()) & 0x3fffu});
+}
+
+}
 
 
 extern "C" {
@@ -36,10 +58,45 @@ std::uint32_t APS5_VABI sceAgcDcbJumpGetSize() {
     return 16;
 }
 
-std::uint32_t* APS5_VABI sceAgcDcbResetQueue(CommandBuffer* buf, std::uint32_t op, std::uint32_t state) {
-    Agc::Command::CheckBits(op, 0xfffu, __func__);
-    Agc::Command::CheckBits(state, 0xfu, __func__);
-    return Agc::Command::Emit(buf, 0x12u, {state}, __func__);
+std::uint32_t* APS5_VABI sceAgcDcbResetQueue(CommandBuffer* buf, std::uint32_t flags, std::uint32_t instance) {
+    Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
+    flags &= 0xffffu;
+    if ((flags & 0x400u) != 0 || ((flags & 0x8000u) == 0 && instance >= 2)) NotImplemented_nid_no_patch(__func__);
+    const auto state = Agc::Command::GetQueueResetState(instance, (flags & 0x8000u) != 0);
+    const auto marker = 0xce000000u | (!state.external ? 0x200000u : 0u) | flags;
+    auto* result = Agc::Command::TryAllocate(buf, 1, __func__);
+    if (result == nullptr) return nullptr;
+    *result = 0xffff1000u;
+    auto* prefix = Agc::Command::TryAllocate(buf, sceAgcDriverUserDataGetPacketSize(4), __func__, false);
+    if (prefix == nullptr) return nullptr;
+    sceAgcDriverUserDataWritePacket(prefix, 0, marker, &state.version, sizeof(state.version));
+    if ((flags & 0x80u) != 0 && !DrawResetPacket(buf, {0xc0004600u, 0x407u})) return nullptr;
+    if ((flags & 0x100u) != 0 && !DrawResetPacket(buf, {0xc0004600u, 0x410u})) return nullptr;
+    if ((flags & 1u) != 0 && !DrawResetRegisters(buf, 0xc0039f00u, state.context)) return nullptr;
+    if ((flags & 2u) != 0 && !DrawResetRegisters(buf, 0xc0036300u, state.shader)) return nullptr;
+    if ((flags & 0x804u) != 0) {
+        auto registers = state.userConfig;
+        if ((flags & 4u) == 0) registers = registers.last(state.counterRegisters);
+        else if ((flags & 0x800u) == 0) registers = registers.first(registers.size() - state.counterRegisters);
+        const auto pfp = (static_cast<std::uint32_t>(sceKernelGetMainSocId()) & 0xffffffe0u) == 0x840f00u;
+        if (!DrawResetRegisters(buf, 0xc0036400u | (pfp ? 4u : 0u), registers)) return nullptr;
+    }
+    if ((flags & 8u) != 0 && !DrawResetPacket(buf, {0xc0002f00u, 1u})) return nullptr;
+    if ((flags & 0x10u) != 0 && !DrawResetPacket(buf, {0xc0017a00u, 0x20000243u, 0x480u})) return nullptr;
+    if ((flags & 0x10u) != 0 && !DrawResetPacket(buf, {0xc0012600u, 0u, 0u})) return nullptr;
+    if ((flags & 0x10u) != 0 && !DrawResetPacket(buf, {0xc0001300u, 0xffffffffu})) return nullptr;
+    if ((flags & 0x20u) != 0 && !DrawResetPacket(buf, {0xc0021102u, 1u, 0u, 0u})) return nullptr;
+    if ((flags & 0x20u) != 0 && !DrawResetPacket(buf, {0xc0021100u, 1u, 0u, 0u})) return nullptr;
+    if ((flags & 0x40u) != 0) {
+        if (!DrawResetPacket(buf, {0xc0065800u, 0x86007fc0u, 0xfffffffeu, 0xffu, 1u, 0u, 0x19u, 0xc3e1u})) return nullptr;
+        if (!DrawResetPacket(buf, {0xc0004600u, 0x2eu})) return nullptr;
+        if (!DrawResetPacket(buf, {0xc0004600u, 0x2cu})) return nullptr;
+    }
+    if ((flags & 0x200u) != 0 && !DrawResetPacket(buf, {0xc0024600u, 0x138u, 0x07fffc00u, 0u})) return nullptr;
+    auto* suffix = Agc::Command::TryAllocate(buf, sceAgcDriverUserDataGetPacketSize(0), __func__, false);
+    if (suffix == nullptr) return nullptr;
+    sceAgcDriverUserDataWritePacket(suffix, 0, (marker & 0xcf600000u) | 0x800000u, nullptr, 0);
+    return result;
 }
 
 std::uint32_t* APS5_VABI sceAgcDcbClearState(CommandBuffer* buf, std::uint32_t command) {
