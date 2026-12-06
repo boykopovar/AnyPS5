@@ -1158,6 +1158,30 @@ static void TestGenerateKeyGuestPointers() {
     BN_free_nid_postfix(exponent);
 }
 
+static void TestPublicKeyInfoGuestPointers() {
+    const auto der = PublicKeyInfo(Concat({Encode(0x06, Hex("2a864886f70d010101")), Null}), Concat({{0x00}, StandardKey()}));
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(nullptr, reinterpret_cast<const unsigned char**>(std::uintptr_t{0x10}), static_cast<std::int64_t>(der.size())); }));
+
+    const unsigned char* unmappedData = reinterpret_cast<const unsigned char*>(std::uintptr_t{0x10});
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(nullptr, &unmappedData, static_cast<std::int64_t>(der.size())); }));
+
+    const unsigned char* cursor = der.data();
+    unsigned char* readOnlyInputPage = MapReadOnlyPage(&cursor, sizeof(cursor));
+    auto** readOnlyInput = reinterpret_cast<const unsigned char**>(readOnlyInputPage);
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(nullptr, readOnlyInput, static_cast<std::int64_t>(der.size())); }));
+    Require(*readOnlyInput == der.data());
+    UnmapPage(readOnlyInputPage);
+
+    auto* existing = RSA_new_nid_postfix();
+    unsigned char* readOnlyOutPage = MapReadOnlyPage(&existing, sizeof(existing));
+    auto** readOnlyOut = reinterpret_cast<LibreSslRsa**>(readOnlyOutPage);
+    cursor = der.data();
+    Require(Rejected([&] { d2i_RSA_PUBKEY_nid_postfix(readOnlyOut, &cursor, static_cast<std::int64_t>(der.size())); }));
+    Require(*readOnlyOut == existing && cursor == der.data());
+    UnmapPage(readOnlyOutPage);
+    RSA_free_nid_postfix(existing);
+}
+
 int main() {
     InitializeHeap();
     TestFlags();
@@ -1176,5 +1200,6 @@ int main() {
     TestAddedDigestObjects();
     TestGenerateKey();
     TestGenerateKeyGuestPointers();
+    TestPublicKeyInfoGuestPointers();
     std::puts("libSceLibreSsl RSA tests passed");
 }
