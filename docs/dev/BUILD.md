@@ -254,6 +254,8 @@ With a built Ninja tree, add `--headers` to check the compile commands of transl
 
 Real compile errors still fail. Syntax checks do not replace a full build and test run.
 
+Without file arguments the tool checks the `.c`, `.cpp`, `.cc` and `.cxx` files changed since the branch left `--base` (by default `upstream/main`, then `origin/main`, then `main`), including uncommitted changes to tracked files and non-ignored untracked files, and succeeds when there are none; with `--headers` it also takes the changed headers and checks the translation units that include them. A selected source file without a compile command in the build is reported as `no compile command` and skipped; if no selected file can be checked, the run fails. `--jobs N` checks up to N translation units at once; diagnostics stay in input order.
+
 For a header change, add `--headers` and use a Ninja build that has already compiled its consumers.
 The tool uses recorded dependencies to select translation units. Rebuild first if the dependency records are stale.
 Add `--dry-run` to inspect the planned commands as JSON without running the compiler.
