@@ -3,6 +3,7 @@
 #include "prx/libSceIcu/DefaultLocaleName.hpp"
 #include "prx/libSceIcu/Enumeration.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "cmemory.h"
 #include "unicode/ucnv.h"
 #include <putilimp.h>
@@ -18,6 +19,37 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
+
+static constexpr std::size_t MaximumGuestStringLength = 0x10000;
+
+static void GuestWritableOrThrow(void* address, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(address, bytes);
+    errno = savedErrno;
+    if (!writable) APS5_INVALID_ARG_EX;
+}
+
+static void GuestReadableOrThrow(const void* address, std::size_t bytes) {
+    std::vector<std::uint8_t> scratch(bytes);
+    const int savedErrno = errno;
+    const bool readable = GuestCopyIn_nid_no_patch(scratch.data(), address, bytes);
+    errno = savedErrno;
+    if (!readable) APS5_INVALID_ARG_EX;
+}
+
+static std::string GuestString(const char* text) {
+    std::string copy;
+    const int savedErrno = errno;
+    const int error = CopyGuestString_nid_no_patch(text, MaximumGuestStringLength, copy);
+    errno = savedErrno;
+    if (error != 0) APS5_INVALID_ARG_EX;
+    return copy;
+}
+
+static std::string OptionalGuestString(const char* text) {
+    return text ? GuestString(text) : std::string();
+}
 
 extern "C" {
 
@@ -567,11 +599,6 @@ int APS5_VABI _ZN6icu_686Locale15getISOLanguagesEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceIcuLegacyUnknown_1w4mtKgopd0_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("1w4mtKgopd0", sceIcuLegacyUnknown_1w4mtKgopd0_nid_no_patch);
-
 int APS5_VABI sceIcuLegacyUnknown_26aHn8ffkHU_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -783,8 +810,15 @@ int APS5_VABI _ZN6icu_6813SimpleFactoryD2Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ures_getStringByKeyWithFallback_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+const char16_t* APS5_VABI ures_getStringByKeyWithFallback_nid_postfix(const UResourceBundle* bundle, const char* key, std::int32_t* length, std::int32_t* error) {
+    if (!key) APS5_INVALID_ARG_EX;
+    if (!error) APS5_INVALID_ARG_EX;
+    if (bundle) GuestReadableOrThrow(bundle, sizeof(*bundle));
+    if (length) GuestWritableOrThrow(length, sizeof(*length));
+    GuestWritableOrThrow(error, sizeof(*error));
+    const std::string copy = GuestString(key);
+    return reinterpret_cast<const char16_t*>(
+        ures_getStringByKeyWithFallback(bundle, copy.c_str(), length, reinterpret_cast<UErrorCode*>(error)));
 }
 
 int APS5_VABI sceIcuLegacyUnknown_3bI32XONrnU_nid_no_patch() {
@@ -844,8 +878,15 @@ int APS5_VABI sceIcuLegacyUnknown_40y5c743WCw_nid_no_patch() {
 }
 APS5_EXPORT("40y5c743WCw", sceIcuLegacyUnknown_40y5c743WCw_nid_no_patch);
 
-int APS5_VABI ures_openDirectFillIn_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+
+void APS5_VABI ures_openDirectFillIn_nid_postfix(UResourceBundle* bundle, const char* path, const char* localeID, std::int32_t* error) {
+    if (bundle) GuestWritableOrThrow(bundle, sizeof(*bundle));
+    if (!error) APS5_INVALID_ARG_EX;
+    GuestWritableOrThrow(error, sizeof(*error));
+    const std::string package = OptionalGuestString(path);
+    const std::string locale = OptionalGuestString(localeID);
+    ures_openDirectFillIn(bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr,
+        reinterpret_cast<UErrorCode*>(error));
 }
 
 int APS5_VABI _ZN6icu_6822UCharCharacterIterator12firstPostIncEv_nid_postfix() {
@@ -1764,11 +1805,6 @@ int APS5_VABI _ZNK6icu_689UVector3212containsNoneERKS0__nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceIcuLegacyUnknown_ANyrhk_plus_mOQ0_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("ANyrhk+mOQ0", sceIcuLegacyUnknown_ANyrhk_plus_mOQ0_nid_no_patch);
-
 int APS5_VABI _ZN6icu_6814UnicodeMatcherD0Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -1908,11 +1944,6 @@ int APS5_VABI _ZN6icu_6810UnicodeSet6retainEPKiia_nid_postfix() {
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIteratorC1Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceIcuLegacyUnknown_BPzTxU_plus_gLrU_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("BPzTxU+gLrU", sceIcuLegacyUnknown_BPzTxU_plus_gLrU_nid_no_patch);
 
 int APS5_VABI _ZN6icu_686Locale14getLocaleCacheEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -2256,11 +2287,6 @@ int APS5_VABI _ZN6icu_6811Normalizer211getInstanceEPKcS2_19UNormalization2ModeR1
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceIcuLegacyUnknown_DRqTDtjF_minus_YY_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("DRqTDtjF-YY", sceIcuLegacyUnknown_DRqTDtjF_minus_YY_nid_no_patch);
-
 int APS5_VABI _ZN6icu_6813ParsePositionD1Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -2313,11 +2339,6 @@ int APS5_VABI sceIcuLegacyUnknown_DpVbD395FfQ_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("DpVbD395FfQ", sceIcuLegacyUnknown_DpVbD395FfQ_nid_no_patch);
-
-int APS5_VABI sceIcuLegacyUnknown_DpmBNFoQ_plus_DA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("DpmBNFoQ+DA", sceIcuLegacyUnknown_DpmBNFoQ_plus_DA_nid_no_patch);
 
 int APS5_VABI _ZNK6icu_6817UCharsTrieBuilder23getMaxLinearMatchLengthEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -3134,11 +3155,6 @@ int APS5_VABI sceIcuLegacyUnknown_JKhKXK6TANE_nid_no_patch() {
 }
 APS5_EXPORT("JKhKXK6TANE", sceIcuLegacyUnknown_JKhKXK6TANE_nid_no_patch);
 
-int APS5_VABI sceIcuLegacyUnknown_JM5BQOowh9E_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("JM5BQOowh9E", sceIcuLegacyUnknown_JM5BQOowh9E_nid_no_patch);
-
 int APS5_VABI _ZN6icu_6813SimpleFactory16getStaticClassIDEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -3265,11 +3281,6 @@ int APS5_VABI sceIcuLegacyUnknown_KIthnNHYOFc_nid_no_patch() {
 }
 APS5_EXPORT("KIthnNHYOFc", sceIcuLegacyUnknown_KIthnNHYOFc_nid_no_patch);
 
-int APS5_VABI sceIcuLegacyUnknown_KJtZG_plus_ElX_plus_k_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("KJtZG+ElX+k", sceIcuLegacyUnknown_KJtZG_plus_ElX_plus_k_nid_no_patch);
-
 int APS5_VABI sceIcuLegacyUnknown_KK7uwBYGCVA_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -3303,16 +3314,6 @@ int APS5_VABI _ZN6icu_6822RuleBasedBreakIteratorC1ERKNS_13UnicodeStringER11UPars
 int APS5_VABI _ZN6icu_6817CharacterIterator12firstPostIncEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceIcuLegacyUnknown_KaAs04Omkgg_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("KaAs04Omkgg", sceIcuLegacyUnknown_KaAs04Omkgg_nid_no_patch);
-
-int APS5_VABI sceIcuLegacyUnknown_KfkJGR3kv5Y_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("KfkJGR3kv5Y", sceIcuLegacyUnknown_KfkJGR3kv5Y_nid_no_patch);
 
 int APS5_VABI _ZN6icu_6817CanonicalIteratorC2ERKNS_13UnicodeStringER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -4771,11 +4772,6 @@ int APS5_VABI _ZN6icu_6820StackUResourceBundleD2Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceIcuLegacyUnknown_V6IEgX6fu0I_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("V6IEgX6fu0I", sceIcuLegacyUnknown_V6IEgX6fu0I_nid_no_patch);
-
 int APS5_VABI utext_isWritable_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -5956,11 +5952,6 @@ int APS5_VABI utrie2_swap_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceIcuLegacyUnknown_eEOAYyLG2lw_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("eEOAYyLG2lw", sceIcuLegacyUnknown_eEOAYyLG2lw_nid_no_patch);
-
 int APS5_VABI sceIcuLegacyUnknown_eF1I_minus_yN1kwE_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -6080,11 +6071,6 @@ int APS5_VABI _ZN6icu_6822RuleBasedBreakIterator4nextEi_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceIcuLegacyUnknown_fBwrH3d3J5k_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("fBwrH3d3J5k", sceIcuLegacyUnknown_fBwrH3d3J5k_nid_no_patch);
-
 int APS5_VABI sceIcuLegacyUnknown_fEZxDVV5vS4_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -6110,11 +6096,6 @@ int APS5_VABI sceIcuLegacyUnknown_fUfa06jVR_plus_c_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("fUfa06jVR+c", sceIcuLegacyUnknown_fUfa06jVR_plus_c_nid_no_patch);
-
-int APS5_VABI sceIcuLegacyUnknown_fUvoA5dXReA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("fUvoA5dXReA", sceIcuLegacyUnknown_fUvoA5dXReA_nid_no_patch);
 
 int APS5_VABI _ZN6icu_6822UCharCharacterIterator11hasPreviousEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -6248,8 +6229,12 @@ int APS5_VABI sceIcuLegacyUnknown_gIBOGIUVhFo_nid_no_patch() {
 }
 APS5_EXPORT("gIBOGIUVhFo", sceIcuLegacyUnknown_gIBOGIUVhFo_nid_no_patch);
 
-int APS5_VABI ures_findResource_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+UResourceBundle* APS5_VABI ures_findResource_nid_postfix(const char* path, UResourceBundle* fillIn, std::int32_t* error) {
+    if (!path) APS5_INVALID_ARG_EX;
+    if (fillIn) GuestWritableOrThrow(fillIn, sizeof(*fillIn));
+    if (error) GuestWritableOrThrow(error, sizeof(*error));
+    const std::string copy = GuestString(path);
+    return ures_findResource(copy.c_str(), fillIn, reinterpret_cast<UErrorCode*>(error));
 }
 
 int APS5_VABI _ZN6icu_6815MaybeStackArrayIcLi40EE12aliasInsteadEPci_nid_postfix() {
@@ -6589,8 +6574,14 @@ int APS5_VABI _ZN6icu_6814ResourceBundle7getNextER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ures_findSubResource_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+UResourceBundle* APS5_VABI ures_findSubResource_nid_postfix(const UResourceBundle* bundle, char* path, UResourceBundle* fillIn, std::int32_t* error) {
+    if (!bundle) APS5_INVALID_ARG_EX;
+    if (!path) APS5_INVALID_ARG_EX;
+    const std::string copy = GuestString(path);
+    GuestWritableOrThrow(path, copy.size() + 1);
+    if (fillIn) GuestWritableOrThrow(fillIn, sizeof(*fillIn));
+    if (error) GuestWritableOrThrow(error, sizeof(*error));
+    return ures_findSubResource(bundle, path, fillIn, reinterpret_cast<UErrorCode*>(error));
 }
 
 int APS5_VABI sceIcuLegacyUnknown_irJxwJwbxlU_nid_no_patch() {
@@ -7174,11 +7165,6 @@ int APS5_VABI sceIcuLegacyUnknown_mdtYM8TgyW8_nid_no_patch() {
 }
 APS5_EXPORT("mdtYM8TgyW8", sceIcuLegacyUnknown_mdtYM8TgyW8_nid_no_patch);
 
-int APS5_VABI sceIcuLegacyUnknown_meZ2WMyv4mk_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("meZ2WMyv4mk", sceIcuLegacyUnknown_meZ2WMyv4mk_nid_no_patch);
-
 int APS5_VABI _ZN6icu_687UVector16getStaticClassIDEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -7195,11 +7181,6 @@ int APS5_VABI sceIcuLegacyUnknown_mgd0D3MCn2A_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("mgd0D3MCn2A", sceIcuLegacyUnknown_mgd0D3MCn2A_nid_no_patch);
-
-int APS5_VABI sceIcuLegacyUnknown_mnKq6wtnV9c_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("mnKq6wtnV9c", sceIcuLegacyUnknown_mnKq6wtnV9c_nid_no_patch);
 
 int APS5_VABI _ZN6icu_6810UnicodeSet21applyIntPropertyValueE9UPropertyiR10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
@@ -7452,8 +7433,13 @@ int APS5_VABI _ZN6icu_6813SimpleFactoryD0Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ures_getKeywordValues_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+UEnumeration* APS5_VABI ures_getKeywordValues_nid_postfix(const char* path, const char* keyword, std::int32_t* error) {
+    if (!keyword) APS5_INVALID_ARG_EX;
+    if (!error) APS5_INVALID_ARG_EX;
+    GuestWritableOrThrow(error, sizeof(*error));
+    const std::string copy = GuestString(keyword);
+    const std::string package = OptionalGuestString(path);
+    return ures_getKeywordValues(path ? package.c_str() : nullptr, copy.c_str(), reinterpret_cast<UErrorCode*>(error));
 }
 
 int APS5_VABI sceIcuLegacyUnknown_oL_plus_GQoE8gsY_nid_no_patch() {
@@ -7548,11 +7534,6 @@ int APS5_VABI _ZN6icu_6813UnicodeStringC2EaNS_14ConstChar16PtrEi_nid_postfix() {
 int APS5_VABI _ZN6icu_6813UnicodeFilterD0Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
-
-int APS5_VABI sceIcuLegacyUnknown_pHqoa2qR10c_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("pHqoa2qR10c", sceIcuLegacyUnknown_pHqoa2qR10c_nid_no_patch);
 
 int APS5_VABI sceIcuLegacyUnknown_pNsA_minus_VDPPiw_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -7950,11 +7931,6 @@ int APS5_VABI _ZN6icu_6812PatternProps14trimWhiteSpaceEPKDsRi_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI sceIcuLegacyUnknown_sQCJorTXRiM_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("sQCJorTXRiM", sceIcuLegacyUnknown_sQCJorTXRiM_nid_no_patch);
-
 int APS5_VABI _ZN6icu_6823FullCaseFoldingIteratorC1Ev_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -8055,23 +8031,22 @@ std::int32_t APS5_VABI ures_getFunctionalEquivalent_nid_postfix(char* result, st
     errno = savedErrno;
     if (!statusReadable) APS5_INVALID_ARG_EX;
     if (currentStatus > 0) return 0;
-    const bool statusWritable = GuestWritable_nid_no_patch(status, sizeof(*status));
-    errno = savedErrno;
-    if (!statusWritable) APS5_INVALID_ARG_EX;
+    struct ErrnoRestorer {
+        int saved;
+        ~ErrnoRestorer() { errno = saved; }
+    } errnoRestorer{savedErrno};
+    const GuestArena::HostWrite statusWrite(status, sizeof(*status));
+    if (!statusWrite.Open() || !GuestWritable_nid_no_patch(status, sizeof(*status))) APS5_INVALID_ARG_EX;
     if (result == nullptr ? resultCapacity != 0 : resultCapacity < 0) {
-        *status = U_ILLEGAL_ARGUMENT_ERROR;
+        const std::int32_t illegal = U_ILLEGAL_ARGUMENT_ERROR;
+        if (!GuestCopyOut_nid_no_patch(status, &illegal, sizeof(illegal))) APS5_INVALID_ARG_EX;
         return 0;
     }
-    if (result != nullptr && resultCapacity > 0) {
-        const bool resultWritable = GuestWritable_nid_no_patch(result, static_cast<std::size_t>(resultCapacity));
-        errno = savedErrno;
-        if (!resultWritable) APS5_INVALID_ARG_EX;
-    }
-    if (isAvailable != nullptr) {
-        const bool availableWritable = GuestWritable_nid_no_patch(isAvailable, sizeof(*isAvailable));
-        errno = savedErrno;
-        if (!availableWritable) APS5_INVALID_ARG_EX;
-    }
+    const std::size_t resultBytes = (result != nullptr && resultCapacity > 0) ? static_cast<std::size_t>(resultCapacity) : 0u;
+    const GuestArena::HostWrite resultWrite(resultBytes ? result : nullptr, resultBytes);
+    if (resultBytes && (!resultWrite.Open() || !GuestWritable_nid_no_patch(result, resultBytes))) APS5_INVALID_ARG_EX;
+    const GuestArena::HostWrite availableWrite(isAvailable, isAvailable != nullptr ? sizeof(*isAvailable) : 0u);
+    if (isAvailable != nullptr && (!availableWrite.Open() || !GuestWritable_nid_no_patch(isAvailable, sizeof(*isAvailable)))) APS5_INVALID_ARG_EX;
     if (!locid) locid = Icu::DefaultLocaleName();
     char scratch = 0;
     char* target = (result == nullptr || resultCapacity == 0) ? &scratch : result;
@@ -8446,8 +8421,15 @@ int APS5_VABI sceIcuLegacyUnknown_vo6bvI_plus_oYEw_nid_no_patch() {
 }
 APS5_EXPORT("vo6bvI+oYEw", sceIcuLegacyUnknown_vo6bvI_plus_oYEw_nid_no_patch);
 
-int APS5_VABI ures_getVersionByKey_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI ures_getVersionByKey_nid_postfix(const UResourceBundle* bundle, const char* key, std::uint8_t* version, std::int32_t* error) {
+    if (!key) APS5_INVALID_ARG_EX;
+    if (!version) APS5_INVALID_ARG_EX;
+    if (!error) APS5_INVALID_ARG_EX;
+    if (bundle) GuestReadableOrThrow(bundle, sizeof(*bundle));
+    GuestWritableOrThrow(version, 4);
+    GuestWritableOrThrow(error, sizeof(*error));
+    const std::string copy = GuestString(key);
+    ures_getVersionByKey(bundle, copy.c_str(), version, reinterpret_cast<UErrorCode*>(error));
 }
 
 int APS5_VABI sceIcuLegacyUnknown_vrSTiBp7Bxc_nid_no_patch() {
@@ -8582,8 +8564,14 @@ int APS5_VABI _ZN6icu_685Edits8Iterator17updateNextIndexesEv_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ures_openFillIn_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI ures_openFillIn_nid_postfix(UResourceBundle* bundle, const char* path, const char* localeID, std::int32_t* error) {
+    if (bundle) GuestWritableOrThrow(bundle, sizeof(*bundle));
+    if (!error) APS5_INVALID_ARG_EX;
+    GuestWritableOrThrow(error, sizeof(*error));
+    const std::string package = OptionalGuestString(path);
+    const std::string locale = OptionalGuestString(localeID);
+    ures_openFillIn(bundle, path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr,
+        reinterpret_cast<UErrorCode*>(error));
 }
 
 int APS5_VABI _ZN6icu_6822RuleBasedBreakIteratorC2ERKS0__nid_postfix() {
@@ -9066,8 +9054,13 @@ int APS5_VABI _ZNK6icu_6814ResourceBundle6getIntER10UErrorCode_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ures_openNoDefault_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+UResourceBundle* APS5_VABI ures_openNoDefault_nid_postfix(const char* path, const char* localeID, std::int32_t* error) {
+    if (!error) APS5_INVALID_ARG_EX;
+    GuestWritableOrThrow(error, sizeof(*error));
+    const std::string package = OptionalGuestString(path);
+    const std::string locale = OptionalGuestString(localeID);
+    return ures_openNoDefault(path ? package.c_str() : nullptr, localeID ? locale.c_str() : nullptr,
+        reinterpret_cast<UErrorCode*>(error));
 }
 
 int APS5_VABI _ZN6icu_6813UnicodeStringC2EPKDsi_nid_postfix() {
