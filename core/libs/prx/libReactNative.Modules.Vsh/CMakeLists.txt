@@ -1,0 +1,13 @@
+add_library(libReactNative.Modules.Vsh SHARED EXCLUDE_FROM_ALL Export.cpp)
+target_include_directories(libReactNative.Modules.Vsh PRIVATE ${LIBS_INCLUDE_DIR})
+configure_windows_unwind(libReactNative.Modules.Vsh)
+target_link_libraries(libReactNative.Modules.Vsh PRIVATE libSceHttp libSceHttp2 libSceLibreSsl libSceLoginMgrServer libSceNet libSceNpManager libSceNpWebApi2 libSceRemoteplay libSceRtc libSceShare libSceSsl libSceSysmodule)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_react_native_forwarders_tests ${LIBS_INCLUDE_DIR}/tests/GuestReactNativeForwarders.cpp)
+    target_include_directories(guest_react_native_forwarders_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_react_native_forwarders_tests PRIVATE libReactNative.Modules.Vsh libc)
+    configure_windows_unwind(guest_react_native_forwarders_tests)
+    add_test(NAME guest_react_native_forwarders COMMAND guest_react_native_forwarders_tests)
+    set_tests_properties(guest_react_native_forwarders PROPERTIES TIMEOUT 30)
+endif()
