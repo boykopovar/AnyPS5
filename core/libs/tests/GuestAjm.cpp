@@ -152,6 +152,26 @@ void RunDecode(std::uint32_t context, std::uint32_t instance, const std::uint8_t
     Require(sceAjmBatchStart(context, &info, SCE_AJM_PRIORITY_MIN, &error, &id) == 0 && sceAjmBatchWait(context, id, 0, &error) == 0);
 }
 
+void TestMp3PartialHeader(std::uint32_t context) {
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 0, 0, &instance) == 0);
+    std::vector<std::int16_t> pcm(1152);
+    const std::size_t pcmBytes = pcm.size() * sizeof(std::int16_t);
+    for (std::size_t bytes = 1; bytes < 4; ++bytes) {
+        DecodeSideband decoded{};
+        RunDecode(context, instance, MP3_MONO, bytes, pcm.data(), pcmBytes, decoded);
+        Require(decoded.result == 8 && decoded.inputConsumed == 0 && decoded.outputWritten == 0);
+    }
+    DecodeSideband decoded{};
+    RunDecode(context, instance, MP3_MONO, 96 + 3, pcm.data(), pcmBytes, decoded);
+    Require(decoded.result == 0 && decoded.inputConsumed == 96 && decoded.outputWritten == 1152 * 2);
+    RunDecode(context, instance, MP3_MONO + 96, 3, pcm.data(), pcmBytes, decoded);
+    Require(decoded.result == 8 && decoded.inputConsumed == 0 && decoded.outputWritten == 0);
+    RunDecode(context, instance, MP3_MONO + 96, 96, pcm.data(), pcmBytes, decoded);
+    Require(decoded.result == 0 && decoded.inputConsumed == 96 && decoded.totalDecodedSamples == 2 * 1152);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestOpus(std::uint32_t context, std::uint32_t mappingFamily = 0) {
     std::uint32_t instance = 0;
     Require(sceAjmInstanceCreate(context, 24, 0, &instance) == 0);
@@ -3264,6 +3284,7 @@ int main(int argc, char** argv) {
     TestMp3ParseOfl();
     TestMp3MetadataBounds();
     TestMp3(context);
+    TestMp3PartialHeader(context);
     TestOpus(context);
     TestOpus(context, 1);
     TestOpusWholeInput(context);
