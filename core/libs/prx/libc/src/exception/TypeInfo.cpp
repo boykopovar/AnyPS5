@@ -324,6 +324,11 @@ const LibcException::MultipleTypeRecord<1> _ZTINSt3__113basic_ostreamIcNS_11char
     {{&_ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix, PublicVirtualBase}},
 };
 
+extern const LibcException::TypeRecord libcxxStandardOutputBufferType_nid_no_patch {
+    SingleVtable(), "N6AnyPS520StandardOutputBufferE",
+    reinterpret_cast<const LibcException::TypeRecord*>(&_ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE_nid_postfix),
+};
+
 constinit const GuestLocale::SimpleStreamVtable _ZTVNSt3__18ios_baseE_nid_postfix {
     0, &_ZTINSt3__18ios_baseE_nid_postfix,
     {_ZNSt3__18ios_baseD1Ev_nid_postfix, _ZNSt3__18ios_baseD0Ev_nid_postfix},
