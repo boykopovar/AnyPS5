@@ -57,22 +57,23 @@ constexpr std::uint32_t LiveCountOffset = 0x2000u;
 
 alignas(256) constexpr std::array<std::uint32_t, 12> StoreCode{0x7e080500u, 0x9385ff04u, 0x00050010u, 0x9885b005u, 0xf4080200u, 0x0a000000u, 0x34020082u, 0xbf8cc07fu, 0xe0701000u, 0x80020001u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 12> SelectedCode{0x7d880090u, 0x7e040283u, 0x02020481u, 0x7e080501u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0x34020082u, 0xbf8cc07fu, 0xe0701000u, 0x80020001u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 12> HolderCode{0xf4080100u, 0xfa000000u, 0x4a040002u, 0x7e180502u, 0x8f0d840cu, 0x34020082u, 0xf4280202u, 0x1a000000u, 0xe0701000u, 0x80020001u, 0xbf810000u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 12> AddendCode{0xf4080100u, 0xfa000000u, 0x4a040002u, 0x7e180502u, 0x8f0d840cu, 0x810db00du, 0x34020082u, 0xf4280202u, 0x1a000000u, 0xe0701000u, 0x80020001u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 12> ScaleCode{0xf4080100u, 0xfa000000u, 0x4a040002u, 0x7e180502u, 0x930db00cu, 0x34020082u, 0xf4280202u, 0x1a000000u, 0xe0701000u, 0x80020001u, 0xbf810000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 10> TableWriterCode{0xf4080200u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e020203u, 0x7e040204u, 0x7e060205u, 0xe07c0000u, 0x80020000u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 12> HolderCode{0xf4080100u, 0xfa000000u, 0x2c040085u, 0x4a040402u, 0x7e180502u, 0x8f0d840cu, 0x34020082u, 0xf4280202u, 0x1a000000u, 0xe0701000u, 0x80020001u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 13> AddendCode{0xf4080100u, 0xfa000000u, 0x2c040085u, 0x4a040402u, 0x7e180502u, 0x8f0d840cu, 0x810db00du, 0x34020082u, 0xf4280202u, 0x1a000000u, 0xe0701000u, 0x80020001u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 12> ScaleCode{0xf4080100u, 0xfa000000u, 0x2c040085u, 0x4a040402u, 0x7e180502u, 0x930db00cu, 0x34020082u, 0xf4280202u, 0x1a000000u, 0xe0701000u, 0x80020001u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 12> UnalignedCode{0xf4080100u, 0xfa000000u, 0x36040083u, 0x7e180502u, 0x8f0d840cu, 0x810db20du, 0x34020082u, 0xf4280202u, 0x1a000000u, 0xe0701000u, 0x80020001u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 12> FindBitCode{0xf4080100u, 0xfa000000u, 0x7e180500u, 0xbe8c130cu, 0x8f0d840cu, 0x810db00du, 0x34020082u, 0xf4280202u, 0x1a000000u, 0xe0701000u, 0x80020001u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 12> InactiveCode{0x4a040002u, 0x7d8400a8u, 0xbefe036au, 0x36040083u, 0x7e080502u, 0xbefe03c1u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xe0700000u, 0x80020200u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 16> InactiveSelectCode{0x7d880090u, 0x7e040283u, 0x02020481u, 0x4a040002u, 0x7d8400a8u, 0xbefe036au, 0x38040280u, 0x7e080502u, 0xbefe03c1u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xbf8cc07fu, 0xe0700000u, 0x80020200u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 13> InactiveCode{0x2c040085u, 0x4a040402u, 0x7d8400a8u, 0xbefe036au, 0x36040083u, 0x7e080502u, 0xbefe03c1u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xe0700000u, 0x80020200u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 17> InactiveSelectCode{0x7d880090u, 0x7e040283u, 0x02020481u, 0x2c040085u, 0x4a040402u, 0x7d8400a8u, 0xbefe036au, 0x38040280u, 0x7e080502u, 0xbefe03c1u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xbf8cc07fu, 0xe0700000u, 0x80020200u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 12> FormatCode{0x7e080500u, 0x9385ff04u, 0x00050010u, 0x9885b005u, 0xf4080200u, 0x0a000000u, 0x34020082u, 0xbf8cc07fu, 0xe0100000u, 0x80020000u, 0xbf810000u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 20> CarriedSelectCode{0x36040083u, 0xbe830380u, 0x7d860090u, 0xbefe036au, 0x7e080502u, 0x9885b004u, 0xf4080200u, 0x0a000000u, 0xe0700000u, 0x80020200u, 0xbe94037eu, 0xbefe03c1u, 0x7e040202u, 0xbefe0314u, 0x36040083u, 0xbefe03c1u, 0x81038103u, 0xbf0a8203u, 0xbf85fff1u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 20> CarriedReadCode{0xbe960380u, 0xbe830380u, 0x7d8400a8u, 0xbefe036au, 0x9885b016u, 0xf4080200u, 0x0a000000u, 0xe0700000u, 0x80020200u, 0xbe94037eu, 0xbefe03c1u, 0x7e040202u, 0xbefe0314u, 0x7e040282u, 0x7e2c0502u, 0xbefe03c1u, 0x81038103u, 0xbf0a8203u, 0xbf85fff1u, 0xbf810000u};
 alignas(256) constexpr std::array<std::uint32_t, 20> RereadCode{0x7e280500u, 0x8f148214u, 0xf4000180u, 0x28000000u, 0xbf0a8406u, 0xbf84000du, 0x7e0402a8u, 0xf4080200u, 0xfa000800u, 0xe0700000u, 0x80020200u, 0xbf8cc07fu, 0xf4000180u, 0x28000000u, 0x9885b006u, 0xf4080200u, 0x0a000000u, 0xe0700000u, 0x80020200u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 20> LiveBoundCode{0x7e0802c0u, 0xf4080300u, 0xfa000020u, 0xe0700000u, 0x80030400u, 0xbf8cc07fu, 0x4a040002u, 0x7e060502u, 0xf4080200u, 0xfa000010u, 0xf4200184u, 0xfa000000u, 0xbf0a0603u, 0xbf840005u, 0x9885b003u, 0xf4080200u, 0x0a000000u, 0xe0700000u, 0x80020200u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 12> BoundedIndexCode{0xf4080100u, 0xfa000000u, 0x4a040002u, 0x7e180502u, 0x8f0d840cu, 0xf4280202u, 0x1a000000u, 0x7e020287u, 0x7e060284u, 0xe0702000u, 0x80020103u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 12> BoundedOffsetCode{0xf4080100u, 0xfa000000u, 0x4a040002u, 0x7e180502u, 0x8f0d840cu, 0xf4280202u, 0x1a000000u, 0x7e020287u, 0x7e0602c0u, 0xe0701000u, 0x80020103u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 12> UnboundedIndexCode{0xf4080100u, 0xfa000000u, 0x4a040002u, 0x7e180502u, 0x8f0d840cu, 0xf4280202u, 0x1a000000u, 0x7e020287u, 0x7e060203u, 0xe0702000u, 0x80020103u, 0xbf810000u};
-alignas(256) constexpr std::array<std::uint32_t, 12> UnboundedOffsetCode{0xf4080100u, 0xfa000000u, 0x4a040002u, 0x7e180502u, 0x8f0d840cu, 0xf4280202u, 0x1a000000u, 0x7e020287u, 0x7e060203u, 0xe0701000u, 0x80020103u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 21> LiveBoundCode{0x7e0802c0u, 0xf4080300u, 0xfa000020u, 0xe0700000u, 0x80030400u, 0xbf8cc07fu, 0x2c040085u, 0x4a040402u, 0x7e060502u, 0xf4080200u, 0xfa000010u, 0xf4200184u, 0xfa000000u, 0xbf0a0603u, 0xbf840005u, 0x9885b003u, 0xf4080200u, 0x0a000000u, 0xe0700000u, 0x80020200u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 13> BoundedIndexCode{0xf4080100u, 0xfa000000u, 0x2c040085u, 0x4a040402u, 0x7e180502u, 0x8f0d840cu, 0xf4280202u, 0x1a000000u, 0x7e020287u, 0x7e060284u, 0xe0702000u, 0x80020103u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 13> BoundedOffsetCode{0xf4080100u, 0xfa000000u, 0x2c040085u, 0x4a040402u, 0x7e180502u, 0x8f0d840cu, 0xf4280202u, 0x1a000000u, 0x7e020287u, 0x7e0602c0u, 0xe0701000u, 0x80020103u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 13> UnboundedIndexCode{0xf4080100u, 0xfa000000u, 0x2c040085u, 0x4a040402u, 0x7e180502u, 0x8f0d840cu, 0xf4280202u, 0x1a000000u, 0x7e020287u, 0x7e060203u, 0xe0702000u, 0x80020103u, 0xbf810000u};
+alignas(256) constexpr std::array<std::uint32_t, 13> UnboundedOffsetCode{0xf4080100u, 0xfa000000u, 0x2c040085u, 0x4a040402u, 0x7e180502u, 0x8f0d840cu, 0xf4280202u, 0x1a000000u, 0x7e020287u, 0x7e060203u, 0xe0701000u, 0x80020103u, 0xbf810000u};
 
 struct Header {
     Shader shader{};
@@ -81,6 +82,7 @@ struct Header {
 
 alignas(8) Header StoreHeader{};
 alignas(8) Header SelectedHeader{};
+alignas(8) Header TableWriterHeader{};
 alignas(8) Header HolderHeader{};
 alignas(8) Header AddendHeader{};
 alignas(8) Header ScaleHeader{};
@@ -276,17 +278,19 @@ bool Untouched(const GuestBlock& block) {
     return true;
 }
 
-Pending HeldDispatch(std::span<const std::uint32_t> program, std::initializer_list<std::uint32_t> user, const GuestBlock& table, const GuestBlock& output, const GuestBlock& beside) {
-    std::vector<std::uint32_t> commands;
+void AppendDispatch(std::vector<std::uint32_t>& commands, std::span<const std::uint32_t> program, std::uint32_t lanes, std::initializer_list<std::uint32_t> user) {
     const auto code = reinterpret_cast<std::uintptr_t>(program.data());
     Append(commands, 0x76, {0x20c, static_cast<std::uint32_t>(code >> 8u), static_cast<std::uint32_t>(code >> 40u)});
-    Append(commands, 0x76, {0x207, Lanes, 1u, 1u});
+    Append(commands, 0x76, {0x207, lanes, 1u, 1u});
     Append(commands, 0x76, {0x213, static_cast<std::uint32_t>(user.size()) << 1u});
     std::vector<std::uint32_t> registers{0x240};
     registers.insert(registers.end(), user);
     commands.push_back(0xc0000000u | (static_cast<std::uint32_t>(registers.size() - 1) << 16u) | (0x76u << 8u));
     commands.insert(commands.end(), registers.begin(), registers.end());
     Append(commands, 0x15, {1u, 1u, 1u, 0x8041u});
+}
+
+Pending HeldCommands(std::vector<std::uint32_t>& commands, const GuestBlock& table, const GuestBlock& output, const GuestBlock& beside) {
     SubmitHold hold;
     hold.Arm();
     Enqueue(commands);
@@ -304,9 +308,16 @@ Pending HeldDispatch(std::span<const std::uint32_t> program, std::initializer_li
     }
     hold.Finish();
     AgcDriverWaitIdle_nid_postfix();
+    AgcDriver::GuestMemory::FlushGpuWrites(static_cast<std::uintptr_t>(table.At(0)), BlockBytes);
     AgcDriver::GuestMemory::FlushGpuWrites(static_cast<std::uintptr_t>(output.At(0)), OutputBytes);
     AgcDriver::GuestMemory::FlushGpuWrites(static_cast<std::uintptr_t>(beside.At(0)), OutputBytes);
     return pending;
+}
+
+Pending HeldDispatch(std::span<const std::uint32_t> program, std::initializer_list<std::uint32_t> user, const GuestBlock& table, const GuestBlock& output, const GuestBlock& beside) {
+    std::vector<std::uint32_t> commands;
+    AppendDispatch(commands, program, Lanes, user);
+    return HeldCommands(commands, table, output, beside);
 }
 
 void RequireOutputPending(const Pending& pending, const char* name) {
@@ -336,6 +347,50 @@ void PointerTable(const GuestBlock& table, const GuestBlock& output, const Guest
     RequireOutputPending(selected, "the listed-key pointer-table store");
     if (whole && !selected.beside) throw std::runtime_error("store windows: with APS5_NO_STORE_WINDOWS the listed-key pointer-table store did not note the whole writable reach");
     if (!whole) RequireUnreachedUnpending(selected, "the listed-key pointer-table store");
+}
+
+void PriorTableWrite(const GuestBlock& table, const GuestBlock& output, const GuestBlock& beside, bool whole) {
+    const auto besideDescriptor = RawDescriptor(beside.At(0), OutputBytes);
+    const auto outputDescriptor = RawDescriptor(output.At(0), OutputBytes);
+    const auto tableLo = static_cast<std::uint32_t>(table.At(0));
+    const auto tableHi = static_cast<std::uint32_t>(table.At(0) >> 32u);
+
+    std::memset(table.Bytes(0), 0, BlockBytes);
+    std::memset(output.Bytes(0), 0, OutputBytes);
+    std::memset(beside.Bytes(0), 0, OutputBytes);
+    WriteRecord(table, 0, RawDescriptor(table.At(TableOffset), 16u));
+    for (std::uint32_t record = 0; record < TableRecords; ++record) WriteRecord(table, TableOffset + record * 16u, outputDescriptor);
+    std::vector<std::uint32_t> contiguous;
+    AppendDispatch(contiguous, TableWriterCode, 1u, {tableLo, tableHi, besideDescriptor[0], besideDescriptor[1], besideDescriptor[2], besideDescriptor[3]});
+    AppendDispatch(contiguous, StoreCode, Lanes, {tableLo, tableHi});
+    const auto contiguousPending = HeldCommands(contiguous, table, output, beside);
+    RequireLanes(beside);
+    if (!Untouched(output)) throw std::runtime_error("store windows: a contiguous table consumer after a prior table write used the stale record");
+    if (!contiguousPending.table || !contiguousPending.beside) throw std::runtime_error("store windows: a contiguous table written by a prior command did not keep the wider reach pending");
+
+    std::memset(table.Bytes(0), 0, BlockBytes);
+    std::memset(output.Bytes(0), 0, OutputBytes);
+    std::memset(beside.Bytes(0), 0, OutputBytes);
+    WriteRecord(table, 0, RawDescriptor(table.At(TableOffset + 16u), 16u));
+    WriteRecord(table, 16u, RawDescriptor(table.At(TableOffset + 48u), 16u));
+    for (const std::uint32_t slot : {0u, 1u, 2u, 3u}) WriteRecord(table, TableOffset + slot * 16u, outputDescriptor);
+    std::vector<std::uint32_t> listed;
+    AppendDispatch(listed, TableWriterCode, 1u, {tableLo, tableHi, besideDescriptor[0], besideDescriptor[1], besideDescriptor[2], besideDescriptor[3]});
+    AppendDispatch(listed, TableWriterCode, 1u, {static_cast<std::uint32_t>(table.At(16u)), static_cast<std::uint32_t>(table.At(16u) >> 32u), besideDescriptor[0], besideDescriptor[1], besideDescriptor[2], besideDescriptor[3]});
+    AppendDispatch(listed, SelectedCode, Lanes, {tableLo, tableHi});
+    const auto listedPending = HeldCommands(listed, table, output, beside);
+    RequireLanes(beside);
+    if (!Untouched(output)) throw std::runtime_error("store windows: a listed-key table consumer after a prior table write used the stale record");
+    if (!listedPending.table || !listedPending.beside) throw std::runtime_error("store windows: a listed-key table written by a prior command did not keep the wider reach pending");
+
+    std::memset(output.Bytes(0), 0, OutputBytes);
+    std::memset(beside.Bytes(0), 0, OutputBytes);
+    const auto settled = HeldDispatch(SelectedCode, {tableLo, tableHi}, table, output, beside);
+    RequireLanes(beside);
+    if (!Untouched(output)) throw std::runtime_error("store windows: the settled listed-key table consumer wrote through an unlisted record");
+    if (!settled.beside) throw std::runtime_error("store windows: the settled listed-key table consumer left its updated V#'s range unpending");
+    if (whole && !settled.output) throw std::runtime_error("store windows: with APS5_NO_STORE_WINDOWS the settled listed-key table consumer did not note the whole writable reach");
+    if (!whole && (settled.output || settled.table)) throw std::runtime_error("store windows: once the prior table write completed, the listed-key table consumer still noted unreachable memory");
 }
 
 void ResetHolder(const GuestBlock& table, const GuestBlock& output, const GuestBlock& beside, std::uint32_t bytes) {
@@ -479,6 +534,7 @@ int main(int argc, char** argv) {
         }
         Register(StoreHeader, StoreCode);
         Register(SelectedHeader, SelectedCode);
+        Register(TableWriterHeader, TableWriterCode);
         Register(HolderHeader, HolderCode);
         Register(AddendHeader, AddendCode);
         Register(ScaleHeader, ScaleCode);
@@ -497,6 +553,7 @@ int main(int argc, char** argv) {
         Register(UnboundedOffsetHeader, UnboundedOffsetCode);
         GuestBlock table, output, beside;
         PointerTable(table, output, beside, whole);
+        PriorTableWrite(table, output, beside, whole);
         const auto besideRaw = RawDescriptor(beside.At(0), OutputBytes);
         const std::array<std::uint32_t, 4> besideStructured{besideRaw[0], besideRaw[1] | (4u << 16u), Lanes, besideRaw[3]};
         const std::array<std::uint32_t, 4> besideFormatHigh{besideRaw[0], besideRaw[1], OutputBytes, 0x31010000u};
