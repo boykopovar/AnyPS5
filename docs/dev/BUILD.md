@@ -611,7 +611,9 @@ On Linux x86-64, omit `CMAKE_OSX_ARCHITECTURES`; the full `BUILD_TESTING` build 
   lists log outputs absent from the database. The sum counts each matched output once and measures cumulative
   compile work. Compiles can overlap and a log can span multiple invocations. Relative log paths use the common
   directory of the compile commands. Use `--ninja-build-dir <original-build-directory>` when that differs from the
-  original Ninja working directory.
+  original Ninja working directory. For copied artifacts, pass the original path recorded on the build host,
+  even if it does not exist locally. Supplying the local download directory can prevent matching relative log paths
+  to compilation outputs.
 
 ## Test selection tools
 
