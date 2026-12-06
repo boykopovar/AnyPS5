@@ -3975,14 +3975,74 @@ std::uint64_t newestCopyDestination() {
     return copyDestinationSerial();
 }
 
+// Copy ranges pushed out of the newest 256. A descriptor proof must not read an evicted copy as no
+// copy, so they are kept here; past 64 the two closest are merged into one range covering both.
+std::vector<CopyDestination>& evictedCopyDestinations() {
+    static auto* ranges = new std::vector<CopyDestination>();
+    return *ranges;
+}
+
+void keepEvictedCopy(const CopyDestination& evicted) {
+    auto& ranges = evictedCopyDestinations();
+    ranges.insert(std::ranges::upper_bound(ranges, evicted.first, {}, &CopyDestination::first), evicted);
+    if (ranges.size() <= 64u) return;
+    std::size_t closest = 0u;
+    auto gap = std::numeric_limits<std::uint64_t>::max();
+    for (std::size_t index = 0u; index + 1u < ranges.size(); ++index) {
+        const auto next = ranges[index + 1u].first;
+        const auto between = next > ranges[index].second ? next - ranges[index].second : 0u;
+        if (between < gap) {
+            gap = between;
+            closest = index;
+        }
+    }
+    auto& kept = ranges[closest];
+    const auto& merged = ranges[closest + 1u];
+    kept.second = std::max(kept.second, merged.second);
+    kept.serial = std::max(kept.serial, merged.serial);
+    ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(closest + 1u));
+}
+
 bool copiedOver(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(copyDestinationsMutex());
     return std::any_of(copyDestinations().begin(), copyDestinations().end(), [&](const auto& range) { return address < range.second && range.first < address + bytes; });
 }
 
-void forgetCopiesInside(std::uint64_t address, std::size_t bytes, std::uint64_t notAfter = std::numeric_limits<std::uint64_t>::max()) {
+bool copiedOverOrEvicted(std::uint64_t address, std::size_t bytes) {
+    const auto overlaps = [&](const auto& range) { return address < range.second && range.first < address + bytes; };
     std::lock_guard lock(copyDestinationsMutex());
-    std::erase_if(copyDestinations(), [&](const auto& range) { return range.serial <= notAfter && address <= range.first && range.second <= address + bytes; });
+    return std::ranges::any_of(copyDestinations(), overlaps) || std::ranges::any_of(evictedCopyDestinations(), overlaps);
+}
+
+void forgetCopiesInside(std::uint64_t address, std::size_t bytes, std::uint64_t notAfter = std::numeric_limits<std::uint64_t>::max()) {
+    const auto inside = [&](const auto& range) { return range.serial <= notAfter && address <= range.first && range.second <= address + bytes; };
+    std::lock_guard lock(copyDestinationsMutex());
+    std::erase_if(copyDestinations(), inside);
+    std::erase_if(evictedCopyDestinations(), inside);
+}
+
+struct PendingFillSpan {
+    std::uint64_t id = 0u;
+    std::uint64_t first = 0u;
+    std::uint64_t second = 0u;
+};
+
+std::vector<PendingFillSpan>& pendingFillSpans() {
+    static auto* spans = new std::vector<PendingFillSpan>();
+    return *spans;
+}
+
+std::uint64_t notePendingFillSpan(std::uint64_t address, std::size_t bytes) {
+    static std::uint64_t serial = 0u;
+    std::lock_guard lock(copyDestinationsMutex());
+    pendingFillSpans().push_back({++serial, address, address + bytes});
+    return serial;
+}
+
+void forgetPendingFillSpan(std::uint64_t id) {
+    if (id == 0u) return;
+    std::lock_guard lock(copyDestinationsMutex());
+    std::erase_if(pendingFillSpans(), [&](const PendingFillSpan& span) { return span.id == id; });
 }
 
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
@@ -5170,7 +5230,17 @@ void NoteCopyDestination(std::uint64_t address, std::size_t bytes) {
     auto& ranges = copyDestinations();
     std::erase_if(ranges, [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
     ranges.push_back({address, address + bytes, ++copyDestinationSerial()});
-    if (ranges.size() > 256u) ranges.erase(ranges.begin());
+    std::erase_if(evictedCopyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
+    if (ranges.size() > 256u) {
+        keepEvictedCopy(ranges.front());
+        ranges.erase(ranges.begin());
+    }
+}
+
+bool HtileFillPendingOver(std::uint64_t address, std::size_t bytes) {
+    if (bytes == 0u) return false;
+    std::lock_guard lock(copyDestinationsMutex());
+    return std::ranges::any_of(pendingFillSpans(), [&](const PendingFillSpan& span) { return address < span.second && span.first < address + bytes; });
 }
 
 namespace {
@@ -5178,6 +5248,7 @@ namespace {
 bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote* pending) {
     if (pending == nullptr) forgetCopiesInside(htileAddress, bytes);
     const auto copiesBefore = pending != nullptr ? newestCopyDestination() : 0u;
+    const auto spanId = pending != nullptr && bytes != 0u ? notePendingFillSpan(htileAddress, bytes) : 0u;
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(htileAddress, bytes);
     bool existing = false;
@@ -5225,6 +5296,7 @@ bool noteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::siz
         pending->copyAddress = htileAddress;
         pending->copyBytes = bytes;
         pending->copiesBefore = copiesBefore;
+        pending->spanId = spanId;
     }
     return completionCandidate;
 }
@@ -5247,10 +5319,12 @@ void CommitHtileFill(HtileFillNote& note) {
         if (const auto found = states.find(note.address); found != states.end() && found->second.serial == note.serial) found->second.pending = false;
     }
     if (note.copyBytes != 0u) forgetCopiesInside(note.copyAddress, note.copyBytes, note.copiesBefore);
+    forgetPendingFillSpan(note.spanId);
     note = {};
 }
 
 void DropHtileFill(HtileFillNote& note) noexcept {
+    forgetPendingFillSpan(note.spanId);
     if (note.serial == 0u) {
         note = {};
         return;
@@ -5291,21 +5365,25 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     if (!descriptorHtile && (registeredHtileFills.load(std::memory_order_acquire) == 0u || !covered())) return HtileSample::Unknown;
     if (resource.dimension == TextureDimension::kCube || resource.dimension == TextureDimension::k3D || resource.baseArray != 0u || resource.samples != 1u || ((resource.dimension == TextureDimension::k2DArray || resource.dimension == TextureDimension::k1DArray) && resource.depthOrLastArray > resource.baseArray)) return HtileSample::Unknown;
     if (resource.mipCount > 1u || resource.lastLevel > resource.baseLevel) return HtileSample::Unknown;
+    // Only a recorded fill shows that the words are HTILE. Without one, a descriptor's words that
+    // prove no clear may be DCC keys (a colour texture can have this swizzle and pipe-aligned DCC),
+    // so they go to the DCC key path as before.
+    const auto notProved = [&] { return descriptorHtile && (registeredHtileFills.load(std::memory_order_acquire) == 0u || !covered()) ? HtileSample::Unknown : HtileSample::Stored; };
     if (AnyShadowedOverlaps(resource.dccAddress, bytes)) {
-        if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
+        if (!GuestMemory::GpuMutex().HeldByThisThread()) return notProved();
         PublishShadow(resource.dccAddress, bytes, PublishScope::Whole, PublishReason::Keys);
     }
     if (GuestMemory::GpuMutex().HeldByThisThread()) {
         if (auto* recorder = Recorder::Active(); recorder != nullptr && recorder->PendingWriteOverlaps(resource.dccAddress, bytes)) recorder->SyncThrough(resource.dccAddress, bytes);
     }
-    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return HtileSample::Stored;
-    if (!GuestMemory::GpuMutex().HeldByThisThread()) return HtileSample::Stored;
-    if (descriptorHtile && (Recorder::SnapshotWriteOverlaps(resource.dccAddress, bytes) || copiedOver(resource.dccAddress, bytes))) return HtileSample::Stored;
+    if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return notProved();
+    if (!GuestMemory::GpuMutex().HeldByThisThread()) return notProved();
+    if (descriptorHtile && (HtileFillPendingOver(resource.dccAddress, bytes) || Recorder::SnapshotWriteOverlaps(resource.dccAddress, bytes) || copiedOverOrEvicted(resource.dccAddress, bytes))) return HtileSample::Stored;
     const std::span words(reinterpret_cast<const std::uint32_t*>(resource.dccAddress), bytes / sizeof(std::uint32_t));
     const auto proves = [&](float depth) { return std::ranges::any_of(std::array{true, false}, [&](bool depthOnly) { return std::ranges::all_of(words, [&](std::uint32_t word) { return htileProvesClear(word, depthOnly, depth); }); }); };
     const bool zero = proves(0.0f);
     const bool one = !zero && proves(1.0f);
-    if (!zero && !one) return HtileSample::Stored;
+    if (!zero && !one) return notProved();
     if (!descriptorHtile && !covered()) return HtileSample::Unknown;
     return zero ? HtileSample::ClearZero : HtileSample::ClearOne;
 }

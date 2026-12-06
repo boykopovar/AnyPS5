@@ -97,11 +97,13 @@ struct HtileFillNote {
     std::uint64_t copyAddress = 0u;
     std::size_t copyBytes = 0u;
     std::uint64_t copiesBefore = 0u;
+    std::uint64_t spanId = 0u;
 };
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes, HtileFillNote& pending);
 void CommitHtileFill(HtileFillNote& note);
 void DropHtileFill(HtileFillNote& note) noexcept;
 std::size_t RegisteredHtileFillCount();
+bool HtileFillPendingOver(std::uint64_t address, std::size_t bytes);
 class PendingHtileFill {
 public:
     PendingHtileFill() = default;
@@ -109,6 +111,7 @@ public:
     PendingHtileFill& operator=(const PendingHtileFill&) = delete;
     ~PendingHtileFill() { DropHtileFill(note); }
     void Commit() { CommitHtileFill(note); }
+    bool Noted() const { return note.spanId != 0u; }
     HtileFillNote note;
 };
 enum class HtileSample { Unknown, Stored, ClearZero, ClearOne };

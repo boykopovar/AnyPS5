@@ -739,6 +739,39 @@ void htileDescriptorProofTests() {
     NoteCopyDestination(address + bytes + 16u, 16u);
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "copies next to the metadata but outside it must not stop the proof");
     forgetCopies();
+
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        stored(descriptor, "a pipe-aligned Z descriptor under a fill whose dispatch is not recorded yet, with no copy");
+        fill.Commit();
+        Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill whose dispatch was recorded, with no copy, must give the descriptor its clear");
+    }
+    forget();
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address + bytes / 2u, bytes / 2u, 0u, fill.note);
+        stored(descriptor, "a pipe-aligned Z descriptor under a pending fill of half its metadata, with no copy");
+    }
+    forget();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a dropped pending fill must leave the descriptor's proof as it was");
+
+    for (const std::uint32_t format : {7u, 22u}) {
+        auto resource = descriptor;
+        resource.format = format;
+        const auto name = std::string(format == 7u ? "an R16 unorm" : "an R32 float") + " pipe-aligned Z descriptor without a fill";
+        Require(keysOf(resource, 0xc0c0c0c0u) == DccKeys::Clear1111, name + " over uniform DCC keys of a clear to 1111 must keep the DCC clear, not read the texels as stored");
+        Require(keysOf(resource, 0xffffffffu) == DccKeys::Uncompressed, name + " over uncompressed DCC keys must read the texels as stored");
+        NoteHtileDepthClear(address, bytes);
+        Require(keysOf(resource, 0xc0c0c0c0u) == DccKeys::Uncompressed, name + " over a recorded fill must read words that prove no HTILE clear as stored");
+        forget();
+    }
+
+    NoteCopyDestination(address + bytes / 2u, 16u);
+    for (std::uint64_t index = 0u; index < 400u; ++index) NoteCopyDestination(0xfff0000000000000ull + index * 0x100u, 16u);
+    stored(descriptor, "a pipe-aligned Z descriptor whose copied words were pushed out of the newest 256 copy ranges");
+    forgetCopies();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill containing an evicted copy must give the descriptor its clear again");
 }
 
 void packedFloatDccClearTests() {
