@@ -894,7 +894,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 67u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 67u, 68u, 69u, 70u, 71u, 72u, 73u, 75u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1358,7 +1358,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{67u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{75u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1404,7 +1404,33 @@ void VerifySplitState() {
     Require(serializer.Deserialize(EncodeBase64(bytes)).request.context.splitState.empty());
 }
 
+void VerifyBindlessTargetFlags() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    for (const bool heap : {false, true}) {
+        for (const bool fragmentSubgroups : {false, true}) {
+            ShaderRecompiler::RecompileRequest request{};
+            request.shader.stage = ShaderRecompiler::ShaderStage::Fragment;
+            request.context.convertedSamples = true;
+            request.target.meshInlineFunctions = true;
+            request.target.bindlessImages = heap;
+            request.target.bindlessFragmentSubgroups = fragmentSubgroups;
+            request.graphics.emplace();
+            request.graphics->emulateBarycentrics = fragmentSubgroups;
+            const auto encoded = serializer.Serialize(request);
+            const auto bytes = DecodeBase64(encoded);
+            Require(bytes[4] == ((heap || !fragmentSubgroups) ? 74u : 66u));
+            const auto replay = serializer.Deserialize(encoded);
+            Require(replay.request.context.convertedSamples && replay.request.target.meshInlineFunctions);
+            Require(replay.request.target.bindlessImages == heap);
+            Require(replay.request.target.bindlessFragmentSubgroups == fragmentSubgroups);
+            Require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics == fragmentSubgroups);
+            Require(serializer.Serialize(replay.request) == encoded);
+        }
+    }
+}
+
 int main() {
+    VerifyBindlessTargetFlags();
     VerifySplitState();
     VerifySampleContexts();
     VerifyReplayOptions();
