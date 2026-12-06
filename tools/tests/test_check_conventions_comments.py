@@ -1026,6 +1026,22 @@ class RepositoryChecksTests(unittest.TestCase):
         self.assertEqual(check.status[name], "A")
         self.assertEqual(check.findings, [("comment", name, 1, ""), ("extension", name, 2, "__attribute__")])
 
+    def test_extension_named_only_in_a_comment_is_not_reported(self):
+        debt = self.root / "docs/dev/TechnicalDebt.md"
+        debt.parent.mkdir(parents=True)
+        debt.write_text("# Debt\n", encoding="utf-8")
+        self.commit()
+        debt.write_text("# Debt\n\n- gap\n", encoding="utf-8")
+        source = self.root / "core/tests/Mentions.cpp"
+        source.parent.mkdir(parents=True)
+        source.write_text("int Packed; // was __attribute__((packed))\n/*\n#pragma pack(1)\n*/\n"
+                          "__declspec(noinline) int Real(); // note\nconst char* Text = \"__declspec\";\n", encoding="utf-8")
+        self.commit()
+        check = Check("HEAD~1", "HEAD")
+        check.code()
+        name = source.relative_to(self.root).as_posix()
+        self.assertEqual(check.findings, [("extension", name, 5, "__declspec")])
+
     def test_moving_a_document_to_a_forbidden_path_is_rejected(self):
         (self.root / "README.md").rename(self.root / "investigation.md")
         self.commit()
