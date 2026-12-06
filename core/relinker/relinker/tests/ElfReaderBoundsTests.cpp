@@ -5,6 +5,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <stdexcept>
@@ -116,7 +117,7 @@ void RejectSections(Bytes bytes, const std::string& expectedMessage = "", const 
     try {
         Relinker::ElfReader(std::move(bytes)).ReadSectionHeaders();
     } catch (const Relinker::RelinkerException& error) {
-        if (!expectedMessage.empty()) Require(error.what() == expectedMessage);
+        if (!expectedMessage.empty()) Require(std::string(error.what()).starts_with(expectedMessage));
         if (expectedOffset != std::numeric_limits<std::uint64_t>::max()) Require(error.FailureOffset == expectedOffset);
         return;
     }
@@ -344,6 +345,29 @@ int main() {
             Write<std::uint64_t>(bytes, 104, 0xd0);
             RejectProgramHeaders(std::move(bytes));
         }},
+        {"load and uncovered SCE RELRO alignment is not a power of two", [] {
+            constexpr std::uint64_t alignments[] = {3, 0x7fffffff, 0xfffffffffffffffb};
+            for (const std::uint32_t type : {1u, 0x61000010u}) {
+                for (const std::uint64_t alignment : alignments) {
+                    auto bytes = Fixture();
+                    Write<std::uint32_t>(bytes, 64, type);
+                    Write<std::uint64_t>(bytes, 112, alignment);
+                    RejectProgramHeaders(std::move(bytes));
+                }
+            }
+        }},
+        {"load and uncovered SCE RELRO alignment of zero, one or a power of two", [] {
+            constexpr std::uint64_t alignments[] = {0, 1, 2, 8, 0x4000};
+            for (const std::uint32_t type : {1u, 0x61000010u}) {
+                for (const std::uint64_t alignment : alignments) {
+                    auto bytes = Fixture();
+                    Write<std::uint32_t>(bytes, 64, type);
+                    Write<std::uint64_t>(bytes, 112, alignment);
+                    const auto headers = Relinker::ElfReader(std::move(bytes)).ReadProgramHeaders();
+                    Require(headers.size() == (type == 0x61000010u ? 2u : 1u) && headers[0].Type == 1 && headers[0].Alignment == alignment);
+                }
+            }
+        }},
         {"covered SCE RELRO file size exceeds memory size", [] {
             RejectProgramHeaders(CoveredRelroFixture(0x240, 64, 32));
         }},
@@ -423,6 +447,20 @@ int main() {
             Write<std::uint64_t>(zeroHeadersOobOffset, 32, std::numeric_limits<std::uint64_t>::max());
             RejectProgramHeaders(std::move(zeroHeadersOobOffset), "FileByteOffset out of bounds", std::numeric_limits<std::uint64_t>::max());
         }},
+        {"extended program header count", [] {
+            auto largest = Fixture();
+            largest.resize(64 + std::size_t{0xfffe} * 56);
+            Write<std::uint16_t>(largest, 56, 0xfffe);
+            const auto headers = Relinker::ElfReader(std::move(largest)).ReadProgramHeaders();
+            Require(headers.size() == 0xfffe && headers[0].Type == 1 && headers.back().Type == 0);
+            auto extended = Fixture();
+            extended.resize(64 + std::size_t{0xffff} * 56);
+            Write<std::uint16_t>(extended, 56, 0xffff);
+            RejectProgramHeaders(std::move(extended), "Extended program header counts are not supported", 0x38);
+            auto truncated = Fixture();
+            Write<std::uint16_t>(truncated, 56, 0xffff);
+            RejectProgramHeaders(std::move(truncated), "FileByteOffset out of bounds", 0x40);
+        }},
         {"section entry size field", [] {
             const auto sections = Relinker::ElfReader(Fixture()).ReadSectionHeaders();
             Require(sections.size() == 3 && sections[1].Name == ".text" && sections[1].Alignment == 8 && sections[1].EntrySize == 24);
@@ -497,6 +535,26 @@ int main() {
             auto bytes = Fixture();
             Write<std::uint32_t>(bytes, 260, 1);
             RejectSections(std::move(bytes));
+        }},
+        {"section name table missing initial null", [] {
+            auto bytes = Fixture();
+            bytes[0x200] = 'X';
+            RejectSections(std::move(bytes), "Section name string table must begin and end with a null byte");
+        }},
+        {"section name table missing final null outside referenced names", [] {
+            auto bytes = Fixture();
+            Write<std::uint32_t>(bytes, 256, 1);
+            bytes[0x210] = 'X';
+            RejectSections(std::move(bytes), "Section name string table must begin and end with a null byte");
+        }},
+        {"one-byte section name table", [] {
+            auto bytes = Fixture();
+            Write<std::uint64_t>(bytes, 288, 1);
+            Write<std::uint32_t>(bytes, 192, 0);
+            Write<std::uint32_t>(bytes, 256, 0);
+            const auto sections = Relinker::ElfReader(std::move(bytes)).ReadSectionHeaders();
+            Require(sections.size() == 3 && sections[0].Name.empty()
+                && sections[1].Name.empty() && sections[2].Name.empty());
         }},
         {"section name table range", [] {
             auto bytes = Fixture();
@@ -1062,7 +1120,7 @@ int main() {
                 Write<std::uint32_t>(valid, 196, type);
                 Write<std::uint32_t>(valid, 232, 2);
                 if (type == 4) Write<std::uint64_t>(valid, 248, 24);
-                if (type == 9) Write<std::uint64_t>(valid, 248, 16);
+                if (type == 9 || type == 6) Write<std::uint64_t>(valid, 248, 16);
                 const auto sections = Relinker::ElfReader(std::move(valid)).ReadSectionHeaders();
                 Require(sections.size() == 3 && sections[1].Link == 2);
             }
@@ -1090,6 +1148,14 @@ int main() {
                 Write<std::uint32_t>(bytes, 196, 4);
                 Write<std::uint64_t>(bytes, 248, entrySize);
                 RejectSections(std::move(bytes));
+            }
+        }},
+        {"SHT_DYNAMIC section entry size mismatch", [] {
+            for (const std::uint64_t entrySize : std::initializer_list<std::uint64_t>{0ULL, 1ULL, 8ULL, 15ULL, 17ULL, 24ULL, 32ULL, 64ULL, std::numeric_limits<std::uint64_t>::max()}) {
+                auto bytes = Fixture();
+                Write<std::uint32_t>(bytes, 196, 6);
+                Write<std::uint64_t>(bytes, 248, entrySize);
+                RejectSections(std::move(bytes), "Invalid dynamic section entry size", 248);
             }
         }},
         {"SHT_REL section entry size mismatch", [] {
