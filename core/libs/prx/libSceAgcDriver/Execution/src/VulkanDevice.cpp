@@ -2819,6 +2819,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
         limits.imageTableCapacity = Graphics::ImageTableCapacity(limits);
         limits.samplerTableCapacity = Graphics::SamplerTableCapacity(limits);
         auto missing = Graphics::BindlessUnsupported(support);
+        if (!missing && (state->subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) == 0) missing = "fragment subgroup operations";
         if (!missing) missing = Graphics::DescriptorHeap::Unfit(Graphics::DescriptorHeap::DeviceCapacities(limits));
         if (missing) {
             std::fprintf(stderr, "[bindless] APS5_BINDLESS_IMAGES=1 is ignored: the device lacks %s\n", missing->c_str());
@@ -5469,7 +5470,7 @@ const std::string& VulkanDevice::BindlessUnsupportedReason() const {
 }
 
 bool VulkanDevice::TextureServiceRunning() const {
-    return state->textureService != nullptr;
+    return state->textureService != nullptr && state->textureService->WorkerRunning();
 }
 
 const Graphics::TextureService* VulkanDevice::BindlessService() const {
@@ -5492,6 +5493,7 @@ void VulkanDevice::BindlessPresentWait() {
     std::uint64_t serial = 0;
     {
         std::lock_guard lock(GuestMemory::GpuMutex());
+        if (!state->textureService->WorkerRunning()) return;
         serial = state->textureService->PresentSerial(*state->recorder);
         if (serial != 0 && !state->recorder->HasTimeline()) state->recorder->Sync();
     }
@@ -5504,6 +5506,7 @@ void VulkanDevice::BindlessPresentWait() {
     {
         std::lock_guard lock(GuestMemory::GpuMutex());
         timing.Mark("gpu_mutex_wait");
+        if (!state->textureService->WorkerRunning()) return;
         if (serial != 0 && state->recorder->HasTimeline()) state->recorder->FinishUpTo(serial);
         timing.Mark("finish_up_to");
         state->textureService->AfterPresentWait(*state->recorder, waited);
@@ -7347,9 +7350,13 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const Graphics::PipelineSpecialization specialization(shader, context.atomicLockTable);
     const auto subgroupSize = computeSubgroupSize(shader);
     const auto stageFlags = computeStageFlags(shader);
-    if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !shader.bindlessHeap && !state->probingFloatControls && state->warm == CompileOnly::Warm::None && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
-        const auto path = computePipelineCapture(shader, layoutKey, {}, pushStages).WriteOptional(directory);
-        if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
+    if (const auto* directory = ComputePipelineDumpDirectory(); directory != nullptr && *directory != 0 && !state->probingFloatControls && state->warm == CompileOnly::Warm::None && ComputePipelineCapture::OptionalEnabled() && CaptureComputePipeline(shader.spirv.size())) {
+        if (shader.bindlessHeap) {
+            std::fprintf(stderr, "[compute-capture] skipped compute pipeline capture: bindless heap descriptor set 4 is not serialized\n");
+        } else {
+            const auto path = computePipelineCapture(shader, layoutKey, {}, pushStages).WriteOptional(directory);
+            if (!path.empty()) std::fprintf(stderr, "[compute-capture] %s\n", path.string().c_str());
+        }
     }
     if (profile && shader.spirv.size() > 100000) AgcDriver::ProfilePrint_nid_no_patch("[dispatch] creating a pipeline for %zu SPIR-V words (program 0x%llx)\n", shader.spirv.size(), static_cast<unsigned long long>(programAddress));
     if (Graphics::PipelineBuildStartLogging()) Graphics::LogComputePipelineBuildStart(shader);

@@ -1,6 +1,8 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -31,7 +33,8 @@ int main() {
             std::cout << "heap device replacement: skipped, " << reason << '\n';
             return VulkanTestSkipped;
         }
-        Require(firstService->WorkerRunning(), "the first device's texture service has no worker to stop");
+        const auto* firstService = first->BindlessService();
+        Require(firstService != nullptr && firstService->WorkerRunning(), "the first device's texture service has no worker to stop");
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             first->PrepareForReplacement();

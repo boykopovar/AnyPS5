@@ -944,7 +944,10 @@ private:
             return !ValidateSource(direct, badDword) && MakeDynamicColumn(handle, *heapHandle, sampler, words, first, address, offset, folded ? baseAddend : 0u, folded ? carry : 0u, plan);
         };
         if (address && immediateU32(offset, descriptorOffset)) {
-            return TryMakeIndirectColumn(handle, *heapHandle, sampler, words, descriptorOffset, first, plan) || runtimeAddress();
+            if (TryMakeIndirectColumn(handle, *heapHandle, sampler, words, descriptorOffset, first, plan)) return true;
+            plan.hopReads.clear();
+            plan.hopMemory.clear();
+            return runtimeAddress();
         }
         std::uint32_t fixedOffset = 0;
         const bool fixed = !address && !buffer && immediateU32(offset, fixedOffset);
@@ -961,7 +964,7 @@ private:
         DescriptorSource heapSource;
         std::uint32_t heapIndex = 0;
         if (MakeRuntimeSource(*heapHandle, address ? IrOpcode::GetAddressResource : IrOpcode::GetBufferResource, address ? 2u : 4u, heapIndex, heapSource)) {
-            if (fixed) return false;
+            if (fixed) return runtimeAddress();
         } else {
             if (address || buffer || heapHandle->Opcode() != IrOpcode::GetBufferResource || !std::ranges::all_of(heapHandle->Uses(), [&](const IrValue* use) { return std::ranges::find(plan.reads, use) != plan.reads.end(); })) return runtimeAddress();
             const auto sameHandle = [&](const IrValue* user) {

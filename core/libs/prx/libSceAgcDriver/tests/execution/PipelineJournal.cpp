@@ -179,8 +179,8 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block) {
 }
 
 void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::span<const std::uint32_t> pixelCode,
-          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool heap = false,
-          bool probeRecordingQueue = false, bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false) {
+          bool blended = false, bool recordInputs = false, std::uint32_t inputTag = 0, bool probeRecordingQueue = false,
+          bool retryStageInputs = false, bool expectDeferredInputs = false, bool probeChangedOutput = false, bool heap = false) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -685,7 +685,7 @@ int BindlessSwitchTests() {
         device->WaitIdle();
         ExpectConstantStore(compute, "heap on: the recorded dispatch");
         std::memset(target.data, 0, target.bytes);
-        Draw(*device, DecodeTarget(target), Program(std::array<float, 4>{1.0f, 0.0f, 0.0f, 1.0f}), false, false, 0, true);
+        Draw(*device, DecodeTarget(target), Program(std::array<float, 4>{1.0f, 0.0f, 0.0f, 1.0f}), false, false, 0, false, false, false, false, true);
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
         const auto recorded = Snapshot();
