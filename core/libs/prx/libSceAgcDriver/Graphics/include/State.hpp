@@ -93,6 +93,7 @@ struct ColorTarget {
     std::uint32_t partialWriteMask = 0;
     std::uint32_t mergeBlend = 0;
     bool staged = false;
+    bool blendProxy = false;
     std::uint16_t stagedMask = 0;
     VkFormat stagedFormat = VK_FORMAT_UNDEFINED;
 
@@ -109,7 +110,7 @@ struct ColorTarget {
             exportIndex == other.exportIndex && uintExport == other.uintExport && volume == other.volume && pipeBankXor == other.pipeBankXor &&
             samples == other.samples && coverageSamples == other.coverageSamples && dccControl == other.dccControl &&
             fmaskAddress == other.fmaskAddress && fmaskPipeBankXor == other.fmaskPipeBankXor && gcnFmaskBytes == other.gcnFmaskBytes &&
-            partialWriteMask == other.partialWriteMask && mergeBlend == other.mergeBlend && staged == other.staged && stagedMask == other.stagedMask && stagedFormat == other.stagedFormat;
+            partialWriteMask == other.partialWriteMask && mergeBlend == other.mergeBlend && staged == other.staged && stagedMask == other.stagedMask && stagedFormat == other.stagedFormat && blendProxy == other.blendProxy;
     }
 
     std::uint64_t MemoryAddress() const {
@@ -299,6 +300,7 @@ struct ReversedBlend {
 ReversedBlend TranslateReversedBlend(std::uint32_t blendControl, std::uint8_t componentMapping, VkFormat format, bool forceDestinationAlphaOne, const std::array<float, 4>& constants);
 std::size_t CmaskBytes(std::uint32_t width, std::uint32_t height);
 std::uint32_t ColorWriteMask(const Registers& context);
+VkFormat ColorTargetDccClearFormat(const ColorTarget& color);
 GuestTextureResource SurfaceForTarget(const ColorTarget& color);
 GuestTextureResource ArraySurfaceForTarget(const ColorTarget& color);
 
