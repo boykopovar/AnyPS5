@@ -181,7 +181,12 @@ public:
     void Add(const std::uint64_t address) {
         for (auto& segment : segments) {
             if (address < segment.Begin || address - segment.Begin >= segment.Size) continue;
-            if (segment.Bits.empty()) segment.Bits.resize(static_cast<std::size_t>((segment.Size + 63) / 64));
+            if (segment.Bits.empty()) {
+                const auto words = segment.Size / 64 + (segment.Size % 64 != 0 ? 1 : 0);
+                if (words > std::numeric_limits<std::size_t>::max())
+                    throw Domain::RelinkerException("Code analysis: executable segment bitmap size overflows", address);
+                segment.Bits.resize(static_cast<std::size_t>(words));
+            }
             const auto offset = address - segment.Begin;
             auto& word = segment.Bits[static_cast<std::size_t>(offset / 64)];
             const auto bit = std::uint64_t{1} << (offset % 64);
@@ -629,6 +634,8 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
         std::erase_if(roots, inTable);
     }
     if (roots.empty()) throw Domain::RelinkerException("Code analysis: no code entry points");
+    for (const auto& header : headers)
+        if (header.Type == 1 && (header.Flags & 1) != 0 && header.FileSize != 0) range(header.Offset, header.FileSize);
     InstructionStarts instructionStarts(headers);
     const Codegen::X64InstructionDecoder decoder;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> skipped;
