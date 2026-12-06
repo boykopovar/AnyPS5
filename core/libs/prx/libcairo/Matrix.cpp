@@ -86,9 +86,11 @@ void APS5_VABI cairo_matrix_rotate(CairoMatrix* matrix, double radians) {
 }
 
 int APS5_VABI cairo_matrix_invert(CairoMatrix* matrix) {
-    cairo_matrix_t result = Backend(ReadGuest(matrix, __func__));
+    const CairoMatrix original = ReadGuest(matrix, __func__);
+    cairo_matrix_t result = Backend(original);
     const cairo_status_t status = aps5_cairo_matrix_invert(&result);
-    WriteGuest(matrix, Guest(result), __func__);
+    if ((original.xy == 0. && original.yx == 0.) || status == CAIRO_STATUS_SUCCESS)
+        WriteGuest(matrix, Guest(result), __func__);
     return status;
 }
 

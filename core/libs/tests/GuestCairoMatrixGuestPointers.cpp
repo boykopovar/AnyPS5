@@ -109,6 +109,20 @@ void CheckMatrixOutputs() {
     Rejects([&] { cairo_matrix_rotate(readonly, 0.5); });
     Rejects([&] { cairo_matrix_invert(readonly); });
     Require(std::memcmp(readonly, &original, sizeof(original)) == 0);
+
+    const CairoMatrix singular{1, 2, 2, 4, 5, 7};
+    ReadOnlyPage singularPage;
+    CairoMatrix* readonlySingular = singularPage.Set(singular);
+    singularPage.Protect();
+    Require(cairo_matrix_invert(readonlySingular) == 5);
+    Require(std::memcmp(readonlySingular, &singular, sizeof(singular)) == 0);
+
+    const CairoMatrix diagonalSingular{0, 0, 0, 3, 5, 7};
+    ReadOnlyPage diagonalPage;
+    CairoMatrix* readonlyDiagonal = diagonalPage.Set(diagonalSingular);
+    diagonalPage.Protect();
+    Rejects([&] { cairo_matrix_invert(readonlyDiagonal); });
+    Require(std::memcmp(readonlyDiagonal, &diagonalSingular, sizeof(diagonalSingular)) == 0);
 }
 
 void CheckMatrixInputs() {
