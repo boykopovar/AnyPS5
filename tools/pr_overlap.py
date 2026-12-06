@@ -1214,7 +1214,7 @@ def main(argv=None):
         prs = open_prs(args.base)
         BASE_REF = base_commit(args.base)
         branch_sha = resolve_branch(args.branch) if args.branch else None
-        fetch_heads(BASE_REF, prs, check_existing=bool(args.names))
+        fetch_heads(BASE_REF, prs, check_existing=bool(args.names or args.branch))
         if args.names:
             found = pull_requests_with(args.names, prs, args.jobs)
             status = main_status(args.names, BASE_REF)
