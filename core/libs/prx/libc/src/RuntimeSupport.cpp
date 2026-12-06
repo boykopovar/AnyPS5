@@ -149,6 +149,10 @@ unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix() {
     return value;
 }
 
+unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix() {
+    return _ZSt14_Random_devicev_nid_postfix();
+}
+
 static constexpr int ThrdNomem = 1;
 static constexpr int ThrdTimedout = 2;
 static constexpr int ThrdBusy = 3;
