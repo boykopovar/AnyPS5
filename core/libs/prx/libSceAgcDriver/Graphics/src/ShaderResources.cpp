@@ -2777,7 +2777,12 @@ std::size_t ReusedTableBytes(const ReusedTable& table) {
         reserved(table.queries) + reserved(table.ranges) + reserved(table.imageSamplers) + reserved(table.samplers) +
         reserved(table.bound) + reserved(table.representatives) + reserved(table.cachedEntries) + reserved(table.order);
     if (depthFlags > 64u) bytes += 8u * ((depthFlags - 1u) / 64u + 1u);
-    for (const auto& element : table.elements) bytes += heapText(element.message);
+    const std::weak_ptr<Texture> noTexture;
+    constexpr auto textureAllocation = sizeof(Texture) + 2u * sizeof(std::weak_ptr<Texture>) + alignof(Texture);
+    for (const auto& element : table.elements) {
+        bytes += heapText(element.message);
+        if (element.texture.owner_before(noTexture) || noTexture.owner_before(element.texture)) bytes += textureAllocation;
+    }
     for (const auto& message : table.bound) bytes += heapText(message);
     return bytes;
 }
