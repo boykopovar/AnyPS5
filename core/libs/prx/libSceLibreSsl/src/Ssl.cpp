@@ -155,6 +155,17 @@ constexpr int ControlSetGroupsList = 92;
 constexpr int ControlSetEcdhAuto = 94;
 constexpr int ControlGetServerTmpKey = 109;
 constexpr int ControlSetDhAuto = 118;
+constexpr int ControlSetChain = 88;
+constexpr int ControlAddChainCert = 89;
+constexpr int ControlGetSharedGroup = 93;
+constexpr int ControlGetPeerSignatureNid = 108;
+constexpr int ControlGetChainCerts = 115;
+constexpr int ControlSetMinProtoVersion = 123;
+constexpr int ControlSetMaxProtoVersion = 124;
+constexpr int ControlGetTlsExtStatusType = 127;
+constexpr int ControlGetMinProtoVersion = 130;
+constexpr int ControlGetMaxProtoVersion = 131;
+constexpr int ControlGetSignatureNid = 132;
 constexpr int Dtls1Version = 0xFEFF;
 constexpr int StateConnectBefore = 0x5000;
 constexpr std::int64_t DtlsMinimumMtu = 228;
@@ -217,6 +228,17 @@ bool Ssl3ControlNotModelled(int command) {
     case ControlSetEcdhAuto:
     case ControlGetServerTmpKey:
     case ControlSetDhAuto:
+    case ControlSetChain:
+    case ControlAddChainCert:
+    case ControlGetSharedGroup:
+    case ControlGetPeerSignatureNid:
+    case ControlGetChainCerts:
+    case ControlSetMinProtoVersion:
+    case ControlSetMaxProtoVersion:
+    case ControlGetTlsExtStatusType:
+    case ControlGetMinProtoVersion:
+    case ControlGetMaxProtoVersion:
+    case ControlGetSignatureNid:
         return true;
     default:
         return false;

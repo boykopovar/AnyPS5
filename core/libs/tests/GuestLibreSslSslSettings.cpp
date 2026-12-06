@@ -466,7 +466,7 @@ static void TestControlSsl3Commands() {
     Require(Same(stateInternal, expected));
     Require(Control(connection, 10, 0) == 0);
     for (int command : {-1, 0, 14, 15, 72, 73, 74, 75, 200}) Require(Control(connection, command, 1, &argument) == 0);
-    for (int command : {2, 3, 4, 5, 6, 7, 65, 66, 67, 68, 69, 70, 71, 91, 92, 94, 109, 118})
+    for (int command : {2, 3, 4, 5, 6, 7, 65, 66, 67, 68, 69, 70, 71, 88, 89, 91, 92, 93, 94, 108, 109, 115, 118, 123, 124, 127, 130, 131, 132})
         RequireNotImplemented([&] { Control(connection, command, 0); });
     methodInternal.version = 0xFEFF;
     for (int command : {73, 74, 75}) RequireNotImplemented([&] { Control(connection, command, 0); });
