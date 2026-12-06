@@ -443,6 +443,13 @@ class FrameReplaySweepTests(unittest.TestCase):
         self.assertIn("1 / 1 | 0 / 1 | exit 3 (1) | complete", result.stdout)
         self.assertIn("1 / 1 | 0 / 0 | none recorded | incomplete", result.stdout)
 
+    def test_preserves_repeated_spaces_in_case_labels(self):
+        first, second = self.bundle("first"), self.bundle("second")
+        result = self.sweep(("Case A", first), ("Case  A", second))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| Case A |", result.stdout)
+        self.assertIn("| Case &nbsp;A |", result.stdout)
+
     def test_rejects_labels_that_only_differ_in_edge_spaces(self):
         first = self.bundle("first")
         second = self.bundle("second")

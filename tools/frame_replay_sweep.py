@@ -98,6 +98,7 @@ def _sweep_markdown(cases):
              "| --- | --- | --- | --- | --- | --- | --- | --- |"]
     for label, *cells in rows:
         escaped_label = re.sub(r"([*_~])", r"\\\1", _markdown_cell(label))
+        escaped_label = re.sub(r" {2,}", lambda spaces: " " + "&nbsp;" * (len(spaces[0]) - 1), escaped_label)
         lines.append("| " + " | ".join([escaped_label, *map(_markdown_cell, cells)]) + " |")
     lines.extend(["", "The individual reports retain the trial logs and observed host and GPU context."])
     return "\n".join(lines) + "\n"
