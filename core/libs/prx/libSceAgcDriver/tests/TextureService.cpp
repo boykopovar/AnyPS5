@@ -1690,6 +1690,22 @@ void lateBindingTests(const Device& device) {
     Require(fixture.resolver->commits.load() - writeCommits == 2u * perImage, "the title write re-resolved entries beyond its surface and the per-use ones");
     Require(fixture.memory->Armed(fixture.resolver->Surface(image), TextureService::PageBytes), "a re-proved entry did not arm its surface again");
 
+    const auto moved = 18u;
+    const auto beforeMove = service.Totals();
+    fixture.resolver->reused = {moved};
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(moved) + 64u, texels), "a title write to a surface whose re-prove views another image did not fire");
+    service.Serve(served, recorder);
+    const auto afterMove = service.Totals();
+    Require(afterMove.reproved - beforeMove.reproved == perImage, "a title write did not re-prove the entries over a surface whose re-prove views another image");
+    Require(afterMove.followEntries == beforeMove.followEntries && afterMove.snapshotEntries == beforeMove.snapshotEntries && afterMove.oldEntries == beforeMove.oldEntries, "entries replaced by a re-prove that views another image lost their late-binding class: follow " + std::to_string(afterMove.followEntries) + ", snapshot " + std::to_string(afterMove.snapshotEntries) + ", old " + std::to_string(afterMove.oldEntries));
+    service.Serve(served, recorder);
+    const auto afterMoveQuiet = service.Totals();
+    Require(afterMoveQuiet.oldChecked - afterMove.oldChecked == perImage, "entries replaced by a re-prove that views another image fell to the per-serve old path: " + std::to_string(afterMoveQuiet.oldChecked - afterMove.oldChecked) + " old-path checks in a quiet serve");
+    fixture.resolver->reused.clear();
+    Require(fixture.memory->TitleWrite(fixture.resolver->Surface(moved) + 64u, texels), "a title write to a surface re-armed by a replacing re-prove did not fire");
+    service.Serve(served, recorder);
+    Require(service.Totals().reproved - afterMoveQuiet.reproved == perImage, "entries replaced by a re-prove that views another image were not found again by a title write over their surface");
+
     const auto beforeFollow = service.Totals();
     TextureService::NoteDeviceWrite(fixture.resolver->Surface(40u), fixture.resolver->Surface(40u) + TextureService::PageBytes, fixture.resolver->Owner(40u));
     TextureService::NoteDeviceWrite(fixture.resolver->Surface(41u), fixture.resolver->Surface(41u) + TextureService::PageBytes, fixture.resolver->Owner(42u));

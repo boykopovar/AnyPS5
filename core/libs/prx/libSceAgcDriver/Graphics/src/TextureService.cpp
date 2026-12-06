@@ -868,9 +868,15 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         }
     }
     if (refusal.empty()) permanentRefusals.erase(key);
+    unindex(found->first, found->second);
+    countBinding(found->second, false);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
-    found->second = Entry{value, std::move(fresh), lastUsed};
+    bool swept = false;
+    const auto binding = classify(fresh, swept);
+    found->second = Entry{value, std::move(fresh), lastUsed, binding, swept, false};
+    index(found->first, found->second);
+    countBinding(found->second, true);
     ++surfaceEpoch;
     if (perUse) {
         if (perUseKeys.insert(key).second) ++perUseEpoch;
