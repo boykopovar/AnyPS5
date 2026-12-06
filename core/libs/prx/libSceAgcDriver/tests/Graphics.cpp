@@ -8617,16 +8617,16 @@ void descriptorCacheTests() {
         const auto reused = cache.Allocate(fittingLayout, fitting, true, 0u);
         Require(reused.pool == chained.pool && mock.variableDescriptorCount == 0u, "reusing an update-after-bind pool lost an empty variable image table");
         cache.Free(reused);
-        const auto rewritten = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
-        cache.Recycle(fittingLayout, rewritten);
+        auto rewritten = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
+        cache.Recycle(fittingLayout, std::move(rewritten));
         const std::array<VkDescriptorPoolSize, 2> grown{{{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 17}, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, 5}}};
         const auto larger = cache.AllocateRewritten(fittingLayout, grown, true, 5u);
         Require(larger.set != rewritten.set && mock.variableDescriptorCount == 5u, "a recycled descriptor set served a larger variable image table than it was allocated for");
-        const auto same = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
+        auto same = cache.AllocateRewritten(fittingLayout, fitting, true, 3u);
         Require(same.set == rewritten.set, "a recycled descriptor set was not reused for a variable image table of its own size");
         AgcDriver::Graphics::DescriptorCache::SetAllocation taken;
         Require(!cache.TakeRewritten(fittingLayout, 3u, taken) && taken.set == VK_NULL_HANDLE, "an empty recycle list served a set");
-        cache.Recycle(fittingLayout, same);
+        cache.Recycle(fittingLayout, std::move(same));
         Require(!cache.TakeRewritten(fittingLayout, 5u, taken) && taken.set == VK_NULL_HANDLE, "a recycled set served another variable image count");
         Require(!cache.TakeRewritten(fittingLayout, std::nullopt, taken) && taken.set == VK_NULL_HANDLE, "a recycled set served a layout without a variable image table");
         Require(cache.TakeRewritten(fittingLayout, 3u, taken) && taken.set == same.set && taken.pool == same.pool && taken.variableCount == std::optional<std::uint32_t>(3u), "a recycled set was not taken back whole");
@@ -8686,7 +8686,7 @@ void descriptorKeptLimitTest() {
         const VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4097};
         std::vector<DescriptorCache::SetAllocation> sets;
         for (std::size_t i = 0; i != 65537u; ++i) sets.push_back(cache.AllocateRewritten(layout, std::span(&size, 1), true));
-        for (const auto& allocation : sets) cache.Recycle(layout, allocation);
+        for (auto& allocation : sets) cache.Recycle(layout, std::move(allocation));
         Require(cache.Counters().recycledDedicatedSets == 65536u, "the environment setting exceeded the kept descriptor limit");
     }
     Require(mock.live == 0, "the retained descriptor limit test leaked a pool or layout");
@@ -8724,16 +8724,22 @@ void descriptorRecycleTests() {
         Require(bounded.dedicatedPools == 40 && bounded.liveDedicatedPools == 8 && bounded.recycledDedicatedSets == 8 && bounded.recycledSets == 8 && bounded.recycledKeys == 8, "retired draw sets of new big table sizes kept more dedicated pools than the bound");
         Require(bounded.liveKept == 0 && static_cast<std::int64_t>(mock.live) == before + 8, "retired draw sets of new big table sizes left more than the bound of pools alive or took the kept sets");
         const auto repeated = sizedTable(77);
-        const auto first = cache.AllocateRewritten(large, repeated, true, 77u);
-        cache.Recycle(large, first);
-        const auto again = cache.AllocateRewritten(large, repeated, true, 77u);
+        auto first = cache.AllocateRewritten(large, repeated, true, 77u);
+        cache.Recycle(large, std::move(first));
+        auto again = cache.AllocateRewritten(large, repeated, true, 77u);
         const auto reused = cache.Counters();
         Require(again.set == first.set && again.pool == first.pool && reused.dedicatedPools == 41 && reused.liveDedicatedPools == 8 && reused.recycledDedicatedSets == 7, "a big table of a retired set's size did not take that set and pool");
         const auto other = sizedTable(78);
-        const auto different = cache.AllocateRewritten(large, other, true, 78u);
+        auto different = cache.AllocateRewritten(large, other, true, 78u);
         Require(different.pool != again.pool && cache.Counters().dedicatedPools == 42, "a big table of another size took a retired set of a different size");
-        cache.Recycle(large, different);
-        cache.Recycle(large, again);
+        cache.Recycle(large, std::move(different));
+        const auto sizeStorage = again.sizes.data();
+        cache.Recycle(large, std::move(again));
+        for (std::uint32_t cycle = 0; cycle != 16u; ++cycle) {
+            auto warm = cache.AllocateRewritten(large, repeated, true, 77u);
+            Require(warm.sizes.data() == sizeStorage, "dedicated descriptor recycling copied warmed size bookkeeping");
+            cache.Recycle(large, std::move(warm));
+        }
         const auto chainLayout = [&](std::uint32_t binding) {
             const VkDescriptorSetLayoutBinding item{binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
             const std::array<std::uint32_t, 4> key{binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT};

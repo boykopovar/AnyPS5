@@ -155,7 +155,7 @@ public:
     void Free(const SetAllocation& allocation, std::shared_ptr<const TableDescriptors> table = {}) noexcept;
     SetAllocation AllocateRewritten(VkDescriptorSetLayout layout, std::span<const VkDescriptorPoolSize> sizes, bool updateAfterBind = false, std::optional<std::uint32_t> variableCount = std::nullopt);
     bool TakeRewritten(VkDescriptorSetLayout layout, std::optional<std::uint32_t> variableCount, SetAllocation& taken);
-    void Recycle(VkDescriptorSetLayout layout, const SetAllocation& allocation) noexcept;
+    void Recycle(VkDescriptorSetLayout layout, SetAllocation&& allocation) noexcept;
     // APS5_PROFILE_DRAW counters: layouts served from the map / created, sets allocated, pools opened.
     struct Stats {
         std::uint64_t layoutHits = 0;
@@ -197,6 +197,7 @@ private:
     std::list<Recycled> recycleOrder;
     std::list<Recycled> spareRecycleEntries;
     std::map<RecycleKey, std::deque<std::list<Recycled>::iterator>> recycled;
+    decltype(recycled)::node_type spareRecycleBucket;
     std::list<Recycled> recycledDedicated;
     std::vector<SetAllocation> kept;
     Stats stats;
