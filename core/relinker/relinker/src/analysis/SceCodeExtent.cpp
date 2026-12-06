@@ -1,5 +1,6 @@
 #include <relinker/analysis/SceCodeExtent.hpp>
 #include <relinker/analysis/RelativeJumpTables.hpp>
+#include <relinker/analysis/UnusedNidFilter/IEntryPointCollector.hpp>
 #include <algorithm>
 #include <cstring>
 
@@ -77,28 +78,26 @@ std::vector<CodeRange> SceUnwindRanges(std::span<const std::uint8_t> segment, Vi
 std::vector<CodeRange> SceTrailingDataRanges(std::span<const std::uint8_t> image, const std::vector<ProgramHeader>& headers, const std::vector<UnusedNidFilter::StrictCodeRegion>& functions, VirtualAddress pltGot, ByteCount pltRelocationsSize) {
     std::vector<CodeRange> ranges;
     if (std::none_of(headers.begin(), headers.end(), [](const ProgramHeader& header) { return header.Type == 0x61000000; })) return ranges;
-    std::vector<VirtualAddress> roots;
-    const auto read = [&](const std::size_t offset) {
-        std::uint64_t value = 0;
-        if (offset <= image.size() && image.size() - offset >= sizeof(value)) std::memcpy(&value, image.data() + offset, sizeof(value));
-        return value;
-    };
-    roots.push_back(read(24));
-    for (const auto& header : headers) {
-        if (header.Type != 2 || header.Offset > image.size()) continue;
-        const auto size = std::min<ByteCount>(header.FileSize, image.size() - header.Offset);
-        for (ByteCount at = 0; at + 16 <= size; at += 16) {
-            const auto tag = read(header.Offset + at);
-            if (tag == 0) break;
-            if (tag == 12 || tag == 13) roots.push_back(read(header.Offset + at + 8));
-        }
+    const std::vector<std::uint8_t> elf(image.begin(), image.end());
+    std::unique_ptr<UnusedNidFilter::IRelativeRelocationIndex> relocations;
+    try {
+        relocations = UnusedNidFilter::BuildRelativeRelocationIndex(elf);
+    } catch (const RelinkerException&) {
+        return ranges;
     }
+    const auto collector = UnusedNidFilter::MakeEntryPointCollector();
     for (const auto& header : headers) {
         if (header.Type != 1 || (header.Flags & 1) == 0 || header.Offset > image.size() || header.FileSize > image.size() - header.Offset) continue;
         const auto code = image.subspan(header.Offset, header.FileSize);
         const auto end = FindSceCodeEnd(code, header.MappedAddress, functions, pltGot, pltRelocationsSize);
         if (!end || *end >= header.MappedAddress + header.FileSize) continue;
-        if (std::any_of(roots.begin(), roots.end(), [&](const VirtualAddress root) { return root >= *end && root < header.MappedAddress + header.FileSize; })) continue;
+        std::vector<VirtualAddress> roots;
+        try {
+            roots = collector->Collect(elf, header.MappedAddress, static_cast<std::size_t>(header.FileSize), *relocations);
+        } catch (const RelinkerException&) {
+            continue;
+        }
+        if (std::any_of(roots.begin(), roots.end(), [&](const VirtualAddress root) { return root >= *end; })) continue;
         ranges.push_back({*end, header.MappedAddress + header.FileSize});
     }
     return ranges;
