@@ -13,8 +13,6 @@
 #include <string>
 
 namespace LibcException {
-struct ClassTypeRecord { const void* const* vtable; const char* name; };
-
 struct FutureErrorVtable {
     std::ptrdiff_t offset;
     const TypeRecord* type;
