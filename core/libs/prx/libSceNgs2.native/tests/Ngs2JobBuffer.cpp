@@ -663,6 +663,46 @@ static void TestBufferedSamplerFilter() {
     ResetBuffers(firstBuffer);
 }
 
+static float PortVolume(std::uintptr_t voice) {
+    Ngs2VoicePortInfo info{};
+    Require(sceNgs2VoiceGetPortInfo(voice, 0, &info, sizeof(info)) == SCE_NGS2_OK);
+    return info.volume;
+}
+
+static int RunVolumePlayVolume(std::uintptr_t voice) {
+    std::array<Ngs2VoiceCommand, 3> commands{};
+    commands[0].id = 6;
+    commands[0].type = 1;
+    commands[0].value.f = 0.5f;
+    commands[1].id = 2;
+    commands[1].type = 4;
+    commands[1].value.u = SCE_NGS2_VOICE_EVENT_PLAY;
+    commands[2] = commands[0];
+    commands[2].value.f = 0.25f;
+    return sceNgs2VoiceRunCommands(voice, commands.data(), commands.size());
+}
+
+static void TestBufferedCommandsKeepEarlierOnes() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto immediate = Sampler(setup.system, false);
+    const auto buffered = Sampler(setup.system, false);
+    Require(RunVolumePlayVolume(immediate) == static_cast<int>(SCE_NGS2_ERROR_INVALID_VOICE_ACCESS));
+    Require(PortVolume(immediate) == 0.5f && Flags(immediate) == 0);
+    int result = SCE_NGS2_OK;
+    peer.action = [&](unsigned tick) {
+        if (tick == 0) result = RunVolumePlayVolume(buffered);
+    };
+    RenderGrain(setup.system);
+    Require(result == static_cast<int>(SCE_NGS2_ERROR_INVALID_VOICE_ACCESS));
+    Require(PortVolume(buffered) == 0.5f);
+    RenderGrain(setup.system);
+    Require(PortVolume(buffered) == 0.5f && Flags(buffered) == 0);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static void TestBufferedAppendAfterDrain() {
     const auto firstBuffer = usedBuffers;
     std::array<std::int16_t, 64> pcm{};
@@ -897,6 +937,8 @@ int main(int argc, char** argv) {
     TestBufferedSamplerFilter();
     TestBufferedAppendAfterDrain();
     TestEmptySetupPort();
+    TestBufferedCommandsKeepEarlierOnes();
+    ++cases;
     TestPendingPatchDestroyedDest();
     TestBlockQueueRace();
     cases += 7;
