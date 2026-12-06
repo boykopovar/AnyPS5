@@ -1,4 +1,5 @@
 #pragma once
+#include <cstdint>
 
 #include "prx/libSceLibcInternal/include/Statvfs.hpp"
 #include "prx/libSceLibcInternal/include/Spawn.hpp"
@@ -18,6 +19,10 @@ struct GuestOption {
     int hasArgument;
     int* flag;
     int value;
+};
+
+struct EtherAddress {
+    std::uint8_t octet[6];
 };
 
 struct GuestDirectoryEntry;
@@ -57,6 +62,7 @@ void APS5_VABI warnc_nid_postfix(int code, const char* format, ...);
 void APS5_VABI warn_nid_postfix(const char* format, ...);
 void APS5_VABI _warn_nid_postfix(const char* format, ...);
 void APS5_VABI warnx_nid_postfix(const char* format, ...);
+char* APS5_VABI getbsize_nid_postfix(int* headerlenp, std::int64_t* blocksizep);
 const char* APS5_VABI getprogname_nid_postfix();
 const char* APS5_VABI _getprogname_nid_postfix();
 void APS5_VABI setprogname_nid_postfix(const char* name);
@@ -88,6 +94,8 @@ std::uint32_t APS5_VABI __inet_lnaof_nid_postfix(std::uint32_t address);
 std::uint32_t APS5_VABI inet_makeaddr_nid_postfix(std::uint32_t net, std::uint32_t host);
 std::uint32_t APS5_VABI __inet_makeaddr_nid_postfix(std::uint32_t net, std::uint32_t host);
 std::uint32_t APS5_VABI inet_network_nid_postfix(const char* text);
+EtherAddress* APS5_VABI ether_aton_nid_postfix(const char* text);
+char* APS5_VABI ether_ntoa_nid_postfix(const EtherAddress* address);
 std::uint32_t APS5_VABI __inet_network_nid_postfix(const char* text);
 int APS5_VABI statvfs_nid_postfix(const char* path, LibcStatvfs* output);
 void APS5_VABI psignal_nid_postfix(unsigned int signal, const char* prefix);

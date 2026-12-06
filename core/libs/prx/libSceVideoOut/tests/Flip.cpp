@@ -677,6 +677,11 @@ void testControls() {
     check(sceVideoOutIsOutputSupported(handle, 0xd000000aull, nullptr, nullptr, 0) == VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE, "unknown output mode is supported");
     check(sceVideoOutConfigureOutput(handle, 0xd000000aull, nullptr, nullptr, 0) == VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE, "unknown output mode was configured");
     check(sceVideoOutConfigureOutput(handle, VIDEO_OUT_OUTPUT_MODE_DEFAULT, nullptr, nullptr, 0) == 0, "default output mode was rejected");
+#ifdef _WIN32
+    check(_putenv_s("APS5_FLIP_RATE", "") == 0, "APS5_FLIP_RATE was not cleared");
+#else
+    check(unsetenv("APS5_FLIP_RATE") == 0 || std::getenv("APS5_FLIP_RATE") == nullptr, "APS5_FLIP_RATE was not cleared");
+#endif
     for (int rate = 0; rate <= 2; ++rate) {
         check(sceVideoOutSetFlipRate(handle, rate) == 0 && cfg->flipRate == rate, "flip rate was not applied");
     }
@@ -897,6 +902,10 @@ void testPadStatus() {
     };
     flipAndPresent("without the panel");
     check(!AgcDriver::PadStatusOverlayLines().has_value(), "the panel is shown before anything asked for it");
+    AgcDriverPadStatusMouseMode_nid_postfix("F4", false);
+    check(AgcDriver::PadStatusOverlayLines() == std::vector<std::string>{"MOUSE AS STICK OFF", "TOGGLE: F4"}, "the mouse mode notice did not reach the overlay");
+    flipAndPresent("with a mouse mode notice");
+    AgcDriverPadStatusMouseMode_nid_postfix(nullptr, false);
     AgcDriverPadStatusShow_nid_postfix();
     check(AgcDriver::PadStatusOverlayLines().has_value(), "a request does not show the panel");
     flipAndPresent("with the panel");
