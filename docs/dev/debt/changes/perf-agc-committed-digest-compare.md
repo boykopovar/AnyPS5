@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Opt-in draw paths
+
+- [Digest epoch memo](../../../core/libs/prx/libSceAgcDriver/Execution/src/GuestMemory.cpp) (libSceAgcDriver) - `APS5_DIGEST_EPOCH_MEMO=1` reuses a sampled snapshot's page-digest match within one collect epoch. It assumes, as on hardware, that a CPU store later GPU work reads is ordered by a submission or a GPU wait, and sees a GPU write with no driver store only at the next ordering point. Host writes and driver stores are logged by guest range and widened to the aliases the Windows mappings list; a file view (one section handle per mapping), more than four ranges, any write off Windows, an unranged proof break and a log overflow (4096 records) end every match. A sampled surface whose aliases cannot be listed is never memoized. A write outside `GuestArena::HostWrite` and the scoped stores is not logged. `APS5_VERIFY_DIGEST_EPOCH_MEMO=1` compares on every hit and logs `[digest-memo] verify:`. Closes when: verify shows no disagreement on the titles that use it.
