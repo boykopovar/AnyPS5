@@ -29,6 +29,45 @@ void SetLanguage(const char* value) {
 #endif
 }
 
+void SetSubtitles(const char* value) {
+#ifdef _WIN32
+    Require(_putenv_s("ANYPS5_SUBTITLES", value != nullptr ? value : "") == 0);
+#else
+    Require((value != nullptr ? ::setenv("ANYPS5_SUBTITLES", value, 1) : ::unsetenv("ANYPS5_SUBTITLES")) == 0);
+#endif
+}
+
+void VerifySubtitlesPreset(int userId) {
+    const std::pair<const char*, std::uint32_t> choices[] = {{nullptr, 2}, {"", 2}, {"on", 2}, {"ON", 2}, {"off", 1}, {"Off", 1}};
+    for (const auto& [value, expected] : choices) {
+        SetSubtitles(value);
+        UserServiceGamePresets presets{};
+        presets.display_sub_titles = 0x5a;
+        presets.audio_language = 0x5a;
+        Require(sceUserServiceGetGamePresets(userId, &presets) == USER_SERVICE_OK);
+        Require(presets.display_sub_titles == expected);
+        Require(presets.difficulty == 0 && presets.priority == 0 && presets.audio_language == 0);
+    }
+    for (const char* malformed : {"1", "yes", "onn", " on"}) {
+        SetSubtitles(malformed);
+        UserServiceGamePresets presets{};
+        presets.display_sub_titles = 0x5a;
+        bool rejected = false;
+        try {
+            sceUserServiceGetGamePresets(userId, &presets);
+        } catch (const std::runtime_error& error) {
+            rejected = std::string(error.what()).find("ANYPS5_SUBTITLES") != std::string::npos;
+        }
+        Require(rejected && presets.display_sub_titles == 0x5a);
+    }
+    SetSubtitles("on");
+    UserServiceGamePresets untouched{};
+    untouched.display_sub_titles = 0x5a;
+    Require(sceUserServiceGetGamePresets(USER_SERVICE_INITIAL_USER_ID + USER_SERVICE_MAX_USERS, &untouched) == USER_SERVICE_ERROR_NOT_LOGGED_IN);
+    Require(untouched.display_sub_titles == 0x5a);
+    SetSubtitles(nullptr);
+}
+
 struct Setting {
     int (APS5_VABI *get)(int, std::int32_t*);
     std::int32_t value;
@@ -112,6 +151,7 @@ void VerifyLoggedInUser(int userId) {
 }
 
 int main() {
+    SetLanguage("1");
     std::uint64_t uninitialisedAccountId = 0xdeadbeefu;
     Require(sceUserServiceGetNpAccountId(USER_SERVICE_INITIAL_USER_ID, &uninitialisedAccountId) == USER_SERVICE_ERROR_NOT_INITIALIZED);
     Require(uninitialisedAccountId == 0xdeadbeefu);
@@ -345,7 +385,7 @@ int main() {
     Require(globalListError == sceUserServiceGetCurrentUserGroupIndex(&currentGroup));
     Require(static_cast<unsigned>(globalListError) >> 16 == 0x8002u);
 
-    SetLanguage(nullptr);
+    SetLanguage("1");
     using KeyboardSetting = decltype(&sceUserServiceGetKeyboardType);
     const std::pair<KeyboardSetting, std::int32_t> keyboardSettings[] = {
         {sceUserServiceGetKeyboardType, 20},
@@ -376,7 +416,7 @@ int main() {
     SetLanguage("30");
     std::int32_t fallback = 0x5A5A;
     Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &fallback) == USER_SERVICE_OK && fallback == 20);
-    for (const char* malformed : {"arabic", "-1", "31", "1x", ""}) {
+    for (const char* malformed : {"arabic", "-1", "31", "1x"}) {
         SetLanguage(malformed);
         std::int32_t untouched = 0x5A5A;
         bool rejected = false;
@@ -385,8 +425,7 @@ int main() {
         } catch (const std::runtime_error& error) {
             rejected = std::string(error.what()).find("ANYPS5_LANGUAGE") != std::string::npos;
         }
-        const bool configured = malformed[0] != '\0';
-        Require(rejected == configured && untouched == (configured ? 0x5A5A : 20));
+        Require(rejected && untouched == 0x5A5A);
         untouched = 0x5A5A;
         Require(sceUserServiceGetKeyboardType(123, &untouched) == USER_SERVICE_ERROR_NO_SUCH_USER && untouched == 0x5A5A);
         Require(sceUserServiceGetJapaneseInputType(USER_SERVICE_INITIAL_USER_ID, &untouched) == USER_SERVICE_OK && untouched == 0);
@@ -394,14 +433,22 @@ int main() {
 #if defined(__linux__)
     for (const char* name : {"LC_MESSAGES", "LANG", "LANGUAGE"}) Require(::unsetenv(name) == 0);
     Require(::setenv("LC_ALL", "de_DE.UTF-8", 1) == 0);
-    SetLanguage("auto");
-    std::int32_t german = 0x5A5A;
-    Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &german) == USER_SERVICE_OK && german == keyboardTypeByLanguage[4]);
-    Require(::setenv("LC_ALL", "ja_JP.UTF-8", 1) == 0);
-    german = 0x5A5A;
-    Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &german) == USER_SERVICE_OK && german == keyboardTypeByLanguage[4]);
 #endif
+    SetLanguage("auto");
+    std::int32_t host = 0x5A5A;
+    Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &host) == USER_SERVICE_OK && host != 0x5A5A);
+#if defined(__linux__)
+    Require(host == keyboardTypeByLanguage[4]);
+    Require(::setenv("LC_ALL", "ja_JP.UTF-8", 1) == 0);
+#endif
+    for (const char* unset : {"auto", "", static_cast<const char*>(nullptr)}) {
+        SetLanguage(unset);
+        std::int32_t value = 0x5A5A;
+        Require(sceUserServiceGetKeyboardType(USER_SERVICE_INITIAL_USER_ID, &value) == USER_SERVICE_OK && value == host);
+    }
     SetLanguage(nullptr);
+
+    VerifySubtitlesPreset(USER_SERVICE_INITIAL_USER_ID);
 
     const int absent_users[] = {0, USER_SERVICE_USER_ID_INVALID, 0xff, 0x12345678};
     using UnmeasuredSetting = int (APS5_VABI *)(std::int32_t, std::int32_t*);
