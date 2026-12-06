@@ -100,7 +100,7 @@ static_assert(sizeof(FragmentParameter) == 16, "FragmentParameter changed: updat
 static_assert(sizeof(CompiledShaderInfo) == 352, "CompiledShaderInfo changed: update the info encoder");
 static_assert(sizeof(ShaderInfo) == 232, "ShaderInfo changed: update the info encoder");
 static_assert(sizeof(BufferResource) == 32, "BufferResource changed: update the info encoder");
-static_assert(sizeof(ImageResource) == 244, "ImageResource changed: update the info encoder");
+static_assert(sizeof(ImageResource) == 248, "ImageResource changed: update the info encoder");
 static_assert(sizeof(SamplerResource) == 24, "SamplerResource changed: update the info encoder");
 static_assert(sizeof(SampledResourcePair) == 16, "SampledResourcePair changed: update the info encoder");
 static_assert(sizeof(StageInput) == 56, "StageInput changed: update the info encoder");
@@ -878,6 +878,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.volumeGather);
         out.Value(image.byElements);
         out.Value(image.byComponents);
+        out.Value(image.byTexelBytes);
         out.Value(image.packedFormat);
         out.Value(image.emulatedCompare);
         out.Value(image.table);
@@ -997,6 +998,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.volumeGather);
         in.Value(image.byElements);
         in.Value(image.byComponents);
+        in.Value(image.byTexelBytes);
         in.Value(image.packedFormat);
         in.Value(image.emulatedCompare);
         in.Value(image.table);
