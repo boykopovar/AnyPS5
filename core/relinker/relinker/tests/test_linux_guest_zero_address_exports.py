@@ -93,7 +93,7 @@ def unreferenced(image):
     return image
 
 
-def unscoped_executable(name, info, needed):
+def unscoped_executable(name, info, needed, referenced=True):
     image = main_fixture()
     struct.pack_into("<I", image, 64 + 4, 7)
     strings, offsets = string_table([name, needed + ".prx"])
@@ -101,7 +101,7 @@ def unscoped_executable(name, info, needed):
     struct.pack_into("<IBBHQQ", image, SYMBOLS + 24, offsets[0], info, 0, 0, 0, 0)
     struct.pack_into("<QQq", image, RELOCATIONS, GOT, (1 << 32) | 6, 0)
     tags = [(1, offsets[1]), (5, STRINGS), (10, len(strings)), (6, SYMBOLS), (11, 24),
-            (7, RELOCATIONS), (8, 24), (9, 24), (0, 0)]
+            (7, RELOCATIONS), (8, 24 if referenced else 0), (9, 24), (0, 0)]
     for index, tag in enumerate(tags):
         struct.pack_into("<qQ", image, DYNAMIC + index * 16, *tag)
     struct.pack_into("<QQQQQ", image, 120 + 8, DYNAMIC, DYNAMIC, DYNAMIC, len(tags) * 16, len(tags) * 16)
@@ -139,6 +139,9 @@ def check_shared_zero_address_imports(relinker, work):
     assert "Guest import shared in " in result.stderr and "input.elf" in result.stderr, result.stderr
     assert "an export at address 0 in " in result.stderr and "that the Linux loader skips" in result.stderr and "zero.prx" in result.stderr, result.stderr
     assert not output.exists(), (result.stdout, result.stderr)
+    relink(relinker, work / "shared-needed-zero-unreferenced",
+           {"normal.prx": normal, "zero.prx": zero},
+           unscoped_executable("shared#A#B", 0x11, "zero", referenced=False))
 
 
 def main():
