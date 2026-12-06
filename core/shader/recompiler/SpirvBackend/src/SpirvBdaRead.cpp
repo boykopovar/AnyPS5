@@ -25,7 +25,10 @@ void EmitBdaOverflowCheck(SpirvEmitterState& state, std::uint32_t address, std::
 bool BdaCoherent(const SpirvEmitterState& state, const IrValue& inst) {
     const auto index = inst.Flags<MemoryFlags>().index;
     const auto& memory = state.program.Resources().memoryInfo;
-    return index < memory.size() && memory[index].coherent;
+    if (index >= memory.size()) return false;
+    if (memory[index].coherent) return true;
+    return !memory[index].planningOnly && state.program.Metadata().invalidatesCaches &&
+           (state.requirements.coherentAddresses || state.requirements.coherentBuffers);
 }
 
 std::uint32_t BdaAccessMask(bool coherent) {
