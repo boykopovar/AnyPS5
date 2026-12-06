@@ -1357,6 +1357,72 @@ void TestFileReplacementAutoStart() {
     Check(!file.stream.is_open(), "replaced file left open");
 }
 
+
+struct FaultingMovie {
+    std::vector<std::uint8_t> bytes{Movie.begin(), Movie.end()};
+    bool fail = false;
+    std::atomic<unsigned> failedReads{0};
+};
+
+std::int32_t APS5_VABI ReadFaultingMovie(void* object, std::uint8_t* buffer, std::uint64_t position, std::uint32_t length) {
+    auto& source = *static_cast<FaultingMovie*>(object);
+    if (source.fail) {
+        ++source.failedReads;
+        return -1;
+    }
+    if (position >= source.bytes.size()) return 0;
+    const auto count = std::min<std::uint64_t>({length, source.bytes.size() - position, 4096});
+    std::memcpy(buffer, source.bytes.data() + position, count);
+    return static_cast<std::int32_t>(count);
+}
+
+std::int32_t APS5_VABI OpenFaultingMovie(void*, const char*) { return 0; }
+std::int32_t APS5_VABI CloseFaultingMovie(void*) { return 0; }
+std::uint64_t APS5_VABI FaultingMovieSize(void* object) { return static_cast<FaultingMovie*>(object)->bytes.size(); }
+
+void TestReadErrorDoesNotLoop() {
+    FaultingMovie movie;
+    constexpr std::uint32_t gap = 128 * 1024;
+    constexpr std::size_t split = 3068;
+    constexpr std::size_t mediaBox = 2942;
+    const auto get = [&](std::size_t offset) {
+        std::uint32_t value = 0;
+        for (unsigned i = 0; i < 4; ++i) value = (value << 8) | movie.bytes.at(offset + i);
+        return value;
+    };
+    const auto put = [&](std::size_t offset, std::uint32_t value) {
+        for (unsigned i = 0; i < 4; ++i) movie.bytes.at(offset + i) = static_cast<std::uint8_t>(value >> (24 - 8 * i));
+    };
+    Check(get(mediaBox + 4) == 0x6d646174, "test movie has a different media box");
+    put(mediaBox, get(mediaBox) + gap);
+    for (const std::size_t table : {1035u, 1662u, 2611u}) {
+        Check(get(table + 4) == 0x7374636f, "test movie has a different offset table");
+        const auto count = get(table + 12);
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto entry = table + 16 + i * 4;
+            const auto chunk = get(entry);
+            if (chunk >= split) put(entry, chunk + gap);
+        }
+    }
+    movie.bytes.insert(movie.bytes.begin() + split, gap, 0);
+    Events events;
+    AvPlayerInitData init = InitData(&events);
+    init.file_replacement = {&movie, OpenFaultingMovie, CloseFaultingMovie, ReadFaultingMovie, FaultingMovieSize};
+    auto* player = sceAvPlayerInit(&init);
+    Check(player != nullptr, "read error test init failed");
+    Check(sceAvPlayerAddSource(player, "/app0/replaced.mp4") == 0 && sceAvPlayerStreamCount(player) == 3,
+          "read error test could not probe the replacement movie");
+    Check(sceAvPlayerEnableStream(player, VideoStream) == 0, "read error test could not enable video");
+    Check(sceAvPlayerSetLooping(player, true) == 0, "read error test could not enable looping");
+    movie.fail = true;
+    Check(sceAvPlayerStart(player) == 0, "read error test could not start");
+    const bool readFailed = WaitFor([&] { return movie.failedReads.load() != 0; }, 1000);
+    const bool becameInactive = readFailed && WaitFor([&] { return !sceAvPlayerIsActive(player); }, 1000);
+    Check(sceAvPlayerClose(player) == 0, "read error test could not close");
+    Check(readFailed, "demux never reached the failing read callback");
+    Check(becameInactive, "a replacement read error kept playback looping");
+}
+
 void CheckHandedOutFramesStayIntact(int buffers, std::size_t retained) {
     AvPlayerInitData init = InitData(nullptr);
     init.num_output_video_framebuffers = buffers;
@@ -2804,6 +2870,7 @@ int main(int argc, char** argv) {
         TestWithoutAllocators();
         TestOptionalVideoBuffersRespectMemoryLimit();
         TestFileReplacementAutoStart();
+        TestReadErrorDoesNotLoop();
         TestHandedOutFramesStayIntact();
         TestPs5ExtendedInitLayout();
         TestAutoStartKeepsStartedPlayback();
