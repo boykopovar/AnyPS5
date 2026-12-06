@@ -241,6 +241,7 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         Require(context.bufferDeviceAddress, "buffer device address is not enabled");
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         guestMemory.AcquireRegistered();
+        if (!bdaReadOnly) guestMemory.AllowAddressStores();
         const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
         if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
@@ -250,6 +251,7 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
     if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment));
     if (allocation.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
+        if (allocation.oversized && context.nullDescriptors) return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
         const auto placeholder = allocation.oversized ? context.oversizedBuffer : context.emptyBuffer;
         Require(placeholder != VK_NULL_HANDLE, "no placeholder buffer for a null V#");
         return {placeholder, 0, allocation.size};
