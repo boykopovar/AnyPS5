@@ -578,10 +578,11 @@ int RunSeeding(std::string_view mode, const std::filesystem::path& root, const C
             ready.arrive_and_wait();
             seeded.SaveNow();
             writer.join();
+            const auto saved = Read(own);
+            Check(saved.size() == before.size() && before[24 + 100] != 0 && saved[24 + 100] == before[24 + 100] && saved[24 + 63] == 0x42,
+                  "the explicit saves lost either the seeded data or the concurrent writer's entry");
+            Check(Text(marker) == older + "\n", "the explicit saves did not publish the seed marker");
         }
-        const auto saved = Read(own);
-        Check(saved.size() == before.size() && before[24 + 100] != 0 && saved[24 + 100] == before[24 + 100] && saved[24 + 63] == 0x42,
-              "saving same-sized payloads lost either the seeded data or the concurrent writer's entry");
         const auto reopened = PipelineCache(context, properties);
         Check(CacheSize(reopened.Handle()) == 4096 && Text(marker) == older + "\n", "the merged cache or its marker did not survive reopening");
         Check(Read(sibling) == before, "the concurrent writers modified the sibling");

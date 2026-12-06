@@ -47,7 +47,8 @@ if(BUILD_TESTING)
     set_tests_properties(agc_pipeline_cache_unloadable_data PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
     foreach(mode own-file seed-merge seed-once seed-newest seed-invalid seed-foreign seed-driver-uuid seed-truncated seed-optout seed-alloc seed-driver-alloc seed-unloaded seed-concurrent-writer)
         string(REPLACE "-" "_" name ${mode})
-        add_test(NAME agc_pipeline_cache_${name} COMMAND agc_pipeline_cache_allocation_tests ${mode})
+        add_test(NAME agc_pipeline_cache_${name} COMMAND ${CMAKE_COMMAND} -E env --unset=APS5_NO_PIPELINE_CACHE_SEED
+            $<TARGET_FILE:agc_pipeline_cache_allocation_tests> ${mode})
         set_tests_properties(agc_pipeline_cache_${name} PROPERTIES TIMEOUT 25 ENVIRONMENT "${pipeline_cache_test_environment}")
         if(WIN32)
             set_tests_properties(agc_pipeline_cache_${name} PROPERTIES ENVIRONMENT_MODIFICATION
