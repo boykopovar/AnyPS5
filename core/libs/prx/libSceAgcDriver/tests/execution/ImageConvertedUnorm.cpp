@@ -1001,7 +1001,7 @@ VKAPI_ATTR VkResult VKAPI_CALL ProbePackedStorageFormat(VkPhysicalDevice, const 
 VKAPI_ATTR VkResult VKAPI_CALL ProbePackedStorageCreate(VkDevice device, const VkImageCreateInfo* info, const VkAllocationCallbacks* allocator, VkImage* image) {
     auto& probe = packedStorageProbe;
     ++probe.creations;
-    Require(!probe.refuseCreation && info->format == VK_FORMAT_R16_UINT && info->usage == probe.usage && info->flags == PackedTestFlags,
+    Require(!probe.refuseCreation && info->format == (probe.acceptNative ? PackedTestFormat : VK_FORMAT_R16_UINT) && info->usage == probe.usage && info->flags == PackedTestFlags,
         "packed storage created an image with unsupported parameters");
     CheckPackedFormatList(info->pNext, probe.useList);
     const auto create = reinterpret_cast<PFN_vkCreateImage>(probe.deviceProc(device, "vkCreateImage"));
@@ -1050,7 +1050,7 @@ void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCa
     probe.refuseFallback = test == PackedStorageCase::Refuse;
     probe.acceptNative = test == PackedStorageCase::Portability;
     probe.uintOnly = test == PackedStorageCase::UintOnly;
-    probe.useList = context.imageFormatList && !probe.uintOnly;
+    probe.useList = context.imageFormatList && !probe.uintOnly && !probe.acceptNative;
     if (probe.refuseFallback || probe.acceptNative || probe.uintOnly) {
         context.physical = reinterpret_cast<VkPhysicalDevice>(&probe);
         context.formatProperties = ProbePackedStorageFeatures;
@@ -1065,6 +1065,7 @@ void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCa
     const bool colorAttachment = (formatProperties.optimalTilingFeatures & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT) != 0;
     probe.usage = VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT |
         (colorAttachment ? VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT : 0u);
+    if (probe.acceptNative) probe.usage &= ~VK_IMAGE_USAGE_STORAGE_BIT;
     context.imageFormatProperties2 = ProbePackedStorageFormat;
     context.deviceProc = ProbePackedStorageProc;
 
@@ -1076,9 +1077,22 @@ void CheckPackedStorageFallback(AgcDriver::VulkanDevice& device, PackedStorageCa
     }
     if (test == PackedStorageCase::Portability) {
         GuestBlock block;
-        CheckPackedStorageRejection(context, PackedClearDescriptor(block.Data(), format),
-            "packed storage image format " + std::to_string(PackedTestFormat) + " requires imageViewFormatReinterpretation");
-        Require(probe.nativeQueries == 1 && probe.fallbackQueries == 0, "the portability case did not take the supported native query");
+        std::fill_n(block.Data(), BlockBytes, std::uint8_t{0x5a});
+        const auto texture = StorageTexture::Create(context, *context.detiler, PackedClearDescriptor(block.Data(), format), 0);
+        Require(probe.nativeQueries == 1 && probe.fallbackQueries == 0 && probe.creations == 1 && texture->ImageFormat() == PackedTestFormat,
+            "the portability case did not create its native packed backing");
+        Require(texture->AttachmentView(PackedTestFormat, 0, 0, 1, 0) != VK_NULL_HANDLE, "the native packed attachment view was refused");
+        Require(texture->AllowsViewFormat(VK_FORMAT_R5G5B5A1_UNORM_PACK16), "matching packed components in a different order were refused");
+        const auto views = probe.views.size();
+        std::string reason;
+        try {
+            static_cast<void>(texture->StorageView(0, false, true));
+        } catch (const std::runtime_error& failure) {
+            reason = failure.what();
+        }
+        Require(probe.views.size() == views &&
+            reason == "storage image view format " + std::to_string(VK_FORMAT_R16_UINT) + " for backing format " + std::to_string(PackedTestFormat) + " not implemented",
+            "the packed image did not refuse the incompatible UINT view at creation");
         return;
     }
 

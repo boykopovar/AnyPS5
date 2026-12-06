@@ -86,6 +86,7 @@ struct FormatFilter {
     bool rejectCubeColorAttachment = false;
     bool requireR16UintStorageOnly = false;
     bool refuseTypedFormatList = false;
+    bool acceptRawWithTypedList = false;
     bool refuseRawBacking = false;
     std::uint32_t refusedTypedFormatLists = 0;
 };
@@ -116,8 +117,10 @@ VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormat2(VkPhysicalDevice, const VkPhy
         const std::span formats(list.pViewFormats, list.viewFormatCount);
         Require(std::ranges::find(formats, VK_FORMAT_R16_SFLOAT) != formats.end() && std::ranges::find(formats, VK_FORMAT_R16_UINT) != formats.end(),
             "raw depth typed query did not include both views");
-        ++formatFilter.refusedTypedFormatLists;
-        return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        if (!formatFilter.acceptRawWithTypedList || requested->format != VK_FORMAT_R16_UINT) {
+            ++formatFilter.refusedTypedFormatLists;
+            return VK_ERROR_FORMAT_NOT_SUPPORTED;
+        }
     }
     if (formatFilter.refuseRawBacking && requested->format == VK_FORMAT_R16_UINT) return VK_ERROR_FORMAT_NOT_SUPPORTED;
     return formatFilter.image2(formatFilter.real, requested, properties);
@@ -589,6 +592,7 @@ AgcDriver::Graphics::Context ForcedContext(AgcDriver::VulkanDevice& device, VkFo
     formatFilter.rejectCubeColorAttachment = false;
     formatFilter.requireR16UintStorageOnly = false;
     formatFilter.refuseTypedFormatList = false;
+    formatFilter.acceptRawWithTypedList = false;
     formatFilter.refuseRawBacking = false;
     formatFilter.refusedTypedFormatLists = 0;
     return context;
@@ -833,7 +837,8 @@ void Raw16DepthUsageQueryCase(AgcDriver::VulkanDevice& device, std::uint8_t* blo
         Require(sfloatStorage != nullptr && sfloatStorage->ImageFormat() == VK_FORMAT_R16_SFLOAT, "CreateRaw16Depth rejected R16_SFLOAT when R16_UINT supported storage-only view usage");
         Require(sfloatStorage->StorageView(0, false, false) != VK_NULL_HANDLE && sfloatStorage->StorageView(0, false, true) != VK_NULL_HANDLE, "storage-only R16_UINT view CreateRaw16Depth did not provide both views");
         const auto sintResource = AgcDriver::Graphics::DecodeTextureResource(TextureDescriptor(block + Raw16UsageViewOffset, Format16Sint, Type2D, TileLinear));
-        ExpectRefusal([&] { static_cast<void>(AgcDriver::Graphics::StorageTexture::CreateRaw16Depth(viewOnlyContext, *viewOnlyContext.detiler, sintResource, 0)); }, "raw depth storage backing is not usable for this image", "raw R16_UINT backing when R16_UINT only supports storage usage");
+        const auto expected = "raw depth typed format " + std::to_string(VK_FORMAT_R16_SINT) + " with usage ";
+        ExpectRefusal([&] { static_cast<void>(AgcDriver::Graphics::StorageTexture::CreateRaw16Depth(viewOnlyContext, *viewOnlyContext.detiler, sintResource, 0)); }, expected.c_str(), "raw R16_UINT backing when R16_UINT only supports storage usage");
         formatFilter.requireR16UintStorageOnly = false;
         device.WaitIdle();
     }
@@ -851,7 +856,7 @@ void RefusedTypedFormatListCase(AgcDriver::VulkanDevice& device, std::uint8_t* b
     formatFilter.refuseTypedFormatList = true;
     const auto descriptor = DecodeTextureResource(TextureDescriptor(block + Raw16UsageViewOffset, Format16Sfloat, Type2D, TileLinear));
     const auto storage = StorageTexture::CreateRaw16Depth(context, *context.detiler, descriptor, 0);
-    Require(formatFilter.refusedTypedFormatLists == 1, "raw depth did not query the exact typed view list");
+    Require(formatFilter.refusedTypedFormatLists != 0, "raw depth did not query the exact typed view list");
     Require(storage->ImageFormat() == VK_FORMAT_R16_UINT && storage->StorageView(0, false, true) != VK_NULL_HANDLE,
         "refusing the typed view list did not select the raw UINT backing and view");
     Require(storage->AllowsSampledFormat(Format16Uint) && storage->AllowsSampledFormat(Format16Sfloat),
@@ -861,19 +866,30 @@ void RefusedTypedFormatListCase(AgcDriver::VulkanDevice& device, std::uint8_t* b
     ExpectRefusal([&] { static_cast<void>(storage->StorageView(0, false, false)); }, "raw depth storage has no typed shader view", "a typed view after the format-list refusal");
     device.WaitIdle();
 
-    const auto refusing = ForcedContext(device, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, false, true);
+    const auto alias = ForcedContext(device, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, false, true);
     formatFilter.refuseTypedFormatList = true;
-    formatFilter.refuseRawBacking = true;
-    std::string reason;
-    try {
-        static_cast<void>(StorageTexture::CreateRaw16Depth(refusing, *refusing.detiler, descriptor, 0));
-    } catch (const std::runtime_error& failure) {
-        reason = failure.what();
+    formatFilter.acceptRawWithTypedList = true;
+    const auto retained = StorageTexture::CreateRaw16Depth(alias, *alias.detiler, descriptor, 0);
+    Require(formatFilter.refusedTypedFormatLists == 1 && retained->ImageFormat() == VK_FORMAT_R16_UINT &&
+        retained->StorageView(0, false, false) != VK_NULL_HANDLE && retained->StorageView(0, false, true) != VK_NULL_HANDLE,
+        "the UINT retry did not retain the accepted typed view");
+    device.WaitIdle();
+
+    for (const bool rejectInitial : {false, true}) {
+        const auto refusing = ForcedContext(device, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED, rejectInitial, true);
+        formatFilter.refuseTypedFormatList = true;
+        formatFilter.refuseRawBacking = true;
+        std::string reason;
+        try {
+            static_cast<void>(StorageTexture::CreateRaw16Depth(refusing, *refusing.detiler, descriptor, 0));
+        } catch (const std::runtime_error& failure) {
+            reason = failure.what();
+        }
+        Require((formatFilter.refusedTypedFormatLists == 0) == rejectInitial &&
+            reason.find("raw depth typed format " + std::to_string(VK_FORMAT_R16_SFLOAT) + " with usage ") != std::string::npos &&
+            reason.find("backing format " + std::to_string(VK_FORMAT_R16_UINT) + " with usage ") != std::string::npos &&
+            reason.ends_with("not implemented"), "refusing both depth backings did not report both formats and usages");
     }
-    Require(formatFilter.refusedTypedFormatLists == 1 &&
-        reason.find("raw depth typed format " + std::to_string(VK_FORMAT_R16_SFLOAT) + " with usage ") != std::string::npos &&
-        reason.find("backing format " + std::to_string(VK_FORMAT_R16_UINT) + " with usage ") != std::string::npos &&
-        reason.ends_with("not implemented"), "refusing both depth backings did not report both formats and usages");
 }
 
 void TwoViewsCase(AgcDriver::VulkanDevice& device, std::uint8_t* block) {
