@@ -661,6 +661,7 @@ void TestExtraMipAllocationRecovery() {
         mock.failExtraMipAllocation = false;
         Require(mock.imageAllocationFailures == 1u && mock.imageReclaims.size() == 1u, "extra-mip allocation recovery did not exercise its allocation failure");
         Require(texture->AllocationBytes() == 6u * imageBytes, "extra-mip allocation bytes do not include every physical image");
+        Require(texture->AllocationFootprint() == 6u * imageBytes, "extra-mip allocation footprint omits physical images");
     }
     const auto retained = pool->RetainedImages();
     std::size_t matched = 0;
