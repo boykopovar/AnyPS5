@@ -227,7 +227,7 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
         const auto value = Io::ReadU64(bytes, symOffset + offset + 8);
         const auto size = Io::ReadU64(bytes, symOffset + offset + 16);
         const GuestSymbol symbol{name, info, visibility, section, value, size, library, qualifiedName};
-        if (offset == 0 && (info != 0 || visibility != 0 || section != 0 || value != 0 || size != 0 || !name.empty())) fail("Invalid null symbol");
+        if (offset == 0 && (Io::ReadU32(bytes, symOffset) != 0 || info != 0 || visibility != 0 || section != 0 || value != 0 || size != 0 || !name.empty())) fail("Invalid null symbol");
         if (offset == 0) {
             image.Symbols.push_back({{}, 0, 0, 0, 0, 0});
             continue;
