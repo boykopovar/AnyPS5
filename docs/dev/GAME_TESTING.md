@@ -149,7 +149,8 @@ Keep AI-generated analysis separate from measured data, and say which is which.
 
 ## Comparing saved smoke runs
 
-Compare two smoke-run summaries without a build or extracted titles:
+Compare two saved smoke-run summaries without a build or extracted titles. For a performance-profile run, compare the
+original native artifacts described under [Clean window captures](#clean-window-captures).
 
 ```sh
 python tools/title_run.py compare baseline/summary.json candidate/summary.json
