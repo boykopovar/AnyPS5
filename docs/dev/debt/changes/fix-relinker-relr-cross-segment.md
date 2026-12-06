@@ -2,4 +2,4 @@
 
 ## change [Packed relative relocations]
 
-- [Packed relative relocations](../../../core/relinker/relinker/src/parsing/RelrRelocations.cpp) resolve the table and every 8-byte storage unit through the file-backed `PT_LOAD` segments covering each byte, as glibc's loader reads the mapped array, and the Linux patcher and the Windows load image map a relocation slot through the segments covering each of its bytes, so units spanning load segments convert. Overlapping RELR units and overlaps with RELA relocations are rejected; relocation composition is not implemented. No title with such a table is known.
+- [Packed relative relocations](../../../core/relinker/relinker/src/parsing/RelrRelocations.cpp) require the table to lie in file-backed `PT_LOAD` bytes; an 8-byte storage unit may span load segments, and a unit byte beyond its owning segment's `FileSize` reads as zero. A byte that two `PT_LOAD` memory ranges cover belongs to the one with the highest `MappedAddress`, as the loaders truncate the earlier segment. Overlapping RELR units and overlaps with RELA relocations are rejected; relocation composition is not implemented. No title with such a table is known.
