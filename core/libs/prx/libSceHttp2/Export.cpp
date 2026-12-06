@@ -694,3 +694,7 @@ extern "C" void Http2SetCheckHook_nid_no_patch(Http2::CheckHook hook) {
 extern "C" void Http2SetWriteHook_nid_no_patch(Http2::WriteHook hook) {
     Http2::WriteHookSlot().store(hook, std::memory_order_release);
 }
+
+extern "C" void Http2SetReadHook_nid_no_patch(Http2::ReadHook hook) {
+    Http2::ReadHookSlot().store(hook, std::memory_order_release);
+}
