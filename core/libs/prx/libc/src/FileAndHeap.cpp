@@ -1078,6 +1078,70 @@ FileStream* APS5_VABI _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(const 
     return nullptr;
 }
 
+void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix(
+    void* self, const char* filename, std::uint32_t mode) {
+    struct FileBuffer {
+        std::byte prefix[0x78];
+        FileStream* file;
+        std::byte bufferState[0x108];
+        std::uint32_t mode;
+    };
+    static_assert(offsetof(FileBuffer, file) == 0x78 && offsetof(FileBuffer, mode) == 0x188);
+
+    auto* const state = static_cast<FileBuffer*>(self);
+    FileStream* current = nullptr;
+    if (state == nullptr || !GuestCopyIn_nid_no_patch(&current, &state->file, sizeof(current)))
+        throw std::invalid_argument("libc++ filebuf: unreadable file field");
+    if (current != nullptr)
+        return nullptr;
+
+    constexpr std::uint32_t App = 0x01, Ate = 0x02, Binary = 0x04, In = 0x08, Out = 0x10,
+        Trunc = 0x20, Noreplace = 0x40;
+    constexpr std::pair<std::uint32_t, const char*> modes[]{
+        {App, "a"}, {App | Binary, "ab"}, {In, "r"}, {In | App, "a+"},
+        {In | Binary, "rb"}, {In | App | Binary, "a+b"},
+        {Out, "w"}, {Out | App, "a"}, {Out | Binary, "wb"}, {Out | App | Binary, "ab"},
+        {In | Out, "r+"}, {In | Out | App, "a+"},
+        {In | Out | Binary, "r+b"}, {In | Out | App | Binary, "a+b"},
+        {Out | Trunc, "w"}, {Out | Trunc | Binary, "wb"},
+        {In | Out | Trunc, "w+"}, {In | Out | Trunc | Binary, "w+b"},
+        {Out | Noreplace, "wx"}, {Out | Noreplace | Binary, "wbx"},
+        {Out | Trunc | Noreplace, "wx"}, {Out | Trunc | Noreplace | Binary, "wbx"},
+        {In | Out | Trunc | Noreplace, "w+x"}, {In | Out | Trunc | Noreplace | Binary, "w+bx"},
+    };
+    const char* openMode = nullptr;
+    for (const auto& [flags, name] : modes) {
+        if (flags == (mode & ~Ate)) {
+            openMode = name;
+            break;
+        }
+    }
+    if (openMode == nullptr)
+        return nullptr;
+
+    const GuestArena::HostWrite fileAccess(&state->file, sizeof(state->file));
+    const GuestArena::HostWrite modeAccess(&state->mode, sizeof(state->mode));
+    if (!fileAccess.Open() || !modeAccess.Open() ||
+        !GuestWritable_nid_no_patch(&state->file, sizeof(state->file)) ||
+        !GuestWritable_nid_no_patch(&state->mode, sizeof(state->mode)))
+        throw std::invalid_argument("libc++ filebuf: unwritable open state");
+
+    std::unique_ptr<FileStream, decltype(&fclose_nid_postfix)> file{
+        fopen_nid_postfix(filename, openMode), &fclose_nid_postfix,
+    };
+    if (!file)
+        return nullptr;
+
+    std::memcpy(&state->mode, &mode, sizeof(mode));
+    if ((mode & Ate) != 0 && fseek_nid_postfix(file.get(), 0, SEEK_END) != 0)
+        return nullptr;
+
+    auto* const opened = file.get();
+    std::memcpy(&state->file, &opened, sizeof(opened));
+    file.release();
+    return self;
+}
+
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream) {
     if (size == 0 || count == 0) return 0;
     if (count > std::numeric_limits<std::size_t>::max() / size) { errno = EINVAL; return 0; }

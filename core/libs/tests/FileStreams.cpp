@@ -827,6 +827,41 @@ static void ReplaceWithReadOnlyDescriptor(FileStream* stream, const char* path) 
 #endif
 }
 
+static void CheckLibcxxFilebufOpen(const std::string& base) {
+    struct FileBuffer {
+        std::byte prefix[0x78];
+        FileStream* file;
+        std::byte bufferState[0x108];
+        std::uint32_t mode;
+    };
+    static_assert(offsetof(FileBuffer, file) == 0x78 && offsetof(FileBuffer, mode) == 0x188);
+    const auto Open = _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix;
+    const std::string path = base + ".libcxx-filebuf-open";
+    auto* seed = fopen_nid_postfix(path.c_str(), "wb");
+    Require(seed != nullptr && fwrite_nid_postfix("abc", 1, 3, seed) == 3 && fclose_nid_postfix(seed) == 0);
+    FileBuffer buffer{};
+    buffer.mode = 0x1234;
+    Require(Open(&buffer, nullptr, 0) == nullptr && buffer.file == nullptr && buffer.mode == 0x1234);
+
+    Require(Open(&buffer, path.c_str(), 0x0e) == &buffer && buffer.file != nullptr && buffer.mode == 0x0e);
+    Require(ftell_nid_postfix(buffer.file) == 3);
+    auto* const original = buffer.file;
+    Require(Open(&buffer, nullptr, 0x10) == nullptr && buffer.file == original && buffer.mode == 0x0e);
+    Require(fclose_nid_postfix(buffer.file) == 0);
+    buffer.file = nullptr;
+
+    Require(Open(&buffer, path.c_str(), 0x54) == nullptr && buffer.file == nullptr && buffer.mode == 0x0e);
+    Require(Open(&buffer, path.c_str(), 0x01) == &buffer && buffer.file != nullptr && buffer.mode == 0x01);
+    Require(fputc_nid_postfix('d', buffer.file) == 'd' && fclose_nid_postfix(buffer.file) == 0);
+    buffer.file = nullptr;
+
+    Require(Open(&buffer, path.c_str(), 0x0c) == &buffer && buffer.file != nullptr && buffer.mode == 0x0c);
+    char text[4]{};
+    Require(fread_nid_postfix(text, 1, sizeof(text), buffer.file) == sizeof(text) && std::memcmp(text, "abcd", 4) == 0);
+    Require(fclose_nid_postfix(buffer.file) == 0);
+    Require(std::remove(path.c_str()) == 0);
+}
+
 static void CheckExclusiveCppOpen(const std::string& base) {
     constexpr int Out = 0x02, Binary = 0x80, Noreplace = 0x40;
     const std::string path = base + ".exclusive";
@@ -2568,6 +2603,10 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-fclose-race-child") == 0) return FcloseallFcloseRaceChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-read-in-progress-child") == 0) return FcloseallReadInProgressChild();
     if (argc == 3 && std::strcmp(argv[2], "--freopen-lock-child") == 0) return FreopenLockChild(argv[1]);
+    if (argc == 3 && std::strcmp(argv[2], "--libcxx-filebuf-open") == 0) {
+        CheckLibcxxFilebufOpen(argv[1]);
+        return 0;
+    }
     if (argc == 3 && std::strcmp(argv[2], "--owner-locked-close-child") == 0) return OwnerLockedCloseChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--closed-reopen-child") == 0) return ClosedStreamReopenChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--reopen-snapshot-child") == 0) return ReopenSnapshotChild(argv[1]);
