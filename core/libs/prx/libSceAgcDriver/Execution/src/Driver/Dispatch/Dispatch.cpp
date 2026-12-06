@@ -210,12 +210,12 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         } catch (const std::exception& error) {
             throw fail(error.what());
         }
-        ForEachSplitTableCallPart(which.size(), [&](std::size_t index) {
+        for (const auto part : which) {
             try {
-                localDevice->PrebuildComputePipeline(*parts[which[index]].result, address);
+                localDevice->PrebuildComputePipeline(*parts[part].result, address, false);
             } catch (const std::exception&) {
             }
-        });
+        }
     };
     std::vector<std::size_t> first;
     for (std::size_t part = 0; part < partCount; ++part) {
