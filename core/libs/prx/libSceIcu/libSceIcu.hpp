@@ -25,6 +25,7 @@
 #include "prx/libSceIcu/include/Availability.hpp"
 #include "prx/libSceIcu/include/CollatorAvailability.hpp"
 #include "prx/libSceIcu/include/DataSwap.hpp"
+#include "prx/libSceIcu/include/ResourceTracer.hpp"
 #include "prx/libSceIcu/include/InvariantChars.hpp"
 #include "prx/libSceIcu/include/InventoryExports.hpp"
 #include "Space.hpp"
@@ -55,6 +56,7 @@
 #include "Character.hpp"
 #include "Configuration.hpp"
 #include "DataInfo.hpp"
+#include "DataSwapper.hpp"
 
 #include "ConverterHelpers.hpp"
 #include "Utf16Search.hpp"
