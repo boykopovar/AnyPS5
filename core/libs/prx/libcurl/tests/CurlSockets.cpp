@@ -387,6 +387,39 @@ private:
     void* page = nullptr;
 };
 
+class HalfReadableSets {
+public:
+    HalfReadableSets() {
+#ifdef _WIN32
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, 4 * 4096, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base + 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+        Require(VirtualProtect(base + 3 * 4096, 4096, PAGE_NOACCESS, &previous) != 0);
+#else
+        void* const mapped = mmap(nullptr, 4 * 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base + 4096, 4096, PROT_NONE) == 0);
+        Require(mprotect(base + 3 * 4096, 4096, PROT_NONE) == 0);
+#endif
+    }
+    ~HalfReadableSets() {
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, 4 * 4096);
+#endif
+    }
+    HalfReadableSets(const HalfReadableSets&) = delete;
+    HalfReadableSets& operator=(const HalfReadableSets&) = delete;
+    guest_fd_set* Read() const { return reinterpret_cast<guest_fd_set*>(base + 4096 - 64); }
+    guest_fd_set* Write() const { return reinterpret_cast<guest_fd_set*>(base + 3 * 4096 - 64); }
+
+private:
+    unsigned char* base = nullptr;
+};
+
 static void FdsetFaultsWhereCurlDoes(CURLM* multi, const guest_fd_set& read, const guest_fd_set& write) {
     guest_fd_set readAgain{}, writeAgain{};
     Require(FdsetFaults(multi, &readAgain, &writeAgain, nullptr));
@@ -398,6 +431,22 @@ static void FdsetFaultsWhereCurlDoes(CURLM* multi, const guest_fd_set& read, con
     const ReadOnlyInt readOnly(7);
     Require(FdsetFaults(multi, &readAgain, &writeAgain, readOnly.Get()));
     Require(*readOnly.Get() == 7);
+    bool lowWords = true;
+    int expected = -1;
+    for (int descriptor = 0; descriptor < 1024; ++descriptor) {
+        if (!IsSet(read, descriptor) && !IsSet(write, descriptor)) continue;
+        expected = descriptor;
+        if (descriptor >= 512) lowWords = false;
+    }
+    if (lowWords) {
+        const HalfReadableSets sets;
+        std::memset(sets.Read(), 0, 64);
+        std::memset(sets.Write(), 0, 64);
+        int partial = 99;
+        Require(curl_multi_fdset_nid_postfix(multi, sets.Read(), sets.Write(), nullptr, &partial) == CURLM_OK);
+        Require(partial == expected);
+        Require(std::memcmp(sets.Read(), &read, 64) == 0 && std::memcmp(sets.Write(), &write, 64) == 0);
+    }
 }
 
 static void FdsetTransfer() {

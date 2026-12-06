@@ -392,11 +392,6 @@ CURLMcode Assign_nid_no_patch(CURLM* multi, Multi* context, int descriptor, void
 }
 
 CURLMcode Fdset_nid_no_patch(CURLM* multi, Multi* context, guest_fd_set* read, guest_fd_set* write, guest_fd_set*, int* maximum) {
-    GuestArena::HostWrite readAccess(read, read ? sizeof(*read) : 0);
-    GuestArena::HostWrite writeAccess(write, write ? sizeof(*write) : 0);
-    const auto wordWritable = [](const GuestArena::HostWrite& access, guest_fd_set* set, int descriptor) {
-        return set && access.Open() && GuestWritable_nid_no_patch(&set->fds_bits[descriptor / 64], sizeof(set->fds_bits[0]));
-    };
     try {
         fd_set readers, writers, exceptions;
         FD_ZERO(&readers);
@@ -406,17 +401,21 @@ CURLMcode Fdset_nid_no_patch(CURLM* multi, Multi* context, guest_fd_set* read, g
         const auto result = ::curl_multi_fdset(multi, &readers, &writers, &exceptions, &ignored);
         if (result != CURLM_OK) return result;
         int highest = -1;
-        const auto project = [&](const fd_set& native, guest_fd_set* target, const GuestArena::HostWrite& access) {
+        const auto project = [&](const fd_set& native, guest_fd_set* target) {
             return ForEach(native, [&](curl_socket_t descriptor) {
                 const auto record = View(context, descriptor);
                 if (!record) return false;
-                if (record->descriptor >= 0 && record->descriptor < 1024 && !wordWritable(access, target, record->descriptor))
-                    GuestFault_nid_no_patch("curl_multi_fdset");
-                if (Add(target, record->descriptor)) highest = std::max(highest, record->descriptor);
+                if (record->descriptor < 0 || record->descriptor >= 1024) return true;
+                if (!target) GuestFault_nid_no_patch("curl_multi_fdset");
+                auto* const word = &target->fds_bits[record->descriptor / 64];
+                const GuestArena::HostWrite access(word, sizeof(*word));
+                if (!access.Open() || !GuestWritable_nid_no_patch(word, sizeof(*word))) GuestFault_nid_no_patch("curl_multi_fdset");
+                Add(target, record->descriptor);
+                highest = std::max(highest, record->descriptor);
                 return true;
             });
         };
-        if (!project(readers, read, readAccess) || !project(writers, write, writeAccess)) return CURLM_OUT_OF_MEMORY;
+        if (!project(readers, read) || !project(writers, write)) return CURLM_OUT_OF_MEMORY;
         Refresh_nid_no_patch(multi, context);
         const auto maximumWritable = [maximum] {
             const GuestArena::HostWrite access(maximum, sizeof(*maximum));
