@@ -247,7 +247,6 @@ void noteFinisherHandOff(bool handed) {
 
 namespace {
 
-// A draw whose sample mask applies after the early tests builds its own module at commit; neither the worker nor the commit thread prebuilds libraries for it.
 bool BuildsEarlyTestsModule(const std::shared_ptr<VulkanDevice>& device, const Graphics::State& graphics, std::span<const Graphics::CompiledShader> stages) {
     return device != nullptr && graphics.pixelEarlyZ && Graphics::PartialSampleMask(graphics) && Graphics::DepthStencilTests(graphics) && Graphics::SampleMaskAfterEarlyTests(device->graphicsContext(), graphics, stages);
 }
