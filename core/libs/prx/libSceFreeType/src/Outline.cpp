@@ -124,6 +124,7 @@ void APS5_VABI FT_Outline_Reverse_nid_postfix(GuestOutline* outline) {
     std::vector<GuestVector> points = ReadGuestArray(guest.points, extent, __func__);
     std::vector<unsigned char> tags = ReadGuestArray(guest.tags, extent, __func__);
     first = 0;
+    std::size_t written = 0;
     for (const std::size_t last : contours) {
         if (first >= last) {
             first = last + 1;
@@ -136,8 +137,11 @@ void APS5_VABI FT_Outline_Reverse_nid_postfix(GuestOutline* outline) {
             std::swap(points[left], points[right]);
             std::swap(tags[left], tags[right]);
         }
+        if (begin < last) written = std::max(written, last + 1);
         first = last + 1;
     }
+    points.resize(written);
+    tags.resize(written);
     const std::int32_t flags = guest.flags ^ FT_OUTLINE_REVERSE_FILL;
     if (!IsGuestWritable(guest.points, points.size() * sizeof(GuestVector)) || !IsGuestWritable(guest.tags, tags.size()) ||
         !IsGuestWritable(FlagsOf(outline), sizeof(flags))) {

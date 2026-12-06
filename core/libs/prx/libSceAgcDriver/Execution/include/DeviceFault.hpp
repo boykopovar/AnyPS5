@@ -43,6 +43,10 @@ inline const char* DeviceFaultAddressKind(VkDeviceFaultAddressTypeEXT type) {
     }
 }
 
+inline bool DeviceFaultIsMemoryAddress(VkDeviceFaultAddressTypeEXT type) {
+    return type == VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT || type == VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT || type == VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT;
+}
+
 inline std::string DeviceFaultText(const char (&text)[VK_MAX_DESCRIPTION_SIZE]) {
     return std::string(text, strnlen(text, VK_MAX_DESCRIPTION_SIZE));
 }
@@ -298,6 +302,7 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
     for (const auto& address : addresses) {
         std::snprintf(line, sizeof(line), "[device-fault] %s at 0x%llx (precision 0x%llx)", DeviceFaultAddressKind(address.addressType), static_cast<unsigned long long>(address.reportedAddress), static_cast<unsigned long long>(address.addressPrecision));
         lines.emplace_back(line);
+        if (!DeviceFaultIsMemoryAddress(address.addressType)) continue;
         if (snapshots != nullptr) {
             const auto correlated = DeviceFaultBatchLines(address.addressType, address.reportedAddress, address.addressPrecision, submitSerial, *snapshots);
             lines.insert(lines.end(), correlated.begin(), correlated.end());
@@ -388,6 +393,7 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
         for (const auto& address : addresses) {
             std::snprintf(line, sizeof(line), "[device-fault] %s at 0x%llx (precision 0x%llx)", DeviceFaultAddressKind(address.addressType), static_cast<unsigned long long>(address.reportedAddress), static_cast<unsigned long long>(address.addressPrecision));
             lines.emplace_back(line);
+            if (!DeviceFaultIsMemoryAddress(address.addressType)) continue;
             if (snapshots != nullptr) {
                 const auto correlated = DeviceFaultBatchLines(address.addressType, address.reportedAddress, address.addressPrecision, effectiveSerial, *snapshots);
                 lines.insert(lines.end(), correlated.begin(), correlated.end());
@@ -621,6 +627,7 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
         for (const auto& address : addresses) {
             std::snprintf(line, sizeof(line), "[device-fault] %s at 0x%llx (precision 0x%llx)", DeviceFaultAddressKind(address.addressType), static_cast<unsigned long long>(address.reportedAddress), static_cast<unsigned long long>(address.addressPrecision));
             lines.emplace_back(line);
+            if (!DeviceFaultIsMemoryAddress(address.addressType)) continue;
             if (snapshots != nullptr) {
                 const auto correlated = DeviceFaultBatchLines(address.addressType, address.reportedAddress, address.addressPrecision, effectiveSerial, *snapshots);
                 lines.insert(lines.end(), correlated.begin(), correlated.end());

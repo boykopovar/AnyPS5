@@ -1348,6 +1348,8 @@ def attach_names(records, names):
 
 
 def windows_extended_path(path):
+    if os.fspath(path).startswith(("\\\\?\\", "\\\\.\\")):
+        return os.fspath(path)
     absolute = os.path.abspath(path).replace("/", "\\")
     if absolute.startswith("\\\\"):
         return "\\\\?\\UNC\\" + absolute[2:]
