@@ -478,6 +478,7 @@ public:
     // Completes batches that already finished; returns whether nothing is in flight.
     bool Reap();
     std::uint64_t Submissions() const { return submissions; }
+    std::uint64_t TimingPoolsCreated() const { return timingPoolsCreated; }
     // Batches submitted and not yet finished (what a full Sync() waits for); under GuestMemory::GpuMutex.
     std::size_t InFlightBatches() const { return inFlight.size(); }
     bool SubmittedWorkRunning() const;
@@ -723,6 +724,9 @@ public:
     static std::string TimingKeyLabel(std::uint64_t key);
     static bool GpuTimingEnabled();
     static bool BatchStampsEnabled();
+    static std::uint64_t ClassTimingPeriod();
+    static bool ClassTimingSampled();
+    static std::uint64_t TimedPresents();
     std::uint32_t BeginGpuTiming(std::uint64_t key);
     std::uint32_t BeginInPassGpuTiming(std::uint64_t key);
     // `bytes`: what the range moved (a fill's, a copy's), summed per key on the [gputime] line.
@@ -869,6 +873,7 @@ private:
         std::uint32_t queue = 0xffffffffu;
         std::chrono::steady_clock::time_point submittedAt{};
         VkQueryPool queries = VK_NULL_HANDLE;
+        std::vector<VkQueryPool> morePools;
         VkQueryPool samples = VK_NULL_HANDLE;
         std::shared_ptr<void> samplePool;
         std::vector<VkQueryPool> endedSamples;
@@ -884,6 +889,7 @@ private:
         std::vector<std::uint64_t> timedBytes;
         // The whole-batch timed range (BatchTimingKey) and its stamps once read (see Completed).
         std::uint32_t batchTiming = NoTiming;
+        bool classTimed = false;
         double gpuStartNs = 0;
         double gpuEndNs = 0;
         std::uint64_t readGeneration = 0;
@@ -992,6 +998,8 @@ private:
         bool behindCompletion = false;
     };
     void readGpuTiming(Batch& batch);
+    VkQueryPool timingPool();
+    static VkQueryPool timingQueries(const Batch& batch, std::size_t index);
     void beginSamples(Batch& batch);
     void readSamples(Batch& batch);
     bool gpuSampleCounter();
@@ -1040,7 +1048,7 @@ private:
     std::vector<std::unique_ptr<Buffer>> storePagePools;
     // BeginGpuTiming on the open batch without Commands() (RecordStore times its own run, which
     // Commands() would close).
-    std::uint32_t beginTiming(std::uint64_t key);
+    std::uint32_t beginTiming(std::uint64_t key, bool insidePass = false);
     // Vulkan entry points resolved once (constructor): the loader's vkGetDeviceProcAddr is a name
     // lookup per call, paid by every reap, store and submit otherwise. APS5_NO_PROC_TABLE=1 leaves
     // them null and resolves per call as before; vkWaitSemaphoresKHR stays a lazy lookup (timeline
@@ -1186,6 +1194,7 @@ private:
     VkDeviceSize drawUploadUsed = 0;
     std::vector<VkFence> spare;
     std::vector<VkQueryPool> sparePools;
+    std::uint64_t timingPoolsCreated = 0;
     mutable AgcDriver::Mutex completedMutex;
     std::array<Completed, CompletedRingSize> completed;
     std::uint64_t newestSubmitted = 0;
