@@ -163,6 +163,66 @@ std::uint64_t headerNumber(const std::string& header, std::string_view key) {
     return std::strtoull(header.c_str() + at + quoted.size(), nullptr, 10);
 }
 
+bool recordedGpuWrites(const std::string& header) {
+    std::optional<bool> recorded;
+    std::size_t depth = 0;
+    for (std::size_t at = 0; at < header.size(); ++at) {
+        const auto token = header[at];
+        if (token == '{' || token == '[') ++depth;
+        else if (token == '}' || token == ']') {
+            if (depth == 0) throw std::runtime_error("frame replay: invalid capture header nesting");
+            --depth;
+        } else if (token == '"') {
+            std::string key;
+            bool closed = false;
+            while (++at < header.size()) {
+                auto character = header[at];
+                if (character == '"') {
+                    closed = true;
+                    break;
+                }
+                if (character == '\\') {
+                    if (++at == header.size()) break;
+                    character = header[at];
+                    if (character == 'u') {
+                        if (header.size() - at <= 4) break;
+                        unsigned value = 0;
+                        const auto parsed = std::from_chars(header.data() + at + 1, header.data() + at + 5, value, 16);
+                        if (parsed.ec != std::errc{} || parsed.ptr != header.data() + at + 5) throw std::runtime_error("frame replay: invalid capture header escape");
+                        character = value < 128 ? static_cast<char>(value) : '?';
+                        at += 4;
+                    } else if (std::string_view("\"\\/bfnrt").find(character) == std::string_view::npos) {
+                        throw std::runtime_error("frame replay: invalid capture header escape");
+                    }
+                }
+                key += character;
+            }
+            if (!closed) throw std::runtime_error("frame replay: unterminated capture header string");
+            if (depth != 1 || key != "gpu_write_access") continue;
+            auto value = header.find_first_not_of(" \t\r\n", at + 1);
+            if (value == std::string::npos || header[value] != ':') continue;
+            value = header.find_first_not_of(" \t\r\n", value + 1);
+            if (value == std::string::npos || (header[value] != '0' && header[value] != '1')) throw std::runtime_error("frame replay: invalid gpu_write_access");
+            const auto end = header.find_first_not_of(" \t\r\n", value + 1);
+            if (end == std::string::npos || (header[end] != ',' && header[end] != '}') || recorded.has_value()) throw std::runtime_error("frame replay: invalid or duplicate gpu_write_access");
+            recorded = header[value] == '1';
+        }
+    }
+    if (depth != 0) throw std::runtime_error("frame replay: invalid capture header nesting");
+    return recorded.value_or(false);
+}
+
+void validateRangeOverlaps(const FrameCaptureReader& reader) {
+    std::vector<const FrameMemoryChunk*> ranges;
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Range) ranges.push_back(&chunk);
+    }
+    std::sort(ranges.begin(), ranges.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
+    for (std::size_t index = 1; index < ranges.size(); ++index) {
+        if (ranges[index]->address - ranges[index - 1]->address < ranges[index - 1]->bytes) throw std::runtime_error("frame replay: overlapping captured ranges");
+    }
+}
+
 void restore(const FrameCaptureReader& reader, const FrameMemoryChunk& chunk) {
     reader.Read(chunk, std::span(reinterpret_cast<std::byte*>(static_cast<std::uintptr_t>(chunk.address)), static_cast<std::size_t>(chunk.bytes)));
 }
@@ -355,6 +415,8 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
     std::size_t size = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &size);
     if (!reader.Header().empty() && headerNumber(reader.Header(), "arena_base") != base) throw std::runtime_error("frame replay: the guest arena is at a different address than in the capture");
+    const bool gpuWritesRecorded = recordedGpuWrites(reader.Header());
+    validateRangeOverlaps(reader);
     progress();
     Skipped skipped;
     const auto host = mapHostRanges(reader, skipped);
@@ -363,7 +425,6 @@ Skipped restoreMemory(const FrameCaptureReader& reader) {
         const bool candidate = chunk.kind == FrameMemoryKind::Range && !hostOnly(chunk) && committedWritable(chunk.address, chunk.bytes);
         owners.push_back(candidate ? registeredOwners(chunk.address, chunk.bytes) : std::vector<GuestAllocations::Range>{});
     }
-    const bool gpuWritesRecorded = reader.Header().find("\"gpu_write_access\":1") != std::string::npos;
     std::uint64_t assumedRanges = 0;
     std::uint64_t assumedBytes = 0;
     const auto gpuWritable = [&](const FrameMemoryChunk& chunk) {

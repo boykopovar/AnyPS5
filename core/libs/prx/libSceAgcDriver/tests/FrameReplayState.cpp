@@ -555,7 +555,7 @@ void testGpuHostRanges(const std::filesystem::path& directory, const std::vector
         writer.WriteRange(addresses[index], Bytes, FrameRangeKind::Host, ReadWrite, access);
         writer.WriteSnapshot(addresses[index], bytes);
     }
-    writer.Finish("{\"arena_base\":" + std::to_string(base) + (recorded ? ",\"gpu_write_access\":1}" : "}"));
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + (recorded ? ",\"gpu_write_access\" : 1}" : "}"));
     const FrameCaptureReader reader(directory);
     const auto skipped = restoreMemory(reader);
     check(skipped.bytes == 0, "a GPU-visible host range was skipped");
@@ -662,6 +662,52 @@ void testUnregisteredRange(const std::filesystem::path& directory) {
     }
     check(refused, "a GPU range over a writable mapping without a guest allocation was accepted");
     check(std::all_of(bytes, bytes + Size, [](std::byte value) { return value == std::byte{0x55}; }), "a writable mapping without a guest allocation was overwritten");
+}
+
+void testGpuWriteHeader() {
+    check(recordedGpuWrites(R"({"gpu_write_access" : 1})"), "spaced GPU write metadata was ignored");
+    check(recordedGpuWrites("{\n\"gpu_write_access\"\t:\r1\n}"), "formatted GPU write metadata was ignored");
+    check(recordedGpuWrites(R"({"\u0067pu_write_access":1})"), "escaped GPU write metadata was ignored");
+    check(!recordedGpuWrites(R"({"env":{"gpu_write_access":1}})"), "nested metadata selected the permission policy");
+    check(!recordedGpuWrites(R"({"warning":"\"gpu_write_access\":1"})"), "string contents selected the permission policy");
+    check(!recordedGpuWrites("{}") && !recordedGpuWrites(R"({"gpu_write_access":0})"), "legacy metadata was not recognized");
+    for (const auto* header : {R"({"gpu_write_access":10})", R"({"gpu_write_access":true})", R"({"gpu_write_access":"1"})", R"({"gpu_write_access":1,"gpu_write_access":0})"}) {
+        bool refused = false;
+        try {
+            recordedGpuWrites(header);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        check(refused, "invalid GPU write metadata was accepted");
+    }
+}
+
+void testOverlappingRangeAccess(const std::filesystem::path& directory, bool reverse) {
+    constexpr std::size_t Size = 65536;
+    auto* const bytes = allocate(Size, false);
+    std::fill_n(bytes, Size, std::byte{0x55});
+    std::uintptr_t base = 0;
+    std::size_t arenaSize = 0;
+    GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
+    FrameCaptureWriter writer(directory);
+    const auto write = [&](bool tail) {
+        writer.WriteRange(address(bytes) + (tail ? Size / 2 : 0), tail ? Size / 2 : Size, FrameRangeKind::Watched, ReadWrite,
+                          tail ? FrameRangeAccess::Readable | FrameRangeAccess::Gpu : GpuReadWrite);
+    };
+    write(reverse);
+    write(!reverse);
+    writer.Finish("{\"arena_base\":" + std::to_string(base) + ",\"gpu_write_access\" : 1}");
+    const FrameCaptureReader reader(directory);
+    bool refused = false;
+    try {
+        restoreMemory(reader);
+    } catch (const std::runtime_error& error) {
+        refused = std::string_view(error.what()) == "frame replay: overlapping captured ranges";
+    }
+    check(refused, "overlapping range permissions were accepted");
+    check(std::all_of(bytes, bytes + Size, [](std::byte value) { return value == std::byte{0x55}; }), "overlap validation changed memory");
+    const auto owner = GuestAllocations::GuestAllocationsLookup_nid_postfix(address(bytes), false);
+    check(owner != nullptr && !owner->gpu, "overlap validation changed owner permissions");
 }
 
 void testRegisteredRangeAccess(const std::filesystem::path& directory) {
@@ -1767,7 +1813,9 @@ int main(int argc, char** argv) {
             writeInspectionCapture(directory);
             return 0;
         }
-        if (mode == "order") testMemoryOrder(directory);
+        if (mode == "gpu_write_header") testGpuWriteHeader();
+        else if (mode == "overlapping_range_access" || mode == "overlapping_range_access_reverse") testOverlappingRangeAccess(directory, mode.ends_with("_reverse"));
+        else if (mode == "order") testMemoryOrder(directory);
         else if (mode == "zero") testReusedMemory(directory);
         else if (mode.starts_with("shader_prologue_")) testShaderCode(directory, true, mode);
         else if (mode == "shared_page") testSharedPage(directory);
