@@ -345,7 +345,7 @@ void TestBool() {
     const LibcxxFacet derived{&vtable.facet, 0};
     Buffer buffer;
     InitBuffer(buffer);
-    auto ios = MakeIos(&buffer, Hex, 0, 6);
+    auto ios = MakeIos(&buffer, Hex, 6, 6);
     Require(vtable.putBool(&derived, &buffer, &ios, '#', true) == &buffer);
     Require(recordedCalls == 1 && recordedValue == 100 + '#' && buffer.sent.empty());
     ios.flags = BoolAlpha;
@@ -358,9 +358,9 @@ void TestBool() {
     area.putStart = storage;
     area.putCurrent = storage;
     area.putEnd = storage + 2;
-    ios = MakeIos(&area, BoolAlpha, 0, 6);
+    ios = MakeIos(&area, BoolAlpha, 6, 6);
     Require(LibcVtable().putBool(LibcxxNumPutFacet_nid_no_patch(), &area, &ios, ' ', false) == &area);
-    Require(std::memcmp(storage, " f", 2) == 0 && area.putCurrent == storage + 2 && area.sent == "alse" && area.overflowCalls == 4 && ios.width == 0);
+    Require(area.putCurrent == storage && area.sent == " false" && area.xsputnCalls == 2 && area.overflowCalls == 0 && ios.width == 0);
 }
 
 void TestFloating() {
@@ -517,7 +517,7 @@ void TestFailures() {
     buffer.budget = 2;
     ios.flags = BoolAlpha;
     Require(LibcVtable().putBool(facet, &buffer, &ios, '*', true) == nullptr);
-    Require(buffer.sent == "tr" && buffer.overflowCalls == 3);
+    Require(buffer.sent == "**" && buffer.xsputnCalls == 1 && ios.width == 8);
 }
 
 void TestFacetObject() {
