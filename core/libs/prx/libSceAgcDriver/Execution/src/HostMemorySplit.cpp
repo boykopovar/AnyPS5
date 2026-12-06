@@ -201,7 +201,7 @@ std::vector<std::size_t> LargeTree(std::uintptr_t root, TreeEncoding encoding, c
         if (entry == byBase.end() || seen[entry->second]) return {};
         const auto& allocation = allocations[entry->second];
         const auto bytes = (node.pages >> 12u) * 4096u;
-        if (allocation.heap != NoHeap || bytes == 0 || bytes > allocation.span) return {};
+        if (allocation.heap != NoHeap || allocation.committed == 0 || bytes == 0 || bytes > allocation.span) return {};
         seen[entry->second] = true;
         found.push_back(entry->second);
         for (std::size_t side = 0; side < 2; ++side) {

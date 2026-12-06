@@ -233,7 +233,25 @@ void SegmentHeap() {
         Check(usage->largeBlocks.count == large.size() && usage->largeBlocks.bytes == Sum(large), "the segment heap's large allocations are its large blocks");
     }
     const auto* other = Find(after, second);
-    Check(other != nullptr && other->kind == AgcDriver::HostHeapKind::Segment && other->largeBlocks.count == 0, "the second segment heap has no large allocations");
+    const bool secondEmpty = other != nullptr && other->kind == AgcDriver::HostHeapKind::Segment && other->largeBlocks.count == 0;
+    if (!secondEmpty) {
+        const char* kind = "not listed";
+        if (other != nullptr) {
+            switch (other->kind) {
+            case AgcDriver::HostHeapKind::Nt: kind = "nt"; break;
+            case AgcDriver::HostHeapKind::Segment: kind = "segment"; break;
+            case AgcDriver::HostHeapKind::Unknown: kind = "unknown"; break;
+            }
+        }
+        std::fprintf(stderr, "second heap: handle=%p kind=%s reservation=0x%llx large blocks=%zu\n", second, kind,
+                     static_cast<unsigned long long>(secondRegion.base), other != nullptr ? other->largeBlocks.count : 0);
+        for (const auto& allocation : allocations) {
+            if (allocation.heap != reinterpret_cast<std::uintptr_t>(second) || !allocation.large) continue;
+            std::fprintf(stderr, "  large allocation base=0x%llx committed=%llu bytes\n",
+                         static_cast<unsigned long long>(allocation.base), static_cast<unsigned long long>(allocation.committed));
+        }
+    }
+    Check(secondEmpty, "the second segment heap has no large allocations");
     std::uint64_t attributed = 0;
     std::map<std::uintptr_t, AgcDriver::HostMemoryCount> segmentTotals;
     for (const auto& allocation : allocations) {
