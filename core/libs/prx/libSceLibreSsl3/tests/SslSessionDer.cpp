@@ -16,6 +16,7 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include <string_view>
 
 namespace {
 
@@ -44,6 +45,16 @@ void RequireNotImplemented(Callable call, std::source_location location = std::s
         call();
     } catch (const std::runtime_error&) {
         return;
+    }
+    Require(false, location);
+}
+
+template <typename Callable>
+void RequireFault(Callable call, std::source_location location = std::source_location::current()) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("faults on") != std::string_view::npos) return;
     }
     Require(false, location);
 }
@@ -709,6 +720,18 @@ void TestArgumentErrors() {
     Require(allocations.empty());
 }
 
+void TestGuestFaults() {
+    DrainErrors();
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(reinterpret_cast<LibreSsl3SslSession*>(0x10), nullptr); });
+    LibreSsl3SslSession session = MinimalSession();
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, reinterpret_cast<unsigned char**>(0x10)); });
+    unsigned char* unwritable = reinterpret_cast<unsigned char*>(0x10);
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, &unwritable); });
+    Require(unwritable == reinterpret_cast<unsigned char*>(0x10));
+    Require(allocations.empty());
+    DrainErrors();
+}
+
 void TestAllocationFailures() {
     LibreSsl3SslSession session = FullSession();
     allocationsUntilFailure = 0;
@@ -833,6 +856,7 @@ int main() {
     TestMalformed();
     TestUnrepresentableFields();
     TestArgumentErrors();
+    TestGuestFaults();
     TestAllocationFailures();
     TestCipherValue();
     TestExactBytesNegativeControl();
