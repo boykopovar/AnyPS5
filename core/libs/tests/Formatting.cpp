@@ -730,6 +730,16 @@ __attribute__((noinline)) static void APS5_VABI RunChecks() {
     Require(FormatList(buffer, sizeof(buffer), "%2$d %d %ls|%*5$d|%1$d", 1, 2, 3, u"x", 4) == 12 && std::strcmp(buffer, "2 3 x|   4|1") == 0);
     Require(FormatList(buffer, sizeof(buffer), "[%*3$d]%ls", 5, u"", 3) == 5 && std::strcmp(buffer, "[  5]") == 0);
     Require(FormatList(buffer, sizeof(buffer), "%100$d %2$d%1$ls", u"", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100) == 4 && std::strcmp(buffer, "99 1") == 0);
+    Require(snprintf_nid_postfix(buffer, sizeof(buffer), "%3$d", 1, 2, 3) == 1 && std::strcmp(buffer, "3") == 0);
+    Require(snprintf_nid_postfix(buffer, sizeof(buffer), "%1$d %3$d", 1, 2, 3) == 3 && std::strcmp(buffer, "1 3") == 0);
+    Require(snprintf_nid_postfix(buffer, sizeof(buffer), "%0$d", 1) == 3 && std::strcmp(buffer, "%$d") == 0);
+    Require(FormatList(buffer, sizeof(buffer), "%99$d", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100) == 2 && std::strcmp(buffer, "99") == 0);
+    Require(FormatList(buffer, sizeof(buffer), "%1$d %100$d", 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 91, 92, 93, 94, 95, 96, 97, 98, 99, 100) == 5 && std::strcmp(buffer, "1 100") == 0);
+    Require(sprintf_nid_postfix(buffer, "%2$s", 1, "x") == 1 && std::strcmp(buffer, "x") == 0);
+    Require(printf_nid_postfix("%2$d\n", 1, 2) == 2 && PrintList("%3$d\n", 1, 2, 3) == 2 && fprintf_nid_postfix(&_Stdout_nid_postfix, "%1$d %3$d\n", 1, 2, 3) == 4);
+#if defined(__GLIBC__)
+    Require(snprintf_nid_postfix(buffer, sizeof(buffer), "%2$d %1$d %d", 1, 2) == 5 && std::strcmp(buffer, "2 1 1") == 0);
+#endif
     char expected[1024];
     std::snprintf(expected, sizeof(expected), "%#08x %.3e %a %g %llx", 42u, 1.25, 1.25, 1.25,
         static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(buffer)));
@@ -1182,6 +1192,8 @@ static void CheckAllocatingFormat() {
     char counting[] = "%s%n";
     int count = -1;
     Require(asprintf_nid_postfix(&allocated, counting, "hey", &count) == 3 && count == 3 && std::strcmp(allocated, "hey") == 0);
+    free_nid_postfix(allocated);
+    Require(asprintf_nid_postfix(&allocated, "%2$d", 1, 2) == 1 && std::strcmp(allocated, "2") == 0);
     free_nid_postfix(allocated);
 
 }

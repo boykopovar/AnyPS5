@@ -864,7 +864,10 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             bool finished = false;
             try {
                 const auto verdict = finishDraw(job, finishTiming);
-                if (verdict == DrawVerdict::Rejected) throw std::runtime_error(job.ownRejected);
+                if (verdict == DrawVerdict::Rejected) {
+                    if (!SkipRefusedDraws()) throw std::runtime_error(job.ownRejected);
+                    ReportRejectedDraw(job.ownRejected);
+                }
                 finished = verdict == DrawVerdict::Drawn;
             } catch (const DrawCompilePending&) {
                 CaptureTrace::Log("draw-pending submission=%llu offset=%zu finisher=1", static_cast<unsigned long long>(job.submissionSerial), job.packetOffset);
@@ -1114,7 +1117,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto& result = *programResults[i];
         if (i == 0 && drawParameters.indirect) {
             indirectCpu = ClassifyIndirectDraw(result, graphics, programs.front(), localDevice, drawParameters, traceIndirect);
-            if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = indirectCpu.has_value();
+            if (EmptyIndirectSkip()) CpuIndirectPrograms()[programs.front().binary.codeAddress] = indirectCpu.has_value() && *indirectCpu != Graphics::IndirectDrawPath::QuadList;
         } else if (i == 0) {
             fold(result, drawParameters);
         }
@@ -1264,6 +1267,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         for (const auto& region : memory) snapshots.push_back({region.guestAddress, region.bytes});
     };
     snapshot();
+    localDevice->PrimeBindlessDraw(compiledStages);
     timing.Mark("post_compile_prepare");
     const auto lockForDraw = [&] {
         require(tail.queue != nullptr, "the draw finisher reached a draw it cannot commit through the pipeline");

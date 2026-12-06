@@ -464,6 +464,33 @@ class FingerprintTests(BundleFixture, unittest.TestCase):
         self.assertEqual(first["cases"]["a"]["fingerprints"]["case_sha256"],
                          second["cases"]["a"]["fingerprints"]["case_sha256"])
 
+    def test_case_fingerprints_ignore_whitespace_after_testcases(self):
+        left = b'<testsuite><testcase name="a"/><testcase name="b"/></testsuite>'
+        for right in (left.replace(b'/><testcase', b'/>\n  <testcase'),
+                      left.replace(b'/></testsuite>', b'/>\n</testsuite>'),
+                      b'<testsuite><testcase name="b"/>\n  <testcase name="a"/></testsuite>'):
+            with self.subTest(right=right):
+                report = self.compare(self.bundle(raw=left), self.bundle(raw=right))
+                self.assertNotEqual(report["baseline"]["reports"]["junit"]["actual_sha256"],
+                                    report["candidate"]["reports"]["junit"]["actual_sha256"])
+                for case in report["cases"].values():
+                    self.assertTrue(case["case_equal"])
+                    self.assertTrue(case["diagnostics_equal"])
+                    self.assertTrue(case["output_equal"])
+
+    def test_case_fingerprints_retain_internal_text_and_descendant_tails(self):
+        left = (b'<testsuite><testcase name="a">\n<properties>'
+                b'<property name="key" value="value"/>\n</properties>\n</testcase></testsuite>')
+        for before, after in ((b'>\n<properties>', b'> <properties>'),
+                              (b'/>\n</properties>', b'/> </properties>'),
+                              (b'</properties>\n', b'</properties> ')):
+            with self.subTest(before=before):
+                right = left.replace(before, after)
+                case = self.compare(self.bundle(raw=left), self.bundle(raw=right))["cases"]["a"]
+                self.assertFalse(case["case_equal"])
+                self.assertTrue(case["diagnostics_equal"])
+                self.assertTrue(case["output_equal"])
+
 
 class CliTests(BundleFixture, unittest.TestCase):
     def test_json_report_generation_zero_is_not_a_test_pass(self):
