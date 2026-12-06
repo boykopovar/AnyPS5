@@ -149,8 +149,11 @@ void Off() {
 void Disable() {
     Reset();
     Set(0x01, 0, 1, {3, 5});
-    const std::uint8_t fallback = Fetch().trigger[0].fallback;
-    Require(fallback != 0, "the effect has a rumble fallback");
+    Set(0x02, 1, 1, {2, 7});
+    const auto before = Fetch();
+    const std::uint8_t fallback = before.trigger[0].fallback;
+    const std::uint8_t rightFallback = before.trigger[1].fallback;
+    Require(fallback != 0 && rightFallback != 0, "both effects have a rumble fallback");
     Require(scePadDisableTriggerEffect(handle, true) == 0, "trigger effects are disabled");
     auto out = Fetch();
     Require(out.triggerDisabled, "the disabled state reaches the output");
@@ -160,7 +163,7 @@ void Disable() {
     Require(scePadDisableTriggerEffect(handle, false) == 0, "trigger effects are enabled");
     out = Fetch();
     Require(!out.triggerDisabled, "the enabled state reaches the output");
-    Require(out.trigger[0].fallback == fallback, "the rumble fallback is restored when trigger effects are enabled");
+    Require(out.trigger[0].fallback == fallback && out.trigger[1].fallback == rightFallback, "the rumble fallbacks are restored when trigger effects are enabled");
     report = PadTriggerEffect::Build(out);
     Require(report[21] == 0x21, "the last effect is restored when trigger effects are enabled");
 }
