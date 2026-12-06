@@ -1172,12 +1172,19 @@ int RsaSecurityBits_nid_no_patch(const LibreSsl3Rsa* rsa) {
 }
 
 int RsaPublicCompare_nid_no_patch(const LibreSsl3Rsa* first, const LibreSsl3Rsa* second) {
-    if (!first || !second) Reject("EVP_PKEY_cmp: null RSA key");
-    const auto same = [](const void* left, const void* right, const char* name) {
-        if (!left || !right) return left == right;
-        return CompareComponents(RequireComponent(left, "EVP_PKEY_cmp", name), RequireComponent(right, "EVP_PKEY_cmp", name)) == 0;
+    const auto component = [](const LibreSsl3Rsa* rsa, std::size_t offset) {
+        const void* value = nullptr;
+        const auto address = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(rsa) + offset);
+        if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch("EVP_PKEY_cmp");
+        return value;
     };
-    return same(second->n, first->n, "modulus") && same(second->e, first->e, "exponent") ? 1 : 0;
+    const auto same = [&](std::size_t offset, const char* name) {
+        const void* const right = component(second, offset);
+        const void* const left = component(first, offset);
+        if (!left || !right) return left == right;
+        return CompareComponents(RequireComponent(right, "EVP_PKEY_cmp", name), RequireComponent(left, "EVP_PKEY_cmp", name)) == 0;
+    };
+    return same(offsetof(LibreSsl3Rsa, n), "modulus") && same(offsetof(LibreSsl3Rsa, e), "exponent") ? 1 : 0;
 }
 
 int RsaComponentBits_nid_no_patch(const void* component) {
