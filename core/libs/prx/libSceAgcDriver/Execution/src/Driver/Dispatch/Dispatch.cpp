@@ -919,6 +919,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         if (pipelined) (lateItem ? itemMisses : itemRecipeLess).fetch_add(1, std::memory_order_relaxed);
         else if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
     }
+    if (pipelined && htileFill.Noted()) {
+        pipelined = false;
+        itemWrites.clear();
+        if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "htile_fill");
+    }
     if (pipelined) {
         runCaptureCheckHook();
         if (capturedMemoryChanged(captured, {}, captureLinking)) {
