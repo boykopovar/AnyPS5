@@ -440,7 +440,11 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
 #endif
 
     error.clear();
+#ifdef __APPLE__
+    error = RenameNative_nid_no_patch(source, destination, destinationExists && !sameFile);
+#else
     fs::rename(source, destination, error);
+#endif
 #ifndef _WIN32
     if (error == std::errc::file_exists) return GuestEnotempty;
 #endif
