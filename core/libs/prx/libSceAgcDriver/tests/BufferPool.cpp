@@ -383,6 +383,26 @@ void DeviceRefusalKeepsHostSlots() {
     Expect(mock.bound.at(smallAgain.Handle()) == slot && mock.allocations == made, "a host slab buffer released before a device-local refusal was not reused after its trim");
 }
 
+void DeviceRefusalRetriesAfterKeepingHostSlots() {
+    mock = MockDevice{};
+    auto context = budgetContext();
+    reportedBudget = 1620 * MiB;
+    reportedUsage = 200 * MiB;
+    VkDeviceMemory host = VK_NULL_HANDLE;
+    {
+        Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+        host = MemoryOf(staging.Handle());
+    }
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY};
+    {
+        DeviceBuffer retried(context, 8 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+        Expect(mock.memoryTypes.at(MemoryOf(retried.Handle())) == 0, "a device buffer refused once was not retried in device-local memory after a trim that kept only the host heap's pooled memory");
+    }
+    const auto made = mock.allocations;
+    Buffer again(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
+    Expect(MemoryOf(again.Handle()) == host && mock.allocations == made, "a host buffer kept by the trim after a device-local refusal was not reused");
+}
+
 void DeviceRefusalKeepsHostImageMemory() {
     mock = MockDevice{};
     {
@@ -1123,7 +1143,7 @@ void HostRefusalAfterDeviceRefusal() {
         Buffer staging(context, 2 * MiB, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, HostVisible);
         host = MemoryOf(staging.Handle());
     }
-    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
     try {
         DeviceBuffer placed(context, 8 * MiB, usage);
         Expect(mock.memoryTypes.at(MemoryOf(placed.Handle())) == 1, "a device buffer whose host fallback was refused once was not placed in host memory after the host heap's trim");
@@ -1164,7 +1184,7 @@ void HostRefusalAfterCacheRelease() {
         host = MemoryOf(staging.Handle());
     }
     ExternalAllocation(4 * MiB);
-    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
+    mock.results = {VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_DEVICE_MEMORY, VK_ERROR_OUT_OF_HOST_MEMORY};
     try {
         DeviceBuffer retried(context, 8 * MiB, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         Expect(mock.memoryTypes.at(MemoryOf(retried.Handle())) == 0 && reclaimMock.requests == 1, "a device buffer whose retry after the cache release ran out of host memory was not allocated in device-local memory after every heap was trimmed");
@@ -1995,6 +2015,7 @@ int main(int argc, char** argv) {
         HostSlotBeforeCacheRelease();
         RefusedDevicePlacement();
         DeviceRefusalKeepsHostSlots();
+        DeviceRefusalRetriesAfterKeepingHostSlots();
         DeviceRefusalKeepsHostImageMemory();
         HostRefusalAfterDeviceRefusal();
         HostRefusalAfterCacheRelease();

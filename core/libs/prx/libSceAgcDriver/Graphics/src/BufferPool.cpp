@@ -92,10 +92,11 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     if (exhausted(result)) {
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         const auto heap = failedHeap(result);
-        reclaimed = trim(heap);
+        bool kept = false;
+        reclaimed = trim(heap, &kept);
         otherHeapsKept = heap.has_value();
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
-        if (reclaimed != 0) {
+        if (reclaimed != 0 || kept) {
             memory = VK_NULL_HANDLE;
             result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;
@@ -690,7 +691,7 @@ std::size_t BufferPool::MaxSlots() {
     return slots;
 }
 
-VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap) {
+VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap, bool* kept) {
     Tier retiredSmall;
     Tier retiredLarge;
     Tier retiredDevice;
@@ -725,6 +726,7 @@ VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap) {
             const auto onHeap = [&](const Slot& slot) { return slot.allocation.memoryType >= memoryProperties.memoryTypeCount || memoryProperties.memoryTypes[slot.allocation.memoryType].heapIndex == *heap; };
             for (auto entry = tier->free.begin(); entry != tier->free.end();) {
                 if (std::none_of(entry->second.begin(), entry->second.end(), onHeap)) {
+                    if (kept != nullptr) *kept = true;
                     ++entry;
                     continue;
                 }
