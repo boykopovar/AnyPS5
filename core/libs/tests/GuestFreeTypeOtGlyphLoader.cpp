@@ -1,9 +1,19 @@
 #include "prx/libSceFreeTypeOt/include/GlyphLoader.hpp"
+#include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -418,10 +428,92 @@ void Subglyphs() {
     Require(recorder.frees == 2, "Done frees the subglyphs and the record");
 }
 
+void CreationGuestOutput() {
+    Recorder recorder;
+    Reset(recorder);
+    bool threwNull = false;
+    try {
+        (void)FT_GlyphLoader_New_nid_postfix(&recorder.memory, nullptr);
+    } catch (const std::exception&) {
+        threwNull = true;
+    }
+    Require(threwNull && recorder.allocs == 0 && recorder.live == 0, "New rejects a null output without allocating");
+
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    const std::size_t pageSize = sysInfo.dwPageSize;
+    void* readOnlyPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(readOnlyPage != nullptr, "VirtualAlloc allocates a test page");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(readOnlyPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "VirtualProtect makes the test page read-only");
+#else
+    const std::size_t pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* readOnlyPage = mmap(nullptr, pageSize, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(readOnlyPage != MAP_FAILED, "mmap allocates a read-only test page");
+#endif
+
+    Reset(recorder);
+    errno = ENOENT;
+    bool threwReadOnly = false;
+    try {
+        (void)FT_GlyphLoader_New_nid_postfix(&recorder.memory, static_cast<GuestGlyphLoaderRec**>(readOnlyPage));
+    } catch (const std::exception&) {
+        threwReadOnly = true;
+    }
+    Require(threwReadOnly, "New rejects an unwritable output pointer");
+    Require(errno == ENOENT, "New preserves errno on unwritable output");
+    Require(recorder.allocs == 1 && recorder.frees == 1 && recorder.live == 0, "New frees the allocated loader when copying out fails");
+
+#ifdef _WIN32
+    VirtualFree(readOnlyPage, 0, MEM_RELEASE);
+#else
+    munmap(readOnlyPage, pageSize);
+#endif
+
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+#ifdef _WIN32
+        void* watchedPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(watchedPage != nullptr, "VirtualAlloc allocates a watched page");
+#else
+        void* watchedPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(watchedPage != MAP_FAILED, "mmap allocates a watched page");
+#endif
+        const auto base = reinterpret_cast<std::uintptr_t>(watchedPage);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(watchedPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(base, pageSize)) {
+            const auto markDirty = [](void* context, std::uintptr_t, std::uintptr_t) {
+                *static_cast<bool*>(context) = true;
+            };
+            bool dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, pageSize, markDirty, &dirty), "initial write-watch collect arms the page");
+            dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, pageSize, markDirty, &dirty) && !dirty, "watched page starts clean");
+
+            Reset(recorder);
+            errno = EAGAIN;
+            auto** slot = static_cast<GuestGlyphLoaderRec**>(watchedPage);
+            Require(FT_GlyphLoader_New_nid_postfix(&recorder.memory, slot) == 0 && *slot != nullptr, "New writes to a watched guest page");
+            Require(errno == EAGAIN, "New preserves errno on watched output");
+            dirty = false;
+            Require(GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(base, pageSize, markDirty, &dirty) && dirty, "New marks the watched output page dirty via GuestCopyOut");
+            FT_GlyphLoader_Done_nid_postfix(*slot);
+            Require(recorder.live == 0, "Done frees the watched loader");
+            Require(GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(watchedPage, pageSize), "write-watch unregister succeeds");
+        }
+#ifdef _WIN32
+        VirtualFree(watchedPage, 0, MEM_RELEASE);
+#else
+        munmap(watchedPage, pageSize);
+#endif
+    }
+}
+
 }
 
 int main() {
     Creation();
+    CreationGuestOutput();
     PointsAndContours();
     ExtraPoints();
     PartialFailures();
