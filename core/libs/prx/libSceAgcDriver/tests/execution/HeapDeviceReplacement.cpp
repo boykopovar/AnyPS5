@@ -1,6 +1,8 @@
 #include "VulkanTestDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureService.hpp"
+#include <cstdlib>
 #include <iostream>
 #include <mutex>
 #include <stdexcept>
@@ -18,20 +20,15 @@ int main() {
     try {
         auto first = OpenVulkanTestDevice();
         if (!first) return VulkanTestSkipped;
-        const auto* firstService = first->BindlessService();
-        if (firstService == nullptr) {
-            const char* setting = std::getenv("APS5_BINDLESS_IMAGES");
-            if (setting == nullptr || std::string_view(setting) != "1") {
-                std::cout << "heap device replacement: skipped, APS5_BINDLESS_IMAGES=1 was not requested\n";
-                return VulkanTestSkipped;
-            }
-            const auto reason = first->BindlessUnsupportedReason();
-            Require(!reason.empty(), "the device did not start the requested bindless texture service");
-            Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, "heap device replacement: the required heap is unavailable: " + std::string(reason));
-            std::cout << "heap device replacement: skipped, " << reason << '\n';
+        Require(AgcDriver::Graphics::BindlessImagesRequested(), "APS5_BINDLESS_IMAGES=1 is required");
+        if (!first->BindlessImagesEnabled() && !first->BindlessUnsupportedReason().empty()) {
+            if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr)
+                throw std::runtime_error("the device lacks " + first->BindlessUnsupportedReason() + " for the bindless heap");
+            std::cout << "heap device replacement: skipped, the device lacks " << first->BindlessUnsupportedReason() << " for the bindless heap\n";
             return VulkanTestSkipped;
         }
-        Require(firstService->WorkerRunning(), "the first device's texture service has no worker to stop");
+        const auto* firstService = first->BindlessService();
+        Require(firstService != nullptr && firstService->WorkerRunning(), "the first device's texture service has no worker to stop");
         {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
             first->PrepareForReplacement();
