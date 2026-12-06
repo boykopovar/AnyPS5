@@ -784,6 +784,10 @@ bool RunScopedTableDrops(AgcDriver::VulkanDevice& device, const GuestBlock& bloc
     Expect(before, 0, 1, "an intersecting mapping change");
 
     before = AgcDriver::Graphics::ImageTableReuses();
+    Require(Dispatch(device, result, 13) == Row(block.Texels(13)), "image table reuse: the replacement table sampled the wrong texels");
+    Expect(before, 1, 0, "the replacement table before an intersecting unwatch");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
     AgcDriver::GuestMemory::Unwatch(AddressOf(block.Texels(20)), 4096);
     Require(!AgcDriver::GuestMemory::Watched(AddressOf(block.Texels(20)), 4096), "image table reuse: the intersecting unwatch left the memory watched");
     Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: a table rebuilt after an unwatch sampled the wrong texels");
@@ -957,8 +961,12 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
     const auto moved = Compile(device, block);
     Require(Dispatch(device, moved, 19) == Row(block.Texels(Moved)), "image table reuse: a record pointed at another texture sampled the old one");
     Require(Dispatch(device, result, 19) == Row(block.Texels(19)), "image table reuse: the original table sampled the moved record");
+    auto visit = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, moved, 19) == Row(block.Texels(Moved)), "image table reuse: the moved table sampled the wrong entry when reused");
+    Expect(visit, 1, 0, "the second visit to the moved table key");
+    visit = AgcDriver::Graphics::ImageTableReuses();
     Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: the original table sampled the wrong entry when reused");
+    Expect(visit, 1, 0, "the second visit to the original table key");
     const auto keyed = Since(before);
     Require((keyed.reused == 2 && keyed.resolved == 2) || (keyed.reused == 3 && keyed.resolved == 1), "image table reuse: two tables that differ in one record did not keep separate entries");
     ExpectWrites(before, 0, 4, "two tables that differ in one record, alternating");
