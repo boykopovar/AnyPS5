@@ -788,6 +788,19 @@ static void GuardedGuestPointers() {
     outGlyph = validGlyph;
     Require(FT_Get_Glyph_nid_postfix(&invertedCountsSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
 
+    GuestGlyphSlotRec invertedValidPointersSlot = *fixture.face->glyph;
+    Require(invertedValidPointersSlot.outline.n_points > 0);
+    invertedValidPointersSlot.outline.n_contours = static_cast<std::uint16_t>(invertedValidPointersSlot.outline.n_points + 1);
+    outGlyph = validGlyph;
+    Require(FT_Get_Glyph_nid_postfix(&invertedValidPointersSlot, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+
+    auto& validOutline = reinterpret_cast<GuestOutlineGlyphRec*>(validGlyph)->outline;
+    const auto savedValidContours = validOutline.n_contours;
+    validOutline.n_contours = static_cast<std::uint16_t>(validOutline.n_points + 1);
+    outGlyph = validGlyph;
+    Require(FT_Glyph_Copy_nid_postfix(validGlyph, &outGlyph) == FT_Err_Invalid_Argument && outGlyph == nullptr);
+    validOutline.n_contours = savedValidContours;
+
     Fixture bitmapFixture;
     bitmapFixture.Load(1, FT_LOAD_RENDER);
     GuestGlyphSlotRec badInternalBitmapSlot = *bitmapFixture.face->glyph;

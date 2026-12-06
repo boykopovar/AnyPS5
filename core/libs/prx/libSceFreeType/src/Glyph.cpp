@@ -168,6 +168,7 @@ struct Outline {
         native = {Count<decltype(native.n_contours)>(outline.n_contours, function), Count<decltype(native.n_points)>(outline.n_points, function), nullptr,
                   nullptr, nullptr, outline.flags};
         if (outline.n_contours > outline.n_points) {
+            valid = false;
             return;
         }
         if (outline.n_points && !outline.points) NotImplemented_nid_no_patch(function);
