@@ -748,6 +748,7 @@ void Driver::endFlipReady(std::uint32_t handle) {
 }
 
 void Driver::finishFlipWork(const std::shared_ptr<FlipWork>& work, std::uint64_t workSerial) {
+    GuestMemory::NoteGuestSignal();
     std::lock_guard lock(mutex);
     if (work != nullptr) {
         work->serial = std::max(work->serial, workSerial);
