@@ -3,6 +3,7 @@
 
 #include <cstdint>
 
+extern "C" void RaiseBrokenPipeSignal_nid_no_patch();
 bool SiginfoFaultHandlerInstalled(int guest);
 void RunSiginfoFaultHandler(int guest, std::int32_t code, std::uintptr_t address, std::uint32_t trap, void* ucontext);
 void InstallSiginfoFaultDelivery();
