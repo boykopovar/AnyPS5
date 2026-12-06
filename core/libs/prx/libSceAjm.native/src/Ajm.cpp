@@ -1461,10 +1461,10 @@ void RunPcm(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         }
         pcmOutputs.Emit(frame.data(), frame.size());
     }
+    pcmOutputs.Flush();
     if (ratio != 1.0) instance.pcmResampled = true;
     instance.totalDecodedSamples += frames;
     AJM_TRACE("[ajm] instance %u pcm run flags 0x%llx: %zu input bytes consumed, %zu output bytes, ratio %f -> produced %zu, %zu channels, total samples %llu\n", job.instance, static_cast<unsigned long long>(job.flags), input.size(), pcmOutputs.capacity, ratio, pcmOutputs.produced, channels, static_cast<unsigned long long>(instance.totalDecodedSamples));
-    pcmOutputs.Flush();
     WriteRunSideband(job, instance, 0, input.size(), pcmOutputs.produced, 1, CurrentFormat(instance));
 }
 

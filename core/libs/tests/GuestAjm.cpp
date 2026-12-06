@@ -3428,6 +3428,27 @@ AjmBatchInfo PcmJobs(std::vector<std::uint8_t>& batch, std::uint32_t instance, c
     return info;
 }
 
+void TestPcmRefusedOutputKeepsInstance(std::uint32_t context) {
+    const std::uint32_t parameters[3] = {0, 2, 44100};
+    constexpr float ratio = 0.91875f;
+    const std::vector<std::int16_t> input(235 * 2, 100);
+    std::vector<std::uint8_t> batch(4096);
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 23, 0x1002, &instance) == 0);
+    PcmResults refused;
+    AjmBatchInfo info{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobInitialize(&info, instance, parameters, sizeof(parameters), refused.initialize) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, instance, ratio, 1, refused.resample) == 0);
+    Require(sceAjmBatchJobDecode(&info, instance, input.data(), input.size() * sizeof(std::int16_t), reinterpret_cast<void*>(std::uintptr_t{0x10}), 300 * 2 * sizeof(std::int16_t), &refused.decode) == 0);
+    Require(BatchFailure(context, info) == "AJM job output buffer is unwritable");
+    std::vector<std::int16_t> output(300 * 2);
+    PcmResults next;
+    Submit(context, PcmJobs(batch, instance, nullptr, ratio, input, output, next));
+    Require(next.resample[0] == 0 && next.decode.result == 0 && next.decode.outputWritten == 1024 && next.decode.totalDecodedSamples == 235);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestPcmResample(std::uint32_t context) {
     constexpr std::uint64_t flags = 0x1002;
     constexpr std::int16_t untouched = 0x7FFF;
@@ -3736,6 +3757,7 @@ int main(int argc, char** argv) {
     TestStrError();
     TestAt9FlagRules(context);
     TestPcmResample(context);
+    TestPcmRefusedOutputKeepsInstance(context);
     TestConsoleBufferJobs(context);
     TestConsoleHandWrittenJobs(context);
     TestConsoleInlineBuffer(context, argv[1]);
