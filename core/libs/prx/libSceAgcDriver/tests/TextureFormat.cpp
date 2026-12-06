@@ -1,14 +1,19 @@
 #include "GraphicsTests.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "RdnaDecoder/RdnaDescriptorFormat.hpp"
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <cstddef>
 #include <cstdint>
+#include <mutex>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -304,6 +309,438 @@ void singleDccKeysTests() {
     Require(read(56) == DccKeys::Uncompressed, "comp-to-single keys mixed with uncompressed ones must read as stored");
 }
 
+void htileDepthSampleKeysTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource resource{};
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.mipCount = 1u;
+    resource.format = 22;
+    resource.dccAddress = address;
+    DccKeyProof proofSlot;
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    };
+    const auto sample = [&](std::uint32_t word, bool filled) {
+        std::fill(words.begin(), words.end(), word);
+        if (filled) NoteHtileDepthClear(address, bytes);
+        DccKeys keys;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            keys = TextureClearKeys(resource, extent.width * extent.height * BytesPerElement(resource.format));
+        }
+        forget();
+        return keys;
+    };
+    const auto unlockedSample = [&](std::uint32_t word) {
+        std::fill(words.begin(), words.end(), word);
+        NoteHtileDepthClear(address, bytes);
+        const auto keys = TextureClearKeys(resource, extent.width * extent.height * 4u);
+        forget();
+        return keys;
+    };
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "an HTILE fill to the clear depth 1.0 (stencil in HTILE) must sample as 1.0");
+    Require(sample(0xfffffff0u, true) == DccKeys::Clear1111, "an HTILE fill to the clear depth 1.0 (depth only) must sample as 1.0");
+    Require(sample(0u, true) == DccKeys::Clear0000, "an HTILE fill to the clear depth 0.0 must sample as 0.0");
+    Require(sample(0xfffc000fu, true) == DccKeys::Uncompressed, "an expanded HTILE word means the depth plane holds its texels: read as stored");
+    Require(sample(0xfffc0000u, false) == DccKeys::Uncompressed, "HTILE words nothing filled are not read as a clear");
+    Require(unlockedSample(0xfffc0000u) == DccKeys::Uncompressed, "a caller without the GPU lock reads a covered, proved HTILE clear as stored");
+    Require(unlockedSample(0xfffc000fu) == DccKeys::Uncompressed, "a caller without the GPU lock still reads an expanded HTILE word as stored");
+    std::fill(words.begin(), words.end(), 0xfffc0000u);
+    words[words.size() / 2] = 0xfffc000fu;
+    NoteHtileDepthClear(address, bytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "one expanded tile among cleared ones must read the texels as stored");
+    }
+    forget();
+    std::fill(words.begin(), words.begin() + words.size() / 2, 0xfffffff0u);
+    std::fill(words.begin() + words.size() / 2, words.end(), 0xfffc0000u);
+    NoteHtileDepthClear(address, bytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(TextureClearKeys(resource, extent.width * extent.height * 4u) == DccKeys::Uncompressed, "HTILE words of two layouts must not prove a clear");
+        Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Uncompressed, "a proved lookup of HTILE words of two layouts must read the texels as stored");
+    }
+    forget();
+    resource.dimension = TextureDimension::k2DArray;
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 0u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer array texture over an HTILE fill must sample as the clear depth");
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 2u;
+    resource.depthOrLastArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 3u;
+    resource.dimension = TextureDimension::kCube;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a cube texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a cube texture over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from layer 0");
+    resource.dimension = TextureDimension::k1DArray;
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 0u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Clear1111, "a single-layer 1D array texture over an HTILE fill must sample as the clear depth");
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a layered 1D array texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 2u;
+    resource.depthOrLastArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a single-layer 1D array view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.baseArray = 0u;
+    resource.depthOrLastArray = 3u;
+    resource.dimension = TextureDimension::kCube;
+    {
+        alignas(64) std::array<std::uint8_t, 1024> clearKeys{};
+        clearKeys.fill(0xc0);
+        auto uncovered = resource;
+        uncovered.dccAddress = reinterpret_cast<std::uint64_t>(clearKeys.data());
+        Require(TextureClearKeys(uncovered, extent.width * extent.height * 4u) == DccKeys::Clear1111, "an uncovered cube texture with clear DCC keys must read as its clear value");
+        uncovered.dimension = TextureDimension::k2DArray;
+        uncovered.depthOrLastArray = 3u;
+        Require(TextureClearKeys(uncovered, extent.width * extent.height * 4u) == DccKeys::Clear1111, "an uncovered layered texture with clear DCC keys must read as its clear value");
+    }
+    resource.dimension = TextureDimension::k2D;
+    resource.depthOrLastArray = 0u;
+    resource.baseArray = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a 2D view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.dimension = TextureDimension::k1D;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a 1D view of a later layer over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.dimension = TextureDimension::k2D;
+    resource.baseArray = 0u;
+    resource.samples = 4u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multisampled texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a multisampled texture over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from the HTILE words");
+    resource.samples = 1u;
+    resource.mipCount = 3u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a multi-level texture over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    resource.mipCount = 1u;
+    resource.lastLevel = 2u;
+    Require(sample(0xfffc0000u, true) == DccKeys::Uncompressed, "a view exposing several levels over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+    Require(sample(0u, true) == DccKeys::Clear0000, "a multi-level view over an HTILE fill whose DCC bytes are uniform reads those keys, not a proof from level 0");
+    resource.lastLevel = 0u;
+    std::fill(words.begin(), words.end(), 0xfffc0000u);
+    NoteHtileDepthClear(address, bytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(ProvedClearKeys(resource, extent.width * extent.height * 4u, proofSlot) == DccKeys::Clear1111, "a proved lookup over an HTILE fill must give the clear depth");
+    }
+    forget();
+
+    resource.format = 7u;
+    resource.tileMode = TextureTileMode::kZ64KBX;
+    resource.dccPipeAligned = true;
+    resource.allocatedMipCount = 1u;
+    Require(sample(0xfffffff0u, false) == DccKeys::Clear1111, "a pipe-aligned Z texture must sample the uniform D16 depth clear without a registered fill");
+    Require(sample(0u, false) == DccKeys::Clear0000, "a pipe-aligned Z texture must sample a uniform clear to zero");
+    NoteCopyDestination(address + bytes - sizeof(std::uint32_t), sizeof(std::uint32_t));
+    Require(sample(0xfffffff0u, false) == DccKeys::Uncompressed,
+            "an unregistered pipe-aligned Z texture must read copied HTILE words as stored");
+    Require(sample(0xfffffff0u, true) == DccKeys::Clear1111,
+            "an explicit HTILE clear after a copy must supply the clear depth");
+    std::fill(words.begin(), words.end(), 0xfffffff0u);
+    words.back() = 0xfffc000fu;
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(TextureClearKeys(resource, extent.width * extent.height * 2u) == DccKeys::Uncompressed,
+                "a word at the end of the HTILE allocation that is expanded prevents proving a clear");
+    }
+    resource.tileMode = TextureTileMode::kR64KBX;
+    Require(sample(0xfffffff0u, false) == DccKeys::Uncompressed, "the same byte pattern on a render-target swizzle is not a depth clear");
+}
+
+void htileR16DepthSampleKeysTests() {
+    constexpr VkExtent2D extent{64, 64};
+    constexpr std::uint64_t guestBytes = extent.width * extent.height * 2u;
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource resource{};
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = 7;
+    resource.dccAddress = address;
+    Require(ResolveTextureFormat(resource.format) == VK_FORMAT_R16_UNORM, "guest format 7 must be the R16 unorm depth view");
+    DccKeyProof proofSlot;
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    };
+    const auto sample = [&](std::uint32_t word, bool filled, bool locked) {
+        std::fill(words.begin(), words.end(), word);
+        if (filled) NoteHtileDepthClear(address, bytes);
+        DccKeys keys;
+        if (locked) {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            keys = TextureClearKeys(resource, guestBytes);
+        } else {
+            keys = TextureClearKeys(resource, guestBytes);
+        }
+        forget();
+        return keys;
+    };
+    Require(sample(0xfffc0000u, true, true) == DccKeys::Clear1111, "an R16 depth view over an HTILE fill to 1.0 (stencil in HTILE) must sample as 1.0");
+    Require(sample(0xfffffff0u, true, true) == DccKeys::Clear1111, "an R16 depth view over an HTILE fill to 1.0 (depth only) must sample as 1.0");
+    Require(sample(0u, true, true) == DccKeys::Clear0000, "an R16 depth view over an HTILE fill to 0.0 must sample as 0.0");
+    Require(sample(0xfffc000fu, true, true) == DccKeys::Uncompressed, "an R16 depth view over expanded HTILE words must read its texels as stored");
+    Require(sample(0xfffc0000u, false, true) == DccKeys::Uncompressed, "an R16 depth view over HTILE words nothing filled must not read as a clear");
+    Require(sample(0xfffc0000u, true, false) == DccKeys::Uncompressed, "an R16 depth view read without the GPU lock must read a covered HTILE clear as stored");
+    std::fill(words.begin(), words.end(), 0u);
+    NoteHtileDepthClear(address, bytes);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        Require(ProvedClearKeys(resource, guestBytes, proofSlot) == DccKeys::Clear0000, "a proved lookup of an R16 depth view over an HTILE fill must give the clear depth");
+    }
+    forget();
+    resource.dimension = TextureDimension::k2DArray;
+    resource.depthOrLastArray = 3u;
+    Require(sample(0xfffc0000u, true, true) == DccKeys::Uncompressed, "a layered R16 depth view over an HTILE fill must take the DCC key path, which reads the mixed HTILE words as stored");
+}
+
+void htileFillDropTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> words(bytes / 4u, 0xfffc0000u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource resource{};
+    resource.width = extent.width;
+    resource.height = extent.height;
+    resource.format = 22;
+    resource.dccAddress = address;
+    const auto keys = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return TextureClearKeys(resource, extent.width * extent.height * 4u);
+    };
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address), bytes);
+    };
+    const auto base = RegisteredHtileFillCount();
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        Require(RegisteredHtileFillCount() == base + 1u, "a fill noted in dispatch preparation must be registered");
+        Require(keys() == DccKeys::Uncompressed, "a fill whose dispatch is not recorded yet must not prove a sampled clear");
+    }
+    Require(RegisteredHtileFillCount() == base, "a dispatch dropped after preparation must take its HTILE fill record back");
+    Require(keys() == DccKeys::Uncompressed, "a dispatch dropped after preparation must not leave a sampled clear");
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        fill.Commit();
+        Require(keys() == DccKeys::Clear1111, "a fill whose dispatch is recorded must prove the sampled clear");
+    }
+    Require(keys() == DccKeys::Clear1111, "a committed fill must stay registered after its dispatch returns");
+    forget();
+    NoteHtileDepthClear(address, bytes);
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        Require(keys() == DccKeys::Uncompressed, "a pending refill of a filled range must not prove a sampled clear");
+    }
+    Require(keys() == DccKeys::Clear1111, "a dropped refill must bring back the earlier recorded fill");
+    Require(RegisteredHtileFillCount() == base + 1u, "a dropped refill must leave exactly the earlier record");
+    forget();
+    {
+        PendingHtileFill outer;
+        NoteHtileDepthClear(address, bytes, 0u, outer.note);
+        {
+            PendingHtileFill inner;
+            NoteHtileDepthClear(address, bytes, 0u, inner.note);
+        }
+        Require(RegisteredHtileFillCount() == base + 1u && keys() == DccKeys::Uncompressed, "a dropped re-dispatch must leave the outer dispatch's fill pending");
+        outer.Commit();
+        Require(keys() == DccKeys::Clear1111, "the outer dispatch's fill must prove the clear once recorded");
+    }
+    forget();
+    {
+        PendingHtileFill outer;
+        NoteHtileDepthClear(address, bytes, 0u, outer.note);
+        {
+            PendingHtileFill inner;
+            NoteHtileDepthClear(address, bytes, 0u, inner.note);
+            inner.Commit();
+        }
+    }
+    Require(keys() == DccKeys::Clear1111, "an outer dispatch returning after its re-dispatch was recorded must keep the recorded fill");
+    forget();
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        forget();
+    }
+    Require(RegisteredHtileFillCount() == base, "a drop after the range was retired must not bring the record back");
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        NoteHtileDepthClear(address, bytes);
+    }
+    Require(keys() == DccKeys::Clear1111, "a drop must leave a later fill noted outside a dispatch");
+    forget();
+    Require(RegisteredHtileFillCount() == base, "the fill drop tests must leave the registry as they found it");
+}
+
+void htileDescriptorProofTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> storage(bytes / 4u + 16u);
+    const std::span words(storage.data() + 8u, bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource descriptor{};
+    descriptor.width = extent.width;
+    descriptor.height = extent.height;
+    descriptor.mipCount = 1u;
+    descriptor.allocatedMipCount = 1u;
+    descriptor.format = 7u;
+    descriptor.dimension = TextureDimension::k2D;
+    descriptor.tileMode = TextureTileMode::kZ64KBX;
+    descriptor.dccPipeAligned = true;
+    descriptor.dccAddress = address;
+    const auto forget = [&] {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(address - 32u), bytes + 64u);
+    };
+    const auto forgetCopies = [&] {
+        NoteHtileDepthClear(address - 32u, bytes + 64u);
+        forget();
+    };
+    const auto keysOf = [&](const GuestTextureResource& resource, std::uint32_t word) {
+        std::fill(words.begin(), words.end(), word);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return TextureClearKeys(resource, extent.width * extent.height * BytesPerElement(resource.format));
+    };
+    const auto stored = [&](const GuestTextureResource& resource, const std::string& what) {
+        Require(keysOf(resource, 0xfffffff0u) == DccKeys::Uncompressed, what + " must read the texels as stored, not the depth-only clear to 1.0");
+        Require(keysOf(resource, 0xfffc0000u) == DccKeys::Uncompressed, what + " must read the texels as stored, not the stencil-layout clear to 1.0");
+    };
+    forgetCopies();
+    for (const std::uint32_t format : {7u, 22u}) {
+        auto resource = descriptor;
+        resource.format = format;
+        const auto name = std::string(format == 7u ? "an R16 unorm" : "an R32 float") + " pipe-aligned Z descriptor without a fill";
+        Require(keysOf(resource, 0xfffffff0u) == DccKeys::Clear1111, name + " over depth-only words of a clear to 1.0 must sample 1.0");
+        Require(keysOf(resource, 0xfffc0000u) == DccKeys::Clear1111, name + " over stencil-layout words of a clear to 1.0 must sample 1.0");
+        Require(keysOf(resource, 0u) == DccKeys::Clear0000, name + " over words of a clear to 0.0 must sample 0.0");
+        Require(keysOf(resource, 0xfffc000fu) == DccKeys::Uncompressed, name + " over expanded words must read the texels as stored");
+        std::fill(words.begin(), words.end(), 0xfffffff0u);
+        words[words.size() / 2u] = 0xfffc000fu;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            Require(TextureClearKeys(resource, extent.width * extent.height * BytesPerElement(format)) == DccKeys::Uncompressed, name + " with one expanded word must read the texels as stored");
+        }
+        std::fill(words.begin(), words.end(), 0xfffc0000u);
+        Require(TextureClearKeys(resource, extent.width * extent.height * BytesPerElement(format)) == DccKeys::Uncompressed, name + " read without the GPU lock must read the texels as stored");
+    }
+    {
+        auto resource = descriptor;
+        resource.format = 56u;
+        stored(resource, "a colour format on a pipe-aligned Z descriptor");
+    }
+    for (const auto mode : {TextureTileMode::kR64KBX, TextureTileMode::kD64KBX, TextureTileMode::kS64KBX, TextureTileMode::kStandard64KB, TextureTileMode::kLinear}) {
+        auto resource = descriptor;
+        resource.tileMode = mode;
+        stored(resource, "a pipe-aligned descriptor of tile mode " + std::to_string(static_cast<int>(mode)));
+    }
+    {
+        auto resource = descriptor;
+        resource.dccPipeAligned = false;
+        stored(resource, "a Z descriptor whose metadata is not pipe-aligned");
+    }
+    {
+        auto resource = descriptor;
+        resource.dimension = TextureDimension::k2DArray;
+        resource.depthOrLastArray = 3u;
+        stored(resource, "a layered pipe-aligned Z descriptor");
+        resource.depthOrLastArray = 0u;
+        stored(resource, "a single-layer array pipe-aligned Z descriptor");
+        resource.dimension = TextureDimension::k2D;
+        resource.depthOrLastArray = 3u;
+        stored(resource, "a 2D pipe-aligned Z descriptor with a last-array field");
+        resource.depthOrLastArray = 2u;
+        resource.baseArray = 2u;
+        stored(resource, "a pipe-aligned Z view of a later layer");
+    }
+    for (const auto dimension : {TextureDimension::kCube, TextureDimension::k3D, TextureDimension::k2DMsaa, TextureDimension::k1D}) {
+        auto resource = descriptor;
+        resource.dimension = dimension;
+        stored(resource, "a pipe-aligned Z descriptor of dimension " + std::to_string(static_cast<int>(dimension)));
+    }
+    {
+        auto resource = descriptor;
+        resource.mipCount = 3u;
+        resource.allocatedMipCount = 3u;
+        stored(resource, "a multi-level pipe-aligned Z descriptor");
+        resource.mipCount = 1u;
+        stored(resource, "a one-level view of a multi-level pipe-aligned Z allocation");
+        resource.allocatedMipCount = 1u;
+        resource.lastLevel = 2u;
+        stored(resource, "a pipe-aligned Z view exposing several levels");
+        resource.lastLevel = 1u;
+        resource.baseLevel = 1u;
+        stored(resource, "a pipe-aligned Z view of a later level");
+    }
+    for (const std::uint32_t samples : {2u, 4u, 8u}) {
+        auto resource = descriptor;
+        resource.samples = samples;
+        stored(resource, "a pipe-aligned Z descriptor of " + std::to_string(samples) + " samples");
+    }
+
+    NoteCopyDestination(address + bytes / 2u, 16u);
+    stored(descriptor, "a pipe-aligned Z descriptor with copied metadata words in the middle");
+    stored(descriptor, "a pipe-aligned Z descriptor read again after a copy and no clear");
+    NoteHtileDepthClear(address, bytes / 2u);
+    forget();
+    stored(descriptor, "a pipe-aligned Z descriptor whose copied words a later fill of the other half did not cover");
+    NoteHtileDepthClear(address, bytes);
+    forget();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill over the whole metadata after a partial copy must give the descriptor its clear again");
+    NoteCopyDestination(address + bytes - 4u, 4u);
+    stored(descriptor, "a copy into the metadata after a fill");
+    forgetCopies();
+
+    NoteCopyDestination(address - 16u, 32u);
+    stored(descriptor, "a copy straddling the start of the metadata");
+    NoteHtileDepthClear(address, bytes);
+    forget();
+    stored(descriptor, "a copy straddling the start of the metadata that a fill of the metadata alone does not contain");
+    forgetCopies();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill containing the straddling copy must give the descriptor its clear again");
+
+    NoteCopyDestination(address + bytes / 2u, 16u);
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        stored(descriptor, "a copy into the metadata under a fill whose dispatch is not recorded yet");
+    }
+    forget();
+    stored(descriptor, "a copy into the metadata after a fill whose dispatch was dropped");
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        fill.Commit();
+    }
+    forget();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill whose dispatch was recorded must give the descriptor its clear again after a copy");
+    {
+        PendingHtileFill fill;
+        NoteHtileDepthClear(address, bytes, 0u, fill.note);
+        NoteCopyDestination(address + bytes / 2u, 16u);
+        fill.Commit();
+    }
+    forget();
+    stored(descriptor, "a copy into the metadata made after a fill was noted and before its dispatch was recorded");
+    forgetCopies();
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill noted after that copy must give the descriptor its clear again");
+
+    NoteCopyDestination(address - 32u, 16u);
+    NoteCopyDestination(address + bytes + 16u, 16u);
+    Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "copies next to the metadata but outside it must not stop the proof");
+    forgetCopies();
+}
+
 void packedFloatDccClearTests() {
     for (const bool alphaOnMsb : {false, true}) {
         for (const auto keys : {DccKeys::Clear0000, DccKeys::Clear0001, DccKeys::Clear1110, DccKeys::Clear1111}) {
@@ -460,6 +897,10 @@ void RunTextureFormatTests() {
     for (const std::uint32_t format : {1u, 2u, 5u, 6u, 14u, 15u, 18u, 19u, 56u, 57u, 60u, 61u, 128u, 130u, 169u, 171u, 173u, 181u}) Require(!IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must not sample the same through FORCE_DEGAMMA");
     convertedDccClearTests();
     singleDccKeysTests();
+    htileDepthSampleKeysTests();
+    htileR16DepthSampleKeysTests();
+    htileFillDropTests();
+    htileDescriptorProofTests();
     packedFloatDccClearTests();
     fillContractTests();
     gcnBufferFormatTests();
