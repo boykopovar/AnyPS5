@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import tracemalloc
 import unittest
 from unittest.mock import Mock, patch
 
@@ -80,6 +81,24 @@ class FrameReplayReportTests(unittest.TestCase):
                 self.assertEqual(metrics["replay_s" if metric == "fps" else "fps"]["n"], 1)
                 self.assertIsNone(result["pairs"][0]["metrics"][metric]["candidate"])
                 self.assertIsNone(result["paired_observations"][metric]["median_change_pct"])
+
+    def test_zero_millisecond_frames_count_in_observations_but_not_percentages(self):
+        runs = []
+        for iteration, p50 in ((1, 0), (2, 0), (3, 1)):
+            native = copy.deepcopy(NATIVE)
+            native["frame_ms"] = {"p50": p50, "p90": p50, "max": p50, "each": [p50, p50]}
+            assessment = report.parse_replay_result(json.dumps(native), HOST)
+            self.assertEqual(assessment["issues"], [])
+            runs += [{"phase": "trial", "iteration": iteration, "returncode": 0, "timed_out": False,
+                      "log_limit": False, "arm": arm, "assessment": copy.deepcopy(assessment)}
+                     for arm in ("baseline", "candidate")]
+        result = report.replay_comparison_report(
+            {"format": "aps5-frame-replay-comparison/1", "complete": True, "runs": runs})
+        for arm in ("baseline", "candidate"):
+            self.assertEqual(result["observations"][arm]["metrics"]["p50_ms"], {"n": 3, "median": 0, "min": 0, "max": 1})
+        self.assertEqual(result["pairs"][0]["metrics"]["p50_ms"], {"baseline": 0, "candidate": 0, "change": 0, "change_pct": None})
+        self.assertEqual(result["pairs"][2]["metrics"]["p50_ms"]["change_pct"], 0)
+        self.assertEqual(result["paired_observations"]["p50_ms"]["n"], 1)
 
     def test_saved_comparison_refuses_a_non_object_inputs_section(self):
         with self.assertRaisesRegex(ValueError, "comparison inputs must be an object"):
@@ -159,6 +178,18 @@ class FrameReplayReportTests(unittest.TestCase):
         self.assertEqual(parsed["raw"], raw)
         with self.assertRaisesRegex(ValueError, "contradictory invocation host reports"):
             report.parse_replay_host_report(raw + raw.replace("os: uname failed", "os: no source"), COMMIT)
+
+    def test_a_largest_log_is_parsed_without_holding_its_lines(self):
+        filler = "validation layer output\n"
+        text = HOST + filler * ((report.MAX_LOG_BYTES - len(HOST)) // len(filler))
+        tracemalloc.start()
+        try:
+            parsed = report.parse_replay_host_report(text, COMMIT)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(parsed["raw"], HOST)
+        self.assertLess(peak, 2 * report.MAX_LOG_BYTES)
 
     def test_validation_diagnostics_in_stdout_and_stderr(self):
         for stdout_bytes in (False, True):
@@ -451,9 +482,13 @@ class FrameReplaySweepTests(unittest.TestCase):
                     "runs": runs, "recipe": recipe, "issues": [],
                     "inputs": {name: report.replay_tree_manifest(directory) for name, directory in staged.items()}}
         (root / "comparison.json").write_text(json.dumps(original), encoding="utf-8")
-        metadata = {"format": original["format"], "artifacts": report.replay_tree_manifest(root)}
-        (root / "report.json").write_text(json.dumps(metadata), encoding="utf-8")
+        self.seal(root)
         return root
+
+    def seal(self, bundle):
+        metadata = {"format": "aps5-frame-replay-comparison/1",
+                    "artifacts": report.replay_tree_manifest(bundle, exclude=("report.json", "report.md"))}
+        (bundle / "report.json").write_text(json.dumps(metadata), encoding="utf-8")
 
     def sweep(self, *cases):
         before = report.replay_tree_manifest(self.root)
@@ -497,6 +532,34 @@ class FrameReplaySweepTests(unittest.TestCase):
         result = self.sweep(("First", first), ("Bad", second))
         self.assertEqual(result.returncode, 2)
         self.assertIn("Bad: bundle files differ from their pinned manifest", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_refuses_duplicate_runs_in_sealed_evidence(self):
+        first = self.bundle("first")
+        duplicate = self.bundle("duplicate")
+        comparison_path = duplicate / "comparison.json"
+        comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
+        comparison["runs"].append(comparison["runs"][1].copy())
+        comparison_path.write_text(json.dumps(comparison), encoding="utf-8")
+        self.seal(duplicate)
+
+        result = self.sweep(("First", first), ("Duplicate", duplicate))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("Duplicate: duplicate run evidence path: runs/trial-01-candidate", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_refuses_run_identity_in_process_evidence(self):
+        first = self.bundle("first")
+        conflicting = self.bundle("conflicting")
+        process_path = conflicting / "runs" / "trial-01-baseline" / "process.json"
+        process = json.loads(process_path.read_text(encoding="utf-8"))
+        process["arm"] = "candidate"
+        process_path.write_text(json.dumps(process), encoding="utf-8")
+        self.seal(conflicting)
+
+        result = self.sweep(("First", first), ("Conflicting", conflicting))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("Conflicting: process evidence contains run identity: runs/trial-01-baseline", result.stderr)
         self.assertEqual(result.stdout, "")
 
     def test_escapes_multiline_and_carriage_return_values_in_table_cells(self):
