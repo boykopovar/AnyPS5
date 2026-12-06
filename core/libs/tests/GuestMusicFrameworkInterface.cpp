@@ -14,7 +14,7 @@ void Require(bool value) {
 
 constexpr int invalidArgument = static_cast<int>(0x81797001u);
 constexpr int unknownHandle = static_cast<int>(0x81797003u);
-constexpr int mediaNotInitialized = static_cast<int>(0x8179000Du);
+constexpr int mediaNotInitialized = static_cast<int>(0x8179700Au);
 constexpr std::int32_t badHandle = 0x12345678;
 
 } // namespace
@@ -111,6 +111,31 @@ int main() {
     Require(sceMusicFwSetCurrentTime(newHandle, 12.5) == 0);
     Require(sceMusicFwGetCurrentTime(newHandle, &currentTime) == 0);
     Require(currentTime == 12.5);
+    std::int32_t playing = -1;
+    std::int32_t paused = -1;
+    std::int32_t stopped = -1;
+    std::int32_t ended = -1;
+    std::int32_t seeking = -1;
+    Require(sceMusicFwLoad(newHandle) == 0);
+    Require(sceMusicFwPlay(newHandle) == 0);
+    Require(sceMusicFwIsPlaying(newHandle, &playing) == 0);
+    Require(playing == 1);
+    Require(sceMusicFwIsPaused(newHandle, &paused) == 0);
+    Require(paused == 0);
+    Require(sceMusicFwIsStopped(newHandle, &stopped) == 0);
+    Require(stopped == 0);
+    Require(sceMusicFwPause(newHandle) == 0);
+    Require(sceMusicFwIsPlaying(newHandle, &playing) == 0);
+    Require(playing == 0);
+    Require(sceMusicFwIsPaused(newHandle, &paused) == 0);
+    Require(paused == 1);
+    Require(sceMusicFwStop(newHandle) == 0);
+    Require(sceMusicFwIsStopped(newHandle, &stopped) == 0);
+    Require(stopped == 1);
+    Require(sceMusicFwIsEnded(newHandle, &ended) == 0);
+    Require(ended == 0);
+    Require(sceMusicFwIsSeeking(newHandle, &seeking) == 0);
+    Require(seeking == 0);
     Require(sceMusicFwRemoveSrc(newHandle) == 0);
     Require(sceMusicFwGetVolume(newHandle, &volume) == unknownHandle);
     Require(sceMusicFwInitialize() == 0);
