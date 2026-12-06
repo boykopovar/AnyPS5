@@ -116,9 +116,11 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -282,18 +284,12 @@ int Fail() {
 
 template <typename T>
 bool CopyGuestInPreservingErrno(T& destination, const T* source) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyIn_nid_no_patch(&destination, source, sizeof(T));
-    errno = savedErrno;
-    return ok;
+    return GuestPtr<const T>(source).CopyIn(destination);
 }
 
 template <typename T>
 bool CopyGuestOutPreservingErrno(T* destination, const T& value) {
-    const int savedErrno = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
-    errno = savedErrno;
-    return ok;
+    return GuestPtr<T>(destination).CopyOut(value);
 }
 
 template <typename T>
@@ -304,13 +300,10 @@ T CopyIn(const T* source, const char* function) {
     return value;
 }
 
-std::int32_t* StoreReferences(LibreSslX509Store* store, const char* function) {
-    std::int32_t* const references = &store->references;
-    std::int32_t current{};
-    if (!CopyGuestInPreservingErrno(current, references) || !GuestWritable_nid_no_patch(references, sizeof(current)))
-        NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
-    return references;
-}
+struct SavedErrno {
+    int value = errno;
+    ~SavedErrno() { errno = value; }
+};
 
 }
 
@@ -322,8 +315,12 @@ LibreSslX509StoreContext* APS5_VABI X509_STORE_CTX_new_nid_postfix(void) {
 
 int APS5_VABI X509_STORE_CTX_init_nid_postfix(LibreSslX509StoreContext* context, LibreSslX509Store* store, LibreSsl3X509* leaf, LibreSslStack* untrusted) {
     if (!context) throw std::invalid_argument("X509_STORE_CTX_init: null context");
-    if (!GuestWritable_nid_no_patch(context, sizeof(LibreSslX509StoreContext)))
-        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    {
+        SavedErrno savedErrno;
+        const GuestArena::HostWrite write(context, sizeof(LibreSslX509StoreContext));
+        if (!write.Open() || !GuestWritable_nid_no_patch(context, sizeof(LibreSslX509StoreContext)))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     const LibreSslX509Store guestStore = store ? CopyIn(store, __func__) : LibreSslX509Store{};
     LibreSslX509StoreContext initialised{};
     initialised.error = InvalidCall;
@@ -379,7 +376,15 @@ void* APS5_VABI X509_STORE_CTX_get0_param_nid_postfix(LibreSslX509StoreContext* 
 
 int APS5_VABI X509_STORE_up_ref_nid_postfix(LibreSslX509Store* store) {
     if (!store) throw std::invalid_argument("X509_STORE_up_ref: null store");
-    std::atomic_ref<std::int32_t> count(*StoreReferences(store, __func__));
+    std::int32_t* const references = &store->references;
+    std::int32_t current{};
+    if (!CopyGuestInPreservingErrno(current, references))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    SavedErrno savedErrno;
+    const GuestArena::HostWrite write(references, sizeof(current));
+    if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(current)))
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    std::atomic_ref<std::int32_t> count(*references);
     auto previous = count.load();
     for (;;) {
         if (previous == std::numeric_limits<std::int32_t>::max()) throw std::overflow_error("X509_STORE_up_ref: reference count overflow");

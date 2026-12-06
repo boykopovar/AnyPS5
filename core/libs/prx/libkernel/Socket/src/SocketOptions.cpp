@@ -73,6 +73,7 @@ constexpr int GuestIpReceiveInterface = 20;
 constexpr int GuestIpReceiveTimeToLive = 65;
 constexpr std::uint32_t MulticastRequestWithIndex = 12;
 constexpr int GuestLocalPeerCredentials = 1;
+constexpr int GuestLocalConnectWait = 4;
 constexpr int ErrorNotSupported = 45;
 constexpr int ErrorAddressInUse = 48;
 constexpr int ErrorAddressNotAvailable = 49;
@@ -128,6 +129,18 @@ int NativeBoolean(int option) {
         case GuestOobInline: return SO_OOBINLINE;
         default: return -1;
     }
+}
+
+bool KeptAsBit(int option, int type) {
+#ifdef _WIN32
+    if (type == 1) return option == GuestBroadcast;
+    if (type == 2) return option == GuestKeepAlive || option == GuestOobInline;
+    return false;
+#else
+    static_cast<void>(option);
+    static_cast<void>(type);
+    return false;
+#endif
 }
 
 void EnsureBuffers(SocketOptionState& state, int family, int type) {
@@ -272,6 +285,10 @@ int SetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
             return 0;
         }
         const int enabled = number != 0 ? 1 : 0;
+        if (KeptAsBit(option, type)) {
+            state.keptFlags = enabled != 0 ? state.keptFlags | option : state.keptFlags & ~option;
+            return 0;
+        }
         if (::setsockopt(handle, SOL_SOCKET, NativeBoolean(option), reinterpret_cast<NativeOptionValue>(&enabled), sizeof(enabled))) return HostError();
         return 0;
     }
@@ -337,7 +354,9 @@ int GetSocketLevelOption(std::uintptr_t native, SocketOptionState& state, int fa
         return Copy(value, length, &time, sizeof(time));
     }
     int number = 0;
-    if (const int nativeOption = NativeBoolean(option); nativeOption != -1) {
+    if (KeptAsBit(option, type)) {
+        number = state.keptFlags & option;
+    } else if (const int nativeOption = NativeBoolean(option); nativeOption != -1) {
         int enabled = 0;
         socklen_t size = sizeof(enabled);
         if (::getsockopt(handle, SOL_SOCKET, nativeOption, reinterpret_cast<NativeOptionOutput>(&enabled), &size)) return HostError();
@@ -437,6 +456,14 @@ bool MulticastOption(int option) {
         option == GuestIpAddMembership || option == GuestIpDropMembership;
 }
 
+#ifdef _WIN32
+bool ZeroNetworkAddress(const in_addr& address) {
+    std::uint32_t bits;
+    std::memcpy(&bits, &address, sizeof(bits));
+    return bits != 0 && reinterpret_cast<const unsigned char*>(&address)[0] == 0;
+}
+#endif
+
 int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4, bool datagram, int option, const void* value, std::uint32_t length) {
     if (!ipv4) return ErrorInvalid;
     if (MulticastOption(option) && !datagram) return ErrorNotSupported;
@@ -462,6 +489,9 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
             const auto joinedInterface = static_cast<std::uint32_t>(*found);
             std::memcpy(&request.imr_interface, &joinedInterface, sizeof(joinedInterface));
         }
+#ifdef _WIN32
+        if (ZeroNetworkAddress(request.imr_interface)) return ErrorAddressNotAvailable;
+#endif
         if (::setsockopt(handle, IPPROTO_IP, join ? IP_ADD_MEMBERSHIP : IP_DROP_MEMBERSHIP, reinterpret_cast<NativeOptionValue>(&request), sizeof(request))) {
 #ifndef _WIN32
             if (errno == ENODEV) return ErrorAddressNotAvailable;
@@ -485,6 +515,9 @@ int SetIpLevelOption(std::uintptr_t native, SocketOptionState& state, bool ipv4,
         } else {
             if (const int fault = ReadValue(&address, value, sizeof(address))) return fault;
         }
+#ifdef _WIN32
+        if (ZeroNetworkAddress(address)) return ErrorAddressNotAvailable;
+#endif
         if (::setsockopt(handle, IPPROTO_IP, IP_MULTICAST_IF, reinterpret_cast<NativeOptionValue>(&address), sizeof(address))) return HostError();
         std::memcpy(&state.multicastInterface, &address, sizeof(address));
         return 0;
@@ -566,13 +599,13 @@ int SetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, const void*
     return 0;
 }
 
-int GetLocalLevelOption(const LocalCredentials* credentials, bool stream, int option, void* value, std::uint32_t* length) {
+int GetLocalLevelOption(const LocalCredentials* credentials, bool stream, bool connectWait, int option, void* value, std::uint32_t* length) {
     if (option == GuestLocalPeerCredentials) {
         if (credentials == nullptr) return stream ? ErrorNotConnected : ErrorInvalid;
         return Copy(value, length, credentials, sizeof(*credentials));
     }
-    const int disabled = 0;
-    return Copy(value, length, &disabled, sizeof(disabled));
+    const int enabled = option == GuestLocalConnectWait && connectWait ? 1 : 0;
+    return Copy(value, length, &enabled, sizeof(enabled));
 }
 
 int GetIpv6LevelOption(std::uintptr_t native, bool ipv6, int option, void* value, std::uint32_t* length) {

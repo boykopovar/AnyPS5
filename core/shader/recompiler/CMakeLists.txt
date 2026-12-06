@@ -8,6 +8,9 @@ function(add_shader_recompiler target runtimeTarget)
         set(SPIRV-Headers_SOURCE_DIR "${ANYPS5_SPIRV_HEADERS_SOURCE_DIR}")
         set(SPIRV_SKIP_EXECUTABLES ON)
         set(SPIRV_SKIP_TESTS ON)
+    if(MINGW)   
+        set(SKIP_SPIRV_TOOLS_INSTALL ON)
+    endif()
         set(SPIRV_TOOLS_BUILD_STATIC ON)
         set(SPIRV_WERROR OFF)
         set(BUILD_SHARED_LIBS OFF)
@@ -109,6 +112,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/MaskedSelectEliminator.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/TessellationLowering.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/QuadHelperProof.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/ImageOverwriteProof.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/ResourceTracker.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/ResourceMaterializer.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/BindingAllocator.cpp
@@ -118,6 +122,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/DenormalFlushEliminator.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/VectorWindowIndexNarrower.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/NanPayloadEliminator.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/NanFlagPruner.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/VectorWindowStoreEliminator.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/RedundantValueEliminator.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/Optimization/src/SrtWalker/SrtAddressArithmetic.cpp
@@ -268,8 +273,18 @@ function(add_shader_recompiler target runtimeTarget)
             DepthBitsTextureWidth
             ExactF32Arithmetic
             HashBytes
+            ImageOverwriteCovers
             LayoutBarycentricEmulation
             MeshBarycentricLayoutOf
+            NanSpeculation
+            NanSpeculationFallbacks
+            NanSpeculationRetryScope
+            NoteNanSpeculationFallback
+            RestoreNanSpeculation
+            InjectNanSpeculationFailures
+            NanSpeculationRetry
+            NanSpeculationStageCount
+            NanSpeculationStats
             NativeCachePath_nid_no_patch
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
@@ -285,11 +300,13 @@ function(add_shader_recompiler target runtimeTarget)
             RayTracingStrict
             RayTracingMiss
             ReadWholeFile
+            RetargetTableCallPointer
             SetDiagnosticSink
             Recompile
             RecompileCacheKey::ContextHash
             RecompileCacheKey::SealFeatureDigest
             RecompileResult
+            MetadataBytes
             PrepareShader
             GetPreparedCode
             PreparedShaderInvocation::TryCreate
@@ -339,6 +356,8 @@ function(add_shader_recompiler target runtimeTarget)
             BuildSplitTableCallPrograms
             ContinueTableCall
             BuildTableCallContinuation
+            PrepareTableCallContinuation
+            BuildTableCallContinuationCallee
             SplitStateAbi::TotalSlots
             SplitStateAbi::TargetSlot
             SplitStateAbi::SlotCount
