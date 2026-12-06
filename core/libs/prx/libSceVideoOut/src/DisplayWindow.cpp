@@ -229,7 +229,7 @@ void DisplayWindow::UpdateTitle() {
         SDL_SetWindowTitle(window, text);
     }
     if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch());
-    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && (frameNum == 1 || frameNum % 30 == 0)) telemetry->EmitPresent(frameNum, currentFps);
+    if (auto* telemetry = VideoOutTelemetry::Instance(); telemetry != nullptr && VideoOutTelemetry::SamplePresent(frameNum)) telemetry->EmitPresent(frameNum, currentFps);
 }
 
 void DisplayWindow::installSubclass() {
