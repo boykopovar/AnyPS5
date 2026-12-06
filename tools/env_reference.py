@@ -31,6 +31,7 @@ READER_TOKENS = {
     "kibSetting": ("kibSetting",),
     "EnvInt": ("EnvInt",),
     "configured": ("configured", "PipelineSwitch"),
+    "SwitchOn": ("SwitchOn",),
     "environmentCount": ("environmentCount",),
     "EnvironmentNumber": ("EnvironmentNumber",),
     "GetEnvironmentVariableA": ("GetEnvironmentVariableA",),
@@ -51,7 +52,7 @@ SKIP = {"build", "build-linux", "build-relinker", "3rdparty", ".git"}
 INTEGER_READERS = {"kibSetting", "MaskFromEnvironment", "EnvInt", "configured", "environmentCount", "EnvironmentNumber",
                    "MebibytesFromEnvironment"}
 IDENTIFIER_READERS = ("getenv", "IsEnvironmentSet", "MaskFromEnvironment", "kibSetting", "EnvInt", "configured",
-                      "PipelineSwitch", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment")
+                      "PipelineSwitch", "SwitchOn", "environmentCount", "EnvironmentNumber", "MebibytesFromEnvironment")
 STRING_READERS = {"GetEnvironmentVariableA", "GetEnvironmentVariableW", "addWideString"}
 NULL_TEST = re.compile(r"[!=]=\s*(nullptr|NULL|0)\b|!\s*(?:std::)?_?w?getenv\s*\(")
 INTEGER_TEST = re.compile(r"\b(atoi|strtol|strtoul|strtoll|strtoull|stoi|stol|stoul|from_chars|atoi64|_wtoi|_wtol|_wtoi64)\s*\(")
@@ -89,6 +90,7 @@ def forms(prefixes=PREFIXES):
         ("EnvironmentPath", re.compile(r'\bEnvironmentPath\(\s*L"(?P<name>' + name + r')"\s*,\s*"(?P=name)"\s*\)')),
         ("CapturedEnvironmentEntry", re.compile(r'[A-Za-z_]\w*(?:\s*\[\s*[^\]]*\s*\])?\s*\.first\s*==\s*'
                                                 r'"(?P<name>' + name + r')"')),
+        ("SwitchOn", re.compile(r'\bSwitchOn\(\s*"(?P<name>' + name + r')"\s*\)')),
     )
     return tuple((reader, re.compile(form.pattern.replace(r"\(", r"\s*\(", 1), form.flags)) for reader, form in readers)
 
@@ -586,8 +588,6 @@ def identifier_reads(code, constants, shadowed, prefixes=PREFIXES):
 
 
 def reads(roots, prefixes=PREFIXES):
-    found = {}
-    prefixes = tuple(prefixes)
     raw_sources = []
     for root in roots:
         for path in source_files(root):
@@ -596,6 +596,12 @@ def reads(roots, prefixes=PREFIXES):
             except (OSError, UnicodeDecodeError) as error:
                 raise ValueError(f"cannot read {path.as_posix()}: {error}") from error
             raw_sources.append((path, raw))
+    return reads_from_sources(raw_sources, prefixes)
+
+
+def reads_from_sources(raw_sources, prefixes=PREFIXES):
+    found = {}
+    prefixes = tuple(prefixes)
     raw_by_path = dict(raw_sources)
     cleaned = {}
     uncommented_cache = {}
@@ -679,6 +685,21 @@ def reads(roots, prefixes=PREFIXES):
     return found
 
 
+def reads_with_includes(seeds, paths, load):
+    index = _source_index(paths)
+    sources = {}
+    pending = list(seeds)
+    while pending:
+        path = pending.pop()
+        if path in sources:
+            continue
+        raw = load(path)
+        sources[path] = raw
+        if "#" in raw and "include" in raw:
+            pending.extend(_resolve_includes(path, cpp_reads(raw), index))
+    return reads_from_sources(list(sources.items()))
+
+
 def documented(path, prefixes=PREFIXES):
     try:
         return set(documented_pattern(prefixes).findall(Path(path).read_text(encoding="utf-8")))
@@ -756,9 +777,10 @@ def main(argv=None):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
     parser = argparse.ArgumentParser(
         description="list the environment names the code reads, or check them against a reference document")
-    parser.add_argument("--check", action="store_true",
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--check", action="store_true",
                         help="compare the names the code reads with the document and fail on a mismatch")
-    parser.add_argument("--table", action="store_true",
+    output.add_argument("--table", action="store_true",
                         help="emit the reference table rows, grouped by library")
     parser.add_argument("--doc", default=DOC, help="reference document to check (default: %(default)s)")
     parser.add_argument("--root", action="append", default=None,

@@ -113,6 +113,7 @@ class RawLiteralCommentTests(unittest.TestCase):
         check.tree = set()
         check.status = {}
         check.findings = []
+        check.deletions = {}
         lines = source.split("\n")
         check.added = {self.path: [(number, lines[number - 1]) for number in added]}
         with patch.object(check, "show", return_value=source), patch.object(check, "duplicates"):
@@ -166,6 +167,7 @@ class LicenseHeaderCommentTests(unittest.TestCase):
         check.tree = set()
         check.status = {}
         check.findings = []
+        check.deletions = {}
         lines = source.split("\n")
         check.added = {self.path: [(number, lines[number - 1]) for number in added]}
         with patch.object(check, "show", return_value=source), patch.object(check, "duplicates"):
@@ -235,6 +237,7 @@ class HashCommentTests(unittest.TestCase):
         check.tree = set()
         check.status = {}
         check.findings = []
+        check.deletions = {}
         lines = source.split("\n")
         check.added = {path: [(number, lines[number - 1]) for number in added]}
         with patch.object(check, "show", return_value=source), patch.object(check, "duplicates"):
@@ -531,6 +534,112 @@ class SilentStubSectionTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
         self.assertIn("docs/dev/debt/libSceExample.md:5: error: [debt-file]", result.stdout)
         self.assertIn("docs/dev/TechnicalDebt.md", result.stdout)
+
+
+class SilentStubBodyEditTests(unittest.TestCase):
+    path = "core/libs/prx/libSceExample/Export.cpp"
+    unlisted = "# libSceExample technical debt\n\n### Functional\n\n- [sceExampleOpen](../../../core/libs/prx/libSceExample/Export.cpp) (libSceExample) - unknown signature\n"
+    listed = "# libSceExample technical debt\n\n### Silent stubs\n\n- [sceExampleOpen](../../../core/libs/prx/libSceExample/Export.cpp) (libSceExample) - returns 0 as the module does\n"
+    throwing = "int APS5_VABI sceExampleOpen(void) {\n    NotImplemented_nid_no_patch(__func__);\n    return 0;\n}\n"
+    constant = "int APS5_VABI sceExampleOpen(void) {\n    return 0;\n}\n"
+    working = "int APS5_VABI sceExampleClose(int handle) {\n    return handle < 0 ? -1 : 0;\n}\n"
+    stub = "int APS5_VABI sceExampleStub(void) {\n    return 0;\n}\n"
+
+    def check_edit(self, before, after, debt=unlisted, fragment=None):
+        checker = Path(__file__).resolve().parents[1] / "check_conventions.py"
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+
+            def git(*args):
+                return subprocess.run(
+                    ["git", "-c", f"safe.directory={root}", "-c", "user.name=Conventions Test",
+                     "-c", "user.email=test@example.com", "-c", "commit.gpgsign=false", *args],
+                    cwd=root, capture_output=True, text=True, check=True,
+                )
+
+            git("init", "-q")
+            (root / "docs/dev/debt").mkdir(parents=True)
+            (root / "docs/dev/TechnicalDebt.md").write_text("# Project technical debt\n", encoding="utf-8")
+            (root / "docs/dev/debt/libSceExample.md").write_text(debt, encoding="utf-8")
+            source = root / self.path
+            source.parent.mkdir(parents=True)
+            source.write_text(before, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "feat: add example exports")
+            source.write_text(after, encoding="utf-8")
+            if fragment is not None:
+                (root / "docs/dev/debt/changes").mkdir()
+                (root / "docs/dev/debt/changes/example.md").write_text(fragment, encoding="utf-8")
+            git("add", ".")
+            git("commit", "-qm", "fix: change example exports")
+            env = {key: value for key, value in os.environ.items()
+                   if key not in ("GITHUB_EVENT_PATH", "GITHUB_STEP_SUMMARY", "GITHUB_ACTIONS")}
+            env.update(GIT_CONFIG_COUNT="1", GIT_CONFIG_KEY_0="safe.directory", GIT_CONFIG_VALUE_0=str(root))
+            return subprocess.run(
+                [sys.executable, str(checker), "--base", "HEAD~1"],
+                cwd=root, capture_output=True, text=True, env=env, timeout=120,
+            )
+
+    def require_rejected(self, before, after, line, name="sceExampleOpen", debt=unlisted, fragment=None):
+        result = self.check_edit(before, after, debt, fragment)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"{self.path}:{line}: error: [silent-stub]", result.stdout)
+        self.assertIn(name, result.stdout)
+        self.assertEqual(result.stdout.count("[silent-stub]"), 1, result.stdout)
+
+    def require_accepted(self, before, after, debt=unlisted, fragment=None):
+        result = self.check_edit(before, after, debt, fragment)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertNotIn("[silent-stub]", result.stdout)
+
+    def fragment(self, section):
+        return f"# libSceExample\n\n## add {section}\n\n- [sceExampleOpen](../../../core/libs/prx/libSceExample/Export.cpp) (libSceExample) - returns 0 as the module does\n"
+
+    def test_body_edit_listed_by_a_fragment_is_accepted(self):
+        self.require_accepted(self.throwing, self.constant, fragment=self.fragment("Silent stubs"))
+
+    def test_new_stub_listed_by_a_fragment_is_accepted(self):
+        self.require_accepted(self.working, self.working + "\n" + self.constant, fragment=self.fragment("Silent stubs"))
+
+    def test_fragment_outside_silent_stubs_does_not_exempt_a_body_edit(self):
+        self.require_rejected(self.throwing, self.constant, 1, fragment=self.fragment("Functional"))
+
+    def test_deleting_the_throw_reports_the_export(self):
+        self.require_rejected(self.working + "\n" + self.throwing, self.working + "\n" + self.constant, 5)
+
+    def test_replacing_the_throw_with_a_constant_reports_the_export(self):
+        after = self.throwing.replace("    NotImplemented_nid_no_patch(__func__);\n    return 0;\n", "    return 5;\n")
+        self.require_rejected(self.throwing, after, 1)
+
+    def test_deleting_the_last_body_line_before_the_brace_reports_the_export(self):
+        before = "int APS5_VABI sceExampleOpen(void) {\n    return 0;\n    NotImplemented_nid_no_patch(__func__);\n}\n"
+        self.require_rejected(before, self.constant, 1)
+
+    def test_editing_the_signature_reports_the_export_once(self):
+        after = self.constant.replace("(void)", "(int unused)")
+        self.require_rejected(self.throwing, after, 1)
+
+    def test_body_edit_of_a_listed_export_is_accepted(self):
+        self.require_accepted(self.throwing, self.constant, self.listed)
+
+    def test_body_edit_that_still_throws_is_accepted(self):
+        after = self.throwing.replace("    return 0;\n", "    return -1;\n")
+        self.require_accepted(self.throwing, after)
+
+    def test_edit_of_a_working_export_beside_an_untouched_stub_is_accepted(self):
+        before = self.stub + "\n" + self.working
+        self.require_accepted(before, before.replace("handle < 0", "handle <= 0"))
+
+    def test_deleting_lines_between_untouched_stubs_is_accepted(self):
+        before = self.stub + "\n\n" + self.stub.replace("Stub", "OtherStub")
+        self.require_accepted(before, before.replace("}\n\n\n", "}\n\n"))
+
+    def test_deleting_a_whole_export_beside_an_untouched_stub_is_accepted(self):
+        self.require_accepted(self.stub + "\n" + self.throwing, self.stub)
+
+    def test_stub_body_in_a_test_source_is_ignored(self):
+        self.path = "core/libs/prx/libSceExample/tests/Example.cpp"
+        self.require_accepted(self.throwing, self.constant)
 
 
 class TestFixtureExportTests(unittest.TestCase):

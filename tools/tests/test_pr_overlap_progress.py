@@ -129,6 +129,32 @@ class ProgressTests(unittest.TestCase):
             with patch.object(pr_overlap, "_repository_root", return_value=Path(directory)):
                 self.assertEqual(pr_overlap.missing_commits([head, absent, tree]), [absent, tree])
 
+    def holds_without_fetching(self, repository, commit):
+        return subprocess.run(["git", "-C", str(repository), "cat-file", "-e", commit],
+                              env=dict(os.environ, GIT_NO_LAZY_FETCH="1"), capture_output=True).returncode == 0
+
+    def test_missing_commits_leaves_a_promised_commit_on_the_remote(self):
+        with tempfile.TemporaryDirectory() as directory:
+            environment = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@t", GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@t")
+            server = Path(directory) / "server"
+            clone = Path(directory) / "clone"
+            probe = Path(directory) / "probe"
+            subprocess.run(["git", "init", "-q", str(server)], check=True, env=environment)
+            subprocess.run(["git", "-C", str(server), "config", "uploadpack.allowFilter", "true"], check=True)
+            subprocess.run(["git", "-C", str(server), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True)
+            subprocess.run(["git", "-C", str(server), "commit", "-q", "--allow-empty", "-m", "first"], check=True, env=environment)
+            for repository in (clone, probe):
+                subprocess.run(["git", "clone", "-q", "--filter=blob:none", server.as_uri(), str(repository)], check=True, env=environment)
+            subprocess.run(["git", "-C", str(server), "commit", "-q", "--allow-empty", "-m", "second"], check=True, env=environment)
+            first, second = subprocess.run(["git", "-C", str(server), "rev-parse", "HEAD~1", "HEAD"], check=True, capture_output=True, text=True).stdout.split()
+            if self.holds_without_fetching(probe, second):
+                self.skipTest("this Git ignores GIT_NO_LAZY_FETCH")
+            promisor = subprocess.run(["git", "-C", str(clone), "config", "remote.origin.promisor"], capture_output=True, text=True).stdout.strip()
+            self.assertEqual(promisor, "true")
+            with patch.object(pr_overlap, "_repository_root", return_value=clone):
+                self.assertEqual(pr_overlap.missing_commits([first, second]), [second])
+            self.assertFalse(self.holds_without_fetching(clone, second))
+
     def test_missing_commits_fetches_everything_when_git_fails(self):
         with patch.object(pr_overlap.subprocess, "run", side_effect=OSError("no git")), \
                 patch.object(pr_overlap, "_repository_root", return_value=Path(".")):

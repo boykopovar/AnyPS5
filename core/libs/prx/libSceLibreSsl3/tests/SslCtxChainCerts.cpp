@@ -198,7 +198,7 @@ void TestReleaseWithOwnedSubAllocations() {
 
     auto* sigAlg = static_cast<LibreSsl3X509Algor*>(Callocate_nid_no_patch(1, sizeof(LibreSsl3X509Algor)));
     auto* algObject = static_cast<Asn1Object_nid_no_patch*>(Callocate_nid_no_patch(1, sizeof(Asn1Object_nid_no_patch)));
-    algObject->flags = 0x08;
+    algObject->flags = 0x01 | 0x08;
     algObject->data = static_cast<unsigned char*>(Allocate_nid_no_patch(8));
     sigAlg->algorithm = algObject;
     cert->sigAlg = sigAlg;
@@ -386,7 +386,7 @@ void TestAllocationTracking() {
 }
 
 int main() {
-    std::array<void*, 7> api{
+    std::array<void*, 10> api{
         reinterpret_cast<void*>(Allocate_nid_no_patch),
         reinterpret_cast<void*>(Free_nid_no_patch),
         reinterpret_cast<void*>(Callocate_nid_no_patch),

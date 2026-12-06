@@ -2,7 +2,6 @@ import argparse
 import codecs
 import hashlib
 import importlib
-import io
 import json
 import os
 import re
@@ -355,7 +354,7 @@ def missing_commits(commits):
     try:
         out = subprocess.run(
             ["git", "cat-file", "--batch-check=%(objectname) %(objecttype)"],
-            cwd=_repository_root(), input="\n".join(commits) + "\n",
+            cwd=_repository_root(), input="\n".join(commits) + "\n", env=dict(os.environ, GIT_NO_LAZY_FETCH="1"),
             capture_output=True, text=True, check=True,
         ).stdout
     except (OSError, subprocess.CalledProcessError):
@@ -1111,11 +1110,15 @@ def pull_requests_with(names, prs, jobs):
 
 
 def library_status(ref, library):
-    archive = subprocess.run(["git", *GIT_CONFIG, "archive", "--format=tar", ref, "--", library], capture_output=True, check=True).stdout
     scanner = importlib.import_module("progress")
     with tempfile.TemporaryDirectory() as root:
-        with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
-            tar.extractall(root, filter="data")
+        archive = Path(root, "library.tar")
+        git("archive", "--format=tar", "-o", str(archive), ref, "--", library)
+        with tarfile.open(archive) as tar:
+            if hasattr(tarfile, "data_filter"):
+                tar.extractall(root, filter="data")
+            else:
+                tar.extractall(root)
         group = scanner.scan_library(Path(root, library))
     status = {canonical(name): "stub" for name in group["todo_names"]}
     status.update({canonical(name): "implemented" for name in group["done_names"]})
