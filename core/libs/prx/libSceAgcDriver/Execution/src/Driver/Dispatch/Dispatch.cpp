@@ -916,8 +916,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (!bounded) NoteItemFallback(ItemFallback::Writes);
             drainSite = "item_writes_unbounded";
         }
-        if (pipelined) (lateItem ? itemMisses : itemRecipeLess).fetch_add(1, std::memory_order_relaxed);
-        else if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
+        if (pipelined) {
+            if (!htileFill.Noted()) (lateItem ? itemMisses : itemRecipeLess).fetch_add(1, std::memory_order_relaxed);
+        } else if (DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, drainSite);
     }
     if (pipelined && htileFill.Noted()) {
         pipelined = false;

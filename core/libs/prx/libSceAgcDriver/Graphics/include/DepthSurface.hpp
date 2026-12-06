@@ -111,7 +111,7 @@ public:
     PendingHtileFill& operator=(const PendingHtileFill&) = delete;
     ~PendingHtileFill() { DropHtileFill(note); }
     void Commit() { CommitHtileFill(note); }
-    bool Noted() const { return note.spanId != 0u; }
+    bool Noted() const { return note.serial != 0u || note.spanId != 0u; }
     HtileFillNote note;
 };
 enum class HtileSample { Unknown, Stored, ClearZero, ClearOne };
