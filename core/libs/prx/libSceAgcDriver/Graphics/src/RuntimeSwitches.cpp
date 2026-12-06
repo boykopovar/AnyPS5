@@ -63,7 +63,10 @@ struct SwitchValues {
             std::getenv("APS5_PROVEN_OVERWRITE") != nullptr,
             std::getenv("APS5_NO_SIZE_ONLY_SURFACE_BYTES") != nullptr,
             std::getenv("APS5_NO_SPACE_REUSE_RECORDS") != nullptr,
-            std::getenv("APS5_PIPELINE_DISPATCH_MISSES") != nullptr,
+            [] {
+                const char* text = std::getenv("APS5_PIPELINE_DISPATCH_MISSES");
+                return text == nullptr || (text[0] != '\0' && text[0] != '0');
+            }(),
             std::getenv("APS5_NO_MEMO_PENDING_COLLECT") != nullptr,
             std::getenv("APS5_NO_SHARED_COLLECT_WALKS") != nullptr,
             std::getenv("APS5_NO_EXTENDED_FAST_PROOFS") != nullptr,

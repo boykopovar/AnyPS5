@@ -337,9 +337,9 @@ void Driver::recordStageDataPositions(DispatchVariant& variant, const ShaderReco
     variant.dataSlots.resize(kept);
 }
 
-void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawParameters& drawParameters, const std::optional<Graphics::IndirectDrawPath>& indirectCpu, const std::vector<DrawProgram>& programs, const std::vector<StageCapture>& stageCaptures, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, const std::vector<std::vector<Graphics::DecodeRead>>& decodeReads, bool verifyHit, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<StageDataHit>& stageData, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::uint64_t drawKey, bool registerKey, const std::shared_ptr<const DrawDecode>& decode, DrawPhaseTiming& phaseTiming, const std::vector<bool>& reused, const std::shared_ptr<DrawEntry>& entry, std::uint64_t shapeKey, bool shapeNeedsEntry) {
+void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawParameters& drawParameters, const std::optional<Graphics::IndirectDrawPath>& indirectCpu, const std::vector<DrawProgram>& programs, const std::vector<StageCapture>& stageCaptures, const std::vector<std::optional<ShaderRecompiler::ShaderVertexStageInfo>>& vertexInfos, const std::vector<std::vector<Graphics::DecodeRead>>& decodeReads, bool verifyHit, const std::vector<std::shared_ptr<DispatchVariant>>& matched, const std::vector<StageDataHit>& stageData, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::uint64_t drawKey, bool registerKey, const std::shared_ptr<const DrawDecode>& decode, DrawPhaseTiming& phaseTiming, const std::vector<bool>& reused, const std::shared_ptr<DrawEntry>& entry, std::uint64_t shapeKey, bool shapeNeedsEntry, const DrawRelocationPending& relocationPending) {
     const bool cacheable = useDrawEntries && !drawHit && (drawCacheIndirect() || !(drawParameters.indirect && indirectCpu));
-    const bool admitted = cacheable && (verifyHit || admitDrawKey(drawKey, registerKey && drawDataHits() ? shapeKey : 0));
+    const bool admitted = cacheable && (verifyHit || admitDrawKey(drawKey, registerKey && drawDataHits() ? shapeKey : 0, relocationPending));
     const bool replaceShape = cacheable && !admitted && shapeNeedsEntry;
     if (admitted || replaceShape) {
         phaseTiming.Phase(DrawRowVectors);
@@ -364,7 +364,23 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             if (vertexInfos[i]) variant->vertexInfo = std::make_shared<const ShaderRecompiler::ShaderVertexStageInfo>(*vertexInfos[i]);
 
             std::vector<ShaderRecompiler::MemoryRegion> regions(stageCapture.regions.begin(), stageCapture.regions.end());
-            for (const auto& read : decodeReads[i]) regions.push_back({read.address, read.Bytes()});
+            std::uint64_t vertexTableWords = 0;
+            if (drawRelocationEnabled() && vertexInfos[i] && vertexInfos[i]->fetchEmbedded && vertexInfos[i]->resourcesNum > 0 && !decodeReads[i].empty() && programs[i].firstUserSgpr <= 8u) {
+                const auto hidden = 8u - programs[i].firstUserSgpr;
+                const auto attribWord = vertexInfos[i]->fetchAttribReg + hidden;
+                const auto bufferWord = vertexInfos[i]->fetchBufferReg + hidden;
+                if (attribWord + 1u < 64u && bufferWord + 1u < 64u) {
+                    const auto candidate = (std::uint64_t{3} << attribWord) | (std::uint64_t{3} << bufferWord);
+                    const auto usedBySrt = stageCapture.userDataUse.asBase | stageCapture.userDataUse.asValue | stageCapture.compiled->userDataRegisterReads;
+                    const auto& forwarded = stageCapture.compiled->shaderDataUserWords;
+                    const bool forwardedHit = std::any_of(forwarded.begin(), forwarded.end(), [&](std::uint32_t slot) { return slot < 64u && ((candidate >> slot) & 1u) != 0; });
+                    if ((candidate & usedBySrt) == 0 && !forwardedHit) vertexTableWords = candidate;
+                }
+            }
+            variant->vertexTableWords = vertexTableWords;
+            if (vertexTableWords == 0) {
+                for (const auto& read : decodeReads[i]) regions.push_back({read.address, read.Bytes()});
+            }
             std::stable_sort(regions.begin(), regions.end(), [](const ShaderRecompiler::MemoryRegion& a, const ShaderRecompiler::MemoryRegion& b) { return a.guestAddress < b.guestAddress; });
             std::uint64_t decodePointerWords = 0;
             bool readsContained = !decodeReads[i].empty();
@@ -373,9 +389,9 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
                     readsContained = false;
                     break;
                 }
-                decodePointerWords |= std::uint64_t {1} << read.word;
+                decodePointerWords |= std::uint64_t{1} << read.word;
             }
-            const bool relocatable = decodeReads[i].empty() || readsContained;
+            const bool relocatable = vertexTableWords != 0 || decodeReads[i].empty() || readsContained;
             auto use = stageCapture.userDataUse;
             if (readsContained) {
                 use.asBase |= decodePointerWords & ~use.asValue;
@@ -385,8 +401,8 @@ void Driver::cacheDrawStages(bool useDrawEntries, bool drawHit, const Pm4::DrawP
             }
             tagVariantRuns(*variant, regions, use, relocatable, programs[i].hiddenUserWords, stageCapture.supplied);
             variant->decodePointerWords = decodePointerWords & variant->relocatableWords;
-            if (relocatable) tagUserValueWords(*variant, programs[i]);
             if (drawStageDataHits() && stageCapture.capture != nullptr && !stageCapture.capture->readTrace.leaves.empty()) recordStageDataPositions(*variant, *stageCapture.capture, decodeReads[i]);
+            if (relocatable) tagUserValueWords(*variant, programs[i]);
             if (traceDrawCache() && entry != nullptr && matched[i] == nullptr && i < entry->stages.size()) {
                 const auto& variants = entry->stages[i];
                 const auto front = std::find_if(variants.begin(), variants.end(), [&](const std::shared_ptr<DispatchVariant>& kept) { return kept->pushOffset == variant->pushOffset; });

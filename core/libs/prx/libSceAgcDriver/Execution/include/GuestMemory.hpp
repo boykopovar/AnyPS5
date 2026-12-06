@@ -187,6 +187,13 @@ std::uint64_t OwnProofBreaks();
 void BreakProofs();
 void BreakProofsRange(std::uint64_t address, std::size_t bytes);
 void MarkProofThread();
+struct ProofQuietLockScope {
+    bool previous;
+    explicit ProofQuietLockScope(bool active = true);
+    ~ProofQuietLockScope();
+    ProofQuietLockScope(const ProofQuietLockScope&) = delete;
+    ProofQuietLockScope& operator=(const ProofQuietLockScope&) = delete;
+};
 std::uint64_t CollectEpoch();
 std::uint64_t CollectEpochBumps();
 void SetCollectPrefetch(bool enabled);

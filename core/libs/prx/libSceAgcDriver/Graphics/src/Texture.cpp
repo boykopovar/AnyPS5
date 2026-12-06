@@ -558,7 +558,10 @@ static VkDeviceSize BindSparseLevels(const Context& context, OwnedImage& owned, 
         std::unique_lock<std::mutex> queueLock;
         std::unique_lock<GuestMemory::GpuMutexType> gpuLock;
         if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
-        else gpuLock = std::unique_lock(GuestMemory::GpuMutex());
+        else {
+            gpuLock = std::unique_lock(GuestMemory::GpuMutex());
+            Recorder::DrainActiveSubmits(context.device);
+        }
         submitted = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
         if (submitted == VK_SUCCESS) waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
     }
@@ -2376,17 +2379,29 @@ public:
     using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     iterator begin() { return textures.begin(); }
     iterator end() { return textures.end(); }
+    static bool isReadbackCandidate(const StorageTexture* texture) {
+        return texture->Descriptor().tileMode == TextureTileMode::kLinear || texture->GuestBytes() <= StorageTexture::OccasionalStoreBytes;
+    }
     void push_back(StorageTexture* texture) {
         textures.push_back(texture);
+        if (isReadbackCandidate(texture)) readbackCandidates.fetch_add(1, std::memory_order_relaxed);
         changed();
     }
     iterator erase(iterator it) {
+        if (isReadbackCandidate(*it)) readbackCandidates.fetch_sub(1, std::memory_order_relaxed);
         const auto next = textures.erase(it);
         changed();
         return next;
     }
     void remove(const StorageTexture* texture) {
-        if (std::erase(textures, texture) != 0) changed();
+        const auto removed = std::erase(textures, texture);
+        if (removed != 0) {
+            if (isReadbackCandidate(texture)) readbackCandidates.fetch_sub(removed, std::memory_order_relaxed);
+            changed();
+        }
+    }
+    bool HasReadbackCandidates() const {
+        return readbackCandidates.load(std::memory_order_acquire) != 0;
     }
     bool MayOverlap(std::uint64_t address, std::size_t bytes) {
         if (indexed != version) rebuild();
@@ -2483,6 +2498,7 @@ private:
         published.store(std::move(snapshot), std::memory_order_release);
     }
     std::vector<StorageTexture*> textures;
+    std::atomic<std::size_t> readbackCandidates{0};
     Ranges ranges;
     std::uint64_t version = 0;
     std::uint64_t indexed = ~std::uint64_t{0};
@@ -3171,11 +3187,15 @@ bool StorageTexture::refresh(std::uint32_t firstLayer, std::uint32_t lastLayer) 
         return stamp;
     };
     const auto currentProof = epoch != 0 ? proofStamp() : 0;
-    if (epoch != 0 && provedEpoch.load(std::memory_order_relaxed) == epoch && provedProof.load(std::memory_order_relaxed) == currentProof && provedPending.load(std::memory_order_relaxed) == PendingSerial() && !ChangedOutsideWatch()) {
-        NoteProved();
-        refreshesProved.fetch_add(1, std::memory_order_relaxed);
-        epochRefreshes.fetch_add(1, std::memory_order_relaxed);
-        return true;
+    if (epoch != 0 && provedEpoch.load(std::memory_order_relaxed) == epoch && provedProof.load(std::memory_order_relaxed) == currentProof && !ChangedOutsideWatch()) {
+        const auto serial = PendingSerial();
+        if (provedPending.load(std::memory_order_relaxed) == serial || !otherPendingOverlaps()) {
+            provedPending.store(serial, std::memory_order_relaxed);
+            NoteProved();
+            refreshesProved.fetch_add(1, std::memory_order_relaxed);
+            epochRefreshes.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
     }
     const auto proofBefore = epoch != 0 ? currentProof : proofStamp();
     const auto pendingBefore = PendingSerial();
@@ -6851,7 +6871,7 @@ bool StorageTexture::trapReadsAtLabel(const StorageTexture* texture) {
 
 void StorageTexture::StoreReadbackBeforeLabel(const char* reason, VkDevice device) {
     static const bool disabled = std::getenv("APS5_NO_LABEL_READBACK_STORE") != nullptr;
-    if (disabled) return;
+    if (disabled || !Pending().textures.HasReadbackCandidates()) return;
     static const bool gpuOrdered = std::getenv("APS5_NO_FLUSH_GPU_ORDERED") == nullptr;
     struct OrderedScope {
         bool previous;
@@ -7007,6 +7027,10 @@ std::size_t StorageTexture::StoreDrawnLinear(const char* reason) {
         if (FlushPending(address, bytes, nullptr, reason)) ++stored;
     }
     return stored;
+}
+
+bool StorageTexture::HasDrawnLinear() {
+    return Pending().drawnCount.load(std::memory_order_acquire) != 0;
 }
 
 std::size_t StorageTexture::StoreDrawnLinearTouching(const char* reason, const std::function<bool(std::uint64_t, std::uint64_t)>& touches, bool all) {

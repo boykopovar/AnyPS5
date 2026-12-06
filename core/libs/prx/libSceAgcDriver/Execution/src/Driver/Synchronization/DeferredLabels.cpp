@@ -88,7 +88,7 @@ std::chrono::microseconds Driver::labelIdleDeadline() {
 std::chrono::microseconds Driver::labelFlushBusyDeadline() {
     static const std::chrono::microseconds value = [] {
         const char* text = std::getenv("APS5_LABEL_FLUSH_BUSY_US");
-        return std::max(labelFlushDeadline(), std::chrono::microseconds(text ? std::atoi(text) : 1000));
+        return std::max(labelFlushDeadline(), std::chrono::microseconds(text ? std::atoi(text) : 500));
     }();
     return value;
 }

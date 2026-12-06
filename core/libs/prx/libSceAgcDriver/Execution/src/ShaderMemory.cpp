@@ -603,7 +603,10 @@ std::vector<std::unique_ptr<TPage>>& pagePool() {
 constexpr std::size_t PagePoolLimit = 64;
 
 bool sharedPagePools() {
-    static const bool enabled = std::getenv("APS5_DRAW_PIPELINE") != nullptr;
+    static const bool enabled = [] {
+        const char* text = std::getenv("APS5_DRAW_PIPELINE");
+        return text == nullptr || (text[0] != '\0' && text[0] != '0');
+    }();
     return enabled;
 }
 

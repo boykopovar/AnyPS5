@@ -97,8 +97,11 @@ struct DrawInputCopy {
     std::uint64_t generation = 0;
     std::uint64_t registryGeneration = 0;
     Recorder::OwnedDrawInputProof owned;
+    VkDeviceSize offset = 0;
+    bool ringSlice = false;
+    std::size_t ringCacheSlot = std::numeric_limits<std::size_t>::max();
 };
-DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uint64_t address, std::size_t bytes, std::size_t alignment, Recorder::SnapshotUse use, std::size_t from = 0, bool hostOnly = false, std::size_t growLimit = 0, std::size_t bindingBytes = 0);
+DrawInputCopy CopyDrawInput(const Context& context, Recorder* recorder, std::uint64_t address, std::size_t bytes, std::size_t alignment, Recorder::SnapshotUse use, std::size_t from = 0, bool hostOnly = false, std::size_t growLimit = 0, std::size_t bindingBytes = 0, bool allowRing = false);
 bool BindsIndexCopy(const State& state);
 std::size_t GrownVertexCopyBytes(std::size_t bytes, std::size_t growLimit);
 std::size_t VertexBindingBytes(std::size_t bytes, std::uint32_t stride);
@@ -157,6 +160,23 @@ MeshArguments ResolveMeshArguments(const Pm4::DrawArguments& record, const MeshA
 // resource cache and kept by the batch).
 enum class DrawRecipeMiss : std::uint8_t { None, NotRecordable, TargetGone, TemplateGone, ObjectsGone, Proof, Buffers, Count };
 const char* DrawRecipeMissName(DrawRecipeMiss miss);
+struct PreuploadedDrawInput {
+    std::uint64_t address = 0;
+    std::size_t bytes = 0;
+    std::uint64_t generation = 0;
+    std::uint64_t registryGeneration = 0;
+    VkDeviceSize offset = 0;
+    std::shared_ptr<Buffer> owner;
+};
+void PreuploadDynamicDrawInputs(const Context& context, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::vector<PreuploadedDrawInput>& out);
+void ClearFinisherUploadRing(VkDevice device);
+struct PreuploadedDrawInputScope {
+    const std::vector<PreuploadedDrawInput>* previous = nullptr;
+    explicit PreuploadedDrawInputScope(const std::vector<PreuploadedDrawInput>* inputs);
+    ~PreuploadedDrawInputScope();
+    PreuploadedDrawInputScope(const PreuploadedDrawInputScope&) = delete;
+    PreuploadedDrawInputScope& operator=(const PreuploadedDrawInputScope&) = delete;
+};
 struct DrawRecipeOutcome {
     bool recorded = false;
     DrawRecipeMiss miss = DrawRecipeMiss::None;
@@ -172,7 +192,62 @@ struct DrawRecipeOutcome {
 // from the recipe, then the record as Draw's (pass continued or begun, Kept, MarkGpuWrites). A
 // miss records nothing.
 DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawRecipe& recipe, const DrawTraceContext* trace = nullptr);
-// Whether recorded draws build recipes and draw-cache hits use them (APS5_NO_DRAW_RECIPE unset).
+struct WavefrontDrawSpec {
+    Context context{};
+    const State* state = nullptr;
+    Pm4::DrawParameters draw{};
+    std::span<const CompiledShader> shaders;
+    const DrawRecipe* recipe = nullptr;
+    const std::vector<PreuploadedDrawInput>* preuploaded = nullptr;
+    std::shared_ptr<ShaderResources> resources;
+    std::shared_ptr<Pipeline> pipeline;
+    std::shared_ptr<Framebuffer> framebuffer;
+    std::shared_ptr<void> bindingsKeep;
+    std::vector<std::shared_ptr<StorageTexture>> targets;
+    VkDescriptorSet mainSet = VK_NULL_HANDLE;
+    VkDescriptorSet fragmentSet = VK_NULL_HANDLE;
+    std::vector<std::uint32_t> mainOffsets;
+    std::vector<std::uint32_t> fragOffsets;
+    std::array<std::byte, PipelinePushConstantBytes> pushBytes{};
+    VkShaderStageFlags pushStages = 0;
+    std::uint64_t passKey = 0;
+    bool hasPrecomputedPush = false;
+    bool hasPendingLabelsOrStores = true;
+    bool ready = false;
+    void Reset() {
+        state = nullptr;
+        shaders = {};
+        recipe = nullptr;
+        preuploaded = nullptr;
+        resources.reset();
+        pipeline.reset();
+        framebuffer.reset();
+        bindingsKeep.reset();
+        targets.clear();
+        mainSet = VK_NULL_HANDLE;
+        fragmentSet = VK_NULL_HANDLE;
+        mainOffsets.clear();
+        fragOffsets.clear();
+        pushStages = 0;
+        passKey = 0;
+        hasPrecomputedPush = false;
+        hasPendingLabelsOrStores = true;
+        ready = false;
+    }
+};
+class WavefrontMemoScope {
+public:
+    WavefrontMemoScope();
+    ~WavefrontMemoScope();
+    WavefrontMemoScope(const WavefrontMemoScope&) = delete;
+    WavefrontMemoScope& operator=(const WavefrontMemoScope&) = delete;
+private:
+    void* previous = nullptr;
+};
+bool PrepareWavefrontDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawRecipe& recipe, const std::vector<PreuploadedDrawInput>* preuploaded, WavefrontDrawSpec& out);
+bool RecordWavefrontGroup(VkCommandBuffer commands, std::span<const WavefrontDrawSpec> group, std::vector<std::shared_ptr<void>>& retainedOut, bool fullBarrier = true);
+void CommitWavefrontGroup(Recorder& recorder, VkCommandBuffer commands, std::shared_ptr<void> cbRelease, std::span<const WavefrontDrawSpec> group, std::vector<std::shared_ptr<void>>& retained);
+void CommitWavefrontRetainOnly(Recorder& recorder, std::span<const WavefrontDrawSpec> group, std::vector<std::shared_ptr<void>>& retained);
 bool DrawRecipes();
 
 // How an indirect draw's records were read, for the [draws] line (APS5_PROFILE_DRAW): Gpu is

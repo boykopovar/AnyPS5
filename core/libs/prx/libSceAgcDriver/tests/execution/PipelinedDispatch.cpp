@@ -286,8 +286,9 @@ int main() {
             if (!probe) return VulkanTestSkipped;
         }
         const char* dispatchSwitch = std::getenv("APS5_PIPELINE_DISPATCH");
-        const bool pipelinedDispatch = dispatchSwitch != nullptr && dispatchSwitch[0] != '\0' && dispatchSwitch[0] != '0';
-        const bool dispatchMisses = pipelinedDispatch && std::getenv("APS5_PIPELINE_DISPATCH_MISSES") != nullptr;
+        const bool pipelinedDispatch = dispatchSwitch == nullptr || (dispatchSwitch[0] != '\0' && dispatchSwitch[0] != '0');
+        const char* missSwitch = std::getenv("APS5_PIPELINE_DISPATCH_MISSES");
+        const bool dispatchMisses = pipelinedDispatch && (missSwitch == nullptr || (missSwitch[0] != '\0' && missSwitch[0] != '0'));
 
         Shader shader{};
         shader.file_header = 0x34333231;

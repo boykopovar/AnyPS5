@@ -62,10 +62,16 @@ public:
     bool Empty() const { return ranges.empty(); }
     std::size_t Size() const { return ranges.size(); }
     GuestRangeList Ranges() const { return ranges; }
-    void Clear() { ranges.clear(); }
+    void Clear() {
+        ranges.clear();
+        mask = {};
+        full = false;
+    }
 
 private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges;
+    std::array<std::uint64_t, 4> mask{};
+    bool full = false;
 };
 
 class PassHazards {
@@ -91,8 +97,10 @@ private:
     GuestRangeSet reads;
     GuestRangeSet writes;
     GuestRangeSet writeOnly;
-    std::unordered_map<VkImage, bool> images;
-    std::unordered_map<VkImage, std::vector<Attachment>> attachments;
+    std::vector<std::pair<VkImage, bool>> images;
+    std::vector<Attachment> attachments;
+    std::uint64_t imageMask = 0;
+    std::uint64_t attachmentMask = 0;
     std::uint64_t pass = 0;
     bool anyReads = false;
     bool anyWrites = false;

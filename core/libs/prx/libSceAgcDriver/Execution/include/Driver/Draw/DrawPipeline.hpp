@@ -19,13 +19,89 @@
 #include <utility>
 #include <vector>
 
+namespace AgcDriver::Graphics {
+struct WavefrontDrawSpec;
+}
+
 namespace AgcDriver::DriverDetail {
+
+struct AtomicWriteFilter {
+    static constexpr std::size_t Buckets = 256;
+    static constexpr std::uint64_t SmallShift = 16;
+    static constexpr std::uint64_t LargeShift = 24;
+    static constexpr std::uint64_t MaxBucketSpan = 16;
+
+    std::array<std::atomic<std::uint32_t>, Buckets> smallBuckets{};
+    std::array<std::atomic<std::uint32_t>, Buckets> largeBuckets{};
+    std::atomic<std::uint32_t> hugeCount{0};
+
+    static std::size_t bucketOf(std::uint64_t page) {
+        return static_cast<std::size_t>(((page ^ (page >> 23u)) * 0x9e3779b97f4a7c15ull) >> 56u);
+    }
+
+    void NoteRange(std::uint64_t begin, std::uint64_t end, bool added) {
+        if (end <= begin) return;
+        const std::uint32_t delta = added ? 1u : static_cast<std::uint32_t>(-1);
+        const auto s0 = begin >> SmallShift;
+        const auto s1 = (end - 1u) >> SmallShift;
+        if (s1 - s0 < MaxBucketSpan) {
+            for (auto p = s0; p <= s1; ++p) smallBuckets[bucketOf(p)].fetch_add(delta, std::memory_order_release);
+            return;
+        }
+        const auto l0 = begin >> LargeShift;
+        const auto l1 = (end - 1u) >> LargeShift;
+        if (l1 - l0 < MaxBucketSpan) {
+            for (auto p = l0; p <= l1; ++p) largeBuckets[bucketOf(p)].fetch_add(delta, std::memory_order_release);
+            return;
+        }
+        hugeCount.fetch_add(delta, std::memory_order_release);
+    }
+
+    void NoteUnknown(bool added) {
+        const std::uint32_t delta = added ? 1u : static_cast<std::uint32_t>(-1);
+        hugeCount.fetch_add(delta, std::memory_order_release);
+    }
+
+    bool MayOverlap(std::uint64_t begin, std::uint64_t end) const {
+        if (end <= begin) return false;
+        if (hugeCount.load(std::memory_order_acquire) != 0) return true;
+        const auto s0 = begin >> SmallShift;
+        const auto s1 = (end - 1u) >> SmallShift;
+        if (s1 - s0 >= MaxBucketSpan) return true;
+        for (auto p = s0; p <= s1; ++p) {
+            if (smallBuckets[bucketOf(p)].load(std::memory_order_acquire) != 0) return true;
+        }
+        const auto l0 = begin >> LargeShift;
+        const auto l1 = (end - 1u) >> LargeShift;
+        if (l1 - l0 >= MaxBucketSpan) return true;
+        for (auto p = l0; p <= l1; ++p) {
+            if (largeBuckets[bucketOf(p)].load(std::memory_order_acquire) != 0) return true;
+        }
+        return false;
+    }
+
+    bool MayOverlapAny(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges) const {
+        if (ranges.empty()) return false;
+        if (hugeCount.load(std::memory_order_acquire) != 0) return true;
+        for (const auto& [begin, end] : ranges) {
+            if (MayOverlap(begin, end)) return true;
+        }
+        return false;
+    }
+};
 
 class DrawPipeline {
     friend struct DrawPipelineReportProbe;
 public:
     using Commit = std::function<void()>;
     using Range = std::pair<std::uint64_t, std::uint64_t>;
+    struct FastLabelEntry {
+        std::uint64_t address = 0;
+        std::array<std::byte, 8> bytes{};
+        std::uint8_t size = 0;
+        std::uint8_t opcode = 0;
+    };
+    using FastLabelBatchFn = void(*)(void* context, std::uint32_t queue, std::span<const FastLabelEntry> labels);
     struct Watch {
         std::uint64_t retired = 0;
         std::size_t items = 0;
@@ -56,11 +132,15 @@ public:
     static ActiveFlag Active() { return {}; }
     static std::atomic<std::uint64_t>& EpochToken();
     static void FollowEpoch(std::uint64_t token);
-    static void NoteEpochSince(std::uint64_t token, std::uint64_t since);
+    static void NoteEpochSince(std::uint64_t token, std::uint64_t since, bool bump = true);
     static unsigned Committers();
 
+    using WavefrontPrepareFn = std::function<bool(Graphics::WavefrontDrawSpec&)>;
     void Enqueue(Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false);
-    void Enqueue(CommitKind kind, Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false);
+    void Enqueue(CommitKind kind, Commit commit, std::vector<Range> writes, std::uint64_t labelAddress = 0, std::vector<std::byte> labelBytes = {}, std::vector<Range> reads = {}, bool draw = false, WavefrontPrepareFn wavefrontPrepare = {});
+    void EnqueueLabel(CommitKind kind, Commit commit, std::uint64_t address, std::span<const std::byte> bytes);
+    void EnqueueFastLabel(FastLabelBatchFn fn, void* context, std::uint32_t queue, std::uint8_t opcode, std::uint64_t address, std::span<const std::byte> bytes);
+    void EnqueueFastLabelBatch(FastLabelBatchFn fn, void* context, std::uint32_t queue, std::span<const FastLabelEntry> labels);
     void EnqueueStore(Commit commit, std::uint64_t address, std::vector<std::byte> bytes);
     static void NoteDrawKey(std::uint64_t key, std::uint64_t shape);
     void Drain(DrainReason reason, std::uint32_t opcode = 0x100, const char* site = nullptr);
@@ -97,13 +177,33 @@ public:
 private:
     struct Item {
         Commit commit;
+        WavefrontPrepareFn wavefrontPrepare;
         std::vector<Range> writes;
         std::uint64_t labelAddress = 0;
         std::vector<std::byte> labelBytes;
         std::vector<Range> reads;
         bool draw = false;
         bool store = false;
+        bool wavefrontClaimed = false;
         CommitKind kind = CommitKind::Other;
+        Range inlineWrite{};
+        bool hasInlineWrite = false;
+        std::array<std::byte, 8> inlineLabel{};
+        std::uint8_t inlineLabelSize = 0;
+        FastLabelBatchFn fastLabelFn = nullptr;
+        void* fastLabelContext = nullptr;
+        std::uint32_t fastLabelQueue = 0;
+        std::array<FastLabelEntry, 4> inlineFastLabels{};
+        std::uint8_t inlineFastLabelCount = 0;
+        std::vector<FastLabelEntry> overflowFastLabels;
+
+        std::span<const Range> writeSpan() const {
+            return hasInlineWrite ? std::span<const Range>(&inlineWrite, 1) : std::span<const Range>(writes);
+        }
+
+        std::span<const std::byte> labelSpan() const {
+            return inlineLabelSize != 0 ? std::span<const std::byte>(inlineLabel.data(), inlineLabelSize) : std::span<const std::byte>(labelBytes);
+        }
     };
     DrawPipeline() = default;
     void enqueue(Item item);
@@ -111,7 +211,7 @@ private:
     void rethrowFailure();
     void reportIfDue(std::chrono::steady_clock::time_point now);
     void report(std::chrono::steady_clock::time_point now);
-    void countWrites(const std::vector<Range>& writes, bool added);
+    void countWrites(std::span<const Range> writes, bool added);
     void releaseWatch(Watch& watch);
     void unpinWatch(Watch& watch);
 
@@ -120,6 +220,7 @@ private:
     std::condition_variable idle;
     std::deque<Item> items;
     std::vector<std::pair<Range, std::uint32_t>> queuedWrites;
+    AtomicWriteFilter writeFilter;
     std::vector<Item> retired;
     std::uint64_t reclaimedItems = 0;
     std::size_t watchers = 0;
@@ -169,8 +270,24 @@ public:
         std::vector<Range> writes;
         std::uint64_t labelAddress = 0;
         std::vector<std::byte> labelBytes;
-        bool countedUnknown = false;
-        std::vector<Range> countedWrites;
+        Range inlineWrite{};
+        bool hasInlineWrite = false;
+        std::array<std::byte, 8> inlineLabel{};
+        std::uint8_t inlineLabelSize = 0;
+        DrawPipeline::FastLabelBatchFn fastLabelFn = nullptr;
+        void* fastLabelContext = nullptr;
+        std::uint32_t fastLabelQueue = 0;
+        std::array<DrawPipeline::FastLabelEntry, 4> inlineFastLabels{};
+        std::uint8_t inlineFastLabelCount = 0;
+        std::vector<DrawPipeline::FastLabelEntry> overflowFastLabels;
+
+        std::span<const Range> writeSpan() const {
+            return hasInlineWrite ? std::span<const Range>(&inlineWrite, 1) : std::span<const Range>(writes);
+        }
+
+        std::span<const std::byte> labelSpan() const {
+            return inlineLabelSize != 0 ? std::span<const std::byte>(inlineLabel.data(), inlineLabelSize) : std::span<const std::byte>(labelBytes);
+        }
     };
     struct PendingBlockCounts {
         std::uint64_t answered = 0, verified = 0;
@@ -191,33 +308,56 @@ public:
     static DrawFinisher& Get();
     static bool Enabled();
     static bool OnFinisherThread();
+    static void WaitTurn();
+    static void DeferCommit(Job commit);
+    static void EnsurePriorVisible(std::uint64_t begin, std::uint64_t end);
     static bool Busy() { return outstanding.load(std::memory_order_acquire) != 0; }
     void Enqueue(Job job);
     void Enqueue(Job job, Pending held);
+    void EnqueueParallel(Job job, Pending held);
+    void EnqueueFastLabel(DrawPipeline::FastLabelBatchFn fn, void* context, std::uint32_t queue, std::uint8_t opcode, std::uint64_t address, std::span<const std::byte> bytes);
     void Drain();
     void Settle();
     void ReleaseRan();
 
 private:
+    struct Slot {
+        std::uint64_t seq = 0;
+        Job job;
+        Job commitStep;
+        Pending held;
+        std::exception_ptr error;
+        bool parallel = false;
+        bool picked = false;
+        bool ready = false;
+    };
     DrawFinisher() = default;
-    void run();
+    void enqueueSlot(Job job, Pending held, bool parallel);
+    void ensureWorkers();
+    void waitTurn(std::uint64_t seq);
+    void run(std::size_t workerIndex);
+    static constexpr std::size_t WorkerCount = 4;
     inline static std::atomic<std::size_t> outstanding{0};
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable idle;
-    std::deque<Job> jobs;
-    std::deque<Pending> pending;
-    void countPendingWrites(Pending& held);
-    void uncountPendingWrites(Pending& held);
-    bool pendingBlocksClear(std::span<const Range> ranges) const;
-    std::unordered_map<std::uint64_t, std::uint32_t> pendingWriteBlocks;
-    std::size_t pendingUnknownJobs = 0;
-    std::size_t pendingWideRanges = 0;
+    std::condition_variable turn;
+    std::deque<Slot> slots;
+    std::atomic<std::size_t> unpickedAtomic{0};
+    std::uint64_t nextEnqueueSeq = 0;
+    std::atomic<std::uint64_t> nextCommitSeq{0};
+    std::array<std::atomic<std::uint32_t>, 256> pendingKeyBuckets{};
+    std::array<std::atomic<std::uint32_t>, 256> pendingShapeBuckets{};
+    AtomicWriteFilter writeFilter;
+    void notePendingWrites(const Pending& held, bool added);
     std::vector<Job> ran;
     std::exception_ptr failure;
+    std::uint32_t waiters = 0;
+    std::uint32_t turnWaiters = 0;
+    std::uint32_t sleepingWorkers = 0;
+    bool retiring = false;
     bool running = false;
-    bool sleeping = false;
-    std::thread thread;
+    std::array<std::thread, WorkerCount> threads;
 };
 
 }

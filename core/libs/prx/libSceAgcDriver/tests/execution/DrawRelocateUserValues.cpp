@@ -185,6 +185,21 @@ void BufferValueWordsArePatchedInTheirBinding() {
     Driver::tagUserValueWords(*forwarded, program);
     Require((forwarded->valueWords >> 4u & 1u) != 0u, "a V# base forwarded from its own user word as push data was not tagged");
 
+    auto shaderDataResult = result(false);
+    shaderDataResult->bindings.push_back({ShaderRecompiler::DescriptorKind::StorageBuffer, ShaderRecompiler::DescriptorRole::ShaderData, 0, 1, 1, {descriptor[0]}});
+    shaderDataResult->shaderDataUserWords = {4u};
+    const auto shaderDataForwarded = Variant(shaderDataResult);
+    Driver::tagUserValueWords(*shaderDataForwarded, program);
+    Require((shaderDataForwarded->valueWords >> 4u & 1u) != 0u, "a V# base forwarded from its own user word in a ShaderData binding was not tagged");
+
+    DrawProgram ptrProgram{};
+    ptrProgram.binary.stage = ShaderRecompiler::ShaderStage::Fragment;
+    ptrProgram.firstUserSgpr = 0;
+    ptrProgram.userData = {0u, 0u, 0u, 0u, descriptor[0], High(Buffer.data()), 0x12345678u, 0u};
+    const auto ptrVariant = Variant(result(false));
+    Driver::tagUserValueWords(*ptrVariant, ptrProgram);
+    Require(ptrVariant->valueWords == (1u << 4u), "a V# base constructed from a 64-bit pointer in user data was not tagged");
+
     const auto captured = Variant(result(false));
     captured->runs = {{reinterpret_cast<std::uintptr_t>(Buffer.data()) + 16u, reinterpret_cast<std::uintptr_t>(Buffer.data()) + 32u}};
     Driver::tagUserValueWords(*captured, program);

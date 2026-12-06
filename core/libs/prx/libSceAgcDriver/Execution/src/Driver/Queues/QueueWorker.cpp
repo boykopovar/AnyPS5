@@ -78,9 +78,18 @@ void Driver::deferCompletion(const Submission& submission) {
     completionDeferred() = true;
     static const bool traceGpu = std::getenv("APS5_TRACE_GPU") != nullptr;
     if (traceGpu) std::fprintf(stderr, "[gpu] %.1f deferred completion serial=%llu to the draw pipeline\n", TraceMs(), static_cast<unsigned long long>(submission.serial));
-    DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Completion, [this, serial = submission.serial, received, labelWrites = submission.labelWrites, progress = submission.progress, flipWork = submission.holdsFlip ? submission.flipWork : nullptr] {
-        completeSubmission(serial, received, labelWrites, progress, flipWork);
-    }, {});
+    auto enqueueCompletion = [this, serial = submission.serial, received, labelWrites = submission.labelWrites, progress = submission.progress, flipWork = submission.holdsFlip ? submission.flipWork : nullptr]() mutable {
+        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Completion, [this, serial, received, labelWrites, progress = std::move(progress), flipWork = std::move(flipWork)] {
+            completeSubmission(serial, received, labelWrites, progress, flipWork);
+        }, {});
+    };
+    if (DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread()) {
+        DrawFinisher::Pending held;
+        held.unknown = false;
+        DrawFinisher::Get().Enqueue(std::move(enqueueCompletion), std::move(held));
+        return;
+    }
+    enqueueCompletion();
 }
 
 void Driver::submitOpenWork(const std::shared_ptr<SubmissionProgress>& progress, SubmitCause cause) {

@@ -459,6 +459,12 @@ struct Scene {
         device.Draw(state, draw, shaders, snapshots, recipe);
     }
 
+    bool DrawWithRecipe(const std::shared_ptr<const AgcDriver::DrawRecipe>& recipe) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
+        return device.DrawFromRecipe(state, draw, shaders, snapshots, recipe) == AgcDriver::RecipeOutcome::Recorded;
+    }
+
     void Wait() {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         device.WaitIdle();
@@ -608,7 +614,13 @@ void NoRecipe(Scene& scene) {
     const auto before = Builds();
     scene.Draw(&recipe);
     Require(scene.Color() == 150 && Builds() == before, "address draw space reuse: the repeated draw asked for a recipe was not served by the cached build");
-    Require(recipe == nullptr, "address draw space reuse: a draw recipe was made from a build whose reuse must retake its address space and check its snapshots");
+    Require(recipe != nullptr, "address draw space reuse: a draw recipe was not made for a space-reuse build");
+    scene.Store(scene.constants, 0, 165);
+    Require(scene.DrawWithRecipe(recipe), "address draw space reuse: the space-reuse draw recipe did not record");
+    Require(scene.Color() == 165 && Builds() == before, "address draw space reuse: the space-reuse draw recipe did not read the updated guest constant without rebuilding");
+    scene.spare.Unregister();
+    Require(!scene.DrawWithRecipe(recipe), "address draw space reuse: the space-reuse draw recipe recorded after its address table changed");
+    scene.spare.Register(true);
 }
 
 void MovedVertices(Scene& scene) {

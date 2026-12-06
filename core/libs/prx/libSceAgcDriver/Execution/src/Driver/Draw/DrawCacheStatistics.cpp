@@ -25,6 +25,8 @@ void Driver::maybeReportDrawCache(bool profile) {
 }
 
 void Driver::reportDrawCache(DrawEntryCounters& counters, bool profile) {
+    counters.hits += drawCacheFastHits.exchange(0, std::memory_order_relaxed);
+    counters.registerKeyHits += drawCacheFastRegisterKeyHits.exchange(0, std::memory_order_relaxed);
     const auto count = [](std::uint64_t value) { return static_cast<unsigned long long>(value); };
     const auto miss = [&](DrawMiss reason) { return count(counters.misses[static_cast<std::size_t>(reason)]); };
     std::string text;
@@ -50,7 +52,10 @@ void Driver::reportDrawCache(DrawEntryCounters& counters, bool profile) {
 
 DrawEntryCounters Driver::DrawCacheCounters() {
     std::lock_guard cacheLock(drawCacheMutex);
-    return drawEntryCounters;
+    auto counters = drawEntryCounters;
+    counters.hits += drawCacheFastHits.load(std::memory_order_relaxed);
+    counters.registerKeyHits += drawCacheFastRegisterKeyHits.load(std::memory_order_relaxed);
+    return counters;
 }
 
 Driver::DispatchCacheFootprint Driver::DrawCacheSize() {
@@ -61,7 +66,7 @@ Driver::DispatchCacheFootprint Driver::DrawCacheSize() {
 OverlayDriverCounters Driver::OverlayCounters() {
     OverlayDriverCounters counters{flipsCounted.load(std::memory_order_relaxed), std::nullopt};
     std::unique_lock cacheLock(drawCacheMutex, std::try_to_lock);
-    if (cacheLock.owns_lock()) counters.drawCache = OverlayHits{drawEntryCounters.lookups, drawEntryCounters.hits};
+    if (cacheLock.owns_lock()) counters.drawCache = OverlayHits{drawEntryCounters.lookups, drawEntryCounters.hits + drawCacheFastHits.load(std::memory_order_relaxed)};
     return counters;
 }
 

@@ -182,7 +182,8 @@ void UnreadUserWordsKeepTheStage(bool verify) {
     Require(counters.dataStagesCompiled - moved.dataStagesCompiled >= 1, "a draw that pointed the pixel stage at another buffer descriptor reused the pixel stage: " + Counts(counters));
     if (!verify) Require(counters.dataStagesReused - moved.dataStagesReused == 1, "a draw that changed only the pixel stage's descriptor pointer did not reuse the vertex stage: " + Counts(counters));
 
-    const bool refresh = std::getenv("APS5_DRAW_PIPELINE") != nullptr;
+    const auto* drawPipeline = std::getenv("APS5_DRAW_PIPELINE");
+    const bool refresh = drawPipeline == nullptr || (drawPipeline[0] != '\0' && drawPipeline[0] != '0');
     for (const std::uint32_t unread : {0x33u, 0x44u}) {
         commands.clear();
         PixelUserData(commands, second, unread);
@@ -257,7 +258,9 @@ void DirectBufferBaseMovesWithItsPayload() {
     const auto after = AgcDriver::DriverDetail::Driver::Get().DrawCacheCounters();
     Require(moved > repeated, "a draw whose descriptor base and payload both moved read the old payload: " + std::to_string(repeated) + " then " + std::to_string(moved) + " (" + Counts(after) + ", before: " + Counts(before) + ")");
     Require(after.dataHits == before.dataHits + 1, "a draw whose descriptor base and payload moved was not a data-only hit (" + Counts(after) + ", before: " + Counts(before) + ")");
-    Require(after.dataStagesCompiled - before.dataStagesCompiled >= 1, "a draw whose descriptor base moved reused the pixel stage built for the old base: the rebuild this test documents is gone, flip it to a reuse check (" + Counts(after) + ", before: " + Counts(before) + ")");
+    const bool verify = std::getenv("APS5_VERIFY_DRAW_DATA_HITS") != nullptr;
+    if (verify) Require(after.dataStagesCompiled - before.dataStagesCompiled >= 1, "a verified draw whose descriptor base moved did not compile (" + Counts(after) + ", before: " + Counts(before) + ")");
+    else Require(after.dataStagesReused - before.dataStagesReused == 2 && after.dataStagesCompiled == before.dataStagesCompiled, "a draw whose descriptor base moved did not reuse both stages (" + Counts(after) + ", before: " + Counts(before) + ")");
 }
 
 void UnreadPixelWordsKeepACompleteStage(bool verify) {

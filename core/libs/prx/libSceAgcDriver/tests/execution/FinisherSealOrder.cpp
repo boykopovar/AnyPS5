@@ -5,14 +5,19 @@
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
 #include <exception>
 #include <initializer_list>
 #include <iostream>
+#include <mutex>
+#include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -148,6 +153,66 @@ int main() {
         Require(brightest + 2 >= 128 && brightest <= 130, "the draws before the seals wrote " + std::to_string(brightest) + ", expected 128");
         if (finisher) Require(drains.find(" commit 0/") != std::string::npos, "a write-only seal after a draw handed to the finisher made the worker wait for the finisher:" + drains);
         if (finisher) Require(drains.find(" 0x46 x") == std::string::npos && drains.find(" 0x58 x") == std::string::npos, "a seal packet drained the finisher before it ran:" + drains);
+        {
+            auto& rob = DrawFinisher::Get();
+            std::atomic<bool> slotACommitted{false};
+            std::atomic<bool> slotBSawA{false};
+            std::mutex orderMutex;
+            std::vector<int> order;
+            DrawFinisher::Pending heldA{};
+            heldA.unknown = false;
+            DrawFinisher::Pending heldB{};
+            heldB.unknown = false;
+            rob.EnqueueParallel([&] {
+                std::this_thread::sleep_for(std::chrono::milliseconds(15));
+                DrawFinisher::DeferCommit([&] {
+                    std::lock_guard lock(orderMutex);
+                    order.push_back(1);
+                    slotACommitted.store(true, std::memory_order_release);
+                });
+            }, heldA);
+            rob.EnqueueParallel([&] {
+                DrawFinisher::WaitTurn();
+                slotBSawA.store(slotACommitted.load(std::memory_order_acquire), std::memory_order_release);
+                std::lock_guard lock(orderMutex);
+                order.push_back(2);
+            }, heldB);
+            rob.Drain();
+            Require(slotBSawA.load(std::memory_order_acquire), "WaitTurn returned before the earlier ROB slot retired");
+            Require(order.size() == 2u && order[0] == 1 && order[1] == 2, "ROB WaitTurn did not preserve sequence order");
+            std::atomic<bool> ranBeforeThrow{false};
+            std::atomic<bool> ranAfterThrow{false};
+            DrawFinisher::Pending held0{};
+            held0.unknown = false;
+            DrawFinisher::Pending held1{};
+            held1.unknown = false;
+            DrawFinisher::Pending held2{};
+            held2.unknown = false;
+            rob.EnqueueParallel([&] {
+                ranBeforeThrow.store(true, std::memory_order_release);
+            }, held0);
+            rob.EnqueueParallel([&] {
+                throw std::runtime_error("finisher rob injected slot failure");
+            }, held1);
+            rob.EnqueueParallel([&] {
+                ranAfterThrow.store(true, std::memory_order_release);
+            }, held2);
+            bool caught = false;
+            try {
+                rob.Drain();
+            } catch (const std::runtime_error& error) {
+                caught = std::string(error.what()).find("finisher rob injected slot failure") != std::string::npos;
+            }
+            Require(caught, "throwing ROB slot did not propagate its exception on Drain");
+            Require(ranBeforeThrow.load(std::memory_order_acquire), "slot before throwing ROB slot did not run");
+            static_cast<void>(ranAfterThrow.load(std::memory_order_acquire));
+            std::atomic<bool> recovered{false};
+            rob.Enqueue([&] {
+                recovered.store(true, std::memory_order_release);
+            });
+            rob.Drain();
+            Require(recovered.load(std::memory_order_acquire), "DrawFinisher did not recover after a throwing slot");
+        }
         AgcDriverShutdown_nid_postfix();
         std::cout << "seals after finisher draws " << (finisher ? "queued through the finisher" : "run in order") << "\n";
         return 0;

@@ -60,6 +60,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
         if (committerSubmits && !record && !recordAtLock && DrawPipeline::Queue0().Busy()) return;
         DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Flush, 0x100, record || recordAtLock ? "record" : capped ? "capped" : "submit");
     }
+    const GuestMemory::ProofQuietLockScope quietProof(!record && !recordAtLock);
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
 
     if (record) GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Label);

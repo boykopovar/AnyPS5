@@ -45,7 +45,7 @@ std::vector<ShaderRecompiler::MemoryRegion> Driver::dispatchRegions(std::span<co
     return srtRegions;
 }
 
-void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking) {
+void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDispatchCache, bool profile, const std::shared_ptr<const ShaderSnapshot>& registeredShader, std::uint64_t forgetAtCapture, std::span<const ShaderRecompiler::MemoryRegion> memory, const std::shared_ptr<ShaderMemory>& shaderMemory, const std::vector<ShaderRecompiler::MemoryRegion>& captured, const std::shared_ptr<const ShaderRecompiler::ResourceCapture>& capture, const std::shared_ptr<const ShaderRecompiler::RecompileResult>& compiledResult, const std::shared_ptr<DispatchEntry>& missedEntry, bool missedDiffering, std::shared_ptr<DispatchVariant>& attachVariant, DispatchPhaseTiming& phaseTiming, const std::shared_ptr<const PreparedShaderState::UserDataLink>& linking, std::uint64_t shapeKey, std::span<const std::uint32_t> userData) {
     if (!noDispatchCache) {
         auto fresh = std::make_shared<DispatchVariant>();
         fresh->compiled = compiledResult;
@@ -61,13 +61,21 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
         if (linking != nullptr) supplied.insert(supplied.end(), linking->dependencies.begin(), linking->dependencies.end());
         fresh->runs.reserve(srtRegions.size());
         fresh->words.reserve(capturedWords);
-        for (const auto& region : srtRegions) {
-            fresh->runs.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
-            const auto count = region.bytes.size() / sizeof(std::uint32_t);
-            const auto offset = fresh->words.size();
-            fresh->words.resize(offset + count);
-            std::memcpy(fresh->words.data() + offset, region.bytes.data(), count * sizeof(std::uint32_t));
-            AppendSharedWords(fresh->shared, fresh->runs.size() - 1u, offset, region.bytes, supplied);
+        if (capture != nullptr && !stampValidate() && linking == nullptr && shapeKey != 0 && !userData.empty()) {
+            tagVariantRuns(*fresh, srtRegions, capture->userDataUse, true, 0, supplied);
+            const auto walked = capture->userDataUse.asValue | capture->userDataUse.asBase;
+            fresh->userDataMask = capture->plan != nullptr && capture->plan->srtPlanComplete ? walked | compiledResult->userDataRegisterReads : ~std::uint64_t{0};
+            tagDispatchValueWords(*fresh, userData);
+            fresh->dispatchUserData.assign(userData.begin(), userData.end());
+        } else {
+            for (const auto& region : srtRegions) {
+                fresh->runs.emplace_back(region.guestAddress, region.guestAddress + region.bytes.size());
+                const auto count = region.bytes.size() / sizeof(std::uint32_t);
+                const auto offset = fresh->words.size();
+                fresh->words.resize(offset + count);
+                std::memcpy(fresh->words.data() + offset, region.bytes.data(), count * sizeof(std::uint32_t));
+                AppendSharedWords(fresh->shared, fresh->runs.size() - 1u, offset, region.bytes, supplied);
+            }
         }
 
         DataWordPositionCounts dataCounts;
@@ -161,6 +169,19 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
                 found->second = std::move(replacement);
             }
 
+            if (shapeKey != 0 && !userData.empty() && !stampValidate() && linking == nullptr && attachVariant != nullptr) {
+                if (dispatchByShape.size() >= 2048u && !dispatchByShape.contains(shapeKey)) dispatchByShape.erase(dispatchByShape.begin());
+                auto& shapeSlot = dispatchByShape[shapeKey];
+                if (shapeSlot == nullptr) shapeSlot = std::make_shared<DispatchEntry>();
+                auto nextShape = std::make_shared<DispatchEntry>();
+                nextShape->variants.reserve(dispatchVariants());
+                nextShape->variants.push_back(attachVariant);
+                for (const auto& kept : shapeSlot->variants) {
+                    if (kept == attachVariant) continue;
+                    if (nextShape->variants.size() < dispatchVariants()) nextShape->variants.push_back(kept);
+                }
+                shapeSlot = std::move(nextShape);
+            }
             static const bool lru = std::getenv("APS5_NO_DISPATCH_LRU") == nullptr;
             const auto over = [&] { return dispatchCache.size() > dispatchCacheEntries() || (dispatchCache.size() > 1 && dispatchCacheVariantBytes > DispatchCacheBytes()); };
             if (over()) {
@@ -172,6 +193,7 @@ void Driver::insertDispatch(std::uint64_t address, std::uint64_t key, bool noDis
                 } else {
                     dispatchCacheEvictions += dispatchCache.size();
                     dispatchCache.clear();
+                    dispatchByShape.clear();
                     dispatchOrder.clear();
                     dispatchCacheVariants = 0;
                     dispatchCacheVariantBytes = 0;

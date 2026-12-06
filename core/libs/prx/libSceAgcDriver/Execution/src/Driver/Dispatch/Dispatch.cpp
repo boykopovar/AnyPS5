@@ -18,16 +18,21 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "prx/libc/include/HostThread.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <cstdlib>
 #include <cstring>
+#include <deque>
 #include <map>
 #include <mutex>
 #include <optional>
 #include <set>
 #include <stdexcept>
+#include <thread>
 #include <utility>
 
 namespace AgcDriver::DriverDetail {
@@ -39,6 +44,96 @@ struct PipelineSkips {
     std::map<std::uint64_t, std::uint64_t> skipped;
     std::atomic<bool> any{false};
 };
+
+struct AsyncDispatchPrep {
+    std::shared_ptr<VulkanDevice> device;
+    std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
+    std::shared_ptr<const std::vector<Graphics::GuestMemorySnapshot>> snapshots;
+    std::shared_ptr<const Recipe> recipe;
+    std::shared_ptr<const void> keepCapture;
+    std::shared_ptr<const void> keepVariant;
+    const std::vector<ShaderRecompiler::RegisteredImageView>* registeredViews = nullptr;
+    std::optional<std::uint64_t> borderColorTable;
+    std::uint64_t prepareThreads = 0;
+    std::uint64_t address = 0;
+    std::uint64_t epoch = 0;
+    std::optional<std::pair<std::uint64_t, std::size_t>> htileClear;
+    std::atomic<bool> claimed{false};
+    std::atomic<bool> done{false};
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::shared_ptr<RecipeHit> recipeHit;
+    std::shared_ptr<PreparedDispatch> prepared;
+    std::exception_ptr error;
+
+    void Run() {
+        if (claimed.exchange(true, std::memory_order_acq_rel)) return;
+        try {
+            DrawPipeline::FollowEpoch(epoch);
+            if (device != nullptr && result != nullptr) {
+                recipeHit = htileClear.has_value() ? nullptr : device->PrepareRecipe(recipe, false);
+                if (recipeHit == nullptr || VulkanDevice::VerifyRecipes() || htileClear.has_value()) {
+                    prepared = device->PrepareDispatch(*result, *snapshots, prepareThreads, address, htileClear, registeredViews, borderColorTable);
+                }
+            }
+        } catch (...) {
+            error = std::current_exception();
+        }
+        {
+            std::lock_guard lock(mutex);
+            done.store(true, std::memory_order_release);
+        }
+        cv.notify_one();
+    }
+
+    void Wait() {
+        if (done.load(std::memory_order_acquire)) return;
+        if (!claimed.load(std::memory_order_acquire)) {
+            Run();
+            return;
+        }
+        std::unique_lock lock(mutex);
+        cv.wait(lock, [this] { return done.load(std::memory_order_acquire); });
+    }
+};
+
+struct DispatchPrepPool {
+    std::mutex mutex;
+    std::condition_variable wake;
+    std::deque<std::shared_ptr<AsyncDispatchPrep>> queue;
+    bool started = false;
+
+    void Submit(std::shared_ptr<AsyncDispatchPrep> job) {
+        std::lock_guard lock(mutex);
+        if (!started) {
+            started = true;
+            for (unsigned i = 0; i < 2u; ++i) {
+                auto worker = Libc::StartHostThread([this, i] {
+                    GuestMemory::MarkProofThread();
+                    NameDriverThread(i == 0u ? "dispatch-prep-0" : "dispatch-prep-1");
+                    for (;;) {
+                        std::shared_ptr<AsyncDispatchPrep> next;
+                        {
+                            std::unique_lock ul(mutex);
+                            wake.wait(ul, [this] { return !queue.empty(); });
+                            next = std::move(queue.front());
+                            queue.pop_front();
+                        }
+                        if (next != nullptr) next->Run();
+                    }
+                });
+                worker.detach();
+            }
+        }
+        queue.push_back(std::move(job));
+        wake.notify_one();
+    }
+};
+
+DispatchPrepPool& dispatchPrepPool() {
+    static DispatchPrepPool* pool = new DispatchPrepPool();
+    return *pool;
+}
 
 PipelineSkips& pipelineSkips() {
     static PipelineSkips skips;
@@ -80,7 +175,7 @@ constexpr std::uint32_t computeStartZ = 0x206;
 bool DispatchItemsEnabled() {
     static const bool enabled = [] {
         const char* text = std::getenv("APS5_PIPELINE_DISPATCH");
-        return text != nullptr && text[0] != '\0' && text[0] != '0';
+        return text == nullptr || (text[0] != '\0' && text[0] != '0');
     }();
     return enabled;
 }
@@ -419,6 +514,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         localDevice = device;
     }
     const auto codeOffset = static_cast<std::size_t>((address - snapshot.codeAddress) / sizeof(std::uint32_t));
+    const bool skipHle = codeOffset == 0 && snapshot.code.size() > 256u && snapshot.dispatchHle->load(std::memory_order_relaxed) == 1u;
     std::array<std::uint32_t, 5> resolved{};
     ResolvedDispatch ahead;
     bool fromAhead = false;
@@ -436,7 +532,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         resolved = ahead.packet;
         packet = resolved;
         indirectArguments = ahead.indirectArguments;
-    } else if (indirectArguments != 0 && !resolving && matchesFillKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)) {
+    } else if (!skipHle && indirectArguments != 0 && !resolving && matchesFillKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)) {
         indirectSource().path = IndirectFillKernel;
         const auto readStart = std::chrono::steady_clock::now();
         resolved = readDispatchArguments(submission.queue, indirectArguments, packet[4]);
@@ -449,10 +545,11 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     if (indirectArguments == 0 && (packet[4] & 0x2u) != 0) {
         partialGroups = Pm4::PartialGroupThreads({packet[1], packet[2], packet[3]}, {readRegister(queue.shader, 0x207), readRegister(queue.shader, 0x208), readRegister(queue.shader, 0x209)});
     }
-    const bool pipelineCandidate = !resolving && !fromAhead && DispatchItemsEnabled() && DrawPipeline::Active() && indirectArguments == 0 && deferredLabels().labels.empty() && !matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) &&!MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute);
+    const bool pipelineCandidate = !resolving && !fromAhead && DispatchItemsEnabled() && DrawPipeline::Active() && indirectArguments == 0 && deferredLabels().labels.empty() && (skipHle || (!matchesCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesStreamCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesWideTableCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute) && !MatchesIndexedCopyKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)));
     const bool partialLastGroup = partialGroups != std::array<std::uint32_t, 3>{};
     std::optional<std::pair<std::uint64_t, std::size_t>> htileClearCompletion;
     Graphics::HtileMaskClear htileMask;
+    if (!skipHle) {
     if (resolving) {
         if (indirectArguments == 0 && Graphics::MatchMultisampledSingleClear(std::span(snapshot.code).subspan(codeOffset), userData, compute.numThreads)) return;
         if (!partialLastGroup && matchesFillKernel(std::span(snapshot.code).subspan(codeOffset), userData, compute)) return;
@@ -504,6 +601,12 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             if (resolvedAhead().empty()) gateOpened() = true;
             return;
         }
+        if (codeOffset == 0 && snapshot.code.size() > 256u && !htileClearCompletion.has_value() && htileMask.bytes == 0u && !partialLastGroup && indirectArguments == 0) {
+            snapshot.dispatchHle->store(1u, std::memory_order_relaxed);
+        }
+    }
+    } else if (!resolving && DrawPipeline::Active() && !pipelineCandidate) {
+        DrawPipeline::Queue0().Drain(DrawPipeline::DrainReason::Packet, 0x15, "not_candidate");
     }
     if (indirectArguments == 0 && (packet[4] & 0x20u) != 0) {
         const std::array<std::uint32_t, 3> threads{packet[1], packet[2], packet[3]};
@@ -586,9 +689,20 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         key ^= value;
         key *= 0x100000001b3ull;
     };
+    std::uint64_t shapeKey = 0xcbf29ce484222325ull;
+    const auto mixShape = [&](std::uint64_t value) {
+        shapeKey ^= value;
+        shapeKey *= 0x100000001b3ull;
+    };
     mix(address);
     mix(packet[4] & 0x8000u);
-    for (const auto threads : compute.partialThreads) mix(threads);
+    mixShape(address);
+    mixShape(packet[4] & 0x8000u);
+    for (const auto threads : compute.partialThreads) {
+        mix(threads);
+        mixShape(threads);
+    }
+    mixShape(userData.size());
     for (const auto word : userData) mix(word);
     if (request.target.windowSelects) mix(0x57534c43u);
 
@@ -596,13 +710,16 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     if (keyHygiene) {
         for (const auto offset : {0x207u, 0x208u, 0x209u, 0x212u, 0x213u, 0x228u}) {
             const auto found = queue.shader.find(offset);
-
-            mix(found == queue.shader.end() ? (1ull << 32u) : found->second);
+            const auto v = found == queue.shader.end() ? (1ull << 32u) : found->second;
+            mix(v);
+            mixShape(v);
         }
     } else {
         for (const auto& [offset, value] : queue.shader) {
             mix(offset);
             mix(value);
+            mixShape(offset);
+            mixShape(value);
         }
     }
     std::shared_ptr<const ShaderRecompiler::RecompileResult> compiledResult;
@@ -657,6 +774,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
     }
 
     mix(reinterpret_cast<std::uintptr_t>(registeredShader.get()));
+    mixShape(reinterpret_cast<std::uintptr_t>(registeredShader.get()));
     if (fromAhead && key != ahead.key) {
         fromAhead = false;
         ++groupStats.keyMismatches;
@@ -722,7 +840,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         groupStats.ageMaxMs = std::max(groupStats.ageMaxMs, age);
         phaseTiming.Phase(PhaseLookup);
     } else {
-        lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering);
+        lookupDispatch(address, submission, key, noDispatchCache, traceCache, profile, memory, phaseTiming, phaseMs, compiledResult, keepVariant, captured, liveWords, dataHit, cached, validated, missedEntry, missedDiffering, shapeKey, userData);
     }
     timing.Mark("lookup_cache");
     std::vector<DrawPipeline::Range> itemWrites;
@@ -826,7 +944,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         }
         if (profile) recompileMs.fetch_add(phaseTiming.Elapsed(), std::memory_order_relaxed);
         phaseTiming.Phase(PhaseRecompile);
-        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking);
+        if (!resolving) insertDispatch(address, key, noDispatchCache || stagedPlain || !CacheableResult(*compiledResult), profile, registeredShader, forgetAtCapture, memory, shaderMemory, captured, capture, compiledResult, missedEntry, missedDiffering, attachVariant, phaseTiming, linking, shapeKey, userData);
         if (linking != nullptr) linking->AppendRegions(captured);
     }
     const auto* registeredViews = capture != nullptr ? &capture->snapshot.registeredImages : keepVariant != nullptr && keepVariant->registeredViews != nullptr ? keepVariant->registeredViews.get() : nullptr;
@@ -967,7 +1085,9 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         bool queued = plain;
         drainSite = "item_not_plain";
         if (queued && lateItem) {
-            queued = std::none_of(captured.begin(), captured.end(), [](const auto& region) { return DrawPipeline::Queue0().Overlaps(region.guestAddress, region.bytes.size()); });
+            queued = std::none_of(captured.begin(), captured.end(), [](const auto& region) {
+                return DrawPipeline::Queue0().Overlaps(region.guestAddress, region.bytes.size()) || (DrawFinisher::Busy() && DrawFinisher::Get().PendingOverlaps(region.guestAddress, region.guestAddress + region.bytes.size()));
+            });
             if (!queued) NoteItemFallback(ItemFallback::Reads);
             if (!queued) drainSite = "item_reads_queued";
         } else if (!plain) {
@@ -996,60 +1116,118 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         const auto queueId = submission.queue;
         itemCommits.fetch_add(1, std::memory_order_relaxed);
-        DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, snapshots = std::move(snapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader] {
-            DrawPipeline::FollowEpoch(epoch);
-            GuestMemory::SetCurrentPacket(0x15, queueId);
-            if (const auto hook = dispatchItemHook.load(std::memory_order_acquire)) hook(snapshots);
-            const auto& compiledCommit = *result;
-            const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
-            try {
-                std::shared_ptr<RecipeHit> recipeHit = htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(recipe, false);
-                std::shared_ptr<const Recipe> builtRecipe;
-                bool writersNoted = false;
-                for (;;) {
-                    std::shared_ptr<PreparedDispatch> prepared;
-                    if (recipeHit == nullptr || VulkanDevice::VerifyRecipes() || htileClearCompletion.has_value()) prepared = localDevice->PrepareDispatch(compiledCommit, snapshots, prepareThreads, address, htileClearCompletion, registeredViews, borderColorTable);
-                    GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
-                    std::lock_guard gpuLock(GuestMemory::GpuMutex());
-                    recordLabelsForPacket(localDevice.get(), queueId);
-                    if (noteWrites && writerKeyedEvidence() && !writersNoted) {
-                        noteWrittenBuffers(address, queueId, compiledCommit);
-                        writersNoted = true;
+        auto sharedSnapshots = std::make_shared<std::vector<Graphics::GuestMemorySnapshot>>(std::move(snapshots));
+        auto makeCommit = [this, localDevice = std::move(localDevice), result = compiledResult, capture, registeredViews, borderColorTable, sharedSnapshots, liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader](std::shared_ptr<RecipeHit> preRecipeHit, std::shared_ptr<PreparedDispatch> prePrepared, std::shared_ptr<AsyncDispatchPrep> asyncPrep = nullptr) mutable {
+            return [this, localDevice = std::move(localDevice), result, capture, registeredViews, borderColorTable, sharedSnapshots = std::move(sharedSnapshots), liveWords = std::move(liveWords), groups, address, queueId, recipe, keepVariant, attach, prepareThreads, dataHit, epoch, htileClearCompletion, htileMask, shaderMemory, registeredShader, preRecipeHit = std::move(preRecipeHit), prePrepared = std::move(prePrepared), asyncPrep = std::move(asyncPrep)]() mutable {
+                DrawPipeline::FollowEpoch(epoch);
+                GuestMemory::SetCurrentPacket(0x15, queueId);
+                if (const auto hook = dispatchItemHook.load(std::memory_order_acquire)) hook(*sharedSnapshots);
+                const auto& compiledCommit = *result;
+                const bool noteWrites = writeEvidenceEnabled() || traceCapSync();
+                try {
+                    if (asyncPrep != nullptr) {
+                        asyncPrep->Wait();
+                        if (asyncPrep->error != nullptr) std::rethrow_exception(asyncPrep->error);
+                        preRecipeHit = std::move(asyncPrep->recipeHit);
+                        prePrepared = std::move(asyncPrep->prepared);
+                        asyncPrep.reset();
                     }
-                    if (recipeHit != nullptr) {
-                        VulkanDevice::IndirectOutcome outcome{0, 0};
-                        const auto recipeResult = localDevice->DispatchRecipe(compiledCommit, groups[0], groups[1], groups[2], 0, address, recipeHit, outcome, VulkanDevice::VerifyRecipes() ? prepared : nullptr, dataHit);
-                        if (recipeResult == RecipeOutcome::Rebuild) {
-                            recipeHit = nullptr;
-                            VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, false);
-                            itemRebuilds.fetch_add(1, std::memory_order_relaxed);
-                            continue;
+                    std::shared_ptr<RecipeHit> recipeHit = preRecipeHit != nullptr ? std::move(preRecipeHit) : (htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(recipe, false));
+                    std::shared_ptr<const Recipe> builtRecipe;
+                    bool writersNoted = false;
+                    for (;;) {
+                        std::shared_ptr<PreparedDispatch> prepared = std::move(prePrepared);
+                        if (prepared == nullptr && (recipeHit == nullptr || VulkanDevice::VerifyRecipes() || htileClearCompletion.has_value())) prepared = localDevice->PrepareDispatch(compiledCommit, *sharedSnapshots, prepareThreads, address, htileClearCompletion, registeredViews, borderColorTable);
+                        GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Dispatch);
+                        std::lock_guard gpuLock(GuestMemory::GpuMutex());
+                        recordLabelsForPacket(localDevice.get(), queueId);
+                        if (noteWrites && writerKeyedEvidence() && !writersNoted) {
+                            noteWrittenBuffers(address, queueId, compiledCommit);
+                            writersNoted = true;
                         }
-                    } else {
-                        localDevice->Dispatch(compiledCommit, groups[0], groups[1], groups[2], snapshots, address, std::move(prepared), htileClearCompletion.has_value() || attach == nullptr ? nullptr : &builtRecipe, htileClearCompletion, registeredViews, borderColorTable);
+                        if (recipeHit != nullptr) {
+                            VulkanDevice::IndirectOutcome outcome{0, 0};
+                            const auto recipeResult = localDevice->DispatchRecipe(compiledCommit, groups[0], groups[1], groups[2], 0, address, recipeHit, outcome, VulkanDevice::VerifyRecipes() ? prepared : nullptr, dataHit);
+                            if (recipeResult == RecipeOutcome::Rebuild) {
+                                recipeHit = nullptr;
+                                VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Restart, false);
+                                itemRebuilds.fetch_add(1, std::memory_order_relaxed);
+                                continue;
+                            }
+                        } else {
+                            localDevice->Dispatch(compiledCommit, groups[0], groups[1], groups[2], *sharedSnapshots, address, std::move(prepared), htileClearCompletion.has_value() || attach == nullptr ? nullptr : &builtRecipe, htileClearCompletion, registeredViews, borderColorTable);
+                        }
+                        if (htileMask.bytes != 0u) localDevice->NoteHtileMask(htileMask);
+                        break;
                     }
-                    if (htileMask.bytes != 0u) localDevice->NoteHtileMask(htileMask);
-                    break;
-                }
-                if (noteWrites && !writerKeyedEvidence()) noteWrittenBuffers(address, queueId, compiledCommit);
-                if (builtRecipe != nullptr) {
-                    if (dataHit) {
-                        auto own = std::make_shared<Recipe>(*builtRecipe);
-                        own->dataWordsHash = Graphics::ShaderResources::DataWordsHash({ShaderRecompiler::ShaderStage::Compute, keepVariant->compiled.get(), 0});
-                        builtRecipe = std::move(own);
+                    if (noteWrites && !writerKeyedEvidence()) noteWrittenBuffers(address, queueId, compiledCommit);
+                    if (builtRecipe != nullptr) {
+                        if (dataHit) {
+                            auto own = std::make_shared<Recipe>(*builtRecipe);
+                            own->dataWordsHash = Graphics::ShaderResources::DataWordsHash({ShaderRecompiler::ShaderStage::Compute, keepVariant->compiled.get(), 0});
+                            builtRecipe = std::move(own);
+                        }
+                        attach->recipe.store(std::move(builtRecipe), std::memory_order_release);
+                        VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Attach, false);
                     }
-                    attach->recipe.store(std::move(builtRecipe), std::memory_order_release);
-                    VulkanDevice::NoteRecipe(VulkanDevice::RecipeEvent::Attach, false);
+                } catch (const std::exception& error) {
+                    char where[64];
+                    std::snprintf(where, sizeof(where), "compute shader 0x%llx: ", static_cast<unsigned long long>(address));
+                    throw std::runtime_error(where + std::string(error.what()));
                 }
-            } catch (const std::exception& error) {
-                char where[64];
-                std::snprintf(where, sizeof(where), "compute shader 0x%llx: ", static_cast<unsigned long long>(address));
-                throw std::runtime_error(where + std::string(error.what()));
+            };
+        };
+        if (queueId == 0 && DrawFinisher::Overlap() && DrawFinisher::Busy()) {
+            DrawFinisher::Pending held;
+            held.unknown = itemWrites.empty();
+            held.writes = itemWrites;
+            auto heldCommit = std::make_shared<decltype(makeCommit)>(std::move(makeCommit));
+            auto heldWrites = std::make_shared<std::vector<DrawPipeline::Range>>(std::move(itemWrites));
+            DrawFinisher::Get().EnqueueParallel([heldCommit, heldWrites, localDevice = device.Load(), result = compiledResult, sharedSnapshots, prepareThreads, address, htileClearCompletion, registeredViews, borderColorTable, recipe, epoch] {
+                DrawPipeline::FollowEpoch(epoch);
+                std::shared_ptr<RecipeHit> preRecipeHit;
+                std::shared_ptr<PreparedDispatch> prePrepared;
+                if (localDevice != nullptr && result != nullptr) {
+                    preRecipeHit = htileClearCompletion.has_value() ? nullptr : localDevice->PrepareRecipe(recipe, false);
+                    if (preRecipeHit == nullptr || VulkanDevice::VerifyRecipes() || htileClearCompletion.has_value()) {
+                        prePrepared = localDevice->PrepareDispatch(*result, *sharedSnapshots, prepareThreads, address, htileClearCompletion, registeredViews, borderColorTable);
+                    }
+                }
+                auto commit = (*heldCommit)(std::move(preRecipeHit), std::move(prePrepared));
+                auto commitHolder = std::make_shared<decltype(commit)>(std::move(commit));
+                DrawFinisher::DeferCommit([commitHolder, heldWrites] {
+                    DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [commitHolder] { (*commitHolder)(); }, std::move(*heldWrites));
+                });
+            }, std::move(held));
+        } else {
+            static const bool asyncDispatchPrep = std::getenv("APS5_NO_ASYNC_DISPATCH_PREP") == nullptr;
+            std::shared_ptr<AsyncDispatchPrep> asyncPrep;
+            if (asyncDispatchPrep && queueId == 0 && compiledResult != nullptr) {
+                if (auto prepDevice = device.Load(); prepDevice != nullptr) {
+                    asyncPrep = std::make_shared<AsyncDispatchPrep>();
+                    asyncPrep->device = std::move(prepDevice);
+                    asyncPrep->result = compiledResult;
+                    asyncPrep->snapshots = sharedSnapshots;
+                    asyncPrep->recipe = recipe;
+                    asyncPrep->keepCapture = capture;
+                    asyncPrep->keepVariant = keepVariant;
+                    asyncPrep->registeredViews = registeredViews;
+                    asyncPrep->borderColorTable = borderColorTable;
+                    asyncPrep->prepareThreads = prepareThreads;
+                    asyncPrep->address = address;
+                    asyncPrep->epoch = epoch;
+                    asyncPrep->htileClear = htileClearCompletion;
+                    dispatchPrepPool().Submit(asyncPrep);
+                }
             }
-        }, std::move(itemWrites));
+            auto commit = makeCommit(nullptr, nullptr, std::move(asyncPrep));
+            auto commitHolder = std::make_shared<decltype(commit)>(std::move(commit));
+            DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Dispatch, [commitHolder] { (*commitHolder)(); }, std::move(itemWrites));
+        }
         ReportDispatchItems(profile);
         return;
     }
+    if (submission.queue == 0 && DrawFinisher::Busy() && !DrawFinisher::OnFinisherThread()) DrawFinisher::Get().Drain();
 
     std::shared_ptr<RecipeHit> recipeHit;
     if (cached && keepVariant != nullptr && !stampValidate()) {

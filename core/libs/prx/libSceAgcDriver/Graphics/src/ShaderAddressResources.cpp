@@ -309,8 +309,8 @@ VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
         Require(bda != nullptr, "BDA descriptors have no memory owner");
         return allocation.role == ShaderRecompiler::DescriptorRole::BdaPagetable ? bda->Table() : bda->Fault();
     }
-    Require(allocation.buffer != nullptr, "shader data has no buffer owner");
-    return {allocation.buffer->Handle(), 0, allocation.size};
+    Require(allocation.HasBuffer(), "shader data has no buffer owner");
+    return {allocation.BufferHandle(), 0, allocation.size};
 }
 
 VkDescriptorBufferInfo ShaderResources::wholeDwordRange(VkDescriptorBufferInfo info) const {
