@@ -284,14 +284,14 @@ bool viewsPastLayerLimit(const DescriptorValue& descriptor, std::uint32_t limit)
     return limit != 0u && baseArray <= lastArray && lastArray - baseArray >= limit;
 }
 
-ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats) {
+ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const ImageResource& base, std::uint32_t srgbDecodeFormats, bool asBound = false) {
     ImageDecode result;
     auto& decoded = result.decoded;
     decoded.mipCount = storageMipCount(base, descriptor);
     if (decoded.mipCount == 0u) {
         return rejectImage(PoisonReason::InvalidFormat, "storage image descriptor has an invalid mip range");
     }
-    if (nullImageDescriptor(base, descriptor)) {
+    if (!asBound && nullImageDescriptor(base, descriptor)) {
         decoded.numericClass = base.atomic ? IrTextureNumericClass::Uint : IrTextureNumericClass::Float;
         decoded.dimension = RdnaImageDimension::Dim2D;
         decoded.cube = false;
@@ -2674,7 +2674,7 @@ const char* ResourceMaterializer::UnnormalizedSampleMismatch(const ImageResource
     return nullptr;
 }
 
-RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes) {
+RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResource& image, const DescriptorValue& descriptor, std::span<const ImageResource> modes, bool asBound) {
     RuntimeImageModeMatch result;
     const auto reject = [&](PoisonReason reason, std::string detail) {
         result.reason = reason;
@@ -2683,11 +2683,11 @@ RuntimeImageModeMatch ResourceMaterializer::TryRuntimeImageMode(const ImageResou
     };
     if (descriptor.dwordCount != 8u) throw std::runtime_error("runtime image descriptor must contain eight dwords");
     if (modes.empty()) throw std::runtime_error("prepared runtime image modes are missing");
-    if (nullImageDescriptor(image, descriptor)) {
+    if (!asBound && nullImageDescriptor(image, descriptor)) {
         result.mode = 0u;
         return result;
     }
-    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats);
+    const auto inspected = inspectImageDescriptor(descriptor, image, image.srgbDecodeFormats, asBound);
     if (inspected.reason.has_value()) return reject(*inspected.reason, inspected.detail);
     const auto& decoded = inspected.decoded;
     const auto format = rawImageFormat(descriptor);
