@@ -808,9 +808,8 @@ void BdaResources::markWrittenPages(const BdaResources& record) const {
                 if (length != 0 && begin < base + length && base < end) {
                     std::ostringstream message;
                     message << "image table at 0x" << std::hex << base << " is written by its own dispatch";
-                    if (!coarse) Require(false, message.str());
-                    static std::atomic<bool> warned{false};
-                    if (!warned.exchange(true, std::memory_order_relaxed)) std::fprintf(stderr, "[bda] %s, or a page-map alias in a coarse written-page granule marks it; the dispatch is kept\n", message.str().c_str());
+                    if (coarse) message << " (or a page-map alias in a coarse written-page granule marks it)";
+                    Require(false, message.str());
                 }
             }
             GuestMemory::MarkPossiblyWritten(begin, size);
