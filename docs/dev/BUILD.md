@@ -186,7 +186,7 @@ Project switches accept `ON` or `OFF`:
 | `-DANYPS5_ENABLE_TSAN=ON`       | `OFF`   | Build with ThreadSanitizer on Linux and link executables dynamically. Cannot be combined with `-DANYPS5_ENABLE_ASAN=ON` or `-DANYPS5_BUILD_FUZZERS=ON`. |
 | `-DANYPS5_USE_SYSTEM_DEPS=ON`    | `OFF`   | Resolve SDL2, freetype, Vulkan-Headers, SPIRV-Headers, glslang and SPIRV-Tools from the system instead of the submodules. |
 | `-DANYPS5_RELINKER_CLI=OFF`     | `ON`    | Skip the native relinker command line (`ANYPS5_BUILD_WASM` turns it off). |
-| `-DAPS5_ENABLE_TIMING_LOG=ON`    | `OFF`   | Compile frame timing logging.                    |
+| `-DAPS5_ENABLE_TIMING_LOG=ON`    | `OFF`   | Compile frame timing logging: each flip appends a `[FrameTiming]` line to `frame-timing.log` in the game's working directory. `python3 tools/frame_timing_report.py frame-timing.log --from S --to S` ranks its stages by milliseconds per frame, with inclusive bounds in seconds after the first logged flip. |
 | `-DAPS5_ENABLE_TRACY=ON`         | `OFF`   | Build the [Tracy](#tracy) profiler client into the agc driver. |
 | `-DAGC_BUILD_VISUAL_TEST=ON`     | `OFF`   | Build the standalone AGC SPIR-V visual test.     |
 | `-DAPS5_AGC_CREATE_LOG=OFF`      | `ON`    | Stop logging the status of successful `sceAgcCreateShader` calls (`libSceAgcVsh`). |
@@ -300,7 +300,7 @@ Each invocation uses `--strict --no-synthesize --repeat 1`. Capture inspection r
 
 To compare several saved cases, run `python tools/frame_replay_sweep.py --case case-a replay-a --case case-b replay-b`. The bundles must use identical staged capture files, staged baseline runtime files, baseline settings, and `trials`, `warmups`, `timeout`, and `log_mib` values. The command checks the retained evidence and prints a Markdown table of candidate revisions, changed environment keys, and trial outcomes without replaying the capture.
 
-Replay throughput measures the captured driver workload, not title FPS. The native result rounds `skipped_mib` to 0.1 MiB and truncates its `frame_ms.each` values to whole milliseconds; zero reported skips cannot prove zero skipped bytes. Reference comparisons cover final recorded display buffers, not every frame. Capture omissions, original scheduling and mapping history can remain unknown even when all reported checks match. Fresh processes do not retain in-process draw/resource caches, and per-arm application-cache seeds do not control driver caches, GPU clocks or equal cache warmness across builds. Host reports identify the selected GPU and compiled AGC commit, but do not provide a physical-device UUID or dirty state. Staged file hashes do not independently enumerate every library the OS loaded. Live-title performance claims still need the project's same-machine, same-scene summaries and traces.
+Replay throughput measures the captured driver workload, not title FPS. The report checks exact `skipped_bytes` when present and uses `skipped_mib` rounded to 0.1 MiB for older results. The native result truncates its `frame_ms.each` values to whole milliseconds. Reference comparisons cover final recorded display buffers, not every frame. Capture omissions, original scheduling and mapping history can remain unknown even when all reported checks match. Fresh processes do not retain in-process draw/resource caches, and per-arm application-cache seeds do not control driver caches, GPU clocks or equal cache warmness across builds. Host reports identify the selected GPU and compiled AGC commit, but do not provide a physical-device UUID or dirty state. Staged file hashes do not independently enumerate every library the OS loaded. Live-title performance claims still need the project's same-machine, same-scene summaries and traces.
 
 ## Repeated Vulkan validation
 
@@ -337,6 +337,26 @@ ctest --test-dir build/write-watch --output-on-failure
 ```
 
 With `CMAKE_OSX_ARCHITECTURES=x86_64` Apple silicon runs the tests through Rosetta, which is how relinked titles run; without it they run natively. The full `BUILD_TESTING` build on macOS also registers them.
+
+## Pipe write tests
+
+The macOS pipe write readiness tests are built and tested separately, without submodules or the prx libraries; no other build registers them:
+
+```sh
+cmake -S core/libs/tests/pipe_write -B build/pipe-write -DCMAKE_BUILD_TYPE=Release
+cmake --build build/pipe-write
+ctest --test-dir build/pipe-write --output-on-failure
+```
+
+## Edge watch tests
+
+The edge watch tests are built and tested the same way:
+
+```sh
+cmake -S core/libs/tests/edge_watch -B build/edge-watch -DCMAKE_BUILD_TYPE=Release
+cmake --build build/edge-watch
+ctest --test-dir build/edge-watch --output-on-failure
+```
 
 ## Tracy
 
@@ -415,7 +435,7 @@ Set `APS5_TRACE_MEMORY_BUDGET=1` to track Vulkan allocations by device, heap and
 
 ## Device loss reports
 
-On a device that supports `VK_EXT_device_fault`, the first `VK_ERROR_DEVICE_LOST` prints the driver's fault description, the faulting addresses and the vendor fault codes as `[device-fault]` lines. Set `APS5_GPU_CHECKPOINTS=1` to also record a `VK_NV_device_diagnostic_checkpoints` marker with the program address before each compute dispatch; the report then lists the last markers the GPU reached. On a device without that extension but with `VK_AMD_buffer_marker` (RADV and AMD's own drivers), each compute dispatch instead writes a numbered marker into a host-visible buffer when the GPU reaches it and another when it finishes; the report then names the programs of the last dispatch reached, of the last one finished and of up to eight dispatches between them. Checkpoints are disabled by default and ignored on devices without the extension.
+On a device that supports `VK_EXT_device_fault`, the first `VK_ERROR_DEVICE_LOST` prints the driver's fault description, the faulting addresses and the vendor fault codes as `[device-fault]` lines. Set `APS5_GPU_CHECKPOINTS=1` to also record a `VK_NV_device_diagnostic_checkpoints` marker with the program address before each compute dispatch and guest draw, and, before every other command the driver records and after each command buffer begins, a marker naming the command kind (draw, dispatch, copy, blit, clear, fill, update, barrier, render pass begin or end, query, execute commands, event, wait events, command buffer begin or end) and the last guest dispatch or draw of its command buffer (or its batch-begin token with `APS5_GPU_CHECKPOINT_BATCHES`); the report then lists the last markers the GPU reached, with the kind and the guest program of each. On a device without that extension but with `VK_AMD_buffer_marker` (RADV and AMD's own drivers), each compute dispatch instead writes a numbered marker into a host-visible buffer when the GPU reaches it and another when it finishes; the report then names the programs of the last dispatch reached, of the last one finished and of up to eight dispatches between them. Checkpoints are disabled by default and ignored on devices without the extension.
 
 ## Worker sampler
 
@@ -590,6 +610,10 @@ On Linux x86-64, omit `CMAKE_OSX_ARCHITECTURES`; the full `BUILD_TESTING` build 
 ## Test selection tools
 
 Changed-test selection uses the configured CMake target sources. Windows CI replaces AGC execution fixtures outside `ANYPS5_AGC_EXECUTION_TESTS` with stub sources, so a change to an omitted `.cpp` can pass the changed-test job without running that fixture. To run it locally, configure a full build with `-DBUILD_TESTING=ON`. Set `-DANYPS5_AGC_EXECUTION_TESTS=` to build every AGC execution fixture, or set it to the fixture's source file stem. Build the test target and run the matching CTest. [Windows Build workflow](../../.github/workflows/build.yml)
+
+`ANYPS5_AGC_EXECUTION_TESTS` accepts source file stems from [tests/execution](../../core/libs/prx/libSceAgcDriver/tests/execution), not CMake target or CTest names. For example, select `BufferDescriptorRuntime`, build `agc_driver_buffer_descriptor_runtime_tests`, then run `ctest --test-dir build -R "^agc_driver_buffer_descriptor_runtime$" -V`. The filter does not select standalone fixtures such as `agc_driver_graphics_tests`, whose source is [tests/Graphics.cpp](../../core/libs/prx/libSceAgcDriver/tests/Graphics.cpp). Supplying `Graphics` as an execution source fails configuration.
+
+`agc_driver_graphics` uses `MockVulkan`; its result does not establish execution on a physical GPU. For hardware checks, select an execution fixture such as `agc_driver_buffer_descriptor_runtime` and verify the selected device and actual validation-layer insertion in its verbose log, as described under [Repeated Vulkan validation](#repeated-vulkan-validation). A test name containing `graphics` or a passing CTest result alone does not establish that coverage.
 
 - `tools/build_changed_guest_tests.py <build_dir> [changed_paths] [--output-log FILE]` builds and runs the changed guest and host-only `core/libs` tests.
 - `tools/build_mingw_host_only_tests.py <build_dir> [changed_paths] [--list-only]` builds the `core/libs` test executables that do not link guest libc. `--list-only` prints them without building.

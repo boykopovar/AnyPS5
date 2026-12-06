@@ -606,6 +606,45 @@ void TestSslMethod() {
         "unattached get-SSL returns zero without writing its output");
     Require(BIO_ctrl_nid_postfix(bio, 119, 1, nullptr) == 0, "unattached SSL mode returns zero");
     Require(BIO_ctrl_nid_postfix(bio, 126, 0, nullptr) == 0, "unattached renegotiate count returns zero");
+    Require(BIO_ctrl_nid_postfix(bio, 10, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 13, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 11, 0, nullptr) == 0 &&
+            BIO_ctrl_nid_postfix(bio, 101, 0, nullptr) == 0,
+        "unattached pending, wpending, flush and handshake return zero");
+    RequireError(0);
+    Require(BIO_write_nid_postfix(bio, "abc", 3) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_write_nid_postfix(bio, nullptr, 1) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_write with null buffer fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(BIO_puts_nid_postfix(bio, nullptr) == -2 && bio->bytesWritten == 0,
+        "unattached SSL BIO_puts with null string fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->puts(bio, "abc") == -2 && bio->bytesWritten == 0,
+        "direct SSL puts on unattached BIO fails as uninitialized");
+    RequireError(0x20fff078);
+    Require(method->read(bio, nullptr, 1) == 0 && method->write(bio, nullptr, 1) == 0,
+        "direct SSL read and write with null buffer on unattached BIO return zero");
+    char sslOutput[4]{};
+    bio->flags = 0xf;
+    bio->retryReason = 3;
+    bool directReadThrew = false;
+    try { method->read(bio, sslOutput, sizeof(sslOutput)); }
+    catch (const std::invalid_argument& error) { directReadThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directReadThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL read on unattached BIO throws before clearing flags");
+    bool directWriteThrew = false;
+    try { method->write(bio, "abc", 3); }
+    catch (const std::invalid_argument& error) { directWriteThrew = std::strstr(error.what(), "SSL BIO: null SSL") != nullptr; }
+    Require(directWriteThrew && bio->flags == 0xf && bio->retryReason == 3,
+        "direct SSL write on unattached BIO throws before clearing flags");
+    RequireError(0);
+    bio->flags = 0;
+    bio->retryReason = 0;
     bool nullSetThrew = false;
     try { BIO_ctrl_nid_postfix(bio, 109, 0, nullptr); }
     catch (const std::invalid_argument&) { nullSetThrew = true; }
