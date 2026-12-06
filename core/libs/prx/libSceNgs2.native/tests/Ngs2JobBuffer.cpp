@@ -600,6 +600,33 @@ static void TestBufferedWaveformCodes() {
     ResetBuffers(firstBuffer);
 }
 
+static std::pair<std::uint32_t, std::uint32_t> ActiveWork(std::uintptr_t rack) {
+    Ngs2RackInfo info{};
+    Require(sceNgs2RackGetInfo(rack, &info, sizeof(info)) == SCE_NGS2_OK);
+    return {info.active_voice_count, info.active_channel_work_count};
+}
+
+static void TestBufferedSetupRackInfo() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto rack = CreateRack(setup.system, SCE_NGS2_RACK_ID_SUBMIXER);
+    const auto voice = Voice(rack);
+    std::pair<std::uint32_t, std::uint32_t> pending{};
+    peer.action = [&](unsigned tick) {
+        if (tick != 0) return;
+        Control(voice, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 2, 0});
+        Event(voice, SCE_NGS2_VOICE_EVENT_PLAY);
+        pending = ActiveWork(rack);
+    };
+    RenderGrain(setup.system);
+    Require((pending == std::pair<std::uint32_t, std::uint32_t>{1, 2}));
+    RenderGrain(setup.system);
+    Require(ActiveWork(rack) == pending);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static Ngs2SamplerVoiceFilterParam LowPass(std::uint32_t index, std::uint32_t location, std::uint32_t type) {
     Ngs2SamplerVoiceFilterParam param{};
     param.header = {sizeof(param), 0, SCE_NGS2_SAMPLER_VOICE_PARAM_FILTER};
@@ -894,6 +921,8 @@ int main(int argc, char** argv) {
     ++cases;
     TestCaptureValidation();
     TestBufferedWaveformCodes();
+    TestBufferedSetupRackInfo();
+    ++cases;
     TestBufferedSamplerFilter();
     TestBufferedAppendAfterDrain();
     TestEmptySetupPort();
