@@ -172,6 +172,27 @@ static void CheckExactOperations() {
     Require(std::isnan(fmaf_nid_postfix(INFINITY, 0.f, 1.f)));
 }
 
+static void CheckRandomStateAndClassificationGuestPointers() {
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); }
+        catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+    static const unsigned int readOnlyState = 1;
+    Require(rejectsKeepingErrno([] { rand_r_nid_postfix(reinterpret_cast<unsigned int*>(std::uintptr_t{0x10})); }));
+    Require(rejectsKeepingErrno([] { rand_r_nid_postfix(const_cast<unsigned int*>(&readOnlyState)); }));
+    Require(*static_cast<const volatile unsigned int*>(&readOnlyState) == 1u);
+    Require(rejectsKeepingErrno([] { _Dtest_nid_postfix(reinterpret_cast<const double*>(std::uintptr_t{0x10})); }));
+    Require(rejectsKeepingErrno([] { _FDtest_nid_postfix(reinterpret_cast<const float*>(std::uintptr_t{0x10})); }));
+    static const double readOnlyDouble = 1.0;
+    static const float readOnlyFloat = 0.0f;
+    Require(_Dtest_nid_postfix(&readOnlyDouble) == -1 && _FDtest_nid_postfix(&readOnlyFloat) == 0);
+    unsigned int state = 16807u;
+    Require(rand_r_nid_postfix(&state) == 282475249 && state == 282475249u);
+}
+
 static void CheckNearbyint() {
     std::feclearexcept(FE_ALL_EXCEPT);
     const double zero = nearbyint_nid_postfix(0.5);
@@ -999,6 +1020,30 @@ static void CheckExp2OverflowRounding() {
         Require(errno == ERANGE);
         Require(std::isinf(resultf) && resultf > 0);
         Require(std::fetestexcept(FE_OVERFLOW | FE_INEXACT) == (FE_OVERFLOW | FE_INEXACT));
+    }
+}
+
+static void CheckExpCoshOverflowRounding() {
+    const RestoreFloatingPointState saved;
+    constexpr int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    constexpr double arguments[] = {709.9, 711.0, -711.0};
+    for (const int mode : modes) {
+        Require(std::fesetround(mode) == 0);
+        for (std::size_t index = 0; index < std::size(arguments); ++index) {
+            errno = 0;
+            Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+            const double result = index == 0 ? exp_nid_postfix(arguments[index]) : cosh_nid_postfix(arguments[index]);
+            Require(errno == ERANGE);
+            Require(std::isinf(result) && result > 0);
+            Require(std::fetestexcept(FE_OVERFLOW | FE_INEXACT) == (FE_OVERFLOW | FE_INEXACT));
+        }
+        errno = 0;
+        const double underflow = exp_nid_postfix(-745.2);
+        Require(errno == ERANGE);
+        Require(std::bit_cast<std::uint64_t>(underflow) == (mode == FE_UPWARD ? 1u : 0u));
+        errno = 0;
+        const double finite = cosh_nid_postfix(710.4);
+        Require(errno == 0 && std::isfinite(finite) && finite > 0x1p1023);
     }
 }
 
@@ -3405,6 +3450,24 @@ static void CheckCoshfMsunBoundaries() {
     Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(INFINITY)) == 0x7f800000u);
     Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(-INFINITY)) == 0x7f800000u);
     Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(std::bit_cast<float>(0x7fc12345u))) == 0x7fc12345u);
+    const auto clearFlags = [] {
+        asm volatile("fnclex");
+        _mm_setcsr(_mm_getcsr() & ~0x3fu);
+    };
+    for (const std::uint32_t bits : {0x42b2d4fdu, 0x42b30000u, 0xc2b30000u, 0x42b40000u, 0x7f7fffffu}) {
+        clearFlags();
+        *__error_nid_postfix() = 0;
+        Require(std::bit_cast<std::uint32_t>(coshf_nid_postfix(std::bit_cast<float>(bits))) == 0x7f800000u);
+        Require(*__error_nid_postfix() == 34);
+        Require((X87StatusWord() & 0x3f) == 0x28 && (_mm_getcsr() & 0x3f) == 0x28);
+    }
+    for (const std::uint32_t bits : {0x42b2d4fcu, 0x7f800000u, 0xff800000u, 0x7fc00000u}) {
+        clearFlags();
+        *__error_nid_postfix() = 0;
+        static_cast<void>(coshf_nid_postfix(std::bit_cast<float>(bits)));
+        Require(*__error_nid_postfix() == 0 && (X87StatusWord() & 0x08) == 0 && (_mm_getcsr() & 0x08) == 0);
+    }
+    clearFlags();
 }
 
 struct MeasuredScaledSine {
@@ -5326,6 +5389,7 @@ int main() {
     CheckFdimFlags();
     CheckRoundFlagsAndSignalingNans();
     CheckRemainderConsoleBits();
+    CheckRandomStateAndClassificationGuestPointers();
     CheckFloatClassification();
     CheckDinkumwareConstants();
     CheckNoConversionZero();
@@ -5667,6 +5731,7 @@ int main() {
     CheckSquareRoot();
     CheckExp2Errno();
     CheckExp2OverflowRounding();
+    CheckExpCoshOverflowRounding();
     CheckFloorAndCeilWithDenormalsAreZero();
     CheckExactOperations();
     CheckIlogbReadsTheBits();

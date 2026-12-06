@@ -127,6 +127,36 @@ void Retiring(const Region& region) {
     Require(Since(before, spans, current) && Covers(spans, region.At(0), region.At(0x10000)), "the removal after the lease is not logged");
 }
 
+void MultiRangeRetiring(const Region& region) {
+    using GuestAllocations::GuestAllocationsPinReadable_nid_no_patch;
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(region.base, 0x4000, true, true, false);
+        mutation.Add(region.base + 0x8000, 0x4000, true, true, false);
+    }
+    const auto before = Generation();
+    auto second = GuestAllocationsPinReadable_nid_no_patch(region.At(0x8000), 0x1000);
+    Require(second != nullptr, "the second range could not be pinned");
+    std::thread mutator([&] {
+        GuestAllocations::Mutation mutation;
+        mutation.RequireUnpinned(region.base, 0x4000);
+        mutation.RequireUnpinned(region.base + 0x8000, 0x4000);
+    });
+    Spans spans;
+    std::uint64_t current = 0;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+    while (Since(before, spans, current) && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    Require(!Since(before, spans, current), "the multi-range mutation did not wait for the second lease");
+    const auto rechecked = GuestAllocationsPinReadable_nid_no_patch(region.At(0), 0x1000);
+    second.reset();
+    mutator.join();
+    Require(rechecked == nullptr, "the first range accepted a fresh pin while the mutation waited for the second");
+    Require(GuestAllocationsPinReadable_nid_no_patch(region.At(0), 0x1000) != nullptr, "the first range stayed retired after the mutation ended");
+    Require(GuestAllocationsPinReadable_nid_no_patch(region.At(0x8000), 0x1000) != nullptr, "the second range stayed retired after the mutation ended");
+    GuestAllocations::Mutation().Remove(region.base);
+    GuestAllocations::Mutation().Remove(region.base + 0x8000);
+}
+
 void ReadablePin(const Region& region) {
     using GuestAllocations::GuestAllocationsPinReadable_nid_no_patch;
     {
@@ -164,6 +194,7 @@ int main() {
     Overflow(region);
     ReadablePin(region);
     Retiring(region);
+    MultiRangeRetiring(region);
     Untracked();
     return 0;
 }
