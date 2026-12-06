@@ -1464,7 +1464,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
         }
         consumed += 2 + bytes;
         ++frames;
-        instance.opusFramesPerPacket = OpusPacketFrames(data, bytes);
+        const std::uint32_t packetFrames = OpusPacketFrames(data, bytes);
         int status = 0;
         while ((status = avcodec_receive_frame(instance.opus, decoded.get())) == 0) {
             const auto format = static_cast<AVSampleFormat>(decoded->format);
@@ -1522,6 +1522,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
+        instance.opusFramesPerPacket = packetFrames;
         if ((job.console || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
     if (consumed == input.size() && frames == 0 && pcmOutputs.produced == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
