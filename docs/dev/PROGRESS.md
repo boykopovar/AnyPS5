@@ -65,6 +65,8 @@ Implemented definitions are also classified as behaviourally empty when their bo
 - `tools/progress_diff.py <baseline> <candidate>` compares two progress snapshots as JSON: the symbol sets that were added and removed. Coverage is not game compatibility.
   A symbol that changes from a stub to an implementation appears in `todo_names.removed` and `done_names.added`.
   `change_percentage_points` is the candidate percentage minus the baseline percentage.
+  Each group has `presence` set to `added`, `removed` or `both` based on which snapshots contain the group.
+  For example, a library absent from the candidate remains in the diff as `removed` with its removed names.
 
 ## One library
 
