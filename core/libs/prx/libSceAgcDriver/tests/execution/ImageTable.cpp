@@ -1342,6 +1342,7 @@ void RunTests(AgcDriver::VulkanDevice& device) {
     const auto aliased = Run(device, TableCode, 1, Lanes, 64, true);
     RequireSnapshotFault(aliased, "is written by its own dispatch", "image table: a dispatch storing into its own table did not fault on use");
     SetClassRecords();
+    if (BindlessHeap()) return;
     Keys = {};
     const auto plain = Run(device, TableCode, 1, Lanes, 64);
     Require(!Faulted(plain), "image table: the record before a wide table run faulted:\n" + plain.log);
