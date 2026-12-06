@@ -251,6 +251,21 @@ void TestGuestPointers() {
     errno = 73;
     Require(f.Find(&status, roInt.As<int>(), roPtr.As<Asn1String*>(), &now, &after) == 1);
     Require(errno == 73 && status == 0 && now == &f.current && after == &f.next);
+
+    status = 88;
+    now = &f.sentinel;
+    after = &f.sentinel;
+    f.query.hashAlgorithm = reinterpret_cast<LibreSsl3X509Algor*>(0x10);
+    errno = 73;
+    RequireFault([&] { f.Find(&status, &reason, &rev, &now, &after); });
+    Require(errno == 73 && status == 88 && now == &f.sentinel && after == &f.sentinel);
+    f.query.hashAlgorithm = &f.queryAlgorithm;
+
+    f.query.serialNumber = reinterpret_cast<Asn1String*>(0x10);
+    errno = 73;
+    RequireFault([&] { f.Find(&status, &reason, &rev, &now, &after); });
+    Require(errno == 73 && status == 88 && now == &f.sentinel && after == &f.sentinel);
+    f.query.serialNumber = &f.querySerial;
 }
 
 }
