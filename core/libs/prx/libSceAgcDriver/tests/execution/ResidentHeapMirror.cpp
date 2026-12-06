@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ResidentMirror.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
@@ -202,7 +203,7 @@ std::uint32_t Pattern(std::uint32_t thread) {
     return 0x5a000000u + thread * 0x00010203u + 1u;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData) {
+void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::vector<std::uint32_t>& userData, bool wait = true) {
     const std::array<ShaderRecompiler::MemoryRegion, 1> regions{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -214,10 +215,10 @@ void Run(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, c
     request.useCache = false;
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
-    device.WaitIdle();
+    if (wait) device.WaitIdle();
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, std::uint64_t read, std::uint64_t written, const OutputBlock& output) {
+void Dispatch(AgcDriver::VulkanDevice& device, std::uint64_t read, std::uint64_t written, const OutputBlock& output, bool wait = true) {
     std::fill(output.Data(), output.Data() + Threads, 0xdeadbeefu);
     std::vector<std::uint32_t> userData(12, 0u);
     userData[0] = static_cast<std::uint32_t>(read);
@@ -226,11 +227,11 @@ void Dispatch(AgcDriver::VulkanDevice& device, std::uint64_t read, std::uint64_t
     const auto store = BufferDescriptor(written + StoreBlock, static_cast<std::uint32_t>(Threads * sizeof(std::uint32_t)));
     std::copy(out.begin(), out.end(), userData.begin() + 4);
     std::copy(store.begin(), store.end(), userData.begin() + 8);
-    Run(device, Code, userData);
+    Run(device, Code, userData, wait);
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, const GuestHeap& read, const GuestHeap& written, const OutputBlock& output) {
-    Dispatch(device, read.Address(), written.Address(), output);
+void Dispatch(AgcDriver::VulkanDevice& device, const GuestHeap& read, const GuestHeap& written, const OutputBlock& output, bool wait = true) {
+    Dispatch(device, read.Address(), written.Address(), output, wait);
 }
 
 void Copy(AgcDriver::VulkanDevice& device, std::uint64_t source, const OutputBlock& output) {
@@ -840,6 +841,43 @@ void ReusedBuildPublishTests(AgcDriver::VulkanDevice& device) {
     Require(close(third, colour(1.0f)), name + "a reused build (build 2: it takes the cached address space and writes new texels) read colour " + std::to_string(third) + " from the heap mirror, expected " + std::to_string(colour(1.0f)) + "; the previous build's colour is " + std::to_string(colour(0.25f)));
 }
 
+void PublishKeptBytesTests(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::Graphics::Recorder;
+    using AgcDriver::Graphics::StorageTexture;
+    const auto name = std::string("heap mirror publishes in one batch: ");
+    constexpr std::uint64_t ImageBytes = static_cast<std::uint64_t>(ImageSide) * ImageSide * sizeof(std::uint32_t);
+    constexpr std::uint64_t Ranges = HeapBytes / Block;
+    const auto recorder = []() -> Recorder& {
+        auto* active = Recorder::Active();
+        Require(active != nullptr, "heap mirror publishes in one batch: no active recorder");
+        return *active;
+    };
+    {
+        GuestHeap heap(true, Ranges, Block);
+        GuestHeap written(true);
+        std::memset(heap.Data(), 0, HeapBytes);
+        const OutputBlock output;
+        const ImportBudget budget(AgcDriver::Graphics::HostImportLiveBytes() + 1);
+        Dispatch(device, heap, written, output);
+        device.WaitIdle();
+        Dispatch(device, heap, written, output, false);
+        const auto baseline = recorder().OpenKeptBytes();
+        device.WaitIdle();
+        StoreImage(device, heap.Address());
+        const auto before = StorageTexture::MirrorPublishTotals();
+        Dispatch(device, heap, written, output, false);
+        Require(recorder().Recording(), name + "the publishing build was not left in the open batch");
+        const auto kept = recorder().OpenKeptBytes();
+        const auto published = StorageTexture::MirrorPublishTotals().published - before.published;
+        device.WaitIdle();
+        Require(output.Data()[0] == Stored, name + "an address-based read after the image store read " + Hex(output.Data()[0]));
+        Require(published >= 2, name + "a " + std::to_string(ImageBytes >> 10u) + " KiB image over " + std::to_string(ImageBytes / Block) + " registered 64 KiB ranges was published into " + std::to_string(published) + " heap mirrors; the test needs at least two");
+        const auto added = kept > baseline ? kept - baseline : 0;
+        const auto bound = 2 * ImageBytes + published * Block;
+        Require(added <= bound, name + "publishing one " + std::to_string(ImageBytes >> 10u) + " KiB image into " + std::to_string(published) + " heap mirrors kept " + std::to_string(added >> 10u) + " KiB more in its batch than the same build without a publish, expected at most " + std::to_string(bound >> 10u) + " KiB: one linear and one tiled scratch for the batch and the mirrors");
+    }
+}
+
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
@@ -870,7 +908,10 @@ int main() {
         CopiedTests(*device);
         BudgetEvictionTests(*device, sparse);
         if (sparse) StorageImageTests(*device, AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled() || std::getenv("ANYPS5_TEST_EXPECT_MIRROR_PUBLISH") != nullptr, false);
-        if (sparse && AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled()) ReusedBuildPublishTests(*device);
+        if (sparse && AgcDriver::Graphics::StorageTexture::MirrorPublishEnabled()) {
+            ReusedBuildPublishTests(*device);
+            PublishKeptBytesTests(*device);
+        }
         {
             const AddressSpaceLimit limit(1);
             StorageImageTests(*device, false, true);
