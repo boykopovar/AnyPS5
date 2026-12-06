@@ -842,6 +842,10 @@ class HelperPathTests(unittest.TestCase):
                 "@@ -9 +9 @@ static_assert(sizeof(SceRtcTick) == 8);\n")
         self.assertEqual(pr_overlap.diff_functions(diff), set())
 
+    def test_diff_functions_keeps_a_return_type_that_starts_with_static_assert(self):
+        diff = "@@ -12 +12 @@ static_assert_result check_layout() {\n"
+        self.assertEqual(pr_overlap.diff_functions(diff), {"check_layout"})
+
     def test_diff_file_functions_keeps_the_file_each_hunk_belongs_to(self):
         diff = """diff --git a/core/libs/prx/libExample/A.cpp b/core/libs/prx/libExample/A.cpp
 --- a/core/libs/prx/libExample/A.cpp

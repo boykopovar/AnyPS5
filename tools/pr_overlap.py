@@ -447,7 +447,7 @@ def diff_file_functions(diff):
         elif line.startswith("@@"):
             in_hunk = True
             context = HUNK_CONTEXT.match(line)
-            if context is None or context.group(1).lstrip().startswith("static_assert"):
+            if context is None or re.match(r"static_assert\b", context.group(1).lstrip()):
                 continue
             name = next((name for name in CALL.findall(context.group(1)) if name not in NOT_A_FUNCTION), None)
             if name is not None:
