@@ -11304,6 +11304,40 @@ void registeredReadableCoverTests() {
     Require(RegisteredReadableCovers(base + block, block, &pieces) && pieces.size() == 1 && !pieces[0].writable && pieces[0].gpu, "a gpu-read allocation without cpu access must be covered as read-only");
     Require(RegisteredReadableCovers(base, 2 * block, &pieces) && pieces.size() == 2, "adjacent gpu-only allocations must be covered together");
     Require(RegisteredReadableEnd(base) == base + block, "RegisteredReadableEnd missed a gpu-only allocation");
+    std::weak_ptr<const GuestAllocations::Range> unrelated = GuestAllocations::GuestAllocationsLookup_nid_postfix(base + block, false);
+    Require(unrelated.use_count() == 1, "an unleased allocation started with an unexpected extra reference");
+    Require(RegisteredReadableCovers(base, block), "single-range coverage lookup failed");
+    Require(unrelated.use_count() == 1, "RegisteredReadableCovers must not retain or lease unrelated allocations");
+    Require(RegisteredReadableEnd(base) == base + block, "single-range end lookup failed");
+    Require(unrelated.use_count() == 1, "RegisteredReadableEnd must not retain or lease unrelated allocations");
+    {
+        std::atomic<bool> stop{false};
+        std::thread mutator([&] {
+            while (!stop.load(std::memory_order_acquire)) {
+                remove(1);
+                add(1, true);
+            }
+        });
+        for (int attempt = 0; attempt < 500; ++attempt) {
+            std::vector<RegisteredPiece> snapshot;
+            const bool covered = RegisteredReadableCovers(base, 2 * block, &snapshot);
+            if (covered) {
+                std::uint64_t cursor = base;
+                for (const auto& piece : snapshot) {
+                    Require(piece.address <= cursor && piece.address + piece.bytes > cursor, "RegisteredReadableCovers returned non-contiguous pieces");
+                    cursor = piece.address + piece.bytes;
+                }
+                Require(cursor >= base + 2 * block, "RegisteredReadableCovers returned true without covering the full span");
+            } else {
+                Require(snapshot.empty(), "RegisteredReadableCovers must clear pieces when coverage fails");
+            }
+        }
+        stop.store(true, std::memory_order_release);
+        mutator.join();
+    }
+    remove(1);
+    add(1, false);
+    Require(!RegisteredReadableCovers(base, 2 * block, &pieces) && pieces.empty(), "RegisteredReadableCovers must clear partial pieces when a trailing segment is unreadable");
     remove(0);
     remove(1);
     ::operator delete(memory, std::align_val_t{block});
