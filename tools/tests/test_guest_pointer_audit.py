@@ -52,6 +52,22 @@ class AccessTests(unittest.TestCase):
             ("sceExampleNested", "table", ["dereference"]),
         ])
 
+    def test_a_dereference_after_else_or_a_relational_or_arithmetic_operator_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleElse(int* out, bool ready) { if (ready) return 0; else *out = 1; return 0; }\n"
+            "bool APS5_VABI sceExampleLess(const int* p, int n) { return n < *p; }\n"
+            "int APS5_VABI sceExampleElement(const int* p, const int* t) { return t[*p]; }\n"
+            "long APS5_VABI sceExampleScaled(const int* p, long n) { return static_cast<long>(n) * *p; }\n"
+            "bool APS5_VABI sceExampleDeclared(void* p) { int** q = nullptr; return (int*)p == *q; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleElse", "out", ["dereference"]),
+            ("sceExampleLess", "p", ["dereference"]),
+            ("sceExampleElement", "p", ["dereference"]),
+            ("sceExampleElement", "t", ["index"]),
+            ("sceExampleScaled", "p", ["dereference"]),
+        ])
+
     def test_an_asterisk_before_a_member_or_element_is_not_a_dereference_of_the_parameter(self):
         source = (
             "long APS5_VABI sceExampleProduct(const Info* info, long count) { return (count) * info->size; }\n"
