@@ -11,6 +11,7 @@
 #include <filesystem>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 
 #ifdef _WIN32
 #ifndef NOMINMAX
@@ -37,8 +38,12 @@ void Require(bool condition, std::source_location location = std::source_locatio
     std::abort();
 }
 
-template<typename TAction> void RequireNotImplemented(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::runtime_error&) { return; }
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("faults on") != std::string_view::npos) return;
+    }
     Require(false, location);
 }
 
@@ -157,13 +162,13 @@ void Run(Factors factors, CrtParams crtParams) {
     const void* outP = sentinel;
     const void* outQ = sentinel;
     errno = 73;
-    RequireNotImplemented([&] { factors(reinterpret_cast<const LibreSsl3Rsa*>(0x10), &outP, &outQ); });
+    RequireFault([&] { factors(reinterpret_cast<const LibreSsl3Rsa*>(0x10), &outP, &outQ); });
     Require(errno == 73 && outP == sentinel && outQ == sentinel);
     errno = 73;
-    RequireNotImplemented([&] { factors(&guestRsa, badPtr, &outQ); });
+    RequireFault([&] { factors(&guestRsa, badPtr, &outQ); });
     Require(errno == 73 && outQ == sentinel);
     errno = 73;
-    RequireNotImplemented([&] { factors(&guestRsa, &outP, badPtr); });
+    RequireFault([&] { factors(&guestRsa, &outP, badPtr); });
     Require(errno == 73 && outP == sentinel);
 
     const void* outDmp1 = sentinel;
@@ -171,19 +176,19 @@ void Run(Factors factors, CrtParams crtParams) {
     const void* outIqmp = sentinel;
     const void* shared = sentinel;
     errno = 73;
-    RequireNotImplemented([&] { crtParams(reinterpret_cast<const LibreSsl3Rsa*>(0x10), &outDmp1, &outDmq1, &outIqmp); });
+    RequireFault([&] { crtParams(reinterpret_cast<const LibreSsl3Rsa*>(0x10), &outDmp1, &outDmq1, &outIqmp); });
     Require(errno == 73 && outDmp1 == sentinel && outDmq1 == sentinel && outIqmp == sentinel);
     errno = 73;
-    RequireNotImplemented([&] { crtParams(&guestRsa, badPtr, &outDmq1, &outIqmp); });
+    RequireFault([&] { crtParams(&guestRsa, badPtr, &outDmq1, &outIqmp); });
     Require(errno == 73 && outDmq1 == sentinel && outIqmp == sentinel);
     errno = 73;
-    RequireNotImplemented([&] { crtParams(&guestRsa, &outDmp1, badPtr, &outIqmp); });
+    RequireFault([&] { crtParams(&guestRsa, &outDmp1, badPtr, &outIqmp); });
     Require(errno == 73 && outDmp1 == sentinel && outIqmp == sentinel);
     errno = 73;
-    RequireNotImplemented([&] { crtParams(&guestRsa, &outDmp1, &outDmq1, badPtr); });
+    RequireFault([&] { crtParams(&guestRsa, &outDmp1, &outDmq1, badPtr); });
     Require(errno == 73 && outDmp1 == sentinel && outDmq1 == sentinel);
     errno = 73;
-    RequireNotImplemented([&] { crtParams(&guestRsa, &shared, &shared, badPtr); });
+    RequireFault([&] { crtParams(&guestRsa, &shared, &shared, badPtr); });
     Require(errno == 73 && shared == sentinel);
 }
 
