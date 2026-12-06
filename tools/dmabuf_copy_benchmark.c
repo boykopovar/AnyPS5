@@ -121,7 +121,16 @@ int main(void) {
     int exporter = open("/dev/udmabuf", O_RDWR | O_CLOEXEC);
     struct udmabuf_create export_info = { .memfd = file, .flags = UDMABUF_FLAGS_CLOEXEC, .offset = Guard, .size = Bytes };
     int dma = exporter < 0 ? -1 : ioctl(exporter, UDMABUF_CREATE, &export_info);
-    if (dma < 0) { perror("udmabuf export"); return 1; }
+    if (dma < 0) {
+        const int saved_errno = errno;
+        perror("udmabuf export");
+        if (exporter >= 0 && saved_errno == EINVAL) {
+            fprintf(stderr,
+                    "hint: check /sys/module/udmabuf/parameters/size_limit_mb (default 64 MiB; benchmark requests %d MiB)\n",
+                    Bytes / MiB);
+        }
+        return 1;
+    }
     close(exporter);
     const uint64_t map_start = time_ns();
     int dma_sync = dup(dma);
@@ -193,11 +202,18 @@ int main(void) {
     check(fd_properties(device, external_info.handleType, dma, &fd_info), "query DMA-BUF memory type");
     uint32_t bits = fd_info.memoryTypeBits & needs.memoryTypeBits;
     require(bits && needs.size == Bytes, "no suitable memory type or incompatible size");
+    const bool dedicated =
+        (support.externalMemoryProperties.externalMemoryFeatures & VK_EXTERNAL_MEMORY_FEATURE_DEDICATED_ONLY_BIT) != 0;
     VkImportMemoryFdInfoKHR import_info = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR, .handleType = external_info.handleType, .fd = dma,
     };
+    VkMemoryDedicatedAllocateInfo dedicated_info = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO, .pNext = &import_info, .buffer = buffer,
+    };
     VkMemoryAllocateFlagsInfo flags = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, .pNext = &import_info, .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        .pNext = dedicated ? (const void *)&dedicated_info : (const void *)&import_info,
+        .flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT,
     };
     VkMemoryAllocateInfo allocate = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .pNext = &flags,
@@ -218,9 +234,8 @@ int main(void) {
     const VkBufferUsageFlags transfer = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const uint64_t staging_start = time_ns();
     OwnedBuffer staging = make_buffer(device, &properties, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, host, vram);
-    OwnedBuffer local = make_buffer(device, &properties, transfer, vram, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
     fprintf(stderr, "setup_bytes=%d memfd_prepare_ns=%" PRIu64 " dma_export_ns=%" PRIu64
-                    " cpu_map_ns=%" PRIu64 " vulkan_import_ns=%" PRIu64 " staging_pair_ns=%" PRIu64 "\n",
+                    " cpu_map_ns=%" PRIu64 " vulkan_import_ns=%" PRIu64 " staging_buffer_ns=%" PRIu64 "\n",
             Bytes, export_start - memfd_start, map_start - export_start, map_ns,
             vulkan_import_ns, time_ns() - staging_start);
     OwnedBuffer sink = make_buffer(device, &properties, transfer, vram, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
@@ -253,15 +268,11 @@ int main(void) {
             const unsigned samples = bytes <= 8 * MiB ? 4 : 1;
             for (unsigned arm = 0; arm < 2; ++arm) {
                 const bool imported = (arm + round) % 2 == 0;
-                const VkBuffer input = imported ? buffer : local.buffer;
+                const VkBuffer input = imported ? buffer : staging.buffer;
                 uint32_t *const words = imported ? imported_cpu : staging.mapped;
                 const VkBufferCopy copy = {.size = bytes};
                 check(vkResetCommandPool(device, pool, 0), "reset benchmark command buffers");
                 check(vkBeginCommandBuffer(work, &begin), "begin benchmark commands");
-                if (!imported) {
-                    vkCmdCopyBuffer(work, staging.buffer, local.buffer, 1, &copy);
-                    transfer_barrier(work, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-                }
                 vkCmdCopyBuffer(work, input, sink.buffer, 1, &copy);
                 check(vkEndCommandBuffer(work), "end benchmark commands");
 
@@ -296,7 +307,6 @@ int main(void) {
     vkDestroyCommandPool(device, pool, NULL);
     free_buffer(device, readback);
     free_buffer(device, sink);
-    free_buffer(device, local);
     free_buffer(device, staging);
     vkDestroyBuffer(device, buffer, NULL);
     vkFreeMemory(device, memory, NULL);
