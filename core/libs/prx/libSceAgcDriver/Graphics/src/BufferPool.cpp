@@ -33,6 +33,14 @@ bool sharedTiers() {
     return shared;
 }
 
+std::chrono::milliseconds recoveryPause() {
+    static const auto pause = [] {
+        const char* text = std::getenv("APS5_DEVICE_RECOVERY_PAUSE_MS");
+        return std::chrono::milliseconds(text != nullptr ? std::clamp<long long>(std::strtoll(text, nullptr, 10), 0, 60000) : 100);
+    }();
+    return pause;
+}
+
 bool exactSizes() {
     static const bool exact = std::getenv("APS5_NO_BUFFER_CLASSES") != nullptr;
     return exact;
@@ -88,9 +96,11 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     VkDeviceSize released = 0;
     const auto exhausted = [](VkResult value) { return value == VK_ERROR_OUT_OF_DEVICE_MEMORY || value == VK_ERROR_OUT_OF_HOST_MEMORY || value == VK_ERROR_TOO_MANY_OBJECTS; };
     const auto failedHeap = [&](VkResult value) { return value == VK_ERROR_OUT_OF_DEVICE_MEMORY && allocation.memoryTypeIndex < memoryProperties.memoryTypeCount ? std::optional<std::uint32_t>(memoryProperties.memoryTypes[allocation.memoryTypeIndex].heapIndex) : std::nullopt; };
-    bool otherHeapsKept = false;
-    if (exhausted(result)) {
-        if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
+    const bool tracked = allocation.memoryTypeIndex < recoveryPausedUntil.size();
+    const bool recover = !tracked || std::chrono::steady_clock::now().time_since_epoch().count() >= recoveryPausedUntil[allocation.memoryTypeIndex].load(std::memory_order_relaxed);
+    bool otherHeapsKept = !recover;
+    if (exhausted(result) && reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
+    if (recover && exhausted(result)) {
         const auto heap = failedHeap(result);
         bool kept = false;
         reclaimed = trim(heap, &kept);
@@ -120,7 +130,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         return false;
     };
     if (widen()) return VK_NULL_HANDLE;
-    if (exhausted(result)) {
+    if (recover && exhausted(result)) {
         if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         if (released != 0) {
@@ -133,6 +143,7 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         }
     }
     if (widen()) return VK_NULL_HANDLE;
+    if (recover && tracked && result == VK_ERROR_OUT_OF_DEVICE_MEMORY && reclaimed == 0 && released == 0) recoveryPausedUntil[allocation.memoryTypeIndex].store((std::chrono::steady_clock::now() + recoveryPause()).time_since_epoch().count(), std::memory_order_relaxed);
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && hostType.has_value() && *hostType != allocation.memoryTypeIndex) {
         if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;
         auto host = allocation;
