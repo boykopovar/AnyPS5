@@ -346,6 +346,9 @@ std::optional<std::filesystem::path> FinalDirectoryPath(const std::filesystem::p
 std::filesystem::path InitialWorkingDirectory() {
     const auto current = std::filesystem::current_path();
 #ifdef _WIN32
+    std::error_code error;
+    const auto canonical = std::filesystem::canonical(current, error);
+    if (!error) return canonical;
     bool notDirectory = false;
     if (const auto final = FinalDirectoryPath(current, notDirectory)) return *final;
 #endif
