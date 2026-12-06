@@ -35,7 +35,7 @@ std::int64_t Required(std::int64_t used, std::uint32_t requested) {
 }
 
 GuestGlyphLoaderRec* Require(GuestGlyphLoaderRec* loader, const char* function) {
-    if (!loader) NotImplemented_nid_no_patch(function);
+    if (!loader) GuestFault_nid_no_patch(function);
     return loader;
 }
 
@@ -93,7 +93,7 @@ void AdjustSubglyphs(GuestGlyphLoaderRec* loader) {
 extern "C" {
 
 std::int32_t APS5_VABI FT_GlyphLoader_New_nid_postfix(GuestMemoryRec* memory, GuestGlyphLoaderRec** aloader) {
-    if (!aloader) NotImplemented_nid_no_patch(__func__);
+    if (!aloader) GuestFault_nid_no_patch(__func__);
     std::int32_t error = 0;
     auto* loader = static_cast<GuestGlyphLoaderRec*>(ft_mem_alloc_nid_postfix(memory, sizeof(GuestGlyphLoaderRec), &error));
     if (!error) {
@@ -103,7 +103,7 @@ std::int32_t APS5_VABI FT_GlyphLoader_New_nid_postfix(GuestMemoryRec* memory, Gu
         errno = savedErrno;
         if (!copied) {
             ft_mem_free_nid_postfix(memory, loader);
-            NotImplemented_nid_no_patch(__func__);
+            GuestFault_nid_no_patch(__func__);
         }
     }
     return error;

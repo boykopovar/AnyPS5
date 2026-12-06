@@ -468,17 +468,24 @@ def _offline_report(directory):
     environment = _environment(original["recipe"].get("environment", {}), shared=True)
     requires_validation = _requires_validation(environment)
     original["artifacts"] = report["artifacts"]
+    seen_run_paths = set()
     for run in original["runs"]:
         if not isinstance(run, dict) or run.get("arm") not in ARMS or run.get("phase") not in ("warmup", "trial"):
             raise ValueError("invalid run identity")
         if type(run.get("iteration")) is not int or not 1 <= run["iteration"] <= 20:
             raise ValueError("invalid run iteration")
-        if run.get("path") != f"runs/{run['phase']}-{run['iteration']:02d}-{run['arm']}":
+        run_path = f"runs/{run['phase']}-{run['iteration']:02d}-{run['arm']}"
+        if run.get("path") != run_path:
             raise ValueError("invalid run evidence path")
-        root = directory / run["path"]
+        if run_path in seen_run_paths:
+            raise ValueError(f"duplicate run evidence path: {run_path}")
+        seen_run_paths.add(run_path)
+        root = directory / run_path
         process = _read_json(root / "process.json")
         if not isinstance(process, dict) or type(process.get("timed_out")) is not bool or type(process.get("log_limit")) is not bool:
             raise ValueError("invalid process evidence")
+        if process.keys() & {"arm", "phase", "iteration", "path"}:
+            raise ValueError(f"process evidence contains run identity: {run_path}")
         if process.get("returncode") is not None and type(process["returncode"]) is not int:
             raise ValueError("invalid process return code")
         if not isinstance(process.get("io_errors"), list) or any(not isinstance(error, str) for error in process["io_errors"]):
@@ -498,6 +505,21 @@ def _offline_report(directory):
             native["issues"].append(f"process exit {run['returncode']}")
         native["issues"].extend(run["io_errors"])
         run["assessment"] = native
+    if original["complete"]:
+        expected_run_paths = set()
+        for phase, key in (("warmup", "warmups"), ("trial", "trials")):
+            low, high, default = LIMITS[key]
+            count = original["recipe"].get(key, default)
+            if type(count) is not int or not low <= count <= high:
+                raise ValueError(f"invalid saved recipe {key}")
+            expected_run_paths.update(f"runs/{phase}-{iteration:02d}-{arm}"
+                                      for iteration in range(1, count + 1) for arm in ARMS)
+        missing = expected_run_paths - seen_run_paths
+        if missing:
+            raise ValueError("complete comparison is missing planned runs: " + ", ".join(sorted(missing)))
+        unexpected = seen_run_paths - expected_run_paths
+        if unexpected:
+            raise ValueError("complete comparison has unexpected runs: " + ", ".join(sorted(unexpected)))
     _comparison_checks(original)
     return evidence.replay_comparison_report(original)
 
