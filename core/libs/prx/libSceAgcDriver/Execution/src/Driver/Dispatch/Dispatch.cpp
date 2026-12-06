@@ -17,6 +17,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include <algorithm>
 #include <atomic>
@@ -190,6 +191,7 @@ void Driver::dispatchSplitTableCall(QueueState& queue, std::span<const std::uint
         return std::runtime_error(where + reason + describeIndirectSource());
     };
     const auto compile = [&](std::span<const std::size_t> which) {
+        const PipelineBuildClockPause pause(true);
         try {
             std::vector<ShaderMemory*> memoryViews;
             for (const auto part : which) {
@@ -754,14 +756,16 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         static const bool dumpShaders = std::getenv("APS5_DUMP_SHADERS") != nullptr;
         try {
             const BackgroundWaitScope backgroundWait;
-            auto invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
+            const bool deferPreparation = AsyncDrawCompile();
+            const bool pauseBuild = !resolving && !deferPreparation && KernelGuestClockPauseEnabled_nid_no_patch();
+            auto invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
             timing.Mark("prepared_invocation");
 
             const auto waitedBefore = traceCapSync() ? Graphics::Recorder::ThreadWaitedMs() : 0.0;
             forgetAtCapture = GuestMemory::ForgetSerial();
             capture = [&] {
                 const SampledReadScope sampling(evidenceReads);
-                return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
+                return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking, pauseBuild);
             }();
             captured = shaderMemory->Regions();
             request.context.memory = captured;
@@ -773,20 +777,27 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
 
 
             timing.Mark("capture_resources");
-            compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
+            const auto materialize = [&] {
+                if (pauseBuild) {
+                    if (auto memoized = invocation.MaterializeIfMemoized(*capture)) return memoized;
+                }
+                const PipelineBuildClockPause pause(pauseBuild);
+                return MaterializeInBackground(invocation, capture, request.context.memory, address);
+            };
+            compiledResult = materialize();
             if (compiledResult->windowSelects && !localDevice->ComputePipelineReady(*compiledResult)) {
                 stagedPlain = StartStagedBuild(localDevice, compiledResult, address);
                 request.target.windowSelects = false;
                 request.context.memory = memory;
-                invocation = InvocationFor(snapshot, codeOffset, request, AsyncDrawCompile(), &linking);
+                invocation = InvocationFor(snapshot, codeOffset, request, deferPreparation, &linking, pauseBuild);
                 shaderMemory = std::make_shared<ShaderMemory>(memory, &queryPendingWrite, &observePendingWrite, hookWaitCounter(), &QueryPendingSpan);
                 capture = [&] {
                     const SampledReadScope sampling(evidenceReads);
-                    return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking);
+                    return CaptureInvocation(*shaderMemory, snapshot, codeOffset, request, invocation, &linking, pauseBuild);
                 }();
                 captured = shaderMemory->Regions();
                 request.context.memory = captured;
-                compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
+                compiledResult = materialize();
             }
             timing.Mark("materialize");
             if (AsyncDrawCompile()) NoteDispatchRecorded(address);
