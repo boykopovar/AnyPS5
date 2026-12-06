@@ -431,15 +431,21 @@ void CheckInstalledFacet() {
 void CheckStandardSlotReplacement() {
     GuestLocale::LibcxxFacet facet = MakeGuestFacet();
     auto& ctypeId = _ZNSt3__15ctypeIcE2idE_nid_postfix;
+    auto& numPutId = _ZNSt3__17num_putIcNS_19ostreambuf_iteratorIcNS_11char_traitsIcEEEEE2idE_nid_postfix;
     const auto* classicFacet = UseFacet(Classic(), ctypeId);
+    const auto* classicNumPut = UseFacet(Classic(), numPutId);
+    const std::int64_t numPutOwners = classicNumPut->sharedOwners;
     GuestLibcxxLocale installed = Install(Classic(), &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(&ctypeId));
     REQUIRE(UseFacet(installed, ctypeId) == &facet);
     REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
+    REQUIRE(UseFacet(installed, numPutId) == classicNumPut);
+    REQUIRE(classicNumPut->sharedOwners == numPutOwners);
     RequireUnprovided(installed, _ZNSt3__18numpunctIcE2idE_nid_postfix);
     const int before = zeroSharedCalls;
     Destroy(installed);
     REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &facet);
     REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
+    REQUIRE(classicNumPut->sharedOwners == numPutOwners);
 }
 
 void CheckNullFacetShares() {

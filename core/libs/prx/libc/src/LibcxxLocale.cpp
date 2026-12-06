@@ -37,7 +37,8 @@ LibcxxFacet unprovidedFacet {};
 LibcxxFacet* ClassicTimePut();
 
 bool IsStaticFacet(const LibcxxFacet* facet) {
-    return facet == &unprovidedFacet || facet == ClassicTimePut();
+    return facet == &unprovidedFacet || facet == ClassicTimePut()
+        || facet == LibcxxNumPutFacet_nid_no_patch();
 }
 
 LibcxxLocaleId* const classicFacetIds[] {
