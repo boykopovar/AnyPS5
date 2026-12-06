@@ -45,7 +45,7 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
     case RdnaOpcode::VSubrevF32:
     case RdnaOpcode::VMulF32:
     case RdnaOpcode::VMulLegacyF32:
-        if (floatMode.has_value() && (floatMode->floatMode & 3u) == 0u) {
+        if (floatMode.has_value()) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 1u || denormals == 2u) {
                 if (!float32DenormPreserve || float32FlushToZero) {
@@ -153,7 +153,7 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
         return floatMode.has_value() && ((floatMode->floatMode >> 4u) & 1u) != 0u ? 0u : 1u;
     case RdnaOpcode::VDivScaleF32:
     case RdnaOpcode::VDivFixupF32:
-        if (floatMode.has_value() && ((floatMode->floatMode & 3u) == 0u || inst.op == RdnaOpcode::VDivFixupF32)) {
+        if (floatMode.has_value()) {
             const std::uint32_t denormals = (floatMode->floatMode >> 4u) & 3u;
             if (denormals == 2u) return 1u;
             if (denormals == 1u && inst.op == RdnaOpcode::VDivFixupF32) return 0u;
@@ -183,12 +183,15 @@ std::uint32_t TranslationContext::f32DenormalFlushFor(const RdnaInstruction& ins
     case RdnaOpcode::VMadLegacyF32:
     case RdnaOpcode::VMacLegacyF32:
         return 3u;
+    case RdnaOpcode::VInterpP1F32:
+    case RdnaOpcode::VInterpP2F32:
+        return floatMode.has_value() && (floatMode->floatMode & 3u) != 0u ? 3u : 0u;
     default:
         return 0u;
     }
     const std::uint32_t denormals = floatMode.has_value() ? (floatMode->floatMode >> 4u) & 3u : 0u;
     if (denormals == 1u || denormals == 2u) {
-        if (inst.op == RdnaOpcode::VMullitF32 && (denormals == 2u || (floatMode->floatMode & 3u) == 0u)) {
+        if (inst.op == RdnaOpcode::VMullitF32) {
             if (!float32DenormPreserve || float32FlushToZero) {
                 throw std::runtime_error("f32 denormal mode " + std::to_string(denormals) + " at pc " + std::to_string(inst.programCounter) + " needs DenormPreserve 32, which the device does not offer for this shader");
             }

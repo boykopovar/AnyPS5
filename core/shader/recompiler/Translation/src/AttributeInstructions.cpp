@@ -47,24 +47,37 @@ ExportFlags TranslationContext::addExportInfo(const RdnaInstruction& inst) {
     return ExportFlags{index, inst.programCounter};
 }
 
+void TranslationContext::interpolateF32(const RdnaInstruction& inst, std::uint32_t deltaParameter, IrValue& addend) {
+    auto& rawDelta = ir.Emit(IrOpcode::GetInterpolationParameter, IrType::U32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), &ir.Constant(deltaParameter)});
+    IrValue& delta = ir.BitCastF32(flushF32Denormal(IrU32(rawDelta)).Value());
+    IrValue& coordinate = *readOperand(inst.source0, IrType::F32);
+    IrValue& product = flushTinyProduct(&delta, &coordinate, &mulF32(delta, coordinate)).Value();
+    IrValue& result = directedF32Rounding() ? *directedF32(product, ir.ConstantF32(1.0f), addend) : ir.Emit(IrOpcode::FPAdd32, IrType::F32, {&product, &addend});
+    writeInterpolatedF32(inst, result);
+}
+
+void TranslationContext::writeInterpolatedF32(const RdnaInstruction& inst, IrValue& result) {
+    RdnaOperand destination = inst.destination;
+    IrValue* value = &result;
+    if (destination.omod != 0u && !ieeeMode) {
+        value = &scaleF32Result(destination.omod, IrF32(result)).Value();
+        destination.omod = 0u;
+    }
+    writeOperand(destination, value);
+}
+
 void TranslationContext::vInterpP1F32(const RdnaInstruction& inst) {
-    if (!fragmentShaderBarycentricEnabled) {
-        writeOperand(inst.destination, &ir.Emit(IrOpcode::InterpolateHostP1, IrType::F32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), readOperand(inst.source0, IrType::F32)}));
+    if (!fragmentShaderBarycentricEnabled && !directedF32Rounding()) {
+        writeInterpolatedF32(inst, ir.Emit(IrOpcode::InterpolateHostP1, IrType::F32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), readOperand(inst.source0, IrType::F32)}));
         return;
     }
-    auto& delta = ir.Emit(IrOpcode::GetInterpolationParameter, IrType::U32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), &ir.Constant(0u)});
-    auto& origin = ir.Emit(IrOpcode::GetInterpolationParameter, IrType::U32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), &ir.Constant(2u)});
-    auto& product = ir.Emit(IrOpcode::FPMul32, IrType::F32, {&ir.BitCastF32(delta), readOperand(inst.source0, IrType::F32)});
-    auto& result = ir.Emit(IrOpcode::FPAdd32, IrType::F32, {&product, &ir.BitCastF32(origin)});
-    writeOperand(inst.destination, &result);
+    auto& rawOrigin = ir.Emit(IrOpcode::GetInterpolationParameter, IrType::U32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), &ir.Constant(2u)});
+    interpolateF32(inst, 0u, ir.BitCastF32(flushF32Denormal(IrU32(rawOrigin)).Value()));
 }
 
 void TranslationContext::vInterpP2F32(const RdnaInstruction& inst) {
-    if (fragmentShaderBarycentricEnabled) {
-        auto& delta = ir.Emit(IrOpcode::GetInterpolationParameter, IrType::U32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), &ir.Constant(1u)});
-        auto& product = ir.Emit(IrOpcode::FPMul32, IrType::F32, {&ir.BitCastF32(delta), readOperand(inst.source0, IrType::F32)});
-        auto& result = ir.Emit(IrOpcode::FPAdd32, IrType::F32, {&product, readOperand(inst.destination, IrType::F32)});
-        writeOperand(inst.destination, &result);
+    if (fragmentShaderBarycentricEnabled || directedF32Rounding()) {
+        interpolateF32(inst, 1u, *readOperand(inst.destination, IrType::F32));
         return;
     }
     if (pixelInput != nullptr && inst.source0.kind == RdnaOperandKind::VectorRegister && inst.source1.value < 32u) {
@@ -81,7 +94,7 @@ void TranslationContext::vInterpP2F32(const RdnaInstruction& inst) {
     }
     (void)ir.Emit(IrOpcode::InterpolateHostP2, IrType::Void, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value), readOperand(inst.source0, IrType::F32), readOperand(inst.destination, IrType::F32), &ir.GetExec()});
     IrValue& value = ir.Emit(IrOpcode::GetAttribute, IrType::U32, {&ir.Constant(inst.source1.value), &ir.Constant(inst.source2.value)});
-    writeOperand(inst.destination, &value);
+    writeInterpolatedF32(inst, ir.BitCastF32(value));
 }
 
 void TranslationContext::vInterpMovF32(const RdnaInstruction& inst) {
@@ -106,12 +119,9 @@ std::uint32_t TranslationContext::interpolationModeF16(const RdnaInstruction& in
     const auto mode = floatMode->floatMode;
     const auto denorm32 = (mode >> 4u) & 3u;
     const auto denorm16 = (mode >> 6u) & 3u;
-    const bool half = inst.op == RdnaOpcode::VInterpP2F16;
-    if (!half && (mode & 3u) != 0u) {
-        throw std::runtime_error("16-bit interpolation with an f32 result at pc " + std::to_string(inst.programCounter) + " in FLOAT_MODE " + std::to_string(mode) + " needs f32 directed rounding, which is not implemented");
-    }
+    const auto rounding = inst.op == RdnaOpcode::VInterpP2F16 ? ((mode >> 2u) & 3u) << InterpolationRound16Shift : (mode & 3u) << InterpolationRound32Shift;
     const auto flushes = ((denorm32 & 1u) == 0u ? InterpolationFlush32 : 0u) | ((denorm32 & 2u) == 0u ? InterpolationFlushResult32 : 0u) | ((denorm16 & 1u) == 0u ? InterpolationFlush16 : 0u) | ((denorm16 & 2u) == 0u ? InterpolationFlushResult16 : 0u);
-    return (floatMode->ieeeMode ? InterpolationQuiet : 0u) | flushes | (half ? ((mode >> 2u) & 3u) << InterpolationRound16Shift : 0u);
+    return (floatMode->ieeeMode ? InterpolationQuiet : 0u) | flushes | rounding;
 }
 
 void TranslationContext::vInterpP1F16(const RdnaInstruction& inst) {
