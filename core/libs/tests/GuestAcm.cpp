@@ -43,6 +43,20 @@ static void TestForwardTransformExecution() {
         Require(std::abs(spectrum[2 * bin + 1] - (bin == 0 ? 1.0f : 0.0f)) <= 1e-6f);
     }
     Require(spectrum[512] == -9.0f);
+#ifdef __linux__
+    const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* const writeOnly = static_cast<std::byte*>(mmap(nullptr, pageSize, PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(writeOnly != MAP_FAILED);
+    auto* const writeOnlyId = reinterpret_cast<AcmBatchId*>(writeOnly + sizeof(spectrum));
+    outputs[0] = writeOnly;
+    info.offset = 0;
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, outputs, 1) == 0);
+    Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, writeOnlyId) == 0);
+    Require(mprotect(writeOnly, pageSize, PROT_READ) == 0);
+    Require(*writeOnlyId == id + 1 && sceAcmBatchWait(context, *writeOnlyId, 0) == 0);
+    Require(std::memcmp(writeOnly, spectrum, 512 * sizeof(float)) == 0);
+    Require(munmap(writeOnly, pageSize) == 0);
+#endif
     Require(sceAcmContextDestroy(context) == 0);
 }
 
@@ -470,7 +484,7 @@ int main() {
     Require(sceAcm_ConvReverb_SharedInput(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr) == BadPointer);
     Require(sceAcm_FFT(nullptr, 0, 0, 0, nullptr, 0, nullptr, 0) == BadPointer);
     alignas(128) std::byte commands[256]{};
-    alignas(128) std::uint32_t sourceData[256]{};
+    alignas(128) std::uint32_t sourceData[512]{};
     alignas(128) const void* sources[16]{sourceData};
     alignas(128) void* outputs[16]{sourceData};
     AcmBatchInfo commandBatch{commands, 0, sizeof(commands)};

@@ -19,6 +19,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -390,9 +391,13 @@ BatchResult ExecuteTransformJob(const TransformJob& job) {
 }
 
 bool GuestAccessible(std::uint64_t address, std::uint64_t bytes, bool write, std::vector<std::byte>& scratch) {
-    scratch.resize(bytes);
     auto* pointer = reinterpret_cast<void*>(address);
-    return GuestCopyIn_nid_no_patch(scratch.data(), pointer, bytes) && (!write || GuestCopyOut_nid_no_patch(pointer, scratch.data(), bytes));
+    if (write) {
+        const GuestArena::HostWrite guard(pointer, bytes);
+        return guard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
+    }
+    scratch.resize(bytes);
+    return GuestCopyIn_nid_no_patch(scratch.data(), pointer, bytes);
 }
 
 bool JobAccessible(const TransformJob& job, std::vector<std::byte>& scratch) {
