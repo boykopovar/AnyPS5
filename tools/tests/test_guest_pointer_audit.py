@@ -372,6 +372,12 @@ class CommandLineTests(unittest.TestCase):
                 self.assertIn("not a library under core/libs/prx:", errors.getvalue())
 
     def test_broken_pipe_exits_cleanly_without_traceback(self):
+        self.assert_closed_output(["libc"], 0)
+
+    def test_broken_pipe_preserves_require_zero_verdict(self):
+        self.assert_closed_output(["--require-zero", "libc"], 1)
+
+    def assert_closed_output(self, arguments, status):
         import os
         import subprocess
         script = Path(guest_pointer_audit.__file__).resolve()
@@ -379,7 +385,7 @@ class CommandLineTests(unittest.TestCase):
         os.close(read_fd)
         try:
             process = subprocess.Popen(
-                [sys.executable, str(script), "libc"],
+                [sys.executable, str(script), *arguments],
                 stdout=write_fd,
                 stderr=subprocess.PIPE,
             )
@@ -392,7 +398,7 @@ class CommandLineTests(unittest.TestCase):
             _, stderr_bytes = process.communicate()
             raise
         stderr = stderr_bytes.decode("utf-8", errors="replace")
-        self.assertEqual(process.returncode, 0)
+        self.assertEqual(process.returncode, status)
         self.assertEqual(stderr, "")
 
 

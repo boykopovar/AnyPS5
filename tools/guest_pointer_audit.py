@@ -572,7 +572,6 @@ def main(argv=None):
             pass
         finally:
             os.close(devnull)
-        return 0
     return 1 if args.require_zero and report else 0
 
 
