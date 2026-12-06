@@ -62,6 +62,7 @@
 #include "prx/libkernel/Pthread/include/Mutex.hpp"
 #include "prx/libkernel/Pthread/include/Cond.hpp"
 #include "src/ResolverTestHooks.hpp"
+#include "src/RecvmsgTestHooks.hpp"
 
 // Guest socket descriptors retain PS5 semantics while their transport is backed by host sockets.
 
@@ -485,6 +486,7 @@ bool g_net_init_param_set = false;
 std::array<std::uint8_t, 32> g_net_init_param{};
 std::atomic<GuestSceNetTest::ResolverLookup> g_resolverLookupForTests{nullptr};
 std::atomic<GuestSceNetTest::ResolverReverseLookup> g_resolverReverseLookupForTests{nullptr};
+std::atomic<GuestSceNetTest::ReceivePeerOverride> g_receivePeerOverrideForTests{nullptr};
 std::atomic<std::uint32_t> g_lo0_flags{NET_IFF_LO0_DEFAULT};
 
 int* errno_slot() {
@@ -1096,6 +1098,10 @@ void GuestSceNetTest::SetResolverLookupForTests_nid_no_patch(ResolverLookup look
 
 void GuestSceNetTest::SetResolverReverseLookupForTests_nid_no_patch(ResolverReverseLookup lookup) noexcept {
     g_resolverReverseLookupForTests.store(lookup);
+}
+
+void GuestSceNetTest::SetReceivePeerOverrideForTests_nid_no_patch(ReceivePeerOverride override) noexcept {
+    g_receivePeerOverrideForTests.store(override);
 }
 
 extern "C" {
@@ -2314,6 +2320,7 @@ static int64_t ReceiveMessage(int s, NetMsghdr* msg, int flags) {
         return fail(native_error());
 #endif
     }
+    if (const auto peerOverride = g_receivePeerOverrideForTests.load(std::memory_order_acquire)) peerOverride(peer);
     header.flags = 0;
     if (received > total) {
         received = total;

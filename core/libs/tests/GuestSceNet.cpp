@@ -22,6 +22,7 @@
 #include "prx/libkernel/Socket/include/SocketSelectDeadline.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceNet/src/ResolverTestHooks.hpp"
+#include "prx/libSceNet/src/RecvmsgTestHooks.hpp"
 #include "SceTypes.hpp"
 #include "tests/TemporaryFile.hpp"
 #include <algorithm>
@@ -89,6 +90,27 @@ public:
     }
     ~ScopedResolverLookupOverride() {
         GuestSceNetTest::SetResolverLookupForTests_nid_no_patch(nullptr);
+    }
+};
+
+static std::atomic<int> injectedReceivePeers{0};
+
+static void InjectLoopbackReceivePeer(sockaddr_storage& peer) {
+    std::memset(&peer, 0, sizeof(peer));
+    auto& address = reinterpret_cast<sockaddr_in&>(peer);
+    address.sin_family = AF_INET;
+    address.sin_port = htons(4242);
+    address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    ++injectedReceivePeers;
+}
+
+class ScopedReceivePeerOverride {
+public:
+    explicit ScopedReceivePeerOverride(GuestSceNetTest::ReceivePeerOverride override) {
+        GuestSceNetTest::SetReceivePeerOverrideForTests_nid_no_patch(override);
+    }
+    ~ScopedReceivePeerOverride() {
+        GuestSceNetTest::SetReceivePeerOverrideForTests_nid_no_patch(nullptr);
     }
 };
 
@@ -1723,7 +1745,12 @@ static void CheckRecvmsgStreamNameSkip() {
     NetIovec vectors[]{{buffer, sizeof(buffer)}};
     NetMsghdr message{name, 16, vectors, 1, nullptr, 0, -1};
     Require(sceNetSend(client, payload, sizeof(payload), 0) == sizeof(payload));
-    Require(sceNetRecvmsg(receiver, &message, 0) == static_cast<std::int64_t>(sizeof(payload)));
+    {
+        ScopedReceivePeerOverride override(InjectLoopbackReceivePeer);
+        injectedReceivePeers = 0;
+        Require(sceNetRecvmsg(receiver, &message, 0) == static_cast<std::int64_t>(sizeof(payload)));
+        Require(injectedReceivePeers.load() == 1);
+    }
     Require(message.name_length == 0 && message.flags == 0 && std::memcmp(buffer, payload, sizeof(payload)) == 0);
     Require(std::all_of(name, name + 16, [](std::uint8_t byte) { return byte == 0xa5; }));
     const int nonblocking = 1;
