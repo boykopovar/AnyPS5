@@ -2416,7 +2416,9 @@ std::shared_ptr<const ResolvedImageTables> ResourceMaterializer::ResolveImageTab
     return resolved;
 }
 
-std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageResource& image) {
+namespace {
+
+std::vector<ImageResource> runtimeImageModes(const ImageResource& image, bool gcn) {
     if (image.targetMerge) return {image};
     const bool table = image.table != NoTable;
     if (table && image.tableOperation == TableOperation::Unsupported) return {};
@@ -2434,7 +2436,7 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         mode.shaderSwizzle = ShaderImageIdentitySwizzle;
         if (conversion == IrBufferFormat::Format11_11_10UNorm || conversion == IrBufferFormat::Format10_11_11UNorm || conversion == IrBufferFormat::Format11_11_10Float || conversion == IrBufferFormat::Format10_11_11Float) mode.shaderSwizzle = 0x2acu;
         modes.push_back(mode);
-        if (GcnGuestShaders()) {
+        if (gcn) {
             if (depth || conversion == FmaskExpansion || packed != IrBufferFormat::Invalid || image.byElements != 0u) return;
             const bool declaredArray = image.dimension == RdnaImageDimension::Dim2DArray;
             const auto offer = [&](RdnaImageDimension dimension) {
@@ -2654,10 +2656,16 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         }
     }
     if (modes.empty() && !table) throw std::runtime_error("image instruction has no supported runtime modes");
-    if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, [](const ImageResource& mode) { return UnnormalizedSampleMismatch(mode) == nullptr; })) {
-        std::erase_if(modes, [](const ImageResource& mode) { return UnnormalizedSampleMismatch(mode) != nullptr; });
+    if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) == nullptr; })) {
+        std::erase_if(modes, [](const ImageResource& mode) { return ResourceMaterializer::UnnormalizedSampleMismatch(mode) != nullptr; });
     }
     return modes;
+}
+
+}
+
+std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageResource& image) {
+    return runtimeImageModes(image, GcnGuestShaders());
 }
 
 bool ResourceMaterializer::NullImageDescriptor(const ImageResource& image, const DescriptorValue& descriptor) {
@@ -2851,10 +2859,54 @@ void ResourceMaterializer::ApplyStaticInterface(IrProgram& program, bool nativeS
     PrepareImageModes(resources.info);
 }
 
+namespace {
+
+struct ImageModeKey {
+    ImageResource image;
+    bool gcn = false;
+    bool operator==(const ImageModeKey& other) const = default;
+};
+
+struct ImageModeKeyHash {
+    std::size_t operator()(const ImageModeKey& key) const {
+        const auto& image = key.image;
+        std::uint64_t hash = key.gcn ? 0x9e3779b97f4a7c15ull : 0xcbf29ce484222325ull;
+        for (const std::uint64_t value : {std::uint64_t{image.source}, std::uint64_t{image.firstUsePc}, static_cast<std::uint64_t>(image.resourceClass), static_cast<std::uint64_t>(image.dimension), static_cast<std::uint64_t>(image.mipMode), static_cast<std::uint64_t>(image.conversionFormat), static_cast<std::uint64_t>(image.packedFormat), std::uint64_t{image.srgbDecodeFormats}, std::uint64_t{image.table}, std::uint64_t{image.maxArrayLayers}, std::uint64_t{image.byElements}, std::uint64_t{image.byComponents}}) {
+            hash = (hash ^ value) * 0x100000001b3ull;
+        }
+        return static_cast<std::size_t>(hash ^ (hash >> 32u));
+    }
+};
+
+}
+
+ImageModeList ResourceMaterializer::SharedRuntimeImageModes(const ImageResource& image) {
+    static std::mutex mutex;
+    static std::unordered_map<ImageModeKey, std::weak_ptr<const std::vector<ImageResource>>, ImageModeKeyHash> interned;
+    static std::size_t pruneAt = 1024u;
+    const ImageModeKey key{image, GcnGuestShaders()};
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = interned.find(key); found != interned.end()) {
+            if (auto modes = found->second.lock()) return ImageModeList(std::move(modes));
+        }
+    }
+    auto modes = std::make_shared<const std::vector<ImageResource>>(runtimeImageModes(image, key.gcn));
+    std::lock_guard lock(mutex);
+    auto& slot = interned[key];
+    if (auto existing = slot.lock()) return ImageModeList(std::move(existing));
+    slot = modes;
+    if (interned.size() >= pruneAt) {
+        std::erase_if(interned, [](const auto& entry) { return entry.second.expired(); });
+        pruneAt = std::max<std::size_t>(1024u, interned.size() * 2u);
+    }
+    return ImageModeList(std::move(modes));
+}
+
 void ResourceMaterializer::PrepareImageModes(ShaderInfo& info) {
     info.runtimeImageModes.clear();
     info.runtimeImageModes.reserve(info.images.size());
-    for (const auto& image : info.images) info.runtimeImageModes.push_back(RuntimeImageModes(image));
+    for (const auto& image : info.images) info.runtimeImageModes.push_back(SharedRuntimeImageModes(image));
 }
 
 namespace {
