@@ -33,6 +33,14 @@ alignas(256) std::array<std::uint32_t, 11> Code{
     0xe0781000u, 0x80010a03u, 0xbf810000u,
 };
 
+alignas(256) std::array<std::uint32_t, 17> BranchCode{
+    0x34020084u, 0x34060084u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
+    0xbf068008u, 0xbf840004u,
+    0xbfa40000u, 0xd567000au, 0x00020d04u, 0xbf820003u,
+    0xbfa40000u, 0xd567000au, 0x00020d04u,
+    0xe0781000u, 0x80010a03u, 0xbf810000u,
+};
+
 constexpr std::uint32_t Rows[OpCount][RowCount][4] = {
     {
     {0xffffffffu, 0x7fefffffu, 0x00000000u, 0x00000000u},
@@ -432,21 +440,18 @@ std::string Hex(std::uint32_t value) {
     return text;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t op, std::uint32_t floatMode, std::uint32_t omod, std::optional<std::uint32_t> runtimeRounding) {
-    Code[5] = runtimeRounding.has_value() ? 0xbfa40000u | *runtimeRounding << 2u : 0xbf800000u;
-    Code[6] = Opcodes[op];
-    Code[7] = 0x00020d04u | omod << 27u;
+void Dispatch(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::uint32_t op, std::uint32_t floatMode, std::uint32_t selector) {
     Input.fill(0u);
     for (std::uint32_t tid = 0; tid < RowCount; ++tid) {
         for (std::uint32_t word = 0; word < 4u; ++word) Input[tid * Inputs + word] = Rows[op][tid][word];
     }
     Output.fill(0xdeadbeefu);
-    std::vector<std::uint32_t> userData(8, 0u);
+    std::vector<std::uint32_t> userData(9, 0u);
     const auto input = BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u));
     const auto output = BufferDescriptor(Output.data(), static_cast<std::uint32_t>(Output.size() * 4u));
     std::copy(input.begin(), input.end(), userData.begin());
     std::copy(output.begin(), output.end(), userData.begin() + 4);
-    const std::span<const std::uint32_t> code(Code);
+    userData[8] = selector;
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
     const ShaderRecompiler::ShaderComputeStageInfo compute{{Threads, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
@@ -460,6 +465,21 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t op, std::uint32_t floatM
     const auto result = ShaderRecompiler::Recompile(request);
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
     device.WaitIdle();
+}
+
+void Run(AgcDriver::VulkanDevice& device, std::uint32_t op, std::uint32_t floatMode, std::uint32_t omod, std::optional<std::uint32_t> runtimeRounding) {
+    Code[5] = runtimeRounding.has_value() ? 0xbfa40000u | *runtimeRounding << 2u : 0xbf800000u;
+    Code[6] = Opcodes[op];
+    Code[7] = 0x00020d04u | omod << 27u;
+    Dispatch(device, Code, op, floatMode, 0u);
+}
+
+void RunBranch(AgcDriver::VulkanDevice& device, std::uint32_t omod, std::uint32_t first, std::uint32_t second, std::uint32_t selector) {
+    BranchCode[7] = 0xbfa40000u | first << 2u;
+    BranchCode[9] = 0x00020d04u | omod << 27u;
+    BranchCode[11] = 0xbfa40000u | second << 2u;
+    BranchCode[13] = 0x00020d04u | omod << 27u;
+    Dispatch(device, BranchCode, 1u, FloatModes[0], selector);
 }
 
 void Check(std::uint32_t op, std::uint32_t mode, std::uint32_t omod, const char* how) {
@@ -491,6 +511,15 @@ int main() {
             for (std::uint32_t omod = 0; omod < OmodCount; ++omod) {
                 Run(*device, 1u, FloatModes[0], Omods[omod], mode);
                 Check(1u, mode, omod, "set by s_round_mode");
+            }
+        }
+        constexpr std::uint32_t Arms[4][2] = {{1u, 2u}, {2u, 1u}, {0u, 3u}, {3u, 0u}};
+        for (const auto& arms : Arms) {
+            for (std::uint32_t omod = 0; omod < OmodCount; ++omod) {
+                RunBranch(*device, Omods[omod], arms[0], arms[1], 0u);
+                Check(1u, arms[0], omod, "set by s_round_mode in the arm that falls through");
+                RunBranch(*device, Omods[omod], arms[0], arms[1], 1u);
+                Check(1u, arms[1], omod, "set by s_round_mode in the arm branched to");
             }
         }
         std::puts("f64 output modifier rounding tests passed");
