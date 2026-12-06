@@ -359,6 +359,7 @@
 #include <vector>
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -804,6 +805,11 @@ bool DecodeResponseFields(LibreSslOcspResponse*& response, const unsigned char*&
     return true;
 }
 
+bool ResponseSlotWritable(LibreSslOcspResponse** response) {
+    const GuestArena::HostWrite write(response, sizeof(*response));
+    return write.Open() && GuestWritable_nid_no_patch(response, sizeof(*response));
+}
+
 }
 
 extern "C" {
@@ -823,7 +829,7 @@ LibreSslOcspResponse* APS5_VABI d2i_OCSP_RESPONSE_nid_postfix(LibreSslOcspRespon
         target = nullptr;
     }
     if (response && replaced) {
-        if (!GuestWritable_nid_no_patch(response, sizeof(target))) {
+        if (!ResponseSlotWritable(response)) {
             OCSP_RESPONSE_free_nid_postfix(target);
             GuestFault_nid_no_patch(__func__);
         }
