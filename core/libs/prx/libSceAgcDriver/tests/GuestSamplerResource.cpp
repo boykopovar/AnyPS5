@@ -6,6 +6,7 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
@@ -723,6 +724,12 @@ void RunGuestSamplerResourceTests() {
     Fields badPreclamp = base;
     badPreclamp.pointPreclamp = true;
     rejectFields(badPreclamp, "point preclamping");
+    {
+        const auto words = pack(badPreclamp);
+        char expected[48];
+        std::snprintf(expected, sizeof(expected), "(S# %08x %08x %08x %08x)", words[0], words[1], words[2], words[3]);
+        rejectFields(badPreclamp, expected);
+    }
 
     Fields anisoOverride = base;
     anisoOverride.xyMagFilter = 2;
