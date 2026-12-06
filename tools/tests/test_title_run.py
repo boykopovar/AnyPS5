@@ -1,3 +1,4 @@
+import contextlib
 import copy
 import ctypes
 import errno
@@ -798,6 +799,53 @@ class PreparationTests(unittest.TestCase):
             finally:
                 if failure is not None:
                     failure.__traceback__ = None
+
+    def accepted_layout(self, build, *patches):
+        stopped = RuntimeError("the layout was accepted")
+        try:
+            with contextlib.ExitStack() as stack:
+                for active in (patch.object(title_run, "lock_work", side_effect=stopped), *patches):
+                    stack.enter_context(active)
+                with self.assertRaises(RuntimeError) as raised:
+                    title_run.main(["--games", str(self.root / "games"), "--out", str(self.root / "out"), "--build", str(build), "PPSA00001"])
+            self.assertIs(raised.exception, stopped)
+        finally:
+            stopped.__traceback__ = None
+
+    def test_a_build_directory_removed_during_the_layout_check_is_skipped(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        build = self.root / "build"
+        gone = build / "core/relinker/test-temp/gone"
+        gone.mkdir(parents=True)
+        (build / "core/libs/libs").mkdir(parents=True)
+        scandir = os.scandir
+
+        def scan(path=".", *args, **kwargs):
+            if isinstance(path, (str, os.PathLike)) and Path(path) == gone:
+                gone.rmdir()
+            return scandir(path, *args, **kwargs)
+
+        self.accepted_layout(build, patch.object(title_run.os, "scandir", scan))
+        self.assertFalse(gone.exists())
+
+    @unittest.skipUnless(os.name == "nt", "reparse point attributes are read on Windows only")
+    def test_a_build_file_removed_during_the_layout_check_is_skipped(self):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        build = self.root / "build"
+        gone = build / "core/relinker/test-temp/gone.tmp"
+        gone.parent.mkdir(parents=True)
+        gone.write_bytes(b"")
+        (build / "core/libs/libs").mkdir(parents=True)
+        exists = Path.exists
+
+        def vanish(path, *args, **kwargs):
+            present = exists(path, *args, **kwargs)
+            if present and path == gone:
+                gone.unlink()
+            return present
+
+        self.accepted_layout(build, patch.object(Path, "exists", vanish))
+        self.assertFalse(exists(gone))
 
     def test_lock_acquisition_error_releases_the_earlier_work_lock(self):
         first, second = "PPSA00001", "PPSA00002"
