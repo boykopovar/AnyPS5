@@ -118,7 +118,7 @@ int APS5_VABI sceVoiceInit(const VoiceInitParam* param, std::int32_t version) {
     if (voice.initialized) return static_cast<std::int32_t>(0x804e0802u);
     if (!param || version != 100) return InvalidArgument;
     std::int32_t appType = 0;
-    if (!ReadGuest(&param->app_type, appType)) return InvalidArgument;
+    if (!ReadGuest(reinterpret_cast<const std::int32_t*>(param), appType)) return InvalidArgument;
     if (appType != 4 && appType != 0x08000000 && appType != 0x10000000 && appType != 0x20000000) return InvalidArgument;
     voice.appType = appType;
     voice.freePorts.clear();

@@ -119,6 +119,8 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 - `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV. `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
   Without this option, a file with no interval rows produces only the CSV header. Use `--require-complete` in scripts
   that need a usable capture. It requires an explicit `trace_dropped: false` in each interval.
+  CSV rows follow the interval records in file order. `identity_changed` compares each row with the preceding
+  interval. In the default export, `trace_dropped` is `False` when the source did not report that field.
   Use `--spreadsheet-safe` when importing the output into a spreadsheet. It changes formula-like worker and phase
   names by prefixing a tab. Keep the default output for consumers that need the original names.
 - `tools/ab_split_csv.py <log> [--program P] [--class C]` exports the existing in-run A/B comparison of a log as CSV.
