@@ -3980,25 +3980,33 @@ std::vector<CopyDestination>& evictedCopyDestinations() {
     return *ranges;
 }
 
+void compactEvictedCopies(std::vector<CopyDestination>& ranges, std::uint64_t holeFirst = 0u, std::uint64_t holeEnd = 0u) {
+    while (ranges.size() > 64u) {
+        std::optional<std::size_t> closest;
+        auto gap = std::numeric_limits<std::uint64_t>::max();
+        for (std::size_t index = 0u; index + 1u < ranges.size(); ++index) {
+            const auto next = ranges[index + 1u].first;
+            const auto hullEnd = std::max(ranges[index].second, ranges[index + 1u].second);
+            if (holeFirst < holeEnd && ranges[index].first < holeEnd && holeFirst < hullEnd) continue;
+            const auto between = next > ranges[index].second ? next - ranges[index].second : 0u;
+            if (between < gap) {
+                gap = between;
+                closest = index;
+            }
+        }
+        if (!closest) return;
+        auto& kept = ranges[*closest];
+        const auto& merged = ranges[*closest + 1u];
+        kept.second = std::max(kept.second, merged.second);
+        kept.serial = std::max(kept.serial, merged.serial);
+        ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(*closest + 1u));
+    }
+}
+
 void keepEvictedCopy(const CopyDestination& evicted) {
     auto& ranges = evictedCopyDestinations();
     ranges.insert(std::ranges::upper_bound(ranges, evicted.first, {}, &CopyDestination::first), evicted);
-    if (ranges.size() <= 64u) return;
-    std::size_t closest = 0u;
-    auto gap = std::numeric_limits<std::uint64_t>::max();
-    for (std::size_t index = 0u; index + 1u < ranges.size(); ++index) {
-        const auto next = ranges[index + 1u].first;
-        const auto between = next > ranges[index].second ? next - ranges[index].second : 0u;
-        if (between < gap) {
-            gap = between;
-            closest = index;
-        }
-    }
-    auto& kept = ranges[closest];
-    const auto& merged = ranges[closest + 1u];
-    kept.second = std::max(kept.second, merged.second);
-    kept.serial = std::max(kept.serial, merged.serial);
-    ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(closest + 1u));
+    compactEvictedCopies(ranges);
 }
 
 bool copiedOver(std::uint64_t address, std::size_t bytes) {
@@ -4027,6 +4035,7 @@ void forgetCopiesInside(std::uint64_t address, std::size_t bytes, std::uint64_t 
         if (end < range.second) kept.push_back({end, range.second, range.serial});
     }
     std::ranges::sort(kept, {}, &CopyDestination::first);
+    compactEvictedCopies(kept, address, end);
     evictedCopyDestinations() = std::move(kept);
 }
 
@@ -5250,6 +5259,11 @@ bool HtileFillPendingOver(std::uint64_t address, std::size_t bytes) {
     if (bytes == 0u) return false;
     std::lock_guard lock(copyDestinationsMutex());
     return std::ranges::any_of(pendingFillSpans(), [&](const PendingFillSpan& span) { return address < span.second && span.first < address + bytes; });
+}
+
+std::size_t EvictedCopyRangeCount() {
+    std::lock_guard lock(copyDestinationsMutex());
+    return evictedCopyDestinations().size();
 }
 
 namespace {

@@ -583,6 +583,46 @@ void htileFillDropTests() {
     Require(RegisteredHtileFillCount() == base, "the fill drop tests must leave the registry as they found it");
 }
 
+void evictedCopyCapTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> storage(bytes / 4u + 16u);
+    const std::span words(storage.data() + 8u, bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource descriptor{};
+    descriptor.width = extent.width;
+    descriptor.height = extent.height;
+    descriptor.mipCount = 1u;
+    descriptor.allocatedMipCount = 1u;
+    descriptor.format = 7u;
+    descriptor.dimension = TextureDimension::k2D;
+    descriptor.tileMode = TextureTileMode::kZ64KBX;
+    descriptor.dccPipeAligned = true;
+    descriptor.dccAddress = address;
+    const auto keys = [&] {
+        std::fill(words.begin(), words.end(), 0xfffffff0u);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return TextureClearKeys(descriptor, extent.width * extent.height * BytesPerElement(descriptor.format));
+    };
+    Require(EvictedCopyRangeCount() == 0u, "the evicted copy cap test must start with no evicted copy range");
+    const std::uint64_t first = address - 512u * bytes;
+    const std::size_t span = 517u * bytes;
+    const std::uint64_t spacing = std::max<std::uint64_t>(bytes * 8u, 0x1000u);
+    NoteCopyDestination(first, span);
+    for (std::uint64_t index = 0u; index < 256u + 63u; ++index) NoteCopyDestination(0xffd0000000000000ull + index * spacing, 16u);
+    Require(keys() == DccKeys::Uncompressed, "a pipe-aligned Z descriptor under an evicted copy range must read the texels as stored");
+    for (std::uint64_t index = 0u; index < 100u; ++index) NoteHtileDepthClear(first + (index + 1u) * 4u * bytes, 2u * bytes);
+    Require(EvictedCopyRangeCount() <= 64u, "100 fills inside an evicted copy range must leave at most 64 evicted ranges, not " + std::to_string(EvictedCopyRangeCount()));
+    Require(keys() == DccKeys::Uncompressed, "fills beside the metadata must not drop the evicted copy over it");
+    NoteHtileDepthClear(address, bytes);
+    Require(keys() == DccKeys::Clear1111, "a fill over the metadata must stay uncovered when the evicted ranges around it are compacted");
+    NoteHtileDepthClear(first, span);
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(first), span);
+    }
+}
+
 void htileDescriptorProofTests() {
     constexpr VkExtent2D extent{64, 64};
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
@@ -959,6 +999,7 @@ void RunTextureFormatTests() {
     htileDepthSampleKeysTests();
     htileR16DepthSampleKeysTests();
     htileFillDropTests();
+    evictedCopyCapTests();
     htileDescriptorProofTests();
     packedFloatDccClearTests();
     fillContractTests();

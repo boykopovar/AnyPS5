@@ -104,6 +104,7 @@ void CommitHtileFill(HtileFillNote& note);
 void DropHtileFill(HtileFillNote& note) noexcept;
 std::size_t RegisteredHtileFillCount();
 bool HtileFillPendingOver(std::uint64_t address, std::size_t bytes);
+std::size_t EvictedCopyRangeCount();
 class PendingHtileFill {
 public:
     PendingHtileFill() = default;
