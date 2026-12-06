@@ -383,6 +383,7 @@ void framesLeavesWithoutPushes() {
 void leavesSegmentRelativeAccessesInPlace() {
     const std::vector<std::uint8_t> loadFsZero{0x64, 0x48, 0x8b, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
     const std::vector<std::uint8_t> loadGsZero{0x65, 0x48, 0x8b, 0x04, 0x25, 0x10, 0x00, 0x00, 0x00};
+    const std::vector<std::uint8_t> loadFsRsp{0x64, 0x48, 0x8b, 0x04, 0x24};
 
     std::vector<std::uint8_t> entryBody = loadFsZero;
     append(entryBody, StoreBelowRsp);
@@ -396,15 +397,23 @@ void leavesSegmentRelativeAccessesInPlace() {
     append(operandBody, LoadAtRsp);
     append(operandBody, loadGsZero);
 
+    std::vector<std::uint8_t> rspSegmentBody = StoreBelowRsp;
+    append(rspSegmentBody, loadFsRsp);
+    append(rspSegmentBody, LoadBelowRsp);
+
     const auto input = image({
         framelessLeaf({}, entryBody, Ret),
-        framelessLeaf(FramelessPrologue, exitBody, Ret),
+        framelessLeaf(PushRbx, exitBody, PopRbxExit),
         framelessLeaf(FramelessPrologue, operandBody, FramelessExit),
+        framelessLeaf(FramelessPrologue, rspSegmentBody, FramelessExit),
     });
     Codegen::RedZoneFrameReport report;
     std::vector<Codegen::RedZoneDisplacement> displacements;
     const auto sites = Codegen::FrameRedZoneFunctions(input.bytes, input.segments, input.functions, {}, report, displacements);
-    require(report.Framed == 0 && sites.empty() && displacements.empty() && report.Skipped.size() >= 2, "segment-relative accesses were moved into a red-zone stub");
+    require(report.RedZoneFunctions == 4 && report.Framed == 0 && sites.empty() && displacements.empty(), "segment-relative accesses were moved into a red-zone stub");
+    require(report.Skipped.at("prologue shorter than a jump") == 1, "segment-relative entry guard did not prevent prologue widening");
+    require(report.Skipped.at("exit shorter than a jump") == 1, "segment-relative exit guard did not prevent exit widening");
+    require(report.Skipped.at("rsp operand that cannot move and has no room for a stub") == 2, "segment-relative operand guard did not prevent operand stubbing or drop seedless backward stub");
 }
 
 void skipsFragmentsThatPopWithoutPushing() {

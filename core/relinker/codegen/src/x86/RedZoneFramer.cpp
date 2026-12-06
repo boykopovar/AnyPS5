@@ -545,7 +545,7 @@ void frameSegment(
                 return stub;
             };
             const auto fits = [&](const OperandStub& stub) {
-                return stub.End - stub.Begin >= kJumpBytes && !targetInside(stub.Begin, stub.End) && !overlapsSite(stub.Begin, stub.End) && !overlapsExisting(stub.Begin, stub.End);
+                return stub.First <= k && stub.Last > k && stub.End - stub.Begin >= kJumpBytes && !targetInside(stub.Begin, stub.End) && !overlapsSite(stub.Begin, stub.End) && !overlapsExisting(stub.Begin, stub.End);
             };
             auto stub = grow(false);
             if (!fits(stub)) stub = grow(true);
