@@ -84,10 +84,14 @@ std::atomic<bool> SatisfyArmed{false};
 std::atomic<int> TableChanges{0};
 std::vector<std::uint32_t> WaitPacket;
 
-void ArmWait(const GuestBlock& block, std::uint32_t reference) {
-    const auto label = reinterpret_cast<std::uintptr_t>(block.Words() + LabelWord);
-    WaitPacket = {0xc0053c00u, 0x13u, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), reference, 0xffffffffu, 10u};
+void ArmWaitAt(const GuestBlock& block, std::size_t word, std::uint32_t function, std::uint32_t reference) {
+    const auto label = reinterpret_cast<std::uintptr_t>(block.Words() + word);
+    WaitPacket = {0xc0053c00u, 0x10u | function, static_cast<std::uint32_t>(label), static_cast<std::uint32_t>(label >> 32u), reference, 0xffffffffu, 10u};
     WaitArmed.store(true);
+}
+
+void ArmWait(const GuestBlock& block, std::uint32_t reference) {
+    ArmWaitAt(block, LabelWord, 3, reference);
 }
 
 void ArmWait64(const GuestBlock& block, std::uint32_t low, std::uint32_t high) {
@@ -233,9 +237,30 @@ int main() {
         table.Words()[LabelWord] = 0;
         ExpectCompared(table, output, 1, "a dispatch behind a wait for 1 on a label holding 0");
         ExpectCompared(table, output, 2, "a dispatch behind a later wait for 2 on the same label");
+        table.Words()[LabelWord] = 1;
+        ExpectStillCompared(table, output, "the same dispatch after memory satisfied the wait for 1 but not the later wait for 2");
         table.Words()[LabelWord] = 2;
-        ExpectSkipped(table, output, "the same dispatch after memory satisfied the later wait, which replaced the earlier one");
+        ExpectSkipped(table, output, "the same dispatch after memory satisfied the later wait for 2");
         ExpectOutput(output, 0x2000u, "the dispatch after the later wait was satisfied");
+
+        table.Words()[LabelWord] = 0;
+        ArmWaitAt(table, LabelWord, 5, 2);
+        ExpectStillCompared(table, output, "a dispatch behind a wait for at least 2 on a label holding 0");
+        ArmWaitAt(table, LabelWord, 5, 1);
+        ExpectStillCompared(table, output, "a dispatch behind a later wait for at least 1 on the same label");
+        table.Words()[LabelWord] = 1;
+        ExpectStillCompared(table, output, "the same dispatch after memory satisfied the later wait for at least 1 but not the earlier wait for at least 2");
+        ExpectOutput(output, 0x2000u, "the dispatch behind the earlier wait for at least 2");
+        table.Words()[LabelWord] = 2;
+        ExpectSkipped(table, output, "the same dispatch after memory satisfied the earlier wait for at least 2");
+
+        table.Words()[LabelWord] = 0;
+        ArmWaitAt(table, LabelWord, 5, 1);
+        ExpectStillCompared(table, output, "a dispatch behind a wait for at least 1 on a label holding 0");
+        ArmWaitAt(table, LabelWord, 5, 2);
+        ExpectStillCompared(table, output, "a dispatch behind a later wait for at least 2, which implies the earlier one");
+        table.Words()[LabelWord] = 2;
+        ExpectSkipped(table, output, "the same dispatch after memory satisfied the wait for at least 2");
 
         table.Words()[LabelWord] = 0;
         ExpectCompared(table, output, 2, "a dispatch behind a wait for 2 on a label holding 0");
@@ -268,6 +293,15 @@ int main() {
         ExpectOutput(output, 0x1000u, "the dispatch behind the 64-bit wait memory has not satisfied");
         table.Words()[LabelWord + 1] = 1;
         ExpectSkipped(table, output, "the same dispatch after memory satisfied the 64-bit wait");
+
+        constexpr std::size_t FirstCapLabel = 0x800;
+        constexpr std::size_t CapLabels = 65;
+        for (std::size_t index = 0; index < CapLabels; ++index) {
+            ArmWaitAt(table, FirstCapLabel + index, 3, 1);
+            ExpectStillCompared(table, output, "a dispatch behind unsatisfied wait " + std::to_string(index + 1) + " on its own label");
+        }
+        for (std::size_t index = 0; index < CapLabels; ++index) table.Words()[FirstCapLabel + index] = 1;
+        ExpectStillCompared(table, output, "a dispatch after memory satisfied all 65 waits, one more than a worker remembers");
 
         AgcDriver::DriverDetail::Driver::SetCaptureCheckHook(nullptr);
         AgcDriverShutdown_nid_postfix();

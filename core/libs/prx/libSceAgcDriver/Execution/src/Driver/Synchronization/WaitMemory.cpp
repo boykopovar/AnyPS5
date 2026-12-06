@@ -20,6 +20,8 @@
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <array>
+#include <limits>
+#include <optional>
 #include <string_view>
 #include <tuple>
 #include <vector>
@@ -43,6 +45,46 @@ bool RememberedWaitSatisfied(std::span<const std::uint32_t> packet) {
 
 bool Wide(std::span<const std::uint32_t> packet) {
     return ((packet[0] >> 8u) & 0xffu) == 0x93u;
+}
+
+constexpr std::size_t MaxPendingWaits = 64;
+
+struct WaitRange {
+    std::uint64_t mask, low, high;
+    bool notEqual;
+    std::uint64_t excluded;
+};
+
+std::optional<WaitRange> SatisfyingValues(std::span<const std::uint32_t> packet) {
+    const bool wide = Wide(packet);
+    const std::uint64_t reference = wide ? packet[4] | (static_cast<std::uint64_t>(packet[5]) << 32u) : packet[4];
+    const std::uint64_t mask = wide ? packet[6] | (static_cast<std::uint64_t>(packet[7]) << 32u) : packet[5];
+    constexpr auto top = std::numeric_limits<std::uint64_t>::max();
+    switch (packet[1] & 7u) {
+        case 1: if (reference == 0) return std::nullopt; return WaitRange{mask, 0, reference - 1, false, 0};
+        case 2: return WaitRange{mask, 0, reference, false, 0};
+        case 3: return WaitRange{mask, reference, reference, false, 0};
+        case 4: return WaitRange{mask, 0, top, true, reference};
+        case 5: return WaitRange{mask, reference, top, false, 0};
+        case 6: if (reference == top) return std::nullopt; return WaitRange{mask, reference + 1, top, false, 0};
+        default: return std::nullopt;
+    }
+}
+
+bool Implies(std::span<const std::uint32_t> later, std::span<const std::uint32_t> earlier) {
+    if (AwaitedAddress(later) != AwaitedAddress(earlier) || Pm4::WaitAwaitedBytes(later) != Pm4::WaitAwaitedBytes(earlier)) return false;
+    const auto inner = SatisfyingValues(later);
+    const auto outer = SatisfyingValues(earlier);
+    if (!inner || !outer || inner->mask != outer->mask) return false;
+    if (inner->low < outer->low || inner->high > outer->high) return false;
+    if (!outer->notEqual) return true;
+    if (inner->notEqual) return inner->excluded == outer->excluded;
+    return outer->excluded < inner->low || outer->excluded > inner->high;
+}
+
+bool& PendingWaitsOverflowed() {
+    struct OverflowTag {};
+    return HostThreadLocal<bool, OverflowTag>();
 }
 
 bool LandsWaits(std::uint32_t queue) {
@@ -153,7 +195,14 @@ void Driver::notePendingWait(std::span<const std::uint32_t> packet, std::uint64_
     for (const auto& wait : waits) {
         if (!wait.landed && wait.count == packet.size() && std::equal(packet.begin(), packet.end(), wait.words.begin())) return;
     }
-    dropPendingWaits(AwaitedAddress(packet), false);
+    std::erase_if(waits, [packet](const PendingWait& wait) {
+        const auto earlier = std::span<const std::uint32_t>(wait.words).first(wait.count);
+        return AwaitedAddress(earlier) == AwaitedAddress(packet) && (RememberedWaitSatisfied(earlier) || Implies(packet, earlier));
+    });
+    if (waits.size() >= MaxPendingWaits) {
+        PendingWaitsOverflowed() = true;
+        return;
+    }
     PendingWait wait{};
     std::copy(packet.begin(), packet.end(), wait.words.begin());
     wait.count = packet.size();
@@ -161,18 +210,19 @@ void Driver::notePendingWait(std::span<const std::uint32_t> packet, std::uint64_
     waits.push_back(wait);
 }
 
-void Driver::dropPendingWaits(std::uint64_t awaited, bool satisfiedOnly) {
+void Driver::dropSatisfiedWaits(std::uint64_t awaited) {
     auto& waits = pendingWaits();
     if (waits.empty()) return;
-    std::erase_if(waits, [awaited, satisfiedOnly](const PendingWait& wait) {
+    std::erase_if(waits, [awaited](const PendingWait& wait) {
         const auto packet = std::span<const std::uint32_t>(wait.words).first(wait.count);
-        return AwaitedAddress(packet) == awaited && (!satisfiedOnly || RememberedWaitSatisfied(packet));
+        return AwaitedAddress(packet) == awaited && RememberedWaitSatisfied(packet);
     });
 }
 
 bool Driver::unsatisfiedWaitPending() {
-    const auto& waits = pendingWaits();
-    return std::any_of(waits.begin(), waits.end(), [](const PendingWait& wait) { return !RememberedWaitSatisfied(std::span<const std::uint32_t>(wait.words).first(wait.count)); });
+    auto& waits = pendingWaits();
+    std::erase_if(waits, [](const PendingWait& wait) { return RememberedWaitSatisfied(std::span<const std::uint32_t>(wait.words).first(wait.count)); });
+    return PendingWaitsOverflowed() || !waits.empty();
 }
 
 void Driver::NotePendingWaitForTest(std::span<const std::uint32_t> packet) {
@@ -295,7 +345,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
         return false;
     };
     const auto passedByMemory = [&] {
-        if (queue == 0 && !requireMemory) dropPendingWaits(awaited, true);
+        if (queue == 0 && !requireMemory) dropSatisfiedWaits(awaited);
     };
     const auto orderByStore = [&] {
         std::uint32_t writer = queue;
