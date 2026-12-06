@@ -88,6 +88,10 @@ bool OpenHandle(int handle) {
     return (port >= 0 && g_opened[port]) || SpecialHandle(handle);
 }
 
+std::int32_t ControllerTypeOf(int handle) {
+    return SpecialHandle(handle) ? PAD_CONTROLLER_TYPE_UNKNOWN : PAD_CONTROLLER_TYPE_DUAL_SENSE;
+}
+
 constexpr std::size_t PAD_LEONARDO_UNIQUE_DATA_SIZE = 0x18;
 constexpr std::uint32_t PAD_HISTORY_BUFFER_SIZE = 0x960;
 constexpr std::int32_t PAD_OPEN_EXT2_PARAM_SIZE = 0x10;
@@ -297,8 +301,8 @@ int APS5_VABI scePadGetExtControllerInformation(int handle, void* info) {
 }
 
 int APS5_VABI scePadSetProcessPrivilege(int privilege) {
- (void)privilege;
- return PAD_OK;
+ NotImplemented_nid_no_patch(__func__);
+ return 0;
 }
 
 int APS5_VABI scePadSetParticularMode(bool mode) {
@@ -883,7 +887,7 @@ int APS5_VABI scePadGetControllerType(std::int32_t handle, std::int32_t* type) {
     if (!Pad::IsInitialized()) return PAD_ERROR_NOT_INITIALIZED;
     if (type == nullptr) return PAD_ERROR_INVALID_ARG;
     if (!KnownHandle(handle)) return PAD_ERROR_INVALID_HANDLE;
-    const std::int32_t controllerType = SpecialHandle(handle) ? PAD_CONTROLLER_TYPE_UNKNOWN : PAD_CONTROLLER_TYPE_DUAL_SENSE;
+    const std::int32_t controllerType = ControllerTypeOf(handle);
     const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(type, &controllerType, sizeof(controllerType));
     errno = savedErrno;
@@ -1290,8 +1294,7 @@ bool APS5_VABI scePadIsValidHandle(std::int32_t handle, std::int32_t portType) {
 }
 
 bool APS5_VABI scePadIsDS4Connected(std::int32_t handle) {
-    (void)handle;
-    return false;
+    return KnownHandle(handle) && ControllerTypeOf(handle) == PAD_CONTROLLER_TYPE_DUAL_SHOCK_4;
 }
 
 bool APS5_VABI scePadIsBlasterConnected(std::int32_t handle) {
