@@ -584,21 +584,19 @@ int KernelEqueuePrivate::TriggerEvent(uintptr_t ident, int16_t filter, void* tri
     if (it == m_events.end()) {
         return SCE_KERNEL_ERROR_ENOENT;
     }
-    if (it->enabled) {
-        const bool was = it->triggered;
-        if (it->filter.triggerFunc != nullptr) {
-            it->filter.triggerFunc(&*it, triggerData);
-        } else {
-            it->triggered = true;
-        }
-        if (it->pendingEvents.size() > KernelEqueuePrivate::kMaxPendingEvents) {
-            NoteDroppedPendingEvents(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents, *it);
-            it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
-        }
-        if (!was && it->triggered) {
-            ++m_activations;
-            if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
-        }
+    const bool was = it->triggered;
+    if (it->filter.triggerFunc != nullptr) {
+        it->filter.triggerFunc(&*it, triggerData);
+    } else {
+        it->triggered = true;
+    }
+    if (it->pendingEvents.size() > KernelEqueuePrivate::kMaxPendingEvents) {
+        NoteDroppedPendingEvents(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents, *it);
+        it->pendingEvents.erase(it->pendingEvents.begin(), it->pendingEvents.begin() + static_cast<std::deque<KernelEvent>::difference_type>(it->pendingEvents.size() - KernelEqueuePrivate::kMaxPendingEvents));
+    }
+    if (!was && it->triggered && it->enabled) {
+        ++m_activations;
+        if (filter == EVFILT_USER) m_events.splice(m_events.end(), m_events, it);
     }
     m_cond.NotifyAll();
     WakePollers();
