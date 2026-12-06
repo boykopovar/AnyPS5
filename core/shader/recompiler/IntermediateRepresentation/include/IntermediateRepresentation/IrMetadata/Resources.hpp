@@ -135,6 +135,7 @@ struct ImageResource {
     std::uint32_t emulatedCompare = 0;
     std::uint32_t table = NoTable;
     TableOperation tableOperation = TableOperation::Supported;
+    bool nestedTable = false;
     bool targetMerge = false;
     ImageOverwrite overwrite;
 
@@ -183,6 +184,7 @@ struct SamplerResource {
     bool depthCompare = false;
     std::uint16_t uses = 0;
     bool foldTexelOffsetsOnly = false;
+    bool nestedTable = false;
     std::uint32_t table = NoTable;
 
     bool operator==(const SamplerResource& other) const = default;

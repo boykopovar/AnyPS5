@@ -1,4 +1,5 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include <array>
@@ -6,6 +7,8 @@
 #include <cstdint>
 #include <cstdio>
 #include <limits>
+#include <memory>
+#include <new>
 #include <stdexcept>
 
 namespace {
@@ -83,12 +86,17 @@ static_assert(offsetof(Filebuf, put) == 0x28);
 static_assert(offsetof(BufferArea, current) == 0x08);
 static_assert(offsetof(Filebuf, external) == 0x40);
 static_assert(offsetof(Filebuf, externalWindow) == 0x48);
+static_assert(offsetof(Filebuf, smallBuffer) == 0x58);
 static_assert(offsetof(Filebuf, externalSize) == 0x60);
+static_assert(offsetof(Filebuf, internal) == 0x68);
+static_assert(offsetof(Filebuf, internalSize) == 0x70);
 static_assert(offsetof(Filebuf, file) == 0x78);
 static_assert(offsetof(Filebuf, codecvt) == 0x80);
 static_assert(offsetof(Filebuf, conversion) == 0x88);
 static_assert(offsetof(Filebuf, previousConversion) == 0x108);
 static_assert(offsetof(Filebuf, currentMode) == 0x18c);
+static_assert(offsetof(Filebuf, ownsExternal) == 0x190);
+static_assert(offsetof(Filebuf, ownsInternal) == 0x191);
 static_assert(offsetof(Filebuf, alwaysNoconv) == 0x192);
 static_assert(sizeof(Filebuf) == 0x198);
 
@@ -132,6 +140,27 @@ char* Advance(char* first, std::size_t bytes) {
     if (bytes != 0 && (address == 0 || bytes > std::numeric_limits<std::uintptr_t>::max() - address))
         throw std::invalid_argument("libc++ filebuf: invalid buffer capacity");
     return reinterpret_cast<char*>(address + bytes);
+}
+
+char* RetainBuffer(const Filebuf& previous, char* storage, std::size_t size) {
+    if (storage == nullptr) return nullptr;
+    const auto begin = reinterpret_cast<std::uintptr_t>(storage);
+    const auto end = reinterpret_cast<std::uintptr_t>(Advance(storage, size));
+    const auto check = [&](char* owned, std::size_t capacity) -> char* {
+        if (owned == nullptr) return nullptr;
+        const auto ownedBegin = reinterpret_cast<std::uintptr_t>(owned);
+        const auto ownedEnd = reinterpret_cast<std::uintptr_t>(Advance(owned, capacity));
+        if (begin >= ownedEnd || end <= ownedBegin) return nullptr;
+        if (begin != ownedBegin || end != ownedEnd)
+            throw std::invalid_argument("libc++ filebuf: replacement aliases an owned buffer");
+        return owned;
+    };
+    char* retained = nullptr;
+    if (previous.ownsExternal) retained = check(previous.external, previous.externalSize);
+    if (previous.ownsInternal) {
+        if (auto* internal = check(previous.internal, previous.internalSize)) retained = internal;
+    }
+    return retained;
 }
 
 char* ConversionEnd(Filebuf* buffer, const Filebuf& state) {
@@ -344,6 +373,69 @@ extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflo
     stored.current = put.current - 1;
     Write(&buffer->put, stored);
     return EOF;
+}
+
+extern "C" void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(
+    void* self, char* storage, std::int64_t size) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    const auto previous = Read(buffer);
+    if (size < 0) throw std::bad_alloc();
+
+    const auto sizeInBytes = static_cast<std::size_t>(size);
+    const bool large = sizeInBytes > sizeof(previous.smallBuffer);
+    const bool converting = previous.alwaysNoconv == 0;
+    const auto capacity = large ? sizeInBytes : sizeof(previous.smallBuffer);
+    auto* const borrowed = large ? storage : nullptr;
+    if (borrowed != nullptr) {
+        const auto first = reinterpret_cast<std::uintptr_t>(borrowed);
+        const auto last = reinterpret_cast<std::uintptr_t>(Advance(borrowed, capacity));
+        const auto object = reinterpret_cast<std::uintptr_t>(buffer);
+        if (first < object + sizeof(Filebuf) && last > object)
+            throw std::invalid_argument("libc++ filebuf: replacement aliases the filebuf object");
+    }
+    auto* const retained = RetainBuffer(previous, borrowed, capacity);
+
+    using OwnedBuffer = std::unique_ptr<char[], decltype(&_ZdaPv_nid_postfix)>;
+    OwnedBuffer externalOwned(nullptr, &_ZdaPv_nid_postfix);
+    OwnedBuffer internalOwned(nullptr, &_ZdaPv_nid_postfix);
+    auto* external = reinterpret_cast<char*>(buffer->smallBuffer);
+    char* internal = nullptr;
+    if (large) {
+        if (!converting && borrowed != nullptr) external = borrowed;
+        else {
+            externalOwned.reset(static_cast<char*>(_Znam_nid_postfix(capacity)));
+            external = externalOwned.get();
+        }
+    }
+    if (converting) {
+        if (borrowed != nullptr) internal = borrowed;
+        else {
+            internalOwned.reset(static_cast<char*>(_Znam_nid_postfix(capacity)));
+            internal = internalOwned.get();
+        }
+    }
+
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(Filebuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(Filebuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        buffer->get = {};
+        buffer->put = {};
+        if (previous.currentMode & Out) buffer->externalWindow = {};
+        buffer->external = external;
+        buffer->externalSize = capacity;
+        buffer->internal = internal;
+        buffer->internalSize = converting ? capacity : 0;
+        buffer->ownsExternal = externalOwned != nullptr || (retained != nullptr && retained == external);
+        buffer->ownsInternal = internalOwned != nullptr || (retained != nullptr && retained == internal);
+    }
+    static_cast<void>(externalOwned.release());
+    static_cast<void>(internalOwned.release());
+    if (previous.ownsExternal && previous.external != retained) _ZdaPv_nid_postfix(previous.external);
+    if (previous.ownsInternal && previous.internal != retained &&
+        (!previous.ownsExternal || previous.internal != previous.external))
+        _ZdaPv_nid_postfix(previous.internal);
+    return self;
 }
 
 extern "C" int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(void* self) {
