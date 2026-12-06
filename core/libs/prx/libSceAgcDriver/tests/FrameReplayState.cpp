@@ -559,7 +559,8 @@ bool testMapperWindowDeltas(const std::filesystem::path& directory, bool watched
     if (!configureWatch(memory, Size)) return false;
     {
         GuestAllocations::Mutation mutation;
-        mutation.Add(memory, Size, true, true, true, true);
+        mutation.Add(memory + 17, Size - 34, true, true, true, true);
+        mutation.Add(memory + 3, 5, true, true, true, true);
     }
     std::fill_n(memory, Size, std::byte{0x11});
     auto* const early = memory + 3 * Page;
@@ -567,45 +568,78 @@ bool testMapperWindowDeltas(const std::filesystem::path& directory, bool watched
     auto* const reused = memory + 12 * Page;
     auto* recorder = AgcDriver::FrameRecorder::Active();
     check(recorder != nullptr, "frame recorder is disabled");
+    Shader shader{};
+    shader.file_header = 0x34333231u;
+    shader.version = 0x18u;
+    shader.header_size = sizeof(Shader);
+    shader.shader_size = Page;
+    shader.code = reused;
     recorder->FrameBoundary();
+    recorder->RegisterShader(&shader);
+    memory[17] = std::byte{0x41};
+    memory[Size - 18] = std::byte{0x42};
+    memory[3] = std::byte{0x43};
+    memory[7] = std::byte{0x44};
     std::fill_n(early, Page, std::byte{0x5a});
     GuestArena::GuestArenaCommit_nid_postfix(added, AddedBytes, 0x04, AddedBytes);
     check(configureWatch(added, AddedBytes), "the late mapper window range could not configure its write-watch state");
     {
         GuestAllocations::Mutation mutation;
-        mutation.Add(added, AddedBytes, true, true, true, true);
+        mutation.Add(added + 23, AddedBytes - 46, true, true, true, true);
     }
     std::fill_n(added, AddedBytes, std::byte{0x22});
     recorder->Suspend([] {});
     std::fill_n(late, Page, std::byte{0x6b});
     std::fill_n(reused, Page, std::byte{0x7c});
+    added[23] = std::byte{0x51};
+    added[AddedBytes - 24] = std::byte{0x52};
     std::fill_n(added + Page, Page, std::byte{0x33});
     recorder->Suspend([] {});
     std::fill_n(reused, Page, std::byte{0x11});
+    recorder->RegisterShader(&shader);
     recorder->FrameBoundary();
     const FrameCaptureReader reader(directory);
     std::vector<std::byte> replayed(TotalBytes);
-    std::vector<std::uint64_t> groups;
-    for (const auto& chunk : reader.Chunks()) {
-        if (chunk.kind == FrameMemoryKind::Range) continue;
+    const auto apply = [&](const FrameMemoryChunk& chunk) {
         const auto begin = std::max(address(memory), chunk.address);
         const auto end = std::min(address(memory) + TotalBytes, chunk.address + chunk.bytes);
-        if (begin >= end) continue;
+        if (begin >= end) return;
         const auto data = reader.Read(chunk);
         std::memcpy(replayed.data() + (begin - address(memory)), data.data() + (begin - chunk.address), end - begin);
-        if (chunk.kind == FrameMemoryKind::Delta && std::find(groups.begin(), groups.end(), chunk.group) == groups.end()) groups.push_back(chunk.group);
+    };
+    for (const auto& chunk : reader.Chunks()) {
+        if (chunk.kind == FrameMemoryKind::Snapshot) apply(chunk);
     }
     const auto holds = [&](const std::byte* page, std::byte value) {
         const auto offset = static_cast<std::size_t>(page - memory);
         return std::all_of(replayed.begin() + offset, replayed.begin() + offset + Page, [&](std::byte byte) { return byte == value; });
     };
-    check(!groups.empty(), "the stores into the GPU-visible mapper window range after the snapshot are in no memory delta");
-    check(holds(memory, std::byte{0x11}), "the captured mapper window range lost the bytes written before the capture");
-    check(holds(early, std::byte{0x5a}), "the replay does not see the store into the mapper window range before the first suspend point");
-    check(holds(late, std::byte{0x6b}), "the replay does not see the store into the mapper window range before the second suspend point");
-    check(holds(reused, std::byte{0x11}), "the replay does not see the store that restored a mapper window page to its snapshot bytes");
-    check(holds(added, std::byte{0x22}), "the replay does not see the initial bytes of a mapper window range registered during the capture");
-    check(holds(added + Page, std::byte{0x33}), "the replay does not see the store into a mapper window range registered during the capture");
+    std::size_t suspends = 0;
+    std::size_t registrations = 0;
+    for (const auto& call : reader.Calls()) {
+        if (call.kind == FrameCallKind::Memory) {
+            for (const auto& chunk : reader.Chunks()) {
+                if (chunk.kind == FrameMemoryKind::Delta && chunk.group == call.values.at(0)) apply(chunk);
+            }
+        }
+        if (call.kind == FrameCallKind::RegisterShader) {
+            ++registrations;
+            check(holds(reused, std::byte{0x11}), "shader registration sees stale host code after an ordinary delta");
+        }
+        if (call.kind == FrameCallKind::Suspend) {
+            ++suspends;
+            check(holds(early, std::byte{0x5a}), "early host store missing at suspend");
+            check(replayed[17] == std::byte{0x41} && replayed[Size - 18] == std::byte{0x42}, "partial boundary stores missing at suspend");
+            check(replayed[3] == std::byte{0x43} && replayed[7] == std::byte{0x44}, "sub-page range stores missing at suspend");
+            check(replayed[Size + 23] == static_cast<std::byte>(suspends == 1 ? 0x22 : 0x51), "late leading boundary missing at suspend");
+            check(replayed[TotalBytes - 24] == static_cast<std::byte>(suspends == 1 ? 0x22 : 0x52), "late trailing boundary missing at suspend");
+            check(holds(late, static_cast<std::byte>(suspends == 1 ? 0x11 : 0x6b)), "late host store has wrong suspend timing");
+            check(holds(reused, static_cast<std::byte>(suspends == 1 ? 0x11 : 0x7c)), "temporary host code has wrong suspend timing");
+        }
+    }
+    check(suspends == 2 && registrations == 2, "capture checkpoints missing");
+    check(holds(reused, std::byte{0x11}), "restored host code missing at final boundary");
+    check(holds(added + Page, std::byte{0x33}), "late host store missing at final boundary");
     return true;
 }
 

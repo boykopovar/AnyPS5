@@ -85,6 +85,8 @@ private:
     void start();
     void finish();
     void snapshot(const Range& range);
+    void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
+    void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     static void settleTrapped(Range& range);
     void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();
@@ -109,6 +111,7 @@ private:
     std::vector<Range> ranges;
     std::map<std::uint64_t, std::uint64_t> shaderMarks;
     std::map<std::uint64_t, std::uint64_t> hostPageHashes;
+    std::map<std::uint64_t, std::vector<std::byte>> comparedEdges;
     std::mutex displayMutex;
     std::map<std::uint64_t, DisplayBuffer> displayBuffers;
     std::uint64_t ordinal = 0;

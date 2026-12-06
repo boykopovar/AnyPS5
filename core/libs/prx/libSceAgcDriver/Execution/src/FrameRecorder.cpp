@@ -489,6 +489,18 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         GuestMemory::ChangedComparedPages(span.address, static_cast<std::size_t>(span.bytes), written);
         blocks.insert(blocks.end(), written.begin(), written.end());
     }
+    std::vector<std::byte> edgeBytes;
+    for (const auto& span : spans) {
+        const auto end = span.address + span.bytes;
+        for (auto edge = comparedEdges.lower_bound(span.address & ~std::uint64_t{HostPageBytes - 1}); edge != comparedEdges.end() && edge->first < end; ++edge) {
+            const auto begin = std::max(span.address, edge->first);
+            const auto stop = std::min(end, edge->first + edge->second.size());
+            if (begin >= stop) continue;
+            edgeBytes.resize(static_cast<std::size_t>(stop - begin));
+            readGuest(begin, edgeBytes);
+            if (!std::equal(edgeBytes.begin(), edgeBytes.end(), edge->second.begin() + (begin - edge->first))) blocks.emplace_back(begin, stop);
+        }
+    }
     std::ranges::sort(blocks);
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
     for (const auto& [begin, end] : blocks) {
@@ -530,9 +542,10 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         for (std::uint64_t at = 0; at < range.bytes;) {
             bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(FrameCaptureWriter::BlockBytes, range.bytes - at)));
             readGuest(range.address + at, bytes);
-            if (comparesPages(stored)) GuestMemory::SeedComparedPages(range.address + at, bytes);
+            if (comparesPages(stored)) seedComparedBytes(range.address + at, bytes);
             const bool zero = std::all_of(bytes.begin(), bytes.end(), [](std::byte value) { return value == std::byte{0}; });
             if (!zero || collected) {
+                updateCapturedBytes(range.address + at, bytes);
                 writer->WriteDelta(group, completed, range.address + at, bytes);
                 deltaBytes += bytes.size();
                 any = true;
@@ -545,9 +558,10 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
         bytes.resize(HostPageBytes);
         std::memcpy(bytes.data(), reinterpret_cast<const void*>(static_cast<std::uintptr_t>(page)), HostPageBytes);
         const auto hash = contentHash(bytes);
-        auto& known = hostPageHashes[page];
-        if (known == hash) continue;
-        known = hash;
+        const auto known = hostPageHashes.find(page);
+        if (known != hostPageHashes.end() && known->second == hash) continue;
+        updateCapturedBytes(page, bytes);
+        hostPageHashes[page] = hash;
         writer->WriteDelta(group, completed, page, bytes);
         deltaBytes += bytes.size();
         any = true;
@@ -555,7 +569,7 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     for (const auto& [begin, end] : blocks) {
         bytes.resize(static_cast<std::size_t>(end - begin));
         readGuest(begin, bytes);
-        GuestMemory::UpdateComparedPages(begin, bytes);
+        updateCapturedBytes(begin, bytes);
         writer->WriteDelta(group, completed, begin, bytes);
         deltaBytes += bytes.size();
         any = true;
@@ -577,6 +591,28 @@ void FrameRecorder::settleTrapped(Range& range) {
     range.readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(range.address)), static_cast<std::size_t>(range.bytes));
 }
 
+void FrameRecorder::seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes) {
+    GuestMemory::SeedComparedPages(address, bytes);
+    for (std::size_t offset = 0; offset < bytes.size();) {
+        const auto at = address + offset;
+        const auto count = std::min<std::size_t>(HostPageBytes - (at % HostPageBytes), bytes.size() - offset);
+        if (count != HostPageBytes) comparedEdges[at] = std::vector<std::byte>(bytes.begin() + offset, bytes.begin() + offset + count);
+        offset += count;
+    }
+}
+
+void FrameRecorder::updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes) {
+    GuestMemory::UpdateComparedPages(address, bytes);
+    const auto end = address + bytes.size();
+    const auto first = address & ~std::uint64_t{HostPageBytes - 1};
+    for (auto page = hostPageHashes.lower_bound(first); page != hostPageHashes.end() && page->first < end;) page = hostPageHashes.erase(page);
+    for (auto edge = comparedEdges.lower_bound(first); edge != comparedEdges.end() && edge->first < end; ++edge) {
+        const auto begin = std::max(address, edge->first);
+        const auto stop = std::min(end, edge->first + edge->second.size());
+        if (begin < stop) std::copy_n(bytes.begin() + (begin - address), stop - begin, edge->second.begin() + (begin - edge->first));
+    }
+}
+
 void FrameRecorder::snapshot(const Range& range) {
     writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
     if (!range.readable) {
@@ -588,7 +624,7 @@ void FrameRecorder::snapshot(const Range& range) {
         if (abandonIfDiskLow()) return;
         bytes.resize(static_cast<std::size_t>(std::min<std::uint64_t>(SnapshotPieceBytes, range.bytes - at)));
         readGuest(range.address + at, bytes);
-        if (comparesPages(range)) GuestMemory::SeedComparedPages(range.address + at, bytes);
+        if (comparesPages(range)) seedComparedBytes(range.address + at, bytes);
         snapshotBytes += writer->WriteSnapshot(range.address + at, bytes);
     }
 }
