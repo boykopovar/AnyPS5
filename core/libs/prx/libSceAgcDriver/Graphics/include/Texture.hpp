@@ -668,8 +668,10 @@ public:
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
     VkDeviceSize AllocationBytes() const { return memoryBytes + extraMipMemoryBytes; }
-    VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
+    VkDeviceSize AllocationFootprint() const;
     bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
+    std::uint64_t StandaloneAllocationCount() const;
+    VkDeviceSize StandaloneAllocationPages() const;
 
     bool AnyLayerPending() const;
 

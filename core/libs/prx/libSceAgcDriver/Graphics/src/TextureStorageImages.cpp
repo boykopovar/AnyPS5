@@ -6,6 +6,27 @@
 
 namespace AgcDriver::Graphics {
 
+VkDeviceSize StorageTexture::AllocationFootprint() const {
+    auto bytes = imageAllocation.Footprint();
+    for (const auto& extra : extraMipImages) bytes += extra->allocation.Footprint();
+    return bytes;
+}
+
+std::uint64_t StorageTexture::StandaloneAllocationCount() const {
+    std::uint64_t count = StandaloneAllocation();
+    for (const auto& extra : extraMipImages) count += extra->allocation && !extra->allocation.Slab();
+    return count;
+}
+
+VkDeviceSize StorageTexture::StandaloneAllocationPages() const {
+    const auto pages = [](const ImageAllocation& allocation) {
+        return allocation && !allocation.Slab() ? (allocation.Footprint() + 0xffffu) & ~VkDeviceSize{0xffffu} : VkDeviceSize{0};
+    };
+    auto bytes = pages(imageAllocation);
+    for (const auto& extra : extraMipImages) bytes += pages(extra->allocation);
+    return bytes;
+}
+
 VkImage StorageTexture::Image(std::uint32_t mip) const {
     Require(mip < descriptor.mipCount, "storage image mip is outside its guest surface");
     return mip < geometry.imageLevels ? image : extraMipImages.at(mip - geometry.imageLevels)->image;
