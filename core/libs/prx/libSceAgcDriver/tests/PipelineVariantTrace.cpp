@@ -14,6 +14,10 @@
 #include <utility>
 #include <vector>
 
+#ifndef _WIN32
+#include <sys/stat.h>
+#endif
+
 namespace {
 
 namespace S = ShaderRecompiler::PipelineSpecialization;
@@ -291,6 +295,7 @@ public:
         std::filesystem::remove(path, error);
         std::filesystem::remove(std::filesystem::path(path).concat(".lock"), error);
         std::filesystem::remove_all(std::filesystem::path(path).concat(".tmp"), error);
+        for (std::uint32_t attempt = 0; attempt < Tracker::TemporaryAttempts; ++attempt) std::filesystem::remove_all(Tracker::TemporaryPath(path, attempt), error);
     }
 
     const std::filesystem::path path;
@@ -417,12 +422,28 @@ void CheckBootFile() {
         Require(big.NextBoot(sampled, {1u, 1500144u, sampledConstants(1u), 1900000u, images, one}).empty(), "a module printed a line against a file over the limit");
         Require(ReadFile(path) == oversized, "a file over the limit was changed");
     }
+    const std::string special = " is not a regular file: it is left as it is, nothing is compared and this boot's modules are not recorded";
 #ifndef _WIN32
     {
         Tracker endless;
-        RequireLine(endless.OpenBootFile("/dev/zero"), "the boot file /dev/zero is not a list of specialization variants: it is left as it is, nothing is compared and this boot's modules are not recorded", "an endless file");
+        RequireLine(endless.OpenBootFile("/dev/zero"), "the boot file /dev/zero" + special, "an endless device");
+    }
+    {
+        const TemporaryFile fifo(BootFilePath("fifo"));
+        Require(::mkfifo(fifo.path.c_str(), 0600) == 0, "cannot make a FIFO");
+        Tracker pipe;
+        RequireLine(pipe.OpenBootFile(fifo.path), "the boot file " + fifo.path.string() + special, "a FIFO with no writer");
+        Require(std::filesystem::is_fifo(fifo.path), "a FIFO was replaced");
     }
 #endif
+    {
+        const TemporaryFile folder(BootFilePath("folder"));
+        std::error_code error;
+        Require(std::filesystem::create_directory(folder.path, error) && !error, "cannot make a folder in the boot file's place");
+        Tracker directory;
+        RequireLine(directory.OpenBootFile(folder.path), "the boot file " + folder.path.string() + special, "a folder");
+        Require(std::filesystem::is_directory(folder.path), "a folder in the boot file's place was replaced");
+    }
     WriteFile(path, header + record);
     {
         Tracker failing;
@@ -541,7 +562,7 @@ void CheckBootFileReplace() {
         interrupted.SetBootFileInterruptionForTest();
         RequireLine(interrupted.OpenBootFile(path), previous + unwritable, "a start interrupted while it writes the header");
         Require(ReadFile(path) == header + record, "an interrupted start changed the previous boot's file: " + ReadFile(path));
-        Require(!std::filesystem::exists(temporary), "an interrupted start left its unfinished file behind");
+        for (std::uint32_t attempt = 0; attempt < Tracker::TemporaryAttempts; ++attempt) Require(!std::filesystem::exists(Tracker::TemporaryPath(path, attempt)), "an interrupted start left its unfinished file behind");
         compares(interrupted, "a module after an interrupted start");
         Require(ReadFile(path) == header + record, "a module after an interrupted start reached the file");
         Tracker next;
@@ -551,22 +572,48 @@ void CheckBootFileReplace() {
     WriteFile(path, header + record);
     WriteFile(temporary, header.substr(0, 9u));
     {
-        Tracker leftover;
-        RequireLine(leftover.OpenBootFile(path), previous + recorded, "a boot after a crash left an unfinished file next to the boot file");
-        Require(ReadFile(path) == header && !std::filesystem::exists(temporary), "the unfinished file of a crashed start was not replaced: " + ReadFile(path));
-        Require(leftover.NextBoot(program, {1u, 1500000u, seven, 1900000u, images, hash}).empty(), "the previous boot's module printed a line");
+        Tracker beside;
+        RequireLine(beside.OpenBootFile(path), previous + recorded, "a boot next to another file named like the boot file with .tmp added");
+        Require(ReadFile(path) == header, "a boot next to a .tmp file did not start its file again: " + ReadFile(path));
+        Require(ReadFile(temporary) == header.substr(0, 9u), "a boot removed or changed another file named like its boot file with .tmp added");
+        Require(beside.NextBoot(program, {1u, 1500000u, seven, 1900000u, images, hash}).empty(), "the previous boot's module printed a line");
         Require(ReadFile(path) == header + record, "the record after a replaced file did not reach the file: " + ReadFile(path));
     }
     std::error_code error;
     std::filesystem::remove(temporary, error);
-    Require(std::filesystem::create_directories(temporary / "busy", error) && !error, "cannot make a folder in the unfinished file's place");
+    const auto occupied = Tracker::TemporaryPath(path, 0u);
+    WriteFile(occupied, "another start's file");
+    {
+        Tracker second;
+        RequireLine(second.OpenBootFile(path), name + " holds 1 module of 1 program from the previous boot" + recorded, "a boot whose first new file name is taken");
+        Require(ReadFile(occupied) == "another start's file", "a boot changed a new file it did not create");
+    }
+    std::filesystem::remove(occupied, error);
+    WriteFile(path, header + record);
+    for (std::uint32_t attempt = 0; attempt < Tracker::TemporaryAttempts; ++attempt) Require(std::filesystem::create_directories(Tracker::TemporaryPath(path, attempt) / "busy", error) && !error, "cannot make a folder in a new file's place");
     {
         Tracker blocked;
         RequireLine(blocked.OpenBootFile(path), previous + unwritable, "a boot whose new file cannot be created");
         Require(ReadFile(path) == header + record, "a boot whose new file cannot be created changed the previous boot's file");
         compares(blocked, "a module when the new file cannot be created");
     }
-    std::filesystem::remove_all(temporary, error);
+    for (std::uint32_t attempt = 0; attempt < Tracker::TemporaryAttempts; ++attempt) {
+        Require(std::filesystem::exists(Tracker::TemporaryPath(path, attempt) / "busy"), "a boot removed a folder in a new file's place");
+        std::filesystem::remove_all(Tracker::TemporaryPath(path, attempt), error);
+    }
+    WriteFile(path, header + record);
+    for (const auto* suffix : {".lock", ".tmp"}) {
+        const auto reserved = std::filesystem::path(path).concat(suffix);
+        WriteFile(reserved, "");
+        Tracker holder;
+        RequireLine(holder.OpenBootFile(path), previous + recorded, std::string("the boot that records before a trace of its ") + suffix + " file");
+        Tracker named;
+        RequireLine(named.OpenBootFile(reserved), "the boot file " + reserved.string() + " ends in .lock or .tmp, as the files a recording boot keeps next to its boot file do: it is left as it is, nothing is compared and this boot's modules are not recorded", std::string("a trace whose path ends in ") + suffix);
+        Require(ReadFile(reserved).empty() && !std::filesystem::exists(std::filesystem::path(reserved).concat(".lock")), std::string("a trace whose path ends in ") + suffix + " changed that file or took a lock next to it");
+        Require(holder.NextBoot(program, {1u, 1500000u, seven, 1900000u, images, hash}).empty(), "the recording boot printed a line for the previous boot's module");
+        Require(ReadFile(path) == header + record, std::string("the recording boot's record did not reach its file after a trace of its ") + suffix + " file: " + ReadFile(path));
+        std::filesystem::remove(reserved, error);
+    }
     WriteFile(path, "");
     std::filesystem::resize_file(path, std::uintmax_t{1} << 20u, error);
     Require(!error, "cannot grow the boot file");
@@ -594,6 +641,29 @@ void CheckBootFileReplace() {
         RequireLine(tracker.OpenBootFile(path), name + " has a record it cannot read (line 2): nothing to compare this boot with" + recorded, what);
         Require(tracker.NextBoot(program, {1u, 1500000u, one, 1900000u, images, hash}).empty(), std::string(what) + ": a module was compared with a file that has a bad record");
     }
+    const auto wide = [&](std::size_t values) {
+        std::string line = header + "5000a000 1500000 1900000 7a,7b " + std::to_string(values);
+        for (std::size_t index = 0; index < values; ++index) line += " 1=2";
+        return line + " 0\n";
+    };
+    WriteFile(path, wide(Tracker::RecordFields - 6u));
+    {
+        Tracker most;
+        RequireLine(most.OpenBootFile(path), previous + recorded, "a record of as many fields as a record may have");
+    }
+    WriteFile(path, wide(Tracker::RecordFields - 5u));
+    {
+        Tracker over;
+        RequireLine(over.OpenBootFile(path), name + " has a record it cannot read (line 2): nothing to compare this boot with" + recorded, "a record of one field more than a record may have");
+    }
+    std::string separators = header + "5000a000";
+    separators.append((std::size_t{1} << 24u), ' ');
+    WriteFile(path, separators + "\n" + std::string(std::size_t{1} << 22u, '\n'));
+    {
+        Tracker spaces;
+        RequireLine(spaces.OpenBootFile(path), name + " has a record it cannot read (line 2): nothing to compare this boot with" + recorded, "a record of 16 MiB of spaces");
+    }
+    Require(noexcept(std::declval<Tracker&>().OpenBootFile(std::declval<const char*>())), "opening the boot file from the environment's text can throw");
     WriteFile(path, header + record);
     {
         Tracker failing;

@@ -15,6 +15,7 @@
 #include <iterator>
 #include <limits>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -73,8 +74,20 @@ public:
     PipelineVariantTrace& operator=(const PipelineVariantTrace&) = delete;
     ~PipelineVariantTrace() { closeBootFile(); }
 
+    static constexpr std::size_t RecordFields = std::size_t{1} << 17u;
+    static constexpr std::uint32_t TemporaryAttempts = 16;
+
+    enum class Input { Opened, Special, Failed };
+
     [[nodiscard]] static std::FILE* CreateBootFile(const std::filesystem::path& path);
     [[nodiscard]] static bool ReplaceBootFile(const std::filesystem::path& from, const std::filesystem::path& to);
+    [[nodiscard]] static Input OpenBootInput(const std::filesystem::path& path, std::FILE*& file);
+    [[nodiscard]] static std::filesystem::path TemporaryPath(const std::filesystem::path& path, std::uint32_t attempt);
+
+    [[nodiscard]] static bool ReservedName(const std::filesystem::path& path) {
+        const auto name = path.filename().string();
+        return name.ends_with(".lock") || name.ends_with(".tmp");
+    }
 
     [[nodiscard]] std::string Next(std::uint64_t program, const Module& module, std::size_t minimumWords = 0) noexcept {
         try {
@@ -91,6 +104,18 @@ public:
         } catch (const std::exception& error) {
             try {
                 return failed(path, error);
+            } catch (const std::exception&) {
+                return {};
+            }
+        }
+    }
+
+    [[nodiscard]] std::string OpenBootFile(const char* path, std::uint64_t limit = BootFileBytes) noexcept {
+        try {
+            return OpenBootFile(std::filesystem::path(path), limit);
+        } catch (const std::exception& error) {
+            try {
+                return failed({}, error);
             } catch (const std::exception&) {
                 return {};
             }
@@ -184,6 +209,7 @@ private:
         bootLock.Release();
         const auto name = "the boot file " + path.string();
         const std::string untouched = ": it is left as it is, nothing is compared and this boot's modules are not recorded";
+        if (ReservedName(path)) return name + " ends in .lock or .tmp, as the files a recording boot keeps next to its boot file do" + untouched;
         BootLock fileLock;
         const auto lockResult = fileLock.Take(std::filesystem::path(path).concat(".lock"));
         std::error_code error;
@@ -195,20 +221,21 @@ private:
         } else {
             const auto tooBig = name + " holds more than " + std::to_string(limit) + " bytes, more than a boot writes" + untouched;
             if (std::filesystem::is_regular_file(path, error) && std::filesystem::file_size(path, error) > limit && !error) return tooBig;
-            std::ifstream input(path, std::ios::binary);
-            if (!input.is_open()) return name + " cannot be read" + untouched;
+            std::FILE* opened = nullptr;
+            const auto kind = OpenBootInput(path, opened);
+            if (kind == Input::Special) return name + " is not a regular file" + untouched;
+            if (kind != Input::Opened) return name + " cannot be read" + untouched;
+            const std::unique_ptr<std::FILE, int (*)(std::FILE*)> input(opened, &std::fclose);
             const auto header = std::string(BootFileHeader) + '\n';
             std::string content(header.size(), '\0');
-            input.read(content.data(), static_cast<std::streamsize>(content.size()));
-            content.resize(static_cast<std::size_t>(input.gcount()));
+            content.resize(std::fread(content.data(), 1u, content.size(), input.get()));
             if (!content.empty() && content != header) return name + " is not a list of specialization variants" + untouched;
             std::string chunk(std::size_t{1} << 16u, '\0');
-            while (!content.empty() && input.read(chunk.data(), static_cast<std::streamsize>(chunk.size())).gcount() > 0) {
-                content.append(chunk.data(), static_cast<std::size_t>(input.gcount()));
+            for (std::size_t read = 0; !content.empty() && (read = std::fread(chunk.data(), 1u, chunk.size(), input.get())) > 0u;) {
+                content.append(chunk.data(), read);
                 if (content.size() > limit) return tooBig;
             }
-            if (input.bad()) return name + " cannot be read" + untouched;
-            input.close();
+            if (std::ferror(input.get()) != 0) return name + " cannot be read" + untouched;
             bool unfinished = false;
             if (content.empty()) {
                 message = name + " is empty: nothing to compare this boot with";
@@ -228,9 +255,11 @@ private:
         if (lockResult == BootLock::Result::Busy) return message + "; another boot is recording in it, so this boot's modules are not recorded";
         if (lockResult == BootLock::Result::Failed) return message + "; it cannot be written, so this boot's modules are not recorded";
         const auto unwritten = message + "; it cannot be written, so this boot's modules are not recorded";
-        const auto temporary = std::filesystem::path(path).concat(".tmp");
-        std::filesystem::remove(temporary, error);
-        bootFile = CreateBootFile(temporary);
+        std::filesystem::path temporary;
+        for (std::uint32_t attempt = 0; attempt < TemporaryAttempts && bootFile == nullptr; ++attempt) {
+            temporary = TemporaryPath(path, attempt);
+            bootFile = CreateBootFile(temporary);
+        }
         if (bootFile == nullptr) return unwritten;
         const auto header = std::string(BootFileHeader) + '\n';
         const bool interrupted = std::exchange(interruptHeaderForTest, false);
@@ -450,12 +479,13 @@ private:
         return count;
     }
 
-    [[nodiscard]] static std::vector<std::string_view> fields(std::string_view line, char separator) {
-        std::vector<std::string_view> parts;
+    [[nodiscard]] static bool fields(std::string_view line, char separator, std::size_t most, std::vector<std::string_view>& parts) {
+        parts.clear();
         for (std::size_t start = 0;;) {
+            if (parts.size() == most) return false;
             const auto end = line.find(separator, start);
             parts.push_back(line.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start));
-            if (end == std::string_view::npos) return parts;
+            if (end == std::string_view::npos) return true;
             start = end + 1u;
         }
     }
@@ -467,23 +497,23 @@ private:
     }
 
     [[nodiscard]] static bool parseRecord(std::string_view line, std::uint64_t& program, BootModule& module) {
-        const auto tokens = fields(line, ' ');
+        std::vector<std::string_view> tokens;
         std::size_t count = 0;
-        if (tokens.size() < 6u || !number(tokens[0], program, 16) || !number(tokens[1], module.words, 10) || !number(tokens[2], module.unfoldedWords, 10) || !number(tokens[4], count, 10) || count > tokens.size() - 6u) return false;
-        const auto hash = fields(tokens[3], ',');
-        if (hash.size() != 2u || !number(hash[0], module.hash.low, 16) || !number(hash[1], module.hash.high, 16)) return false;
+        if (!fields(line, ' ', RecordFields, tokens) || tokens.size() < 6u || !number(tokens[0], program, 16) || !number(tokens[1], module.words, 10) || !number(tokens[2], module.unfoldedWords, 10) || !number(tokens[4], count, 10) || count > tokens.size() - 6u) return false;
+        std::vector<std::string_view> hash;
+        if (!fields(tokens[3], ',', 2u, hash) || hash.size() != 2u || !number(hash[0], module.hash.low, 16) || !number(hash[1], module.hash.high, 16)) return false;
+        std::vector<std::string_view> pair;
         for (std::size_t index = 0; index < count; ++index) {
-            const auto pair = fields(tokens[5u + index], '=');
             Constant constant{};
-            if (pair.size() != 2u || !number(pair[0], constant.id, 16) || !number(pair[1], constant.value, 16)) return false;
+            if (!fields(tokens[5u + index], '=', 2u, pair) || pair.size() != 2u || !number(pair[0], constant.id, 16) || !number(pair[1], constant.value, 16)) return false;
             module.constants.push_back(constant);
         }
         std::size_t images = 0;
         if (!number(tokens[5u + count], images, 10) || images != tokens.size() - 6u - count) return false;
+        std::vector<std::string_view> parts;
         for (std::size_t index = 0; index < images; ++index) {
-            const auto parts = fields(tokens[6u + count + index], ',');
             Image image;
-            if (parts.size() != 6u || !number(parts[0], image.image, 10) || !number(parts[1], image.modes, 10) || !number(parts[2], image.sites, 10) || !number(parts[3], image.bodies, 10) || !number(parts[4], image.switchWords, 10)) return false;
+            if (!fields(tokens[6u + count + index], ',', 6u, parts) || parts.size() != 6u || !number(parts[0], image.image, 10) || !number(parts[1], image.modes, 10) || !number(parts[2], image.sites, 10) || !number(parts[3], image.bodies, 10) || !number(parts[4], image.switchWords, 10)) return false;
             image.modeName = std::string(parts[5]);
             std::ranges::replace(image.modeName, '+', ' ');
             module.images.push_back(std::move(image));
@@ -493,19 +523,20 @@ private:
     }
 
     [[nodiscard]] std::size_t loadBootFile(std::string_view content, bool& unfinished) {
-        const auto lines = fields(content, '\n');
-        if (lines.size() < 2u || lines.front() != BootFileHeader) return 1u;
-        for (std::size_t index = 1; index < lines.size(); ++index) {
-            if (index + 1u == lines.size()) {
-                unfinished = !lines[index].empty();
-                break;
+        auto end = content.find('\n');
+        if (end == std::string_view::npos || content.substr(0, end) != BootFileHeader) return 1u;
+        for (std::size_t start = end + 1u, number = 2;; ++number) {
+            end = content.find('\n', start);
+            if (end == std::string_view::npos) {
+                unfinished = start < content.size();
+                return 0u;
             }
             std::uint64_t program = 0;
             BootModule module;
-            if (!parseRecord(lines[index], program, module)) return index + 1u;
+            if (!parseRecord(content.substr(start, end - start), program, module)) return number;
             bootModules[program].push_back(std::move(module));
+            start = end + 1u;
         }
-        return 0u;
     }
 
     [[nodiscard]] static std::string bootRecord(std::uint64_t program, const Module& module, std::span<const Constant> sorted) {
