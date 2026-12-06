@@ -106,10 +106,23 @@ GuestImage GuestImageReader::Read(const std::filesystem::path& path, std::vector
     if (tags.contains(30) && (tags.at(30) & ~(2ull | 8ull | 16ull)) != 0) fail("Unsupported guest dynamic flags");
     image.Symbolic = tags.contains(16) || (tags.contains(30) && (tags.at(30) & 2ull) != 0);
     const auto mapped = [&](std::uint64_t address, std::uint64_t size, std::uint32_t flags) {
-        for (const auto& header : image.Headers) {
-            if (header.Type == 1 && (header.Flags & flags) == flags && address >= header.MappedAddress && address - header.MappedAddress <= header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress)) return;
+        if (size == 0) {
+            for (const auto& header : image.Headers)
+                if (header.Type == 1 && (header.Flags & flags) == flags && address >= header.MappedAddress && address - header.MappedAddress <= header.MemorySize) return;
+            fail("Unmapped or inaccessible guest address " + std::to_string(address));
         }
-        fail("Unmapped or inaccessible guest address " + std::to_string(address));
+        if (address > std::numeric_limits<std::uint64_t>::max() - size)
+            fail("Unmapped or inaccessible guest address " + std::to_string(address));
+        for (std::uint64_t covered = address; covered < address + size;) {
+            const Domain::ProgramHeader* segment = nullptr;
+            for (const auto& header : image.Headers)
+                if (header.Type == 1 && (header.Flags & flags) == flags && covered >= header.MappedAddress && covered - header.MappedAddress < header.MemorySize) {
+                    segment = &header;
+                    break;
+                }
+            if (!segment) fail("Unmapped or inaccessible guest address " + std::to_string(address));
+            covered = segment->MappedAddress + segment->MemorySize;
+        }
     };
     const auto relativeAddress = [&](std::uint64_t address) {
         if (address < loads.begin()->first || address > loads.rbegin()->second)

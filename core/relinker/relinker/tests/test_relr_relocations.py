@@ -196,6 +196,19 @@ def main():
             empty = main_image(())
             empty[0x200:0x206] = b"\xb8\x2a\x00\x00\x00\xc3"
             convert("empty", empty, expected=set())
+        else:
+            def split_guest_image(words, boundary=0x2324):
+                image = bytearray(guest_image(words))
+                struct.pack_into("<H", image, 56, 4)
+                struct.pack_into("<IIQQQQQQ", image, 64 + 3 * 56, 1, 6, boundary, boundary, boundary,
+                                 len(image) - boundary, len(image) - boundary, 0x1000)
+                struct.pack_into("<QQ", image, 120 + 32, boundary - 0x2000, boundary - 0x2000)
+                return image
+
+            straddle = split_guest_image((0x2320, 5))
+            convert("cross-segment-target", straddle, expected={(0x2320, 8, 0x1020), (0x2330, 8, 0x1040)})
+            crossed = split_guest_image((0x2320, 5), boundary=0x2384)
+            convert("cross-segment-table", crossed, expected={(0x2320, 8, 0x1020), (0x2330, 8, 0x1040)})
 
         convert("bitmap-first", build((3,)), "RELR bitmap precedes address entry")
         convert("overlap", build((anchor, anchor)), "Overlapping RELR targets")
