@@ -869,7 +869,9 @@ void TestUninitializedAndInvalidCalls() {
     RequireThrows([&] { SSL_write_nid_postfix(nullptr, buffer, 1); });
     RequireThrows([&] { SSL_shutdown_nid_postfix(nullptr); });
     RequireThrows([&] { SSL_pending_nid_postfix(nullptr); });
+    RequireThrows([&] { SSL_pending_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10)); });
     RequireThrows([&] { SSL_get_error_nid_postfix(nullptr, 0); });
+    RequireThrows([&] { SSL_get_error_nid_postfix(reinterpret_cast<const LibreSslSsl*>(0x10), 0); });
     Require(SSL_get_error_nid_postfix(nullptr, 1) == SslErrorNone);
     RequireThrows([&] { SSL_ctrl_nid_postfix(nullptr, CtrlSetTlsExtHostName, 0, nullptr); });
 

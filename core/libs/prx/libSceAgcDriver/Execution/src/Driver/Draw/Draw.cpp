@@ -1470,6 +1470,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 for (auto& stage : stages) if (stage.program == &result) stage.registeredImageViews = stageCaptures[programIndex].registeredViews.get();
                 if (!rejected.empty()) return DrawVerdict::Rejected;
                 require(result.pushConstants.size() == pushBytes, "patched program changed its push constant layout");
+                if (programs[programIndex].binary.stage == Stage::TessellationEvaluation) geometryItemDwords = result.geometryItemDwords;
                 ++stagesRecompiled;
             }
             fold(*programResults[0], direct);

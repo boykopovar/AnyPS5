@@ -5,6 +5,7 @@
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
 #include <array>
@@ -2503,6 +2504,159 @@ void GuestContextPointers() {
     EVP_PKEY_CTX_free_nid_postfix(derivation);
     EVP_PKEY_free_nid_disambig1_nid_postfix(peer);
     EVP_PKEY_free_nid_disambig1_nid_postfix(own);
+
+    auto* unmappedMethod = reinterpret_cast<const LibreSsl3::DigestMethod*>(std::uintptr_t {0x10});
+    auto* unmappedPctxOut = reinterpret_cast<LibreSsl3PkeyContext**>(std::uintptr_t {0x10});
+    auto* unmappedBytes = reinterpret_cast<unsigned char*>(std::uintptr_t {0x10});
+    auto* unmappedLength = reinterpret_cast<std::size_t*>(std::uintptr_t {0x10});
+
+    errno = 71;
+    Require(Throws([&] {
+        RSA_pkey_ctx_ctrl_nid_postfix(unmappedContext, -1, LibreSsl3PkeyControlRsaPadding,
+            LibreSsl3RsaPaddingPkcs1, nullptr);
+    }));
+    Require(Throws([&] {
+        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(unmappedDigest, nullptr, nullptr, nullptr, nullptr);
+    }));
+    Require(Throws([&] {
+        EVP_DigestSignInit_nid_postfix(unmappedDigest, nullptr, nullptr, nullptr, nullptr);
+    }));
+    Require(Throws([&] {
+        EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(unmappedDigest, OracleRsaPkcs1Sha256Sig,
+            sizeof(OracleRsaPkcs1Sha256Sig));
+    }));
+    Require(errno == 71);
+
+    LibreSsl3EvpPkey keyWithBadMethod {};
+    keyWithBadMethod.type = LibreSsl3PkeyRsa;
+    keyWithBadMethod.method = reinterpret_cast<const void*>(std::uintptr_t {0x10});
+    Require(Throws([&] { EVP_PKEY_CTX_new_nid_postfix(&keyWithBadMethod, nullptr); }));
+    Require(errno == 71);
+
+    auto* rsaKey = NewNativeKey(LibreSsl3PkeyRsa);
+    const auto* sha256 = AsDigestMethod(EVP_sha256_nid_postfix());
+    ReadOnlyValue<LibreSsl3::DigestContext> readOnlyDigest(LibreSsl3::DigestContext {});
+    ReadOnlyValue<LibreSsl3PkeyContext*> readOnlyPctx(reinterpret_cast<LibreSsl3PkeyContext*>(std::uintptr_t {0x1234}));
+
+    Require(Throws([&] {
+        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(readOnlyDigest.Get(), nullptr, sha256, nullptr, rsaKey);
+    }));
+    Require(Throws([&] {
+        EVP_DigestSignInit_nid_postfix(readOnlyDigest.Get(), nullptr, sha256, nullptr, rsaKey);
+    }));
+
+    auto* verifyMd = EVP_MD_CTX_new_nid_postfix();
+    Require(verifyMd != nullptr);
+    Require(Throws([&] {
+        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(verifyMd, unmappedPctxOut, sha256, nullptr, rsaKey);
+    }));
+    Require(verifyMd->keyContext == nullptr);
+    Require(Throws([&] {
+        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(verifyMd, readOnlyPctx.Get(), sha256, nullptr, rsaKey);
+    }));
+    Require(verifyMd->keyContext == nullptr &&
+        *readOnlyPctx.Get() == reinterpret_cast<LibreSsl3PkeyContext*>(std::uintptr_t {0x1234}));
+    Require(Throws([&] {
+        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(verifyMd, nullptr, unmappedMethod, nullptr, rsaKey);
+    }));
+    Require(verifyMd->keyContext == nullptr);
+    Require(Throws([&] {
+        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(verifyMd, nullptr, sha256, nullptr, unmappedKey);
+    }));
+    Require(verifyMd->keyContext == nullptr);
+    Require(Throws([&] {
+        EVP_DigestSignInit_nid_postfix(verifyMd, readOnlyPctx.Get(), sha256, nullptr, rsaKey);
+    }));
+    Require(verifyMd->keyContext == nullptr);
+
+    LibreSsl3PkeyContext* verifiedPctx = nullptr;
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(verifyMd, &verifiedPctx, sha256, nullptr, rsaKey) == 1);
+    Require(verifyMd->update(verifyMd, MessageBytes(), MessageLength) == 1);
+    auto* savedKeyCtx = verifyMd->keyContext;
+    verifyMd->keyContext = unmappedContext;
+    Require(Throws([&] {
+        EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(verifyMd, OracleRsaPkcs1Sha256Sig,
+            sizeof(OracleRsaPkcs1Sha256Sig));
+    }));
+    verifyMd->keyContext = savedKeyCtx;
+    const auto* savedDigest = verifyMd->digest;
+    verifyMd->digest = unmappedMethod;
+    Require(Throws([&] {
+        EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(verifyMd, OracleRsaPkcs1Sha256Sig,
+            sizeof(OracleRsaPkcs1Sha256Sig));
+    }));
+    Require(Throws([&] {
+        EVP_DigestSignFinal_nid_postfix(verifyMd, nullptr, &length);
+    }));
+    verifyMd->digest = savedDigest;
+    auto* savedData = verifyMd->data;
+    verifyMd->data = unmappedBytes;
+    Require(Throws([&] {
+        EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(verifyMd, OracleRsaPkcs1Sha256Sig,
+            sizeof(OracleRsaPkcs1Sha256Sig));
+    }));
+    verifyMd->data = savedData;
+    Require(Throws([&] {
+        EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(verifyMd, unmappedBytes, sizeof(OracleRsaPkcs1Sha256Sig));
+    }));
+    Require(EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(verifyMd, unmappedBytes,
+        sizeof(OracleRsaPkcs1Sha256Sig) - 1) == 0);
+    ExpectRsaQueue();
+    Require(EVP_DigestVerifyFinal_nid_disambig1_nid_postfix(verifyMd, unmappedBytes,
+        (std::size_t {1} << 32) + sizeof(OracleRsaPkcs1Sha256Sig)) == 0);
+    ExpectRsaQueue();
+    Require(Throws([&] {
+        EVP_PKEY_verify_nid_postfix(verifiedPctx, OracleRsaPkcs1Sha256Sig, sizeof(OracleRsaPkcs1Sha256Sig),
+            unmappedBytes, 96);
+    }));
+    Require(Throws([&] {
+        EVP_PKEY_verify_nid_postfix(verifiedPctx, OracleRsaPkcs1Sha256Sig, sizeof(OracleRsaPkcs1Sha256Sig),
+            unmappedBytes, (std::size_t {1} << 32) + 32);
+    }));
+    Require(EVP_PKEY_CTX_ctrl_nid_postfix(verifiedPctx, LibreSsl3PkeyRsa, -1, LibreSsl3PkeyControlRsaPadding,
+        LibreSsl3RsaPaddingPss, nullptr) == 1);
+    Require(Throws([&] {
+        EVP_PKEY_verify_nid_postfix(verifiedPctx, unmappedBytes, sizeof(OracleRsaPkcs1Sha256Sig) - 1,
+            DigestSha256, sizeof(DigestSha256));
+    }));
+    Require(errno == 71);
+    EVP_MD_CTX_free_nid_postfix(verifyMd);
+    ReleaseKey(rsaKey);
+
+    auto* ecOwn = NewEcPkey(NewEcKey("C88F01F510D9AC3F70A292DAA2316DE544E9AAB8AFE84049C62A9C57862D1433", P256));
+    auto* ecPeer = NewEcPkey(NewEcKey("C6EF9C5D78AE012A011164ACB397CE2088685D8F06BF9BE0B283AB46476BEE53", P256));
+    auto* ecDeriveCtx = EVP_PKEY_CTX_new_nid_postfix(ecOwn, nullptr);
+    Require(ecDeriveCtx != nullptr);
+    Require(EVP_PKEY_derive_init_nid_postfix(ecDeriveCtx) == 1);
+    LibreSsl3EvpPkey badEcPeer = *ecPeer;
+    badEcPeer.key = unmappedBytes;
+    Require(Throws([&] { EVP_PKEY_derive_set_peer_nid_postfix(ecDeriveCtx, &badEcPeer); }));
+    Require(EVP_PKEY_derive_set_peer_nid_postfix(ecDeriveCtx, ecPeer) == 1);
+    ReadOnlyLength readOnlyDeriveLen(32);
+    ReadOnlyValue<std::array<unsigned char, 32>> readOnlySecret(std::array<unsigned char, 32> {});
+    Require(Throws([&] { EVP_PKEY_derive_nid_postfix(ecDeriveCtx, nullptr, unmappedLength); }));
+    Require(Throws([&] { EVP_PKEY_derive_nid_postfix(ecDeriveCtx, nullptr, readOnlyDeriveLen.Get()); }));
+    Require(Throws([&] { EVP_PKEY_derive_nid_postfix(ecDeriveCtx, unmappedBytes, &length); }));
+    Require(Throws([&] {
+        EVP_PKEY_derive_nid_postfix(ecDeriveCtx, readOnlySecret.Get()->data(), &length);
+    }));
+    Require(Throws([&] {
+        EVP_PKEY_derive_nid_postfix(ecDeriveCtx, buffer.data(), readOnlyDeriveLen.Get());
+    }));
+    Require(Throws([&] {
+        EVP_PKEY_CTX_ctrl_nid_postfix(ecDeriveCtx, LibreSsl3PkeyEc, -1, LibreSsl3PkeyControlMessageDigest, 0,
+            const_cast<LibreSsl3::DigestMethod*>(unmappedMethod));
+    }));
+    ReadOnlyValue<const LibreSsl3::DigestMethod*> readOnlyDigestOut(nullptr);
+    Require(Throws([&] {
+        EVP_PKEY_CTX_ctrl_nid_postfix(ecDeriveCtx, LibreSsl3PkeyEc, -1, LibreSsl3PkeyControlGetMessageDigest, 0,
+            readOnlyDigestOut.Get());
+    }));
+    Require(errno == 71);
+    Require(ERR_get_error_nid_postfix() == 0);
+    EVP_PKEY_CTX_free_nid_postfix(ecDeriveCtx);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(ecPeer);
+    EVP_PKEY_free_nid_disambig1_nid_postfix(ecOwn);
 }
 
 int main() {
