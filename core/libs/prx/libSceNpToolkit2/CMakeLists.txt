@@ -1,0 +1,17 @@
+add_library(libSceNpToolkit2 SHARED EXCLUDE_FROM_ALL Export.cpp)
+target_include_directories(libSceNpToolkit2 PRIVATE ${LIBS_INCLUDE_DIR})
+target_link_libraries(libSceNpToolkit2 PRIVATE libc libkernel)
+configure_windows_unwind(libSceNpToolkit2)
+
+if(BUILD_TESTING)
+    add_test_executable(guest_np_toolkit2_tests ${LIBS_INCLUDE_DIR}/tests/GuestNpToolkit2.cpp)
+    target_include_directories(guest_np_toolkit2_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_np_toolkit2_tests PRIVATE libSceNpToolkit2 libkernel libc)
+    configure_windows_unwind(guest_np_toolkit2_tests)
+    add_test(NAME guest_np_toolkit2 COMMAND guest_np_toolkit2_tests)
+    set_tests_properties(guest_np_toolkit2 PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_np_toolkit2 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceNpToolkit2>")
+    endif()
+endif()
