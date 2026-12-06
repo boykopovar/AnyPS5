@@ -300,6 +300,26 @@ void isolatedFunctionCycle() {
     require(AnalyzeStrictReachability(input).ImportSlots.contains(0x2000), "Rooted function cycle lost its import");
 }
 
+void unalignedDataPointerRoots() {
+    auto input = fixture();
+    emit(input, 0, {0xC3});
+    importThunk(input, 32, 0x2000);
+    input.ImportSlots = {0x2000, 0x2008, 0x2018};
+    Relinker::UnusedNidFilter::StrictDataRegion data{0x3000, std::vector<std::uint8_t>(48, 0xFF)};
+    write<std::uint64_t>(data.Bytes, 1, 0x1020);
+    write<std::uint64_t>(data.Bytes, 11, 0x2000);
+    write<std::uint64_t>(data.Bytes, 21, 0x2010);
+    write<std::uint64_t>(data.Bytes, 31, 0x2018);
+    input.Data.push_back(data);
+    const auto result = AnalyzeStrictReachability(input);
+    require(result.ImportSlots == std::set<std::uint64_t>{0x2000, 0x2018}, "Unaligned data pointers lost imports or retained a non-import");
+    require(result.AddressTakenRoots == 3, "Unaligned data pointers were not recognized as roots");
+    input.ImportSlots.clear();
+    const auto noImports = AnalyzeStrictReachability(input);
+    require(noImports.ImportSlots.empty(), "Empty import set retained an import");
+    require(noImports.AddressTakenRoots == 1, "Empty import set lost a code pointer");
+}
+
 void relativeTableAndWholeFunction() {
     auto input = fixture();
     ripOperand(input, 0, {0x48, 0x8D, 0x05}, 0x3000);
@@ -1740,6 +1760,7 @@ int main() {
         mergedJumpTable();
         conservativeIndirectTargets();
         isolatedFunctionCycle();
+        unalignedDataPointerRoots();
         relativeTableAndWholeFunction();
         indexedTableImports();
         exceptionLeb128Bounds();

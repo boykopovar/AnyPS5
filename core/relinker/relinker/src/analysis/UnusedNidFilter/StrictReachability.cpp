@@ -162,7 +162,8 @@ private:
     }
 
     void addAddressTaken(VirtualAddress target) {
-        if (isCode(target) || input.ImportSlots.contains(target)) addressTaken.push_back(target);
+        if (isCode(target) || (!input.ImportSlots.empty() && target >= *input.ImportSlots.begin()
+            && target <= *input.ImportSlots.rbegin() && input.ImportSlots.contains(target))) addressTaken.push_back(target);
     }
 
     void buildEdges() {
