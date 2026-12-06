@@ -509,10 +509,6 @@ int APS5_VABI _ZN7bmalloc9Allocator16allocateSlowCaseEmNS_13FailureActionE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI JSWeakObjectMapCreate() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC27threadSpecificAssemblerDataEv() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -1149,19 +1145,11 @@ int APS5_VABI _ZN3JSC6JSCell11analyzeHeapEPS0_RNS_12HeapAnalyzerE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI _ZN3JSC6JSCell11getCallDataEPS0_() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI _ZN3JSC6JSCell12dumpToStreamEPKS0_RN3WTF11PrintStreamE() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 int APS5_VABI _ZN3JSC6JSCell13estimatedSizeEPS0_RNS_2VME() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI _ZN3JSC6JSCell16getConstructDataEPS0_() {
     NotImplemented_nid_no_patch(__func__);
 }
 
