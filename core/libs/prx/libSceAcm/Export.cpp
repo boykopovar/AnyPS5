@@ -95,6 +95,19 @@ bool hasBatchRoom(const AcmBatchInfo& batch, std::size_t bytes) {
     return batch.offset <= batch.buffer_size && batch.buffer_size - batch.offset >= bytes;
 }
 
+bool ReadableBatch(const AcmBatchInfo& info) {
+    return info.offset <= info.buffer_size && GuestReadable_nid_no_patch(info.buffer, info.offset);
+}
+
+int PublishBatchId(std::uint64_t& completed, AcmBatchId* result) {
+    auto next = completed + 1;
+    if (static_cast<AcmBatchId>(next) == 0) ++next;
+    const auto id = static_cast<AcmBatchId>(next);
+    if (!storeGuest(result, id)) return SCE_ACM_ERROR_BAD_POINTER;
+    completed = next;
+    return 0;
+}
+
 std::uint64_t TransformHeader(bool inverse, std::uint32_t pairing, bool real, std::uint32_t inputFormat, std::uint32_t outputFormat, std::uint32_t sizeIndex, std::uint64_t count) {
     return (inverse ? 0 : std::uint64_t{1} << 16) | (static_cast<std::uint64_t>(pairing) << 20) | (real ? std::uint64_t{1} << (inverse ? 23 : 24) : 0) | (std::uint64_t{1} << (inputFormat == 1 ? 25 : 27)) | (std::uint64_t{1} << (outputFormat == 1 ? 26 : 28)) | (std::uint64_t{1} << (17 + sizeIndex)) | (std::min<std::uint64_t>(count, 64000) << 29);
 }
@@ -249,9 +262,8 @@ BatchResult ParseTransformJob(CommandReader& reader, std::uint64_t header, Parse
 
 BatchResult ParseCommands(const AcmBatchInfo& info, ParsedBatch& batch) {
     constexpr std::size_t MaxCommandBytes = 64u << 20;
-    if (info.offset > info.buffer_size) return BatchResult::BadPointer;
+    if (!ReadableBatch(info)) return BatchResult::BadPointer;
     if (info.offset % sizeof(std::uint64_t) != 0 || info.offset > MaxCommandBytes) return BatchResult::Unsupported;
-    if (!GuestReadable_nid_no_patch(info.buffer, info.offset)) return BatchResult::BadPointer;
     CommandReader reader{static_cast<std::uintptr_t>(Address(info.buffer)), info.offset};
     while (reader.More()) {
         std::uint64_t word = 0;
@@ -433,12 +445,7 @@ int SubmitBatch(const char* function, const AcmBatchInfo& info, std::uint64_t& c
     for (const auto& job : batch.transforms) {
         if (ExecuteTransformJob(job) != BatchResult::Done) return SCE_ACM_ERROR_BAD_POINTER;
     }
-    auto next = completed + 1;
-    if (static_cast<AcmBatchId>(next) == 0) ++next;
-    const auto id = static_cast<AcmBatchId>(next);
-    if (!storeGuest(result, id)) return SCE_ACM_ERROR_BAD_POINTER;
-    completed = next;
-    return 0;
+    return PublishBatchId(completed, result);
 }
 
 template <std::size_t N>
@@ -892,11 +899,20 @@ int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const
     if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard lock(state->mutex);
     if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
-    if (mode != 0) NotImplemented_nid_no_patch(__func__);
-    const AcmBatchInfo* address = nullptr;
-    AcmBatchInfo descriptor{};
-    if (!loadGuest(address, batch_info) || !address || !loadGuest(descriptor, address)) return SCE_ACM_ERROR_BAD_POINTER;
-    return SubmitBatch(__func__, descriptor, state->completed, batch);
+    if (mode == 0) {
+        const AcmBatchInfo* address = nullptr;
+        AcmBatchInfo descriptor{};
+        if (!loadGuest(address, batch_info) || (address && !loadGuest(descriptor, address))) return SCE_ACM_ERROR_BAD_POINTER;
+        return SubmitBatch(__func__, descriptor, state->completed, batch);
+    }
+    const auto arrayBytes = static_cast<std::size_t>(mode) * sizeof(*batch_info);
+    if (!GuestReadable_nid_no_patch(batch_info, arrayBytes)) return SCE_ACM_ERROR_BAD_POINTER;
+    for (std::uint32_t index = 0; index < mode; ++index) {
+        const AcmBatchInfo* address = nullptr;
+        AcmBatchInfo descriptor{};
+        if (!loadGuest(address, batch_info + index) || !loadGuest(descriptor, address) || !ReadableBatch(descriptor)) return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    return PublishBatchId(state->completed, batch);
 }
 
 int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {
