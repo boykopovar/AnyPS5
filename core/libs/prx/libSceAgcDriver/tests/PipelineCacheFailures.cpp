@@ -571,6 +571,11 @@ int main(int argc, char** argv) {
         Grow(cache->Handle(), std::size_t{3} << 20u);
         cache->SaveNow();
         Check(PipelineCache::MappedSaves() == mappedBefore + 1 && !std::filesystem::exists(orphan), "the next mapped save did not retry the sweep");
+        std::ofstream(orphan, std::ios::binary) << 'y';
+        Check(std::filesystem::exists(orphan), "could not create an orphan after the first sweep");
+        Grow(cache->Handle(), std::size_t{4} << 20u);
+        cache->SaveNow();
+        Check(PipelineCache::MappedSaves() == mappedBefore + 2 && !std::filesystem::exists(orphan), "a later mapped save did not sweep the new orphan");
         return 0;
     }
     if (mode == "mapped-default") {
