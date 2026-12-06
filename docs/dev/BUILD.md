@@ -644,7 +644,9 @@ The report lists observed per-case outcomes, added and missing names, diagnostic
   test scripts omitted from CTest or workflows and test classes omitted from explicitly selected suites.
 - `tools/check_skips.py <junit> [--job linux|windows] [--require-tests]` fails when a test is skipped for a reason the job's device is not expected to hit.
   Use `--list` to inspect reported skip reasons without applying the job's policy. Use `--json` for policy decisions
-  and the list of unexpected skips in machine-readable form.
+  and the list of unexpected skips in machine-readable form. Add `--require-tests` for CI jobs expected to run
+  tests so an empty JUnit report fails. Invalid input exits with 2. In the policy modes, an unexpected skip
+  exits with 1.
 - `tools/compare_configure_checks.py <baseline> <candidate>` compares the recognized configure checks in two CMake caches without writing anything. It prints a JSON object with `added`, `removed` and `changed` lists. Exit status 0 means the recognized checks match, 1 means they differ, and 2 means the command could not read or compare the inputs.
   Each record includes the check value and its CMake help text. A help-text-only difference also appears in `changed`,
   with both the `before` and `after` records.
