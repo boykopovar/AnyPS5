@@ -1,3 +1,4 @@
+#include "SpirvBackend/SpirvImageEmitter.hpp"
 #include "SpirvBackend/SpirvFlowEmitter.hpp"
 #include "PipelineSpecialization.hpp"
 #include "SpirvBackend/SpirvBda.hpp"
@@ -1248,6 +1249,14 @@ void EmitUniformSelectRegion(SpirvValueEmitContext& ctx, const UniformSelectRegi
     }
 }
 
+struct NestedRegion {
+    explicit NestedRegion(SpirvEmitterState& state) : state(state) { ++state.nestedRegionDepth; }
+    ~NestedRegion() { --state.nestedRegionDepth; }
+    NestedRegion(const NestedRegion&) = delete;
+    NestedRegion& operator=(const NestedRegion&) = delete;
+    SpirvEmitterState& state;
+};
+
 void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState, const IrBlock* block) {
     auto& state = ctx.state;
     state.currentBlock = block;
@@ -1283,10 +1292,18 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
     bool ldsRead = false;
     for (const IrValue* inst : block->Instructions()) {
         if (selected.deferred.contains(inst)) continue;
-        if (!selected.outputs.empty() && inst == selected.outputs.front()) EmitUniformSelectRegion(ctx, selected);
+        if (!selected.outputs.empty() && inst == selected.outputs.front()) {
+            const NestedRegion nested(state);
+            EmitUniformSelectRegion(ctx, selected);
+        }
         if (std::ranges::find(selected.outputs, inst) != selected.outputs.end()) continue;
         if (const auto found = regions.find(inst); found != regions.end()) {
-            if (!EmitNanRegion(ctx, found->second)) for (const auto* value : found->second) EmitDirectInstruction(ctx, *value);
+            bool emitted = false;
+            {
+                const NestedRegion nested(state);
+                emitted = EmitNanRegion(ctx, found->second);
+            }
+            if (!emitted) for (const auto* value : found->second) EmitDirectInstruction(ctx, *value);
         }
         if (grouped.contains(inst)) { emittedNonPhi = true; continue; }
         if (inst->Opcode() == IrOpcode::Phi) {
@@ -1336,6 +1353,7 @@ void EmitStructuredBlock(SpirvValueEmitContext& ctx, StructuredFunctionState& fu
         state.laneHalf = 0;
         state.laneValueShared = false;
     }
+    EmitBindlessEntryProbes(ctx);
 }
 
 void PatchStructuredPhis(SpirvValueEmitContext& ctx, StructuredFunctionState& functionState) {
