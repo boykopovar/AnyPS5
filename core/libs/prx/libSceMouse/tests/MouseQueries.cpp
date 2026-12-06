@@ -21,6 +21,7 @@ constexpr int InvalidArg = static_cast<int>(0x80df0001u);
 constexpr int InvalidHandle = static_cast<int>(0x80df0003u);
 constexpr int NotInitialized = static_cast<int>(0x80df0005u);
 constexpr int NoHandle = static_cast<int>(0x80df0008u);
+constexpr int InvalidVirtualDeviceOption = static_cast<int>(0x803b0001u);
 
 using GetHandleFn = int (APS5_VABI*)(int, std::int32_t, std::int32_t);
 using DeviceInfoFn = int (APS5_VABI*)(std::int32_t, void*);
@@ -112,6 +113,10 @@ int main() {
     auto* crossing = protectedPosition.End(1);
     auto* last = protectedPosition.End(sizeof(std::uint16_t));
     Require(scale(inaccessible, 1920) == NotInitialized, "ScalePosition accessed memory before initialization");
+    Require(sceMouseDisconnectAll() == NotInitialized, "DisconnectAll answered before sceMouseInit");
+    Require(sceMouseVirtualDeviceAddDevice(inaccessible, buffer.data()) == NotInitialized, "VirtualDeviceAddDevice read before sceMouseInit");
+    Require(sceMouseVirtualDeviceDeleteDevice(-1) == NotInitialized, "VirtualDeviceDeleteDevice answered before sceMouseInit");
+    Require(sceMouseVirtualDeviceGetCursor(-1, nullptr) == NotInitialized, "VirtualDeviceGetCursor checked its output before sceMouseInit");
 
     Require(getHandle(1, 0, 0) == NotInitialized, "GetHandle answered before sceMouseInit");
     Require(getDeviceInfo(0, buffer.data()) == NotInitialized, "GetDeviceInfo answered before sceMouseInit");
@@ -121,6 +126,15 @@ int main() {
     Require(scale(&position, 1920) == NotInitialized && position == 100, "ExtensionScalePosition scaled before sceMouseInit");
 
     Require(sceMouseInit() == Ok, "sceMouseInit failed");
+    Require(sceMouseVirtualDeviceAddDevice(nullptr, buffer.data()) == InvalidArg, "VirtualDeviceAddDevice took a null parameter");
+    Require(sceMouseVirtualDeviceAddDevice(inaccessible, nullptr) == InvalidArg, "VirtualDeviceAddDevice read despite a null output");
+    errno = EDOM;
+    Require(sceMouseVirtualDeviceAddDevice(protectedPosition.End(4), buffer.data()) == InvalidArg, "VirtualDeviceAddDevice read an inaccessible option byte");
+    Require(errno == EDOM, "VirtualDeviceAddDevice changed errno for unreadable input");
+    std::array<std::uint8_t, 5> virtualDeviceParam{0, 0, 0, 0, 1};
+    Require(sceMouseVirtualDeviceAddDevice(virtualDeviceParam.data(), buffer.data()) == InvalidVirtualDeviceOption, "VirtualDeviceAddDevice accepted a nonzero option");
+    Require(buffer == decltype(buffer){}, "VirtualDeviceAddDevice wrote an output after rejecting a parameter");
+    Require(sceMouseVirtualDeviceGetCursor(0, nullptr) == InvalidArg, "VirtualDeviceGetCursor took a null output");
     Require(getHandle(1, 0, 0) == NoHandle, "GetHandle found a handle before sceMouseOpen");
     const int handle = sceMouseOpen(1, 0, 0, nullptr);
     Require(handle > 0, "sceMouseOpen failed");
