@@ -79,16 +79,22 @@ bool hasBatchRoom(const AcmBatchInfo& batch, std::size_t bytes) {
     return batch.offset <= batch.buffer_size && batch.buffer_size - batch.offset >= bytes;
 }
 
-int SubmitBatch(const AcmBatchInfo& info, std::uint64_t& completed, AcmBatchId* result) {
-    if (info.offset > info.buffer_size || !GuestReadable_nid_no_patch(info.buffer, info.offset)) {
-        return SCE_ACM_ERROR_BAD_POINTER;
-    }
+bool ReadableBatch(const AcmBatchInfo& info) {
+    return info.offset <= info.buffer_size && GuestReadable_nid_no_patch(info.buffer, info.offset);
+}
+
+int PublishBatchId(std::uint64_t& completed, AcmBatchId* result) {
     auto next = completed + 1;
     if (static_cast<AcmBatchId>(next) == 0) ++next;
     const auto id = static_cast<AcmBatchId>(next);
     if (!storeGuest(result, id)) return SCE_ACM_ERROR_BAD_POINTER;
     completed = next;
     return 0;
+}
+
+int SubmitBatch(const AcmBatchInfo& info, std::uint64_t& completed, AcmBatchId* result) {
+    if (!ReadableBatch(info)) return SCE_ACM_ERROR_BAD_POINTER;
+    return PublishBatchId(completed, result);
 }
 
 template <std::size_t N>
@@ -540,11 +546,20 @@ int APS5_VABI sceAcmBatchStartBuffers(AcmContextId context, uint32_t mode, const
     std::lock_guard<std::mutex> lock(g_mutex);
     const auto state = g_contexts.find(context);
     if (state == g_contexts.end()) return SCE_ACM_ERROR_BAD_CONTEXT;
-    if (mode != 0) NotImplemented_nid_no_patch(__func__);
-    const AcmBatchInfo* address = nullptr;
-    AcmBatchInfo descriptor{};
-    if (!loadGuest(address, batch_info) || !address || !loadGuest(descriptor, address)) return SCE_ACM_ERROR_BAD_POINTER;
-    return SubmitBatch(descriptor, state->second, batch);
+    if (mode == 0) {
+        const AcmBatchInfo* address = nullptr;
+        AcmBatchInfo descriptor{};
+        if (!loadGuest(address, batch_info) || (address && !loadGuest(descriptor, address))) return SCE_ACM_ERROR_BAD_POINTER;
+        return SubmitBatch(descriptor, state->second, batch);
+    }
+    const auto arrayBytes = static_cast<std::size_t>(mode) * sizeof(*batch_info);
+    if (!GuestReadable_nid_no_patch(batch_info, arrayBytes)) return SCE_ACM_ERROR_BAD_POINTER;
+    for (std::uint32_t index = 0; index < mode; ++index) {
+        const AcmBatchInfo* address = nullptr;
+        AcmBatchInfo descriptor{};
+        if (!loadGuest(address, batch_info + index) || !loadGuest(descriptor, address) || !ReadableBatch(descriptor)) return SCE_ACM_ERROR_BAD_POINTER;
+    }
+    return PublishBatchId(state->second, batch);
 }
 
 int APS5_VABI sceAcmBatchWait(AcmContextId context, AcmBatchId batch, uint32_t timeout) {
