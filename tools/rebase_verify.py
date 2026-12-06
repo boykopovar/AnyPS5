@@ -7,7 +7,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-CANDIDATES = ("upstream/main", "origin/main", "main")
+CANDIDATES = ("refs/remotes/upstream/main", "refs/remotes/origin/main", "refs/heads/main")
 NO_NEWLINE = "\\ No newline at end of file"
 
 
@@ -24,9 +24,13 @@ def default_onto(root, name=None):
     if name:
         return name
     for candidate in CANDIDATES:
-        if subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
-                          capture_output=True).returncode == 0:
+        found = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{candidate}^0"],
+                               capture_output=True, encoding="utf-8", errors="replace")
+        if found.returncode == 0:
             return candidate
+        if found.returncode != 1:
+            detail = found.stderr.strip() or f"exit status {found.returncode}"
+            raise ValueError(f"{root}: Git could not resolve the base branch: {detail}")
     raise ValueError(f"no base branch found ({', '.join(CANDIDATES)}); fetch the upstream remote or pass --onto")
 
 
