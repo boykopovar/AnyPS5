@@ -5,10 +5,12 @@
 #include <array>
 #include <cstdint>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <iostream>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -24,6 +26,8 @@ constexpr std::uint32_t ViewBytes = 60;
 constexpr std::uint32_t ResultBytes = Lanes * Slots * 4;
 constexpr std::uint32_t StoredBytes = 8 * 28;
 constexpr std::uint32_t Fill = 0xdeadbeefu;
+constexpr std::uint32_t RawBuffers = 2;
+constexpr std::uint32_t TypedBuffers = 2;
 alignas(256) std::array<std::uint8_t, InputBytes> Input{};
 alignas(256) std::array<std::uint32_t, 384> Output{};
 
@@ -105,20 +109,67 @@ ShaderRecompiler::RecompileRequest Request(std::span<const std::uint32_t> code, 
     return request;
 }
 
-void Run(AgcDriver::VulkanDevice& device, std::uint32_t viewOffset, std::uint32_t storeOffset) {
+bool RuntimeWords(const char* group) {
+    return std::getenv("APS5_NO_RUNTIME_BUFFER_WORDS") == nullptr && std::getenv(group) == nullptr;
+}
+
+bool RuntimeReadOnlyAlignment() {
+    return RuntimeWords("APS5_NO_RUNTIME_BUFFER_ALIGNMENT");
+}
+
+bool RuntimeWrittenAlignment() {
+    return RuntimeReadOnlyAlignment() && std::getenv("APS5_RUNTIME_WRITTEN_BUFFER_ALIGNMENT") != nullptr;
+}
+
+void RequireModule(const ShaderRecompiler::SpirvContentHash& module, const ShaderRecompiler::SpirvContentHash& base, bool runtime, const std::string& what) {
+    Require((module == base) == runtime, "buffer unaligned base: " + what + (runtime ? " got another module although the fields that differ are read at run time" : " kept the module although the fields that differ are specialization constants"));
+}
+
+bool ExactRobustLoads(AgcDriver::VulkanDevice& device) {
+    return device.Target().robustBufferAccess2 && device.Target().exactRobustLoads;
+}
+
+void RequireStrideModule(const ShaderRecompiler::SpirvContentHash& module, const ShaderRecompiler::SpirvContentHash& base, bool runtime, bool lengthChecked, const std::string& what) {
+    if (runtime || !lengthChecked) RequireModule(module, base, runtime, what);
+    else Require(module == base, "buffer unaligned base: " + what + " got another module although its stride reaches only the scalar read's size check, which a device without exact robust loads leaves to the binding's length when the V# base and size are constant multiples of 4");
+}
+
+struct Binding {
+    std::uint32_t viewOffset = 0;
+    std::uint32_t storeOffset = 0;
+    std::uint32_t viewStride = 0;
+    std::uint32_t rawModeBits = 0;
+};
+
+std::vector<std::uint32_t> MainUserData(const Binding& binding, std::uint32_t viewBytes = ViewBytes, std::uint32_t storedBytes = StoredBytes) {
+    auto* output = reinterpret_cast<std::uint8_t*>(Output.data());
+    std::array<std::array<std::uint32_t, 4>, 4> descriptors{BufferDescriptor(Input.data(), InputBytes), BufferDescriptor(Input.data() + binding.viewOffset, viewBytes), BufferDescriptor(Output.data(), ResultBytes), BufferDescriptor(output + ResultBytes + binding.storeOffset, storedBytes)};
+    descriptors[1][1] |= binding.viewStride << 16u;
+    descriptors[0][3] ^= binding.rawModeBits;
+    descriptors[2][3] ^= binding.rawModeBits;
+    std::vector<std::uint32_t> userData;
+    for (const auto& descriptor : descriptors) userData.insert(userData.end(), descriptor.begin(), descriptor.end());
+    return userData;
+}
+
+ShaderRecompiler::SpirvContentHash MainModule(AgcDriver::VulkanDevice& device, const std::vector<std::uint32_t>& userData) {
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Code.data()), std::as_bytes(std::span(Code))}}};
+    return ShaderRecompiler::Recompile(Request(Code, userData, device.Target(), memory)).spirv.ContentHash();
+}
+
+ShaderRecompiler::SpirvContentHash Run(AgcDriver::VulkanDevice& device, const Binding& binding) {
+    const auto viewOffset = binding.viewOffset;
+    const auto storeOffset = binding.storeOffset;
     for (std::uint32_t index = 0; index < InputBytes; ++index) Input[index] = static_cast<std::uint8_t>(index * 37u + 11u + (index >> 3u));
     Output.fill(Fill);
     auto* output = reinterpret_cast<std::uint8_t*>(Output.data());
     const auto* view = Input.data() + viewOffset;
-    std::vector<std::uint32_t> userData;
-    for (const auto& descriptor : {BufferDescriptor(Input.data(), InputBytes), BufferDescriptor(view, ViewBytes), BufferDescriptor(Output.data(), ResultBytes), BufferDescriptor(output + ResultBytes + storeOffset, StoredBytes)}) {
-        userData.insert(userData.end(), descriptor.begin(), descriptor.end());
-    }
+    const auto userData = MainUserData(binding);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(Code.data()), std::as_bytes(std::span(Code))}}};
     const auto result = ShaderRecompiler::Recompile(Request(Code, userData, device.Target(), memory));
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(Code.data()));
     device.WaitIdle();
-    const auto run = "view +" + std::to_string(viewOffset) + ", stores +" + std::to_string(storeOffset);
+    const auto run = "view +" + std::to_string(viewOffset) + ", stores +" + std::to_string(storeOffset) + ", view stride " + std::to_string(binding.viewStride) + ", raw mode bits " + Hex(binding.rawModeBits);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
         std::uint32_t aligned = 0;
         std::memcpy(&aligned, Input.data() + lane * 4u, sizeof(aligned));
@@ -143,6 +194,7 @@ void Run(AgcDriver::VulkanDevice& device, std::uint32_t viewOffset, std::uint32_
         }
         Require(output[offset] == expected, "buffer unaligned base " + run + ": stored byte " + std::to_string(offset - ResultBytes) + " is " + Hex(output[offset]) + ", expected " + Hex(expected));
     }
+    return result.spirv.ContentHash();
 }
 
 void RunPair(AgcDriver::VulkanDevice& device, std::uint32_t viewOffset) {
@@ -221,27 +273,40 @@ void RunFormattedStore(AgcDriver::VulkanDevice& device, std::uint32_t viewOffset
     }
 }
 
-void DispatchAtomic(AgcDriver::VulkanDevice& device, std::uint32_t misalignment, std::uint32_t addend) {
-    Output.fill(Fill);
+std::vector<std::uint32_t> AtomicUserData(std::uint32_t misalignment, std::uint32_t bytes, std::uint32_t addend) {
     std::vector<std::uint32_t> userData;
-    for (const auto& descriptor : {BufferDescriptor(reinterpret_cast<std::uint8_t*>(Output.data()) + misalignment, (Lanes + 2u) * 4u), BufferDescriptor(Output.data() + 128, Lanes * 4u)}) {
+    for (const auto& descriptor : {BufferDescriptor(reinterpret_cast<std::uint8_t*>(Output.data()) + misalignment, bytes), BufferDescriptor(Output.data() + 128, Lanes * 4u)}) {
         userData.insert(userData.end(), descriptor.begin(), descriptor.end());
     }
     userData.push_back(addend);
+    return userData;
+}
+
+ShaderRecompiler::SpirvContentHash AtomicModule(AgcDriver::VulkanDevice& device, std::uint32_t misalignment, std::uint32_t bytes) {
+    const auto userData = AtomicUserData(misalignment, bytes, 4u);
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(AtomicCode.data()), std::as_bytes(std::span(AtomicCode))}}};
+    return ShaderRecompiler::Recompile(Request(AtomicCode, userData, device.Target(), memory)).spirv.ContentHash();
+}
+
+ShaderRecompiler::SpirvContentHash DispatchAtomic(AgcDriver::VulkanDevice& device, std::uint32_t misalignment, std::uint32_t addend) {
+    Output.fill(Fill);
+    const auto userData = AtomicUserData(misalignment, (Lanes + 2u) * 4u, addend);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(AtomicCode.data()), std::as_bytes(std::span(AtomicCode))}}};
     const auto result = ShaderRecompiler::Recompile(Request(AtomicCode, userData, device.Target(), memory));
     device.Dispatch(result, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(AtomicCode.data()));
     device.WaitIdle();
+    return result.spirv.ContentHash();
 }
 
-void RunAtomic(AgcDriver::VulkanDevice& device, std::uint32_t misalignment) {
-    DispatchAtomic(device, misalignment, 4u - misalignment);
+ShaderRecompiler::SpirvContentHash RunAtomic(AgcDriver::VulkanDevice& device, std::uint32_t misalignment) {
+    const auto module = DispatchAtomic(device, misalignment, 4u - misalignment);
     const auto run = "buffer unaligned base atomic, view +" + std::to_string(misalignment) + ", offset lane * 4 + " + std::to_string(4u - misalignment);
     for (std::uint32_t word = 0; word < 128u; ++word) {
         const auto expected = word >= 1u && word <= Lanes ? Fill + word : Fill;
         Require(Output[word] == expected, run + ": dword " + std::to_string(word) + " is " + Hex(Output[word]) + ", expected " + Hex(expected));
     }
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Require(Output[128u + lane] == Fill, run + ": lane " + std::to_string(lane) + " returned " + Hex(Output[128u + lane]) + ", expected " + Hex(Fill));
+    return module;
 }
 
 void RunAtomicContainingDword(AgcDriver::VulkanDevice& device) {
@@ -253,19 +318,69 @@ void RunAtomicContainingDword(AgcDriver::VulkanDevice& device) {
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) Require(Output[128u + lane] == Fill, "buffer unaligned base atomic, view +2, offset lane * 4: lane " + std::to_string(lane) + " returned " + Hex(Output[128u + lane]) + ", expected " + Hex(Fill));
 }
 
+void RunSharedModules(AgcDriver::VulkanDevice& device) {
+    const bool readOnly = RuntimeReadOnlyAlignment();
+    const bool written = RuntimeWrittenAlignment();
+    const bool stride = RuntimeWords("APS5_NO_RUNTIME_BUFFER_STRIDE");
+    const bool format = RuntimeWords("APS5_NO_RUNTIME_BUFFER_FORMAT");
+    const bool exactLoads = ExactRobustLoads(device);
+    const auto base = Run(device, {});
+    ShaderRecompiler::SpirvContentHash moved{};
+    for (const auto& [view, store] : {std::pair{2u, 1u}, std::pair{3u, 3u}, std::pair{1u, 2u}}) {
+        const auto module = Run(device, {view, store});
+        if (view == 2u) moved = module;
+        RequireModule(module, base, readOnly && written, "the view at +" + std::to_string(view) + " with the stores at +" + std::to_string(store));
+    }
+    RequireStrideModule(Run(device, {0u, 0u, 16u}), base, stride, !exactLoads && !readOnly, "a view with a stride of 16");
+    RequireModule(Run(device, {2u, 1u, 16u}), moved, stride, "a view at +2 with a stride of 16 and the stores at +1");
+    RequireModule(Run(device, {0u, 0u, 0u, 2u << 28u}), base, format, "the raw input and result buffers with another bounds mode");
+    const auto atomic = RunAtomic(device, 1u);
+    for (const auto misalignment : {2u, 3u}) {
+        const auto module = RunAtomic(device, misalignment);
+        if (written) RequireModule(module, atomic, true, "an atomic buffer at +" + std::to_string(misalignment));
+    }
+    std::printf("buffer unaligned base: dispatches whose bound buffers differ in base misalignment, stride or raw bounds mode: alignment %s, written alignment %s, stride %s, raw dword 3 %s, exact robust loads %s\n", readOnly ? "at run time" : "constants", written ? "at run time" : "constants", stride ? "at run time" : "constants", format ? "at run time" : "constants", exactLoads ? "yes" : "no");
+}
+
+void RunRecompiledModules(AgcDriver::VulkanDevice& device) {
+    const bool readOnly = RuntimeReadOnlyAlignment();
+    const bool written = RuntimeWrittenAlignment();
+    const bool stride = RuntimeWords("APS5_NO_RUNTIME_BUFFER_STRIDE");
+    const bool format = RuntimeWords("APS5_NO_RUNTIME_BUFFER_FORMAT");
+    const bool typed = format && std::getenv("APS5_RUNTIME_TYPED_BUFFER_FORMAT") != nullptr;
+    const auto module = [&](const Binding& binding, std::uint32_t viewBytes = ViewBytes, std::uint32_t storedBytes = StoredBytes) { return MainModule(device, MainUserData(binding, viewBytes, storedBytes)); };
+    const auto base = module({});
+    if (readOnly) RequireModule(module({}, ViewBytes - 2u), base, true, "a view two bytes shorter");
+    RequireModule(module({0u, 0u, 0x8010u}), base, stride, "a view with the swizzle flag and a stride of 16");
+    RequireModule(module({0u, 2u}, ViewBytes, StoredBytes - 3u), base, written, "a stored-to buffer at +2 and three bytes shorter");
+    if (written) RequireModule(module({}, ViewBytes, StoredBytes - 2u), base, true, "a stored-to buffer two bytes shorter");
+    const auto atomic = AtomicModule(device, 0u, (Lanes + 2u) * 4u);
+    if (written) RequireModule(AtomicModule(device, 0u, (Lanes + 2u) * 4u - 1u), atomic, true, "an atomic buffer one byte shorter");
+    std::uint32_t kept = 0;
+    std::string which;
+    for (std::uint32_t buffer = 0; buffer < 4u; ++buffer) {
+        auto userData = MainUserData({});
+        userData[buffer * 4u + 3u] ^= 2u << 28u;
+        const bool same = MainModule(device, userData) == base;
+        kept += same ? 1u : 0u;
+        which += std::string(which.empty() ? "" : ", ") + "buffer " + std::to_string(buffer) + (same ? " kept" : " changed");
+    }
+    const auto expected = (format ? RawBuffers : 0u) + (typed ? TypedBuffers : 0u);
+    std::printf("buffer unaligned base: the module after another bounds mode in V# dword 3 (%s): %s\n", typed ? "at run time for raw and tbuffer-only buffers" : format ? "at run time for raw buffers" : "a constant", which.c_str());
+    Require(kept == expected, "buffer unaligned base: " + std::to_string(kept) + " buffers kept the module after another bounds mode, expected " + std::to_string(expected) + " (" + which + ")");
+}
+
 }
 
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        Run(*device, 2, 1);
-        Run(*device, 3, 3);
-        Run(*device, 1, 2);
+        RunSharedModules(*device);
+        RunRecompiledModules(*device);
         RunPair(*device, 1);
         RunPair(*device, 2);
         RunPair(*device, 3);
-        for (const auto view : {1u, 2u, 3u}) RunAtomic(*device, view);
         RunFormattedLoad(*device, 2);
         RunFormattedStore(*device, 2);
         for (const auto view : {1u, 3u}) {
