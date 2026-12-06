@@ -1881,7 +1881,8 @@ public:
         unitBytes = bytes;
         staleUnits.assign(count, false);
         staleCount = 0;
-        unitGeneration.assign(count, 0);
+        unitGeneration.resize(count);
+        SetUnitGenerations(0);
         unitDrawn.assign(count, 0);
         unitBacking.assign(count, 0);
         backingGeneration = 0;
@@ -1950,8 +1951,25 @@ public:
 
     void NoteStored(const std::vector<bool>& units, std::uint64_t generation) {
         for (std::size_t unit = 0; unit < units.size() && unit < unitGeneration.size(); ++unit) {
-            if (units[unit]) unitGeneration[unit] = generation;
+            if (units[unit]) {
+                unitGeneration[unit] = generation;
+                oldestKnown = false;
+            }
         }
+    }
+
+    void SetUnitGenerations(std::uint64_t generation) {
+        unitGeneration.assign(unitGeneration.size(), generation);
+        oldestGeneration = generation;
+        oldestKnown = true;
+    }
+
+    std::uint64_t OldestUnitGeneration() {
+        if (!oldestKnown) {
+            oldestGeneration = *std::min_element(unitGeneration.begin(), unitGeneration.end());
+            oldestKnown = true;
+        }
+        return oldestGeneration;
     }
 
     std::vector<bool> WrittenUnits(const GuestTextureResource& resource, std::uint64_t& generation) {
@@ -1988,7 +2006,7 @@ public:
             if (GuestMemory::WrittenSince(resource.baseAddress, bytes, unitGeneration[0])) mark(0);
             return changed;
         }
-        const auto oldest = *std::min_element(unitGeneration.begin(), unitGeneration.end());
+        const auto oldest = OldestUnitGeneration();
         if (oldest != 0u && !GuestMemory::WrittenSince(resource.baseAddress, bytes, oldest)) return changed;
         std::vector<std::uint8_t> stamped(unitGeneration.size(), GuestMemory::BlockUnchanged);
         if (!GuestMemory::ChangedBlocks(resource.baseAddress, bytes, unitGeneration, stamped)) return changed;
@@ -2030,7 +2048,7 @@ public:
         }
         const bool clearing = (pendingClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0;
         if ((clearing && !storing) || !anyUnit(changed)) {
-            unitGeneration.assign(unitGeneration.size(), generation);
+            SetUnitGenerations(generation);
             return;
         }
         StorageTexture::NoteRefreshWork();
@@ -2053,7 +2071,7 @@ public:
                 static_cast<void>(mirrorPlane.storage->Refresh());
             }
         }
-        unitGeneration.assign(unitGeneration.size(), generation);
+        SetUnitGenerations(generation);
         const auto mirror = mirrorPlane.storage;
         if (StoresUnits(*mirror)) {
             const auto rects = mirror->UnitRects(changed);
@@ -2121,6 +2139,8 @@ public:
     std::uint64_t backingGeneration = 0;
     std::vector<std::uint64_t> unitGeneration;
     std::vector<std::uint64_t> unitDrawn;
+    std::uint64_t oldestGeneration = 0;
+    bool oldestKnown = false;
     std::uint64_t unitBytes = 0;
     std::uint64_t planeBytes = 0;
     bool syncing = false;
@@ -3967,7 +3987,7 @@ bool storeHtileOnGpu(const Context& context, Recorder& recorder, std::uint64_t a
     Recorder::CountBarriers(Recorder::CommandClass::Fill);
     context.Resolved(&DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, import->buffer, address - import->base, bytes, word);
     constexpr VkAccessFlags filledAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
-    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, filledAccess);
+    RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, filledAccess, std::span(&import->buffer, 1));
     Recorder::CountBarriers(Recorder::CommandClass::Fill);
     recorder.EndGpuTiming(timing, bytes);
     recorder.MarkCovered(filledAccess);
@@ -4833,7 +4853,10 @@ std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std:
         if (std::none_of(surfaces().begin(), surfaces().end(), [&](const auto& surface) { return surface.get() == entry.surface; })) continue;
         auto& surface = *entry.surface;
         if (entry.unit >= surface.staleUnits.size() || entry.unit >= surface.unitGeneration.size() || !surface.staleUnits[entry.unit] || surface.unitGeneration[entry.unit] != entry.since) continue;
-        if (GuestMemory::UnchangedSinceCollected(entry.from, entry.bytes, entry.since)) surface.unitGeneration[entry.unit] = std::max(entry.since, generation);
+        if (GuestMemory::UnchangedSinceCollected(entry.from, entry.bytes, entry.since)) {
+            surface.unitGeneration[entry.unit] = std::max(entry.since, generation);
+            surface.oldestKnown = false;
+        }
     }
     return generation;
 }

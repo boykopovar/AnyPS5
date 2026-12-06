@@ -48,6 +48,8 @@ public:
     static std::size_t Depth();
     static std::size_t ResumeDepth();
     static std::size_t QueuedItems();
+    static bool OnCommitterThread();
+    static void OweEndSubmit();
     class ActiveFlag {
     public:
         operator bool() const;
@@ -126,6 +128,7 @@ private:
     std::atomic<std::uint64_t> countedLookups{0};
     std::exception_ptr failure;
     std::atomic<std::size_t> outstanding{0};
+    std::atomic<bool> endSubmitOwed{false};
     std::atomic<std::uint64_t> committerThread{0};
     std::atomic<std::uint64_t> retiredItems{0};
     std::atomic<std::uint64_t> producerWaits{0};
@@ -187,6 +190,7 @@ public:
     enum class DrainSite : std::uint32_t { Lookup, Reads, Packet, Kept, Commit, Count };
     static void NoteDrain(DrainSite site, bool drained);
     static std::string DrainText();
+    static std::uint64_t WorkerDrains();
     static void NoteDrainedOpcode(std::uint32_t opcode, bool besideCommits);
     static DrawFinisher& Get();
     static bool Enabled();
@@ -202,6 +206,7 @@ private:
     DrawFinisher() = default;
     void run();
     inline static std::atomic<std::size_t> outstanding{0};
+    inline static std::atomic<std::uint64_t> workerDrains{0};
     std::mutex mutex;
     std::condition_variable wake;
     std::condition_variable idle;

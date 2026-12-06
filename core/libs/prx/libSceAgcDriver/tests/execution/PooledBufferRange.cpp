@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BufferPool.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
 #include "VulkanTestDevice.hpp"
 #include "FixtureDeviceSelection.hpp"
 #include "../AllocationFailure.hpp"
@@ -42,6 +43,8 @@ PFN_vkFreeMemory RealFreeMemory = nullptr;
 PFN_vkMapMemory RealMapMemory = nullptr;
 PFN_vkUnmapMemory RealUnmapMemory = nullptr;
 PFN_vkBindBufferMemory RealBindBufferMemory = nullptr;
+bool CaptureSource = false;
+VkDescriptorBufferInfo CapturedSource{};
 VkResult BindFailure = VK_SUCCESS;
 unsigned BindAttempts = 0;
 unsigned SuccessfulBinds = 0;
@@ -130,7 +133,16 @@ VKAPI_ATTR VkResult VKAPI_CALL CountedBindBufferMemory(VkDevice device, VkBuffer
     return result;
 }
 
+VKAPI_ATTR void VKAPI_CALL CaptureDescriptorWrites(VkDevice device, std::uint32_t count, const VkWriteDescriptorSet* writes, std::uint32_t copies, const VkCopyDescriptorSet* copy) {
+    if (CaptureSource) {
+        Require(count == 1 && writes[0].descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && writes[0].descriptorCount == 1, "shader data did not write one buffer descriptor");
+        CapturedSource = writes[0].pBufferInfo[0];
+    }
+    reinterpret_cast<PFN_vkUpdateDescriptorSets>(RealDeviceProc(device, "vkUpdateDescriptorSets"))(device, count, writes, copies, copy);
+}
+
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CountingDeviceProc(VkDevice device, const char* name) {
+    if (std::strcmp(name, "vkUpdateDescriptorSets") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&CaptureDescriptorWrites);
     if (std::strcmp(name, "vkBindBufferMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&CountedBindBufferMemory);
     if (std::strcmp(name, "vkCreateBuffer") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&CountedCreateBuffer);
     if (std::strcmp(name, "vkAllocateMemory") == 0) return reinterpret_cast<PFN_vkVoidFunction>(&CountedAllocateMemory);
@@ -142,7 +154,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CountingDeviceProc(VkDevice device, con
 
 class Device {
 public:
-    Device() {
+    explicit Device(bool robust2 = false) {
 #ifdef _WIN32
         library = SDL_LoadObject("vulkan-1.dll");
 #elif defined(__APPLE__)
@@ -199,6 +211,24 @@ public:
             device.pQueueCreateInfos = &queue;
             device.pEnabledFeatures = &features;
             std::vector<const char*> extensionsEnabled;
+            VkPhysicalDeviceRobustness2FeaturesEXT robustness{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+            const char* robustnessExtension = VK_EXT_ROBUSTNESS_2_EXTENSION_NAME;
+            if (robust2) {
+                std::uint32_t extensionCount = 0;
+                const auto enumerateExtensions = function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties");
+                Check(enumerateExtensions(context.physical, nullptr, &extensionCount, nullptr), "vkEnumerateDeviceExtensionProperties");
+                std::vector<VkExtensionProperties> extensions(extensionCount);
+                Check(enumerateExtensions(context.physical, nullptr, &extensionCount, extensions.data()), "vkEnumerateDeviceExtensionProperties");
+                Require(std::any_of(extensions.begin(), extensions.end(), [&](const auto& extension) { return std::strcmp(extension.extensionName, robustnessExtension) == 0; }), "robustBufferAccess2 unavailable");
+                VkPhysicalDeviceFeatures2 queried{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &robustness};
+                function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2")(context.physical, &queried);
+                Require(robustness.robustBufferAccess2 == VK_TRUE, "robustBufferAccess2 unavailable");
+                robustness = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ROBUSTNESS_2_FEATURES_EXT};
+                robustness.robustBufferAccess2 = VK_TRUE;
+                context.robustBufferAccess2 = true;
+                device.pNext = &robustness;
+                extensionsEnabled.push_back(robustnessExtension);
+            }
             AgcDriver::Tests::PortabilitySubset subset;
             subset.Enable(context.physical, function<PFN_vkEnumerateDeviceExtensionProperties>("vkEnumerateDeviceExtensionProperties"),
                 function<PFN_vkGetPhysicalDeviceFeatures2>("vkGetPhysicalDeviceFeatures2"), extensionsEnabled, device);
@@ -415,7 +445,7 @@ std::vector<std::uint32_t> CopyPastEndModule() {
     return words;
 }
 
-std::uint32_t ReadPastEnd(const Context& context, AgcDriver::Graphics::Buffer& source, AgcDriver::Graphics::Buffer& destination) {
+std::uint32_t ReadPastEnd(const Context& context, const VkDescriptorBufferInfo& source, AgcDriver::Graphics::Buffer& destination) {
     const std::array<VkDescriptorSetLayoutBinding, 2> bindings{{{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}, {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}};
     VkDescriptorSetLayoutCreateInfo setLayoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     setLayoutInfo.bindingCount = static_cast<std::uint32_t>(bindings.size());
@@ -435,7 +465,7 @@ std::uint32_t ReadPastEnd(const Context& context, AgcDriver::Graphics::Buffer& s
     allocateInfo.pSetLayouts = &setLayout;
     VkDescriptorSet set = VK_NULL_HANDLE;
     Check(context.Function<PFN_vkAllocateDescriptorSets>("vkAllocateDescriptorSets")(context.device, &allocateInfo, &set), "vkAllocateDescriptorSets");
-    const std::array<VkDescriptorBufferInfo, 2> infos{{{source.Handle(), 0, VK_WHOLE_SIZE}, {destination.Handle(), 0, VK_WHOLE_SIZE}}};
+    const std::array<VkDescriptorBufferInfo, 2> infos{{source, {destination.Handle(), 0, VK_WHOLE_SIZE}}};
     std::array<VkWriteDescriptorSet, 2> writes{};
     for (std::uint32_t binding = 0; binding < writes.size(); ++binding) {
         writes[binding] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
@@ -501,11 +531,37 @@ void RobustReadPastEnd(const Context& context) {
     for (std::size_t offset = 0; offset + sizeof(Fresh) <= bytes.size(); offset += sizeof(Fresh)) std::memcpy(bytes.data() + offset, &Fresh, sizeof(Fresh));
     AgcDriver::Graphics::Buffer destination(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
     std::memset(destination.Bytes().data(), 0, destination.Bytes().size());
-    const auto value = ReadPastEnd(context, source, destination);
+    const auto value = ReadPastEnd(context, {source.Handle(), 0, VK_WHOLE_SIZE}, destination);
     char text[160];
     std::snprintf(text, sizeof(text), "a robust read of word %u of a %zu-byte pooled buffer returned 0x%08x, the bytes a %zu-byte earlier user left in its memory", PastEnd, RequestedBytes, value, classBytes);
     Require(value != Stale, text);
     Require(value == 0 || value == Fresh, "a robust read past the buffer returned neither zero nor a value inside it");
+}
+
+void RobustShaderDataPastEnd(const Context& context) {
+    constexpr auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    {
+        AgcDriver::Graphics::Buffer earlier(context, BufferPool::Capacity(RequestedBytes), usage);
+        const auto bytes = earlier.Bytes();
+        for (std::size_t offset = 0; offset + sizeof(Stale) <= bytes.size(); offset += sizeof(Stale)) std::memcpy(bytes.data() + offset, &Stale, sizeof(Stale));
+    }
+    ShaderRecompiler::RecompileResult program;
+    ShaderRecompiler::DescriptorBinding binding{};
+    binding.kind = ShaderRecompiler::DescriptorKind::StorageBuffer;
+    binding.role = ShaderRecompiler::DescriptorRole::FlattenedSrt;
+    binding.binding = 0;
+    binding.count = 1;
+    binding.guestDescriptor.assign(RequestedBytes / sizeof(std::uint32_t), Fresh);
+    program.bindings.push_back(binding);
+    CaptureSource = true;
+    AgcDriver::Graphics::ShaderResources resources(context, AgcDriver::Graphics::CompiledShader{ShaderRecompiler::ShaderStage::Compute, &program, 0});
+    CaptureSource = false;
+    Require(CapturedSource.range == RequestedBytes && CapturedSource.offset == 0, "shader data exposes pooled capacity through its descriptor");
+    AgcDriver::Graphics::Buffer destination(context, 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::memset(destination.Bytes().data(), 0, destination.Bytes().size());
+    const auto value = ReadPastEnd(context, CapturedSource, destination);
+    Require(value == 0 || value == Fresh, "a robust read past shader data exposed an earlier pool user's bytes");
+    std::puts("robust exact buffer and shader data ranges passed");
 }
 
 void ExpectCreated(std::initializer_list<VkDeviceSize> sizes, const std::string& what) {
@@ -551,13 +607,21 @@ int main(int argc, char** argv) {
     try {
         std::unique_ptr<Device> device;
         try {
-            device = std::make_unique<Device>();
+            device = std::make_unique<Device>(argc == 2 && std::strcmp(argv[1], "--robust-only") == 0);
         } catch (const std::exception& error) {
+            if (std::strstr(error.what(), "robustBufferAccess2 unavailable") != nullptr) {
+                std::puts("skipped, robustBufferAccess2 unavailable");
+                return VulkanTestSkipped;
+            }
             if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
             std::printf("skipped, no usable Vulkan device: %s\n", error.what());
             return VulkanTestSkipped;
         }
         const auto& context = device->GetContext();
+        if (argc == 2 && std::strcmp(argv[1], "--robust-only") == 0) {
+            RobustShaderDataPastEnd(context);
+            return 0;
+        }
         const bool onlyReturns = argc == 2;
         const bool hostOnly = onlyReturns && std::strcmp(argv[1], "--slab-return-host") == 0;
         Require(!onlyReturns || hostOnly || std::strcmp(argv[1], "--slab-return-device") == 0, "unknown slab return test mode");

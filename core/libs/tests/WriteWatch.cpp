@@ -861,11 +861,71 @@ void CheckFaultAhead(bool enabled) {
     }
 }
 
+int CoveringProtection(const void* page) {
+    mach_vm_address_t address = reinterpret_cast<mach_vm_address_t>(page);
+    mach_vm_size_t size = 0;
+    vm_region_basic_info_data_64_t info{};
+    mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
+    mach_port_t object = MACH_PORT_NULL;
+    Require(mach_vm_region(mach_task_self(), &address, &size, VM_REGION_BASIC_INFO_64, reinterpret_cast<vm_region_info_t>(&info), &count, &object) == KERN_SUCCESS && address <= reinterpret_cast<mach_vm_address_t>(page), "cannot read the kernel protection of a page");
+    return ((info.protection & VM_PROT_READ) ? PROT_READ : 0) | ((info.protection & VM_PROT_WRITE) ? PROT_WRITE : 0) | ((info.protection & VM_PROT_EXECUTE) ? PROT_EXEC : 0);
+}
+
+void CheckHostWriteRuns() {
+    Region region(14);
+    GuestWriteWatchRegister_nid_postfix(region.base, 5 * region.page);
+    GuestWriteWatchRegister_nid_postfix(region.base + 7 * region.page, 7 * region.page);
+    const auto collectBoth = [&] {
+        auto pages = region.Collect(&GuestWriteWatchCollect_nid_postfix, 0, 5);
+        pages.merge(region.Collect(&GuestWriteWatchCollect_nid_postfix, 7, 7));
+        return pages;
+    };
+    const std::set<std::size_t> watched{0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13};
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 0, 5) == std::set<std::size_t>({0, 1, 2, 3, 4}), "the first range is not reported in full");
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 7, 7) == std::set<std::size_t>({7, 8, 9, 10, 11, 12, 13}), "the second range is not reported in full");
+    Require(::mprotect(region.base + 2 * region.page, region.page, PROT_READ) == 0, "cannot make a page read-only");
+    GuestWriteWatchProtectionChanged_nid_postfix(region.base + 2 * region.page, region.page, PROT_READ);
+    Require(::mprotect(region.base + 9 * region.page, region.page, PROT_NONE) == 0, "cannot make a page inaccessible");
+    GuestWriteWatchProtectionChanged_nid_postfix(region.base + 9 * region.page, region.page, PROT_NONE);
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 0, 5) == std::set<std::size_t>({2}), "a protection change is not reported");
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 7, 7) == std::set<std::size_t>({9}), "a protection change is not reported in the second range");
+    const std::array<int, 14> armed{PROT_READ, PROT_READ, PROT_READ, PROT_READ, PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ, PROT_READ, PROT_NONE, PROT_READ, PROT_READ, PROT_READ, PROT_READ};
+    for (std::size_t index = 0; index < armed.size(); ++index) Require(CoveringProtection(region.base + index * region.page) == armed[index], "a collected page is not armed as the guest protection says");
+    GuestWriteWatchBeginHostWrite_nid_postfix(region.base, region.bytes);
+    const std::array<int, 14> open{PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_NONE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE};
+    for (std::size_t index = 0; index < open.size(); ++index) Require(CoveringProtection(region.base + index * region.page) == open[index], "a host write did not open the armed pages");
+    Require(collectBoth() == watched, "pages under a host write are not reported");
+    Require(collectBoth() == watched, "pages under a host write are not reported again");
+    for (std::size_t index = 0; index < open.size(); ++index) Require(CoveringProtection(region.base + index * region.page) == open[index], "a collection protected pages during a host write");
+    GuestWriteWatchEndHostWrite_nid_postfix(region.base, region.bytes);
+    Require(collectBoth() == watched, "a finished host write is not reported");
+    for (std::size_t index = 0; index < armed.size(); ++index) Require(CoveringProtection(region.base + index * region.page) == armed[index], "a collection after a host write did not arm the pages");
+    Require(collectBoth().empty(), "a finished host write is reported again");
+    Require(GuestWriteWatchUnregister_nid_postfix(region.base, region.bytes), "cannot unregister the test region");
+    const std::array<int, 14> released{PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_NONE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE, PROT_READ | PROT_WRITE};
+    for (std::size_t index = 0; index < released.size(); ++index) Require(CoveringProtection(region.base + index * region.page) == released[index], "unregistering did not restore the guest protection");
+}
+
+void CheckSparse() {
+    Region region(37);
+    GuestWriteWatchRegister_nid_postfix(region.base, region.bytes);
+    Require(region.Collect() == All(37), "a new range is not reported in full");
+    Require(region.Collect().empty(), "a collected range is reported again");
+    for (const auto index : {0u, 7u, 8u, 15u, 16u, 31u, 36u}) region.base[index * region.page + 5] = 1;
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 1, 35) == std::set<std::size_t>({7, 8, 15, 16, 31}), "a partial collect does not report the writes inside it");
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 1, 35).empty(), "a partial collect reports its writes again");
+    Require(region.Collect() == std::set<std::size_t>({0, 36}), "a partial collect consumed the writes outside it");
+    for (std::size_t index = 0; index < 37; ++index) region.base[index * region.page] = 2;
+    Require(region.Collect(&GuestWriteWatchCollect_nid_postfix, 3, 9) == std::set<std::size_t>({3, 4, 5, 6, 7, 8, 9, 10, 11}), "a dense partial collect misses writes");
+    Require(region.Collect(&GuestWriteWatchCollectArmed_nid_postfix, 0, 37) == std::set<std::size_t>({0, 1, 2, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36}), "an armed collect misses writes");
+    Require(region.Collect().empty(), "collects left writes behind");
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
-        Require(argc == 2, "expected collect, fresh, armed, register, mapped, host, empty, protection, overlaps, threads, raised, fault-ahead, fault-ahead-off, read-trap, read-trap-threads, read-trap-fault, read-trap-late or read-trap-fault-bound");
+        Require(argc == 2, "expected collect, fresh, armed, register, mapped, host, hostruns, sparse, empty, protection, overlaps, threads, raised, fault-ahead, fault-ahead-off, read-trap, read-trap-threads, read-trap-fault, read-trap-late or read-trap-fault-bound");
         const std::string_view mode(argv[1]);
         if (mode == "collect") CheckCollect();
         else if (mode == "fresh") CheckFresh();
@@ -875,6 +935,8 @@ int main(int argc, char** argv) {
         else if (mode == "host") CheckHostWrite();
         else if (mode == "execute-fault") CheckNonWriteFaults(true);
         else if (mode == "read-fault") CheckNonWriteFaults(false);
+        else if (mode == "hostruns") CheckHostWriteRuns();
+        else if (mode == "sparse") CheckSparse();
         else if (mode == "empty") CheckEmptyRanges();
         else if (mode == "protection") CheckProtection();
         else if (mode == "overlaps") CheckOverlaps();

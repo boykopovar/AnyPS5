@@ -5,6 +5,10 @@ namespace AgcDriver::Graphics {
 
 void GuestRangeSet::Insert(std::uint64_t begin, std::uint64_t end) {
     if (begin >= end) return;
+    if (ranges.empty() || begin > ranges.back().second) {
+        ranges.emplace_back(begin, end);
+        return;
+    }
     auto first = std::lower_bound(ranges.begin(), ranges.end(), begin, [](const auto& range, std::uint64_t value) { return range.second < value; });
     auto last = first;
     while (last != ranges.end() && last->first <= end) {
@@ -21,7 +25,7 @@ void GuestRangeSet::Insert(std::uint64_t begin, std::uint64_t end) {
 }
 
 bool GuestRangeSet::Overlaps(std::uint64_t begin, std::uint64_t end) const {
-    if (begin >= end) return false;
+    if (begin >= end || ranges.empty() || begin >= ranges.back().second || end <= ranges.front().first) return false;
     const auto it = std::upper_bound(ranges.begin(), ranges.end(), begin, [](std::uint64_t value, const auto& range) { return value < range.second; });
     return it != ranges.end() && it->first < end;
 }
@@ -36,11 +40,11 @@ PassHazard PassHazards::Check(const PassAccess& access, bool samePass) const {
         const auto nonEmpty = [](GuestRangeList ranges) { return std::any_of(ranges.begin(), ranges.end(), [](const auto& range) { return range.first < range.second; }); };
         return use.anyReads || use.anyWrites || nonEmpty(use.reads) || nonEmpty(use.writes) || nonEmpty(use.writeOnly);
     };
-    const bool earlierTouches = anyReads || anyWrites || !reads.Empty() || !writes.Empty() || !writeOnly.Empty();
-    if ((access.anyWrites && earlierTouches) || (anyWrites && touchesMemory(access))) return PassHazard::UnknownWrite;
+    if (access.anyWrites && (anyReads || anyWrites || !reads.Empty() || !writes.Empty() || !writeOnly.Empty())) return PassHazard::UnknownWrite;
+    if (anyWrites && touchesMemory(access)) return PassHazard::UnknownWrite;
     const auto nonEmpty = [](GuestRangeList ranges) { return std::any_of(ranges.begin(), ranges.end(), [](const auto& range) { return range.first < range.second; }); };
-    const bool writesRanges = nonEmpty(access.writes) || nonEmpty(access.writeOnly);
-    if ((access.anyReads && (!writes.Empty() || !writeOnly.Empty())) || (anyReads && writesRanges)) return PassHazard::UnknownRead;
+    if (access.anyReads && (!writes.Empty() || !writeOnly.Empty())) return PassHazard::UnknownRead;
+    if (anyReads && (nonEmpty(access.writes) || nonEmpty(access.writeOnly))) return PassHazard::UnknownRead;
     if (overlapsAny(writes, access.reads) || overlapsAny(writeOnly, access.reads)) return PassHazard::ReadAfterWrite;
     if (overlapsAny(writes, access.writes) || overlapsAny(writeOnly, access.writes) || overlapsAny(writes, access.writeOnly)) return PassHazard::WriteAfterWrite;
     if (overlapsAny(reads, access.writes) || overlapsAny(reads, access.writeOnly)) return PassHazard::WriteAfterRead;

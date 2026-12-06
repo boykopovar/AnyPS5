@@ -17,6 +17,10 @@
 #ifdef __linux__
 #include <sys/resource.h>
 #endif
+#ifdef __APPLE__
+#include <atomic>
+#include <csignal>
+#endif
 
 namespace {
 using namespace AgcDriver::GuestMemory;
@@ -195,6 +199,70 @@ std::size_t directMappings() {
 }
 #endif
 
+#ifdef __APPLE__
+std::atomic<unsigned> g_faults{0};
+struct sigaction g_previousSegv {};
+struct sigaction g_previousBus {};
+
+void countFault(int signal, siginfo_t* info, void* context) {
+    g_faults.fetch_add(1, std::memory_order_relaxed);
+    const auto& previous = signal == SIGBUS ? g_previousBus : g_previousSegv;
+    if ((previous.sa_flags & SA_SIGINFO) != 0 && previous.sa_sigaction != nullptr) previous.sa_sigaction(signal, info, context);
+    else {
+        ::signal(signal, SIG_DFL);
+        ::raise(signal);
+    }
+}
+
+struct FaultCounter {
+    FaultCounter() {
+        struct sigaction action {};
+        action.sa_sigaction = &countFault;
+        action.sa_flags = SA_SIGINFO | SA_RESTART;
+        sigemptyset(&action.sa_mask);
+        require(sigaction(SIGSEGV, &action, &g_previousSegv) == 0 && sigaction(SIGBUS, &action, &g_previousBus) == 0, "cannot count faults");
+    }
+    ~FaultCounter() {
+        sigaction(SIGSEGV, &g_previousSegv, nullptr);
+        sigaction(SIGBUS, &g_previousBus, nullptr);
+    }
+    unsigned count() const { return g_faults.load(std::memory_order_relaxed); }
+};
+
+void ownStoresDoNotFault() {
+    constexpr std::size_t page = 4096;
+    Mapping mapping(page * 8);
+    auto* data = static_cast<std::byte*>(mapping.data);
+    std::memset(data, 19, mapping.size);
+    const auto address = mapping.Address();
+    require(WriteWatched(), "write tracking unavailable for the fault test");
+    const FaultCounter faults;
+    const auto armed = CollectWritesUncached(address, mapping.size);
+    require(armed != 0, "fault test range is not watched");
+    std::array<std::byte, 16> source;
+    source.fill(std::byte{83});
+    const auto before = faults.count();
+    const auto first = StoreOwnBytes(address + 64, source.size(), [&] { std::memcpy(data + 64, source.data(), source.size()); });
+    require(std::memcmp(data + 64, source.data(), source.size()) == 0, "own store differs");
+    require(first > armed && StoredOver(address + 64, source.size(), armed), "own store was not stamped");
+    require(UnchangedSinceCollected(address + 64, source.size(), first), "own store was classified as a guest write");
+    require(faults.count() == before, "an own store to an armed page took a write fault");
+    const auto spanning = StoreOwnBytes(address + page - 8, 3 * page, [&] { std::memset(data + page - 8, 0x22, 3 * page); });
+    require(spanning > first && StoredOver(address + page - 8, 3 * page, first), "own store across pages was not stamped");
+    require(faults.count() == before, "an own store across armed pages took a write fault");
+    for (unsigned repeat = 0; repeat < 4; ++repeat) {
+        StoreOwnBytes(address + page * 6, source.size(), [&] { std::memcpy(data + page * 6, source.data(), source.size()); });
+    }
+    require(faults.count() == before, "repeated own stores took write faults");
+    const auto settled = CollectWritesUncached(address, mapping.size);
+    require(UnchangedSinceCollected(address, mapping.size, settled), "own stores left the range dirty");
+    data[page * 5] = std::byte{7};
+    CollectWritesUncached(address, mapping.size);
+    require(!UnchangedSinceCollected(address + page * 5, page, settled), "guest write after own stores was lost");
+    std::cout << "Own store fault tests passed\n";
+}
+#endif
+
 void run() {
     constexpr std::size_t part = 65536;
     Mapping mapping(2u << 20u);
@@ -286,6 +354,9 @@ int main(int argc, char** argv) {
 #endif
             run();
             smallStores();
+#ifdef __APPLE__
+            ownStoresDoNotFault();
+#endif
 #ifdef __linux__
             require(directMappings() == before, "physical backing write views leaked");
 #endif
@@ -293,3 +364,4 @@ int main(int argc, char** argv) {
         }
     } catch (const std::exception& error) { std::cerr << error.what() << '\n'; return 1; }
 }
+

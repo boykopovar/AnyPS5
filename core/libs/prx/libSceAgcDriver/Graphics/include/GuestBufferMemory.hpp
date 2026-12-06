@@ -141,6 +141,7 @@ bool ImportsHeldByThisThread();
 bool WatchedAfterSettle(const Context& context, std::uint64_t address, std::size_t bytes);
 void SettleOwnImports(const Context& context, std::uint64_t address, std::size_t bytes);
 std::shared_ptr<HostImport> UnregisteredHostImport(const Context& context, std::uint64_t address, std::size_t bytes);
+bool HostImportBuffers(const Context& context, std::vector<VkBuffer>& buffers, std::vector<std::shared_ptr<void>>& keep, std::size_t limit);
 void SetHostImportWindow(std::uint64_t bytes);
 // Tests: the window of one large registered range (64 MiB) and the import budget (0: the configured one).
 void SetHostImportRangeWindow(std::uint64_t bytes);
@@ -212,7 +213,11 @@ struct MirrorPublishEntry {
 template<typename TRange>
 void OverlappedRanges(std::span<const TRange> sorted, std::size_t first, std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::vector<std::size_t>& indices) {
     indices.clear();
+    if (first >= sorted.size()) return;
+    const auto low = sorted[first].begin;
+    const auto high = sorted.back().end;
     for (const auto& [begin, end] : writes) {
+        if (end <= low || begin >= high) continue;
         auto it = std::partition_point(sorted.begin() + static_cast<std::ptrdiff_t>(first), sorted.end(), [&](const TRange& range) { return range.end <= begin; });
         for (; it != sorted.end() && it->begin < end; ++it) indices.push_back(static_cast<std::size_t>(it - sorted.begin()));
     }
@@ -482,6 +487,7 @@ public:
     const std::vector<std::pair<std::uint64_t, std::uint64_t>>& Writes() const { return writes; }
     // Whether any written range lives in a copied buffer, so a write-back must run once the GPU is done.
     bool HasCopiedWrites() const;
+    void HostReadBuffers(std::vector<VkBuffer>& buffers) const;
     // Reports writes into host-imported memory (made by the GPU in place, or copied back into it by
     // RecordCopyBacks) to the write tracking now.
     void MarkDirectWrites() const;

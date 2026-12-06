@@ -187,8 +187,8 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
     if (drawCache.contains(key)) return true;
     if (!drawKeySightings) drawKeySightings.emplace(DrawKeySightingKeys());
     bool seen = drawKeySightings->SeenBefore(key);
-    const auto& pending = drawRelocationPending;
-    if (pending.key == key && pending.identity != 0) {
+    if (finishingRelocation != nullptr && finishingRelocation->key == key && finishingRelocation->identity != 0) {
+        const auto& pending = *finishingRelocation;
         if (pending.alias != 0) {
             const auto trial = drawRelocationTrials.find(pending.identity);
             if (drawKeySightings->SeenBefore(pending.alias ^ 0x9e3779b97f4a7c15ull) && trial != drawRelocationTrials.end()) {
@@ -288,7 +288,7 @@ void Driver::insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<Disp
         for (const auto& variants : last->second->stages) {
             for (const auto& variant : variants) accountDrawVariant(*variant, false);
         }
-        if (traceDrawCache()) traceInsert(traceKeysEvicted, last->first);
+        if (traceDrawCacheDetails()) traceInsert(traceKeysEvicted, last->first);
         if (const auto shapeOf = drawShapes.find(last->second->shape); shapeOf != drawShapes.end() && shapeOf->second == last->first) drawShapes.erase(shapeOf);
         drawOrder.erase(last->second->order);
         drawCache.erase(last);

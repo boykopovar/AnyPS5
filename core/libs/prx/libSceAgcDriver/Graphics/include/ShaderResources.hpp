@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <initializer_list>
 #include <chrono>
 #include <limits>
 #include <list>
@@ -140,6 +141,24 @@ public:
     // The layout for `key` (binding, type, count, stage flags per binding, as ShaderResources builds
     // it from `bindings`), created on first use.
     VkDescriptorSetLayout Layout(std::span<const std::uint32_t> key, std::span<const VkDescriptorSetLayoutBinding> bindings, bool updateAfterBind = false, std::span<const VkDescriptorBindingFlags> flags = {});
+    struct LayoutBinding {
+        VkDescriptorSetLayoutBinding layout;
+        VkDescriptorBindingFlags flags;
+        std::uint32_t set;
+    };
+    struct LayoutPlan {
+        std::vector<LayoutBinding> schema;
+        std::vector<std::vector<std::size_t>> allocationIndices;
+        std::array<std::vector<std::uint32_t>, 2> keys;
+        std::array<std::vector<VkDescriptorBindingFlags>, 2> flags;
+        std::array<std::vector<VkDescriptorPoolSize>, 2> sizes;
+        std::array<VkDescriptorSetLayout, 2> layouts{};
+        bool split = false;
+        bool updateAfterBind = false;
+        bool uniqueBindings = false;
+    };
+    std::shared_ptr<const LayoutPlan> PrepareLayouts(std::span<const LayoutBinding> schema, bool split, bool updateAfterBind, std::span<const std::span<const std::size_t>> allocationIndices = {});
+    std::shared_ptr<const LayoutPlan> CurrentLayoutPlan() const;
     struct SetAllocation {
         VkDescriptorSet set = VK_NULL_HANDLE;
         VkDescriptorPool pool = VK_NULL_HANDLE;
@@ -186,6 +205,7 @@ private:
     std::map<std::pair<VkDescriptorSetLayout, std::uint32_t>, std::vector<SetAllocation>> recycled;
     std::vector<SetAllocation> kept;
     Stats stats;
+    std::shared_ptr<const LayoutPlan> lastLayoutPlan;
 };
 
 enum class ContentKeyComponent : std::size_t { Layout, BufferWord0, BufferWord1, BufferWord2, BufferWord3, Image, Sampler, ShaderData, Other, DrawTarget, Count };
@@ -284,10 +304,10 @@ public:
     VkDescriptorSetLayout Layout() const;
     std::vector<VkDescriptorSetLayoutBinding> LayoutBindings() const;
     bool LayoutUpdateAfterBind() const;
-    std::span<const VkDescriptorBindingFlags> LayoutBindingFlags() const { return layoutBindingFlags; }
+    std::span<const VkDescriptorBindingFlags> LayoutBindingFlags() const { return layoutPlan != nullptr ? std::span<const VkDescriptorBindingFlags>(layoutPlan->flags[0]) : std::span<const VkDescriptorBindingFlags>(layoutBindingFlags); }
     VkDescriptorSetLayout FragmentLayout() const { return fragment.layout; }
     bool SplitSets() const { return splitSets; }
-    PipelineSetLayouts SetLayouts() const { return {_layout, fragment.layout, splitSets, layoutKey, fragmentLayoutKey}; }
+    PipelineSetLayouts SetLayouts() const { return {_layout, fragment.layout, splitSets, LayoutKey(), FragmentLayoutKey()}; }
     void RequireGuestBuffers() const { requireGuestBuffers(); }
     void Bind(VkCommandBuffer commands, VkPipelineBindPoint bindPoint, VkPipelineLayout layout) const;
     struct DrawBindings {
@@ -397,8 +417,8 @@ public:
     bool HasCachedStorageImages() const;
     bool HoldsReleasedTexture() const;
     std::uint32_t TableElements() const { return tableElements[0] + tableElements[1]; }
-    const std::vector<std::uint32_t>& LayoutKey() const { return layoutKey; }
-    const std::vector<std::uint32_t>& FragmentLayoutKey() const { return fragmentLayoutKey; }
+    const std::vector<std::uint32_t>& LayoutKey() const { return layoutPlan != nullptr ? layoutPlan->keys[0] : layoutKey; }
+    const std::vector<std::uint32_t>& FragmentLayoutKey() const { return layoutPlan != nullptr ? layoutPlan->keys[1] : fragmentLayoutKey; }
     // Debug aid: each bound guest resource with the fraction of sampled bytes that are nonzero.
     std::string Describe() const;
 
@@ -434,6 +454,7 @@ public:
     static std::size_t LookupLogCapacity();
     bool ChecksFaults() const { return bda != nullptr; }
     void CheckFaults() const;
+    void HostReadBuffers(std::vector<VkBuffer>& buffers) const;
     // `shaders` are the stages the object was built from, in build order (a recorded draw's vertex
     // and fragment stages, or one compute stage): their bindings are walked like the build did.
     // How a Revalidate proved (or refused) the object, for the [recipe] line: the proof path taken
@@ -565,9 +586,39 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsLeftInPlace(const DrawBindings& bindings) const;
     bool dataBufferHolds(std::size_t allocation, std::span<const std::uint32_t> words) const;
 
+    class AllocationIndices {
+    public:
+        AllocationIndices() = default;
+        AllocationIndices(std::initializer_list<std::size_t> indices) : owned(indices) {}
+        void Borrow(const std::vector<std::size_t>& indices) { owned.clear(); borrowed = &indices; used = 0; }
+        void push_back(std::size_t index) {
+            if (borrowed != nullptr && used < borrowed->size() && (*borrowed)[used] == index) {
+                ++used;
+                return;
+            }
+            if (borrowed != nullptr) {
+                owned.assign(borrowed->begin(), borrowed->begin() + static_cast<std::ptrdiff_t>(used));
+                borrowed = nullptr;
+            }
+            owned.push_back(index);
+        }
+        std::size_t size() const { return borrowed != nullptr ? used : owned.size(); }
+        bool empty() const { return size() == 0; }
+        const std::size_t* data() const { return borrowed != nullptr ? borrowed->data() : owned.data(); }
+        const std::size_t* begin() const { return data(); }
+        const std::size_t* end() const { return empty() ? data() : data() + size(); }
+        const std::size_t& front() const { return data()[0]; }
+        const std::size_t& back() const { return data()[size() - 1]; }
+        const std::size_t& operator[](std::size_t index) const { return data()[index]; }
+    private:
+        const std::vector<std::size_t>* borrowed = nullptr;
+        std::size_t used = 0;
+        std::vector<std::size_t> owned;
+    };
+
     struct Binding {
         VkDescriptorSetLayoutBinding layout;
-        std::vector<std::size_t> allocations;
+        AllocationIndices allocations;
         std::vector<std::size_t> imageAllocations;
         VkDescriptorBindingFlags flags = 0;
         std::int32_t set = -1;
@@ -618,6 +669,7 @@ private:
     // through the recorder), the rest of the upload, the BDA objects, the descriptor writes and the
     // reusability record. build runs both.
     void build(std::span<const CompiledShader> shaders, const ColorTarget* target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes);
+    bool prepareLayoutPlan();
     void buildPrepare(std::span<const CompiledShader> shaders, const ColorTarget* target, std::uint32_t colorAttachments, std::uint64_t indexAddress, std::size_t indexBytes);
     void buildComplete();
     // APS5_PROFILE_DRAW: closes the current sub-phase of the build into the [resources] totals.
@@ -777,6 +829,8 @@ private:
     // Today's per-element walk (APS5_NO_EPOCH_REVALIDATE=1).
     bool fastRevalidateEach();
     Context context;
+    std::shared_ptr<const DescriptorCache::LayoutPlan> layoutPlan;
+    std::shared_ptr<const DescriptorCache::LayoutPlan> constructionPlan;
     std::vector<std::uint32_t> layoutKey;
     GuestBufferMemory guestMemory;
     std::shared_ptr<ShaderResources> afterRunSelf;
