@@ -674,6 +674,23 @@ std::vector<Domain::VirtualAddress> CodeInstructionCollector::Collect(const std:
                                     info.FlowKind == Codegen::ControlFlowKind::Return ||
                                     info.FlowKind == Codegen::ControlFlowKind::Trap;
             if (crossing) {
+                if (address == begin) {
+                    bool tailHasFsPrefix = false;
+                    for (auto probe = address; probe < end; ++probe) {
+                        const auto byte = bytes[offset + probe - address];
+                        if (byte == 0x64) { tailHasFsPrefix = true; break; }
+                        if (byte != 0x66 && byte != 0x67 && byte != 0xf0 && byte != 0xf2 && byte != 0xf3 &&
+                            byte != 0x2e && byte != 0x36 && byte != 0x3e && byte != 0x26 && (byte < 0x40 || byte > 0x4f)) break;
+                    }
+                    if (tailHasFsPrefix) {
+                        try {
+                            static_cast<void>(decoder.DecodeInstruction(bytes.data() + offset, end - address));
+                        } catch (const Codegen::CodegenException& error) {
+                            throw Domain::RelinkerException(std::string("Code analysis: ") + error.what(), address);
+                        }
+                        throw Domain::RelinkerException("Code analysis: Instruction truncated after prefixes", address);
+                    }
+                }
                 const bool tls = info.HasMemoryOperand && (info.SegmentPrefix == 0x64 || info.SegmentPrefix == 0x65);
                 const bool intoNext = nextUnwind != unwindRanges.end() && address + info.Length > nextUnwind->first;
                 if (!terminator || tls || intoNext) {
