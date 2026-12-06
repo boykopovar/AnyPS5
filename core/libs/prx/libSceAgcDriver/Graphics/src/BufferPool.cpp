@@ -760,12 +760,18 @@ VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap, bool* kept) {
             for (const auto& slot : slots) bytes += destroy(slot.allocation, true);
         }
     }
+    const auto typeOnHeap = [&](std::uint32_t type) { return !heap.has_value() || type >= memoryProperties.memoryTypeCount || memoryProperties.memoryTypes[type].heapIndex == *heap; };
     for (;;) {
         std::unique_ptr<SlabBlock> released;
         {
             std::lock_guard lock(slabMutex);
-            const auto found = std::find_if(slabBlocks.begin(), slabBlocks.end(), [](const auto& entry) { return entry.second->used == 0; });
-            if (found == slabBlocks.end()) break;
+            const auto empty = [](const auto& entry) { return entry.second->used == 0; };
+            const auto onHeap = [&](const auto& entry) { return typeOnHeap(static_cast<std::uint32_t>(entry.second->slab >> 40u)); };
+            const auto found = std::find_if(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && onHeap(entry); });
+            if (found == slabBlocks.end()) {
+                if (kept != nullptr && std::any_of(slabBlocks.begin(), slabBlocks.end(), [&](const auto& entry) { return empty(entry) && !onHeap(entry); })) *kept = true;
+                break;
+            }
             auto& slab = slabs.at(found->second->slab);
             slab.available.erase(std::find(slab.available.begin(), slab.available.end(), found->second.get()));
             --slab.blocks;
@@ -776,7 +782,7 @@ VkDeviceSize BufferPool::trim(std::optional<std::uint32_t> heap, bool* kept) {
         freeBlock(*released);
         bytes += SlabBlockBytes(released->slotBytes);
     }
-    return bytes + trimImageBlocks();
+    return bytes + trimImageBlocks(heap, kept);
 }
 
 void BufferPool::Put(const BufferAllocation& allocation) noexcept {
@@ -1054,14 +1060,18 @@ void BufferPool::releaseImageAllocation(const ImageAllocation& allocation) noexc
     MemoryAccounting::Free(freeMemory, device, released->memory);
 }
 
-VkDeviceSize BufferPool::trimImageBlocks() {
+VkDeviceSize BufferPool::trimImageBlocks(std::optional<std::uint32_t> heap, bool* kept) {
     VkDeviceSize bytes = 0;
+    const auto onHeap = [&](const auto& entry) { return !heap.has_value() || entry.second->memoryType >= memoryProperties.memoryTypeCount || memoryProperties.memoryTypes[entry.second->memoryType].heapIndex == *heap; };
     for (;;) {
         std::unique_ptr<ImageBlock> released;
         {
             std::lock_guard lock(imageMutex);
-            const auto found = std::find_if(imageBlocks.begin(), imageBlocks.end(), [](const auto& entry) { return entry.second->allocations == 0; });
-            if (found == imageBlocks.end()) break;
+            const auto found = std::find_if(imageBlocks.begin(), imageBlocks.end(), [&](const auto& entry) { return entry.second->allocations == 0 && onHeap(entry); });
+            if (found == imageBlocks.end()) {
+                if (kept != nullptr && std::any_of(imageBlocks.begin(), imageBlocks.end(), [&](const auto& entry) { return entry.second->allocations == 0 && !onHeap(entry); })) *kept = true;
+                break;
+            }
             auto& block = *found->second;
             unlinkImageBlock(block);
             if (block.retained) retainedImageSlabBytes.fetch_sub(imageBlockBytes, std::memory_order_relaxed);

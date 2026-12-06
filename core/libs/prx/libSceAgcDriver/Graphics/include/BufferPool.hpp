@@ -107,7 +107,7 @@ private:
     void linkImageBlock(ImageBlock& block) noexcept;
     void unlinkImageBlock(ImageBlock& block) noexcept;
     void releaseImageAllocation(const ImageAllocation& allocation) noexcept;
-    VkDeviceSize trimImageBlocks();
+    VkDeviceSize trimImageBlocks(std::optional<std::uint32_t> heap = std::nullopt, bool* kept = nullptr);
     struct SlabBlock {
         VkDeviceMemory memory = VK_NULL_HANDLE;
         std::byte* mapping = nullptr;
