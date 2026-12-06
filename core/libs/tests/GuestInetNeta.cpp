@@ -113,6 +113,18 @@ int main() {
     Require(inet_neta_nid_postfix(0x0a000000u, nullptr, 16) == nullptr);
     Require(*__error_nid_postfix() == 14);
 
+    *__error_nid_postfix() = 0;
+    Require(inet_neta_nid_postfix(0x0a000000u, nullptr, 0) == nullptr);
+    Require(*__error_nid_postfix() == 14);
+
+    *__error_nid_postfix() = 0;
+    Require(inet_neta_nid_postfix(0x0a000000u, nullptr, 1) == nullptr);
+    Require(*__error_nid_postfix() == 14);
+
+    *__error_nid_postfix() = 0;
+    Require(inet_neta_nid_postfix(0u, nullptr, 1) == nullptr);
+    Require(*__error_nid_postfix() == 14);
+
     MappedPages pages(2);
     std::memset(pages.base, 'z', pages.pageSize);
     pages.ProtectPage(1, false, false);

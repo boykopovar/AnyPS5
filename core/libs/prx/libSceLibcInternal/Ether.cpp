@@ -40,13 +40,12 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
-#include <cstring>
 #include <limits>
-#include <string>
 
 namespace {
 
 constexpr std::size_t EtherTextBytes = 18;
+constexpr std::size_t MaxEtherScanBytes = 4096;
 
 struct SavedErrnos {
     int host = errno;
@@ -57,27 +56,102 @@ struct SavedErrnos {
     }
 };
 
-bool CopyGuestEtherText(const char* text, std::string& out) {
-    out.clear();
-    const SavedErrnos saved;
-    const auto base = reinterpret_cast<std::uintptr_t>(text);
+struct GuestEtherReader {
+    std::uintptr_t base = 0;
     std::size_t offset = 0;
-    for (;;) {
-        if (offset > std::numeric_limits<std::uintptr_t>::max() - base) return false;
-        const auto current = base + offset;
-        const std::size_t toPageEnd = 4096 - (current % 4096);
-        const std::size_t chunk = toPageEnd < 64 ? toPageEnd : 64;
-        char buffer[64]{};
-        const void* source = reinterpret_cast<const void*>(current);
-        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, chunk);
-        if (!GuestCopyIn_nid_no_patch(buffer, source, chunk)) return false;
-        if (const auto* end = static_cast<const char*>(std::memchr(buffer, '\0', chunk))) {
-            out.append(buffer, static_cast<std::size_t>(end - buffer));
-            return true;
+    std::size_t buffered = 0;
+    std::size_t cursor = 0;
+    bool faulted = false;
+    char buffer[64]{};
+
+    bool Peek(char& out) {
+        if (cursor == buffered) {
+            if (offset >= MaxEtherScanBytes || offset > std::numeric_limits<std::uintptr_t>::max() - base) {
+                faulted = true;
+                return false;
+            }
+            const auto current = base + offset;
+            const std::size_t toPageEnd = 4096 - (current % 4096);
+            const std::size_t remaining = MaxEtherScanBytes - offset;
+            const std::size_t pageClamped = toPageEnd < 64 ? toPageEnd : 64;
+            const std::size_t chunk = pageClamped < remaining ? pageClamped : remaining;
+            const void* source = reinterpret_cast<const void*>(current);
+            GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, chunk);
+            if (!GuestCopyIn_nid_no_patch(buffer, source, chunk)) {
+                faulted = true;
+                return false;
+            }
+            buffered = chunk;
+            cursor = 0;
+            offset += chunk;
         }
-        out.append(buffer, chunk);
-        offset += chunk;
+        out = buffer[cursor];
+        return true;
     }
+
+    void Advance() {
+        ++cursor;
+    }
+};
+
+bool IsAsciiSpace(char ch) {
+    return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\v' || ch == '\f' || ch == '\r';
+}
+
+int HexDigitValue(char ch) {
+    if (ch >= '0' && ch <= '9') return ch - '0';
+    if (ch >= 'a' && ch <= 'f') return ch - 'a' + 10;
+    if (ch >= 'A' && ch <= 'F') return ch - 'A' + 10;
+    return -1;
+}
+
+bool ParseHexOctet(GuestEtherReader& reader, bool requireColon, std::uint8_t& octet) {
+    char ch = '\0';
+    for (;;) {
+        if (!reader.Peek(ch)) return false;
+        if (!IsAsciiSpace(ch)) break;
+        reader.Advance();
+    }
+    bool negative = false;
+    if (ch == '+' || ch == '-') {
+        negative = (ch == '-');
+        reader.Advance();
+        if (!reader.Peek(ch)) return false;
+    }
+    unsigned long value = 0;
+    bool overflow = false;
+    bool hasDigit = false;
+    if (ch == '0') {
+        hasDigit = true;
+        reader.Advance();
+        if (!reader.Peek(ch)) return false;
+        if (ch == 'x' || ch == 'X') {
+            reader.Advance();
+            if (!reader.Peek(ch)) return false;
+            if (HexDigitValue(ch) < 0) {
+                if (requireColon) return false;
+                octet = 0;
+                return true;
+            }
+        }
+    }
+    for (;;) {
+        if (!reader.Peek(ch)) return false;
+        const int digit = HexDigitValue(ch);
+        if (digit < 0) break;
+        hasDigit = true;
+        if (value > (std::numeric_limits<unsigned long>::max() - static_cast<unsigned long>(digit)) / 16ul) {
+            overflow = true;
+        } else {
+            value = value * 16ul + static_cast<unsigned long>(digit);
+        }
+        reader.Advance();
+    }
+    if (!hasDigit) return false;
+    unsigned int result = overflow ? static_cast<unsigned int>(std::numeric_limits<unsigned long>::max()) : static_cast<unsigned int>(value);
+    if (negative) result = 0u - result;
+    octet = static_cast<std::uint8_t>(result);
+    return true;
 }
 
 }
@@ -85,11 +159,21 @@ bool CopyGuestEtherText(const char* text, std::string& out) {
 extern "C" EtherAddress* APS5_VABI ether_aton_nid_postfix(const char* text) {
     static EtherAddress address;
     if (text == nullptr) return nullptr;
-    std::string copied;
-    if (!CopyGuestEtherText(text, copied)) return nullptr;
-    unsigned int octets[6];
-    if (std::sscanf(copied.c_str(), "%x:%x:%x:%x:%x:%x", &octets[0], &octets[1], &octets[2], &octets[3], &octets[4], &octets[5]) != 6) return nullptr;
-    for (std::size_t i = 0; i < 6; ++i) address.octet[i] = static_cast<std::uint8_t>(octets[i]);
+    EtherAddress parsed{};
+    {
+        const SavedErrnos saved;
+        GuestEtherReader reader{reinterpret_cast<std::uintptr_t>(text)};
+        for (std::size_t i = 0; i < 6; ++i) {
+            const bool needColon = (i < 5);
+            if (!ParseHexOctet(reader, needColon, parsed.octet[i])) return nullptr;
+            if (needColon) {
+                char colon = '\0';
+                if (!reader.Peek(colon) || colon != ':') return nullptr;
+                reader.Advance();
+            }
+        }
+    }
+    address = parsed;
     return &address;
 }
 

@@ -35,6 +35,10 @@ constexpr int MessageTooLong = 40;
 }
 
 extern "C" char* APS5_VABI inet_neta_nid_postfix(std::uint32_t source, char* destination, std::size_t size) {
+    if (destination == nullptr) {
+        *__error_nid_postfix() = BadAddress;
+        return nullptr;
+    }
     char local[16]{};
     std::size_t pos = 0;
     std::size_t remaining = size;

@@ -96,6 +96,9 @@ int main() {
     const std::uint8_t truncated[6] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
     ExpectOctets(ether_aton_nid_postfix("100:0:0:0:0:0"), truncated);
 
+    const std::uint8_t prefixed[6] = {0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
+    ExpectOctets(ether_aton_nid_postfix("  0x0a:0X0b:c:d:e:f"), prefixed);
+
     MappedPages pages(2);
     pages.ProtectPage(1, false, false);
 
@@ -127,6 +130,20 @@ int main() {
     *__error_nid_postfix() = 81;
     ExpectOctets(ether_aton_nid_postfix(exactText), mac);
     Require(*__error_nid_postfix() == 81);
+
+    constexpr char spaceTerminatedText[] = "00:11:22:aa:bb:cc ";
+    auto* spaceTerminated = reinterpret_cast<char*>(pages.base + pages.pageSize - (sizeof(spaceTerminatedText) - 1));
+    std::memcpy(spaceTerminated, spaceTerminatedText, sizeof(spaceTerminatedText) - 1);
+    *__error_nid_postfix() = 83;
+    ExpectOctets(ether_aton_nid_postfix(spaceTerminated), mac);
+    Require(*__error_nid_postfix() == 83);
+
+    MappedPages boundedPages(3);
+    std::memset(boundedPages.base, ' ', boundedPages.pageSize * 2);
+    boundedPages.ProtectPage(2, false, false);
+    *__error_nid_postfix() = 84;
+    Require(ether_aton_nid_postfix(reinterpret_cast<const char*>(boundedPages.base)) == nullptr);
+    Require(*__error_nid_postfix() == 84);
 
     auto* unterminated = reinterpret_cast<char*>(pages.base + pages.pageSize - (sizeof(sampleText) - 1));
     std::memcpy(unterminated, sampleText, sizeof(sampleText) - 1);
