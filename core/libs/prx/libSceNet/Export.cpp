@@ -4200,11 +4200,17 @@ int APS5_VABI sceNetSyncCreate(NetSyncObject* sync, std::uint32_t signals, const
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (!sync) return fail(NET_EINVAL);
     const int savedErrno = errno;
-    if (!GuestWritable_nid_no_patch(sync, sizeof(*sync))) {
-        return fail(NET_EFAULT);
+    int result = 0;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(sync, sizeof(*sync));
+        writable = write.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
+        if (writable) result = create_sync(sync, signals, name);
     }
     errno = savedErrno;
-    const int result = create_sync(sync, signals, name);
+    if (!writable) {
+        return fail(NET_EFAULT);
+    }
     return result < 0 ? fail_with_status(result) : result;
 }
 
@@ -4212,11 +4218,16 @@ int APS5_VABI sceNetSyncDestroy(NetSyncObject* sync) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (!sync) return fail(NET_EINVAL);
     const int savedErrno = errno;
-    if (!GuestWritable_nid_no_patch(sync, sizeof(*sync))) {
-        return fail(NET_EFAULT);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(sync, sizeof(*sync));
+        writable = write.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
+        if (writable) destroy_sync(sync);
     }
     errno = savedErrno;
-    destroy_sync(sync);
+    if (!writable) {
+        return fail(NET_EFAULT);
+    }
     return 0;
 }
 
