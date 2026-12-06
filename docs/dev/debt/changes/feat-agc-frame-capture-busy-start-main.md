@@ -1,9 +1,5 @@
 # libSceAgcDriver
 
-## change [Frame capture]
-
-- [Frame capture](../../../core/libs/prx/libSceAgcDriver/Execution/src/FrameRecorder.cpp) (libSceAgcDriver) throws on macOS. Section views, aliases of one direct memory block and file views replay as separate private memory, so a store through one alias is not seen through another. CPU stores during the frames are recorded only in private memory on Windows (at the alias written) and in registered ranges and private anonymous memory on Linux (at every alias of direct memory mapped more than once). Pages outside the write watch are compared with their last recorded bytes at each memory delta, so GPU writes there are recorded too and replay over the replay's own. Title image pages are recorded only when changed and holding a shader header or its arrays. Linux omits no-access pages (Windows records them unreadable) and records file mapping pages past the file's end as unreadable.
-
 ## add Functional
 
 - [Frame capture start](../../../core/libs/prx/libSceAgcDriver/Execution/src/FrameRecorder.cpp) (libSceAgcDriver) - a capture starts only at a frame boundary where the driver idles within 10 s or, with `APS5_FRAME_CAPTURE_BUSY_START_MS`, where every busy queue is parked on a REWIND or `WAIT_REG_MEM` only the title releases and a replay can resume each submission in flight; it gives up after 600 refused boundaries. The timeout bounds the wait before the snapshot. Admission stays held until the snapshot is read and verified, including on an attempt refused after verification. How long a title at seconds per dispatch needs to park is not measured. Closes when: a capture of a title started with queues parked replays to its reference frames.

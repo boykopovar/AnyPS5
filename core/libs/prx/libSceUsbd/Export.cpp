@@ -751,29 +751,46 @@ std::int32_t APS5_VABI sceUsbdSetConfiguration(void* deviceHandle, std::int32_t 
 }
 
 std::int32_t APS5_VABI sceUsbdSubmitTransfer(UsbdTransfer* transfer) {
-    if (transfer == nullptr || transfer->deviceHandle == nullptr) return SCE_USBD_ERROR_INVALID_ARG;
+    if (transfer == nullptr) return SCE_USBD_ERROR_INVALID_ARG;
+    UsbdTransfer submitted{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&submitted, transfer, offsetof(UsbdTransfer, isoPacketDescriptors));
+    errno = savedErrno;
+    if (!copied || submitted.deviceHandle == nullptr) return SCE_USBD_ERROR_INVALID_ARG;
     auto& state = State();
     {
         std::lock_guard lock(state.mutex);
-        if (transfer->numIsoPackets > IsoCapacity(state, transfer)) return SCE_USBD_ERROR_INVALID_ARG;
+        if (submitted.numIsoPackets > IsoCapacity(state, transfer)) return SCE_USBD_ERROR_INVALID_ARG;
     }
-    if (transfer->length < 0 || (transfer->length > 0 && transfer->buffer == nullptr)) return SCE_USBD_ERROR_INVALID_ARG;
-    auto* handle = KnownHandle(transfer->deviceHandle, __func__);
-    if ((transfer->flags & ~SUPPORTED_TRANSFER_FLAGS) != 0) throw std::runtime_error(std::string(__func__) + ": transfer flags " + std::to_string(transfer->flags) + " are not supported");
-    if (transfer->numIsoPackets < 0) return SCE_USBD_ERROR_INVALID_ARG;
-    auto* host = libusb_alloc_transfer(transfer->numIsoPackets);
+    if (submitted.length < 0 || (submitted.length > 0 && submitted.buffer == nullptr)) return SCE_USBD_ERROR_INVALID_ARG;
+    auto* handle = KnownHandle(submitted.deviceHandle, __func__);
+    if ((submitted.flags & ~SUPPORTED_TRANSFER_FLAGS) != 0) throw std::runtime_error(std::string(__func__) + ": transfer flags " + std::to_string(submitted.flags) + " are not supported");
+    if (submitted.numIsoPackets < 0) return SCE_USBD_ERROR_INVALID_ARG;
+    std::vector<UsbdIsoPacketDescriptor> packets;
+    try {
+        packets.resize(static_cast<std::size_t>(submitted.numIsoPackets));
+    } catch (const std::bad_alloc&) {
+        return ToGuestError(LIBUSB_ERROR_NO_MEM);
+    }
+    if (!packets.empty()) {
+        const int packetErrno = errno;
+        const bool read = GuestCopyIn_nid_no_patch(packets.data(), reinterpret_cast<const std::uint8_t*>(transfer) + offsetof(UsbdTransfer, isoPacketDescriptors), packets.size() * sizeof(UsbdIsoPacketDescriptor));
+        errno = packetErrno;
+        if (!read) return SCE_USBD_ERROR_INVALID_ARG;
+    }
+    auto* host = libusb_alloc_transfer(submitted.numIsoPackets);
     if (host == nullptr) return ToGuestError(LIBUSB_ERROR_NO_MEM);
     host->dev_handle = handle;
-    host->flags = transfer->flags;
-    host->endpoint = transfer->endpoint;
-    host->type = transfer->type;
-    host->timeout = transfer->timeout;
-    host->length = transfer->length;
-    host->buffer = transfer->buffer;
+    host->flags = submitted.flags;
+    host->endpoint = submitted.endpoint;
+    host->type = submitted.type;
+    host->timeout = submitted.timeout;
+    host->length = submitted.length;
+    host->buffer = submitted.buffer;
     host->user_data = transfer;
     host->callback = CompleteTransfer;
-    host->num_iso_packets = transfer->numIsoPackets;
-    for (int packet = 0; packet < transfer->numIsoPackets; ++packet) host->iso_packet_desc[packet].length = transfer->isoPacketDescriptors[packet].length;
+    host->num_iso_packets = submitted.numIsoPackets;
+    for (std::size_t packet = 0; packet < packets.size(); ++packet) host->iso_packet_desc[packet].length = packets[packet].length;
     {
         std::lock_guard lock(state.mutex);
         if (!state.inFlight.emplace(transfer, host).second) {
