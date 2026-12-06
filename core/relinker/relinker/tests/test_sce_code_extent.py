@@ -216,6 +216,17 @@ def entry_extrq_after_code_fixture():
     return image, plt
 
 
+def fini_extrq_after_code_fixture():
+    image, plt = fixture(plt_at=PLT_BEFORE_CODE)
+    fini = FUNCTION + FUNCTION_SIZE
+    image[fini:fini + 0x30] = b"\x90" * 0x30
+    image[fini:fini + len(EXTRQ_ENTRY)] = EXTRQ_ENTRY
+    count = struct.unpack_from("<Q", image, 120 + 32)[0] // 16
+    struct.pack_into("<qQqQ", image, 0x400 + (count - 1) * 16, 13, fini, 0, 0)
+    struct.pack_into("<QQ", image, 120 + 32, (count + 1) * 16, (count + 1) * 16)
+    return image, plt
+
+
 def lea_fixture(target, gap_bytes):
     image, plt = fixture(early_function=True, gap_bytes=gap_bytes)
     image[FUNCTION:FUNCTION + 8] = lea_function(target) + b"\xc3"
@@ -254,6 +265,8 @@ def main():
             assert TRAILING_DATA in (work / ("sce-trailing-data-" + system + ".out")).read_bytes(), system
             run(relinker, work, "sce-entry-extrq-after-code-" + system, entry_extrq_after_code_fixture(), flags=flags)
             assert EXTRQ_ENTRY not in (work / ("sce-entry-extrq-after-code-" + system + ".out")).read_bytes(), system
+            run(relinker, work, "sce-fini-extrq-after-code-" + system, fini_extrq_after_code_fixture(), flags=flags)
+            assert EXTRQ_ENTRY not in (work / ("sce-fini-extrq-after-code-" + system + ".out")).read_bytes(), system
             for name, sce_block in (("sce", True), ("sysv", False)):
                 built = fixture(sce_block=sce_block, gap_embedded_data=True)
                 run(relinker, work, name + "-gap-embedded-data-" + system, built, flags=flags)
