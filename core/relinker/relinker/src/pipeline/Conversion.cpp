@@ -73,6 +73,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     }
     std::vector<Codegen::TrampolineSite> trampolines;
     std::optional<std::vector<Domain::CodeRange>> dataTables;
+    std::vector<Domain::CodeRange> tables;
     {
         Relinker::ElfReader reader(std::move(sourceBytes));
         const auto segments = reader.ReadProgramHeaders();
@@ -88,7 +89,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
                     }
             functions = Relinker::UnusedNidFilter::ReadExceptionFunctions(reader.GetRawBytes(), segments, {}, {});
         }
-        auto tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
+        tables = Relinker::DataTableRanges(reader.GetRawBytes(), segments, functions, pltGot, pltRelocationsSize);
         if (options.ToIntel) dataTables = tables;
         const auto loweringTarget = options.ToIntel ? Codegen::Amd64OnlyTargetFor(options.ToRosetta, options.ToAvx) : Codegen::Amd64OnlyTarget::FlushOnly;
         auto converted = Codegen::MakeAmd64OnlyConverter(loweringTarget, [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Lowering, {}, completed, total}); }, windows || macos)->Convert(reader.TakeBytes(), segments, tables);
@@ -142,7 +143,7 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
         for (const auto& region : Relinker::UnusedNidFilter::ReadExceptionFunctions(sourceBytes, headers, {}, {})) functions.push_back({region.Begin, region.End});
         if (functions.empty()) throw Domain::RelinkerException("Red-zone framing needs function bounds from the executable's .eh_frame, and it has none");
         Codegen::RedZoneFrameReport report;
-        auto framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, trampolines, report, displacements);
+        auto framed = Codegen::FrameRedZoneFunctions(sourceBytes, codeSegments, functions, trampolines, report, displacements, tables);
         for (const auto& moved : displacements) {
             if (moved.Offset > sourceBytes.size() || moved.Bytes.size() > sourceBytes.size() - moved.Offset)
                 throw Domain::RelinkerException("Red-zone displacement exceeds source image", moved.Offset);
