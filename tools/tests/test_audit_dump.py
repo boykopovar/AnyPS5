@@ -159,6 +159,27 @@ class AuditDumpTests(unittest.TestCase):
                                     "skipped eboot.bin.esbak: not a shared module (ELF type 0xfe10)",
                                     "staged eboot.bin and 1 modules"])
 
+    def test_a_self_found_by_its_header_that_cannot_be_unwrapped_is_skipped_with_a_message(self):
+        self.module("eboot.bin.esbak", SELF[:8])
+        self.module("sce_module/libc.prx")
+        source = self.root / "source"
+        messages = []
+
+        def unwrap(source_path, destination, verbose=False):
+            if Path(source_path).name == "eboot.bin.esbak":
+                raise unwrap_self.Refused("file is smaller than the SELF header area")
+            return fake_unwrap(source_path, destination, verbose)
+
+        with mock.patch.object(unwrap_self, "unwrap", side_effect=unwrap):
+            directories, extra = audit_dump.prepare(self.dump, source, log=messages.append)
+        self.assertFalse((source / "eboot.bin.esbak").exists())
+        self.assertTrue((source / "sce_module" / "libc.prx").is_file())
+        self.assertEqual(directories, [source / "sce_module"])
+        self.assertEqual(extra, [])
+        self.assertEqual(messages, ["skipped eboot.bin.esbak: not a shared module "
+                                    "(file is smaller than the SELF header area)",
+                                    "staged eboot.bin and 1 modules"])
+
     def test_an_executable_with_a_module_suffix_still_reaches_the_relinker(self):
         self.module("sce_module/odd.prx", EXECUTABLE)
         source = self.root / "source"

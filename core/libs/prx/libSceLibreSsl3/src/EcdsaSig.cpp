@@ -162,7 +162,7 @@ void APS5_VABI ECDSA_SIG_get0_nid_postfix(const LibreSsl3EcdsaSig* sig, const vo
     const bool written = read && writable && (!r || GuestCopyOut_nid_no_patch(r, &local.r, sizeof(*r))) && (!s || GuestCopyOut_nid_no_patch(s, &local.s, sizeof(*s)));
     errno = savedErrno;
     if (!written)
-        NotImplemented_nid_no_patch(__func__);
+        GuestFault_nid_no_patch(__func__);
 }
 
 void APS5_VABI ASN1_TYPE_free_nid_postfix(Asn1Type* value) {
