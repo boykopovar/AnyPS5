@@ -37,7 +37,14 @@ from the saved log.
 
 ## Frame timing log
 
-Enable `APS5_ENABLE_TIMING_LOG` at build time and run `python3 tools/frame_timing_report.py frame-timing.log --match Driver.Draw --top 10`.
+Enable `APS5_ENABLE_TIMING_LOG` at build time. The title writes `frame-timing.log` in its working directory.
+From the repository root, pass the path to that log:
+
+```sh
+python3 tools/frame_timing_report.py "/path/to/title working directory/frame-timing.log" --match Driver.Draw --top 10
+```
+
+
 The match is a case-sensitive substring of the stage name and limits the displayed stages. The denominator for
 `ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
 stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
