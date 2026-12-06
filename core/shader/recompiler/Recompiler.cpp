@@ -2224,7 +2224,7 @@ std::uint64_t resultBytes(const RecompileResult& result) {
     const auto bytes = [](const auto& values) { return vectorBytes(values); };
     auto total = static_cast<std::uint64_t>(sizeof(RecompileResult)) + bytes(result.vertexInputPatches) + bytes(result.runtimeImageResources) + bytes(result.vertexInputs) + bytes(result.parameterExports) + bytes(result.fragmentParameters) + bytes(result.stencilReferences) + bytes(result.shaderDataUserWords) + bytes(result.specialization) + bytes(result.bindings) + bytes(result.pushConstants) + bytes(result.vertexAttributes) + bytes(result.imageTablePoison) + bytes(result.imageTableRanges) + bytes(result.imageTableReadRanges) + bytes(result.bindlessTables);
     for (const auto& ranges : result.imageTableReadRanges) total += bytes(ranges);
-    for (const auto& table : result.bindlessTables) total += bytes(table.uses);
+    for (const auto& table : result.bindlessTables) total += bytes(table.uses.Values());
     for (const auto& binding : result.bindings) total += descriptorBindingBytes(binding);
     return total;
 }
