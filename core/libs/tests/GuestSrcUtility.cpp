@@ -1,8 +1,13 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
 #include "SceTypes.hpp"
+#include "prx/libkernel_sys/include/AdditionalExports.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
+#include "ProcessParametersFixture.hpp"
 #include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -27,6 +32,12 @@ constexpr int INVALID_INPUT_RATE = static_cast<int>(0x815D0004);
 constexpr int INVALID_OUTPUT_RATE = static_cast<int>(0x815D0005);
 constexpr int HANDLE_SIZE = 0x9678;
 constexpr std::uint64_t MAGIC = 0xDEADBEEFBAADF00Dull;
+
+std::array<std::byte, 64> process{};
+
+void SetProsperoSdkVersion(std::uint32_t version) {
+    std::memcpy(process.data() + 0x14, &version, sizeof(version));
+}
 
 void Require(bool value, const char* message) {
     if (value) return;
@@ -170,7 +181,6 @@ void CheckEarlyAnswers() {
         Require(sceSrcUtilityDeleteEx(bad) == INVALID_HANDLE, "delete ex needs an initialized handle");
         Require(sceSrcUtilityFlush(bad, -1, nullptr, nullptr) == INVALID_HANDLE, "flush checks the handle first");
         Require(sceSrcUtilityResample(bad, -1, nullptr, 0, nullptr, nullptr) == INVALID_HANDLE, "resample checks the handle first");
-        Require(sceSrcUtilityGetDelaySamples(bad, nullptr) == INVALID_HANDLE, "get delay samples checks the handle first");
     }
     std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
     std::uint32_t first = 0;
@@ -182,7 +192,6 @@ void CheckEarlyAnswers() {
     std::memcpy(handle.data() + 0x30, &flushed, sizeof(flushed));
     Require(sceSrcUtilityFlush(handle.data(), 0, &first, &second) == FLUSHED, "flush after a flush");
     Require(sceSrcUtilityResample(handle.data(), -1, nullptr, 0, nullptr, &second) == INVALID_POINTER, "resample refuses a negative count");
-    Require(sceSrcUtilityGetDelaySamples(handle.data(), nullptr) == INVALID_POINTER, "get delay samples needs output pointer");
     Require(first == 0 && second == 0, "flush checks write nothing");
 
     Require(sceSrcUtilityGetAjmContext(nullptr, &context) == INVALID_HANDLE && context == 7, "the context needs a handle");
@@ -258,7 +267,44 @@ void CheckResampleAndFlush() {
 
 }
 
+void CheckDelaySamples() {
+    constexpr int InvalidInputRate = static_cast<int>(0x815D0004u);
+    constexpr int InvalidOutputRate = static_cast<int>(0x815D0005u);
+    Require(sceSrcUtilityGetDelaySamples(16000, 48000) == InvalidInputRate, "an unknown input rate was not refused first");
+    Require(sceSrcUtilityGetDelaySamples(16000, 12345) == InvalidInputRate, "the input rate was not checked before the output rate");
+    Require(sceSrcUtilityGetDelaySamples(48000, 32000) == InvalidOutputRate, "an unknown output rate was taken");
+    Require(sceSrcUtilityGetDelaySamples(44100, 44100) == 0 && sceSrcUtilityGetDelaySamples(48000, 48000) == 0, "an equal rate pair has a delay");
+    Require(sceSrcUtilityGetDelaySamples(32000, 192000) == 136 && sceSrcUtilityGetDelaySamples(64000, 48000) == 12, "a table delay is wrong");
+    Require(sceSrcUtilityGetDelaySamples(192000, 44100) == 84 && sceSrcUtilityGetDelaySamples(128000, 44100) == 77, "a table delay is wrong");
+    struct Override {
+        std::int32_t inputRate;
+        std::int32_t outputRate;
+        int table;
+        int sdk500;
+    };
+    constexpr Override overrides[] = {
+        {22050, 96000, 159, 160}, {22050, 192000, 330, 324}, {24000, 44100, 61, 60},
+        {44100, 192000, 159, 160}, {176400, 44100, 50, 22}, {192000, 48000, 50, 22}};
+    const bool ps4 = sceKernelIsPs4Process() != 0;
+    std::int32_t version = 0;
+    SetProsperoSdkVersion(0x04FFFFFFu);
+    Require(sceKernelGetProsperoCompiledSdkVersion(&version) == 0 && version == 0x04FFFFFF, "the compiled SDK version was not read from the process parameters");
+    for (const auto& item : overrides) {
+        Require(sceSrcUtilityGetDelaySamples(item.inputRate, item.outputRate) == item.table, "an SDK below 5.00 took an SDK 5.00 delay");
+    }
+    SetProsperoSdkVersion(0x05000000u);
+    for (const auto& item : overrides) {
+        Require(sceSrcUtilityGetDelaySamples(item.inputRate, item.outputRate) == (ps4 ? item.table : item.sdk500), "an SDK 5.00 override does not follow the compiled SDK version");
+    }
+    Require(sceSrcUtilityGetDelaySamples(22050, 48000) == 76 && sceSrcUtilityGetDelaySamples(48000, 96000) == 41, "a pair without an SDK 5.00 override changed with the SDK version");
+}
+
 int main() {
+    if (!ProcessParametersFixture::Install(process.data(), process.size())) {
+        std::fprintf(stderr, "the process parameters fixture could not be installed\n");
+        return 2;
+    }
+    CheckDelaySamples();
     CheckHandleSize();
     CheckPriority();
     CheckGuestPointerAccess();
