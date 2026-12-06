@@ -107,6 +107,7 @@ public:
     bool WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout, bool* titleWaited = nullptr);
     bool WaitSubmissionPacedFor(std::chrono::milliseconds timeout);
     bool WaitSettledFor(std::chrono::milliseconds timeout);
+    bool WaitSettledAtReleasedRewindFor(std::uint32_t queue, std::chrono::milliseconds timeout);
     void ReleaseSettled();
     bool SettledHeld();
     bool Settled();
@@ -192,7 +193,7 @@ private:
     void holdFlipBehindWork(const std::shared_ptr<FlipWork>& earlier);
     static bool flipWorkDone(const std::shared_ptr<FlipWork>& work);
     bool awaitsTitle(std::uint64_t awaited) const;
-    bool parkedOnTitle() const;
+    bool parkedOnTitle(std::optional<std::uint32_t> releasing = std::nullopt) const;
     bool submissionPaced() const;
     struct ParkResume {
         std::uint64_t address = 0;
