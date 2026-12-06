@@ -3428,6 +3428,26 @@ AjmBatchInfo PcmJobs(std::vector<std::uint8_t>& batch, std::uint32_t instance, c
     return info;
 }
 
+void TestOpusRefusedDrainKeepsPending(std::uint32_t context) {
+    const std::uint32_t instance = CreateOpus(context);
+    std::vector<std::int16_t> small(512 * 2);
+    const std::size_t smallBytes = small.size() * sizeof(std::int16_t);
+    const std::size_t packetBytes = 2 + (OPUS_STEREO[0] | (std::size_t{OPUS_STEREO[1]} << 8u));
+    DecodeSideband first{};
+    RunDecode(context, instance, OPUS_STEREO, packetBytes, small.data(), smallBytes, first);
+    Require(first.result == 0 && static_cast<std::size_t>(first.inputConsumed) == packetBytes && first.outputWritten == 512 * 2 * 2);
+    std::vector<std::uint8_t> batch(4096);
+    AjmBatchInfo info{};
+    DecodeSideband refused{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobDecode(&info, instance, OPUS_STEREO + packetBytes, 0, reinterpret_cast<void*>(std::uintptr_t{0x10}), smallBytes, &refused) == 0);
+    Require(BatchFailure(context, info) == "AJM job output buffer is unwritable");
+    DecodeSideband rest{};
+    RunDecode(context, instance, OPUS_STEREO + packetBytes, 0, small.data(), smallBytes, rest);
+    Require(rest.result == 0 && rest.inputConsumed == 0 && rest.outputWritten == (960 - 512) * 2 * 2);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestPcmRefusedOutputKeepsInstance(std::uint32_t context) {
     const std::uint32_t parameters[3] = {0, 2, 44100};
     constexpr float ratio = 0.91875f;
@@ -3758,6 +3778,7 @@ int main(int argc, char** argv) {
     TestAt9FlagRules(context);
     TestPcmResample(context);
     TestPcmRefusedOutputKeepsInstance(context);
+    TestOpusRefusedDrainKeepsPending(context);
     TestConsoleBufferJobs(context);
     TestConsoleHandWrittenJobs(context);
     TestConsoleInlineBuffer(context, argv[1]);

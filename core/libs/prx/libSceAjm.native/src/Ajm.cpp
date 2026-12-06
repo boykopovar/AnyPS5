@@ -788,16 +788,18 @@ double CatmullRom(double p0, double p1, double p2, double p3, double t) {
     return p1 + 0.5 * t * (p2 - p0 + t * (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3 + t * (3.0 * (p1 - p2) + p3 - p0)));
 }
 
-void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t channels, std::uint32_t encoding, std::size_t sampleBytes) {
+void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t channels, std::uint32_t encoding, std::size_t sampleBytes, bool writeBeforeConsuming = false) {
     auto& resampler = instance.resampler;
     if (resampler.frames.empty() || channels == 0) return;
     const std::size_t frameBytes = channels * sampleBytes;
     const std::size_t available = resampler.frames.size() / channels;
     std::vector<std::uint8_t> frame(frameBytes);
+    double position = resampler.position;
+    float ratio = resampler.ratio;
     while (outputs.Room() >= frameBytes) {
-        if (!ResamplerReady(instance, channels)) break;
-        const auto index = static_cast<std::size_t>(resampler.position);
-        const double t = resampler.position - static_cast<double>(index);
+        if (available <= 2 || position >= static_cast<double>(available - 2)) break;
+        const auto index = static_cast<std::size_t>(position);
+        const double t = position - static_cast<double>(index);
         for (std::size_t channel = 0; channel < channels; ++channel) {
             const double p0 = resampler.frames[(index - 1) * channels + channel];
             const double p1 = resampler.frames[index * channels + channel];
@@ -806,11 +808,14 @@ void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t chann
             StorePcm(CatmullRom(p0, p1, p2, p3, t), frame.data() + channel * sampleBytes, encoding);
         }
         outputs.Emit(frame.data(), frameBytes);
-        resampler.position += resampler.ratio;
+        position += ratio;
         if (resampler.change != 0.0f) {
-            resampler.ratio = std::max(0.0f, resampler.ratio + resampler.change);
+            ratio = std::max(0.0f, ratio + resampler.change);
         }
     }
+    if (writeBeforeConsuming) outputs.Flush();
+    resampler.position = position;
+    resampler.ratio = ratio;
     const auto index = resampler.position >= static_cast<double>(available) ? available : static_cast<std::size_t>(resampler.position);
     if (index > 1) {
         resampler.frames.erase(resampler.frames.begin(), resampler.frames.begin() + static_cast<std::ptrdiff_t>((index - 1) * channels));
@@ -933,7 +938,7 @@ void RunAt9(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     // reported as partial input, and the title resubmits it from the consumed offset.
     const auto superframeSize = static_cast<std::size_t>(instance.info.superframeSize);
     const auto framesInSuperframe = static_cast<std::uint32_t>(std::max(1, instance.info.framesInSuperframe));
-    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes);
+    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes, true);
     const auto segmentEnded = [&] { return instance.gapless.totalSamples != 0 && instance.segmentSamples >= instance.gapless.totalSamples; };
     for (;;) {
         if (instance.superframeRemaining == 0) consumed += RiffDataOffset(input, consumed);
@@ -1194,7 +1199,7 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     std::int32_t result = 0;
     std::size_t consumed = 0;
     std::uint32_t frames = 0;
-    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.mp3Channels, encoding, sampleBytes);
+    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.mp3Channels, encoding, sampleBytes, true);
     while (consumed < input.size()) {
         const bool progressed = frames != 0 || pcmOutputs.produced != 0;
         if (progressed && pcmOutputs.Room() < sampleBytes) break;
@@ -1491,10 +1496,11 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
         ResamplerPush(instance, values.data(), values.size() / channels, channels);
         instance.opusPending.clear();
     }
-    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes);
+    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes, true);
     if (!instance.opusPending.empty()) {
         const std::size_t bytes = std::min(instance.opusPending.size(), pcmOutputs.Room() / frameBytes * frameBytes);
         pcmOutputs.Emit(instance.opusPending.data(), bytes);
+        pcmOutputs.Flush();
         instance.opusPending.erase(instance.opusPending.begin(), instance.opusPending.begin() + static_cast<std::ptrdiff_t>(bytes));
     }
     while (consumed < input.size() && instance.opusPending.empty()) {
@@ -1738,7 +1744,7 @@ void RunAac(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
     std::int32_t result = 0;
     std::size_t consumed = 0;
     std::uint32_t frames = 0;
-    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.aacChannels, encoding, sampleBytes);
+    if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, instance.aacChannels, encoding, sampleBytes, true);
     while (consumed < input.size()) {
         const std::size_t available = input.size() - consumed;
         if (!raw && available < ADTS_HEADER_BYTES) {
