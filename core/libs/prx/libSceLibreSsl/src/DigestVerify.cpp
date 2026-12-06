@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -139,21 +140,84 @@ const RsaPkeyContext& RequireRsaContextData(const PkeyContext& context, const ch
     return RequireRsaContextData(const_cast<PkeyContext&>(context), function);
 }
 
+bool IsBuiltInDigest(const EvpMd* digest) {
+    return digest == &Sha1 || digest == EVP_md5_nid_postfix() || digest == EVP_sha256_nid_postfix() ||
+        digest == EVP_sha384_nid_postfix() || digest == EVP_sha512_nid_postfix();
+}
+
 struct RsaDigestSnapshot {
     const EvpMd* source = nullptr;
-    EvpMd value {};
+    std::shared_ptr<const EvpMd> active;
+    std::vector<std::shared_ptr<const EvpMd>> retained;
 };
 
 std::mutex gRsaDigestSnapshotsMutex;
 std::unordered_map<const RsaPkeyContext*, RsaDigestSnapshot> gRsaDigestSnapshots;
 
-void StoreRsaDigestSnapshot(const RsaPkeyContext* data, const EvpMd* source, const EvpMd* snapshot) {
+std::shared_ptr<const EvpMd> GetActiveRsaDigestSnapshot(const RsaPkeyContext* data) {
+    const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
+    const auto it = gRsaDigestSnapshots.find(data);
+    if (it == gRsaDigestSnapshots.end()) return {};
+    return it->second.active;
+}
+
+std::shared_ptr<const EvpMd> FindRsaDigestSnapshot(const RsaPkeyContext* data, const EvpMd* pointer) {
+    if (!pointer) return {};
+    const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
+    const auto it = gRsaDigestSnapshots.find(data);
+    if (it == gRsaDigestSnapshots.end()) return {};
+    if (it->second.active && it->second.active.get() == pointer) return it->second.active;
+    for (const auto& entry : it->second.retained) {
+        if (entry && entry.get() == pointer) return entry;
+    }
+    return {};
+}
+
+void RetainRsaDigestSnapshot(const RsaPkeyContext* data, std::shared_ptr<const EvpMd> snapshot) {
+    if (!snapshot) return;
+    const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
+    auto& entry = gRsaDigestSnapshots[data];
+    if (entry.active && entry.active.get() == snapshot.get()) return;
+    for (const auto& existing : entry.retained) {
+        if (existing && existing.get() == snapshot.get()) return;
+    }
+    entry.retained.push_back(std::move(snapshot));
+}
+
+void ClearActiveRsaDigestSnapshot(const RsaPkeyContext* data, bool retainOld) {
+    const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
+    const auto it = gRsaDigestSnapshots.find(data);
+    if (it == gRsaDigestSnapshots.end()) return;
+    if (retainOld && it->second.active) {
+        auto old = std::move(it->second.active);
+        bool present = false;
+        for (const auto& existing : it->second.retained) {
+            if (existing && existing.get() == old.get()) {
+                present = true;
+                break;
+            }
+        }
+        if (!present) it->second.retained.push_back(std::move(old));
+    }
+    it->second.source = nullptr;
+    it->second.active.reset();
+    if (it->second.retained.empty()) gRsaDigestSnapshots.erase(it);
+}
+
+void StoreRsaDigestSnapshot(const RsaPkeyContext* data, const EvpMd* source, std::shared_ptr<const EvpMd> snapshot) {
     const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
     if (!source || !snapshot) {
-        gRsaDigestSnapshots.erase(data);
+        const auto it = gRsaDigestSnapshots.find(data);
+        if (it != gRsaDigestSnapshots.end()) {
+            it->second.source = nullptr;
+            it->second.active.reset();
+            if (it->second.retained.empty()) gRsaDigestSnapshots.erase(it);
+        }
         return;
     }
-    gRsaDigestSnapshots[data] = RsaDigestSnapshot {source, *snapshot};
+    auto& entry = gRsaDigestSnapshots[data];
+    entry.source = source;
+    entry.active = std::move(snapshot);
 }
 
 void CopyRsaDigestSnapshot(const RsaPkeyContext* target, const RsaPkeyContext* source) {
@@ -175,10 +239,11 @@ void CopyIn(void* destination, const void* source, std::size_t bytes, const std:
 
 std::optional<EvpMd> ResolveRsaDigest(const RsaPkeyContext& data, const char* function) {
     if (!data.digest) return std::nullopt;
+    if (IsBuiltInDigest(data.digest)) return *data.digest;
     {
         const std::lock_guard<std::mutex> lock(gRsaDigestSnapshotsMutex);
         const auto it = gRsaDigestSnapshots.find(&data);
-        if (it != gRsaDigestSnapshots.end() && it->second.source == data.digest) return it->second.value;
+        if (it != gRsaDigestSnapshots.end() && it->second.source == data.digest && it->second.active) return *it->second.active;
     }
     EvpMd digest {};
     CopyIn(&digest, data.digest, sizeof(digest), std::string(function) + ": unreadable digest");
@@ -270,14 +335,27 @@ int APS5_VABI RsaControl(PkeyContext* context, int command, int argument, void* 
         const auto* digestPointer = static_cast<const EvpMd*>(pointer);
         if (!digestPointer) {
             data.digest = nullptr;
-            EraseRsaDigestSnapshot(&data);
+            ClearActiveRsaDigestSnapshot(&data, true);
             return 1;
         }
-        EvpMd digestSnapshot {};
-        CopyIn(&digestSnapshot, digestPointer, sizeof(digestSnapshot), "pkey_rsa_ctrl: unreadable digest");
-        if (!CheckPaddingDigest(&digestSnapshot, data.padding)) return 0;
-        data.digest = digestPointer;
-        StoreRsaDigestSnapshot(&data, digestPointer, &digestSnapshot);
+        if (IsBuiltInDigest(digestPointer)) {
+            if (!CheckPaddingDigest(digestPointer, data.padding)) return 0;
+            data.digest = digestPointer;
+            ClearActiveRsaDigestSnapshot(&data, true);
+            return 1;
+        }
+        auto snapshot = FindRsaDigestSnapshot(&data, digestPointer);
+        if (!snapshot) {
+            EvpMd digestSnapshot {};
+            CopyIn(&digestSnapshot, digestPointer, sizeof(digestSnapshot), "pkey_rsa_ctrl: unreadable digest");
+            if (!CheckPaddingDigest(&digestSnapshot, data.padding)) return 0;
+            snapshot = std::make_shared<const EvpMd>(digestSnapshot);
+        } else if (!CheckPaddingDigest(snapshot.get(), data.padding)) {
+            return 0;
+        }
+        const EvpMd* storedDigest = snapshot.get();
+        data.digest = storedDigest;
+        StoreRsaDigestSnapshot(&data, storedDigest, std::move(snapshot));
         return 1;
     }
     case ControlDigestInit:
@@ -546,7 +624,7 @@ int APS5_VABI EVP_DigestVerifyInit_nid_postfix(EvpMdContext* context, void** pct
     if (!localContext.pkeyContext && !pkey) return 0;
     if (engine) NotImplemented_nid_no_patch((std::string(__func__) + ": ENGINE").c_str());
     std::optional<EvpMd> localType;
-    if (type) {
+    if (type && !IsBuiltInDigest(type)) {
         EvpMd snapshot {};
         CopyIn(&snapshot, type, sizeof(snapshot), std::string(__func__) + ": unreadable digest");
         localType = snapshot;
@@ -558,21 +636,34 @@ int APS5_VABI EVP_DigestVerifyInit_nid_postfix(EvpMdContext* context, void** pct
 
     CheckedWrite pkeyContextWrite;
     auto* pkeyContext = static_cast<PkeyContext*>(localContext.pkeyContext);
-    if (!pkeyContext) {
+    std::shared_ptr<const EvpMd> existingContextSnapshot;
+    if (pkeyContext) {
+        PkeyContext localPkeyContext {};
+        CopyIn(&localPkeyContext, pkeyContext, sizeof(localPkeyContext), std::string(__func__) + ": unreadable key context");
+        RequireOurMethod(localPkeyContext, __func__);
+        pkeyContextWrite.OpenOrThrow(pkeyContext, sizeof(PkeyContext), std::string(__func__) + ": unwritable key context");
+        if (localContext.digest && !IsBuiltInDigest(localContext.digest)) {
+            const auto& rsaData = RequireRsaContextData(localPkeyContext, __func__);
+            existingContextSnapshot = FindRsaDigestSnapshot(&rsaData, localContext.digest);
+            if (!existingContextSnapshot) {
+                EvpMd existingDigest {};
+                CopyIn(&existingDigest, localContext.digest, sizeof(existingDigest), std::string(__func__) + ": unreadable digest");
+            }
+        }
+    } else {
+        if (localContext.digest && !IsBuiltInDigest(localContext.digest)) {
+            EvpMd existingDigest {};
+            CopyIn(&existingDigest, localContext.digest, sizeof(existingDigest), std::string(__func__) + ": unreadable digest");
+        }
         pkeyContext = NewContext(pkey, nullptr);
         if (!pkeyContext) return 0;
         void* rawPkeyContext = pkeyContext;
         contextWrite.WriteAtOrThrow(offsetof(EvpMdContext, pkeyContext), &rawPkeyContext, sizeof(rawPkeyContext),
             std::string(__func__) + ": unwritable digest context");
-    } else {
-        PkeyContext localPkeyContext {};
-        CopyIn(&localPkeyContext, pkeyContext, sizeof(localPkeyContext), std::string(__func__) + ": unreadable key context");
-        RequireOurMethod(localPkeyContext, __func__);
-        pkeyContextWrite.OpenOrThrow(pkeyContext, sizeof(PkeyContext), std::string(__func__) + ": unwritable key context");
     }
     contextWrite.Close();
     const auto* method = pkeyContext->method;
-    const EvpMd* digest = type;
+    const EvpMd* digest = localType ? &*localType : type;
     if (!digest) {
         digest = DefaultDigest(*pkeyContext);
         if (!digest) {
@@ -594,17 +685,26 @@ int APS5_VABI EVP_DigestVerifyInit_nid_postfix(EvpMdContext* context, void** pct
             return 0;
         }
     }
+    RsaPkeyContext* rsaData = method == &RsaMethod ? &RequireRsaContextData(*pkeyContext, __func__) : nullptr;
+    std::shared_ptr<const EvpMd> previousSnapshot = rsaData ? GetActiveRsaDigestSnapshot(rsaData) : std::shared_ptr<const EvpMd> {};
     if (ControlContext(pkeyContext, -1, OperationTypeSign, ControlMd, 0, const_cast<EvpMd*>(digest)) <= 0) return 0;
-    if (localType && method == &RsaMethod) {
-        auto& rsaData = RequireRsaContextData(*pkeyContext, __func__);
-        StoreRsaDigestSnapshot(&rsaData, digest, &*localType);
-    }
+    std::shared_ptr<const EvpMd> activeSnapshot = rsaData ? GetActiveRsaDigestSnapshot(rsaData) : std::shared_ptr<const EvpMd> {};
+    const EvpMd* initDigest = activeSnapshot ? activeSnapshot.get() : digest;
     if (pctx) {
         void* outPkeyContext = pkeyContext;
         pctxWrite.WriteOrThrow(&outPkeyContext, std::string(__func__) + ": unwritable pkey context output");
         pctxWrite.Close();
     }
-    if (!EVP_DigestInit_ex_nid_postfix(context, digest, nullptr)) return 0;
+    struct PreviousSnapshotRetentionGuard {
+        EvpMdContext* mdContext;
+        RsaPkeyContext* rsa;
+        std::shared_ptr<const EvpMd>& previous;
+        ~PreviousSnapshotRetentionGuard() {
+            if (!previous || !rsa || !mdContext) return;
+            if (mdContext->pkeyContext && mdContext->digest == previous.get()) RetainRsaDigestSnapshot(rsa, previous);
+        }
+    } retentionGuard {context, rsaData, previousSnapshot};
+    if (!EVP_DigestInit_ex_nid_postfix(context, initDigest, nullptr)) return 0;
     const int digestInit = ControlContext(pkeyContext, -1, OperationTypeSign, ControlDigestInit, 0, context);
     if (digestInit <= 0 && digestInit != -2) return 0;
     return 1;
@@ -619,6 +719,18 @@ int APS5_VABI EVP_DigestVerifyFinal_nid_postfix(EvpMdContext* context, unsigned 
     PkeyContext localPkeyContext {};
     CopyIn(&localPkeyContext, pkeyContext, sizeof(localPkeyContext), std::string(__func__) + ": unreadable key context");
     RequireOurMethod(localPkeyContext, __func__);
+    std::shared_ptr<const EvpMd> pinnedDigest;
+    EvpMd localDigest {};
+    if (localContext.digest && !IsBuiltInDigest(localContext.digest)) {
+        if (localPkeyContext.data) {
+            const auto& rsaData = RequireRsaContextData(localPkeyContext, __func__);
+            pinnedDigest = FindRsaDigestSnapshot(&rsaData, localContext.digest);
+        }
+        if (!pinnedDigest) {
+            CopyIn(&localDigest, localContext.digest, sizeof(localDigest), std::string(__func__) + ": unreadable digest");
+            localContext.digest = &localDigest;
+        }
+    }
     EvpMdContext copy {};
     struct MdCopyGuard {
         EvpMdContext* value;

@@ -551,15 +551,41 @@ void GuestPointers(const Key& key) {
         "narrowed 32-bit-wrapped signature length returns 0 without reading guard signature");
     Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup after watched pctx");
 
-    EvpMd mutableDigest = *EVP_sha256_nid_postfix();
+    auto* guestDigest = reinterpret_cast<EvpMd*>(scratch.Base());
+    *guestDigest = *EVP_sha256_nid_postfix();
     void* mutablePctx = nullptr;
-    Require(EVP_DigestVerifyInit_nid_postfix(&context, &mutablePctx, &mutableDigest, nullptr, key.pkey) == 1,
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, &mutablePctx, guestDigest, nullptr, key.pkey) == 1,
         "init with guest copy of digest succeeds");
+    Require(context.digest != guestDigest, "init stores host-side digest snapshot in digest context");
+    guestDigest->type = 999999;
+    guestDigest->mdSize = 999999;
+    guestDigest->contextSize = -1;
+    guestDigest->init = nullptr;
+    guestDigest->update = nullptr;
+    guestDigest->finalize = nullptr;
+    guestDigest->copy = nullptr;
+    guestDigest->cleanup = nullptr;
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), false, false);
     Require(EVP_DigestUpdate_nid_postfix(&context, Message, std::strlen(Message)) == 1,
-        "update with guest copy of digest succeeds");
-    mutableDigest.type = 999999;
+        "update succeeds after guest digest page is corrupted and protected");
     Require(EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(validSig.data()), validSig.size()) == 1,
-        "final uses retained validated digest snapshot after guest digest mutation");
+        "final uses retained validated host digest snapshot after guest digest mutation and protection");
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), true, true);
+    *guestDigest = *EVP_sha384_nid_postfix();
+    Require(EVP_DigestVerifyInit_nid_postfix(&context, nullptr, guestDigest, nullptr, nullptr) == 1,
+        "re-init with second guest digest succeeds");
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), false, false);
+    Require(EVP_DigestUpdate_nid_postfix(&context, Message, std::strlen(Message)) == 1,
+        "update after re-init with protected second guest digest succeeds");
+    const auto sha384Sig = Bytes(Sha384Signature);
+    Require(EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(sha384Sig.data()), sha384Sig.size()) == 1,
+        "final after re-init uses second host digest snapshot");
+    const EvpMd* savedContextDigest = context.digest;
+    context.digest = guardMd;
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(sha384Sig.data()), sha384Sig.size());
+    }), "final rejects tampered unreadable EvpMdContext digest");
+    context.digest = savedContextDigest;
     auto* rsaPkeyCtx = static_cast<PkeyContext*>(mutablePctx);
     auto* rsaData = static_cast<RsaPkeyContext*>(rsaPkeyCtx->data);
     Require(rejectsKeepingErrno([&] {
@@ -567,9 +593,15 @@ void GuestPointers(const Key& key) {
     }), "PkeyContextControl rejects unreadable digest");
     rsaData->digest = guardMd;
     Require(rejectsKeepingErrno([&] {
-        EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(validSig.data()), validSig.size());
+        EVP_DigestVerifyFinal_nid_postfix(&context, const_cast<unsigned char*>(sha384Sig.data()), sha384Sig.size());
     }), "final rejects tampered unreadable RsaPkeyContext digest");
-    Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup after digest snapshot checks");
+    Require(EVP_MD_CTX_cleanup_nid_postfix(&context) == 1, "cleanup succeeds while guest digest page remains protected");
+    GuardedPage::Protect(scratch.Base(), scratch.Size(), true, true);
+    context.digest = guardMd;
+    Require(rejectsKeepingErrno([&] {
+        EVP_DigestVerifyInit_nid_postfix(&context, nullptr, EVP_sha256_nid_postfix(), nullptr, key.pkey);
+    }), "init rejects tampered unreadable existing EvpMdContext digest");
+    context.digest = nullptr;
     Require(References(key) == 1, "guest pointer checks leave one key reference");
 }
 
