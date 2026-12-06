@@ -138,19 +138,24 @@ std::uint64_t contentHash(std::span<const std::byte> bytes) {
 
 FrameRecorder* FrameRecorder::Active() {
     static FrameRecorder* const recorder = []() -> FrameRecorder* {
+#ifdef _WIN32
+        const wchar_t* directory = _wgetenv(L"APS5_FRAME_CAPTURE");
+        const wchar_t* trigger = _wgetenv(L"APS5_FRAME_CAPTURE_TRIGGER");
+#else
         const char* directory = std::getenv("APS5_FRAME_CAPTURE");
-        if (directory == nullptr || *directory == '\0') return nullptr;
         const char* trigger = std::getenv("APS5_FRAME_CAPTURE_TRIGGER");
+#endif
+        if (directory == nullptr || *directory == 0) return nullptr;
         const auto atBoundary = readNumber(std::getenv("APS5_FRAME_CAPTURE_AT_FLIP"), 0);
         const auto frames = readNumber(std::getenv("APS5_FRAME_CAPTURE_FRAMES"), DefaultFrames);
         if (frames == 0) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_FRAMES must be at least 1");
-        return new FrameRecorder(directory, trigger != nullptr ? trigger : "", atBoundary, frames);
+        return new FrameRecorder(directory, trigger != nullptr ? std::filesystem::path(trigger) : std::filesystem::path(), atBoundary, frames);
     }();
     return recorder;
 }
 
 FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
-    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), origin(std::chrono::steady_clock::now()) {}
+    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()) {}
 
 FrameCall FrameRecorder::make(FrameCallKind kind) {
     FrameCall call;
@@ -278,6 +283,9 @@ void FrameRecorder::writeReferenceFrames() {
 
 void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept) {
     std::unique_lock lock(mutex);
+    if (accept && state == State::Waiting && beforeFirstSubmit && call.kind == FrameCallKind::Submit &&
+        boundaries == 0 && atBoundary == 0 && unrecordedAccepts.load(std::memory_order_acquire) == 0 &&
+        DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) start();
     if (accept && !prologueCall && state != State::Recording) {
         unrecordedAccepts.fetch_add(1, std::memory_order_relaxed);
         lock.unlock();
