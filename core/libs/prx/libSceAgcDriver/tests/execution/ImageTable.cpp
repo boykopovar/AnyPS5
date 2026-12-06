@@ -919,7 +919,7 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
         Require(!Faulted(inactiveImage) && Group(inactiveImage, 0) == Group(direct, 0), name + ": an inactive integer T# poisoned the float-border pair:\n" + inactiveImage.log);
         Keys[0] = 1;
         Keys[1] = 0;
-        requireFault(RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage), "border color numeric class disagrees", name + " active integer T#");
+        requireFault(RunDirectCode(device, TableDirectSamplerCode, sampler, floatImage), "border color numeric class disagrees", name + " active integer T# through a direct border S#");
         SetRecord(0, PointClamp, floatImage);
         SetRecord(1, sampler, floatImage);
         for (const bool tableImage : {false, true}) {
@@ -928,12 +928,24 @@ void RunBorderSwizzleTests(AgcDriver::VulkanDevice& device) {
             Keys[1] = 1;
             const auto inactiveSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
             Require(Holds(inactiveSampler.samplerTable, sampler), pair + ": the inactive border S# was not included in the snapshot");
-            Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(direct, 0), pair + ": an inactive rejected S# poisoned the active pair:\n" + inactiveSampler.log);
+            Require(!Faulted(inactiveSampler) && Group(inactiveSampler, 0) == Group(direct, 0), pair + ": an inactive border S# poisoned the active pair:\n" + inactiveSampler.log);
             Keys[0] = 1;
             Keys[1] = 0;
             const auto activeSampler = tableImage ? RunDirectCode(device, TableCode, PointClamp, floatImage) : RunDirectCode(device, TableSamplerCode, PointClamp, floatImage);
-            requireFault(activeSampler, "sampler table entry with a border needs dynamic texture numeric-class pairing", pair);
+            Require(!Faulted(activeSampler) && Group(activeSampler, 0) == Group(direct, 0), pair + ": an active border S# paired with a float T# changed its result:\n" + activeSampler.log);
         }
+        const auto uintImage = Image(UintTexels.data(), Format32UInt);
+        SetRecord(0, PointClamp, floatImage);
+        SetRecord(1, sampler, uintImage);
+        Keys[0] = 1;
+        Keys[1] = 0;
+        const auto tablePair = RunDirectCode(device, TableCode, PointClamp, floatImage);
+        Require(!Faulted(tablePair), name + ": a table border S# paired with an integer T# faulted:\n" + tablePair.log);
+        Require(tablePair.words[0] == UintTexels[0], name + ": the table border S# paired with an integer T# read " + Hex(tablePair.words[0]) + ", expected " + Hex(UintTexels[0]));
+        const auto directImage = RunDirectCode(device, TableSamplerCode, PointClamp, uintImage);
+        Require(!Faulted(directImage), name + ": a table border S# paired with a direct integer T# faulted:\n" + directImage.log);
+        Require(directImage.words[0] == UintTexels[0], name + ": the table border S# paired with a direct integer T# read " + Hex(directImage.words[0]) + ", expected " + Hex(UintTexels[0]));
+        SetRecord(1, sampler, floatImage);
         const auto inactiveExec = Run(device, TableCutCode, 1, Lanes, 64);
         Require(Holds(inactiveExec.samplerTable, sampler), name + ": the EXEC-clear border S# was not included in the snapshot");
         Require(!Faulted(inactiveExec) && std::all_of(inactiveExec.words.begin(), inactiveExec.words.end(), [](std::uint32_t word) { return word == 0xdeadbeefu; }), name + ": the EXEC-clear border S# faulted or wrote output:\n" + inactiveExec.log);
