@@ -425,6 +425,11 @@ void Status() {
 void Refusals() {
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDWR, 0) == SCE_KERNEL_ERROR_EROFS);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC, 0) == SCE_KERNEL_ERROR_EROFS);
+    for (const int lock : {SCE_KERNEL_O_SHLOCK, SCE_KERNEL_O_EXLOCK}) {
+        const int flags = SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_TRUNC | lock;
+        Check(sceKernelOpen("/app0/Data/Small.txt", flags, 0) == SCE_KERNEL_ERROR_EROFS);
+        Check(sceKernelOpen("/app0/Data", flags, 0) == SCE_KERNEL_ERROR_EISDIR);
+    }
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_WRONLY | SCE_KERNEL_O_CREAT | SCE_KERNEL_O_EXCL, 0666) == SCE_KERNEL_ERROR_EEXIST);
     Check(sceKernelOpen("/app0/Data/Small.txt", SCE_KERNEL_O_RDONLY | SCE_KERNEL_O_DIRECTORY, 0) == SCE_KERNEL_ERROR_ENOTDIR);
     Check(sceKernelMkdir("/app0/Data", 0777) == SCE_KERNEL_ERROR_EEXIST);
@@ -460,8 +465,13 @@ void Refusals() {
     Check(ftruncate_nid_postfix(fd, 0) == -1 && *__error_nid_postfix() == 22);
     Check(ftruncate_nid_postfix(fd, 8) == -1 && *__error_nid_postfix() == 22);
     Check(sceKernelFtruncate(fd, 0) == SCE_KERNEL_ERROR_EINVAL);
-    Check(NotImplemented([fd] { (void)sceKernelFsync(fd); }));
-    Check(NotImplemented([fd] { (void)sceKernelFdatasync(fd); }));
+    Check(sceKernelFsync(fd) == 0 && sceKernelFdatasync(fd) == 0);
+    Check(fsync_nid_postfix(fd) == 0 && fdatasync_nid_postfix(fd) == 0);
+    FileStream* const stream = fopen_nid_postfix("/app0/Data/Small.txt", "r");
+    Check(stream != nullptr);
+    const int streamed = fileno_nid_postfix(stream);
+    Check(sceKernelFsync(streamed) == 0 && sceKernelFdatasync(streamed) == 0);
+    Check(fclose_nid_postfix(stream) == 0);
     char entries[512];
     std::int64_t base = -1;
     Check(sceKernelGetdents(fd, entries, sizeof(entries)) == SCE_KERNEL_ERROR_EINVAL);

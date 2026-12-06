@@ -772,6 +772,130 @@ void ResidencyUnknown() {
     Require(lines.size() == 1 && lines[0] == "[device-fault] residency 0x50000 unknown", "an unknown address missed its verdict");
 }
 
+std::vector<VkDeviceFaultAddressInfoEXT> typedFaultAddresses;
+std::vector<std::uint64_t> probedAddresses;
+
+VKAPI_ATTR VkResult VKAPI_CALL MockTypedFaultInfo(VkDevice, VkDeviceFaultCountsEXT* counts, VkDeviceFaultInfoEXT* info) {
+    if (info == nullptr) {
+        counts->addressInfoCount = static_cast<std::uint32_t>(typedFaultAddresses.size());
+        counts->vendorInfoCount = 0;
+        counts->vendorBinarySize = 0;
+        return VK_SUCCESS;
+    }
+    Require(counts->addressInfoCount == typedFaultAddresses.size(), "the typed address array has the wrong size");
+    std::memset(info->description, 0, sizeof(info->description));
+    std::memcpy(info->description, "page fault", 10);
+    for (std::size_t i = 0; i < typedFaultAddresses.size(); ++i) info->pAddressInfos[i] = typedFaultAddresses[i];
+    return VK_SUCCESS;
+}
+
+AgcDriver::DeviceFaultResidencyProbe ResidencyProbeRecorded(std::uint64_t va) {
+    probedAddresses.push_back(va);
+    return AgcDriver::DeviceFaultResidencyProbe{};
+}
+
+std::string FaultEntryHeader(const VkDeviceFaultAddressInfoEXT& entry) {
+    char header[128];
+    std::snprintf(header, sizeof(header), "[device-fault] %s at 0x%llx (precision 0x%llx)", AgcDriver::DeviceFaultAddressKind(entry.addressType), static_cast<unsigned long long>(entry.reportedAddress), static_cast<unsigned long long>(entry.addressPrecision));
+    return header;
+}
+
+std::vector<std::vector<std::string>> FaultEntryLines(const std::vector<std::string>& lines) {
+    std::vector<std::vector<std::string>> entries;
+    std::size_t at = 0;
+    for (std::size_t k = 0; k < typedFaultAddresses.size(); ++k) {
+        const std::string header = FaultEntryHeader(typedFaultAddresses[k]);
+        while (at < lines.size() && lines[at] != header) ++at;
+        Require(at < lines.size(), "a fault entry lost its header line or its order");
+        ++at;
+        const std::string next = k + 1 < typedFaultAddresses.size() ? FaultEntryHeader(typedFaultAddresses[k + 1]) : std::string();
+        std::vector<std::string> entry;
+        while (at < lines.size() && lines[at] != next) entry.push_back(lines[at++]);
+        entries.push_back(entry);
+    }
+    return entries;
+}
+
+void MemoryAddressKinds() {
+    Require(AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT), "a read fault is not a memory address");
+    Require(AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT), "a write fault is not a memory address");
+    Require(AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT), "an execute fault is not a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT), "an entry without an address is a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT), "an unknown instruction pointer is a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT), "an invalid instruction pointer is a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT), "a faulting instruction pointer is a memory address");
+    Require(!AgcDriver::DeviceFaultIsMemoryAddress(VK_DEVICE_FAULT_ADDRESS_TYPE_MAX_ENUM_EXT), "an unknown address type is a memory address");
+}
+
+void InstructionPointerEntriesSkipLookups() {
+    AgcDriver::LiveResourceRing::Instance().Note(0x12000ull, 0x1000ull, "buffer");
+    AgcDriver::SubmissionSnapshots snapshots;
+    snapshots.NoteSubmit(9, 3, std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(SnapshotRanges()));
+    typedFaultAddresses = {
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT, 0x12abcull, 0x4ull},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0x12abcull, 0x100ull},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_UNKNOWN_EXT, 0x50000ull, 0},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT, 0x50000ull, 0},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_INVALID_EXT, 0x10800ull, 0},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_NONE_EXT, 0x10800ull, 0},
+        {VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT, 0x10800ull, 0},
+    };
+    const bool memory[] = {false, true, false, true, false, false, true};
+    AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
+    const AgcDriver::SubmitBracket bracket{};
+    using Probe = AgcDriver::DeviceFaultResidencyProbe (*)(std::uint64_t);
+    probedAddresses.clear();
+    const auto probed = FaultEntryLines(AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots, bracket, ring, ResidencyProbeRecorded));
+    Require(probedAddresses == std::vector<std::uint64_t>{0x12abcull, 0x50000ull, 0x10800ull}, "the residency probe did not run for exactly the memory-address entries");
+    const auto unprobed = FaultEntryLines(AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots, bracket, ring, static_cast<Probe>(nullptr)));
+    const auto withoutResidency = FaultEntryLines(AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots, bracket, ring));
+    const auto plain = FaultEntryLines(AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots));
+    for (std::size_t k = 0; k < typedFaultAddresses.size(); ++k) {
+        const auto& entry = typedFaultAddresses[k];
+        if (!memory[k]) {
+            Require(probed[k].empty(), "an instruction-pointer entry got guest-range, live-resource or residency lines");
+            Require(unprobed[k].empty(), "an instruction-pointer entry got lines without a residency probe");
+            Require(withoutResidency[k].empty(), "an instruction-pointer entry got lines in the report without residency");
+            Require(plain[k].empty(), "an instruction-pointer entry got lines in the plain report");
+            continue;
+        }
+        const auto batch = AgcDriver::DeviceFaultBatchLines(entry.addressType, entry.reportedAddress, entry.addressPrecision, 9, snapshots);
+        const auto live = AgcDriver::LiveResourceRing::Instance().LinesFor(entry.reportedAddress);
+        const auto verdict = AgcDriver::DeviceFaultResidencyLines(entry.reportedAddress, 9, &snapshots, AgcDriver::DeviceFaultResidencyProbe{});
+        Require(!batch.empty() && !live.empty() && !verdict.empty(), "a memory-address entry has nothing to look up");
+        std::vector<std::string> expected = batch;
+        expected.insert(expected.end(), live.begin(), live.end());
+        Require(plain[k] == batch, "a memory-address entry lost its guest-range lines in the plain report");
+        Require(withoutResidency[k] == expected, "a memory-address entry lost its guest-range or live-resource lines");
+        char unknown[128];
+        std::snprintf(unknown, sizeof(unknown), "[device-fault] residency 0x%llx unknown", static_cast<unsigned long long>(entry.reportedAddress));
+        std::vector<std::string> expectedUnknown = expected;
+        expectedUnknown.emplace_back(unknown);
+        Require(unprobed[k] == expectedUnknown, "a memory-address entry lost its lookups without a residency probe");
+        expected.insert(expected.end(), verdict.begin(), verdict.end());
+        Require(probed[k] == expected, "a memory-address entry lost its guest-range, live-resource or residency lines");
+    }
+    Require(probed[3].back() == "[device-fault] residency 0x50000 never bound", "the unbound write fault lost its never-bound verdict");
+    typedFaultAddresses.clear();
+    probedAddresses.clear();
+}
+
+void InstructionPointerOnlyReport() {
+    AgcDriver::SubmissionSnapshots snapshots;
+    snapshots.NoteSubmit(9, 3, std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(SnapshotRanges()));
+    typedFaultAddresses = {{VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT, 0x12abcull, 0x4ull}};
+    probedAddresses.clear();
+    AgcDriver::FaultTokenRing& ring = AgcDriver::FaultTokenRing::Instance();
+    const auto lines = AgcDriver::DeviceFaultReport(FakeDevice(), MockTypedFaultInfo, VK_NULL_HANDLE, nullptr, 9, &snapshots, AgcDriver::SubmitBracket{}, ring, ResidencyProbeRecorded);
+    Require(probedAddresses.empty(), "an instruction-pointer-only report probed residency");
+    Require(!lines.empty() && lines.back() == "[device-fault] instruction pointer fault at 0x12abc (precision 0x4)", "an instruction-pointer-only report does not end with its entry");
+    for (const auto& line : lines) {
+        Require(line.find("guest") == std::string::npos && line.find("live resource") == std::string::npos && line.find("residency") == std::string::npos, "an instruction-pointer-only report printed a memory lookup");
+        Require(line != "[device-fault] no device-side fault data; CPU-side bracket only", "an instruction-pointer-only report claimed no device-side fault data");
+    }
+    typedFaultAddresses.clear();
+}
+
 void ReportResidencyIntegration() {
     faultCalls = 0;
     faultFails = false;
@@ -787,7 +911,7 @@ void ReportResidencyIntegration() {
         if (line == "[device-fault] residency 0x1234000 unknown") first = true;
         if (line == "[device-fault] residency 0xabcd unknown") second = true;
     }
-    Require(first && second, "a residency report missed one verdict per fault address");
+    Require(first && !second, "a residency report missed the memory-address verdict or gave the instruction pointer one");
     const auto routed = AgcDriver::DeviceFaultReport(FakeDevice(), MockFaultInfo, VK_NULL_HANDLE, nullptr, 0, nullptr, bracket, ring, ResidencyProbeUnboundNow);
     bool routedFirst = false;
     bool routedSecond = false;
@@ -795,7 +919,7 @@ void ReportResidencyIntegration() {
         if (line == "[device-fault] residency 0x1234000 unknown") routedFirst = true;
         if (line == "[device-fault] residency 0xabcd unknown") routedSecond = true;
     }
-    Require(routedFirst && routedSecond, "a snapshot-less residency report missed its unknown verdicts");
+    Require(routedFirst && !routedSecond, "a snapshot-less residency report missed its unknown verdict or gave the instruction pointer one");
     AgcDriver::SubmissionSnapshots boundSnapshots;
     boundSnapshots.NoteSubmit(9, 3, std::make_shared<const std::vector<ShaderRecompiler::BdaAbi::Range>>(SnapshotRanges()));
     const auto found = AgcDriver::DeviceFaultReport(FakeDevice(), MockFaultInfo, VK_NULL_HANDLE, nullptr, 9, &boundSnapshots, bracket, ring, ResidencyProbeUnboundNow);
@@ -805,7 +929,7 @@ void ReportResidencyIntegration() {
         if (line == "[device-fault] residency 0x1234000 never bound") foundFirst = true;
         if (line == "[device-fault] residency 0xabcd never bound") foundSecond = true;
     }
-    Require(foundFirst && foundSecond, "a found-but-uncovering snapshot missed its never-bound verdicts");
+    Require(foundFirst && !foundSecond, "a found-but-uncovering snapshot missed its never-bound verdict or gave the instruction pointer one");
     faultDataAddressCount = 2;
 }
 
@@ -856,6 +980,9 @@ int main() {
         ReportResidencyIntegration();
         LiveResourceEmpty();
         LiveResourceHit();
+        MemoryAddressKinds();
+        InstructionPointerEntriesSkipLookups();
+        InstructionPointerOnlyReport();
         LiveResourceInReport();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "agc_device_fault: %s\n", error.what());

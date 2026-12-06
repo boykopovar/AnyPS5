@@ -2,6 +2,7 @@
 #include <io/NativePath.hpp>
 #include <elfpatcher/linux/LinuxElfPatcher.hpp>
 #include <elfpatcher/general/SegmentFilter.hpp>
+#include <elfpatcher/general/ElfConstants.hpp>
 #include <elfpatcher/general/EntryStubBuilder.hpp>
 #include <elfpatcher/general/ProgramHeaderLayoutBuilder.hpp>
 #include <elfpatcher/general/SectionHeaderTableBuilder.hpp>
@@ -9,6 +10,7 @@
 #include <elfpatcher/windows/WindowsLoadImage.hpp>
 #include <elfpatcher/macos/MacOsMachOPatcher.hpp>
 #include <io/ByteWriter.hpp>
+#include <io/BufferUtils.hpp>
 #include <relinker/parsing/ElfReader.hpp>
 #include <relinker/analysis/ValidationPolicy.hpp>
 #include <relinker/analysis/SyscallScanner.hpp>
@@ -186,10 +188,16 @@ ConversionOutput Conversion::Convert(ConversionInput input, const ConversionOpti
     } else if (windows) {
         patcher = std::make_shared<Elfpatcher::Windows::WindowsPePatcher>(options.WindowsGui, std::move(input.Icon), input.InputPath.parent_path() / "sce_sys" / "icon0.png", [&](auto completed, auto total) { inputProgress.Report({Domain::ProgressStage::Image, {}, completed, total}); }, options.WindowsFixedBase, options.TraceImports, [&](std::string_view text) { inputProgress.Message(text); }, Io::Utf8Path(input.OutputPath.filename()), options.FunctionSymbolRoots);
     } else {
+        std::vector<std::uint64_t> jumpSlotOffsets;
+        const auto& relaPlt = result.DynamicSection.RelaPltData;
+        if (relaPlt.size() % 24 != 0) throw Domain::RelinkerException("Invalid PLT relocation table size");
+        for (std::size_t entry = 0; entry < relaPlt.size(); entry += 24)
+            if (static_cast<std::uint32_t>(Io::ReadU64(relaPlt, entry + 8)) == Elfpatcher::R_X86_64_JUMP_SLOT)
+                jumpSlotOffsets.push_back(Io::ReadU64(relaPlt, entry));
         patcher = std::make_shared<Elfpatcher::Linux::LinuxElfPatcher>(
             std::make_shared<Elfpatcher::EntryStubBuilder>(),
             std::make_shared<Elfpatcher::ProgramHeaderLayoutBuilder>(
-                std::make_shared<Elfpatcher::SegmentFilter>(options.LazyBinding),
+                std::make_shared<Elfpatcher::SegmentFilter>(options.LazyBinding, std::move(jumpSlotOffsets)),
                 byteWriter
             ),
             std::make_shared<Elfpatcher::SectionHeaderTableBuilder>(byteWriter),
