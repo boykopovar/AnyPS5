@@ -5,6 +5,7 @@
 #include <atomic>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PrimedSharedMutex.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/TimedWait.hpp"
@@ -183,11 +184,23 @@ static int ReportPattern(uint64_t* destination, uint64_t value, int result) {
     return destination && !StoreGuest(destination, value) ? SCE_KERNEL_ERROR_EFAULT : result;
 }
 
-static uint64_t Consume(KernelEventFlagPrivate* flag, uint64_t bitPattern, uint32_t waitMode) {
-    const uint64_t previous = flag->_pattern;
+static bool WritableForWait(void* destination, std::size_t bytes) {
+    if (!destination || GuestWritable_nid_no_patch(destination, bytes)) return true;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(destination, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    }
+    errno = savedErrno;
+    return writable;
+}
+
+static bool Consume(KernelEventFlagPrivate* flag, uint64_t bitPattern, uint32_t waitMode, uint64_t* resultPattern) {
+    if (resultPattern && !StoreGuest(resultPattern, flag->_pattern)) return false;
     if (waitMode & EVF_WAITMODE_CLEAR_ALL) flag->_pattern = 0;
     else if (waitMode & EVF_WAITMODE_CLEAR_PAT) flag->_pattern &= ~bitPattern;
-    return previous;
+    return true;
 }
 
 extern "C" {
@@ -336,7 +349,8 @@ int APS5_VABI sceKernelPollEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
     }
     if (!flag->_multipleWaiters && flag->_waiterHead) return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EPERM);
     if (!IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) return ReportPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_EBUSY);
-    return ReportPattern(result_pat, Consume(flag, bit_pattern, wait_mode), SCE_OK);
+    if (!Consume(flag, bit_pattern, wait_mode, result_pat)) return SCE_KERNEL_ERROR_EFAULT;
+    return SCE_OK;
 }
 
 int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, uint32_t wait_mode, uint64_t* result_pat, KernelUseconds* timeout) {
@@ -350,7 +364,10 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
         return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EACCES);
     }
     if (!flag->_multipleWaiters && flag->_waiterHead) return ReportPattern(result_pat, 0, SCE_KERNEL_ERROR_EPERM);
-    if (IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) return ReportPattern(result_pat, Consume(flag, bit_pattern, wait_mode), SCE_OK);
+    if (IsSatisfied(flag->_pattern, bit_pattern, wait_mode)) {
+        if (!Consume(flag, bit_pattern, wait_mode, result_pat)) return SCE_KERNEL_ERROR_EFAULT;
+        return SCE_OK;
+    }
     KernelUseconds limit = 0;
     if (timeout && !LoadGuest(timeout, limit)) return SCE_KERNEL_ERROR_EFAULT;
     if (TraceSync()) std::fprintf(stderr, "[evf] wait %p '%s' want=0x%llx mode=0x%x have=0x%llx timeout=%d caller=%p outer=%p\n", static_cast<void*>(ef), flag->_name.c_str(), static_cast<unsigned long long>(bit_pattern), wait_mode, static_cast<unsigned long long>(flag->_pattern), timeout ? static_cast<int>(limit) : -1, __builtin_return_address(0), static_cast<void**>(static_cast<void**>(__builtin_frame_address(0))[0])[1]);
@@ -358,6 +375,8 @@ int APS5_VABI sceKernelWaitEventFlag(KernelEventFlag ef, uint64_t bit_pattern, u
         if (KernelTraceWaitEnabled()) KernelTraceWait_nid_postfix("evf", __builtin_return_address(0), 0, true);
         return ReportPattern(result_pat, flag->_pattern, SCE_KERNEL_ERROR_ETIMEDOUT);
     }
+    if (!WritableForWait(timeout, sizeof(*timeout)) ||
+        !WritableForWait(result_pat, sizeof(*result_pat))) return SCE_KERNEL_ERROR_EFAULT;
     ++flag->_waiters;
     WaiterNode waiter;
     waiter.bitPattern = bit_pattern;
