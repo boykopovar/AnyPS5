@@ -39,6 +39,8 @@ extern char** environ;
 namespace AgcDriver {
 namespace {
 
+thread_local FrameRecorder* acceptingRecorder = nullptr;
+
 std::uint64_t readNumber(const char* text, std::uint64_t fallback) {
     if (text == nullptr || *text == '\0') return fallback;
     std::uint64_t value = 0;
@@ -249,7 +251,7 @@ void FrameRecorder::Flip(const FlipInfo& info, const std::function<void()>& acce
 void FrameRecorder::ReserveEopFlip(const FlipInfo& info, std::uint32_t token) {
     auto call = make(FrameCallKind::ReserveEopFlip);
     call.values = {info.handle, flipValue(info.index), info.mode, flipValue(info.argument), token};
-    std::lock_guard lock(mutex);
+    const auto lock = lockAdmissions();
     if (state == State::Waiting) {
         call.ordinal = ++ordinal;
         reservations.push_back(std::move(call));
@@ -304,18 +306,30 @@ void FrameRecorder::writeReferenceFrames() {
     }
 }
 
-void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept) {
+std::unique_lock<std::mutex> FrameRecorder::lockAdmissions() {
     std::unique_lock lock(mutex);
+    if (acceptingRecorder != this) admissionsChanged.wait(lock, [&] { return !holdingAdmissions; });
+    return lock;
+}
+
+void FrameRecorder::record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders, const std::function<void()>& accept) {
+    auto lock = lockAdmissions();
     if (accept && state == State::Waiting && beforeFirstSubmit && call.kind == FrameCallKind::Submit &&
-        boundaries == 0 && atBoundary == 0 && unrecordedAccepts.load(std::memory_order_acquire) == 0 &&
-        DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) start();
+        boundaries == 0 && atBoundary == 0 && unrecordedAccepts == 0 &&
+        DriverDetail::Driver::Get().SerialProgress().first == 0 && (trigger.empty() || triggered())) start(lock);
     if (accept && !prologueCall && state != State::Recording) {
-        unrecordedAccepts.fetch_add(1, std::memory_order_relaxed);
+        ++unrecordedAccepts;
+        const struct Accepted {
+            FrameRecorder& recorder;
+            FrameRecorder* previous;
+            ~Accepted() {
+                acceptingRecorder = previous;
+                std::lock_guard lock(recorder.mutex);
+                --recorder.unrecordedAccepts;
+                recorder.admissionsChanged.notify_all();
+            }
+        } accepted{*this, std::exchange(acceptingRecorder, this)};
         lock.unlock();
-        struct Accepted {
-            std::atomic<std::uint64_t>& count;
-            ~Accepted() { count.fetch_sub(1, std::memory_order_release); }
-        } accepted{unrecordedAccepts};
         accept();
         return;
     }
@@ -343,27 +357,27 @@ void FrameRecorder::recordLocked(FrameCall call, bool prologueCall, std::span<co
 }
 
 void FrameRecorder::FrameBoundary() {
-    std::lock_guard lock(mutex);
-    frameBoundaryLocked();
+    auto lock = lockAdmissions();
+    frameBoundaryLocked(lock);
 }
 
-bool FrameRecorder::frameBoundaryLocked(bool mayStart) {
+bool FrameRecorder::frameBoundaryLocked(std::unique_lock<std::mutex>& lock, bool mayStart) {
     ++boundaries;
     if (state == State::Recording) {
         if (++recordedFrames >= frames) finish();
         return false;
     }
-    if (state != State::Waiting || !mayStart || !triggered()) return false;
-    start();
+    if (state != State::Waiting || holdingAdmissions || !mayStart || !triggered()) return false;
+    start(lock);
     return true;
 }
 
 void FrameRecorder::RewindTailFlips(std::uint64_t flips) {
-    std::lock_guard lock(mutex);
+    auto lock = lockAdmissions();
     bool held = false;
     while (rewindTailFlips < flips) {
         ++rewindTailFlips;
-        if (frameBoundaryLocked(!held)) held = busyStart.count() != 0;
+        if (frameBoundaryLocked(lock, !held)) held = busyStart.count() != 0;
     }
 }
 
@@ -633,9 +647,14 @@ void FrameRecorder::SetSnapshotReadForTest(std::function<void(std::uint64_t, std
     snapshotReadForTest = std::move(action);
 }
 
+void FrameRecorder::SetAdmissionWaitForTest(std::function<void()> wait) {
+    admissionWaitForTest = std::move(wait);
+}
+
 std::pair<std::uint64_t, std::uint64_t> FrameRecorder::progress() const {
     auto [accepted, completed] = DriverDetail::Driver::Get().SerialProgress();
-    accepted -= static_cast<std::uint64_t>(finishedBeforeStart.end() - std::ranges::upper_bound(finishedBeforeStart, completed));
+    accepted -= finishedBeforeStart.size();
+    completed -= static_cast<std::uint64_t>(std::ranges::upper_bound(finishedBeforeStart, completed) - finishedBeforeStart.begin());
     return {accepted, completed};
 }
 
@@ -652,14 +671,25 @@ void FrameRecorder::refuseStart(StartRefusal kind, const std::string& reason) {
     reportedRefusal = kind;
 }
 
-void FrameRecorder::start() {
+void FrameRecorder::start(std::unique_lock<std::mutex>& lock) {
     ++startAttempts;
     auto& driver = DriverDetail::Driver::Get();
     const bool busy = busyStart.count() != 0;
     const auto deadline = std::chrono::steady_clock::now() + busyStart;
     const auto held = " after new calls were held for " + std::to_string(busyStart.count()) + " ms";
-    while (busy && unrecordedAccepts.load(std::memory_order_acquire) != 0 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    if (const auto accepting = unrecordedAccepts.load(std::memory_order_acquire); accepting != 0) {
+    if (busy && unrecordedAccepts != 0) {
+        holdingAdmissions = true;
+        const struct AdmissionHold {
+            FrameRecorder& recorder;
+            ~AdmissionHold() {
+                recorder.holdingAdmissions = false;
+                recorder.admissionsChanged.notify_all();
+            }
+        } admissionHold{*this};
+        if (admissionWaitForTest) admissionWaitForTest();
+        admissionsChanged.wait_until(lock, deadline, [&] { return unrecordedAccepts == 0; });
+    }
+    if (const auto accepting = unrecordedAccepts; accepting != 0) {
         refuseStart(StartRefusal::Accepting, "a guest call was still being accepted (" + std::to_string(accepting) + " in progress)" + (busy ? held : ""));
         return;
     }

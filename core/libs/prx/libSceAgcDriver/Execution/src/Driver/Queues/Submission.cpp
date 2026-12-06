@@ -864,6 +864,13 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
                 }
             } else if (queued.copied != 0) {
                 item.commands.push_back({queued.address, queued.copied * sizeof(std::uint32_t), queued.hash});
+                if (pending.rewindTail != nullptr) {
+                    const auto* const control = pending.rewindTail - 1;
+                    if (!GuestMemory::Accessible(control, sizeof(*control))) return refuse(queue, awaited, ParkWordsChanged, "a submission queued behind the one");
+                    const auto address = reinterpret_cast<std::uint64_t>(control);
+                    const auto value = static_cast<std::uint32_t>(Pm4::LoadLabel(address, sizeof(*control)));
+                    item.commands.push_back({address, sizeof(value), CaptureCommandRange::Hash(std::as_bytes(std::span(&value, 1)))});
+                }
             }
             ordered.push_back(std::move(item));
         }
@@ -872,9 +879,15 @@ bool Driver::ParkedSubmissions(std::vector<ParkedSubmission>& parked, std::vecto
         refusal = "a queue worker passed its wait while the boundary was held";
         return false;
     }
-    for (const auto& item : ordered) {
-        const auto state = queues.find(item.queue);
-        if (state != queues.end() && !HasInitialQueueState(state->second)) return refuse(item.queue, item.wait.address, ParkWithPriorQueueState, "the submission");
+    if (!ordered.empty()) {
+        for (const auto& [queue, state] : queues) {
+            if (HasInitialQueueState(state)) continue;
+            const auto item = std::ranges::find(ordered, queue, &ParkedSubmission::queue);
+            if (item != ordered.end()) return refuse(queue, item->wait.address, ParkWithPriorQueueState, "the submission");
+            std::snprintf(text, sizeof(text), "idle queue 0x%x retains queue state left by earlier submissions", queue);
+            refusal = text;
+            return false;
+        }
     }
     if (ordered.size() + finishedAhead.size() != accepted - completed) {
         std::snprintf(text, sizeof(text), "%llu submissions are in flight but %zu wait on a parked queue", static_cast<unsigned long long>(accepted - completed - finishedAhead.size()), ordered.size());
