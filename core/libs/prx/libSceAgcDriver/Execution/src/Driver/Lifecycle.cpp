@@ -487,6 +487,11 @@ void Driver::raiseIndirectFault() {
     static_cast<void>(Graphics::Recorder::TakeIndirectFault());
 }
 
+std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
+    std::lock_guard lock(mutex);
+    return {completed + completedOutOfOrder.size(), packetsDone.load(std::memory_order_relaxed)};
+}
+
 void Driver::CheckFailure() {
     raiseIndirectFault();
     if (failed.load(std::memory_order_acquire)) {

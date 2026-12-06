@@ -258,20 +258,17 @@ std::uint32_t* WriteRegisters(CommandBuffer* buffer, std::uint32_t opcode, const
     if (snapshotAll) {
         for (std::uint32_t i = 0; i < count; ++i) {
             snapshot.push(entryAt(i));
-            CheckBits(snapshot[i].offset, 0xffffu, function);
         }
     }
-    const auto offsetAt = [&](std::uint32_t index) { return snapshotAll ? snapshot[index].offset : entryAt(index).offset; };
+    const auto offsetAt = [&](std::uint32_t index) { return (snapshotAll ? snapshot[index].offset : entryAt(index).offset) & 0xffffu; };
     const auto valueAt = [&](std::uint32_t index) { return snapshotAll ? snapshot[index].value : entryAt(index).value; };
     std::uint32_t* first = nullptr;
     std::uint32_t index = 0;
     while (index < count) {
         const auto offset = offsetAt(index);
-        CheckBits(offset, 0xffffu, function);
         SmallSnapshot<std::uint32_t, 64> values;
         values.push(valueAt(index++));
         while (index < count && offsetAt(index) == offset + values.size() && values.size() < 0x3fffu) {
-            CheckBits(offsetAt(index), 0xffffu, function);
             values.push(valueAt(index++));
         }
         const auto runLength = static_cast<std::uint32_t>(values.size());
