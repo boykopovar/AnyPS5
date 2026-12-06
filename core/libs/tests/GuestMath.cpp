@@ -1023,6 +1023,30 @@ static void CheckExp2OverflowRounding() {
     }
 }
 
+static void CheckExpCoshOverflowRounding() {
+    const RestoreFloatingPointState saved;
+    constexpr int modes[] = {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO};
+    constexpr double arguments[] = {709.9, 711.0, -711.0};
+    for (const int mode : modes) {
+        Require(std::fesetround(mode) == 0);
+        for (std::size_t index = 0; index < std::size(arguments); ++index) {
+            errno = 0;
+            Require(std::feclearexcept(FE_ALL_EXCEPT) == 0);
+            const double result = index == 0 ? exp_nid_postfix(arguments[index]) : cosh_nid_postfix(arguments[index]);
+            Require(errno == ERANGE);
+            Require(std::isinf(result) && result > 0);
+            Require(std::fetestexcept(FE_OVERFLOW | FE_INEXACT) == (FE_OVERFLOW | FE_INEXACT));
+        }
+        errno = 0;
+        const double underflow = exp_nid_postfix(-745.2);
+        Require(errno == ERANGE);
+        Require(std::bit_cast<std::uint64_t>(underflow) == (mode == FE_UPWARD ? 1u : 0u));
+        errno = 0;
+        const double finite = cosh_nid_postfix(710.4);
+        Require(errno == 0 && std::isfinite(finite) && finite > 0x1p1023);
+    }
+}
+
 static void CheckNearbyintEnvironment() {
     const RestoreFloatingPointState saved;
     const struct {
@@ -5707,6 +5731,7 @@ int main() {
     CheckSquareRoot();
     CheckExp2Errno();
     CheckExp2OverflowRounding();
+    CheckExpCoshOverflowRounding();
     CheckFloorAndCeilWithDenormalsAreZero();
     CheckExactOperations();
     CheckIlogbReadsTheBits();
