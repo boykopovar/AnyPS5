@@ -194,7 +194,9 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/StringExtensions.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/StatFlags.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringSearch.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStreamPosition.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/GetSubOpt.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbuf.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxToStringFloat.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringbufSet.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/VectorAlgorithms.cpp
@@ -291,6 +293,7 @@ target_sources(libc PRIVATE
         ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/LibcxxLogicErrorString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/exception/LibcxxRuntimeErrorString.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxSto.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxWideStringGrow.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Radix64.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/Queue.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/src/LibcxxStringErase.cpp

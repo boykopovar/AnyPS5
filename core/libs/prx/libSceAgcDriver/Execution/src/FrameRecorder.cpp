@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/TraceRevision.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
@@ -155,7 +156,21 @@ FrameRecorder* FrameRecorder::Active() {
 }
 
 FrameRecorder::FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames)
-    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()) {}
+    : directory(std::move(directory)), trigger(std::move(trigger)), atBoundary(atBoundary), frames(frames), beforeFirstSubmit(readNumber(std::getenv("APS5_FRAME_CAPTURE_BEFORE_FIRST_SUBMIT"), 0) != 0), origin(std::chrono::steady_clock::now()) {
+    const auto stallMilliseconds = readNumber(std::getenv("APS5_FRAME_CAPTURE_STALL_MS"), DefaultStallMilliseconds);
+    if (stallMilliseconds == 0 || stallMilliseconds > MaximumStallMilliseconds) throw std::runtime_error("frame capture: APS5_FRAME_CAPTURE_STALL_MS must be from 1 to 86400000");
+    stall = std::chrono::milliseconds(stallMilliseconds);
+}
+
+bool FrameRecorder::WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall) {
+    auto seen = progress();
+    while (!wait(stall)) {
+        const auto now = progress();
+        if (now == seen) return false;
+        seen = now;
+    }
+    return true;
+}
 
 FrameCall FrameRecorder::make(FrameCallKind kind) {
     FrameCall call;
@@ -259,8 +274,9 @@ void FrameRecorder::writeReferenceFrames() {
         presented = displayBuffers;
     }
     if (presented.empty()) return;
-    if (!DriverDetail::Driver::Get().WaitIdleFor(std::chrono::seconds(10))) {
-        warnings.push_back("no reference frames: the driver did not go idle after the last frame");
+    auto& driver = DriverDetail::Driver::Get();
+    if (!WaitWhileProgressing([&](std::chrono::milliseconds timeout) { return driver.WaitIdleFor(timeout); }, [&] { return driver.WorkProgress(); }, stall)) {
+        warnings.push_back("no reference frames: the driver did not go idle after the last frame and made no progress for " + std::to_string(stall.count()) + " ms");
         return;
     }
     std::uint64_t index = 0;
@@ -475,8 +491,9 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     } hold{driver};
     auto [accepted, completed] = driver.SerialProgress();
     if (completed < accepted && (!added.empty() || !blocks.empty())) {
-        if (!driver.WaitSettledFor(std::chrono::seconds(10))) {
-            stop("stopped: the GPU work submitted before a memory delta neither finished nor waited for the title within 10 s");
+        if (!WaitWhileProgressing([&](std::chrono::milliseconds timeout) { return driver.WaitSettledFor(timeout); }, [&] { return driver.WorkProgress(); }, stall)) {
+            const auto reason = "stopped: the GPU work submitted before a memory delta neither finished nor waited for the title, and made no progress for " + std::to_string(stall.count()) + " ms";
+            stop(reason.c_str());
             return;
         }
         std::tie(accepted, completed) = driver.SerialProgress();
@@ -488,12 +505,13 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     bool any = false;
     std::vector<std::byte> bytes;
     for (const auto& range : added) {
-        writer->WriteRange(range.address, range.bytes, range.kind, range.protection, range.access);
         auto& stored = ranges.emplace_back(range);
+        settleTrapped(stored);
+        writer->WriteRange(stored.address, stored.bytes, stored.kind, stored.protection, stored.access);
         const bool collected = stored.kind == FrameRangeKind::Watched || stored.kind == FrameRangeKind::Unwatched;
         if (collected) stored.since = GuestMemory::CollectWrittenBlocks(stored.address, static_cast<std::size_t>(stored.bytes), std::numeric_limits<std::uint64_t>::max(), written);
         ++lateRanges;
-        if (!range.readable) {
+        if (!stored.readable) {
             unreadableBytes += range.bytes;
             continue;
         }
@@ -539,6 +557,12 @@ void FrameRecorder::writeDelta(std::span<Span> spans, std::span<const std::uint6
     call.values = {group, parked.size()};
     call.values.insert(call.values.end(), parked.begin(), parked.end());
     writer->WriteCall(call);
+}
+
+void FrameRecorder::settleTrapped(Range& range) {
+    if (!range.trapped) return;
+    GuestMemory::FlushGpuWrites(range.address, static_cast<std::size_t>(range.bytes));
+    range.readable = GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(range.address)), static_cast<std::size_t>(range.bytes));
 }
 
 void FrameRecorder::snapshot(const Range& range) {
@@ -617,7 +641,8 @@ void FrameRecorder::start() {
         if (range.kind == FrameRangeKind::Watched || range.kind == FrameRangeKind::Unwatched) range.since = GuestMemory::CollectWrittenBlocks(range.address, static_cast<std::size_t>(range.bytes), std::numeric_limits<std::uint64_t>::max(), written);
     }
     startGeneration = GuestMemory::TrackerGeneration();
-    for (const auto& range : ranges) {
+    for (auto& range : ranges) {
+        settleTrapped(range);
         snapshot(range);
         if (!writer) return;
     }
@@ -759,28 +784,36 @@ std::vector<FrameRecorder::Range> FrameRecorder::committedRanges() {
         const bool host = first < base || end > base + size;
         const auto access = (allocation->readable ? FrameRangeAccess::Readable : 0u) | (allocation->writable ? FrameRangeAccess::Writable : 0u) | (allocation->gpu ? FrameRangeAccess::Gpu : 0u);
         HostMapping::Walk(first, end, "frame capture", [&](const HostMapping::Mapping& mapping) {
-            if (!mapping.readable && !mapping.writable && !mapping.executable) return;
-            const auto add = [&](std::uint64_t address, std::uint64_t regionEnd, bool readable) {
+            const auto add = [&](std::uint64_t address, std::uint64_t regionEnd, bool readable, std::uint32_t protection, bool trapped) {
                 if (address >= regionEnd) return;
                 Range range;
                 range.address = address;
                 range.bytes = regionEnd - address;
-                range.protection = windowsProtection(mapping);
+                range.protection = protection;
                 range.access = access;
                 range.readable = readable;
+                range.trapped = trapped;
                 if (host) range.kind = FrameRangeKind::Host;
                 else if (GuestMemory::Watched(range.address, static_cast<std::size_t>(range.bytes))) range.kind = FrameRangeKind::Watched;
                 else if (!mapping.shared && mapping.inode == 0) range.kind = FrameRangeKind::Unwatched;
                 else range.kind = FrameRangeKind::Section;
                 auto& last = result.empty() ? range : result.back();
-                if (result.size() > firstRange && last.address + last.bytes == range.address && last.kind == range.kind && last.protection == range.protection && last.readable == range.readable && last.access == range.access) last.bytes += range.bytes;
+                if (result.size() > firstRange && last.address + last.bytes == range.address && last.kind == range.kind && last.protection == range.protection && last.readable == range.readable && last.trapped == range.trapped && last.access == range.access) last.bytes += range.bytes;
                 else result.push_back(range);
             };
             const auto address = std::max<std::uint64_t>(first, mapping.start);
             const auto regionEnd = std::min<std::uint64_t>(end, mapping.end);
+            if (!mapping.readable && !mapping.writable && !mapping.executable) {
+                std::vector<std::pair<std::uintptr_t, std::uintptr_t>> trapped;
+                GuestWriteWatch::GuestWriteWatchReadTraps_nid_postfix(static_cast<std::uintptr_t>(address), static_cast<std::size_t>(regionEnd - address), [](void* context, std::uintptr_t begin, std::uintptr_t trapEnd) {
+                    static_cast<std::vector<std::pair<std::uintptr_t, std::uintptr_t>>*>(context)->emplace_back(begin, trapEnd);
+                }, &trapped);
+                for (const auto& [begin, trapEnd] : trapped) add(std::max<std::uint64_t>(begin, address), std::min<std::uint64_t>(trapEnd, regionEnd), true, allocation->writable ? 0x04u : 0x02u, true);
+                return;
+            }
             const auto backed = std::clamp(fileBackedEnd(mapping), address, regionEnd);
-            add(address, backed, mapping.readable);
-            add(backed, regionEnd, false);
+            add(address, backed, mapping.readable, windowsProtection(mapping), false);
+            add(backed, regionEnd, false, windowsProtection(mapping), false);
         });
     }
     return result;

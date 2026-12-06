@@ -27,6 +27,8 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
+#include <vector>
 #include "tests/TemporaryFile.hpp"
 #ifdef _WIN32
 #include <io.h>
@@ -34,6 +36,23 @@
 #else
 #include <unistd.h>
 #endif
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static std::uint64_t Accept(std::uint64_t submissions) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        return std::exchange(driver.accepted, driver.accepted + submissions);
+    }
+    static void Complete(std::uint64_t serial) {
+        auto& driver = Driver::Get();
+        std::lock_guard lock(driver.mutex);
+        driver.markCompleted(serial);
+    }
+};
+
+}
 
 namespace {
 
@@ -613,8 +632,74 @@ void testWaitingRecorderReportsProgress() {
     check(log.find("[frame-capture] started") == std::string::npos && !std::filesystem::exists(directory / FrameCaptureWriter::MemoryName), "the capture started although the driver never went idle");
 }
 
+void testOutOfOrderCompletionsCountAsProgress() {
+    using AgcDriver::DriverDetail::DriverTestAccess;
+    AgcDriverWaitIdle_nid_postfix();
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto before = driver.WorkProgress();
+    const auto first = DriverTestAccess::Accept(2);
+    DriverTestAccess::Complete(first + 2);
+    const auto ahead = driver.WorkProgress();
+    const auto serialsAhead = driver.SerialProgress();
+    DriverTestAccess::Complete(first + 1);
+    const auto caughtUp = driver.WorkProgress();
+    const auto serialsCaughtUp = driver.SerialProgress();
+    check(ahead.first == before.first + 1, "a submission that completed out of order did not count as progress");
+    check(serialsAhead.second == first, "a submission that completed out of order moved the in-order serial");
+    check(caughtUp.first == before.first + 2 && serialsCaughtUp.second == first + 2, "the progress count changed wrongly when the earlier submission completed");
+}
+
+void testStallStopsOnlyWithoutProgress() {
+    auto* const recorder = AgcDriver::FrameRecorder::Active();
+    check(recorder != nullptr, "the frame recorder is not active");
+    const char* configured = std::getenv("APS5_FRAME_CAPTURE_STALL_MS");
+    check(configured != nullptr && std::string(configured) == "250", "the stall test needs APS5_FRAME_CAPTURE_STALL_MS=250");
+    check(recorder->Stall() == std::chrono::milliseconds(250), "the recorder did not take its stall limit from APS5_FRAME_CAPTURE_STALL_MS");
+    constexpr std::chrono::milliseconds Stall(250);
+    using Progress = std::pair<std::uint64_t, std::uint64_t>;
+    std::vector<std::chrono::milliseconds> waits;
+    std::uint64_t completed = 0;
+    const bool serials = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) {
+        waits.push_back(timeout);
+        return waits.size() == 4;
+    }, [&] { return Progress{completed++, 0}; }, Stall);
+    check(serials && waits.size() == 4, "the wait gave up while submissions kept completing: " + std::to_string(waits.size()) + " waits");
+    check(std::ranges::all_of(waits, [&](auto timeout) { return timeout == Stall; }), "a wait was not given the whole stall limit");
+    waits.clear();
+    std::uint64_t packets = 0;
+    const bool packetsOnly = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) {
+        waits.push_back(timeout);
+        return waits.size() == 3;
+    }, [&] { return Progress{7, packets++}; }, Stall);
+    check(packetsOnly && waits.size() == 3, "the wait gave up while packets of one submission kept finishing: " + std::to_string(waits.size()) + " waits");
+    waits.clear();
+    std::uint64_t moved = 0;
+    const bool stalled = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) {
+        waits.push_back(timeout);
+        return false;
+    }, [&] { return Progress{std::min<std::uint64_t>(moved++, 2), 0}; }, Stall);
+    check(!stalled && waits.size() == 3, "the wait did not give up after one stall limit without progress: " + std::to_string(waits.size()) + " waits");
+    waits.clear();
+    const bool hung = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) {
+        waits.push_back(timeout);
+        return false;
+    }, [] { return Progress{5, 9}; }, Stall);
+    check(!hung && waits.size() == 1, "a hung wait was retried although nothing progressed");
+    AgcDriverWaitIdle_nid_postfix();
+    auto& driver = AgcDriver::DriverDetail::Driver::Get();
+    const auto began = std::chrono::steady_clock::now();
+    const bool idle = AgcDriver::FrameRecorder::WaitWhileProgressing([&](std::chrono::milliseconds timeout) { return driver.WaitIdleFor(timeout); }, [&] { return driver.WorkProgress(); }, Stall);
+    check(idle && std::chrono::steady_clock::now() - began < Stall, "the idle driver did not end the wait at once");
+    testOutOfOrderCompletionsCountAsProgress();
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc > 1 && std::string(argv[1]) == "stall") {
+            testStallStopsOnlyWithoutProgress();
+            std::puts("frame capture stall tests passed");
+            return 0;
+        }
         if (argc > 1 && std::string(argv[1]).starts_with("before_")) {
             testRecorderBeforeFirstSubmission(argv[1]);
             std::puts("frame capture first submission tests passed");
