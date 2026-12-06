@@ -15,6 +15,6 @@ int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser21pngParserReadMetadataERKSs
 int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser22pngParserWriteMetadataERKSsRKNS_8MetadataE(const void* path, const void* metadata);
 int APS5_VABI libScePngParserUnknown_G6G_minus_KRVQEwI_nid_no_patch();
 int APS5_VABI libScePngParserUnknown_ji_plus_m7tJEFUk_nid_no_patch();
-int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser25pngParserExtractThumbnailERKSsRNS_9ThumbnailE();
+int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser25pngParserExtractThumbnailERKSsRNS_9ThumbnailE(const void* path, void* thumbnail);
 
 }

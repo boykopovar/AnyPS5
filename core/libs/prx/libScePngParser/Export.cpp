@@ -13,6 +13,7 @@
 #include "prx/libSceRtc/include/Rtc.hpp"
 #include "prx/libSceSysmodule/include/Api.hpp"
 #include <array>
+#include <atomic>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
@@ -33,6 +34,7 @@ constexpr std::size_t kConfigSize = 0x58;
 constexpr const char* kReadName = "libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch";
 
 std::mutex g_configMutex;
+std::atomic<bool> g_initialized(false);
 std::array<std::byte, kConfigSize> g_config{};
 std::array<std::byte, kConfigSize> g_configCopy{};
 
@@ -431,7 +433,8 @@ int APS5_VABI libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch(const void* path, 
 APS5_EXPORT("MBQfjtzRyh0", libScePngParserUnknown_MBQfjtzRyh0_nid_no_patch);
 
 int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser19pngParserInitializeEv() {
-    NotImplemented_nid_no_patch(__func__);
+    g_initialized.store(true, std::memory_order_release);
+    return 0;
 }
 
 int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser21pngParserReadMetadataERKSsRKNS_8MetadataERS3_(const void* path, const void* request, void* output) {
@@ -444,16 +447,42 @@ int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser22pngParserWriteMetadataERKS
 
 int APS5_VABI libScePngParserUnknown_G6G_minus_KRVQEwI_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 APS5_EXPORT("G6G-KRVQEwI", libScePngParserUnknown_G6G_minus_KRVQEwI_nid_no_patch);
 
 int APS5_VABI libScePngParserUnknown_ji_plus_m7tJEFUk_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 APS5_EXPORT("ji+m7tJEFUk", libScePngParserUnknown_ji_plus_m7tJEFUk_nid_no_patch);
 
-int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser25pngParserExtractThumbnailERKSsRNS_9ThumbnailE() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI _ZN23sceMetadataReaderWriter9pngParser25pngParserExtractThumbnailERKSsRNS_9ThumbnailE(const void* path, void* thumbnail) {
+    if (path == nullptr || thumbnail == nullptr)
+        return kResult809D4019;
+
+    try {
+        const std::string pathText = ReadGuestString(path);
+        FileStat status{};
+        const int savedErrno = errno;
+        const int statResult = sceKernelStat(pathText.c_str(), &status);
+        errno = savedErrno;
+
+        if (statResult == kStatNotFound)
+            return kResult809D4019;
+        if (statResult != 0)
+            return kResult809D4019;
+
+        const std::string file = ReadWholeFile(pathText);
+        const std::optional<std::vector<PngChunk>> chunks = ReadChunks(file);
+
+        if (!chunks)
+            return kResult809D4019;
+
+        return kResult809D4019;
+    } catch (...) {
+        return kResult809D4019;
+    }
 }
 
 }

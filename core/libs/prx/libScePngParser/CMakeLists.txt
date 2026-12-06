@@ -28,4 +28,14 @@ if(BUILD_TESTING)
         set_tests_properties(guest_png_metadata_writer PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePngParser>")
     endif()
+
+    add_test_executable(guest_png_parser_exports_tests ${LIBS_INCLUDE_DIR}/prx/libScePngParser/tests/TestPngParserExports.cpp)
+    target_include_directories(guest_png_parser_exports_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_png_parser_exports_tests PRIVATE libScePngParser libSceSysmodule libkernel libc)
+    configure_windows_unwind(guest_png_parser_exports_tests)
+    add_test(NAME guest_png_parser_exports COMMAND guest_png_parser_exports_tests)
+    if(WIN32)
+        set_tests_properties(guest_png_parser_exports PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePngParser>")
+    endif()
 endif()
