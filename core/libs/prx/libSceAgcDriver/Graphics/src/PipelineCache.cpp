@@ -462,13 +462,25 @@ void PipelineCache::SaveUnlessBusy() {
     save(false, false);
 }
 
+std::chrono::seconds PipelineCache::SaveInterval() {
+    constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
+    constexpr std::uint64_t longestSeconds = 100ull * 365u * 24u * 60u * 60u;
+    const auto value = setting(name, std::getenv(name), 0u, 4u).value_or(SaveIntervalSeconds);
+    return std::chrono::seconds(std::min(value, longestSeconds));
+}
+
 void PipelineCache::run() {
     std::unique_lock lock(mutex);
+    const auto interval = SaveInterval();
+    const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
     for (;;) {
         if (skippedSave.load(std::memory_order_acquire)) {
             static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveRetryMilliseconds), [&] { return stopping; }));
-        } else if (wake.wait_for(lock, std::chrono::seconds(SaveIntervalSeconds), [&] { return stopping || skippedSave.load(std::memory_order_acquire); }) && !stopping) {
-            continue;
+        } else {
+            bool interrupted = true;
+            if (interval.count() == 0) wake.wait(lock, woken);
+            else interrupted = wake.wait_for(lock, interval, woken);
+            if (interrupted && !stopping) continue;
         }
         if (stopping) break;
         lock.unlock();
