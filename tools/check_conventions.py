@@ -613,10 +613,13 @@ class Check:
                     self.report("ci-gate", path, number, name)
 
     def commits(self):
-        for line in filter(None, git("log", "--no-merges", "--format=%h %s", f"{self.base}..{self.head}").split("\n")):
-            sha, subject = line.split(" ", 1)
-            if not CONVENTIONAL.match(subject):
-                self.report("commit-subject", "", 0, f"{sha} {subject}")
+        for line in filter(None, git("log", "--no-merges", "--format=%H %h %s", f"{self.base}..{self.head}").split("\n")):
+            commit, short, subject = line.split(" ", 2)
+            if CONVENTIONAL.match(subject):
+                continue
+            headers = git("cat-file", "commit", commit, text=False).partition(b"\n\n")[0]
+            if sum(line.startswith(b"parent ") for line in headers.splitlines()) < 2:
+                self.report("commit-subject", "", 0, f"{short} {subject}")
 
     def env_reference(self):
         doc = "docs/dev/ENVIRONMENT.md"

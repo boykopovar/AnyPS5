@@ -121,9 +121,12 @@ def _write_json(path, value):
     temporary.replace(path)
 
 
-def _read_json(path):
+def _read_json(path, strip_bom=False):
     with path.open("rb") as stream:
-        return evidence.load_replay_json(stream.read(evidence.MAX_JSON_BYTES + 1))
+        data = stream.read(evidence.MAX_JSON_BYTES + 1)
+    if len(data) > evidence.MAX_JSON_BYTES:
+        raise ValueError(f"JSON exceeds {evidence.MAX_JSON_BYTES} bytes")
+    return evidence.load_replay_json(data.removeprefix(b"\xef\xbb\xbf") if strip_bom else data)
 
 
 def _copy_tree(source, target, manifest):
@@ -518,7 +521,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         if args.command in ("run", "validate"):
-            recipe = validate_replay_recipe(_read_json(args.recipe), args.recipe.absolute().parent)
+            recipe = validate_replay_recipe(_read_json(args.recipe, strip_bom=True), args.recipe.absolute().parent)
             if args.command == "validate":
                 for name, (files, size) in preflight_replay_inputs(recipe).items():
                     print(f"{name}: {files} files, {size} bytes")

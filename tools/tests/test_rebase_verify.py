@@ -478,6 +478,29 @@ class RebaseVerifyTests(unittest.TestCase):
         self.assertTrue(any("a deleted line is missing" in problem and problem.endswith(": b") for problem in problems), problems)
         self.assertTrue(any("a line is deleted that the branch did not delete" in problem and problem.endswith(": c") for problem in problems), problems)
 
+    def duplicate_deletion_rebase(self, rebased_text):
+        self.git("checkout", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write("f.txt", "a\np\nb\nq\nc\np\nd\n")
+        self.git("commit", "-q", "-am", "chore(tools): duplicate line base")
+        self.git("checkout", "-q", "-B", "old", "HEAD")
+        self.write("f.txt", "a\nb\nq\nc\np\nd\n")
+        self.git("commit", "-q", "-am", "fix(tools): delete the first duplicate")
+        self.git("checkout", "-q", "main")
+        self.write("f.txt", "a\np\nb\nq\nc\nd\n")
+        self.git("commit", "-q", "-am", "docs(tools): delete the second duplicate upstream")
+        self.git("checkout", "-q", "-B", "new", "main")
+        self.write("f.txt", rebased_text)
+        self.git("commit", "-q", "--allow-empty", "-am", "fix(tools): delete the first duplicate")
+        return self.verify()
+
+    def test_a_deletion_of_a_duplicate_line_keeps_its_old_base_position(self):
+        self.assertEqual(self.duplicate_deletion_rebase("a\nb\nq\nc\nd\n"), [])
+
+    def test_dropping_the_deletion_of_a_duplicate_line_is_reported(self):
+        problems = self.duplicate_deletion_rebase("a\np\nb\nq\nc\nd\n")
+        self.assertTrue(any("a deleted line is missing" in problem and problem.endswith(": p") for problem in problems), problems)
+
     def test_a_merge_of_main_into_the_old_branch_is_not_a_commit_to_keep(self):
         self.git("checkout", "-q", "old")
         self.git("merge", "-q", "--no-ff", "--no-edit", "main")
@@ -490,6 +513,14 @@ class RebaseDiffTextTests(unittest.TestCase):
         diff = "diff --git a/f.cpp b/f.cpp\n--- a/f.cpp\n+++ b/f.cpp\n@@ -1 +1 @@\n" + sign + text + "\n"
         with patch.object(rebase_verify, "git", return_value=diff.encode("utf-8")):
             return rebase_verify.changed_lines(Path("."), "base", "head")
+
+    def test_unchanged_context_lines_advance_the_old_line_position(self):
+        from unittest.mock import patch
+        diff = ("diff --git a/f.cpp b/f.cpp\n--- a/f.cpp\n+++ b/f.cpp\n@@ -1,5 +1,5 @@\n"
+                " a\n-p\n b\n-q\n c\n")
+        with patch.object(rebase_verify, "git", return_value=diff.encode("utf-8")):
+            _, _, positions = rebase_verify.diff_lines(Path("."), "base", "head")
+        self.assertEqual(positions["f.cpp"], {"p": [2], "q": [4]})
 
     def test_unicode_separators_cannot_hide_changed_added_text(self):
         for separator in ("\u0085", "\u2028", "\u2029"):
@@ -532,6 +563,26 @@ class RebaseDiffTextTests(unittest.TestCase):
         self.assertEqual(deleted["f.cpp"], {"tail": 1})
         spoofed, _ = self.changes("tail\n\\literal")
         self.assertEqual(spoofed["f.cpp"], {"tail": 1})
+
+
+class ExpectedDeletionsTests(unittest.TestCase):
+    def test_a_duplicate_line_is_credited_only_at_its_own_old_base_position(self):
+        deleted = {"f.txt": collections.Counter({"p": 1, "q": 1})}
+        positions = {"f.txt": {"p": [2], "q": [4]}}
+        upstream_deleted = {"f.txt": collections.Counter({"p": 1, "q": 1})}
+        upstream_positions = {"f.txt": {"p": [6], "q": [4]}}
+        expected = rebase_verify.expected_deletions(deleted, positions, {}, upstream_deleted, upstream_positions)
+        self.assertEqual(expected, {"f.txt": collections.Counter({"p": 1})})
+
+    def test_a_newline_only_upstream_change_does_not_credit_a_deletion(self):
+        marker = "\n" + rebase_verify.NO_NEWLINE
+        deleted = {"f.txt": collections.Counter({"tail": 1})}
+        positions = {"f.txt": {"tail": [3]}}
+        upstream_deleted = {"f.txt": collections.Counter({"tail": 1})}
+        upstream_positions = {"f.txt": {"tail": [3]}}
+        upstream_added = {"f.txt": collections.Counter({"tail" + marker: 1})}
+        expected = rebase_verify.expected_deletions(deleted, positions, upstream_added, upstream_deleted, upstream_positions)
+        self.assertEqual(expected, {"f.txt": collections.Counter({"tail": 1})})
 
 
 class CountHelperTests(unittest.TestCase):

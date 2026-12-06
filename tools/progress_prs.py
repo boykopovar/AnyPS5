@@ -1,5 +1,4 @@
 import argparse
-import importlib.util
 import json
 import os
 import subprocess
@@ -8,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import pr_overlap
+import progress
 
 ROOT = Path(__file__).resolve().parent.parent
 REMOTE = "https://github.com"
@@ -156,10 +156,6 @@ def dependencies_blocked(pr, excluded):
 
 
 def measure(root, commit):
-    progress_path = ROOT / "tools" / "progress.py"
-    spec = importlib.util.spec_from_file_location("anyps5_progress", progress_path)
-    progress = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(progress)
     with tempfile.TemporaryDirectory(prefix="anyps5-open-pr-progress-") as directory:
         tree = Path(directory) / "tree"
         git(root, "worktree", "add", "--detach", str(tree), commit)
