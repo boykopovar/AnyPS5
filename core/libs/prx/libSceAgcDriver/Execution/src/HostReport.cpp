@@ -15,7 +15,9 @@
 #include <windows.h>
 #else
 #include <unistd.h>
-#ifndef __linux__
+#if defined(__APPLE__)
+#include <crt_externs.h>
+#elif !defined(__linux__)
 extern char** environ;
 #endif
 #endif
@@ -522,7 +524,12 @@ std::vector<std::string> BootFeatureEnvironment(std::vector<std::string>* redact
         *redactions = HostRedactionNames(user.empty() ? login : user, host, home);
     }
 #else
-    for (char** variable = environ; variable != nullptr && *variable != nullptr; ++variable)
+#if defined(__APPLE__)
+    char** variables = *_NSGetEnviron();
+#else
+    char** variables = environ;
+#endif
+    for (char** variable = variables; variable != nullptr && *variable != nullptr; ++variable)
         if (bootFeatureName(*variable)) entries.emplace_back(*variable);
 #endif
     return entries;
