@@ -237,11 +237,12 @@ void mapHostRanges(const FrameCaptureReader& reader, Skipped& skipped) {
     }
 #ifdef _WIN32
     constexpr std::uint64_t Granularity = 64u * 1024u;
+    std::sort(host.begin(), host.end(), [](const auto* left, const auto* right) { return left->address < right->address; });
     std::vector<std::pair<std::uint64_t, std::uint64_t>> envelopes;
     for (const auto* chunk : host) {
         const auto begin = chunk->address & ~(Granularity - 1);
         const auto end = (chunk->address + chunk->bytes + Granularity - 1) & ~(Granularity - 1);
-        if (!envelopes.empty() && begin <= envelopes.back().second) envelopes.back().second = std::max(envelopes.back().second, end);
+        if (!envelopes.empty() && begin < envelopes.back().second) envelopes.back().second = std::max(envelopes.back().second, end);
         else envelopes.emplace_back(begin, end);
     }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> refused;
