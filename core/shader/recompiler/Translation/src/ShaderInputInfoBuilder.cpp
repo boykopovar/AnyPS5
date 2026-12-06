@@ -179,7 +179,19 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
             const auto& first = pixel.targetMerges.front();
             if (merge.mask == 0u || merge.target >= 8u || std::ranges::count(pixel.targetMerges, merge.target, &TargetMerge::target) != 1 || (merge.samples != 1u && merge.samples != 2u && merge.samples != 4u && merge.samples != 8u) || merge.samples != first.samples || merge.depthStencilWrites != first.depthStencilWrites || merge.depthStencilTests != first.depthStencilTests) throw std::runtime_error("ShaderInputInfoBuilder: invalid color target merge");
             if (merge.blend.enabled ? merge.packing != ColorExportPacking::None : merge.packing != ColorExportPacking::Unorm4_4_4_4 && merge.packing != ColorExportPacking::Float11_11_10) throw std::runtime_error("ShaderInputInfoBuilder: a color target merge into an unsupported packing");
-            if (merge.blendControl != 0u && merge.packing != ColorExportPacking::Float11_11_10) throw std::runtime_error("ShaderInputInfoBuilder: a blending color target merge into a target other than 11_11_10 float");
+            if (merge.blendControl != 0u && merge.packing != ColorExportPacking::Float11_11_10) {
+                namespace Packing = Packed4444Blend;
+                const auto control = merge.blendControl;
+                const auto mapping = (control >> Packing::MappingShift) & 0xffu;
+                std::uint32_t components = 0;
+                for (std::uint32_t i = 0; i < 4u; ++i) components |= 1u << ((mapping >> (2u * i)) & 3u);
+                if (merge.packing != ColorExportPacking::Unorm4_4_4_4 || merge.samples != 1u || (merge.mask & ~0xffffu) != 0u ||
+                    (control & 0xc0000000u) != Packing::Enabled || components != 0xfu ||
+                    !Packing::ValidEquation(control & Packing::EquationMask) ||
+                    !Packing::ValidEquation((control >> Packing::AlphaShift) & Packing::EquationMask)) {
+                    throw std::runtime_error("ShaderInputInfoBuilder: invalid packed color target blend");
+                }
+            }
             if ((merge.layered && (merge.samples != 1u || merge.lastSlice < merge.firstSlice)) || (!merge.layered && (merge.firstSlice != 0u || merge.lastSlice != 0u))) throw std::runtime_error("ShaderInputInfoBuilder: a color target merge into a multisampled array, a slice range that ends before it starts, or slices of an unlayered target");
             const auto& blend = merge.blend;
             if (blend.enabled && (merge.samples != 1u || blend.colorSource > 14u || blend.colorDestination > 14u || blend.alphaSource > 14u || blend.alphaDestination > 14u || blend.colorOperation > 4u || blend.alphaOperation > 4u || blend.writeMask > 0xfu)) throw std::runtime_error("ShaderInputInfoBuilder: invalid color target blend");
