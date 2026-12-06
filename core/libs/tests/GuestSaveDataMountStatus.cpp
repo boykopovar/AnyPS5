@@ -1038,6 +1038,34 @@ void CheckMountCapacityAndLifecycle() {
     for (const auto& mount : mounted) Check(sceSaveDataUmount2(0, &mount.mount_point) == 0, "capacity unmount succeeds");
 }
 
+
+void CheckNewSaveDoesNotInheritOrphanedBlocks() {
+    std::filesystem::create_directories("_sd");
+    WriteText(std::filesystem::path("_sd") / "fresh-quota.blocks", "96\n");
+    SceSaveDataDirName directory{};
+    std::memcpy(directory.data, "fresh-quota", sizeof("fresh-quota"));
+    SaveDataMount3 request{};
+    request.dir_name = &directory;
+    request.mount_mode = MountReadWrite | MountCreate2;
+    SaveDataMountResult result{};
+    if (sceSaveDataMount3(&request, &result) != 0) {
+        Check(false, "CREATE2 with an orphaned block count succeeds");
+        return;
+    }
+    SaveDataMountInfo info{};
+    Check(sceSaveDataGetMountInfo(&result.mount_point, &info) == 0 && info.blocks == 16384,
+          "a new save created with zero blocks gets the default quota despite orphaned size metadata");
+    Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the new save");
+    request.mount_mode = MountReadWrite;
+    if (sceSaveDataMount3(&request, &result) != 0) {
+        Check(false, "reopen the new save");
+        return;
+    }
+    Check(sceSaveDataGetMountInfo(&result.mount_point, &info) == 0 && info.blocks == 16384,
+          "reopening the new save retains its default quota");
+    Check(sceSaveDataUmount2(0, &result.mount_point) == 0, "unmount the reopened save");
+}
+
 void CheckHostMountFailures() {
     const auto previous = std::filesystem::current_path();
     const auto root = previous / "mount-host-failures";
@@ -1118,6 +1146,7 @@ int main() {
     Check(MountedCountThrows(0x7fffffff, &mounted), "mounted count throws for a nonzero first argument");
     Check(mounted == 0x5a5a5a5a, "mounted count writes nothing before throwing");
     CheckHostMountFailures();
+    CheckNewSaveDoesNotInheritOrphanedBlocks();
     CheckMountCapacityAndLifecycle();
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 1u, "CREATE2 of a missing save");
     MountAndCheck("fresh", MountReadWrite | MountCreate2, 0u, "CREATE2 of an existing save");
