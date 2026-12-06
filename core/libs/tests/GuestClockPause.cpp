@@ -287,8 +287,8 @@ static void SatisfiedSleepDoesNotSleepThePauseAgain() {
     Require(GuestNanos() - start >= Millisecond);
 }
 
-static void SleepSpanningTwoPausesSleepsOnlyTheRemainder() {
-    constexpr std::uint64_t requested = 10000 * Millisecond;
+static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
+    constexpr std::uint64_t requested = 500 * Millisecond;
     unsigned calls = 0;
     std::uint64_t firstEntry = 0;
     std::uint64_t afterFirst = 0;
@@ -296,20 +296,28 @@ static void SleepSpanningTwoPausesSleepsOnlyTheRemainder() {
     std::uint64_t second = 0;
     const auto before = GuestNanos();
     SleepGuestNanos(requested, false, [&](std::uint64_t nanos) {
-        if (++calls != 1) {
+        switch (++calls) {
+        case 1:
+            firstEntry = GuestNanos();
+            Require(nanos == requested);
+            PauseFor(60 * Millisecond);
+            PauseFor(60 * Millisecond);
+            afterFirst = GuestNanos();
+            break;
+        case 2:
             secondEntry = GuestNanos();
             second = nanos;
-            return;
+            break;
+        default:
+            Require(calls == 3 && nanos <= second);
+            std::this_thread::sleep_for(std::chrono::nanoseconds(nanos));
+            break;
         }
-        firstEntry = GuestNanos();
-        Require(nanos == requested);
-        PauseFor(60 * Millisecond);
-        PauseFor(60 * Millisecond);
-        afterFirst = GuestNanos();
     });
-    Require(calls == 2);
+    Require(calls == 3);
     Require(second <= firstEntry + requested - afterFirst);
     Require(second >= before + requested - secondEntry);
+    Require(GuestNanos() - before >= requested);
 }
 
 static void ResumeWaitEndsWithTheObservedPause() {
@@ -431,7 +439,7 @@ int main(int argc, char** argv) {
     NanosleepSpanningPauseWaitsOutThePause();
     LibcxxSleepForSpanningPauseWaitsOutThePause();
     SatisfiedSleepDoesNotSleepThePauseAgain();
-    SleepSpanningTwoPausesSleepsOnlyTheRemainder();
+    SleepSpanningTwoPausesRetriesAnEarlyWake();
     ResumeWaitEndsWithTheObservedPause();
     SleepEndsWhenItsDeadlinePassesBetweenTwoPauses();
     return 0;

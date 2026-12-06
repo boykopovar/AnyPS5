@@ -76,14 +76,19 @@ void SleepGuestNanos(std::uint64_t nanos, bool cancellable, TSleep sleep) {
     const auto start = KernelGuestClockNanos_nid_no_patch();
     const auto target = start + std::min(nanos, UINT64_MAX - start);
     auto remaining = nanos;
+    bool held = false;
     for (;;) {
         sleep(remaining);
-        if (KernelGuestClockPausedNanos_nid_no_patch() == pausedBefore) return;
-        KernelNotifyGuestSleepObserver_nid_no_patch(true);
-        const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
-        if (KernelGuestClockNanos_nid_no_patch() >= target) return;
-        KernelWaitGuestClockResume_nid_no_patch(generation, cancellable);
-        pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+        if (KernelGuestClockPausedNanos_nid_no_patch() != pausedBefore) {
+            held = true;
+            KernelNotifyGuestSleepObserver_nid_no_patch(true);
+            const auto generation = KernelGuestClockPauseGeneration_nid_no_patch();
+            if (KernelGuestClockNanos_nid_no_patch() >= target) return;
+            KernelWaitGuestClockResume_nid_no_patch(generation, cancellable);
+            pausedBefore = KernelGuestClockPausedNanos_nid_no_patch();
+        } else if (!held) {
+            return;
+        }
         const auto now = KernelGuestClockNanos_nid_no_patch();
         if (now >= target) return;
         remaining = target - now;
