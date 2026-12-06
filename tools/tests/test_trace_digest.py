@@ -906,6 +906,14 @@ class TraceDigestTests(unittest.TestCase):
         self.assertEqual(result["frames"], 3)
         self.assertAlmostEqual(result["window_ms"], 40.0)
 
+    def test_frames_clip_at_a_window_end_before_the_last_present(self):
+        trace = trace_digest.Trace([])
+        trace.presents = [(0, 10), (5000, 11), (10000, 12), (15000, 13)]
+        result = trace_digest.digest(trace, {"window": {"ms": 7.5}})
+        self.assertEqual(result["frames"], 2)
+        self.assertEqual(result["window_ms"], 7.5)
+        self.assertEqual(trace.frames(5000), [(0, 0, 5000, 10)])
+
     def test_command_line_prints_non_ascii_names_on_a_legacy_console(self):
         events = [dict(event, args={"name": "メイン"}) if event["name"] == "thread_name" and event["tid"] == 1 else event for event in EVENTS]
         with gzip.open(self.trace, "wt", encoding="utf-8") as handle:
@@ -924,6 +932,24 @@ class TraceDigestTests(unittest.TestCase):
         self.assertAlmostEqual(largest[("Driver.Packet", "queue worker 0x0")], 16.0)
         self.assertAlmostEqual(largest[("Driver.Present", "presenter")], 16.0)
         self.assertAlmostEqual(largest[("Driver.Present.inflight_wait", "presenter")], 14.5)
+
+    def test_slowest_frames_clip_a_slice_across_nonadjacent_frames(self):
+        events = [
+            complete(1, "outside", 0, 1000),
+            complete(1, "crosses", 8000, 8000),
+            complete(1, "gap", 9000, 2000),
+            complete(1, "inside", 11000, 5000),
+            complete(1, "outside", 23000, 1000),
+        ]
+        events.extend({"name": "present", "ph": "i", "ts": ts, "args": {"present": number}}
+                      for number, ts in enumerate((1000, 9000, 11000, 23000)))
+        slowest = trace_digest.digest(trace_digest.Trace(events), worst=2)["slowest_frames"]
+        self.assertEqual([entry["present"] for entry in slowest], [2, 0])
+        self.assertEqual(slowest[0]["slices"], [
+            {"name": "crosses", "thread": "tid 1", "ms": 5.0},
+            {"name": "inside", "thread": "tid 1", "ms": 5.0},
+        ])
+        self.assertEqual(slowest[1]["slices"], [{"name": "crosses", "thread": "tid 1", "ms": 1.0}])
 
     def test_persistent_peaks_merge_a_plateau_into_one_stall(self):
         peaks = trace_digest.persistent_peaks([10, 10, 40, 41, 40, 10, 30, 10, 10, 25, 10])
@@ -1832,6 +1858,13 @@ class SummaryFileTests(unittest.TestCase):
         os.symlink(loop, loop)
         with self.assertRaisesRegex(ValueError, "symbolic link loop"):
             trace_digest.resolve_summary_path(loop)
+
+
+class TableCellTests(unittest.TestCase):
+    def test_table_cell_escapes_pipes_and_html_so_rows_keep_their_columns(self):
+        self.assertEqual(trace_digest.table_cell('a|b'), 'a&#124;b')
+        self.assertEqual(trace_digest.table_cell('<x>'), '&lt;x&gt;')
+        self.assertEqual(trace_digest.table_cell('plain'), 'plain')
 
 
 if __name__ == "__main__":

@@ -93,10 +93,14 @@ struct DynamicTag {
 
 struct RelinkerException : std::runtime_error {
     FileByteOffset FailureOffset;
+    bool HasFailureOffset;
     std::string InputPath;
 
-    explicit RelinkerException(const std::string& message, const FileByteOffset failureOffset = 0)
-        : std::runtime_error(message), FailureOffset(failureOffset) {}
+    explicit RelinkerException(const std::string& message)
+        : std::runtime_error(message), FailureOffset(0), HasFailureOffset(false) {}
+
+    RelinkerException(const std::string& message, const FileByteOffset failureOffset)
+        : std::runtime_error(message), FailureOffset(failureOffset), HasFailureOffset(true) {}
 };
 
 struct SysVDynamicSection {
@@ -111,6 +115,7 @@ struct SysVDynamicSection {
     std::set<VirtualAddress> NamedImports;
     std::set<std::string> UnmatchedImportModules;
     std::vector<std::string> NeededLibraries;
+    std::set<std::string> ModulesOnExecutable;
 };
 
 struct CallRegistryEntry {
