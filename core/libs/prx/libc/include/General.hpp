@@ -16,6 +16,9 @@ extern "C" [[noreturn]] void NotImplemented_nid_no_patch(const char* funcName);
 extern "C" [[noreturn]] void NotImplementedAt_nid_no_patch(const char* funcName, const char* file, int line);
 #define NotImplemented_nid_no_patch(name) NotImplementedAt_nid_no_patch(name, __FILE__, __LINE__)
 extern "C" std::uint64_t NotImplementedCalls_nid_no_patch();
+extern "C" [[noreturn]] void GuestFault_nid_no_patch(const char* funcName);
+extern "C" [[noreturn]] void GuestFaultAt_nid_no_patch(const char* funcName, const char* file, int line);
+#define GuestFault_nid_no_patch(name) GuestFaultAt_nid_no_patch(name, __FILE__, __LINE__)
 extern "C" void CxaFinalize_nid_no_patch(void* dsoHandle);
 extern "C" bool StopAtPrefixLetter_nid_no_patch(const char* str, char** endptr, int base);
 extern "C" const char* NanSubjectEnd_nid_no_patch(const char* text);
@@ -42,6 +45,7 @@ extern "C" int CopyGuestPath_nid_no_patch(const char* source, std::string& desti
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path);
 extern "C" bool GuestReadable_nid_no_patch(const void* source, std::size_t bytes);
 extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes);
+extern "C" bool GuestExecutableAddress_nid_no_patch(std::uintptr_t address);
 extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source, std::size_t bytes);
 extern "C" long double PowerScaled_nid_no_patch(long double base, long double exp, short* scale);
 extern "C" bool GuestCopyOutRows_nid_no_patch(void* destination, std::size_t destinationPitch, const void* source, std::size_t sourcePitch, std::size_t rowBytes, std::size_t rows);

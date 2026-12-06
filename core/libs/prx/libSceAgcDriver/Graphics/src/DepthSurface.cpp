@@ -3568,17 +3568,16 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     } scope{publicationInProgress};
     publicationInProgress = true;
     if (publicationFailure) std::rethrow_exception(publicationFailure);
-    if (!clearPending && (clearGeneration != 0u || stencilClearGeneration != 0u) &&
-        target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && hostFormat == target.format &&
-        publication.size() == (uniformPlaneTarget(target) ? 2u : 3u) &&
-        sampling.refusal.empty() && sampleable && context.detiler != nullptr) {
-        CheckCurrent();
-        if (publicationFailure) std::rethrow_exception(publicationFailure);
-    }
     const bool bare = bareDepthTarget(target);
     const bool htile = !uniformPlaneTarget(target) && !bare;
     const bool stencilOwner = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     const bool publishable = bare ? publication.size() == 1u : (stencilOwner || target.format == VK_FORMAT_D32_SFLOAT) && publication.size() == (stencilOwner && htile ? 3u : 2u);
+    if (!clearPending && (clearGeneration != 0u || stencilClearGeneration != 0u) &&
+        publishable && hostFormat == target.format &&
+        sampling.refusal.empty() && sampleable && context.detiler != nullptr) {
+        CheckCurrent();
+        if (publicationFailure) std::rethrow_exception(publicationFailure);
+    }
     Require(publishable && hostFormat == target.format, "sample-preserving guest publication of native multisample depth is not implemented for this owner");
     Require(sampling.refusal.empty(), sampling.refusal);
     if (stencilOwner) RequireStencilProven();
@@ -3639,7 +3638,9 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     }
     std::array<std::vector<std::byte>, 3> current;
     std::array<bool, 3> tookGuest{};
+    std::array<std::vector<std::size_t>, 3> undecided;
     bool ambiguous = false;
+    bool rewritten = false;
     std::vector<GuestMemory::UnchangedQuery> observed;
     for (std::size_t index = 0u; index < publication.size(); ++index) {
         const auto& plane = publication[index];
@@ -3668,6 +3669,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
                             if (*pageUnstored || GuestMemory::StoreUnchangedSinceLastCollect(plane.range.address + offset, 1u, plane.range.generation)) continue;
                             if (cause == DepthReadCause::Access || cause == DepthReadCause::Write) {
                                 ambiguous = true;
+                                undecided[index].push_back(offset);
                                 continue;
                             }
                             tookGuest[index] = true;
@@ -3732,7 +3734,13 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         else if (bareDepthTarget(target)) importable = bareImportable();
         else if (target.htileAddress != 0u) importable = htileProven() && (!separateStencil || std::all_of(result[2].begin(), result[2].end(), [&](std::byte value) { return value == static_cast<std::byte>(this->clearStencil); }));
         else importable = false;
-        Require(importable, "native multisample depth publication cannot re-import the guest's undecided byte");
+        if (!importable) {
+            for (std::size_t index = 0u; index < undecided.size(); ++index) {
+                for (const auto offset : undecided[index]) result[index][offset] = current[index][offset];
+                tookGuest[index] = tookGuest[index] || !undecided[index].empty();
+            }
+            rewritten = true;
+        }
     }
     if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::GuestCopied);
     for (const auto& range : observed) GuestMemory::CollectWritesUncached(range.address, range.bytes);
@@ -3771,11 +3779,39 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     publication.clear();
     if (superseded[0]) RetireMultisampleColorTarget(sampling.depthAlias->active);
     if (superseded[2]) RetireMultisampleColorTarget(sampling.stencilAlias->active);
+    if (rewritten) {
+        active->store(false, std::memory_order_release);
+        std::unique_lock guardLock(depthGuardMutex());
+        const auto removed = std::erase_if(depthGuards(), [&](const auto& range) { return range.active == active; });
+        publishDepthGuards(removed != 0u);
+        static std::atomic<std::uint32_t> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] native multisample depth 0x%llx (%ux%u, %u samples) ended at a publication: the guest rewrote its planes and %zu bytes it may have stored were left as the guest's\n", static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, target.samples, undecided[0].size() + undecided[1].size() + undecided[2].size());
+    }
     return std::ranges::find(tookGuest, true) != tookGuest.end();
 }
 
 std::vector<std::shared_ptr<std::atomic<bool>>> publishWrittenDepth(std::span<const std::shared_ptr<std::atomic<bool>>> written, DepthReadCause cause) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
+    if (!Recorder::InCompletion()) {
+        std::vector<std::pair<Recorder*, std::pair<std::uint64_t, std::size_t>>> pendingHtileClears;
+        {
+            std::lock_guard lock(surfacesMutex());
+            for (const auto& flag : written) {
+                if (!flag->load(std::memory_order_acquire)) continue;
+                const auto found = std::ranges::find_if(surfaces(), [&](const auto& surface) { return surface->hostWritten == flag && surface->active->load(std::memory_order_acquire); });
+                if (found == surfaces().end()) continue;
+                const auto& surface = **found;
+                if (!surface.samplingActive || surface.clearGeneration == 0u || !surface.clearCompletionQueued || !surface.sampling.refusal.empty() || surface.sampling.initial.size() <= 1u) continue;
+                if (auto* recorder = RecorderFor(surface.context)) {
+                    const auto& range = surface.sampling.initial[1];
+                    if (recorder->PendingWriteOverlaps(range.address, range.bytes)) pendingHtileClears.emplace_back(recorder, std::pair{range.address, range.bytes});
+                }
+            }
+        }
+        for (const auto& [recorder, metadata] : pendingHtileClears) {
+            if (recorder->PendingWriteOverlaps(metadata.first, metadata.second)) recorder->SyncThrough(metadata.first, metadata.second);
+        }
+    }
     std::lock_guard lock(surfacesMutex());
     std::vector<std::shared_ptr<std::atomic<bool>>> tookGuest;
     for (const auto& flag : written) {
