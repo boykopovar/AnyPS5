@@ -367,6 +367,8 @@ size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t coun
 int APS5_VABI fpurge_nid_postfix(FileStream*);
 int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int origin);
 std::int64_t APS5_VABI ftello_nid_postfix(FileStream* stream);
+int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(void* self);
+int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* self, int character);
 int APS5_VABI fseek_nid_postfix(FileStream* stream, std::int64_t offset, int origin);
 std::int64_t APS5_VABI ftell_nid_postfix(FileStream* stream);
 int APS5_VABI fgetpos_nid_postfix(FileStream* stream, std::int64_t* position);

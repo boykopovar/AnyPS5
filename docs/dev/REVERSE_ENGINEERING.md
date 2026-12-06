@@ -74,6 +74,10 @@ buffer did not, so the export still throws. A silent stub is allowed only when i
 
 1. Unwrap the title's decrypted `eboot.bin` with `tools/unwrap_self.py`
    ([GAME_TESTING](GAME_TESTING.md)).
+   Run `python3 tools/inspect_self.py eboot.bin` to read the original metadata. In the JSON, `inner_elf`
+   and `records[].offset` are byte offsets in the SELF. `program_headers[].offset` is the original ELF
+   `p_offset`, and `vaddr` is the virtual address. The program header's `size` and `memory` are its
+   file and memory sizes in bytes.
 2. Relink it with `--registry` ([USAGE](../user/USAGE.md)). `app.registry.json` lists every import of the executable
    with its `nid`, `relocationType`, `targetOffset` (the GOT slot) and `callSites` (virtual addresses). Bundled modules'
    registries have no `callSites`. `tools/nid_names.py --name sceXxx` gives the NID of a name, and `--nid` the name of a
@@ -179,7 +183,9 @@ debt entry, never in code or test names.
 - `tools/export_gap.py --module <name> --nids <file> --db <nid-db>` lists the console exports an AnyPS5 library does not provide. To read a genstub export table, replace `--nids <file>` with `--export-table <dir>`, where `<dir>` contains `<name>.c`.
 - With the console module in ELF format, use `--elf <module.prx>` in place of `--nids <file>`. This compares one module at a time. It reads NID-shaped names from the dynamic exports, including sectionless SCE symbol tables, and ignores imports and other names. An ELF without any matching exports produces an error.
 - `tools/stubgen.py --module <name> --nids <file> --db <nid-db> --out <file>` writes an `Export.cpp` skeleton to the named file and prints the matching technical-debt lines. Pass `--td-out <file>` to save those lines separately.
-- `tools/audit_nid_names.py <database>` audits the hash consistency of a local NID/name database with the stub generator's first-record policy.
+- `tools/audit_nid_names.py <database>` audits the hash consistency of a local NID/name database using the stub generator's duplicate handling.
+  It reports one selected name per NID. A later name replaces the first when the later name hashes to that NID
+  and the earlier name does not. Exit 1 means at least one selected name still fails the hash check.
   For lookups using an existing database, pass `tools/nid_names.py --offline --db <database> --nid <nid>` to prevent downloads.
 - `tools/pe_symbol_inventory.py <module>` inventories the code symbols and identity metadata of a PE module without reading samples.
   The `code` ranges are half-open and use RVAs, as do the symbol addresses. Add `image_base` for the preferred

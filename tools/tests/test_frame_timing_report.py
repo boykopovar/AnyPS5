@@ -63,6 +63,20 @@ class FrameTimingReportTest(unittest.TestCase):
                     self.assertEqual(json.loads(output.getvalue())['frames'], expected_frames)
                     self.assertEqual(status, 0 if expected_frames else 1)
 
+    def test_cli_reports_unreadable_and_malformed_logs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            missing = Path(directory) / 'missing.log'
+            invalid = Path(directory) / 'invalid.log'
+            invalid.write_text('[FrameTiming] flip_complete_at_ms=1..2\n', encoding='utf-8')
+            for path in (missing, invalid):
+                with self.subTest(path=path):
+                    with contextlib.redirect_stderr(io.StringIO()) as error, \
+                            contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                        frame_timing_report.main([str(path), '--json'])
+                    self.assertEqual(status.exception.code, 2)
+                    self.assertIn(str(path), error.getvalue())
+                    self.assertEqual(output.getvalue(), '')
+
     def test_cli_json_and_match(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'

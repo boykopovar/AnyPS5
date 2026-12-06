@@ -23,6 +23,7 @@ constexpr int invalidFreq = static_cast<int>(0x80260008);
 constexpr int invalidPortType = static_cast<int>(0x8026000A);
 constexpr int invalidMixLevel = static_cast<int>(0x80260014);
 constexpr int invalidVolume = -2144993271;
+constexpr int invalidFlag = static_cast<int>(0x80260013);
 constexpr int alreadyInitialized = static_cast<int>(0x8026000E);
 
 constexpr int user = 0x10000000;
@@ -155,7 +156,7 @@ void TestVolumeBoundaries() {
     Require(handle >= 1 && handle <= 32);
 
     int vol[8] = {0, 0, 0, 0, 0, 0, 0, 0};
-    Require(sceAudioOutSetVolume(handle, 0, vol) == 0);
+    Require(sceAudioOutSetVolume(handle, 0, vol) == invalidFlag);
     Require(sceAudioOutSetVolume(handle, 0x1, vol) == 0);
     Require(sceAudioOutSetVolume(handle, 0x2, vol) == 0);
     Require(sceAudioOutSetVolume(handle, 0x3, vol) == 0);
@@ -219,7 +220,7 @@ void TestMillibelVolumeBitmaskClamping() {
 
     int nominalVol[8] = {0, 4096, 8192, 12288, 16384, 20480, 24576, unity};
     for (const auto mask : bitmasks) {
-        Require(sceAudioOutSetVolume(handle, mask, nominalVol) == 0);
+        Require(sceAudioOutSetVolume(handle, mask, nominalVol) == ((mask & 0xFFu) == 0 ? invalidFlag : 0));
     }
 
     int boundaryVol[8] = {0, 0, unity, unity, 0, 0, unity, 0};
@@ -485,7 +486,7 @@ void TestPortStateAudit() {
         constexpr std::uint32_t bitmasks[] = {0x00u, 0x01u, 0x02u, 0x03u, 0x0Fu, 0xFFu, 0xFFFFFFFFu};
         int vol[8] = {1000, 2000, 3000, 4000, 0, 0, 0, 0};
         for (const auto mask : bitmasks) {
-            Require(sceAudioOutSetVolume(monoHandle, mask, vol) == 0);
+            Require(sceAudioOutSetVolume(monoHandle, mask, vol) == ((mask & 0xFFu) == 0 ? invalidFlag : 0));
             Require(sceAudioOutGetPortState(monoHandle, &state) == 0);
             Require(state.output == desc.expectedOutput);
             Require(state.channel == desc.expectedMonoChannels);
