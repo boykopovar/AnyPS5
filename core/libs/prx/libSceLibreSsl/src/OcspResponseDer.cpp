@@ -822,9 +822,12 @@ LibreSslOcspResponse* APS5_VABI d2i_OCSP_RESPONSE_nid_postfix(LibreSslOcspRespon
         OCSP_RESPONSE_free_nid_postfix(target);
         target = nullptr;
     }
-    if (response && replaced && !GuestCopyOut_nid_no_patch(response, &target, sizeof(target))) {
-        OCSP_RESPONSE_free_nid_postfix(target);
-        GuestFault_nid_no_patch(__func__);
+    if (response && replaced) {
+        if (!GuestWritable_nid_no_patch(response, sizeof(target))) {
+            OCSP_RESPONSE_free_nid_postfix(target);
+            GuestFault_nid_no_patch(__func__);
+        }
+        if (!GuestCopyOut_nid_no_patch(response, &target, sizeof(target))) GuestFault_nid_no_patch(__func__);
     }
     if (decodedOk && !GuestCopyOut_nid_no_patch(input, &cursor, sizeof(cursor))) {
         if (!response) OCSP_RESPONSE_free_nid_postfix(target);

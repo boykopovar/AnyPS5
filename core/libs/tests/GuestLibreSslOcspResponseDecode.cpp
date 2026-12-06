@@ -49,15 +49,17 @@ template<typename TAction> void RequireFault(TAction action, std::source_locatio
 
 class GuestPage {
 public:
-    GuestPage() {
+    explicit GuestPage(std::size_t pages = 1) {
 #ifdef _WIN32
         SYSTEM_INFO info{};
         GetSystemInfo(&info);
-        size = info.dwPageSize;
+        page = info.dwPageSize;
+        size = page * pages;
         memory = VirtualAlloc(nullptr, size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
         Require(memory != nullptr);
 #else
-        size = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size = page * pages;
         memory = mmap(nullptr, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         Require(memory != MAP_FAILED);
 #endif
@@ -72,17 +74,21 @@ public:
 #endif
     }
     template<typename T> T* As() const { return static_cast<T*>(memory); }
-    void ReadOnly() {
+    template<typename T> T* At(std::size_t offset) const { return reinterpret_cast<T*>(static_cast<unsigned char*>(memory) + offset); }
+    std::size_t PageSize() const { return page; }
+    void ReadOnly(std::size_t firstPage = 0) {
+        void* const start = static_cast<unsigned char*>(memory) + firstPage * page;
 #ifdef _WIN32
         DWORD previous = 0;
-        Require(VirtualProtect(memory, size, PAGE_READONLY, &previous) != 0);
+        Require(VirtualProtect(start, size - firstPage * page, PAGE_READONLY, &previous) != 0);
 #else
-        Require(mprotect(memory, size, PROT_READ) == 0);
+        Require(mprotect(start, size - firstPage * page, PROT_READ) == 0);
 #endif
     }
 
 private:
     void* memory = nullptr;
+    std::size_t page = 0;
     std::size_t size = 0;
 };
 
@@ -596,6 +602,18 @@ void TestGuestFaults() {
         input = Successful;
         RequireFault([&] { d2i_OCSP_RESPONSE_nid_postfix(page.As<LibreSslOcspResponse*>(), &input, 5); });
         Require(input == Successful);
+    }
+    {
+        GuestPage pages(2);
+        auto* const straddling = pages.At<LibreSslOcspResponse*>(pages.PageSize() - 4);
+        std::memset(static_cast<void*>(straddling), 0, sizeof(*straddling));
+        pages.ReadOnly(1);
+        input = TryLater;
+        RequireFault([&] { d2i_OCSP_RESPONSE_nid_postfix(straddling, &input, sizeof(TryLater)); });
+        unsigned char published[sizeof(*straddling)];
+        std::memcpy(published, static_cast<const void*>(straddling), sizeof(published));
+        for (const unsigned char byte : published) Require(byte == 0);
+        Require(input == TryLater);
     }
     ERR_clear_error_nid_postfix();
     Require(live.empty());
