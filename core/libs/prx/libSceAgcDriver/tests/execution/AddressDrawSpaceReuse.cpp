@@ -1043,6 +1043,8 @@ void Disabled(Scene& scene) {
     Require(Builds() == before + 1, "address draw space reuse: with APS5_NO_ADDRESS_DRAW_REUSE=1 a repeated address-based draw did not build its resources again");
 }
 
+bool shadowCasesUnwatched = false;
+
 void ShadowedConstants(Scene& scene, bool cpuOverwrite) {
     using namespace AgcDriver::Graphics;
     constexpr std::uint8_t Before = 40;
@@ -1051,6 +1053,10 @@ void ShadowedConstants(Scene& scene, bool cpuOverwrite) {
     scene.Store(scene.constants, 0, Before);
     scene.Point(scene.constants.Address());
     Require(scene.DrawnColor() == Before && scene.DrawnColor() == Before, "address draw space reuse: the shadow control draws read the wrong constant");
+    if (!AgcDriver::GuestMemory::Watched(scene.constants.Address(), BlockBytes)) {
+        shadowCasesUnwatched = true;
+        return;
+    }
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(scene.device);
@@ -1171,6 +1177,12 @@ int main(int argc, char** argv) {
                     ran = true;
                 }
                 Require(ran, "address draw space reuse: no case is named " + only);
+                if (shadowCasesUnwatched && !only.empty()) {
+                    std::puts("skipped, the constant's host import is compared, not write-watched: unit shadows cover write-watched imports only (on Linux APS5_WRITE_WATCH_IMPORTS=watch keeps imports watched)");
+                    scene.Wait();
+                    return VulkanTestSkipped;
+                }
+                if (shadowCasesUnwatched) std::puts("address draw space reuse: shadow-publish and shadow-cpu-overwrite not run, the constant's host import is compared, not write-watched");
             }
             if (mode == "--verify") {
                 const auto verified = AgcDriver::Graphics::AddressDrawReuseVerifications() - verifiedBefore;
