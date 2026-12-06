@@ -484,6 +484,21 @@ class TraceDigestTests(unittest.TestCase):
                 self.assertNotIn("Traceback", result.stderr)
                 self.assertEqual(result.stdout, "")
 
+    def test_cli_rejects_invalid_submits_and_gpu_write_waits_of_a_window(self):
+        summary = self.trace.with_name("aps5-summary.jsonl")
+        cases = (({"submits_per_present": {"other": -1.0, "total": 0.0}}, "submits_per_present.other"),
+                 ({"submits_per_present": {"other": 1.0}}, "submits_per_present must be an object with total"),
+                 ({"gpu_write_waits_per_present": {"count": 1.0, "ms": -1.0}}, "gpu_write_waits_per_present.ms"))
+        for index, (changes, message) in enumerate(cases):
+            summary.write_text(json.dumps(dict(SUMMARY, **changes)) + "\n", encoding="utf-8")
+            with self.subTest(case=index):
+                result = subprocess.run([sys.executable, trace_digest.__file__, str(self.trace)],
+                                        capture_output=True, text=True, encoding="utf-8", timeout=20)
+                self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+                self.assertIn(message, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertEqual(result.stdout, "")
+
     def test_cli_rejects_invalid_summary_records_without_partial_output(self):
         summary = self.trace.with_name("aps5-summary.jsonl")
         explicit = summary.with_name("explicit-\u03a9.jsonl")
@@ -593,6 +608,51 @@ class TraceDigestTests(unittest.TestCase):
         first["graphics_track"] = {"bad": -1}
         with self.assertRaises(ValueError):
             trace_digest.validate_interval(first)
+
+    def test_submits_and_gpu_write_waits_are_digested_per_present(self):
+        rates = {"label_deadline": 60.0, "batch_cap": 15.0, "guest_wait": 3.0, "end_of_submission": 1.0, "open_work": 0.5, "other": 0.5, "total": 80.0}
+        first = interval_line(0.0, 30.0, 20.0, 5.0, submits={"other": 50}, submits_per_present=rates,
+                              gpu_write_waits={"count": 250, "ms": 125.0}, gpu_write_waits_per_present={"count": 2.5, "ms": 1.25})
+        second = interval_line(30.0, 60.0, 20.0, 5.0)
+        for line in (first, second):
+            trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([first, second])
+        row = result["intervals"][0]
+        self.assertEqual(row["submits"], first["submits"])
+        self.assertEqual(row["gpu_write_waits"], first["gpu_write_waits"])
+        self.assertEqual(row["submits_per_present"], rates)
+        self.assertEqual(row["gpu_write_waits_per_present"], {"count": 2.5, "ms": 1.25})
+        self.assertIsNone(result["intervals"][1]["submits_per_present"])
+        self.assertIsNone(result["intervals"][1]["gpu_write_waits_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | submits per present | label_deadline | batch_cap | guest_wait | end_of_submission | open_work | other "
+                      "| GPU-write waits per present | GPU-write wait ms per present |", text)
+        self.assertIn("|---|---|---|---|---|---|---|---|---|---|", text)
+        self.assertIn("| 1 | 80.0 | 60.0 | 15.0 | 3.0 | 1.0 | 0.5 | 0.5 | 2.5 | 1.25 |", text)
+        self.assertIn("| 2 | - | - | - | - | - | - | - | - | - |", text)
+
+    def test_submit_causes_without_counts_are_left_out_of_the_table(self):
+        line = interval_line(0.0, 30.0, 20.0, 5.0, submits_per_present={"label_deadline": 2.0, "batch_cap": 0.0, "other": 1.0, "total": 3.0})
+        trace_digest.validate_interval(line)
+        result = trace_digest.digest_intervals([line])
+        self.assertIsNone(result["intervals"][0]["gpu_write_waits_per_present"])
+        text = trace_digest.markdown_intervals(result)
+        self.assertIn("| # | submits per present | label_deadline | other | GPU-write waits per present | GPU-write wait ms per present |", text)
+        self.assertIn("| 1 | 3.0 | 2.0 | 1.0 | - | - |", text)
+
+    def test_window_digest_prints_submits_and_gpu_write_waits(self):
+        events = [{"name": "thread_name", "ph": "M", "tid": 1, "args": {"name": "worker"}},
+                  {"name": "present", "ph": "i", "ts": 0, "args": {"present": 1}},
+                  {"name": "present", "ph": "i", "ts": 15000, "args": {"present": 2}},
+                  complete(1, "Driver.Packet", 1000, 4000)]
+        summary = dict(SUMMARY, submits_per_present={"label_deadline": 10.0, "batch_cap": 0.0, "guest_wait": 1.0, "other": 2.0, "total": 13.0},
+                       gpu_write_waits_per_present={"count": 2.0, "ms": 1.5})
+        lines = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=summary)).splitlines()
+        self.assertIn("Submits 13.0 per present (label_deadline 10.0, other 2.0, guest_wait 1.0); "
+                      "waits for GPU writes 2.0 per present, 1.50 ms per present", lines)
+        plain = trace_digest.markdown(trace_digest.digest(trace_digest.Trace(events), summary=dict(SUMMARY)))
+        self.assertNotIn("Submits", plain)
+        self.assertNotIn("waits for GPU writes", plain)
 
     def test_empty_summary_jsonl_files_remain_valid(self):
         path = self.trace.with_name("aps5-summary.jsonl")
@@ -1409,6 +1469,14 @@ class IntervalDigestTests(unittest.TestCase):
     def tearDown(self):
         self.directory.cleanup()
 
+    def test_cli_accepts_an_uppercase_summary_extension(self):
+        uppercase = self.path.with_name("upper.JSONL")
+        uppercase.write_bytes(self.path.read_bytes())
+        result = subprocess.run([sys.executable, trace_digest.__file__, str(uppercase), "--json"],
+                                capture_output=True, text=True, encoding="utf-8", timeout=10)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(len(json.loads(result.stdout)["intervals"]), 4)
+
     def test_window_lines_are_skipped(self):
         self.assertEqual(len(trace_digest.load_intervals(self.path)), 4)
 
@@ -1697,6 +1765,17 @@ class IntervalSchemaTests(unittest.TestCase):
         changes += [("worker_busy_pct", value) for value in ([], None, {"worker": "busy"}, {"worker": -1})]
         changes += [("top_phases_ms_per_frame", value) for value in ([], {"phase": True}, {"phase": float("nan")})]
         changes += [("trace_dropped", value) for value in (None, 0, "false")]
+        for field, value in changes:
+            with self.subTest(field=field, value=value):
+                self.write({**baseline, field: value})
+                with self.assertRaisesRegex(ValueError, r"summary\.jsonl:4:"):
+                    trace_digest.load_intervals(self.path)
+
+    def test_invalid_submits_and_gpu_write_waits_are_rejected(self):
+        baseline = interval_line(0, 1, 20, 1)
+        changes = [("submits_per_present", value) for value in ([], {}, {"other": 1.0}, {"total": -1.0}, {"total": True}, {"total": "2"})]
+        changes += [("gpu_write_waits_per_present", value) for value in ([], {"count": 1.0}, {"ms": 1.0}, {"count": -1.0, "ms": 1.0},
+                                                                         {"count": 1.0, "ms": float("nan")}, {"count": 1.0, "ms": float("inf")})]
         for field, value in changes:
             with self.subTest(field=field, value=value):
                 self.write({**baseline, field: value})

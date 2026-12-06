@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string_view>
 
 namespace {
 
@@ -420,6 +422,38 @@ void Subglyphs() {
 
 }
 
+template <typename Action>
+void RequireFault(Action action, const char* what) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted, what);
+}
+
+void NullLoaders() {
+    Recorder recorder;
+    recorder.memory.user = &recorder;
+    recorder.memory.alloc = RecordAlloc;
+    recorder.memory.free = RecordFree;
+    recorder.memory.realloc = RecordRealloc;
+    GuestGlyphLoaderRec* loader = nullptr;
+    Require(FT_GlyphLoader_New_nid_postfix(&recorder.memory, &loader) == 0 && loader, "New creates a loader");
+    RequireFault([] { FT_GlyphLoader_Rewind_nid_postfix(nullptr); }, "Rewind faults on a null loader");
+    RequireFault([] { FT_GlyphLoader_Reset_nid_postfix(nullptr); }, "Reset faults on a null loader");
+    RequireFault([] { FT_GlyphLoader_CreateExtra_nid_postfix(nullptr); }, "CreateExtra faults on a null loader");
+    RequireFault([] { FT_GlyphLoader_CheckPoints_nid_postfix(nullptr, 1, 1); }, "CheckPoints faults on a null loader");
+    RequireFault([] { FT_GlyphLoader_CheckSubGlyphs_nid_postfix(nullptr, 1); }, "CheckSubGlyphs faults on a null loader");
+    RequireFault([] { FT_GlyphLoader_Prepare_nid_postfix(nullptr); }, "Prepare faults on a null loader");
+    RequireFault([&] { FT_GlyphLoader_CopyPoints_nid_postfix(nullptr, loader); }, "CopyPoints faults on a null target");
+    RequireFault([&] { FT_GlyphLoader_CopyPoints_nid_postfix(loader, nullptr); }, "CopyPoints faults on a null source");
+    Require(recorder.allocs == 1 && recorder.frees == 0, "the faults allocate and free nothing");
+    FT_GlyphLoader_Done_nid_postfix(loader);
+    Require(recorder.live == 0, "Done releases the loader");
+}
+
 int main() {
     Creation();
     PointsAndContours();
@@ -428,6 +462,7 @@ int main() {
     EmptyTables();
     SelfCopy();
     Subglyphs();
+    NullLoaders();
     std::puts("Guest FreeType Ot glyph loader tests passed");
     return 0;
 }

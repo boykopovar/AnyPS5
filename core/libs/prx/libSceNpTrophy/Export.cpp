@@ -332,7 +332,7 @@ int APS5_VABI sceNpTrophyGetGroupIcon(int contextId, int handle, int groupId, vo
     Context* context = nullptr;
     if (const int error = LookupLive(contextId, handle, context)) return error;
     if (!context->registered) return NP_TROPHY_ERROR_NOT_REGISTERED;
-    if (groupId < 0) return NP_TROPHY_ERROR_INVALID_GROUP_ID;
+    if (groupId < 0 || groupId >= NP_TROPHY_NUM_MAX) return NP_TROPHY_ERROR_INVALID_GROUP_ID;
     char icon[16];
     std::snprintf(icon, sizeof(icon), "GR%03d.PNG", groupId);
     return CopyIcon(*context, icon, buffer, size);
