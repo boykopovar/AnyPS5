@@ -4,10 +4,13 @@
 #include "prx/libc/include/Shutdown.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdio>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -55,6 +58,38 @@ std::array<std::uint32_t, 3> descriptor() {
 void checkPrefix(const std::uint32_t* words) {
     const std::array<std::uint32_t, 5> expected{0xc0012800u, 0, 0x80018001u, 0xc0001200u, 1};
     check(std::equal(expected.begin(), expected.end(), words), "default push prefix differs from the bundled function");
+}
+
+void concurrentPush() {
+    constexpr std::size_t threads = 8;
+    constexpr std::size_t pushes = 5000;
+    constexpr std::size_t length = 10;
+    Storage reference;
+    check(sceAgcDcbContextStateOp(&reference.buffer, 3) == reference.words.data() && reference.buffer.cursor_up == reference.words.data() + length, "reference default push has an unexpected length");
+    std::vector<std::uint32_t> words(threads * pushes * length, 0xa5a5a5a5u);
+    CommandBuffer buffer{words.data(), words.data() + words.size(), words.data(), words.data() + words.size(), nullptr, nullptr, 0};
+    std::atomic<std::size_t> ready{0};
+    std::atomic<bool> failed{false};
+    std::vector<std::thread> workers;
+    for (std::size_t thread = 0; thread < threads; ++thread) {
+        workers.emplace_back([&] {
+            ready.fetch_add(1);
+            while (ready.load() != threads) std::this_thread::yield();
+            try {
+                for (std::size_t push = 0; push < pushes; ++push) {
+                    if (sceAgcDcbContextStateOp(&buffer, 3) == nullptr) failed = true;
+                }
+            } catch (const std::exception&) {
+                failed = true;
+            }
+        });
+    }
+    for (auto& worker : workers) worker.join();
+    check(!failed.load(), "a concurrent default push failed");
+    check(buffer.cursor_up == words.data() + words.size(), "concurrent default pushes lost cursor advances");
+    for (std::size_t push = 0; push < threads * pushes; ++push) {
+        check(std::equal(reference.words.begin(), reference.words.begin() + length, words.begin() + static_cast<std::ptrdiff_t>(push * length)), "concurrent default pushes interleaved their packets");
+    }
 }
 
 void run(std::uint32_t version) {
@@ -141,6 +176,7 @@ void run(std::uint32_t version) {
         check(std::array{retained[1], retained[2], retained[4]} == (switchAt == 1 ? current : initial), "push captured its descriptor on the wrong side of growth");
         check(current != initial, "callback did not change initialized descriptor");
     }
+    concurrentPush();
 }
 
 void uninitialized() {

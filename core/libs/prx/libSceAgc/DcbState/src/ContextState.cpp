@@ -10,6 +10,7 @@ extern "C" {
 uint32_t* APS5_VABI sceAgcDcbContextStateOp(CommandBuffer* buf, uint32_t operation) {
     if (operation == 3) {
         Agc::Command::Require(buf != nullptr, __func__, "null command buffer");
+        const Agc::Command::CommandBufferAllocationScope allocation(buf);
         auto* first = Agc::Command::TryAllocate(buf, 3, __func__);
         if (first == nullptr) return nullptr;
         first[0] = Agc::Command::Header(0x28u, 3);
