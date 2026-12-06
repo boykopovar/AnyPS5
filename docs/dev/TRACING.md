@@ -33,7 +33,9 @@ records, not confirmation that each attempted operation succeeded; no matching e
 unmapped.
 
 The address query reads UTF-8 logs and logs with a UTF-16 or UTF-32 byte-order mark. It prints source line numbers
-from the saved log.
+from the saved log. `--length` defaults to one byte. The range starts at `--address` and ends just before
+`address + length`. For example, `--address 0x1000 --length 0x20` queries through `0x101f`, so an event starting
+at `0x1020` is outside the query.
 
 ## GPU and memory
 
