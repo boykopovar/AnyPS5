@@ -335,8 +335,10 @@ void TestBool() {
     output = Put(&LibcxxNumPutVtable::putBool, false, BoolAlpha | Uppercase);
     RequireText(output.text, "false");
     output = Put(&LibcxxNumPutVtable::putBool, true, BoolAlpha | Right, 8);
-    RequireText(output.text, "true");
-    Require(output.width == 8 && !output.failed);
+    RequireText(output.text, "****true");
+    Require(output.width == 0 && !output.failed);
+    Expect(&LibcxxNumPutVtable::putBool, false, BoolAlpha | Left, "false***", 8);
+    Expect(&LibcxxNumPutVtable::putBool, true, BoolAlpha | Internal, "****true", 8);
 
     LibcxxNumPutVtable vtable = LibcVtable();
     vtable.putUnsignedLong = RecordUnsignedLong;
@@ -348,7 +350,7 @@ void TestBool() {
     Require(recordedCalls == 1 && recordedValue == 100 + '#' && buffer.sent.empty());
     ios.flags = BoolAlpha;
     Require(vtable.putBool(&derived, &buffer, &ios, '#', true) == &buffer);
-    Require(recordedCalls == 1 && buffer.sent == "true");
+    Require(recordedCalls == 1 && buffer.sent == "##true" && ios.width == 0);
 
     Buffer area;
     InitBuffer(area);
@@ -358,7 +360,7 @@ void TestBool() {
     area.putEnd = storage + 2;
     ios = MakeIos(&area, BoolAlpha, 0, 6);
     Require(LibcVtable().putBool(LibcxxNumPutFacet_nid_no_patch(), &area, &ios, ' ', false) == &area);
-    Require(std::memcmp(storage, "fa", 2) == 0 && area.putCurrent == storage + 2 && area.sent == "lse" && area.overflowCalls == 3);
+    Require(std::memcmp(storage, " f", 2) == 0 && area.putCurrent == storage + 2 && area.sent == "alse" && area.overflowCalls == 4 && ios.width == 0);
 }
 
 void TestFloating() {
@@ -941,11 +943,13 @@ void TestClassicLocale() {
     InsertInt(stream, -42);
     Require(stream.ios.fill == ' ' && stream.ios.base.width == 0);
     stream.ios.base.flags |= BoolAlpha;
+    stream.ios.base.width = 8;
     InsertBool(stream, false);
+    Require(stream.ios.base.width == 0);
     stream.ios.base.flags = Fixed;
     stream.ios.base.precision = 2;
     InsertDouble(stream, 1234.5);
-    RequireText(buffer.sent, "  -42false1234.50");
+    RequireText(buffer.sent, "  -42   false1234.50");
     Require(stream.ios.base.state == 0);
     _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(&stream.ios);
 }

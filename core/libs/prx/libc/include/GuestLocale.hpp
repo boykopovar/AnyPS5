@@ -4,11 +4,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <type_traits>
+#include <string>
 #include "general/VabiMacros.hpp"
 
 struct GuestTm;
 
 namespace GuestLocale {
+
+std::string FormatTimeConversion(const GuestTm& time, const char* format, char conversion);
 
 struct LocinfoStorage {
     alignas(std::uint64_t) unsigned char bytes[64];

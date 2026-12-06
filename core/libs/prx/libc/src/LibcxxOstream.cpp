@@ -467,10 +467,10 @@ void APS5_VABI DeleteNumPut(LibcxxFacet*) {
 }
 
 LibcxxStreambuf* APS5_VABI PutBool(const LibcxxFacet* self, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, bool value) {
-    if ((Read(&ios->flags) & BoolAlpha) == 0) return FacetVirtual(self, &LibcxxNumPutVtable::putUnsignedLong)(self, out, ios, fill, value);
-    for (const char character : BoolName(Numpunct(LocaleOf(ios)), value))
-        if (out != nullptr && PutCharacter(out, character) == Eof) out = nullptr;
-    return out;
+    const auto flags = Read(&ios->flags);
+    if ((flags & BoolAlpha) == 0) return FacetVirtual(self, &LibcxxNumPutVtable::putUnsignedLong)(self, out, ios, fill, value);
+    const auto name = BoolName(Numpunct(LocaleOf(ios)), value);
+    return PadAndOutput(out, name, (flags & AdjustField) == Left ? name.size() : 0, ios, fill);
 }
 
 LibcxxStreambuf* APS5_VABI PutLong(const LibcxxFacet*, LibcxxStreambuf* out, LibcxxIosBase* ios, char fill, std::int64_t value) {

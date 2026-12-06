@@ -197,7 +197,7 @@ void CheckTimePut() {
         std::uintptr_t beforeOverflow[13];
         int (APS5_VABI* overflow)(void*, int);
     } methods{{}, RejectOverflow};
-    char text[32]{};
+    char text[256]{};
     TimeOutput output{&methods, {}, text, text + sizeof(text)};
     alignas(void*) std::byte stream[0x98]{};
     _ZNSt3__18ios_base4initEPv_nid_postfix(stream, &output);
@@ -223,6 +223,27 @@ void CheckTimePut() {
     REQUIRE(format("XY%Y", &output) == nullptr);
     REQUIRE(output.current == output.end && output.end[-1] == 'X');
     REQUIRE(format("%m", nullptr) == nullptr);
+
+    REQUIRE(setenv_nid_postfix("TZ", "UTC0", 1) == 0);
+    output.current = text;
+    output.end = text + sizeof(text);
+    REQUIRE(format("[%Z]", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "[UTC]"));
+    REQUIRE(setenv_nid_postfix("TZ", "EST5", 1) == 0);
+    output.current = text;
+    REQUIRE(format("%Y", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "2026"));
+    REQUIRE(std::strcmp(std::getenv("TZ"), "UTC0") == 0);
+    REQUIRE(format("%Z", nullptr) == nullptr);
+    REQUIRE(std::strcmp(std::getenv("TZ"), "UTC0") == 0);
+
+#ifdef __GLIBC__
+    const std::string longName(128, 'A');
+    REQUIRE(setenv_nid_postfix("TZ", (longName + "0").c_str(), 1) == 0);
+    output.current = text;
+    REQUIRE(format("[%Z]", &output) == &output);
+    REQUIRE((std::string_view{text, output.current} == "[" + longName + "]"));
+#endif
 
     const struct {
         GuestLocale::LibcxxFacetVtable facet;

@@ -150,11 +150,13 @@ void* Emit(void* output, char value) {
 
 void* APS5_VABI FormatClassicTime(const LibcxxFacet*, void* output, void*, char, const GuestTm* time,
                                  char conversion, char modifier) {
+    if (output == nullptr) return nullptr;
     const char format[]{'%', modifier == 0 ? conversion : modifier, modifier == 0 ? '\0' : conversion, '\0'};
-    char formatted[100];
-    const auto count = libc_strftime_nid_postfix(formatted, sizeof(formatted), format, time);
-    for (std::size_t i = 0; i < count && output != nullptr; ++i)
-        output = Emit(output, formatted[i]);
+    const auto formatted = GuestLocale::FormatTimeConversion(Read(time), format, conversion);
+    for (char character : formatted) {
+        output = Emit(output, character);
+        if (output == nullptr) break;
+    }
     return output;
 }
 
