@@ -89,6 +89,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_linear_volume_nonresident PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_table_vram_summary COMMAND agc_driver_graphics_tests --table-vram-summary)
+    set_tests_properties(agc_driver_table_vram_summary PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_driver_table_vram_summary PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_msaa_dcc_state COMMAND agc_driver_graphics_tests --multisample-dcc-state)
     add_test(NAME agc_driver_unused_viewport_depth COMMAND agc_driver_graphics_tests --unused-viewport-depth)
     set_tests_properties(agc_driver_unused_viewport_depth PROPERTIES TIMEOUT 30)
