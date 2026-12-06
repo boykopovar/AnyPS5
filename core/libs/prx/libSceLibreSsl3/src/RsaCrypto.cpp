@@ -623,12 +623,15 @@ void Wipe(void* memory, std::size_t bytes) {
 
 const LibreSsl3Bignum& RequireComponent(const void* component, const char* function, const char* name) {
     if (!component) Reject(std::string(function) + ": null " + name);
+    if (!GuestReadable_nid_no_patch(component, sizeof(LibreSsl3Bignum))) GuestFault_nid_no_patch(function);
     const auto& value = *static_cast<const LibreSsl3Bignum*>(component);
     if (value.top < 0 || value.top > std::numeric_limits<int>::max() / 64)
         Reject(std::string(function) + ": " + name + " limb count out of range");
     if (value.capacity < value.top)
         Reject(std::string(function) + ": " + name + " limb capacity is below its limb count");
     if (value.top != 0 && value.data == nullptr) Reject(std::string(function) + ": null " + name + " limbs");
+    if (value.top != 0 && !GuestReadable_nid_no_patch(value.data, static_cast<std::size_t>(value.top) * sizeof(*value.data)))
+        GuestFault_nid_no_patch(function);
     if (value.negative != 0)
         NotImplemented_nid_no_patch((std::string(function) + ": a negative " + name).c_str());
     return value;

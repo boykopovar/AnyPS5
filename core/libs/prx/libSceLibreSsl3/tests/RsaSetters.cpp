@@ -8,6 +8,7 @@
 #include <cstring>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <type_traits>
 #ifdef _WIN32
 #include <windows.h>
@@ -147,7 +148,11 @@ private:
 template<typename TCall> void Rejects(TCall call) {
     errno = EINVAL;
     bool threw = false;
-    try { call(); } catch (const std::runtime_error&) { threw = true; }
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        threw = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
     Require(threw);
     Require(errno == EINVAL);
 }
@@ -375,6 +380,19 @@ void GuestPointers() {
     BN_clear_free_nid_postfix(second);
     BN_clear_free_nid_postfix(third);
     Clean();
+    {
+        std::array<std::uint64_t, 1> exponentLimb{65537};
+        LibreSsl3Bignum exponent{exponentLimb.data(), 1, 1, 0, 0};
+        LibreSsl3Bignum unreadableLimbs{badData, 1, 1, 0, 0};
+        unsigned char input[1]{};
+        unsigned char output[16]{};
+        LibreSsl3Rsa rsa{};
+        rsa.e = &exponent;
+        rsa.n = badBn;
+        Rejects([&] { RSA_public_encrypt_nid_disambig1_nid_postfix(1, input, output, &rsa, 3); });
+        rsa.n = &unreadableLimbs;
+        Rejects([&] { RSA_public_encrypt_nid_disambig1_nid_postfix(1, input, output, &rsa, 3); });
+    }
 }
 
 }
