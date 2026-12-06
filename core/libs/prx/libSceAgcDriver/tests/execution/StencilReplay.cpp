@@ -22,6 +22,7 @@
 #include <cstring>
 #include <functional>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <string>
 #include <string_view>
@@ -47,6 +48,18 @@ PFN_vkCmdDraw NativeDraw = nullptr;
 PFN_vkCmdDrawIndexed NativeDrawIndexed = nullptr;
 std::atomic<std::uint64_t> GraphicsDraws{0u};
 
+struct RecordedDraw {
+    bool indexed;
+    std::uint32_t count;
+    std::uint32_t instances;
+    std::uint32_t first;
+    std::int32_t vertexOffset;
+    std::uint32_t firstInstance;
+};
+std::mutex TraceLock;
+std::vector<RecordedDraw> DrawTrace;
+std::vector<RecordedDraw> LastTrace;
+
 VKAPI_ATTR void VKAPI_CALL CountBind(VkCommandBuffer commands, VkPipelineBindPoint point, VkPipeline pipeline) {
     if (point == VK_PIPELINE_BIND_POINT_GRAPHICS) ++GraphicsBinds;
     NativeBind(commands, point, pipeline);
@@ -54,11 +67,19 @@ VKAPI_ATTR void VKAPI_CALL CountBind(VkCommandBuffer commands, VkPipelineBindPoi
 
 VKAPI_ATTR void VKAPI_CALL CountDraw(VkCommandBuffer commands, std::uint32_t vertices, std::uint32_t instances, std::uint32_t firstVertex, std::uint32_t firstInstance) {
     ++GraphicsDraws;
+    {
+        const std::lock_guard lock(TraceLock);
+        DrawTrace.push_back({false, vertices, instances, firstVertex, 0, firstInstance});
+    }
     NativeDraw(commands, vertices, instances, firstVertex, firstInstance);
 }
 
 VKAPI_ATTR void VKAPI_CALL CountDrawIndexed(VkCommandBuffer commands, std::uint32_t indices, std::uint32_t instances, std::uint32_t firstIndex, std::int32_t vertexOffset, std::uint32_t firstInstance) {
     ++GraphicsDraws;
+    {
+        const std::lock_guard lock(TraceLock);
+        DrawTrace.push_back({true, indices, instances, firstIndex, vertexOffset, firstInstance});
+    }
     NativeDrawIndexed(commands, indices, instances, firstIndex, vertexOffset, firstInstance);
 }
 
@@ -115,6 +136,13 @@ alignas(256) constexpr std::array<std::array<float, 4>, 6> Vertices{{
     {-1.0f, -1.0f, 0.75f, 1.0f}, {3.0f, -1.0f, 0.75f, 1.0f}, {-1.0f, 3.0f, 0.75f, 1.0f},
 }};
 
+ShaderRecompiler::ShaderPixelStageInfo PixelInfo(std::uint32_t shaderControl, std::uint32_t inputs) {
+    const AgcDriver::Registers context{
+        {0x003, 0u}, {0x0b4, 0u}, {0x0b5, 0x3f800000u}, {0x1b3, inputs}, {0x1b4, inputs}, {0x1b6, 0u}, {0x1b8, 0u}, {0x1c5, 9u}, {0x203, shaderControl},
+    };
+    return AgcDriver::Graphics::DecodePixelStageInfo(context, {0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u, 0xe4u});
+}
+
 std::array<std::uint32_t, 4> BufferDescriptor(const void* data, std::uint32_t stride, std::uint32_t count) {
     const auto address = reinterpret_cast<std::uintptr_t>(data);
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (stride << 16u), count, 0x01016facu};
@@ -138,7 +166,7 @@ bool CachedShaders = false;
 std::uint32_t ExpectedBinds = 1u;
 std::uint64_t LastDraws = 0;
 
-void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::uint32_t shaderControl, const VkStencilOpState& stencil, std::uint32_t vertices = 3u, std::uint32_t instances = 1u, bool depthFail = false, const std::function<void(AgcDriver::Graphics::State&)>& alter = {}, const std::function<void(AgcDriver::Pm4::DrawParameters&)>& alterDraw = {}, std::span<const std::array<float, 4>> vertexData = Vertices, std::span<const std::uint32_t> vertexCode = VertexCode, std::span<const std::uint32_t> pixelData = {}, std::span<const ShaderRecompiler::MemoryRegion> pixelSrt = {}, const std::function<void(ShaderRecompiler::RecompileResult&)>& alterVertex = {}, std::uint32_t pixelPushBytes = 0u) {
+void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelCode, std::uint32_t shaderControl, const VkStencilOpState& stencil, std::uint32_t vertices = 3u, std::uint32_t instances = 1u, bool depthFail = false, const std::function<void(AgcDriver::Graphics::State&)>& alter = {}, const std::function<void(AgcDriver::Pm4::DrawParameters&)>& alterDraw = {}, std::span<const std::array<float, 4>> vertexData = Vertices, std::span<const std::uint32_t> vertexCode = VertexCode, std::span<const std::uint32_t> pixelData = {}, std::span<const ShaderRecompiler::MemoryRegion> pixelSrt = {}, const std::function<void(ShaderRecompiler::RecompileResult&)>& alterVertex = {}, std::uint32_t pixelPushBytes = 0u, std::uint32_t pixelInputs = 0u) {
     Pixels.fill(Kept);
     auto target = device.Target();
     std::vector<std::uint32_t> capabilities(target.supportedCapabilities.begin(), target.supportedCapabilities.end());
@@ -167,7 +195,7 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
     if (pixelPushBytes != 0u) pixelLayout.pushConstantSizeBytes = pixelPushBytes;
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(pixelCode.data()), pixelCode, 0, {}},
-        {WaveSize, 0, pixelUserData, std::nullopt, PixelInfo(shaderControl), std::nullopt, pixelMemory},
+        {WaveSize, 0, pixelUserData, std::nullopt, pixelInputs == 0u ? PixelInfo(shaderControl) : PixelInfo(shaderControl, pixelInputs), std::nullopt, pixelMemory},
         target,
         pixelLayout
     };
@@ -215,9 +243,17 @@ void Draw(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> pixelC
     if (alterDraw) alterDraw(draw);
     const auto bindsBefore = GraphicsBinds.load();
     const auto drawsBefore = GraphicsDraws.load();
+    {
+        const std::lock_guard lock(TraceLock);
+        DrawTrace.clear();
+    }
     device.Draw(state, draw, shaders);
     device.WaitIdle();
     LastDraws = GraphicsDraws.load() - drawsBefore;
+    {
+        const std::lock_guard lock(TraceLock);
+        LastTrace = DrawTrace;
+    }
     if (!pixelResult.stencilReferences.empty()) Require(GraphicsBinds.load() - bindsBefore == ExpectedBinds, "stencil replay rebound its shader pipeline within an original draw");
 }
 
@@ -319,6 +355,66 @@ int main() {
             if (!culled[variant]) Check(even, "a replayed culled triangle strip draws both of its triangles or none");
         }
         Require(!dynamicFace || (culled[0] != culled[1] && culled[0] != culled[2] && culled[1] != culled[3]), "culling a replayed triangle strip does not follow the face state");
+        constexpr std::array<std::uint32_t, 12> frontFacingColor{
+            0x7e040f00u, 0x36060481u,
+            0x7c000000u | (0xc2u << 17u) | (3u << 9u) | 0x80u,
+            0x7e0802ffu, 0xffu,
+            (1u << 25u) | (5u << 17u) | (4u << 9u) | 0x80u,
+            (0x10u << 25u) | (7u << 17u) | (1u << 9u) | 0x80u, 0xf8000082u, 5u << 8u,
+            0xf800180fu, 0x07070707u, 0xbf810000u
+        };
+        constexpr std::array<std::uint32_t, 4> nativeFrontFacing{
+            (0x10u << 25u) | (7u << 17u) | (1u << 9u) | 0x80u,
+            0xf800180fu, 0x07070707u, 0xbf810000u
+        };
+        constexpr std::array<std::uint32_t, 8> singleFrontFacing{
+            0x7e0a02ffu, 0xffu,
+            (0x10u << 25u) | (7u << 17u) | (1u << 9u) | 0x80u, 0xf8000082u, 5u << 8u,
+            0xf800180fu, 0x07070707u, 0xbf810000u
+        };
+        const auto matchesNative = [&](const std::array<std::byte, Width * Height * 4>& native, std::string_view what) {
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) {
+                    const auto index = (y * Width + x) * 4u;
+                    Require(Pixels[index] == native[index], std::string(what) + " reads a different FrontFacing than the native strip at pixel (" + std::to_string(x) + ", " + std::to_string(y) + "): " + std::to_string(static_cast<unsigned>(Pixels[index])) + " against " + std::to_string(static_cast<unsigned>(native[index])));
+                }
+            }
+        };
+        std::array<std::byte, 2> faces{};
+        for (std::uint32_t variant = 0; variant < 2u; ++variant) {
+            const auto face = [variant](AgcDriver::Graphics::State& state) {
+                state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_STRIP;
+                state.frontFace = variant != 0u ? VK_FRONT_FACE_CLOCKWISE : VK_FRONT_FACE_COUNTER_CLOCKWISE;
+            };
+            Draw(*device, nativeFrontFacing, plain, replace(0u), 4u, 1u, false, face, {}, stripVertices, VertexCode, {}, {}, {}, 0u, 0x1100u);
+            const auto native = Pixels;
+            Require(native[0] == std::byte{0} || native[0] == std::byte{255}, "a native triangle strip did not write FrontFacing to its color target");
+            Draw(*device, PlainPixelCode, plain, replace(0u));
+            Draw(*device, singleFrontFacing, exported, replace(), 4u, 1u, false, face, {}, stripVertices, VertexCode, {}, {}, {}, 0u, 0x1100u);
+            Require(LastDraws == 1u, "a single-reference stencil replay split its triangle strip into " + std::to_string(LastDraws) + " draws");
+            matchesNative(native, "a single-reference replayed triangle strip");
+            Draw(*device, PlainPixelCode, plain, equal(255u));
+            Check(all, "a single-reference replayed triangle strip writes its stencil reference");
+            bool refused = false;
+            try {
+                Draw(*device, frontFacingColor, exported, replace(), 4u, 1u, false, face, {}, stripVertices, VertexCode, {}, {}, {}, 0u, 0x1100u);
+            } catch (const std::exception& error) {
+                refused = std::string_view(error.what()).find("reads FrontFacing") != std::string_view::npos;
+                if (!refused) throw;
+            }
+            Require(refused != dynamicFace, dynamicFace ? "a replayed triangle strip that reads FrontFacing was refused with graphics pipeline libraries" : "a replayed triangle strip that reads FrontFacing was accepted without graphics pipeline libraries");
+            if (refused) continue;
+            Require(LastDraws == 4u, "a two-reference stencil replay did not split its triangle strip");
+            matchesNative(native, "a split replayed triangle strip");
+            faces[variant] = Pixels[0];
+            Require(faces[variant] == std::byte{0} || faces[variant] == std::byte{255}, "a replayed triangle strip did not write FrontFacing to its color target");
+            for (std::uint32_t y = 0; y < Height; ++y) {
+                for (std::uint32_t x = 0; x < Width; ++x) {
+                    Require(Pixels[(y * Width + x) * 4u] == faces[variant], "a replayed odd strip triangle reads a different FrontFacing than its strip at pixel (" + std::to_string(x) + ", " + std::to_string(y) + ")");
+                }
+            }
+        }
+        Require(!dynamicFace || faces[0] != faces[1], "FrontFacing of a replayed triangle strip does not follow the front face state");
         Draw(*device, PlainPixelCode, plain, replace(0u));
         Draw(*device, ordered, exported, replace(), 6u);
         Draw(*device, PlainPixelCode, plain, equal(0u));
@@ -526,6 +622,12 @@ int main() {
                 draw.indirect->vertexRule = IndirectDraw::Rule::Constant;
                 draw.indirect->vertexConstant = 1u;
             }, indexedVertices);
+            std::array<std::uint32_t, 2> perInstance{};
+            for (const auto& command : LastTrace) {
+                Require(command.indexed && command.instances == 1u && command.vertexOffset == 1 && (command.firstInstance == 7u || command.firstInstance == 8u), "an indexed indirect record replayed a command with " + std::to_string(command.instances) + " instances from instance " + std::to_string(command.firstInstance) + " and base vertex " + std::to_string(command.vertexOffset));
+                ++perInstance[command.firstInstance - 7u];
+            }
+            Require(perInstance[0] != 0u && perInstance[0] == perInstance[1], "an indexed indirect record replayed " + std::to_string(perInstance[0]) + " commands of instance 7 and " + std::to_string(perInstance[1]) + " of instance 8");
             Draw(*device, PlainPixelCode, plain, equal(0u));
             Check(all, "an indexed indirect record replays with the constant base vertex and its own instances");
         }
@@ -542,6 +644,7 @@ int main() {
                 draw.indirect->vertexConstant = 1u;
             }, indexedVertices);
             Check(all, "a single-reference indexed indirect draw");
+            Require(LastTrace.size() == 1u && LastTrace[0].indexed && LastTrace[0].first == 3u && LastTrace[0].count == 3u && LastTrace[0].instances == 1u, "a single-reference indexed indirect draw recorded " + std::to_string(LastTrace.size()) + " commands, the first from index " + std::to_string(LastTrace.empty() ? 0u : LastTrace[0].first) + " with " + std::to_string(LastTrace.empty() ? 0u : LastTrace[0].count) + " indices");
             Draw(*device, PlainPixelCode, plain, equal(0x5au));
             Check(all, "indexed records past the bound index count are skipped and longer ones clamped");
         }
@@ -556,8 +659,10 @@ int main() {
         {
             alignas(256) const std::array<std::uint32_t, 8> records{3u, 1u, 0u, 0u, 3u, 2u, 0u, 0xffffffffu};
             bool overflowRefused = false;
+            const auto drawsBefore = GraphicsDraws.load();
             try { Draw(*device, ordered, exported, replace(), 0u, 0u, false, {}, [&](AgcDriver::Pm4::DrawParameters& draw) { draw.indirect = indirectDraw(records.data(), 0x2cu, 16u, 2u); }); } catch (const std::exception& error) { overflowRefused = std::string(error.what()).find("draw indices overflow") != std::string::npos; }
             Require(overflowRefused, "an indirect record whose instances overflow was not refused");
+            Require(GraphicsDraws.load() == drawsBefore, "an indirect draw refused for overflow recorded " + std::to_string(GraphicsDraws.load() - drawsBefore) + " commands of its valid records");
         }
         {
             const auto edgeRefused = [&](std::span<const std::uint32_t> records, bool indexed) {
@@ -639,7 +744,15 @@ int main() {
                 0xf800180fu, 0x07070707u, 0xbf810000u
             };
             alignas(256) const std::array<std::uint32_t, 4> record{3u, 1u, 0u, 0u};
-            Draw(*device, PlainPixelCode, plain, replace(0xeeu));
+            auto halfDepth = Vertices;
+            for (auto& vertex : halfDepth) vertex[2] = 0.5f;
+            auto probeDepth = Vertices;
+            for (auto& vertex : probeDepth) vertex[2] = 0.625f;
+            Draw(*device, PlainPixelCode, plain, replace(0xeeu), 3u, 1u, false, [](AgcDriver::Graphics::State& state) {
+                state.depthTest = true;
+                state.depthWrite = true;
+                state.depthCompare = VK_COMPARE_OP_ALWAYS;
+            }, {}, halfDepth);
             const auto singleDraws = LastDraws;
             Draw(*device, fullscreen, 0x45u, replace(), 0u, 0u, false, [](AgcDriver::Graphics::State& state) {
                 state.depthTest = true;
@@ -652,6 +765,12 @@ int main() {
             });
             Check(even, "an indirect fullscreen triangle with depth, kill and an unbounded operation-value export");
             Require(LastDraws == singleDraws + (bitPasses ? 9u : 255u), "an indirect unbounded replace export recorded " + std::to_string(LastDraws + 1u - singleDraws) + " passes");
+            Draw(*device, PlainPixelCode, plain, VkStencilOpState{VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_STENCIL_OP_KEEP, VK_COMPARE_OP_ALWAYS, 0xffu, 0u, 0u}, 3u, 1u, false, [](AgcDriver::Graphics::State& state) {
+                state.depthTest = true;
+                state.depthWrite = false;
+                state.depthCompare = VK_COMPARE_OP_LESS;
+            }, {}, probeDepth);
+            Check(even, "an indirect fullscreen triangle writes its exported depth where it is kept");
             Draw(*device, PlainPixelCode, plain, equal(4u));
             Check([](std::uint32_t x, std::uint32_t) { return x == 4u; }, "each kept column replaces its own operation value");
             Draw(*device, PlainPixelCode, plain, equal(0xeeu));

@@ -89,6 +89,12 @@ if(BUILD_TESTING)
         set_tests_properties(agc_driver_linear_volume_nonresident PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    add_test(NAME agc_driver_table_vram_summary COMMAND agc_driver_graphics_tests --table-vram-summary)
+    set_tests_properties(agc_driver_table_vram_summary PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_driver_table_vram_summary PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_msaa_dcc_state COMMAND agc_driver_graphics_tests --multisample-dcc-state)
     add_test(NAME agc_driver_unused_viewport_depth COMMAND agc_driver_graphics_tests --unused-viewport-depth)
     set_tests_properties(agc_driver_unused_viewport_depth PROPERTIES TIMEOUT 30)
@@ -220,6 +226,14 @@ if(BUILD_TESTING)
         add_test(NAME agc_driver_graphics_maps_fallback COMMAND agc_driver_graphics_tests)
         set_tests_properties(agc_driver_graphics_maps_fallback PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_PROCMAP_QUERY=1" SKIP_RETURN_CODE 77 WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     endif()
+    add_test(NAME agc_driver_misaligned_shader_data_moves COMMAND agc_driver_graphics_tests --misaligned-shader-data-moves)
+    add_test(NAME agc_driver_misaligned_shader_data_moves_unrecorded COMMAND agc_driver_graphics_tests --misaligned-shader-data-moves)
+    set_tests_properties(agc_driver_misaligned_shader_data_moves_unrecorded PROPERTIES ENVIRONMENT "APS5_NO_TEMPLATE_DATA_REFRESH=1")
+    set_tests_properties(agc_driver_misaligned_shader_data_moves agc_driver_misaligned_shader_data_moves_unrecorded PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_driver_misaligned_shader_data_moves agc_driver_misaligned_shader_data_moves_unrecorded PROPERTIES ENVIRONMENT_MODIFICATION
+                "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_driver_fault_only_template_records COMMAND agc_driver_graphics_tests --fault-only-template-records)
     add_test(NAME agc_driver_fault_only_template_records_kept COMMAND agc_driver_graphics_tests --fault-only-template-records)
     add_test(NAME agc_driver_fault_only_template_records_loop_guard COMMAND agc_driver_graphics_tests --fault-only-template-records)
@@ -236,7 +250,8 @@ if(BUILD_TESTING)
     add_test(NAME agc_driver_pm4_failure COMMAND agc_driver_pm4_tests failure)
     set_tests_properties(agc_driver_pm4_failure PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
     set(pm4RingCases "ring|APS5_PM4_RING=4" "ring-dump-record|APS5_PM4_RING=64" "ring-empty|APS5_PM4_RING=16" "ring-disabled|APS5_PM4_RING=0" "ring-invalid|APS5_PM4_RING=4x" "ring-report|APS5_PM4_RING=2" "stall-watchdog|APS5_STALL_WATCHDOG_SECS=1"
-            "stall-watchdog-invalid|APS5_STALL_WATCHDOG_SECS=1x" "stall-watchdog-rewind|APS5_STALL_WATCHDOG_SECS=1" "stall-watchdog-order|APS5_STALL_WATCHDOG_SECS=1" "stall-clock|APS5_STALL_WATCHDOG_SECS=1"
+            "stall-watchdog-invalid|APS5_STALL_WATCHDOG_SECS=1x" "stall-watchdog-rewind|APS5_STALL_WATCHDOG_SECS=1" "stall-watchdog-order|APS5_STALL_WATCHDOG_SECS=1" "stall-clock|APS5_STALL_WATCHDOG_SECS=1" "stall-stale|APS5_STALL_WATCHDOG_SECS=1"
+            "ring-words|APS5_PM4_RING=4,APS5_PM4_RING_WORDS=3" "ring-words-invalid|APS5_PM4_RING_WORDS=0" "ring-oversized|APS5_PM4_RING=4096,APS5_PM4_RING_WORDS=2048"
             "stall-prompt-invalid|ANYPS5_STALL_PROMPT=2" "stall-prompt-off|APS5_STALL_WATCHDOG_SECS=1" "stall-prompt-zero|APS5_STALL_WATCHDOG_SECS=1,ANYPS5_STALL_PROMPT=0" "stall-prompt-rearm|APS5_STALL_WATCHDOG_SECS=1,ANYPS5_STALL_PROMPT=1" "stall-prompt-real|APS5_STALL_WATCHDOG_SECS=1,ANYPS5_STALL_PROMPT=1" "stall-prompt-reentry|APS5_STALL_WATCHDOG_SECS=1,ANYPS5_STALL_PROMPT=1" "stall-prompt-quit|APS5_STALL_WATCHDOG_SECS=1,ANYPS5_STALL_PROMPT=1"
             "stall-prompt-lock|APS5_STALL_WATCHDOG_SECS=1,ANYPS5_STALL_PROMPT=1" "stall-prompt-lock-unavailable|APS5_STALL_WATCHDOG_SECS=1,ANYPS5_STALL_PROMPT=1"
             "order-signal|APS5_ORDER_HOLD_WAIT_US=50000" "order-hold-wait-invalid|APS5_ORDER_HOLD_WAIT_US=50x" "order-hold-wait-zero|APS5_ORDER_HOLD_WAIT_US=0")
