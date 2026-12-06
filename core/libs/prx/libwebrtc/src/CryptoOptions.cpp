@@ -41,6 +41,7 @@
  */
 
 #include "prx/libwebrtc/libwebrtc.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <cerrno>
@@ -64,8 +65,11 @@ void APS5_VABI _ZN6webrtc13CryptoOptionsC1ERKS0__nid_postfix(WebRtcCryptoOptions
         throw std::invalid_argument("CryptoOptions copy constructor requires a source");
     WebRtcCryptoOptions copy{};
     ErrnoGuard guard;
-    if (!GuestWritable_nid_no_patch(options, sizeof(*options)))
-        throw std::invalid_argument("CryptoOptions copy constructor requires options");
+    {
+        const GuestArena::HostWrite hostWrite(options, sizeof(*options));
+        if (!hostWrite.Open() || !GuestWritable_nid_no_patch(options, sizeof(*options)))
+            throw std::invalid_argument("CryptoOptions copy constructor requires options");
+    }
     if (!GuestPtr<const WebRtcCryptoOptions>(other).CopyIn(copy))
         throw std::invalid_argument("CryptoOptions copy constructor requires a source");
     if (!GuestPtr<WebRtcCryptoOptions>(options).CopyOut(copy))
