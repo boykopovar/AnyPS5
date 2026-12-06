@@ -639,6 +639,11 @@ The reader checks the original report sizes and SHA-256 hashes before parsing av
 
 The report lists observed per-case outcomes, added and missing names, diagnostic and output changes, provenance differences and unavailable context. Original report hashes identify the file bytes; parsed-case fingerprints describe the retained XML content. Equal names or diagnostic fingerprints do not prove equal test semantics or the same failure cause. Different selections leave unobserved cases, not passing tests. The producer does not pin per-test commands, effective environments, fixture plans or runtime binaries, and repeated CTest runs can retain only their final JUnit result. These limits remain visible; the reader does not exonerate failures or change existing gates.
 
+In JSON, inspect `cases[NAME]` to separate outcome, diagnostic and content changes. `case_equal` compares the
+retained testcase element, including attributes such as duration. `diagnostics_equal` compares the recorded status,
+outcome details and captured output. `output_equal` compares only the captured stdout and stderr. The three
+fingerprint comparisons are null when the case was observed on only one side.
+
 ## Checker scripts
 
 - `tools/check_test_registration.py [build]` fails when a test executable is built but no ctest test runs it, or when a library source that defines exports is never compiled. `--list` and `--json` print the findings.
