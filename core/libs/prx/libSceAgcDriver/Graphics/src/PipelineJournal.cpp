@@ -919,8 +919,8 @@ private:
         if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal directory", directory, error);
         directory = native;
 #endif
-        path = directory / "pipelines.journal";
-        lockPath = directory / "pipelines.journal.lock";
+        path = directory / ShaderRecompiler::ShaderDiskCache::PipelineJournalName();
+        lockPath = directory / (ShaderRecompiler::ShaderDiskCache::PipelineJournalName() + ".lock");
         maxBytes = configured("APS5_PIPELINE_JOURNAL_MAX_MIB", 1024u, std::numeric_limits<std::uint64_t>::max() >> 20u) << 20u;
         Libc::StartHostThread([this] { run(); }).detach();
     }
@@ -1472,6 +1472,10 @@ private:
         return result;
     }
 
+    bool servesHeap(const ShaderRecompiler::RecompileResult& result) const {
+        return !result.bindlessHeap || context.bindlessTable != nullptr;
+    }
+
     struct Held {
         explicit Held(std::uint64_t bytes) : bytes(bytes) {
             auto& counters = replayCounters();
@@ -1499,7 +1503,7 @@ private:
             }
             const Held held(module->second.moduleBytes);
             const auto result = readModule(module->first, module->second);
-            if (result == nullptr) {
+            if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
@@ -1531,7 +1535,7 @@ private:
         std::vector<CompiledShader> shaders;
         for (std::size_t index = 0; index < modules.size(); ++index) {
             auto result = readModule(modules[index]->first, modules[index]->second);
-            if (result == nullptr) {
+            if (result == nullptr || !servesHeap(*result)) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }
