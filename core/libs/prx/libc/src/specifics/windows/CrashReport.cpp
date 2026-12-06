@@ -68,7 +68,8 @@ constexpr std::uint64_t AbortReportExpired = UINT64_MAX;
 static_assert(std::atomic<std::uint64_t>::is_always_lock_free);
 std::atomic<std::uint64_t> g_abortReportState{0};
 std::atomic<ULONGLONG> g_dumpDeadline{0};
-DWORD g_endDeadlineThread = 0;
+std::atomic<DWORD> g_endDeadlineThread{0};
+std::atomic<int> g_endDeadlineState{0};
 
 DWORD WINAPI EndAtDeadline(LPVOID) {
     for (;;) {
@@ -88,20 +89,36 @@ void InstallEndDeadline() {
     HMODULE pinned = nullptr;
     if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN | GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
                             reinterpret_cast<LPCWSTR>(&EndAtDeadline), &pinned)) return;
-    if (HANDLE watchdog = CreateThread(nullptr, 0, EndAtDeadline, nullptr, 0, &g_endDeadlineThread)) {
+    DWORD threadId = 0;
+    if (HANDLE watchdog = CreateThread(nullptr, 0, EndAtDeadline, nullptr, 0, &threadId)) {
+        g_endDeadlineThread.store(threadId, std::memory_order_release);
         CloseHandle(watchdog);
     } else {
-        g_endDeadlineThread = 0;
+        g_endDeadlineThread.store(0, std::memory_order_release);
     }
 }
 
+void EnsureEndDeadline() {
+    int expected = 0;
+    if (g_endDeadlineState.compare_exchange_strong(expected, 1, std::memory_order_acq_rel)) {
+        InstallEndDeadline();
+        g_endDeadlineState.store(2, std::memory_order_release);
+        return;
+    }
+    while (g_endDeadlineState.load(std::memory_order_acquire) == 1) SwitchToThread();
+}
+
 void ArmDumpDeadline() {
-    if (g_endDeadlineThread == 0 || IsDebuggerPresent()) return;
+    if (IsDebuggerPresent()) return;
+    EnsureEndDeadline();
+    if (g_endDeadlineThread.load(std::memory_order_acquire) == 0) return;
     g_dumpDeadline.store(GetTickCount64() + EndDeadlineMilliseconds);
 }
 
 bool BeginAbortReport() {
-    if (g_endDeadlineThread == 0 || IsDebuggerPresent()) return false;
+    if (IsDebuggerPresent()) return false;
+    EnsureEndDeadline();
+    if (g_endDeadlineThread.load(std::memory_order_acquire) == 0) return false;
     auto active = g_abortReportState.load();
     while (active != AbortReportExpired) {
         const auto next = active == 0 ? (std::uint64_t{GetTickCount()} << 32) | 1 : active + 1;
@@ -719,7 +736,7 @@ void ReportAllThreads(ReportScratch& scratch) {
     std::size_t skippedCount = 0;
     if (Thread32First(snapshot, &entry)) {
         do {
-            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == current || entry.th32ThreadID == g_endDeadlineThread) continue;
+            if (entry.th32OwnerProcessID != pid || entry.th32ThreadID == current || entry.th32ThreadID == g_endDeadlineThread.load(std::memory_order_acquire)) continue;
             if (capturedCount >= sizeof(captured) / sizeof(captured[0])) {
                 ++skippedCount;
                 continue;
@@ -855,7 +872,6 @@ struct InstalledHandlers {
 } g_installedHandlers;
 
 const bool g_crashReportInstalled = [] {
-    InstallEndDeadline();
     g_sse4aEmulation = !IsEnvironmentSet("APS5_NO_SSE4A_EMULATION");
     g_sse4aTrace = IsEnvironmentSet("APS5_TRACE_SSE4A");
     g_clwbTrace = IsEnvironmentSet("APS5_TRACE_CLWB");
