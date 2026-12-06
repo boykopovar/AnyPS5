@@ -280,6 +280,46 @@ int main() {
         errno = EBUSY;
         Require(EVP_PKEY_set1_EC_KEY_nid_postfix(&hostWriteEcKey, &ec) == 1);
         Require(errno == EBUSY && g_expectedHostWriteHits == 2 && hostWriteEcKey.type == 408 && hostWriteEcKey.key == &ec && ec.references == ecRefsBefore + 1);
+
+        const int rsaRefsBefore = rsa.references;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&readOnlyKey);
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        threw = false;
+        try {
+            EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(const_cast<LibreSsl3EvpPkey*>(&readOnlyKey), &rsa);
+        } catch (const std::invalid_argument&) {
+            threw = errno == 71;
+        }
+        Require(threw && g_expectedHostWriteHits == 1 && rsa.references == rsaRefsBefore);
+
+        g_expectedHostWriteHits = 0;
+        errno = 71;
+        threw = false;
+        try {
+            EVP_PKEY_free_nid_disambig1_nid_postfix(const_cast<LibreSsl3EvpPkey*>(&readOnlyKey));
+        } catch (const std::invalid_argument&) {
+            threw = errno == 71;
+        }
+        Require(threw && g_expectedHostWriteHits == 1);
+
+        ReadOnlyPage writablePage;
+        LibreSsl3EvpPkey initialWritable{};
+        initialWritable.references = 2;
+        LibreSsl3EvpPkey* hostWriteRsaKey = writablePage.Set(initialWritable);
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(hostWriteRsaKey);
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(hostWriteRsaKey, &rsa) == 1);
+        Require(errno == EBUSY && g_expectedHostWriteHits == 1 && hostWriteRsaKey->type == 6 && hostWriteRsaKey->key == &rsa && rsa.references == rsaRefsBefore + 1);
+
+        g_expectedHostWriteHits = 0;
+        errno = EBUSY;
+        EVP_PKEY_free_nid_disambig1_nid_postfix(hostWriteRsaKey);
+        Require(errno == EBUSY && g_expectedHostWriteHits == 1 && hostWriteRsaKey->references == 1 && rsa.references == rsaRefsBefore + 1);
+
+        Require(EVP_PKEY_set1_RSA_nid_disambig1_nid_postfix(hostWriteRsaKey, nullptr) == 0);
+        Require(rsa.references == rsaRefsBefore);
     }
 
     Require(ERR_get_error_nid_postfix() == 0);

@@ -362,6 +362,18 @@ class SymbolizeSamplesTests(unittest.TestCase):
                     self.assertIn("--top must be positive", errors.getvalue())
                     self.assertEqual(output.getvalue(), "")
 
+    def test_failed_stack_export_does_not_print_a_json_report(self):
+        capture = self.root / "samples.txt"
+        capture.write_text("libSceAgcDriver.prx+0x1011 7\n", encoding="utf-8")
+        output = self.root / "missing" / "named.txt"
+        result = subprocess.run([sys.executable, symbolize_samples.__file__, str(capture),
+                                 "--libs", str(self.libs), "--json", "--out", str(output)],
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertIn(output.name, result.stderr)
+        self.assertFalse(output.exists())
+
     def test_distinct_output_preserves_sample_captures(self):
         record = f"# module libSceAgcDriver.prx {SIZE_OF_IMAGE:#x} {TIMESTAMP:#x}\n"
         later, earlier, output = (self.root / name for name in ("later.txt", "earlier.txt", "named.txt"))

@@ -2742,6 +2742,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
         limits.imageTableCapacity = Graphics::ImageTableCapacity(limits);
         limits.samplerTableCapacity = Graphics::SamplerTableCapacity(limits);
         auto missing = Graphics::BindlessUnsupported(support);
+        if (!missing && (state->subgroup.supportedStages & VK_SHADER_STAGE_FRAGMENT_BIT) == 0) missing = "fragment subgroup operations";
         if (!missing) missing = Graphics::DescriptorHeap::Unfit(Graphics::DescriptorHeap::DeviceCapacities(limits));
         if (missing) {
             std::fprintf(stderr, "[bindless] APS5_BINDLESS_IMAGES=1 is ignored: the device lacks %s\n", missing->c_str());
@@ -5134,7 +5135,7 @@ const std::string& VulkanDevice::BindlessUnsupportedReason() const {
 }
 
 bool VulkanDevice::TextureServiceRunning() const {
-    return state->textureService != nullptr;
+    return state->textureService != nullptr && state->textureService->WorkerRunning();
 }
 
 const Graphics::TextureService* VulkanDevice::BindlessService() const {
@@ -5157,6 +5158,7 @@ void VulkanDevice::BindlessPresentWait() {
     std::uint64_t serial = 0;
     {
         std::lock_guard lock(GuestMemory::GpuMutex());
+        if (!state->textureService->WorkerRunning()) return;
         serial = state->textureService->PresentSerial(*state->recorder);
         if (serial != 0 && !state->recorder->HasTimeline()) state->recorder->Sync();
     }
@@ -5169,6 +5171,7 @@ void VulkanDevice::BindlessPresentWait() {
     {
         std::lock_guard lock(GuestMemory::GpuMutex());
         timing.Mark("gpu_mutex_wait");
+        if (!state->textureService->WorkerRunning()) return;
         if (serial != 0 && state->recorder->HasTimeline()) state->recorder->FinishUpTo(serial);
         timing.Mark("finish_up_to");
         state->textureService->AfterPresentWait(*state->recorder, waited);
@@ -6954,7 +6957,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
     const bool captureRequested = directory != nullptr && *directory != 0 && !state->probingFloatControls && ComputePipelineCapture::OptionalEnabled();
     if (captureRequested && shader.bindlessHeap) {
         static std::atomic_flag logged;
-        if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("Vulkan: compute pipeline capture cannot replay the bindless heap layout\n", stderr);
+        if (!logged.test_and_set(std::memory_order_relaxed)) std::fputs("[compute-capture] skipped compute pipeline capture: bindless heap descriptor set 4 is not serialized\n", stderr);
     }
     if (captureRequested && !shader.bindlessHeap && CaptureComputePipeline(shader.spirv.size())) {
         ComputePipelineCapture capture;
