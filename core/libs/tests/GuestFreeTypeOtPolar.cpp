@@ -104,6 +104,7 @@ void Rotate() {
     Require(Rotates({0x7FFFFFFFFFFFLL, 3}, 0, {0x7FFFFFFFFFFFLL, 3}), "a zero angle takes any magnitude");
     Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(nullptr, Degree); }), "a null vector throws");
     Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), Degree); }), "an unwritable vector throws");
+    Require(Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(nullptr, 0); }) && Throws([] { sceFreeTypeOtVectorRotate_nid_no_patch(reinterpret_cast<GuestVector*>(0x10), 0); }), "a zero angle still reads the vector first");
 
     GuestVector vector{-1, -1};
     sceFreeTypeOtVectorFromPolar_nid_no_patch(&vector, Degree, 30 * Degree);
