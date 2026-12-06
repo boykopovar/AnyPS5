@@ -16,6 +16,7 @@
 #include "SceTypes.hpp"
 #include <cerrno>
 #include <chrono>
+#include <cstddef>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -35,12 +36,15 @@
 #include <vector>
 #if defined(__linux__)
 #include <fcntl.h>
+#include <linux/filter.h>
+#include <linux/seccomp.h>
 #include <sys/stat.h>
 #include <fstream>
 #include <string>
 #include <sys/mman.h>
-#include <sys/resource.h>
+#include <sys/prctl.h>
 #include <sys/statvfs.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 #elif defined(__APPLE__)
@@ -4017,26 +4021,27 @@ static void CheckFlexibleMemoryFallbacks() {
     Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(direct), page) == 0);
     Require(sceKernelReleaseDirectMemory(physical, page) == 0);
 
-    rlimit previous{};
-    Require(getrlimit(RLIMIT_NOFILE, &previous) == 0);
-    const int lowest = open("/dev/null", O_RDONLY | O_CLOEXEC);
-    Require(lowest >= 0);
-    close(lowest);
-    rlimit limited = previous;
-    limited.rlim_cur = static_cast<rlim_t>(lowest);
-    Require(setrlimit(RLIMIT_NOFILE, &limited) == 0);
-    void* starved = nullptr;
-    const int result = sceKernelMapFlexibleMemory(&starved, page * 2, 3, 0);
-    Require(setrlimit(RLIMIT_NOFILE, &previous) == 0);
-    Require(result == 0 && starved != nullptr);
-    auto* bytes = static_cast<volatile unsigned char*>(starved);
+    void* anonymous = nullptr;
+    std::thread([&] {
+        sock_filter filter[] = {
+            BPF_STMT(BPF_LD | BPF_W | BPF_ABS, offsetof(struct seccomp_data, nr)),
+            BPF_JUMP(BPF_JMP | BPF_JEQ | BPF_K, SYS_memfd_create, 0, 1),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ERRNO | EMFILE),
+            BPF_STMT(BPF_RET | BPF_K, SECCOMP_RET_ALLOW),
+        };
+        sock_fprog program{static_cast<unsigned short>(std::size(filter)), filter};
+        Require(prctl(PR_SET_NO_NEW_PRIVS, 1L, 0L, 0L, 0L) == 0);
+        Require(prctl(PR_SET_SECCOMP, SECCOMP_MODE_FILTER, &program) == 0);
+        Require(sceKernelMapFlexibleMemory(&anonymous, page * 2, 3, 0) == 0 && anonymous != nullptr);
+    }).join();
+    auto* bytes = static_cast<volatile unsigned char*>(anonymous);
     bytes[page + 7] = 0x6c;
     Require(bytes[page + 7] == 0x6c && bytes[0] == 0);
     int file = -1;
     std::uint64_t offset = 0;
-    Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(reinterpret_cast<std::uintptr_t>(starved), page, &file, &offset) && file == -1);
-    Require(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(reinterpret_cast<std::uintptr_t>(starved), page));
-    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(starved), page * 2) == 0);
+    Require(!GuestArena::GuestArenaSharedBacking_nid_postfix(reinterpret_cast<std::uintptr_t>(anonymous), page, &file, &offset) && file == -1);
+    Require(!GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(reinterpret_cast<std::uintptr_t>(anonymous), page));
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(anonymous), page * 2) == 0);
 }
 
 static void CheckDirectMemorySharedBackingRuns() {
@@ -4340,6 +4345,19 @@ static void CheckDirectMemoryWriteWatchDropsAliasOnRemap() {
     static_cast<volatile unsigned char*>(second)[small] = 4;
     Require(CollectPages(first, 0, page) == PagesOf({{first, small}, {second, small}}));
     void* remapped = second;
+    Require(sceKernelMapDirectMemory(&remapped, page, 3, 0x10, phys, 0) == 0 && remapped == second);
+    Require(CollectPages(first, 0, page).empty() && CollectPages(second, 0, page).empty());
+    Require(static_cast<volatile unsigned char*>(second)[small] == 4);
+    static_cast<volatile unsigned char*>(second)[small] = 4;
+    Require(sceKernelMapDirectMemory(&remapped, page, 3, 0x10, phys, 0) == 0 && remapped == second);
+    Require(CollectPages(first, 0, page, &GuestWriteWatch::GuestWriteWatchCollectArmed_nid_postfix) == PagesOf({{first, small}, {second, small}}));
+    Require(CollectPages(second, 0, page).empty());
+    Require(sceKernelMprotect(second, page, 1) == 0);
+    Require(sceKernelMapDirectMemory(&remapped, page, 3, 0x10, phys, 0) == 0 && remapped == second);
+    Require(CollectPages(first, 0, page) == Joined(PagesOfRange(first, 0, page), PagesOfRange(second, 0, page)));
+    Require(CollectPages(second, 0, page).empty());
+    static_cast<volatile unsigned char*>(second)[small] = 4;
+    Require(CollectPages(first, 0, page) == PagesOf({{first, small}, {second, small}}));
     Require(sceKernelMapDirectMemory(&remapped, page, 3, 0x10, phys + page, 0) == 0 && remapped == second);
     Require(GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(second), page));
     Require(CollectPages(first, 0, page).empty());
@@ -5433,6 +5451,12 @@ int main(int argc, char** argv) {
 #if defined(__linux__) || defined(_WIN32)
     if (argc == 2 && std::strcmp(argv[1], "executable-mappings") == 0) {
         return CheckExecutableSharedMappings() ? 0 : 77;
+    }
+#endif
+#if defined(__linux__)
+    if (argc == 2 && std::strcmp(argv[1], "flexible-fallback") == 0) {
+        CheckFlexibleMemoryFallbacks();
+        return 0;
     }
 #endif
     Require(argc == 1);
