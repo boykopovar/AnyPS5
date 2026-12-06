@@ -970,7 +970,7 @@ extern "C" bool GuestWritable_nid_no_patch(void* destination, std::size_t bytes)
             (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
         address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
 #elif defined(__linux__)
-        const auto mapping = HostMapping::Find(address, "GuestWritable");
+        const auto mapping = HostMapping::FindProtection(address, "GuestWritable");
         if (!mapping || !mapping->writable) return false;
         address = mapping->end;
 #elif defined(__APPLE__)
@@ -1000,14 +1000,19 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     if (!guard.Open()) return false;
 #ifdef _WIN32
     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
+    auto* target = static_cast<std::uint8_t*>(destination);
+    const auto* from = static_cast<const std::uint8_t*>(source);
     for (auto address = start; address < start + bytes;) {
         MEMORY_BASIC_INFORMATION memory{};
-        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory) || memory.State != MEM_COMMIT ||
-            (memory.Protect & PAGE_GUARD) != 0 ||
+        if (VirtualQuery(reinterpret_cast<LPCVOID>(address), &memory, sizeof(memory)) != sizeof(memory)) return false;
+        const auto regionEnd = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        if (regionEnd <= address) return false;
+        const auto chunkEnd = std::min<std::uintptr_t>(regionEnd, start + bytes);
+        if (memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) != 0 ||
             (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        address = reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize;
+        std::memcpy(target + (address - start), from + (address - start), chunkEnd - address);
+        address = chunkEnd;
     }
-    std::memcpy(destination, source, bytes);
     return true;
 #elif defined(__linux__)
 #if defined(__x86_64__)
@@ -1194,11 +1199,15 @@ extern "C" char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size) {
         const auto relative = state.current.lexically_relative(state.root);
         const auto path = relative == "." ? std::string("/") : "/" + relative.generic_string();
         const auto required = path.size() + 1;
-        if (buffer && size < required) { errno = 34; return nullptr; }
-        if (!buffer) buffer = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(required));
-        if (!buffer) { errno = 12; return nullptr; }
-        std::memcpy(buffer, path.c_str(), required);
-        return buffer;
+        if (buffer) {
+            if (size < required) { errno = 34; return nullptr; }
+            if (!GuestCopyOut_nid_no_patch(buffer, path.c_str(), required)) { errno = 14; return nullptr; }
+            return buffer;
+        }
+        auto* const allocated = static_cast<char*>(ApplicationHeapAllocate_nid_no_patch(required));
+        if (!allocated) { errno = 12; return nullptr; }
+        std::memcpy(allocated, path.c_str(), required);
+        return allocated;
     } catch (const std::bad_alloc&) { errno = 12; return nullptr; }
       catch (const std::filesystem::filesystem_error& error) { errno = DirectoryFailure(error.code()); return nullptr; }
 }

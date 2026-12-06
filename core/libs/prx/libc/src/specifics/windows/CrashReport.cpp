@@ -40,9 +40,28 @@ void Report(const char* format, ...) {
     log_file::CrashWrite(log_file::StandardError, buffer, static_cast<std::size_t>(length));
 }
 
-void ReportAllThreads();
+struct CapturedThread {
+    DWORD id;
+    char name[128];
+    CONTEXT context;
+    std::uint64_t frames[12];
+    std::size_t frameCount;
+    std::uint64_t candidates[24];
+    std::size_t candidateCount;
+};
+
+struct ReportScratch {
+    CallTraceEntry entries[64];
+    CallTraceEntry own[32];
+    CallTraceCount counts[32];
+    CapturedThread captured[128];
+};
+ReportScratch g_faultScratch;
+ReportScratch g_watchdogScratch;
+
+void ReportAllThreads(ReportScratch& scratch);
 void ReportStackCandidates(std::uint64_t rsp, int limit, std::uint64_t span);
-void ReportCallTrace();
+void ReportCallTrace(ReportScratch& scratch);
 
 void DescribeAddress(std::uint64_t address, char* buffer, std::size_t size) {
     HMODULE module = nullptr;
@@ -409,6 +428,7 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
         LocalFree(description);
     }
     Report("\nFATAL: unhandled exception 0x%08lx on thread %lu '%s'\n", record->ExceptionCode, GetCurrentThreadId(), threadName);
+    if (const char* hint = LibcCrashHint_nid_no_patch()) Report("  note: %s\n", hint);
     DescribeAddress(context->Rip, line, sizeof(line));
     Report("  rip %s\n", line);
     if (record->ExceptionCode == EXCEPTION_ILLEGAL_INSTRUCTION) {
@@ -503,16 +523,16 @@ LONG WINAPI ReportCrash(EXCEPTION_POINTERS* info) {
             }
         }
     }
-    ReportCallTrace();
+    ReportCallTrace(g_faultScratch);
     std::fflush(stderr);
-    ReportAllThreads();
+    ReportAllThreads(g_faultScratch);
     LibcRunFailureReports_nid_no_patch();
     std::fflush(stderr);
     return EXCEPTION_CONTINUE_SEARCH;
 }
 
-void ReportCallTrace() {
-    static CallTraceEntry entries[64];
+void ReportCallTrace(ReportScratch& scratch) {
+    auto& entries = scratch.entries;
     const std::size_t count = CopyCallTrace_nid_no_patch(entries, std::size(entries));
     if (count == 0) return;
     char line[MAX_PATH + 64];
@@ -522,7 +542,7 @@ void ReportCallTrace() {
         Report("    #%llu thread %llu %s %s from %s\n", static_cast<unsigned long long>(entries[index].sequence),
             static_cast<unsigned long long>(entries[index].thread), entries[index].library, entries[index].name, line);
     }
-    static CallTraceEntry own[32];
+    auto& own = scratch.own;
     const std::uint64_t thread = GetCurrentThreadId();
     const std::size_t owned = CopyThreadCallTrace_nid_no_patch(thread, own, std::size(own));
     if (owned != 0) {
@@ -532,7 +552,7 @@ void ReportCallTrace() {
             Report("    #%llu %s %s from %s\n", static_cast<unsigned long long>(own[index].sequence), own[index].library, own[index].name, line);
         }
     }
-    static CallTraceCount counts[32];
+    auto& counts = scratch.counts;
     std::uint64_t total = 0;
     const std::size_t counted = CopyCallCounts_nid_no_patch(counts, std::size(counts), &total);
     if (counted == 0) return;
@@ -582,23 +602,14 @@ void ReportThreadContext(const CONTEXT* context, DWORD threadId, const char* nam
     }
 }
 
-void ReportAllThreads() {
+void ReportAllThreads(ReportScratch& scratch) {
     const DWORD current = GetCurrentThreadId();
     const DWORD pid = GetCurrentProcessId();
     HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snapshot == INVALID_HANDLE_VALUE) return;
     THREADENTRY32 entry{};
     entry.dwSize = sizeof(entry);
-    struct CapturedThread {
-        DWORD id;
-        char name[128];
-        CONTEXT context;
-        std::uint64_t frames[12];
-        std::size_t frameCount;
-        std::uint64_t candidates[24];
-        std::size_t candidateCount;
-    };
-    static CapturedThread captured[128];
+    auto& captured = scratch.captured;
     std::size_t capturedCount = 0;
     std::size_t skippedCount = 0;
     if (Thread32First(snapshot, &entry)) {
@@ -652,7 +663,11 @@ DWORD WINAPI HangWatchdog(LPVOID param) {
     const auto seconds = static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(param));
     Sleep(static_cast<DWORD>(seconds * 1000ull));
     Report("\nFATAL: timed dump after %llu s (APS5_HANG_DUMP_SECS); aborting\n", seconds);
+    ReportCallTrace(g_watchdogScratch);
+    ReportAllThreads(g_watchdogScratch);
+    LibcRunFailureReports_nid_no_patch();
     std::fflush(stderr);
+    std::signal(SIGABRT, SIG_DFL);
     std::abort();
     return 0;
 }
@@ -683,8 +698,8 @@ void ReportBacktrace(const char* what, bool reportThreads) {
         Report("    #%u %s\n", static_cast<unsigned>(i), line);
     }
     ReportStackCandidates(reinterpret_cast<std::uint64_t>(__builtin_frame_address(0)), 32, 0x4000);
-    ReportCallTrace();
-    if (reportThreads) ReportAllThreads();
+    ReportCallTrace(g_faultScratch);
+    if (reportThreads) ReportAllThreads(g_faultScratch);
     std::fflush(stderr);
 }
 
