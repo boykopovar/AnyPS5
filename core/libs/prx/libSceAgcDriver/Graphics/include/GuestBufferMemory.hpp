@@ -670,6 +670,11 @@ private:
     bool stagingEligible(const Region& region, bool addressable) const;
     bool stagingWanted(const Region& region, bool addressable) const;
     bool adaptiveInPlace(const Region& region, bool use) const;
+    // Whether this build can serve a written view through an overlay at all: BDA staging, device
+    // staging and address staging allowed, GPU copies and written shadows enabled, and a recorder
+    // active. servedInsideBase is filled under the same conditions, so resolveOverlays sees every
+    // view bound to the base that an overlay could alias.
+    bool overlayStagingAvailable(bool readOnly) const;
     bool overlayCandidate(const Region& inside, bool readOnly) const;
     void resolveOverlays();
     bool bindableInPlace(std::uint64_t offset, bool addressable) const;

@@ -6333,7 +6333,7 @@ bool partialBaseOverlayable(const Context& context, const Regions& base, std::ui
     auto mergedEnd = found->end;
     std::uint64_t covered = begin;
     for (; found != base.end() && covered < end; ++found) {
-        if (found->begin > covered || found->mirror != nullptr || found->sparse) return false;
+        if (found->begin > covered || found->direct == nullptr || found->mirror != nullptr || found->sparse) return false;
         covered = std::max(covered, found->end);
         mergedEnd = std::max(mergedEnd, found->end);
     }
@@ -6366,7 +6366,7 @@ void GuestBufferMemory::addDescriptorRegion(std::uint64_t address, std::size_t b
                 readsOverBase.emplace_back(begin, end);
                 break;
             }
-            if (!readOnly && partialBaseOverlayable(context, space->base, begin, end) && GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin)).whole) {
+            if (overlayStagingAvailable(readOnly) && partialBaseOverlayable(context, space->base, begin, end) && GuestMemory::DescribeCommitted(begin, static_cast<std::size_t>(end - begin)).whole) {
                 overlay = true;
                 partialOverlay = true;
                 break;
@@ -7095,8 +7095,12 @@ bool GuestBufferMemory::stagingWanted(const Region& region, bool addressable) co
     return writtenShadowEnabled() && bytes >= writtenShadowMin() && bytes <= (region.swept ? std::max(writtenShadowMax(context.discreteGpu), context.discreteGpu ? DiscreteSweptShadowMax : SweptShadowMax) : writtenShadowMax(context.discreteGpu));
 }
 
+bool GuestBufferMemory::overlayStagingAvailable(bool readOnly) const {
+    return !readOnly && bdaStagingEnabled() && stagingAllowed && addressStaging && gpuCopiesEnabled() && writtenShadowEnabled() && Recorder::Active() != nullptr;
+}
+
 bool GuestBufferMemory::overlayCandidate(const Region& inside, bool readOnly) const {
-    return !readOnly && bdaStagingEnabled() && stagingAllowed && addressStaging && gpuCopiesEnabled() && writtenShadowEnabled() && inside.direct != nullptr && inside.mirror == nullptr && !inside.sparse && Recorder::Active() != nullptr;
+    return overlayStagingAvailable(readOnly) && inside.direct != nullptr && inside.mirror == nullptr && !inside.sparse;
 }
 
 void GuestBufferMemory::resolveOverlays() {
@@ -7133,7 +7137,7 @@ void GuestBufferMemory::resolveOverlays() {
         const auto overlaps = [&](std::uint64_t begin, std::uint64_t end) { return begin < cluster.end && cluster.begin < end; };
         bool keep = false;
         if (hasPartial) {
-            keep = partialBaseOverlayable(context, space->base, cluster.begin, cluster.end);
+            keep = overlayStagingAvailable(false) && partialBaseOverlayable(context, space->base, cluster.begin, cluster.end);
             keep = keep && std::none_of(servedInsideBase.begin(), servedInsideBase.end(), [&](const auto& range) { return overlaps(range.first, range.second); });
             keep = keep && std::none_of(regions.begin(), regions.end(), [&](const Region& region) { return !region.overlay && overlaps(region.begin, region.end); });
             keep = keep && std::none_of(readsOverBase.begin(), readsOverBase.end(), [&](const auto& range) { return overlaps(range.first, range.second); });
