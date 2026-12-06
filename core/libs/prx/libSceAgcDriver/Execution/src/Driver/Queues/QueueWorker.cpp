@@ -346,11 +346,19 @@ void Driver::run(std::uint32_t id) noexcept {
             PerformanceTimer completionTiming("Driver.Completion");
             bool notify = true;
             {
-                std::lock_guard lock(mutex);
+                std::unique_lock lock(mutex);
                 rethrowFailure();
                 if (!std::exchange(completionDeferred(), false)) {
+                    auto& worker = workers.at(id);
+                    if (id == 0 && !deferredLabels().labels.empty() &&
+                        (idleWaiters != 0 || worker.pending.empty() || reopenExemptions.contains(worker.pending.front().serial))) {
+                        lock.unlock();
+                        submitOpenWork(nullptr);
+                        lock.lock();
+                        rethrowFailure();
+                    }
                     markCompleted(submission.serial);
-                    forgetUnfinishedWrites(workers.at(id), submission);
+                    forgetUnfinishedWrites(worker, submission);
                 }
                 if (id == 0) queue0Executing = 0;
                 if (id != 0) {

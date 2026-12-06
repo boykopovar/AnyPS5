@@ -1217,7 +1217,7 @@ void Driver::enqueue(Submission submission) {
         const auto opcode = (header >> 8u) & 0xffu;
         if (header == FlipPacketHeader && packet.size() == FlipPacketWords && packet[1] != 0 && std::bit_cast<std::int32_t>(packet[2]) < 0) {
             reopenExemptions.emplace(submission.serial, ReopenExemption{packet[1]});
-        } else if ((header >> 30u) == 3u && header != RenderingWaitPacketHeader &&
+        } else if ((header >> 30u) == 3u && header != RenderingWaitPacketHeader && !Pm4::Predicated(header) &&
                    ((opcode == 0x3cu && packet.size() == 7) || (opcode == 0x93u && packet.size() == 9)) &&
                    Pm4::PacketWords(header) == packet.size() && ((packet[1] >> 4u) & 3u) == 1u) {
             const auto wait = Pm4::DecodeWait(packet);
