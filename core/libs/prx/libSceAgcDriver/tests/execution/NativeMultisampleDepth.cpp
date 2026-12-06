@@ -1172,7 +1172,7 @@ void CheckDepthPublication(Context context, std::uint32_t samples, PublicationWr
         for (std::size_t index = 0u; index < addresses.size(); ++index) bytes[index].assign(reinterpret_cast<const std::byte*>(addresses[index]), reinterpret_cast<const std::byte*>(addresses[index]) + sizes[index]);
         return bytes;
     };
-    const auto keepsGuest = [&](const std::function<void()>& action, const std::vector<std::pair<std::size_t, std::size_t>>& stored = {}) {
+    const auto keepsGuest = [&](const std::function<void()>& action, const std::vector<std::pair<std::size_t, std::size_t>>& stored = {}, bool ends = false) {
         const auto held = guestBytes();
         bool refused = false;
         try {
@@ -1181,7 +1181,8 @@ void CheckDepthPublication(Context context, std::uint32_t samples, PublicationWr
             refused = true;
         }
         const auto now = guestBytes();
-        Require(DepthSurfaceAt(target.address), "a native depth publication attempt retired its owner");
+        Require(ends || DepthSurfaceAt(target.address), "a native depth publication attempt retired its owner");
+        Require(!ends || (!refused && !DepthSurfaceAt(target.address)), "a native depth publication over a page the guest rewrote refused or kept its owner");
         if (refused) {
             Require(held == now, "a refused native depth publication changed guest bytes");
             return;
@@ -1476,7 +1477,11 @@ void CheckDepthPublication(Context context, std::uint32_t samples, PublicationWr
         Require(held == guestBytes() && MultisampleColorTargetOver(alias.address, aliasBytes).has_value() && DepthSurfaceAt(target.address), "a refused publication over a colour target drawn after the depth import changed guest bytes or retired a target");
     } else if (write >= PublicationWrite::SameDepth) {
         std::array<std::byte, 1> probe;
-        keepsGuest([&] { AgcDriver::GuestMemory::Read(target.address, probe); });
+        keepsGuest([&] { AgcDriver::GuestMemory::Read(target.address, probe); }, {}, write == PublicationWrite::ChangedHull);
+        if (write == PublicationWrite::ChangedHull) {
+            const auto* guest = reinterpret_cast<const std::byte*>(target.address + (sampleOffset & ~std::size_t{4095u}));
+            Require(guest[0] == (std::byte{0xa5} ^ std::byte{1}) && guest[4095] == (std::byte{0xa5} ^ std::byte{1}) && std::all_of(guest + 1, guest + 4095, [](std::byte value) { return value == std::byte{0xa5}; }), "a native depth publication over a page whose hull the guest changed did not leave the whole page to the guest");
+        }
         if (write == PublicationWrite::ImportSameValue) {
             const auto* guest = reinterpret_cast<const std::byte*>(target.address);
             Require(expected[0][sampleOffset] != std::byte{0xa5} && std::equal(expected[0].begin(), expected[0].end(), guest), "a page an import window resolved without changing its bytes was not published with the host's depth");
@@ -1705,6 +1710,108 @@ void CheckWrittenPublication(std::uint32_t samples, VkExtent2D extent, bool dept
     std::printf("Native depth publication samples=%u extent=%ux%u depthOnly=%u xor=0x%x: samples, HTILE and padding checked\n", samples, extent.width, extent.height, depthOnly, pipeBankXor);
 }
 
+std::array<std::uint32_t, 8> SingleSampleWords(std::uint64_t address, std::uint32_t pipeBankXor, std::uint32_t format, VkExtent2D extent) {
+    const auto base = (address | pipeBankXor) >> 8u;
+    const auto width = extent.width - 1u, height = extent.height - 1u;
+    return {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>((base >> 32u) & 255u) | (format << 20u) | ((width & 3u) << 30u), (width >> 2u) | (height << 14u), (9u << 28u) | (24u << 20u) | 0xfacu, 0u, 0u, 0u, 0u};
+}
+
+std::vector<std::array<std::uint32_t, 4>> FetchTexels(const Context& context, const Texture& texture, VkExtent2D extent, std::uint32_t fragments) {
+    const auto count = extent.width * extent.height * fragments;
+    if (auto* recorder = Recorder::Active()) recorder->Sync();
+    Buffer output(context, (count + 2u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    std::memset(output.Bytes().data(), 0xa5, output.Bytes().size());
+    {
+        const Fetch fetch(context, texture, output, fragments == 1u ? SingleSampleFetchShader(extent.width, extent.height) : FetchShader(extent.width, extent.height, fragments, false, true));
+        CommandBatch batch(context);
+        fetch.Run(batch.Handle(), count);
+        RecordMemoryBarrier(context, batch.Handle(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT);
+        batch.SubmitAndWait();
+    }
+    output.Invalidate();
+    Require(std::all_of(output.Bytes().begin(), output.Bytes().begin() + 16u, [](auto byte) { return byte == std::byte{0xa5}; }) && std::all_of(output.Bytes().end() - 16u, output.Bytes().end(), [](auto byte) { return byte == std::byte{0xa5}; }), "a texel fetch changed its output guards");
+    std::vector<std::array<std::uint32_t, 4>> texels(count);
+    for (std::uint32_t index = 0u; index < count; ++index) std::memcpy(texels[index].data(), output.Bytes().data() + (index + 1u) * 16u, 16u);
+    return texels;
+}
+
+void CheckSingleSampleRead(AgcDriver::VulkanDevice& device, std::uint32_t samples, VkExtent2D extent, std::uint32_t pipeBankXor) {
+    const auto context = device.graphicsContext();
+    const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+    const auto spanBytes = depthBytes + 4u * 65536u;
+    TargetMemory memory(spanBytes, true), metadata(65536u, true), guestCopy(spanBytes, true);
+    std::memset(metadata.Data(), 0, 65536u);
+    const auto guestByte = [](std::size_t offset) { return static_cast<std::byte>(offset * 7u + 3u); };
+    for (std::size_t offset = 0u; offset < spanBytes; ++offset) memory.Data()[offset] = guestByte(offset);
+    DepthTarget depth{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, metadata.Address(), false, samples};
+    depth.depthSwizzle = 24u;
+    depth.pipeBankXor = pipeBankXor;
+    depth.htileDepthOnly = true;
+    depth.iterate256 = depth.htilePipeAligned = true;
+    struct Cleanup {
+        AgcDriver::VulkanDevice& device;
+        ~Cleanup() { device.WaitIdle(); ClearCachedTextures(device.Device()); ClearDepthSurfaces(device.Device()); }
+    } cleanup{device};
+    State state{};
+    state.stages = {ShaderPath::Vertex, 0u, 32u, 32u, std::nullopt, std::nullopt};
+    state.depth = depth;
+    state.depthTest = state.depthWrite = true;
+    state.depthCompare = VK_COMPARE_OP_ALWAYS;
+    state.renderExtent = extent;
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0.0f, 0.0f, static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f};
+    state.negativeOneToOne = false;
+    state.scissor = {{0, 0}, extent};
+    state.cullMode = VK_CULL_MODE_NONE;
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.samples = samples;
+    ShaderRecompiler::RecompileResult vertex;
+    vertex.spirv = DepthVertexShader();
+    vertex.variantId = 1u;
+    const AgcDriver::Pm4::DrawParameters draw{0u, 3u, 0u, 1u, 0u, false};
+    const VkExtent2D unfolded{extent.width * (samples == 8u ? 4u : 2u), extent.height * (samples == 2u ? 1u : 2u)};
+    std::optional<std::uint32_t> previous;
+    for (const auto& [written, variant] : std::array{std::pair{0.375f, 6u}, std::pair{0.625f, 7u}}) {
+        ShaderRecompiler::RecompileResult producer;
+        producer.spirv = DepthFeedbackFragmentShader(ShaderRecompiler::RuntimeAbi::FirstImageBinding, false, written);
+        producer.variantId = variant;
+        const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0u}, {ShaderRecompiler::ShaderStage::Fragment, &producer, PixelPushOffset(0u, device.Target())}}};
+        device.Draw(state, draw, shaders);
+        device.WaitIdle();
+        Require(DepthSurfaceAt(depth.address), "a draw left no resident native depth surface");
+        const auto drawn = std::bit_cast<std::uint32_t>(written);
+        for (const auto& [format, extentRead] : std::array{std::pair{22u, unfolded}, std::pair{1u, unfolded}, std::pair{22u, VkExtent2D{extent.width, extent.height}}}) {
+            const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            const auto words = SingleSampleWords(depth.address, pipeBankXor, format, extentRead);
+            const auto foreign = CachedSampledTexture(context, words);
+            Require(foreign != nullptr, "a single-sample read of a written native depth surface returned no texture");
+            Require(DepthSurfaceAt(depth.address), "a single-sample read of a written native depth surface retired its owner");
+            Require(!DepthSurfaceHolds(context, DecodeTextureResource(words), foreign.get()), "a single-sample read of a native depth surface was served from its host samples");
+            const auto texels = FetchTexels(context, *foreign, extentRead, 1u);
+            std::memcpy(guestCopy.Data(), memory.Data(), spanBytes);
+            const auto reference = CachedSampledTexture(context, SingleSampleWords(guestCopy.Address(), pipeBankXor, format, extentRead));
+            Require(reference != nullptr, "the single-sample read of the copied guest bytes returned no texture");
+            Require(texels == FetchTexels(context, *reference, extentRead, 1u), "a single-sample read of a written native depth surface differs from the same read of its guest bytes");
+            if (format != 22u) continue;
+            Require(texels[0][0] == drawn, "a single-sample read of a written native depth surface did not see the drawn depth in its first texel");
+            Require(!previous || std::none_of(texels.begin(), texels.end(), [&](const auto& texel) { return texel[0] == *previous; }), "a single-sample read after a second draw still saw the first draw's depth");
+        }
+        previous = drawn;
+        const std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        const auto nativeWords = DepthSampleWords(depth);
+        const auto native = CachedSampledTexture(context, nativeWords);
+        Require(native != nullptr && DepthSurfaceHolds(context, DecodeTextureResource(nativeWords), native.get()), "the native depth owner did not serve its own descriptor after a single-sample read");
+        for (const auto& texel : FetchTexels(context, *native, extent, samples)) Require(texel == std::array<std::uint32_t, 4>{drawn, 0u, 0u, std::bit_cast<std::uint32_t>(1.0f)}, "the native depth owner lost a drawn sample after a single-sample read");
+        auto otherXor = DecodeTextureResource(nativeWords);
+        otherXor.pipeBankXor ^= 0x100u;
+        TargetRefuses([&] { DepthSurfaceTexture(context, nativeWords, otherXor, VkComponentMapping{}); }, "native multisample depth sampled metadata or XOR mismatch (T# 0x");
+        auto otherFormat = DecodeTextureResource(nativeWords);
+        otherFormat.format = 20u;
+        TargetRefuses([&] { DepthSurfaceTexture(context, nativeWords, otherFormat, VkComponentMapping{}); }, "native multisample depth sampled identity or format mismatch (T# 0x");
+    }
+    std::printf("Native depth single-sample reads through the driver samples=%u extent=%ux%u xor=0x%x: guest bytes read as 32-bit float and 8-bit unorm at %ux%u and %ux%u after two draws, owner kept, other multisampled descriptors refused\n", samples, extent.width, extent.height, pipeBankXor, unfolded.width, unfolded.height, extent.width, extent.height);
+}
+
 void CheckDepthAttachmentAlias() {
     const auto device = OpenVulkanTestDevice();
     Require(device != nullptr, "native depth attachment alias requires Vulkan");
@@ -1828,6 +1935,17 @@ void CheckClearDispatch() {
         }
         Require(HtileDepthClearBytes_nid_no_patch(code, changedUserData, changedCompute, changedPacket, 0u) == 0u, "unproven HTILE mask dispatch was accepted");
     }
+}
+
+bool driverClearUnavailable = false;
+
+bool DriverClearNeedsImports(std::string_view failure, std::uint64_t htileAddress, std::size_t bytes) {
+    if (!failure.ends_with("sample-preserving guest publication of native multisample depth is not implemented for this owner")) return false;
+    const auto driverDevice = AgcDriver::DriverDetail::DriverTestAccess::GetDevice();
+    if (driverDevice == nullptr || HostImportFor(driverDevice->graphicsContext(), htileAddress, bytes) != nullptr) return false;
+    std::puts("skipped the driver HTILE clear dispatch, host imports are unavailable: the driver cannot import the HTILE metadata, and publishing native multisample depth through a copy is not implemented");
+    driverClearUnavailable = true;
+    return true;
 }
 
 void CheckDepthTarget(Context context, VkFormat format, std::uint32_t fragments, bool one, bool clearing, std::optional<bool> depthOnlyOverride, ClearFault fault, ClearSource source, std::unique_lock<AgcDriver::GuestMemory::GpuMutexType>& gpuLock, bool iterate256 = true) {
@@ -1993,6 +2111,7 @@ void CheckDepthTarget(Context context, VkFormat format, std::uint32_t fragments,
                         catch (const std::exception& error) { failure = error.what(); }
                         Recorder::FailNextSubmitsForTest(0u);
                         recorder.Activate();
+                        if (DriverClearNeedsImports(failure, target.htileAddress, metadataBytes)) return;
                         Require(ArmedHtileDepthClearCount() == armedClears + 1u, "the HTILE clear dispatch was not armed exactly once before its batch failed (" + std::to_string(ArmedHtileDepthClearCount() - armedClears) + " armed; failure '" + failure + "')");
                         if (failure.find("injected failure") == std::string::npos) {
                             const auto [accepted, completed] = AgcDriver::DriverDetail::DriverTestAccess::SerialProgress();
@@ -2020,7 +2139,13 @@ void CheckDepthTarget(Context context, VkFormat format, std::uint32_t fragments,
                             }
                         } shutdownDriver;
                         const auto generation = AgcDriver::GuestMemory::TrackerGeneration();
-                        const auto driverContext = SubmitDriverHtileClear(target.htileAddress, gpuLock, fault == ClearFault::DriverBufferDispatch);
+                        std::optional<Context> submitted;
+                        try { submitted = SubmitDriverHtileClear(target.htileAddress, gpuLock, fault == ClearFault::DriverBufferDispatch); }
+                        catch (const std::exception& error) {
+                            if (!DriverClearNeedsImports(error.what(), target.htileAddress, metadataBytes)) throw;
+                            return;
+                        }
+                        const auto driverContext = *submitted;
                         recorder.Activate();
                         Require(Recorder::Active() == &recorder, "driver idle did not restore the native depth fixture recorder");
                         if (!AgcDriver::GuestMemory::Watched(target.htileAddress, metadataBytes)) {
@@ -2204,7 +2329,7 @@ void CheckDepthTarget(Context context, VkFormat format, std::uint32_t fragments,
             case 16u: changed.dccAlphaOnMsb = true; break;
             case 17u: changed.tileMode = TextureTileMode::kR64KBX; break;
         }
-        TargetRefuses([&] { DepthSurfaceTexture(context, words, changed, VkComponentMapping{}); }, "native multisample depth sampled");
+        TargetRefuses([&] { DepthSurfaceTexture(context, words, changed, VkComponentMapping{}); }, field == 4u ? "sample-preserving guest publication" : "native multisample depth sampled");
     }
     memory.Data()[bytes - 1u] = std::byte{0x5a};
     TargetRefuses([&] { CachedSampledTexture(context, words); }, "guest writes");
@@ -4309,6 +4434,23 @@ int CheckFillOverPendingImports() {
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         auto* recorder = Recorder::Active();
         Require(recorder != nullptr && recorder->Device() == context.device, "the driver's device did not activate its recorder");
+        if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr) {
+            std::printf("skipped, the device has no queue to settle host imports on, so they are compared and never wait for a settle: an HTILE fill over a pending import not tested\n");
+            return VulkanTestSkipped;
+        }
+#ifdef _WIN32
+        {
+            constexpr std::size_t settledBytes = std::size_t{1} << 20u;
+            TargetMemory probe(settledBytes, true);
+            const auto* settled = HostImportFor(context, probe.Address(), settledBytes);
+            const bool compared = settled == nullptr || settled->unwatched;
+            ClearHostImports(context.device);
+            if (compared) {
+                std::printf("skipped, a 1 MiB private host import is compared here, not settled into the write watch, so no import waits for a settle: an HTILE fill over a pending import not tested\n");
+                return VulkanTestSkipped;
+            }
+        }
+#endif
         std::uint32_t checked = 0u, unavailable = 0u;
         for (const auto samples : {2u, 4u, 8u}) {
             if (!DepthSupported(context, VK_FORMAT_D32_SFLOAT, samples)) { ++unavailable; continue; }
@@ -4777,9 +4919,7 @@ void CheckSingleSampleView(Context context, std::uint32_t samples) {
         recorder.Sync();
     };
     draw(0.25f);
-    TargetRefuses([&] { colorLookup(); }, "native multisample depth sampled identity or format mismatch");
-    std::array<std::byte, 1> probe;
-    AgcDriver::GuestMemory::Read(target.stencilAddress, probe);
+    Require(colorLookup() == nullptr && DepthSurfaceAt(target.address), "a single-sample view over a host-written owner was not left to guest memory");
     for (std::uint32_t sample = 0u; sample < samples; ++sample) {
         float published = 0.0f;
         std::memcpy(&published, memory.Data() + depthLayout.Offset(extent.width - 1u, extent.height - 1u, 0u, sample), 4u);
@@ -4789,8 +4929,8 @@ void CheckSingleSampleView(Context context, std::uint32_t samples) {
     const auto texture = lookup();
     Require(texture != nullptr && texture->View() != VK_NULL_HANDLE, "a multisampled view over a published owner was not sampled from the owner");
     draw(0.5f);
-    TargetRefuses([&] { colorLookup(); }, "native multisample depth sampled identity or format mismatch");
-    std::printf("Native depth single-sample view samples=%u: guest memory before the first draw and after the publication, refused while host-written\n", samples);
+    Require(colorLookup() == nullptr && DepthSurfaceAt(target.address), "a single-sample view after a second draw was not left to guest memory");
+    std::printf("Native depth single-sample view samples=%u: guest memory before the first draw and after each draw, which the view publishes first\n", samples);
 }
 
 void CheckPendingUnitsBeyondPlanes(Context context, std::uint32_t samples) {
@@ -5446,10 +5586,14 @@ void CheckStoredRepeatFill(Context context, std::uint32_t samples) {
             for (std::size_t offset = 0u; offset + 4u <= bytes; offset += 4u) std::memcpy(metadata.Data() + offset, &word, 4u);
         });
     };
-    const auto sample = [&](float expected) {
+    const auto sample = [&](float expected, std::uint64_t pendingFill = 0u) {
         Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a native HTILE depth target with a repeated fill has no attachment view");
         auto texture = CachedSampledTexture(context, words);
         Require(texture != nullptr, "a native HTILE depth target with a repeated fill was not imported");
+        if (pendingFill != 0u) {
+            Require(CachedSampledTexture(context, words) == texture, "sampling again after a recorded fill did not keep the native attachment");
+            Require(recorder.OpenWriteOverlaps(pendingFill, 4u), "sampling a recorded fill submitted its previously queued write");
+        }
         recorder.Sync();
         const auto count = extent.width * extent.height * samples;
         Buffer output(context, (count + 2u) * 16u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
@@ -5521,14 +5665,14 @@ void CheckStoredRepeatFill(Context context, std::uint32_t samples) {
     NoteDepthMetadataFill(target.htileAddress, metadataBytes, one);
     QueueTargetWordFill(context, recorder, target.htileAddress, metadataBytes, one);
     NoteDepthMetadataFill(target.htileAddress, metadataBytes, one);
-    sample(1.0f);
+    sample(1.0f, target.htileAddress);
 
     reset(0.0f);
     QueueTargetWordFill(context, recorder, stencil.Address(), stencilBytes, 0u);
     NoteDepthMetadataFill(stencil.Address(), stencilBytes, 0u);
     QueueTargetWordFill(context, recorder, stencil.Address(), stencilBytes, 0u);
     NoteDepthMetadataFill(stencil.Address(), stencilBytes, 0u);
-    sample(0.0f);
+    sample(0.0f, stencil.Address());
     std::printf("Native D32S8 with HTILE, samples=%u: a stored whole-HTILE fill was accepted, an unstored or partially stored one was refused, a stored refill after a draw was accepted, a superseding fill was applied and repeated recorded HTILE and stencil fills were consumed before a sync\n", samples);
 }
 
@@ -5572,7 +5716,359 @@ void CheckElidedFillOverArmedClear(Context context, std::uint32_t samples) {
     std::printf("Native D32 with HTILE, samples=%u: a recorded fill superseded an armed clear dispatch while an elided fill kept its pending-write refusal\n", samples);
 }
 
-enum class ReuseCase { VertexRead, IndexRead, StorageTexture, NewDepthTarget, CpuRead, DmaCopy, Rebind, ShaderBufferRead, ShaderBufferWrite, GuestWriteAfterRead, UndecidedShaderBufferWrite, SameValueShaderBufferWrite, TextureRead, DecidedVertexRead, DecidedNewDepthTarget };
+int CheckD32ClearPublication() {
+    std::unique_ptr<Device> device;
+    try { device = std::make_unique<Device>(false, true); }
+    catch (const std::exception& error) {
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
+        std::printf("skipped, no usable Vulkan device: %s\n", error.what());
+        return VulkanTestSkipped;
+    }
+    const auto context = device->GetContext();
+    TextureDetiler detiler(context);
+    auto publishing = context;
+    publishing.detiler = &detiler;
+    std::unique_lock lock(AgcDriver::GuestMemory::GpuMutex());
+    constexpr VkExtent2D extent{129u, 3u};
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    enum class ClearConsumer { CpuRead, DepthAttachment, ColorTarget, SingleSampleRead };
+    const auto runD32 = [&](std::uint32_t samples, bool depthOnly, float clearDepth, bool queuedFill, bool htileDispatch, ClearConsumer consumer) {
+        const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+        TargetMemory memory(depthBytes, true), metadata(65536u, true);
+        std::memset(memory.Data(), 0xa5, depthBytes);
+        std::memset(metadata.Data(), 0, metadataBytes);
+        DepthTarget target{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, metadata.Address(), false, samples};
+        target.depthSwizzle = 24u;
+        target.pipeBankXor = samples == 2u ? 0u : 0x8c00u;
+        target.iterate256 = samples != 8u;
+        target.htilePipeAligned = true;
+        target.htileDepthOnly = depthOnly;
+        const MultisampleTextureLayout depthLayout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, target.pipeBankXor);
+        std::vector<bool> sampleMask(depthBytes, false);
+        for (std::uint32_t y = 0u; y < extent.height; ++y) {
+            for (std::uint32_t x = 0u; x < extent.width; ++x) {
+                for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+                    const auto offset = depthLayout.Offset(x, y, 0u, sample);
+                    for (std::size_t b = 0u; b < 4u; ++b) sampleMask[offset + b] = true;
+                }
+            }
+        }
+        Recorder recorder(publishing);
+        recorder.Activate();
+        std::unique_ptr<DepthRaster> raster;
+        struct Cleanup {
+            Recorder& recorder;
+            Context context;
+            ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+        } cleanup{recorder, publishing};
+        const auto view = DepthSurfaceView(publishing, target);
+        Require(view != VK_NULL_HANDLE, "D32 clear publication fixture failed to create native attachment view");
+        NoteDepthSurfaceWrite(publishing, target);
+        raster = std::make_unique<DepthRaster>(publishing, target, view, StencilUse{}, false, true);
+        raster->Run(recorder.Commands(), 0.25f);
+        if (clearDepth != 0.0f) {
+            target.clearDepth = clearDepth;
+            Require(DepthSurfaceView(publishing, target) == view, "updating D32 clearDepth replaced its native attachment");
+        }
+        const std::uint32_t extraHtileBits = (!depthOnly && clearDepth == 1.0f) ? 0x330u : 0u;
+        const std::uint32_t word = (clearDepth == 0.0f ? 0u : (depthOnly ? 0xfffffff0u : 0xfffc0000u)) | extraHtileBits;
+        if (htileDispatch) {
+            Require(NoteHtileDepthClear(target.htileAddress, metadataBytes, metadataBytes), "D32 HTILE mask clear dispatch was not accepted as completion candidate");
+            ArmHtileDepthClear(target.htileAddress, metadataBytes);
+            const auto dispatch = std::make_shared<HtileClearDispatch>();
+            QueueHtileDepthClear(*dispatch, target.htileAddress, metadataBytes);
+            recorder.OnComplete([dispatch, &target, &metadata, metadataBytes, word] {
+                CompleteHtileDepthClear(*dispatch, target.htileAddress, metadataBytes);
+                AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] {
+                    for (std::size_t off = 0u; off < metadataBytes; off += 4u) std::memcpy(metadata.Data() + off, &word, 4u);
+                });
+            });
+            recorder.OnDiscard([dispatch, &target, metadataBytes] { DiscardHtileDepthClear(*dispatch, target.htileAddress, metadataBytes); });
+            recorder.NotePendingWrite(target.htileAddress, metadataBytes);
+        } else {
+            NoteDepthMetadataFill(target.htileAddress, metadataBytes, word);
+            if (queuedFill) QueueTargetWordFill(publishing, recorder, target.htileAddress, metadataBytes, word);
+            else {
+                AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] {
+                    for (std::size_t off = 0u; off < metadataBytes; off += 4u) std::memcpy(metadata.Data() + off, &word, 4u);
+                });
+            }
+        }
+        if (consumer == ClearConsumer::CpuRead) {
+            std::array<std::byte, 1> probe{};
+            AgcDriver::GuestMemory::Read(target.address, probe);
+            Require(DepthSurfaceAt(target.address), "CPU read publication of cleared D32 retired its native owner");
+            Require(DepthSurfaceView(publishing, target) == view, "CPU read publication of cleared D32 did not retain its native attachment");
+        } else if (consumer == ClearConsumer::DepthAttachment) {
+            DepthTarget other{target.address, 0u, {5u, 3u}, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, 0u, false, 1u};
+            const auto serial = DepthSurfacesSerial();
+            const auto replacement = DepthSurfaceView(publishing, other);
+            Require(replacement != VK_NULL_HANDLE && replacement != view && DepthSurfacesSerial() == serial + 1u,
+                    "overlapping depth attachment over cleared D32 did not import a new owner");
+        } else if (consumer == ClearConsumer::ColorTarget) {
+            ColorTarget color{};
+            color.address = color.surfaceAddress = target.address;
+            color.extent = color.surfaceExtent = extent;
+            color.format = VK_FORMAT_R32_SFLOAT;
+            color.elementBytes = 4u;
+            color.tileMode = ColorTileMode::RenderTarget;
+            color.samples = samples;
+            color.bytes = extent.width * extent.height * 4u;
+            PrepareMultisampleTargetForDraw_nid_no_patch(publishing, color);
+        } else {
+            const auto words = SingleSampleWords(target.address, target.pipeBankXor, 22u, extent);
+            const auto foreign = CachedSampledTexture(publishing, words);
+            Require(foreign != nullptr && DepthSurfaceAt(target.address), "single-sample texture read of cleared D32 failed or retired its owner");
+            Require(!DepthSurfaceHolds(publishing, DecodeTextureResource(words), foreign.get()), "single-sample read of cleared D32 used the host MSAA image instead of guest memory");
+        }
+        const auto* publishedDepth = reinterpret_cast<const std::byte*>(target.address);
+        for (std::uint32_t y = 0u; y < extent.height; ++y) {
+            for (std::uint32_t x = 0u; x < extent.width; ++x) {
+                for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+                    const auto offset = depthLayout.Offset(x, y, 0u, sample);
+                    float value = -1.0f;
+                    std::memcpy(&value, publishedDepth + offset, sizeof(value));
+                    Require(std::bit_cast<std::uint32_t>(value) == std::bit_cast<std::uint32_t>(clearDepth), "cleared D32 guest sample mismatch");
+                }
+            }
+        }
+        for (std::size_t offset = 0u; offset < depthBytes; ++offset) {
+            if (!sampleMask[offset]) Require(publishedDepth[offset] == std::byte{0xa5}, "cleared D32 publication overwrote untouched padding byte");
+        }
+        const std::uint32_t expanded = depthOnly ? 0xfffc000fu : (0xfffff00fu | (word & 0x3f0u));
+        for (std::size_t offset = 0u; offset < metadataBytes; offset += 4u) {
+            std::uint32_t actual = 0u;
+            std::memcpy(&actual, reinterpret_cast<const void*>(target.htileAddress + offset), sizeof(actual));
+            Require(actual == expanded, "cleared D32 publication did not write expected expanded HTILE");
+        }
+        if (consumer == ClearConsumer::CpuRead) {
+            const auto native = CachedSampledTexture(publishing, DepthSampleWords(target));
+            Require(native != nullptr, "native cleared D32 owner could not be sampled after publication");
+            for (const auto& texel : FetchTexels(publishing, *native, extent, samples)) {
+                Require(texel[0] == std::bit_cast<std::uint32_t>(clearDepth), "retained cleared D32 native owner lost its cleared depth");
+            }
+        }
+    };
+    std::uint32_t checked = 0u;
+    for (const auto samples : {2u, 4u, 8u}) {
+        if (!DepthSupported(publishing, VK_FORMAT_D32_SFLOAT, samples)) continue;
+        for (const bool depthOnly : {false, true}) {
+            for (const float clearDepth : {0.0f, 1.0f}) {
+                runD32(samples, depthOnly, clearDepth, false, false, ClearConsumer::CpuRead);
+                runD32(samples, depthOnly, clearDepth, true, false, ClearConsumer::CpuRead);
+                runD32(samples, depthOnly, clearDepth, false, true, ClearConsumer::CpuRead);
+                checked += 3u;
+            }
+        }
+        runD32(samples, true, 1.0f, true, false, ClearConsumer::DepthAttachment);
+        runD32(samples, true, 1.0f, false, true, ClearConsumer::DepthAttachment);
+        runD32(samples, false, 1.0f, true, false, ClearConsumer::SingleSampleRead);
+        checked += 3u;
+        const bool colorImport = publishing.sampleRateShading ||
+            (publishing.storageImageMultisample && publishing.storageImageWriteWithoutFormat);
+        if (colorImport && (context.limits.framebufferColorSampleCounts & samples) != 0u) {
+            runD32(samples, true, 0.0f, true, false, ClearConsumer::ColorTarget);
+            runD32(samples, false, 1.0f, false, true, ClearConsumer::ColorTarget);
+            checked += 2u;
+        }
+    }
+    Require(checked > 0u, "D32 clear publication regression requires at least one supported sampled D32 mode");
+    if (DepthSupported(publishing, VK_FORMAT_D32_SFLOAT_S8_UINT, 4u) && (context.limits.framebufferStencilSampleCounts & 4u) != 0u) {
+        constexpr std::uint32_t samples = 4u;
+        const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+        const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, samples));
+        const MultisampleTextureLayout depthLayout(TextureTileMode::kZ64KBX, 4u, samples, extent.width, extent.height, 1u, 0x8c00u);
+        const MultisampleTextureLayout stencilLayout(TextureTileMode::kZ64KBX, 1u, samples, extent.width, extent.height, 1u, 0x8c00u);
+        std::vector<bool> depthMask(depthBytes, false), stencilMask(stencilBytes, false);
+        for (std::uint32_t y = 0u; y < extent.height; ++y) {
+            for (std::uint32_t x = 0u; x < extent.width; ++x) {
+                for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+                    const auto doff = depthLayout.Offset(x, y, 0u, sample);
+                    for (std::size_t b = 0u; b < 4u; ++b) depthMask[doff + b] = true;
+                    stencilMask[stencilLayout.Offset(x, y, 0u, sample)] = true;
+                }
+            }
+        }
+        for (const int mode : {0, 1, 2}) {
+            TargetMemory memory(depthBytes, true), stencil(stencilBytes, true), metadata(65536u, true);
+            std::memset(memory.Data(), 0xa5, depthBytes);
+            std::memset(stencil.Data(), 0x5a, stencilBytes);
+            std::memset(metadata.Data(), 0, metadataBytes);
+            DepthTarget target{memory.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 0.0f, 0x5au, metadata.Address(), false, samples};
+            target.depthSwizzle = 24u;
+            target.pipeBankXor = 0x8c00u;
+            target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+            Recorder recorder(publishing);
+            recorder.Activate();
+            std::unique_ptr<DepthRaster> raster;
+            struct Cleanup {
+                Recorder& recorder;
+                Context context;
+                ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+            } cleanup{recorder, publishing};
+            const auto view = DepthSurfaceView(publishing, target);
+            Require(view != VK_NULL_HANDLE, "D32S8 depthOnly clear publication failed initial view");
+            NoteDepthSurfaceWrite(publishing, target);
+            raster = std::make_unique<DepthRaster>(publishing, target, view, StencilUse{VK_COMPARE_OP_ALWAYS, VK_STENCIL_OP_REPLACE, 0x20u}, false, true);
+            raster->Run(recorder.Commands(), 0.25f);
+            if (mode != 2) {
+                target.clearDepth = 1.0f;
+                Require(DepthSurfaceView(publishing, target) == view, "D32S8 depthOnly clearDepth update replaced attachment");
+                constexpr std::uint32_t word = 0xfffffff0u;
+                NoteDepthMetadataFill(target.htileAddress, metadataBytes, word);
+                QueueTargetWordFill(publishing, recorder, target.htileAddress, metadataBytes, word);
+            }
+            if (mode != 1) {
+                NoteDepthMetadataFill(target.stencilAddress, stencilBytes, 0x44444444u);
+                QueueTargetWordFill(publishing, recorder, target.stencilAddress, stencilBytes, 0x44444444u);
+            }
+            std::array<std::byte, 1> probe{};
+            AgcDriver::GuestMemory::Read(target.address, probe);
+            const auto* publishedDepth = reinterpret_cast<const std::byte*>(target.address);
+            const auto* publishedStencil = reinterpret_cast<const std::byte*>(target.stencilAddress);
+            for (std::uint32_t y = 0u; y < extent.height; ++y) {
+                for (std::uint32_t x = 0u; x < extent.width; ++x) {
+                    for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+                        const float expectedDepth = mode != 2 ? 1.0f : (0.25f + static_cast<float>(sample + 1u) / 16.0f);
+                        const std::uint8_t expectedStencil = mode != 1 ? 0x44u : static_cast<std::uint8_t>(0x20u + sample);
+                        float actualDepth = -1.0f;
+                        std::memcpy(&actualDepth, publishedDepth + depthLayout.Offset(x, y, 0u, sample), sizeof(actualDepth));
+                        Require(std::bit_cast<std::uint32_t>(actualDepth) == std::bit_cast<std::uint32_t>(expectedDepth), "D32S8 depthOnly independence depth sample mismatch");
+                        Require(std::to_integer<std::uint8_t>(publishedStencil[stencilLayout.Offset(x, y, 0u, sample)]) == expectedStencil, "D32S8 depthOnly independence stencil sample mismatch");
+                    }
+                }
+            }
+            for (std::size_t off = 0u; off < depthBytes; ++off) {
+                if (!depthMask[off]) Require(publishedDepth[off] == std::byte{0xa5}, "D32S8 depthOnly independence overwrote depth padding");
+            }
+            const auto stencilPadding = mode != 1 ? std::byte{0x44} : std::byte{0x5a};
+            for (std::size_t off = 0u; off < stencilBytes; ++off) {
+                if (!stencilMask[off]) Require(publishedStencil[off] == stencilPadding, "D32S8 publication changed stencil padding after the guest fill");
+            }
+            ++checked;
+        }
+    }
+    if (DepthSupported(publishing, VK_FORMAT_D32_SFLOAT, 4u)) {
+        constexpr std::uint32_t samples = 4u;
+        const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, samples));
+        {
+            TargetMemory memory(depthBytes, true), metadata(65536u, true);
+            std::memset(memory.Data(), 0xa5, depthBytes);
+            std::memset(metadata.Data(), 0, metadataBytes);
+            DepthTarget target{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, metadata.Address(), false, samples};
+            target.depthSwizzle = 24u;
+            target.pipeBankXor = 0x8c00u;
+            target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+            Recorder recorder(publishing);
+            recorder.Activate();
+            std::unique_ptr<DepthRaster> raster;
+            struct Cleanup {
+                Recorder& recorder;
+                Context context;
+                ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+            } cleanup{recorder, publishing};
+            const auto view = DepthSurfaceView(publishing, target);
+            NoteDepthSurfaceWrite(publishing, target);
+            raster = std::make_unique<DepthRaster>(publishing, target, view, StencilUse{}, false, true);
+            raster->Run(recorder.Commands(), 0.25f);
+            Require(NoteHtileDepthClear(target.htileAddress, metadataBytes, metadataBytes), "unarmed HTILE clear refusal test expected completion candidate");
+            std::array<std::byte, 1> probe{};
+            TargetRefuses([&] { AgcDriver::GuestMemory::Read(target.address, probe); }, "native multisample depth publication with an unapplied clear is not implemented");
+            Require(DepthSurfaceAt(target.address) && *reinterpret_cast<const std::byte*>(target.address) == std::byte{0xa5}, "refused unapplied clear publication mutated guest bytes or retired owner");
+        }
+        {
+            TargetMemory memory(depthBytes, true), metadata(65536u, true);
+            std::memset(memory.Data(), 0xa5, depthBytes);
+            std::memset(metadata.Data(), 0, metadataBytes);
+            DepthTarget target{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, metadata.Address(), false, samples};
+            target.depthSwizzle = 24u;
+            target.pipeBankXor = 0x8c00u;
+            target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+            Recorder recorder(publishing);
+            recorder.Activate();
+            std::unique_ptr<DepthRaster> raster;
+            struct Cleanup {
+                Recorder& recorder;
+                Context context;
+                ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+            } cleanup{recorder, publishing};
+            const auto view = DepthSurfaceView(publishing, target);
+            NoteDepthSurfaceWrite(publishing, target);
+            raster = std::make_unique<DepthRaster>(publishing, target, view, StencilUse{}, false, true);
+            raster->Run(recorder.Commands(), 0.25f);
+            recorder.Sync();
+            Require(NoteHtileDepthClear(target.htileAddress, metadataBytes, metadataBytes), "discarded HTILE clear refusal test expected completion candidate");
+            ArmHtileDepthClear(target.htileAddress, metadataBytes);
+            const auto dispatch = std::make_shared<HtileClearDispatch>();
+            QueueHtileDepthClear(*dispatch, target.htileAddress, metadataBytes);
+            static_cast<void>(recorder.Commands());
+            recorder.OnDiscard([dispatch, &target, metadataBytes] { DiscardHtileDepthClear(*dispatch, target.htileAddress, metadataBytes); });
+            recorder.NotePendingWrite(target.htileAddress, metadataBytes);
+            Recorder::FailNextSubmitsForTest(1u);
+            TargetRefuses([&] { recorder.Submit(); }, "vkQueueSubmit recorder: injected failure");
+            Recorder::FailNextSubmitsForTest(0u);
+            std::array<std::byte, 1> probe{};
+            TargetRefuses([&] { AgcDriver::GuestMemory::Read(target.address, probe); }, "native multisample depth clear dispatch was discarded before it ran");
+        }
+        {
+            TargetMemory memory(depthBytes, true), metadata(65536u, true);
+            std::memset(memory.Data(), 0xa5, depthBytes);
+            std::memset(metadata.Data(), 0, metadataBytes);
+            DepthTarget target{memory.Address(), 0u, extent, VK_FORMAT_D32_SFLOAT, 0.0f, 0u, metadata.Address(), false, samples};
+            target.depthSwizzle = 24u;
+            target.pipeBankXor = 0x8c00u;
+            target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+            Recorder recorder(publishing);
+            recorder.Activate();
+            std::unique_ptr<DepthRaster> raster;
+            struct Cleanup {
+                Recorder& recorder;
+                Context context;
+                ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+            } cleanup{recorder, publishing};
+            const auto view = DepthSurfaceView(publishing, target);
+            NoteDepthSurfaceWrite(publishing, target);
+            raster = std::make_unique<DepthRaster>(publishing, target, view, StencilUse{}, false, true);
+            raster->Run(recorder.Commands(), 0.25f);
+            NoteDepthMetadataFill(target.htileAddress, metadataBytes, 0u);
+            AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { std::memset(metadata.Data(), 0, metadataBytes); });
+            *reinterpret_cast<volatile std::byte*>(target.address) = std::byte{0x7eu};
+            std::array<std::byte, 1> probe{};
+            TargetRefuses([&] { AgcDriver::GuestMemory::Read(target.address, probe); }, "guest writes over native multisample depth");
+        }
+    }
+    if (DepthSupported(publishing, VK_FORMAT_D16_UNORM, 4u)) {
+        constexpr std::uint32_t samples = 4u;
+        const auto depthBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 2u, samples));
+        TargetMemory memory(depthBytes, true), metadata(65536u, true);
+        std::memset(memory.Data(), 0xa5, depthBytes);
+        std::memset(metadata.Data(), 0, metadataBytes);
+        DepthTarget target{memory.Address(), 0u, extent, VK_FORMAT_D16_UNORM, 0.0f, 0u, metadata.Address(), false, samples};
+        target.depthSwizzle = 24u;
+        target.pipeBankXor = 0x8c00u;
+        target.iterate256 = target.htilePipeAligned = target.htileDepthOnly = true;
+        Recorder recorder(publishing);
+        recorder.Activate();
+        std::unique_ptr<DepthRaster> raster;
+        struct Cleanup {
+            Recorder& recorder;
+            Context context;
+            ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); ClearMultisampleTargets(context.device); }
+        } cleanup{recorder, publishing};
+        const auto view = DepthSurfaceView(publishing, target);
+        NoteDepthSurfaceWrite(publishing, target);
+        raster = std::make_unique<DepthRaster>(publishing, target, view, StencilUse{}, false, true);
+        raster->Run(recorder.Commands(), 0.25f);
+        NoteDepthMetadataFill(target.htileAddress, metadataBytes, 0u);
+        AgcDriver::GuestMemory::StoreOwnBytes(target.htileAddress, metadataBytes, [&] { std::memset(metadata.Data(), 0, metadataBytes); });
+        std::array<std::byte, 1> probe{};
+        TargetRefuses([&] { AgcDriver::GuestMemory::Read(target.address, probe); }, "sample-preserving guest publication of native multisample depth is not implemented for this owner");
+    }
+    std::printf("Native D32 clear publication cases checked=%u\n", checked);
+    return 0;
+}
+
+enum class ReuseCase { VertexRead, IndexRead, StorageTexture, NewDepthTarget, CpuRead, DmaCopy, Rebind, ShaderBufferRead, ShaderBufferWrite, GuestWriteAfterRead, UndecidedShaderBufferWrite, SameValueShaderBufferWrite, TextureRead, DecidedVertexRead, DecidedNewDepthTarget, RewrittenPlanes };
 void CheckReusePublication(Context context, ReuseCase use) {
     constexpr std::uint32_t samples = 4u;
     constexpr VkExtent2D extent{256u, 64u};
@@ -5664,18 +6160,47 @@ void CheckReusePublication(Context context, ReuseCase use) {
         if (use == ReuseCase::DecidedVertexRead) Require(CachedSampledTexture(context, DepthSampleWords(target)) != nullptr, "a native depth owner kept by a reuse that took no guest byte could not be sampled");
         return;
     }
+    if (use == ReuseCase::RewrittenPlanes) {
+        std::vector<std::byte> fill(4096u);
+        std::memcpy(fill.data(), reinterpret_cast<const void*>(target.address), fill.size());
+        for (std::size_t offset = 0u; offset < fill.size(); ++offset) *reinterpret_cast<volatile std::byte*>(target.address + offset) = fill[offset];
+        constexpr std::uint32_t word = 0x36e17fc8u;
+        std::memcpy(reinterpret_cast<void*>(target.htileAddress + 8u), &word, sizeof(word));
+        std::vector<std::byte> read(4096u, std::byte{0xff});
+        AgcDriver::GuestMemory::Read(target.address, read);
+        Require(read == fill, "a CPU read of a depth page the guest refilled with its old bytes under a host-written native owner did not return the guest's page");
+        Require(!DepthSurfaceAt(target.address), "a publication over planes the guest rewrote left its native depth owner resident");
+        Require(std::memcmp(reinterpret_cast<const void*>(target.htileAddress + 8u), &word, sizeof(word)) == 0, "a publication over planes the guest rewrote did not keep the guest's HTILE word");
+        Require(guestStencil() == host, "a publication over planes the guest rewrote did not publish the host's bytes of the stencil plane it left alone");
+        std::size_t hostSamples = 0u;
+        for (std::uint32_t y = 0u; y < extent.height; ++y) {
+            for (std::uint32_t x = 0u; x < extent.width; ++x) {
+                for (std::uint32_t sample = 0u; sample < samples; ++sample) {
+                    const auto offset = depthLayout.Offset(x, y, 0u, sample);
+                    if (offset < fill.size()) continue;
+                    const float value = 0.25f + static_cast<float>(sample + 1u) / 16.0f;
+                    Require(std::memcmp(reinterpret_cast<const void*>(target.address + offset), &value, 4u) == 0, "a publication over planes the guest rewrote did not publish the host's depth samples outside the guest's page");
+                    ++hostSamples;
+                }
+            }
+        }
+        Require(hostSamples != 0u && std::memcmp(reinterpret_cast<const void*>(target.address), fill.data(), fill.size()) == 0, "a publication over planes the guest rewrote did not leave the guest's depth page whole");
+        const auto before = DepthSurfacesSerial();
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE && DepthSurfacesSerial() == before + 1u, "binding a native depth target ended by a publication over rewritten planes did not import the guest bytes");
+        return;
+    }
     const bool sameValue = use == ReuseCase::SameValueShaderBufferWrite;
     *reinterpret_cast<volatile std::byte*>(target.stencilAddress + stored) = sameValue ? std::byte{0x5a} : std::byte{0x77};
     const auto held = guestStencil();
     std::vector<std::byte> page(4096u);
     if (use == ReuseCase::CpuRead || use == ReuseCase::DmaCopy || use == ReuseCase::Rebind || use == ReuseCase::UndecidedShaderBufferWrite) {
-        constexpr std::string_view refusal = "native multisample depth publication cannot re-import the guest's undecided byte";
-        if (use == ReuseCase::DmaCopy) TargetRefuses([&] { RequireNoMultisampleTarget(target.stencilAddress, page.size(), "a DMA copy"); }, refusal);
-        else if (use == ReuseCase::UndecidedShaderBufferWrite) TargetRefuses([&] { RequireNoResidentDepthRead_nid_no_patch(target.stencilAddress, page.size(), std::nullopt, true, DepthReadCause::Write); }, refusal);
-        else TargetRefuses([&] { AgcDriver::GuestMemory::Read(target.stencilAddress, page); }, refusal);
-        Require(guestStencil() == held, "a refused native depth publication committed guest bytes");
-        Require(DepthSurfaceAt(target.address), "a refused native depth publication retired its owner");
-        return;
+        if (use == ReuseCase::DmaCopy) RequireNoMultisampleTarget(target.stencilAddress, page.size(), "a DMA copy");
+        else if (use == ReuseCase::UndecidedShaderBufferWrite) RequireNoResidentDepthRead_nid_no_patch(target.stencilAddress, page.size(), std::nullopt, true, DepthReadCause::Write);
+        else {
+            AgcDriver::GuestMemory::Read(target.stencilAddress, page);
+            Require(std::equal(page.begin(), page.end(), held.begin()), "a CPU read of a stencil page the guest stored to under a host-written native owner did not return the guest's page");
+        }
+        Require(!DepthSurfaceAt(target.address), "a publication that left undecided bytes to the guest kept its native depth owner resident");
     }
     if (use == ReuseCase::SameValueShaderBufferWrite) RequireNoResidentDepthRead_nid_no_patch(target.stencilAddress, page.size(), std::nullopt, true, DepthReadCause::Write);
     if (use == ReuseCase::VertexRead) RequireNoMultisampleTarget(target.stencilAddress, page.size(), "a vertex buffer read", DepthReadCause::Reuse);
@@ -5701,12 +6226,10 @@ void CheckReusePublication(Context context, ReuseCase use) {
         Require(otherView != VK_NULL_HANDLE && otherView != view && DepthSurfacesSerial() == serial + 1u, "a new native depth attachment over a reused owner's planes did not import");
         Require(DepthSurfaceAt(other.address), "a new native depth attachment over a reused owner's planes is not resident");
     }
-    const bool accessCause = use == ReuseCase::CpuRead || use == ReuseCase::DmaCopy || use == ReuseCase::Rebind || use == ReuseCase::UndecidedShaderBufferWrite || use == ReuseCase::SameValueShaderBufferWrite;
     const auto published = guestStencil();
     for (std::size_t offset = 0u; offset < stencilBytes; ++offset) {
         std::byte expectedByte = host[offset];
-        if (offset < 4096u && !accessCause) expectedByte = held[offset];
-        if (offset < 4096u && accessCause && !sameValue && offset == stored) expectedByte = held[offset];
+        if (offset < 4096u && !sameValue) expectedByte = held[offset];
         Require(published[offset] == expectedByte, "a reuse publication did not keep the guest's undecided stencil bytes and the host's decided ones");
     }
     for (std::uint32_t y = 0u; y < extent.height; ++y) {
@@ -5731,6 +6254,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--driver-path") return CheckDriverPath(false);
         if (argc == 2 && std::string_view(argv[1]) == "--fill-over-pending-import") return CheckFillOverPendingImports();
         if (argc == 2 && std::string_view(argv[1]) == "--driver-queued-fill") return CheckDriverPath(true);
+        if (argc == 2 && std::string_view(argv[1]) == "--d32-clear-publication") return CheckD32ClearPublication();
         std::unique_ptr<Device> device;
         try { device = std::make_unique<Device>(false, argc == 2 && std::string_view(argv[1]) == "--colour-over-owner"); }
         catch (const std::exception& error) {
@@ -5756,6 +6280,23 @@ int main(int argc, char** argv) {
             return checked == 0u ? VulkanTestSkipped : 0;
         }
         const auto context = device->GetContext();
+        if (argc == 2 && std::string_view(argv[1]) == "--single-sample-reads") {
+            std::uint32_t checked = 0u, unavailable = 0u;
+            const auto driver = OpenVulkanTestDevice();
+            Require(driver != nullptr, "single-sample reads of native depth through the driver require Vulkan");
+            Require(DepthSupported(driver->graphicsContext(), VK_FORMAT_D32_SFLOAT, 4u), "single-sample reads of native depth through the driver require sampled D32 with four samples");
+            for (const auto samples : {2u, 4u, 8u}) {
+                if (!DepthSupported(driver->graphicsContext(), VK_FORMAT_D32_SFLOAT, samples)) {
+                    ++unavailable;
+                    continue;
+                }
+                CheckSingleSampleRead(*driver, samples, {5u, 3u}, 0u);
+                CheckSingleSampleRead(*driver, samples, {70u, 67u}, 0x8c00u);
+                checked += 2u;
+            }
+            std::printf("Native depth single-sample read cases checked=%u unavailable=%u\n", checked, unavailable);
+            return 0;
+        }
         if (argc == 1) {
             for (const auto samples : {2u, 4u, 8u}) {
                 if (!DepthSupported(context, VK_FORMAT_D32_SFLOAT, samples)) continue;
@@ -5820,7 +6361,7 @@ int main(int argc, char** argv) {
                 if (!supported(samples) || (context.limits.framebufferColorSampleCounts & samples) == 0u) continue;
                 for (const auto write : {PublicationWrite::AliasImported, PublicationWrite::AliasDrawnAfterImport, PublicationWrite::StencilAliasImported, PublicationWrite::StencilAliasRefilled, PublicationWrite::StencilAliasDrawnAfterImport}) CheckDepthPublication(publishing, samples, write, true);
             }
-            for (const auto use : {ReuseCase::VertexRead, ReuseCase::IndexRead, ReuseCase::StorageTexture, ReuseCase::NewDepthTarget, ReuseCase::CpuRead, ReuseCase::DmaCopy, ReuseCase::Rebind, ReuseCase::ShaderBufferRead, ReuseCase::ShaderBufferWrite, ReuseCase::GuestWriteAfterRead, ReuseCase::UndecidedShaderBufferWrite, ReuseCase::SameValueShaderBufferWrite, ReuseCase::TextureRead, ReuseCase::DecidedVertexRead, ReuseCase::DecidedNewDepthTarget}) CheckReusePublication(publishing, use);
+            for (const auto use : {ReuseCase::VertexRead, ReuseCase::IndexRead, ReuseCase::StorageTexture, ReuseCase::NewDepthTarget, ReuseCase::CpuRead, ReuseCase::DmaCopy, ReuseCase::Rebind, ReuseCase::ShaderBufferRead, ReuseCase::ShaderBufferWrite, ReuseCase::GuestWriteAfterRead, ReuseCase::UndecidedShaderBufferWrite, ReuseCase::SameValueShaderBufferWrite, ReuseCase::TextureRead, ReuseCase::DecidedVertexRead, ReuseCase::DecidedNewDepthTarget, ReuseCase::RewrittenPlanes}) CheckReusePublication(publishing, use);
             return 0;
         }
         CheckDrawFeedback();
@@ -6064,7 +6605,8 @@ int main(int argc, char** argv) {
             ++checked;
             if (FixtureImportsInPlace()) {
                 CheckDepthTarget(context, VK_FORMAT_D32_SFLOAT, 4u, false, true, false, ClearFault::DriverDispatch, ClearSource::HtileDispatch, lock);
-                ++checked;
+                if (driverClearUnavailable) ++unavailable;
+                else ++checked;
             } else {
                 std::puts("skipped native depth clear through the driver: /dev/udmabuf cannot be opened and the fixture is not imported in place without it");
             }
@@ -6289,6 +6831,7 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--discarded-clear") {
             CheckDepthTarget(context, VK_FORMAT_D32_SFLOAT, 4u, false, true, false, ClearFault::DiscardedArm, ClearSource::HtileDispatch, lock);
             CheckDepthTarget(context, VK_FORMAT_D32_SFLOAT, 4u, false, true, false, ClearFault::DiscardedDispatch, ClearSource::HtileDispatch, lock);
+            if (driverClearUnavailable) return VulkanTestSkipped;
             std::puts("Native depth clear dispatch in a discarded batch checked");
             return 0;
         }
@@ -6298,6 +6841,7 @@ int main(int argc, char** argv) {
                 return VulkanTestSkipped;
             }
             CheckDepthTarget(context, VK_FORMAT_D32_SFLOAT, 4u, false, true, false, ClearFault::DriverBufferDispatch, ClearSource::HtileDispatch, lock);
+            if (driverClearUnavailable) return VulkanTestSkipped;
             std::puts("Native depth clear by the buffer HTILE mask kernel through PM4 checked");
             return 0;
         }

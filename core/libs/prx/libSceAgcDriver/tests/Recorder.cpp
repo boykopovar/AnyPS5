@@ -1428,6 +1428,44 @@ void readTrackingTests(const Device& device, Recorder& recorder) {
     Require(recorder.Idle() && !recorder.PendingReadOverlaps(0x20000, 0x1000, false), "noted ranges outlived their batch");
 }
 
+void unfinishedGuestTouchTests(const Device& device, Recorder& recorder) {
+    using Touch = Recorder::GuestTouch;
+    recorder.Sync();
+    Require(recorder.UnfinishedGuestTouch() == Touch::None, "an idle recorder touches guest memory");
+    recorder.Keep(std::make_shared<int>(1));
+    Require(!recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "an open batch holding objects only touches guest memory");
+    recorder.Submit();
+    Require(!recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "an in-flight batch holding objects only touches guest memory");
+    recorder.NotePendingRead(0x10000, 0x100, Kind::DispatchElement);
+    Require(recorder.UnfinishedGuestTouch() == Touch::Reads, "an open in-place read is not reported");
+    recorder.NotePendingWrite(0x20000, 0x10);
+    Require(recorder.UnfinishedGuestTouch() == Touch::Writes, "an open write does not outrank a read");
+    recorder.Submit();
+    device.WaitQueue();
+    Require(!recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "a signaled batch's read or write still counts");
+    recorder.Sync();
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> list{{0x30000, 0x30010}};
+    recorder.NotePendingReadList(std::make_shared<const Recorder::ReadList>(list), Kind::AddressBased);
+    Require(recorder.UnfinishedGuestTouch() == Touch::Reads, "a read list is not reported");
+    recorder.Sync();
+    bool ran = false;
+    recorder.OnComplete([&ran] { ran = true; });
+    Require(recorder.UnfinishedGuestTouch() == Touch::Completions, "an open completion action is not reported");
+    recorder.Submit();
+    device.WaitQueue();
+    Require(!ran && recorder.UnfinishedGuestTouch() == Touch::Completions, "a signaled batch's completion action that has not run is ignored");
+    recorder.Sync();
+    Require(ran && recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "the completion action did not run or still counts");
+    bool validated = false;
+    recorder.OnValidated([&validated] { validated = true; });
+    Require(recorder.UnfinishedGuestTouch() == Touch::Completions, "an open validation is not reported");
+    recorder.Submit();
+    device.WaitQueue();
+    Require(!validated && recorder.UnfinishedGuestTouch() == Touch::Completions, "a signaled batch's pending validation is ignored");
+    recorder.Sync();
+    Require(validated && recorder.Idle() && recorder.UnfinishedGuestTouch() == Touch::None, "the validation did not run or still counts");
+}
+
 Recorder::WriteRanges expectedWriteUnion(Recorder::WriteRanges ranges) {
     std::sort(ranges.begin(), ranges.end());
     Recorder::WriteRanges result;
@@ -1797,6 +1835,65 @@ void writeSettledTests(const Device& device, Recorder& recorder) {
     Require(!recorder.PendingWriteSettled(0x50000, 0x100) && recorder.PendingWriteSettled(0x50000, 0x80), "a later open write over the range still counts as settled");
     recorder.Sync();
     Require(recorder.Idle() && !recorder.PendingWriteOverlaps(0x50000, 0x100), "writes outlived their batches");
+}
+
+void reachWriterTests(const Device& device, Recorder& recorder) {
+    constexpr std::uint64_t program = 0x8000123400;
+    {
+        const Recorder::WriterProgramScope writer(program, true);
+        const std::array reach{std::pair<std::uint64_t, std::uint64_t>{0x60000, 0x70000}};
+        recorder.NotePendingReach(reach);
+        {
+            const Recorder::WriterProgramScope nested(program + 0x100, false);
+            const std::array inner{std::pair<std::uint64_t, std::uint64_t>{0x90000, 0x91000}};
+            recorder.NotePendingReach(inner);
+        }
+        const std::array after{std::pair<std::uint64_t, std::uint64_t>{0xa0000, 0xa2000}};
+        recorder.NotePendingReach(after);
+    }
+    const std::array unattributed{std::pair<std::uint64_t, std::uint64_t>{0xb0000, 0xb0100}};
+    recorder.NotePendingReach(unattributed);
+    recorder.NotePendingWrite(0x80000, 0x100);
+    const auto unclassified = recorder.DescribePendingWrite(0x60100, 4);
+    Require(unclassified.has_value() && !unclassified->reachOnly && unclassified->writer.program == 0, "reach classification ran when not requested");
+    const auto reach = recorder.DescribePendingWrite(0x60100, 4, true);
+    Require(reach.has_value() && reach->reachOnly && reach->writer.program == program && reach->writer.indirect && reach->reachBytes == 0x10000, "a reach-only range did not name the program that noted it");
+    const auto nested = recorder.DescribePendingWrite(0x90000, 4, true);
+    Require(nested.has_value() && nested->reachOnly && nested->writer.program == program + 0x100 && !nested->writer.indirect && nested->reachBytes == 0x1000, "a nested writer scope was not attributed");
+    const auto restored = recorder.DescribePendingWrite(0xa1000, 4, true);
+    Require(restored.has_value() && restored->writer.program == program && restored->writer.indirect, "the outer writer was not restored after a nested scope");
+    const auto outside = recorder.DescribePendingWrite(0xb0000, 4, true);
+    Require(outside.has_value() && outside->reachOnly && outside->writer.program == 0, "a reach noted outside any writer scope named a program");
+    const auto store = recorder.DescribePendingWrite(0x80000, 4, true);
+    Require(store.has_value() && !store->reachOnly, "a store range counted as reach-only");
+    recorder.Submit();
+    const auto submitted = recorder.DescribePendingWrite(0x60200, 4, true);
+    Require(submitted.has_value() && !submitted->open && submitted->reachOnly && submitted->writer.program == program, "a submitted batch lost its reach attribution");
+    recorder.NotePendingWrite(0x60100, 4);
+    const auto mixed = recorder.DescribePendingWrite(0x60100, 4, true);
+    Require(mixed.has_value() && mixed->open && !mixed->reachOnly, "a store over a reach range counted as reach-only");
+    recorder.Sync();
+    device.WaitQueue();
+    Require(recorder.Idle() && !recorder.PendingWriteOverlaps(0x60000, 0x10000), "reach notes outlived their batches");
+    recorder.NotePendingWrite(0xc0000, 0x100);
+    recorder.Submit();
+    const std::array overStore{std::pair<std::uint64_t, std::uint64_t>{0xc0000, 0xc0100}};
+    {
+        const Recorder::WriterProgramScope writer(program, false);
+        recorder.NotePendingReach(overStore);
+    }
+    const auto openOverStore = recorder.DescribePendingWrite(0xc0010, 4, true);
+    Require(openOverStore.has_value() && openOverStore->open && !openOverStore->reachOnly, "an open reach over an in-flight store counted as reach-only");
+    recorder.Submit();
+    const auto newerOverStore = recorder.DescribePendingWrite(0xc0010, 4, true);
+    Require(newerOverStore.has_value() && !newerOverStore->open && newerOverStore->batchesToFinish == 2 && !newerOverStore->reachOnly, "a reach over an older in-flight store counted as reach-only");
+    device.WaitQueue();
+    WaitUntilSignaled([&] { return recorder.DescribePendingWrite(0xc0010, 4); }, "the batches did not signal after the queue went idle");
+    const auto signaledOverStore = recorder.DescribePendingWrite(0xc0010, 4, true);
+    Require(signaledOverStore.has_value() && signaledOverStore->signaled && signaledOverStore->batchesToFinish == 2 && !signaledOverStore->reachOnly, "a reach over an older signaled in-flight store counted as reach-only");
+    recorder.Sync();
+    device.WaitQueue();
+    Require(recorder.Idle() && !recorder.PendingWriteOverlaps(0xc0000, 0x100), "the store and reach notes outlived their batches");
 }
 
 // Completion counting: a write-back completion (OnComplete) is pending until its batch finished;
@@ -11879,18 +11976,36 @@ void uploadBlockTests(const Device& device, Recorder& recorder) {
         std::size_t registeredEnd;
         std::size_t segments;
         std::size_t importWindow;
+        bool uniformHead;
+        bool lastWordDiffers;
+        bool queuedStore;
     };
     const Case cases[] = {
-        {"a 64 KiB R_X 1024x1024 image over 64 adjacent 64 KiB pieces", 0, 4u << 20u, 0, window},
-        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces", piece, (4u << 20u) + 2 * piece, 2, window},
-        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces in 2 MiB import windows", piece, (4u << 20u) + 2 * piece, 3, std::size_t{2} << 20u},
+        {"a 64 KiB R_X 1024x1024 image over 64 adjacent 64 KiB pieces", 0, 4u << 20u, 0, window, false, false, false},
+        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces", piece, (4u << 20u) + 2 * piece, 2, window, false, false, false},
+        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces in 2 MiB import windows", piece, (4u << 20u) + 2 * piece, 3, std::size_t{2} << 20u, false, false, false},
+        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces, one repeated word but its last piece", piece, (4u << 20u) + 2 * piece, 2, window, true, false, false},
+        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces in 2 MiB import windows, one repeated word but its last piece", piece, (4u << 20u) + 2 * piece, 3, std::size_t{2} << 20u, true, false, false},
+        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces, one repeated word but the last byte before its last piece", piece, (4u << 20u) + 2 * piece, 2, window, true, true, false},
+        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces in 2 MiB import windows, one repeated word but the last byte before its last piece", piece, (4u << 20u) + 2 * piece, 3, std::size_t{2} << 20u, true, true, false},
+        {"a 64 KiB R_X 1024x1024 image at 64 KiB over 66 adjacent 64 KiB pieces, one repeated word but its last piece, with a store queued over its first piece", piece, (4u << 20u) + 2 * piece, 1, window, true, false, true},
     };
     struct Window {
         ~Window() { SetHostImportWindow(0); }
     } restore;
-    const auto pattern = [](std::size_t i) { return static_cast<std::uint8_t>(i * 131u + 7u); };
     std::string failures;
     for (const auto& test : cases) {
+        const auto pattern = [&](std::size_t i) {
+            const auto uniformEnd = test.offset + (4u << 20u) - piece;
+            if (test.lastWordDiffers && i == uniformEnd - 1) return std::uint8_t{0xa5};
+            return test.uniformHead && i >= test.offset && i < uniformEnd ? std::uint8_t{0x5a} : static_cast<std::uint8_t>(i * 131u + 7u);
+        };
+        constexpr std::size_t storeAt = 64;
+        constexpr std::array<std::byte, 4> stored{std::byte{0x11}, std::byte{0x22}, std::byte{0x33}, std::byte{0x44}};
+        const auto expected = [&](std::size_t i) {
+            if (test.queuedStore && i >= test.offset + storeAt && i < test.offset + storeAt + stored.size()) return static_cast<std::uint8_t>(stored[i - test.offset - storeAt]);
+            return pattern(i);
+        };
         SetHostImportWindow(test.importWindow);
         GuestTextureResource resource{};
         resource.width = 1024;
@@ -11906,8 +12021,20 @@ void uploadBlockTests(const Device& device, Recorder& recorder) {
         const auto surfaceBytes = static_cast<std::size_t>(DescribeSurface(resource).guestBytes);
         Require(surfaceBytes == (4u << 20u) && test.offset + surfaceBytes <= test.registeredEnd, std::string(test.name) + ": the surface does not fit its pieces");
 #ifdef _WIN32
-        void* reserved = VirtualAlloc(nullptr, 2 * window, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        const bool resident = test.uniformHead;
+        void* reserved = nullptr;
+        HANDLE section = nullptr;
+        if (resident) {
+            reserved = GuestArena::GuestArenaAllocate_nid_postfix(2 * window, window);
+            Require(reserved != nullptr, "cannot reserve the resident upload block");
+            section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, static_cast<DWORD>(2 * window), nullptr);
+            Require(section != nullptr, "cannot create the resident upload block");
+            GuestArena::GuestArenaMapDirect_nid_postfix(reserved, 2 * window, section, 0, PAGE_READWRITE);
+        } else {
+            reserved = VirtualAlloc(nullptr, 2 * window, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        }
 #else
+        const bool resident = false;
         void* reserved = std::aligned_alloc(window, 2 * window);
 #endif
         Require(reserved != nullptr, "cannot allocate the upload block");
@@ -11921,29 +12048,45 @@ void uploadBlockTests(const Device& device, Recorder& recorder) {
         }
         ClearHostImports(base.device);
         const auto address = reinterpret_cast<std::uint64_t>(memory) + test.offset;
+        bool queued = false;
+        if (test.queuedStore) {
+            const auto* import = HostImportFor(base, address + storeAt, stored.size());
+            Require(import != nullptr, std::string(test.name) + ": cannot import the queued store's word");
+            recorder.RecordStore(import->buffer, address + storeAt - import->base, stored, address + storeAt);
+            queued = recorder.HasQueuedStores();
+        }
         const auto before = HostImportCounters();
         TextureDetiler detiler(base);
         auto context = base;
         context.detiler = &detiler;
         resource.baseAddress = address;
         bool direct = false;
+        bool headRead = false;
+        bool differingRead = false;
         std::size_t kept = 0;
         {
             auto image = StorageTexture::Create(context, detiler, resource, 0);
             recorder.Keep(image);
             const auto read = recorder.DescribePendingRead(address + surfaceBytes - piece, piece);
             direct = read.has_value() && read->kind == Recorder::ReadKind::StorageUpload;
+            const auto head = recorder.DescribePendingRead(address, piece);
+            headRead = head.has_value() && head->kind == Recorder::ReadKind::StorageUpload;
+            const auto differing = recorder.DescribePendingRead(address + surfaceBytes - 2 * piece, piece);
+            differingRead = differing.has_value() && differing->kind == Recorder::ReadKind::StorageUpload;
             image->MarkDirty();
             image->WriteBack();
             recorder.Submit();
             device.WaitQueue();
             recorder.Sync();
-            for (std::size_t i = test.offset; i < test.offset + surfaceBytes; ++i) kept += memory[i] == pattern(i) ? 1 : 0;
+            for (std::size_t i = test.offset; i < test.offset + surfaceBytes; ++i) kept += memory[i] == expected(i) ? 1 : 0;
         }
         const auto after = HostImportCounters();
         const auto segments = after.requesters[static_cast<std::size_t>(ImportRequester::Segment)].made - before.requesters[static_cast<std::size_t>(ImportRequester::Segment)].made;
         std::printf("%s: %zu segment imports, %s upload, %zu of %zu bytes kept through the round trip\n", test.name, static_cast<std::size_t>(segments), direct ? "GPU-direct" : "CPU", kept, surfaceBytes);
         if (!direct) failures += std::string(test.name) + ": the upload took the CPU path\n";
+        if (test.lastWordDiffers && resident && !differingRead) failures += std::string(test.name) + ": the upload filled the piece whose last byte differs on the GPU instead of reading it\n";
+        if (queued && resident && !headRead) failures += std::string(test.name) + ": the upload filled the piece under a queued store on the GPU instead of reading it after the store\n";
+        if (test.uniformHead && !test.lastWordDiffers && !test.queuedStore && resident && headRead) failures += std::string(test.name) + ": the upload read a piece holding one repeated word from guest memory instead of filling it on the GPU\n";
         if (segments != test.segments) failures += std::string(test.name) + ": " + std::to_string(segments) + " segment imports, expected " + std::to_string(test.segments) + "\n";
         if (kept != surfaceBytes) failures += std::string(test.name) + ": the upload and write-back changed " + std::to_string(surfaceBytes - kept) + " guest bytes\n";
         {
@@ -11953,7 +12096,14 @@ void uploadBlockTests(const Device& device, Recorder& recorder) {
         ClearHostImports(base.device);
         recorder.Sync();
 #ifdef _WIN32
-        VirtualFree(reserved, 0, MEM_RELEASE);
+        if (resident) {
+            GuestArena::GuestArenaReset_nid_postfix(reserved, 2 * window);
+            GuestArena::GuestArenaRelease_nid_postfix(reserved, 2 * window);
+            GuestArena::GuestArenaForgetSection_nid_postfix(section);
+            CloseHandle(section);
+        } else {
+            VirtualFree(reserved, 0, MEM_RELEASE);
+        }
 #else
         std::free(reserved);
 #endif
@@ -13038,7 +13188,7 @@ bool repeatedNeighbourStoreTests(const Device& device, Recorder& recorder) {
 bool storageImportTouchTests(const Device& device, Recorder& recorder) {
     const auto& base = device.GetContext();
     if (base.hostImportAlignment == 0 || !AgcDriver::GuestMemory::WriteWatched()) {
-        std::cout << "watched host imports unavailable: storage import touch not tested\n";
+        std::cout << "storage import touch skipped, watched host imports are unavailable\n";
         return false;
     }
     constexpr std::uint64_t offset = 0x2000;
@@ -13091,7 +13241,7 @@ bool storageImportTouchTests(const Device& device, Recorder& recorder) {
             recorder.Submit();
             device.WaitQueue();
             recorder.Sync();
-            std::cout << "host imports are compared, not watched: storage import touch not tested\n";
+            std::cout << "storage import touch skipped, host imports are compared, not watched\n";
             return false;
         }
         const auto clear = [&](const VkClearColorValue& value) {
@@ -16934,7 +17084,28 @@ bool sampledImportPiecesTests(const Device& device, Recorder& recorder) {
         }
         for (std::size_t index = 0; index < uploaded.size(); ++index) check(uploaded[index], index * unit / 2u, phase);
     }
-    std::cout << "sampled import pieces: gapped fallback, consecutive scratch reuse, boundary texels and repeated writes passed\n";
+    recorder.Sync();
+    {
+        const auto commands = recorder.Commands();
+        RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+        for (std::size_t half = 0; half < 8; ++half) {
+            const auto begin = address + half * unit / 2u;
+            const auto* imported = ExistingHostImportFor(context, begin, unit / 2u);
+            Require(imported != nullptr, "a sampled texture half lost its existing import");
+            context.Function<PFN_vkCmdFillBuffer>("vkCmdFillBuffer")(commands, imported->buffer, HostImportOffset(*imported, begin), unit / 2u, static_cast<std::uint32_t>(16u + half * 16u) * 0x01010101u);
+        }
+        recorder.NotePendingWrite(address, bytes);
+        static_cast<void>(AgcDriver::GuestMemory::MarkPossiblyWritten(address, bytes));
+        const auto program = request(address);
+        const CompiledShader shader{ShaderRecompiler::ShaderStage::Compute, &program, 0};
+        const auto before = SampledTexturesImported();
+        auto resources = std::make_shared<ShaderResources>(context, shader);
+        Require(SampledTexturesImported() == before + 1, "a sampled array behind open import writes was not uploaded on the GPU");
+        const auto read = recorder.DescribePendingRead(address, bytes);
+        Require(read.has_value() && read->kind == Recorder::ReadKind::StorageUpload, "a sampled array copied from imports does not hold its guest range as read until the copy runs");
+        recorder.Keep(resources);
+    }
+    std::cout << "sampled import pieces: gapped fallback, consecutive scratch reuse, boundary texels, repeated writes and pending import reads passed\n";
     return true;
 }
 
@@ -19945,7 +20116,7 @@ void bandedDetileTests(Device& device) {
         const auto format = TextureDetiler::ImageElementFormat(elementBytes);
         VkFormatProperties properties{};
         context.formatProperties(context.physical, format, &properties);
-        if ((properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0) continue;
+        if (!context.singlePassStorage || (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) == 0) continue;
         StorageImage image(context, format, mip.width, mip.height);
         Buffer imageRetiled(context, tiledBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
         fillSentinel(imageRetiled.Bytes());
@@ -20355,6 +20526,10 @@ int main(int argc, char** argv) {
         }
         Recorder recorder(device.GetContext());
         recorder.Activate();
+        if (argc == 2 && std::string_view(argv[1]) == "--unfinished-guest-touch-only") {
+            unfinishedGuestTouchTests(device, recorder);
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--command-reuse-only") {
             if (device.GetContext().hostImportAlignment == 0) return 77;
             const auto before = Recorder::StoreCounts().stores;
@@ -20547,6 +20722,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--read-list-only") {
             readListTests(device, recorder);
             std::cout << "Read list tests passed\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--reach-writer-only") {
+            reachWriterTests(device, recorder);
+            std::cout << "Reach writer tests passed\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--deferred-failure-report-only") {
@@ -20887,6 +21067,7 @@ int main(int argc, char** argv) {
         }
 #endif
         readTrackingTests(device, recorder);
+        unfinishedGuestTouchTests(device, recorder);
         readListTests(device, recorder);
         overlappedRangeTests(recorder);
         spaceWriteSyncTests(device, recorder);
