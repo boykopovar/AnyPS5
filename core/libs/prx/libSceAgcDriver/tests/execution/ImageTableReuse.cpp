@@ -851,7 +851,7 @@ bool RunCommittedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block)
     const auto changed = AgcDriver::Graphics::ImageTableReuses();
     const auto rebuilt = build();
     Expect(changed, 0, 1, "an additional part of a sampled texture becoming committed");
-    Require(rebuilt->SampledTextures().size() == Records && rebuilt->SampledTextures().front() != kept->SampledTextures().front(), "image table reuse: the previous committed layout stayed bound");
+    Require(rebuilt->SampledTextures().size() == Records && rebuilt->SampledTextures().front() != transferred->SampledTextures().front(), "image table reuse: the previous committed layout stayed bound");
     return true;
 }
 

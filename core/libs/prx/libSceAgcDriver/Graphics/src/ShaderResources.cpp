@@ -2939,9 +2939,14 @@ std::uint64_t CommittedTableMappingEpoch() {
 #endif
 }
 
+bool TableCommittedLayoutCurrent(const ReusedTable& table) {
+    return table.committed.empty() ||
+        (table.committedArena == CommittedTableMappingEpoch() && table.committedImports == HostImportSetGeneration());
+}
+
 bool TableCommittedSnapshotsCurrent(const ReusedTable& table, bool transferred) {
     if (table.committed.empty()) return true;
-    if (table.committedArena != CommittedTableMappingEpoch() || table.committedImports != HostImportSetGeneration()) return false;
+    if (!TableCommittedLayoutCurrent(table)) return false;
     const auto collectWrites = transferred ? GuestMemory::CollectWritesUncached : GuestMemory::CollectWrites;
     for (const auto& proof : table.committed) {
         const auto& entry = table.elements[proof.element];
@@ -2956,7 +2961,7 @@ bool TableCommittedSnapshotsCurrent(const ReusedTable& table, bool transferred) 
         }
         if (!GuestMemory::UnchangedCommittedSince(proof.ranges, proof.generation)) return false;
     }
-    return table.committedArena == CommittedTableMappingEpoch() && table.committedImports == HostImportSetGeneration();
+    return TableCommittedLayoutCurrent(table);
 }
 
 bool TableCurrent(ReusedTable& table) {
@@ -2978,7 +2983,7 @@ bool TableCurrent(ReusedTable& table) {
         if (StorageTexture::AnyPendingOverlaps(table.ranges) || StorageTexture::PendingSerial() != serial) return false;
         table.pendingSerial = serial;
     }
-    if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState() || GuestAllocations::GuestAllocationsRetiring_nid_no_patch()) return false;
+    if (!GuestMemory::UnchangedSinceAll(table.queries) || table.state != CurrentTableState() || GuestAllocations::GuestAllocationsRetiring_nid_no_patch() || !TableCommittedLayoutCurrent(table)) return false;
     table.collector = collector;
     table.collectEpoch = epoch;
     table.collectSince = since;
