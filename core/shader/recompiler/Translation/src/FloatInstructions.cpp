@@ -319,12 +319,13 @@ bool TranslationContext::float16Binary(const RdnaInstruction& inst, IrOpcode opc
     const IrF32 lhs = read(sourceAt(inst, reverse ? 1u : 0u));
     const IrF32 rhs = read(sourceAt(inst, reverse ? 0u : 1u));
     if (directedF16Rounding()) {
-        if (opcode != IrOpcode::FPSub32) {
-            writeF16(inst.destination, directedF16Result(opcode, lhs, rhs, nullptr), {&lhs.Value(), &rhs.Value()});
-            return true;
-        }
-        const IrF32 negated(ir.Emit(IrOpcode::FPNeg32, IrType::F32, {&rhs.Value()}));
-        writeF16(inst.destination, reverse ? directedF16Result(IrOpcode::FPAdd32, negated, lhs, nullptr) : directedF16Result(IrOpcode::FPAdd32, lhs, negated, nullptr), {&lhs.Value(), &rhs.Value()});
+        const auto directedResult = [&]() {
+            if (opcode != IrOpcode::FPSub32) return directedF16Result(opcode, lhs, rhs, nullptr);
+            const IrF32 negated(ir.Emit(IrOpcode::FPNeg32, IrType::F32, {&rhs.Value()}));
+            return reverse ? directedF16Result(IrOpcode::FPAdd32, negated, lhs, nullptr) : directedF16Result(IrOpcode::FPAdd32, lhs, negated, nullptr);
+        };
+        const IrF32 directed = directedResult();
+        write16Bits(inst.destination, clampF16Bits(inst.destination, float16BinaryNan(inst, opcode, reverse, f16ResultBits(directed, {&lhs.Value(), &rhs.Value()}))));
         return true;
     }
     IrF32 result(ir.Emit(opcode, IrType::F32, {&lhs.Value(), &rhs.Value()}));
@@ -355,14 +356,10 @@ bool TranslationContext::float16Ternary(const RdnaInstruction& inst, IrOpcode op
         const IrF32 value = readF16AsF32(operand);
         args[index] = measured ? &flushF16InputValue(value).Value() : &value.Value();
     }
-    if (opcode == IrOpcode::FPFma32 && !mix && directedF16Rounding()) {
-        const IrF32 addend(*args[2]);
-        writeF16(inst.destination, directedF16Result(IrOpcode::FPFma32, IrF32(*args[0]), IrF32(*args[1]), &addend), {args[0], args[1], args[2]}, &invalidOperationF32({args[0], args[1], args[2]}, invalidProductF32(args[0], args[1])));
-        return true;
-    }
     if (opcode == IrOpcode::FPFma32 && !mix) {
-        IrF32 result = fmaF16RoundedToOdd(IrF32(*args[0]), IrF32(*args[1]), IrF32(*args[2]));
-        if (measured && (floatMode->floatMode & 0x80u) == 0u) result = flushTinyF16Value(result, 0x387ff000u);
+        const IrF32 addend(*args[2]);
+        IrF32 result = directedF16Rounding() ? directedF16Result(IrOpcode::FPFma32, IrF32(*args[0]), IrF32(*args[1]), &addend) : fmaF16RoundedToOdd(IrF32(*args[0]), IrF32(*args[1]), addend);
+        if (!directedF16Rounding() && measured && (floatMode->floatMode & 0x80u) == 0u) result = flushTinyF16Value(result, 0x387ff000u);
         std::array<IrU32, 3> bits{};
         for (std::uint32_t index = 0u; index < bits.size(); ++index) {
             bits[index] = readF16Bits(accumulator && index == 2u ? accumulatorOperand(inst) : sourceAt(inst, index));
