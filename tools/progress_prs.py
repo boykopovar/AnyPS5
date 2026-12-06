@@ -5,6 +5,7 @@ import subprocess
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+from uuid import uuid4
 
 import pr_overlap
 import progress
@@ -25,21 +26,21 @@ def timestamp():
     return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
 
 
-def collect_open_prs(repo, root):
+def collect_open_prs(repo, root, namespace=REFS):
     pr_overlap.REPO = repo
     remote = f"{REMOTE}/{repo}.git"
     pull_requests = pr_overlap.open_prs("main")
-    git(root, "fetch", "--no-tags", "-q", remote, f"+refs/heads/main:{REFS}/base")
+    git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, f"+refs/heads/main:{namespace}/base")
     numbers = sorted(pull_requests)
     for number in numbers:
-        pull_requests[number]["ref"] = f"{REFS}/{number}"
+        pull_requests[number]["ref"] = f"{namespace}/{number}"
     for start in range(0, len(numbers), pr_overlap.FETCH_REFS):
         batch = numbers[start:start + pr_overlap.FETCH_REFS]
         refspecs = [head_refspec(pull_requests[number]) for number in batch]
-        if git(root, "fetch", "--no-tags", "-q", remote, *refspecs, check=False).returncode:
+        if git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, *refspecs, check=False).returncode:
             for number in batch:
                 fetch_head(root, remote, number, pull_requests[number])
-    return pull_requests, git(root, "rev-parse", f"{REFS}/base").stdout.strip()
+    return pull_requests, git(root, "rev-parse", f"{namespace}/base").stdout.strip()
 
 
 def head_refspec(pr):
@@ -47,7 +48,7 @@ def head_refspec(pr):
 
 
 def fetch_head(root, remote, number, pr):
-    result = git(root, "fetch", "--no-tags", "-q", remote, head_refspec(pr), check=False)
+    result = git(root, "fetch", "--no-tags", "--no-write-fetch-head", "-q", remote, head_refspec(pr), check=False)
     if result.returncode and "not our ref" not in result.stderr:
         raise RuntimeError(result.stderr.strip() or f"could not fetch the head of pull request #{number}")
     if result.returncode:
@@ -58,7 +59,10 @@ def closed_dependency_status(repo, number):
     out = subprocess.run(["gh", "api", f"repos/{repo}/pulls/{number}"], capture_output=True, text=True,
                          encoding="utf-8")
     if out.returncode:
-        raise RuntimeError(f"could not inspect dependency pull request #{number}: {out.stderr.strip()}")
+        error = out.stderr.strip()
+        if error.endswith("(HTTP 404)"):
+            return None
+        raise RuntimeError(f"could not inspect dependency pull request #{number}: {error}")
     try:
         data = json.loads(out.stdout)
     except json.JSONDecodeError:
@@ -168,8 +172,9 @@ def measure(root, commit):
 
 
 def estimate(repo, root):
+    namespace = f"{REFS}/{uuid4().hex}"
     try:
-        pull_requests, base_sha = collect_open_prs(repo, root)
+        pull_requests, base_sha = collect_open_prs(repo, root, namespace)
         baseline = measure(root, base_sha)
         combined_sha, included, excluded = integrate_pull_requests(root, pull_requests, base_sha, repo)
         potential = measure(root, combined_sha)
@@ -182,7 +187,7 @@ def estimate(repo, root):
         return {"available": False, "generated_at": timestamp(), "reason": str(error)}
     finally:
         try:
-            refs = git(root, "for-each-ref", "--format=%(refname)", REFS, check=False)
+            refs = git(root, "for-each-ref", "--format=%(refname)", namespace, check=False)
         except OSError:
             refs = None
         if refs is not None and refs.returncode == 0:

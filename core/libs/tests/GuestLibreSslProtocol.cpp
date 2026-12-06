@@ -15,6 +15,7 @@
 #include <initializer_list>
 #include <source_location>
 #include <stdexcept>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -43,14 +44,14 @@ void Require(bool condition, std::source_location location = std::source_locatio
     }
 }
 
-template<typename TAction> void RequireInvalidArgument(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::invalid_argument&) { return; } catch (const std::exception&) {}
-    Require(false, location);
-}
-
-template<typename TAction> void RequireNotImplemented(TAction action, std::source_location location = std::source_location::current()) {
-    try { action(); } catch (const std::runtime_error&) { return; }
-    Require(false, location);
+template<typename TAction> void RequireFault(TAction action, std::source_location location = std::source_location::current()) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    Require(faulted, location);
 }
 
 class ReadOnlyPage {
@@ -251,15 +252,23 @@ void RunReported(SelectProtocol select) {
         const auto* supported = supportedPages.Place({3, 'x', 'y', 'z'});
         CheckRaw(select, peer, 3, supported, 0, 2, supported + 1, 3);
     }
+}
+
+void RunNullPointers(SelectProtocol select) {
     unsigned char* output = nullptr;
     unsigned char length = 0;
     const unsigned char list[]{2, 'h', '2'};
-    RequireInvalidArgument([&] { select(nullptr, &length, list, 3, list, 3); });
-    RequireInvalidArgument([&] { select(&output, nullptr, list, 3, list, 3); });
-    RequireInvalidArgument([&] { select(&output, &length, nullptr, 3, list, 3); });
-    RequireInvalidArgument([&] { select(&output, &length, list, 3, nullptr, 3); });
-    RequireInvalidArgument([&] { select(&output, &length, list, 3, nullptr, 0); });
+    RequireFault([&] { select(nullptr, &length, list, 3, list, 3); });
+    Require(length == 0);
+    RequireFault([&] { select(&output, &length, nullptr, 3, list, 3); });
+    RequireFault([&] { select(&output, &length, list, 3, nullptr, 3); });
     Require(output == nullptr && length == 0);
+
+    RequireFault([&] { select(&output, nullptr, list, 3, list, 3); });
+    Require(output == list + 1);
+    output = nullptr;
+    RequireFault([&] { select(&output, &length, list, 3, nullptr, 0); });
+    Require(output == reinterpret_cast<unsigned char*>(std::uintptr_t{1}) && length == 0);
 }
 
 void RunGuestFaults(SelectProtocol select) {
@@ -274,26 +283,53 @@ void RunGuestFaults(SelectProtocol select) {
     ReadOnlyPage roLen(&length, sizeof(length));
 
     errno = 73;
-    RequireNotImplemented([&] { select(&output, &length, peerPages.End(), 1, validList, sizeof(validList)); });
+    RequireFault([&] { select(&output, &length, peerPages.End(), 1, validList, sizeof(validList)); });
     Require(errno == 73 && output == sentinelOutput && length == 0xA5);
 
     errno = 73;
-    RequireNotImplemented([&] { select(&output, &length, validList, sizeof(validList), supportedPages.End(), 1); });
+    RequireFault([&] { select(&output, &length, validList, sizeof(validList), supportedPages.End(), 1); });
     Require(errno == 73 && output == sentinelOutput && length == 0xA5);
 
     errno = 73;
-    RequireNotImplemented([&] { select(roOut.As<unsigned char*>(), &length, validList, sizeof(validList), validList, sizeof(validList)); });
+    RequireFault([&] { select(roOut.As<unsigned char*>(), &length, validList, sizeof(validList), validList, sizeof(validList)); });
     Require(errno == 73 && length == 0xA5);
 
     errno = 73;
-    RequireNotImplemented([&] { select(&output, roLen.As<unsigned char>(), validList, sizeof(validList), validList, sizeof(validList)); });
-    Require(errno == 73 && output == sentinelOutput);
+    RequireFault([&] { select(&output, roLen.As<unsigned char>(), validList, sizeof(validList), validList, sizeof(validList)); });
+    Require(errno == 73 && output == validList + 1);
+}
+
+void RunPartialItems(SelectProtocol select) {
+    GuardedPages peerPages;
+    const unsigned char supported[]{3, 'x', 'y', 'z'};
+    {
+        const auto* peer = peerPages.Place({3, 'a'});
+        CheckRaw(select, peer, 2, supported, sizeof(supported), 2, supported + 1, 3);
+    }
+    {
+        const auto* peer = peerPages.Place({3, 'x'});
+        unsigned char* output = nullptr;
+        unsigned char length = 0xA5;
+        RequireFault([&] { select(&output, &length, peer, 2, supported, sizeof(supported)); });
+        Require(output == nullptr && length == 0xA5);
+    }
+    {
+        GuardedPages outputPages;
+        unsigned char* const slotBytes = outputPages.Place({0xEE, 0xEE, 0xEE, 0xEE});
+        unsigned char length = 0xA5;
+        RequireFault([&] {
+            select(reinterpret_cast<unsigned char**>(slotBytes), &length, supported, sizeof(supported), supported, sizeof(supported));
+        });
+        Require(slotBytes[0] == 0xEE && slotBytes[1] == 0xEE && slotBytes[2] == 0xEE && slotBytes[3] == 0xEE && length == 0xA5);
+    }
 }
 
 void Run(SelectProtocol select) {
     RunValid(select);
     RunReported(select);
+    RunNullPointers(select);
     RunGuestFaults(select);
+    RunPartialItems(select);
     std::printf("LibreSSL protocol selection: 7056 generated pairs, valid-list boundaries and the reported unvalidated lists passed\n");
 }
 
