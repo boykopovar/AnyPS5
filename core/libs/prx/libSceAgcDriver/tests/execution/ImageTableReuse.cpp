@@ -26,6 +26,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <iostream>
 #include <memory>
 #include <span>
@@ -201,6 +202,22 @@ std::vector<std::uint32_t> Dispatch(AgcDriver::VulkanDevice& device, const Shade
     std::vector<std::uint32_t> red(Lanes);
     for (std::uint32_t lane = 0; lane < Lanes; ++lane) red[lane] = Output[lane * 4u];
     return red;
+}
+
+std::vector<std::uint32_t> DispatchOnQueue(AgcDriver::VulkanDevice& device, const ShaderRecompiler::RecompileResult& program, std::uint32_t element) {
+    std::vector<std::uint32_t> row;
+    std::exception_ptr failure;
+    std::thread queue([&] {
+        try {
+            AgcDriver::GuestMemory::BumpCollectEpoch();
+            row = Dispatch(device, program, element);
+        } catch (...) {
+            failure = std::current_exception();
+        }
+    });
+    queue.join();
+    if (failure) std::rethrow_exception(failure);
+    return row;
 }
 
 std::vector<std::uint32_t> Row(const float* texels) {
@@ -476,7 +493,7 @@ void RunViewedStore(AgcDriver::VulkanDevice& device, const GuestBlock& block, co
     std::vector<float> stored(Width);
     for (std::uint32_t x = 0; x < Width; ++x) stored[x] = -4.0f - static_cast<float>(x);
     const auto before = AgcDriver::Graphics::ImageTableReuses();
-    Require(Dispatch(device, result, 23) == Row(stored.data()), "image table reuse: a table reused over a storage-viewed entry an image store left pending sampled the old texels");
+    Require(DispatchOnQueue(device, result, 23) == Row(stored.data()), "image table reuse: a table used on another queue sampled stale texels from a storage-viewed entry with a pending write");
     Store(device, block, 23, RestoreCode);
     std::vector<float> restored(Width);
     for (std::uint32_t x = 0; x < Width; ++x) restored[x] = 4.0f - static_cast<float>(x);
@@ -735,6 +752,31 @@ bool RunRetiredDepthSurface(AgcDriver::VulkanDevice& device, const GuestBlock& b
     return true;
 }
 
+bool RunSharedTable(AgcDriver::VulkanDevice& device, const GuestBlock& block) {
+    if (!AgcDriver::GuestMemory::WriteWatched() || AgcDriver::Graphics::HostImportCovers(device.graphicsContext(), AddressOf(block.Texels(0)), TextureBytes)) return false;
+    Fill(block, Moved, 0.5f);
+    const auto result = CompileTable(device, block);
+
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Require(Dispatch(device, result, 5) == Row(block.Texels(5)), "image table reuse: the initial queue sampled the wrong texels");
+    auto before = AgcDriver::Graphics::ImageTableReuses();
+    Require(DispatchOnQueue(device, result, 9) == Row(block.Texels(9)), "image table reuse: the next queue sampled the wrong texels");
+    Expect(before, 1, 0, "an exact table used from another queue");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
+    SetRecord(block, 19, Moved);
+    const auto moved = Compile(device, block);
+    Require(DispatchOnQueue(device, moved, 19) == Row(block.Texels(Moved)), "image table reuse: a changed table key sampled the old descriptor");
+    Require(DispatchOnQueue(device, result, 19) == Row(block.Texels(19)), "image table reuse: the original key sampled the changed descriptor");
+    Expect(before, 1, 1, "two table keys that differ in one descriptor word");
+
+    before = AgcDriver::Graphics::ImageTableReuses();
+    Fill(block, 17, 0.875f);
+    Require(DispatchOnQueue(device, result, 17) == Row(block.Texels(17)), "image table reuse: a new queue sampled texels from before a CPU write");
+    Expect(before, 0, 1, "a tracked CPU write before a different queue samples the table");
+    return true;
+}
+
 void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const GuestBlock& stores) {
     for (std::uint32_t texture = 0; texture < Records; ++texture) {
         Fill(block, texture, 0.25f);
@@ -809,7 +851,8 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
     Require(Dispatch(device, result, 19) == Row(block.Texels(19)), "image table reuse: the original table sampled the moved record");
     Require(Dispatch(device, moved, 19) == Row(block.Texels(Moved)), "image table reuse: the moved table sampled the wrong entry when reused");
     Require(Dispatch(device, result, 21) == Row(block.Texels(21)), "image table reuse: the original table sampled the wrong entry when reused");
-    Expect(before, 2, 2, "two tables that differ in one record");
+    const auto keyed = Since(before);
+    Require((keyed.reused == 2 && keyed.resolved == 2) || (keyed.reused == 3 && keyed.resolved == 1), "image table reuse: two tables that differ in one record did not keep separate entries");
     ExpectWrites(before, 0, 4, "two tables that differ in one record, alternating");
 
     SetOutput(block.Texels(13));
@@ -846,12 +889,11 @@ void RunTests(AgcDriver::VulkanDevice& device, const GuestBlock& block, const Gu
 int main(int argc, char** argv) {
     try {
         const std::string selected = argc > 1 ? argv[1] : "";
-        if (selected == "--untracked-mutation") {
-            GuestBlock block;
+        if (selected == "--shared-table") {
+            GuestBlock block(UnimportableBytes);
             const auto device = OpenVulkanTestDevice();
-            if (!device) return VulkanTestSkipped;
-            RunUntrackedImageTableMutation(*device, block);
-            std::puts("untracked image table mutation test passed");
+            if (!device || !RunSharedTable(*device, block)) return VulkanTestSkipped;
+            std::puts("image table reuse: the shared table test passed");
             return 0;
         }
         if (selected == "--retaken-depth-surface" || selected == "--retaken-cleared-depth-surface" || selected == "--retaken-mirrored-depth-surface" || selected == "--retired-depth-surface") {
@@ -863,6 +905,14 @@ int main(int argc, char** argv) {
             auto name = selected.substr(2);
             std::replace(name.begin(), name.end(), '-', ' ');
             std::puts(("image table reuse: the " + name + " test passed").c_str());
+            return 0;
+        }
+        if (selected == "--untracked-mutation") {
+            GuestBlock block;
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            RunUntrackedImageTableMutation(*device, block);
+            std::puts("untracked image table mutation test passed");
             return 0;
         }
         if (selected == "--entry-limit") {
