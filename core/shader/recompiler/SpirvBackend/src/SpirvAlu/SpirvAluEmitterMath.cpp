@@ -353,7 +353,14 @@ public:
         return Prove(bit, Proof::ZeroBit, [this](const IrValue* value) {
             if (value->HasImmediate()) return value->Type() == IrType::Bool && !value->ImmediateBool();
             if (Is(value, IrOpcode::LogicalAnd)) return HelperOrFalseConjunct(value) || ZeroBit(value->Argument(0)) || ZeroBit(value->Argument(1));
-            if (Is(value, IrOpcode::SelectU1)) return ZeroBit(value->Argument(1)) && ZeroBit(value->Argument(2));
+            if (Is(value, IrOpcode::SelectU1)) {
+                const auto before = dependency;
+                const auto mark = created;
+                if (ZeroBit(value->Argument(1)) && ZeroBit(value->Argument(2))) return true;
+                dependency = before;
+                std::erase_if(assumed, [mark](const auto& entry) { return entry.second.order >= mark; });
+                return ZeroBitOnEveryEdge(value);
+            }
             if (Is(value, IrOpcode::Phi)) return Incoming(value, [this](const IrValue* incoming) { return ZeroBit(incoming); });
             if (Is(value, IrOpcode::IEqual32)) return HelperTest(value);
             const auto words = LaneBitWords(value);
@@ -386,6 +393,55 @@ private:
         if (budget == 0u) return false;
         --budget;
         return true;
+    }
+
+    static const IrValue* EdgeFlag(const IrValue* value) {
+        const auto* flag = Resolved(value);
+        if (!Is(flag, IrOpcode::Phi) || flag->Parent() == nullptr || flag->ArgumentCount() == 0u || flag->PhiBlockCount() != flag->ArgumentCount()) return nullptr;
+        for (std::size_t index = 0; index < flag->ArgumentCount(); ++index) {
+            const auto* arm = Resolved(flag->Argument(index));
+            if (arm == nullptr || !arm->HasImmediate() || arm->Type() != IrType::Bool) return nullptr;
+        }
+        return flag;
+    }
+
+    static const IrValue* ArmFrom(const IrValue* phi, const IrBlock* edge) {
+        if (phi->PhiBlockCount() != phi->ArgumentCount()) return nullptr;
+        for (std::size_t index = 0; index < phi->ArgumentCount(); ++index) {
+            if (phi->PhiBlock(index) == edge) return phi->Argument(index);
+        }
+        return nullptr;
+    }
+
+    bool ZeroBitOnEveryEdge(const IrValue* select) {
+        const auto* flag = EdgeFlag(select->Argument(0));
+        if (flag == nullptr) return false;
+        for (std::size_t index = 0; index < flag->ArgumentCount(); ++index) {
+            if (!ZeroBitOnEdge(select, flag->Parent(), flag->PhiBlock(index))) return false;
+        }
+        return true;
+    }
+
+    bool ZeroBitOnEdge(const IrValue* value, const IrBlock* junction, const IrBlock* edge) {
+        value = Resolved(value);
+        if (value == nullptr || !Spend()) return false;
+        if (value->HasImmediate()) return value->Type() == IrType::Bool && !value->ImmediateBool();
+        if (Is(value, IrOpcode::Phi) && value->Parent() == junction) {
+            const auto* arm = ArmFrom(value, edge);
+            return arm != nullptr && ZeroBit(arm);
+        }
+        if (Is(value, IrOpcode::LogicalAnd)) return HelperOrFalseConjunct(value) || ZeroBitOnEdge(value->Argument(0), junction, edge) || ZeroBitOnEdge(value->Argument(1), junction, edge);
+        if (Is(value, IrOpcode::SelectU1)) {
+            const auto* flag = Resolved(value->Argument(0));
+            if (Is(flag, IrOpcode::Phi) && flag->Parent() == junction) {
+                const auto* taken = ArmFrom(flag, edge);
+                taken = Resolved(taken);
+                if (taken == nullptr || !taken->HasImmediate() || taken->Type() != IrType::Bool) return false;
+                return ZeroBitOnEdge(value->Argument(taken->ImmediateBool() ? 1 : 2), junction, edge);
+            }
+            return ZeroBitOnEdge(value->Argument(1), junction, edge) && ZeroBitOnEdge(value->Argument(2), junction, edge);
+        }
+        return ZeroBit(value);
     }
 
     template<typename TCheck>
