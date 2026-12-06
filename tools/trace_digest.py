@@ -2,6 +2,7 @@ import argparse
 import bisect
 import collections
 import gzip
+import heapq
 import html
 import json
 import math
@@ -11,7 +12,7 @@ import sys
 import zlib
 from pathlib import Path
 
-from performance_compare import unique_json_object
+from performance_compare import CONTEXT, OPTIONAL_INTEGERS, OPTIONAL_STRINGS, unique_json_object
 
 DESCRIPTION = """Digest of an APS5_TRACE_FRAMES / APS5_TRACE_SECONDS capture (aps5-trace-*.json.gz) for an issue or a
 pull request: the summary line, the slowest frames with their largest slices, the busy and wait time of each
@@ -30,10 +31,62 @@ one row per interval and a text sparkline of the frame p99 and of the GPU busy t
 window captures in the same file are skipped."""
 
 RAMP = "._:-=+*#%@"
+INTERVAL_IDENTITY_STRINGS = ("commit", *CONTEXT, *OPTIONAL_STRINGS)
+INTERVAL_IDENTITY_KEYS = (*INTERVAL_IDENTITY_STRINGS, *OPTIONAL_INTEGERS, "dirty", "env")
+ALLOCATION_POOLS = ("buffer_pool", "reference_storage", "staging_shadow", "host_import")
+ALLOCATION_FIELDS = ("allocations", "allocated_bytes", "frees", "freed_bytes")
+MIB = 1024 * 1024
+COUNTER_MAX = 2 ** 64 - 1
+
+
+def allocation_maps(record, field):
+    if field not in record:
+        return None
+    pools = record[field]
+    if not isinstance(pools, dict) or any(not isinstance(name, str) or not isinstance(counts, dict) for name, counts in pools.items()):
+        raise ValueError(f"{field} must map pool names to objects")
+    return pools
+
+
+def validate_device_allocations(record):
+    pools = allocation_maps(record, "device_allocations")
+    for name, counts in (pools or {}).items():
+        if any(type(counts.get(field)) is not int or not 0 <= counts[field] <= COUNTER_MAX for field in ALLOCATION_FIELDS):
+            raise ValueError(f"device_allocations.{name} must have {', '.join(ALLOCATION_FIELDS)} as integers from 0 to {COUNTER_MAX}")
+    rates = allocation_maps(record, "device_allocations_per_present")
+    for name, counts in (rates or {}).items():
+        for field in ALLOCATION_FIELDS:
+            if field not in counts:
+                raise ValueError(f"device_allocations_per_present.{name} has no {field}")
+            interval_number(counts[field], f"device_allocations_per_present.{name}.{field}")
+
+
+def allocation_pools(records):
+    present = [pools for pools in records if pools]
+    return [name for name in ALLOCATION_POOLS if any(name in pools for pools in present)] + sorted({name for pools in present for name in pools if name not in ALLOCATION_POOLS})
+
+
+def allocation_cell(counts):
+    if counts is None:
+        return "-"
+    return f"{counts['allocations']} / {counts['frees']} ({counts['allocated_bytes'] / MIB:.1f} / {counts['freed_bytes'] / MIB:.1f} MiB)"
+
+
+def allocation_text(record):
+    validate_device_allocations(record)
+    pools = record.get("device_allocations")
+    if not pools:
+        return None
+    return "Allocations / frees: " + ", ".join(f"{markdown_text(name)} {allocation_cell(pools[name])}" for name in allocation_pools([pools]))
 
 
 def is_wait(name):
     return "wait" in name.lower()
+
+
+def metric_rank(entry):
+    name, value = entry
+    return -value, name
 
 
 def _event_value(value, label, index):
@@ -76,6 +129,8 @@ class Trace:
         self.losses = []
         if not isinstance(document, (list, dict)):
             raise ValueError("trace must be an event array or object")
+        if isinstance(document, dict) and document and "traceEvents" not in document:
+            raise ValueError("trace object must contain a traceEvents array")
         events = document if isinstance(document, list) else document.get("traceEvents", [])
         if not isinstance(events, list):
             raise ValueError("traceEvents must be an array")
@@ -150,15 +205,15 @@ class Trace:
         starts = [ts for ts, _ in self.presents]
         if end is None:
             end = starts[-1] if starts else 0.0
-        bounds = starts + ([end] if not starts or end > starts[-1] else [])
+        bounds = [start for start in starts if start < end] + [end]
         return [(index, bounds[index], bounds[index + 1], self.presents[index][1]) for index in range(len(bounds) - 1)]
 
 
 def load_trace(path):
-    opener = gzip.open if str(path).endswith(".gz") else open
+    opener = gzip.open if str(path).lower().endswith(".gz") else open
     with opener(path, "rt", encoding="utf-8-sig") as handle:
         try:
-            document = json.load(handle)
+            document = json.load(handle, object_pairs_hook=unique_json_object)
         except RecursionError as error:
             raise ValueError(f"{path}: trace JSON nesting is too deep: {error}") from error
         return Trace(document)
@@ -181,8 +236,12 @@ def resolve_summary_path(path):
 
 def load_summary_lines(path, numbered=False, label=None):
     display = label if label is not None else path
+    try:
+        text = Path(path).read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as error:
+        raise ValueError(f"{display}: {error}") from error
     records = []
-    for number, line in enumerate(Path(path).read_text(encoding="utf-8-sig").split("\n"), 1):
+    for number, line in enumerate(text.split("\n"), 1):
         if not line.strip():
             continue
         try:
@@ -210,7 +269,7 @@ def load_summary(path, trace_path):
     label = Path(path) if path else hint
     lines = load_summary_lines(candidate, label=label)
     name = Path(trace_path).name
-    alternate = name[:-3] if name.endswith(".gz") else name + ".gz"
+    alternate = name[:-3] if name.lower().endswith(".gz") else name + ".gz"
     for filename in (name, alternate):
         for line in reversed(lines):
             if line.get("trace") == filename:
@@ -220,7 +279,7 @@ def load_summary(path, trace_path):
 
 def load_stacks(path):
     stacks = []
-    for number, line in enumerate(Path(path).read_text(encoding="utf-8-sig").splitlines(), 1):
+    for number, line in enumerate(Path(path).read_text(encoding="utf-8-sig").split("\n"), 1):
         if line.startswith("#") or not line.strip():
             continue
         frames, _, count = line.rpartition(" ")
@@ -267,6 +326,9 @@ def recorded_span(trace, tid, frames, full_at):
     if not kept or tid not in trace.slices:
         return {}
     start, until = frames[0][1], kept[-1][2]
+    span_us = until - start
+    if span_us <= 0:
+        return {}
     gpu = trace.name(tid) == "gpu"
     traced = waited = 0.0
     covered_until = -math.inf
@@ -285,10 +347,40 @@ def recorded_span(trace, tid, frames, full_at):
         if waiting and not nested:
             waited += end - begin
     count = len(kept)
-    return {"frames_before_full": count, "recorded_ms": (until - start) / 1000.0,
+    return {"frames_before_full": count, "recorded_ms": span_us / 1000.0,
             "busy_ms_per_frame": (traced - waited) / 1000.0 / count, "wait_ms_per_frame": waited / 1000.0 / count,
-            "busy_pct": 100.0 * (traced - waited) / (until - start),
+            "busy_pct": 100.0 * (traced - waited) / span_us,
             "top": [{"name": name, "ms_per_frame": us / 1000.0 / count} for name, us in leaders.most_common(2)]}
+
+
+def slowest_frames(trace, frames, worst):
+    ranked = sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]
+    if not ranked:
+        return []
+    chronological = sorted(ranked)
+    slices_by_frame = {index: collections.Counter() for index, _, _, _ in ranked}
+    for tid, slices in trace.slices.items():
+        thread = trace.name(tid)
+        first = 0
+        for ts, dur, name, _, _ in slices:
+            while first < len(chronological) and chronological[first][2] <= ts:
+                first += 1
+            if first == len(chronological):
+                break
+            finish = ts + dur
+            candidate = first
+            while candidate < len(chronological):
+                index, begin, end, _ = chronological[candidate]
+                if begin >= finish:
+                    break
+                overlap = min(finish, end) - max(ts, begin)
+                if overlap > 0:
+                    slices_by_frame[index][(name, thread)] += overlap
+                candidate += 1
+    return [{"present": present, "ms": (end - begin) / 1000.0, "at_ms": begin / 1000.0,
+             "slices": [{"name": name, "thread": thread, "ms": us / 1000.0}
+                        for (name, thread), us in slices_by_frame[index].most_common(4)]}
+            for index, begin, end, present in ranked]
 
 
 def digest(trace, summary=None, stacks=None, worst=5, top=10):
@@ -300,6 +392,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         window_end = interval_number(window["ms"], "window.ms") * 1000.0
         if not math.isfinite(window_end):
             raise ValueError("window.ms is too large to convert to microseconds")
+        validate_device_allocations(summary)
     frames = trace.frames(window_end)
     span_us = frames[-1][2] - frames[0][1] if frames else 0.0
     count = max(len(frames), 1)
@@ -309,17 +402,7 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
         result["event_loss"] = [{"thread": trace.name(tid), "at_ms": ts / 1000.0, "events_lost": lost, **recorded_span(trace, tid, frames, ts)}
                                 for tid, ts, lost in trace.losses]
 
-    slowest = []
-    for index, begin, end, present in sorted(frames, key=lambda frame: frame[1] - frame[2])[:worst]:
-        inside = collections.Counter()
-        for tid, slices in trace.slices.items():
-            for ts, dur, name, _, _ in slices:
-                overlap = min(ts + dur, end) - max(ts, begin)
-                if overlap > 0:
-                    inside[(name, trace.name(tid))] += overlap
-        slowest.append({"present": present, "ms": (end - begin) / 1000.0, "at_ms": begin / 1000.0,
-                        "slices": [{"name": name, "thread": thread, "ms": us / 1000.0} for (name, thread), us in inside.most_common(4)]})
-    result["slowest_frames"] = slowest
+    result["slowest_frames"] = slowest_frames(trace, frames, worst)
 
     durations = [(end - begin) / 1000.0 for _, begin, end, _ in frames]
     result["persistent_spikes"] = [{"present": frames[index][3], "ms": durations[index], "at_ms": frames[index][1] / 1000.0, "persistence_ms": persistence}
@@ -406,8 +489,8 @@ def digest(trace, summary=None, stacks=None, worst=5, top=10):
             del inclusive[frame]
         share = lambda value: 100.0 * value / samples if samples else 0.0
         result["stacks"] = {"samples": samples, "truncated_pct": share(truncated), "common_frames": len(common),
-                            "self": [{"frame": frame, "pct": share(value)} for frame, value in own.most_common(top)],
-                            "total": [{"frame": frame, "pct": share(value)} for frame, value in inclusive.most_common(top)]}
+                            "self": [{"frame": frame, "pct": share(value)} for frame, value in heapq.nsmallest(top, own.items(), key=metric_rank)],
+                            "total": [{"frame": frame, "pct": share(value)} for frame, value in heapq.nsmallest(top, inclusive.items(), key=metric_rank)]}
     return result
 
 
@@ -439,6 +522,9 @@ def markdown(result):
         lines.append(f"**{markdown_text(summary['window']['spec'])}** from present {summary['window']['first_present']}: {summary['presents']} presents, "
                      f"frame p50 {frame['p50']:.1f} / p90 {frame['p90']:.1f} / p99 {frame['p99']:.1f} / max {frame['max']:.1f} ms, "
                      f"GPU busy {summary['gpu_busy_ms_per_present']:.1f} ms per present")
+        churn = allocation_text(summary)
+        if churn:
+            lines.append(churn)
         lines.append(f"{markdown_text(summary['gpu'])}, {markdown_text(summary['driver'])}, {markdown_text(summary['os'])}, {markdown_text(summary['resolution'])}, commit {markdown_text(summary['commit'])}"
                      f"{' (dirty)' if summary.get('dirty') else ''}, dropped: {'yes' if summary['trace_dropped'] else 'no'}")
         lines.append("")
@@ -553,8 +639,20 @@ def validate_interval(record):
     graphics = record.get("graphics_track", {})
     if not isinstance(graphics, dict) or any(not isinstance(name, str) or type(value) is not int or value < 0 for name, value in graphics.items()):
         raise ValueError("graphics_track must map names to non-negative integers")
+    validate_device_allocations(record)
     if "trace_dropped" in record and type(record["trace_dropped"]) is not bool:
         raise ValueError("trace_dropped must be a boolean")
+    for field in INTERVAL_IDENTITY_STRINGS:
+        if field in record and not isinstance(record[field], str):
+            raise ValueError(f"{field} must be a string")
+    for field in OPTIONAL_INTEGERS:
+        if field in record and (type(record[field]) is not int or record[field] < 0):
+            raise ValueError(f"{field} must be a non-negative integer")
+    if record.get("dirty") is not None and type(record["dirty"]) is not bool:
+        raise ValueError("dirty must be a boolean or null")
+    env = record.get("env", {})
+    if not isinstance(env, dict) or any(not isinstance(value, str) for value in env.values()):
+        raise ValueError("env must map names to strings")
 
 
 def sparkline(values):
@@ -568,18 +666,18 @@ def digest_intervals(lines):
     rows = []
     for line in lines:
         workers = line.get("worker_busy_pct", {})
-        busiest = max(workers.items(), key=lambda entry: entry[1]) if workers else None
+        busiest = min(workers.items(), key=metric_rank, default=None)
         phases = line.get("top_phases_ms_per_frame", {})
-        largest = max(phases.items(), key=lambda entry: entry[1]) if phases else None
+        largest = min(phases.items(), key=metric_rank, default=None)
         rows.append({"start_s": line["interval_start_s"], "end_s": line["interval_end_s"], "presents": line["presents"],
                      "frame_ms": line["frame_ms"], "gpu_busy_ms_per_present": line["gpu_busy_ms_per_present"],
                      "busiest_worker": {"thread": busiest[0], "pct": busiest[1]} if busiest else None,
                      "top_phase": {"name": largest[0], "ms_per_frame": largest[1]} if largest else None,
                      "trace_dropped": line.get("trace_dropped", False), "owned_draw_counts": line.get("owned_draw_counts"),
-                     "graphics_track": line.get("graphics_track")})
+                     "graphics_track": line.get("graphics_track"), "device_allocations": line.get("device_allocations"),
+                     "device_allocations_per_present": line.get("device_allocations_per_present")})
     first = lines[0] if lines else {}
-    keys = ("commit", "dirty", "env", "gpu", "driver", "os", "resolution",
-            "cpu", "cpu_threads", "memory_mib", "title_id", "title", "content_version")
+    keys = INTERVAL_IDENTITY_KEYS
     changed = [index for index in range(1, len(lines)) if any(lines[index].get(key) != lines[index - 1].get(key) for key in keys)]
     return {"intervals": rows, "identity": {key: first.get(key) for key in keys}, "identity_changed_at": changed}
 
@@ -589,7 +687,7 @@ def markdown_intervals(result):
     identity = result["identity"]
     if not rows:
         return "no interval lines (interval_start_s) found\n"
-    lines = [f"**{len(rows)} intervals**, {rows[0]['start_s']:.1f} to {rows[-1]['end_s']:.1f} s, {sum(row['presents'] for row in rows)} presents",
+    lines = [f"**{len(rows)} intervals**, {rows[0]['start_s']:.3f} to {rows[-1]['end_s']:.3f} s, {sum(row['presents'] for row in rows)} presents",
              f"{markdown_text(identity['gpu'])}, {markdown_text(identity['driver'])}, {markdown_text(identity['os'])}, {markdown_text(identity['resolution'])}, commit {markdown_text(identity['commit'])}"
              f"{' (dirty)' if identity.get('dirty') else ''}"]
     if result["identity_changed_at"]:
@@ -599,7 +697,7 @@ def markdown_intervals(result):
         frame = row["frame_ms"]
         worker = f"{row['busiest_worker']['pct']:.0f} %" if row["busiest_worker"] else "-"
         phase = f"{row['top_phase']['name']} {row['top_phase']['ms_per_frame']:.1f}" if row["top_phase"] else "-"
-        lines.append(f"| {index} | {row['start_s']:.0f}-{row['end_s']:.0f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
+        lines.append(f"| {index} | {row['start_s']:.3f}-{row['end_s']:.3f}{' (dropped)' if row['trace_dropped'] else ''} | {row['presents']} | {frame['p50']:.1f} | {frame['p90']:.1f} "
                      f"| {frame['p99']:.1f} | {frame['max']:.1f} | {row['gpu_busy_ms_per_present']:.1f} | {worker} | {table_cell(phase)} |")
     count_names = sorted({name for row in rows for name in (row["owned_draw_counts"] or {})})
     if count_names:
@@ -615,12 +713,19 @@ def markdown_intervals(result):
                 lines.append(f"| {index} | " + " | ".join(["-"] * 8) + " |")
                 continue
             closes = {name[len("Graphics.RenderPass.Close."):]: value for name, value in counts.items() if name.startswith("Graphics.RenderPass.Close.")}
-            top_close = max(closes, key=closes.get) if closes else "-"
+            top_close, _ = min(closes.items(), key=metric_rank, default=("-", 0))
             barriers = sum(value for name, value in counts.items() if name.startswith("Graphics.Barrier."))
             merged = sum(value for name, value in counts.items() if name.startswith("Graphics.BarrierMerged."))
             lines.append(f"| {index} | {counts.get('Graphics.RenderPass', 0)} | {counts.get('Graphics.RenderPass.Continued', 0)} "
                          f"| {sum(closes.values())} | {table_cell(top_close)} | {barriers} | {merged} "
                          f"| {counts.get('Graphics.Copy', 0)} | {counts.get('Graphics.Copy.bytes', 0) / (1024 * 1024):.1f} |")
+    pools = allocation_pools([row["device_allocations"] for row in rows])
+    if pools:
+        lines += ["", "Allocations / frees per interval (MiB allocated / freed)", "",
+                  "| # | " + " | ".join(table_cell(name) for name in pools) + " |", "|---|" + "---|" * len(pools)]
+        for index, row in enumerate(rows, 1):
+            allocations = row["device_allocations"]
+            lines.append(f"| {index} | " + " | ".join(allocation_cell(allocations.get(name) if allocations is not None else None) for name in pools) + " |")
     p99 = [row["frame_ms"]["p99"] for row in rows]
     gpu = [row["gpu_busy_ms_per_present"] for row in rows]
     lines += ["", "```", f"p99 ms  {sparkline(p99)}  0-{max(p99):.1f}", f"gpu ms  {sparkline(gpu)}  0-{max(gpu):.1f}", "```"]
@@ -648,6 +753,9 @@ def main(arguments=None):
     parser.add_argument("--top", type=nonnegative_integer, default=10, help="entries per list (default 10)")
     parser.add_argument("--json", action="store_true", help="print the digest as JSON")
     options = parser.parse_args(arguments)
+    interval_input = options.trace.endswith(".jsonl")
+    if options.summary and interval_input:
+        parser.error("--summary requires an event trace, not interval summaries")
     if options.summary:
         try:
             summary_path = resolve_summary_path(options.summary)
@@ -655,11 +763,11 @@ def main(arguments=None):
             parser.error(str(error))
         if not summary_path.is_file():
             parser.error(f"summary file not found: {options.summary}")
-    if options.thread and options.trace.endswith(".jsonl"):
+    if options.thread and interval_input:
         parser.error("--thread requires an event trace, not interval summaries")
-    if options.stacks and options.trace.endswith(".jsonl"):
+    if options.stacks and interval_input:
         parser.error("--stacks requires an event trace, not interval summaries")
-    if options.trace.endswith(".jsonl"):
+    if interval_input:
         try:
             intervals_path = resolve_summary_path(options.trace)
         except ValueError as error:
@@ -667,8 +775,6 @@ def main(arguments=None):
         if not intervals_path.is_file():
             parser.error(f"summary file not found: {options.trace}")
         result = digest_intervals(load_intervals(options.trace))
-        if options.summary:
-            parser.error("--summary requires an event trace, not interval summaries")
         sys.stdout.write(json.dumps(result, indent=1) + "\n" if options.json else markdown_intervals(result))
         return 0
     try:
@@ -681,11 +787,12 @@ def main(arguments=None):
     summary = load_summary(options.summary, options.trace)
     try:
         result = digest(trace, summary, stacks, options.frames, options.top)
+        if options.thread:
+            result["thread_filter"] = sorted(set(options.thread))
+        output = json.dumps(result, indent=1) + "\n" if options.json else markdown(result)
     except KeyError as error:
         parser.exit(2, f"FAIL: the summary line has no {error} field\n")
-    if options.thread:
-        result["thread_filter"] = sorted(set(options.thread))
-    sys.stdout.write(json.dumps(result, indent=1) + "\n" if options.json else markdown(result))
+    sys.stdout.write(output)
     return 0
 
 

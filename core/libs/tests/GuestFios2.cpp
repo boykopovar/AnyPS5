@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <stdexcept>
 #include <string>
 #include <thread>
 #include <vector>
@@ -93,16 +94,30 @@ static SceFiosOpAttr CountingAttr() {
 
 static void CheckInitialization() {
     REQUIRE(!sceFiosIsInitialized(nullptr));
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 0);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(0) == 1);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 1);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(1) == 0);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 0);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(5) == 0);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 0);
     std::uint32_t params[16] = {};
     params[0] = (sizeof(params) << 1) | 0u;
     params[3] = 0xfeedbeef;
     REQUIRE(sceFiosInitialize(reinterpret_cast<const SceFiosParams*>(params)) == SCE_FIOS_OK);
     REQUIRE(sceFiosIsInitialized(nullptr));
     REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 2);
-    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(5) == 2);
-    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(1) == 1);
     REQUIRE(sceFiosArchiveSetDecompressorThreadCount(0) == 1);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 1);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(1) == 1);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 1);
     REQUIRE(sceFiosArchiveSetDecompressorThreadCount(2) == 2);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 2);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(3) == 2);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 2);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(5) == 2);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(10) == 2);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(255) == 2);
     REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 2);
     std::uint32_t copy[16] = {};
     REQUIRE(sceFiosIsInitialized(reinterpret_cast<SceFiosParams*>(copy)));
@@ -113,6 +128,34 @@ static void CheckInitialization() {
     REQUIRE(sceFiosDLLInitialize() != nullptr);
     REQUIRE(sceFiosDLLTerminate() == 0);
     REQUIRE(sceFiosIsInitialized(nullptr));
+}
+
+template <typename Call>
+static bool ThrowsNotImplemented(const char* name, Call call) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        return std::string(error.what()) == std::string(name) + " not implemented";
+    }
+    return false;
+}
+
+static void CheckArchiveExportsThrow(const std::string& directory, const std::string& file) {
+    SceFiosSize mountSize = 0;
+    SceFiosFH archive = 0;
+    const std::int32_t completedBefore = g_completed;
+    const SceFiosOpAttr attr = CountingAttr();
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSize", [&] { sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSizeSync", [&] { sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMount", [&] { sceFiosArchiveMount(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountSync", [&] { sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrder", [&] { sceFiosArchiveMountWithOrder(&attr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrderSync", [&] { sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmount", [&] { sceFiosArchiveUnmount(&attr, INT32_MAX); }));
+    REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmountSync", [&] { sceFiosArchiveUnmountSync(nullptr, INT32_MAX); }));
+    REQUIRE(mountSize == 0 && archive == 0 && g_completed == completedBefore);
+    SceFiosOp ops[4]{};
+    REQUIRE(sceFiosGetAllOps(ops, 4) == 0);
 }
 
 static void CheckQueries(const std::string& directory, const std::string& file) {
@@ -187,6 +230,14 @@ static void CheckQueries(const std::string& directory, const std::string& file) 
     std::memset(overlayResult, 0, sizeof(overlayResult));
     REQUIRE(sceFiosOverlayResolveSync(2, file.c_str(), overlayResult, sizeof(overlayResult)) == SCE_FIOS_ERROR_BAD_RESOLVE_FLAG && file == overlayResult);
     REQUIRE(sceFiosOverlayResolveSync(-1, file.c_str(), overlayResult, sizeof(overlayResult)) == SCE_FIOS_ERROR_BAD_RESOLVE_FLAG);
+    REQUIRE(sceFiosOverlayResolveSync(0, nullptr, nullptr, 0x401) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosOverlayResolveSync(0, nullptr, overlayResult, 0x401) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosOverlayResolveSync(0, file.c_str(), nullptr, 0x401) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosOverlayResolveSync(2, nullptr, overlayResult, sizeof(overlayResult)) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosOverlayResolveSync(-1, file.c_str(), nullptr, sizeof(overlayResult)) == SCE_FIOS_ERROR_BAD_PTR);
+    REQUIRE(sceFiosOverlayResolveSync(0, file.c_str(), overlayResult, 0) == SCE_FIOS_ERROR_PATH_TOO_LONG);
+    REQUIRE(sceFiosOverlayResolveSync(0, file.c_str(), overlayResult, file.size() + 1) == SCE_FIOS_OK && file == overlayResult);
+    REQUIRE(sceFiosOverlayResolveSync(0, "", overlayResult, sizeof(overlayResult)) == SCE_FIOS_OK && std::strlen(overlayResult) == 0);
     OverlayRecordTest overlay{};
     overlay.type = 0;
     overlay.order = 1;
@@ -216,16 +267,7 @@ static void CheckQueries(const std::string& directory, const std::string& file) 
     REQUIRE(sceFiosOverlayGetInfo(overlayId, &overlayInfo) == SCE_FIOS_ERROR_BAD_OVERLAY);
     REQUIRE(sceFiosOverlayRemove(overlayId) == SCE_FIOS_ERROR_BAD_OVERLAY);
     REQUIRE(sceFiosOverlayGetList(overlayIds, 4, &overlayCount) == SCE_FIOS_OK && overlayCount == 0);
-    SceFiosSize mountSize = 0;
-    SceFiosFH archive = 0;
-    REQUIRE(sceFiosArchiveGetMountBufferSize(nullptr, file.c_str(), &mountSize) == 0);
-    REQUIRE(sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize) == SCE_FIOS_ERROR_UNIMPLEMENTED);
-    REQUIRE(sceFiosArchiveMount(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr) == 0);
-    REQUIRE(sceFiosArchiveMountSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr) == SCE_FIOS_ERROR_UNIMPLEMENTED);
-    REQUIRE(sceFiosArchiveMountWithOrder(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0) == 0);
-    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0) == SCE_FIOS_ERROR_UNIMPLEMENTED);
-    REQUIRE(sceFiosArchiveUnmount(nullptr, INT32_MAX) == 0);
-    REQUIRE(sceFiosArchiveUnmountSync(nullptr, INT32_MAX) == SCE_FIOS_ERROR_UNIMPLEMENTED);
+    CheckArchiveExportsThrow(directory, file);
     sceFiosCacheFlushSync();
     sceFiosCacheFlushFileSync(file.c_str());
     sceFiosCacheFlushFileRangeSync(file.c_str(), 0, 10);
@@ -242,6 +284,9 @@ static void CheckQueries(const std::string& directory, const std::string& file) 
     REQUIRE(!sceFiosFileExistsSync(nullptr, directory.c_str()));
     REQUIRE(sceFiosDirectoryExistsSync(nullptr, directory.c_str()));
     REQUIRE(!sceFiosDirectoryExistsSync(nullptr, file.c_str()));
+    REQUIRE(!sceFiosDirectoryExistsSync(nullptr, (directory + "/missing").c_str()));
+    REQUIRE(!sceFiosDirectoryExistsSync(nullptr, nullptr));
+    REQUIRE(!sceFiosDirectoryExistsSync(nullptr, ""));
     REQUIRE(!sceFiosExistsSync(nullptr, nullptr));
     REQUIRE(!sceFiosExistsSync(nullptr, ""));
 
@@ -252,6 +297,7 @@ static void CheckQueries(const std::string& directory, const std::string& file) 
     REQUIRE(sceFiosFileGetSizeSync(nullptr, "") == SCE_FIOS_ERROR_BAD_PATH);
     const std::string tooLong(2000, 'a');
     REQUIRE(sceFiosFileGetSizeSync(nullptr, tooLong.c_str()) == SCE_FIOS_ERROR_PATH_TOO_LONG);
+    REQUIRE(!sceFiosDirectoryExistsSync(nullptr, tooLong.c_str()));
 
     SceFiosStat stat{};
     std::memset(&stat, 0xaa, sizeof(stat));
@@ -349,6 +395,8 @@ static void CheckOperationLifecycle(const std::string& file) {
     REQUIRE(sceFiosOpSyncWait(directoryOp) == 1);
     const SceFiosOp fileAsDirectoryOp = sceFiosDirectoryExists(nullptr, file.c_str(), &exists);
     REQUIRE(!exists && sceFiosOpSyncWait(fileAsDirectoryOp) == 0);
+    const SceFiosOp missingDirOp = sceFiosDirectoryExists(nullptr, "fios2_probe/none", &exists);
+    REQUIRE(!exists && sceFiosOpSyncWait(missingDirOp) == 0);
 
     const SceFiosOp failed = sceFiosFileGetSize(nullptr, "fios2_probe/none");
     REQUIRE(sceFiosOpGetError(failed) == SCE_FIOS_ERROR_BAD_PATH);
@@ -539,6 +587,68 @@ static void CheckMutations(const std::string& directory) {
     REQUIRE(g_completed == 2 && sceFiosOpSyncWait(removed) == SCE_FIOS_OK);
 }
 
+static void CheckPathMutations(const std::string& directory) {
+    const auto holds = [](const std::string& path, const char* expected, std::size_t size) {
+        char bytes[16]{};
+        const auto count = static_cast<SceFiosSize>(size);
+        return sceFiosFileGetSizeSync(nullptr, path.c_str()) == count && sceFiosFileReadSync(nullptr, path.c_str(), bytes, count, 0) == count && std::memcmp(bytes, expected, size) == 0;
+    };
+
+    const std::string longWrite(1025, 'x');
+    REQUIRE(sceFiosFileWriteSync(nullptr, longWrite.c_str(), "data", 4, 0) == SCE_FIOS_ERROR_PATH_TOO_LONG);
+
+    const std::string dirTarget = directory + "/pm_dir_target";
+    REQUIRE(sceFiosDirectoryCreateSync(nullptr, dirTarget.c_str()) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFileWriteSync(nullptr, dirTarget.c_str(), "data", 4, 0) == SCE_FIOS_ERROR_NOT_A_FILE);
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, dirTarget.c_str()));
+    REQUIRE(sceFiosDirectoryDeleteSync(nullptr, dirTarget.c_str()) == SCE_FIOS_OK);
+
+    const std::string sparse = directory + "/pm_sparse.bin";
+    REQUIRE(sceFiosFileWriteSync(nullptr, sparse.c_str(), "tail", 4, 8) == 4);
+    REQUIRE(holds(sparse, "\0\0\0\0\0\0\0\0tail", 12));
+    REQUIRE(sceFiosDeleteSync(nullptr, sparse.c_str()) == SCE_FIOS_OK);
+
+    const std::string zeroFile = directory + "/pm_zero.bin";
+    REQUIRE(!sceFiosExistsSync(nullptr, zeroFile.c_str()));
+    REQUIRE(sceFiosFileWriteSync(nullptr, zeroFile.c_str(), "", 0, 0) == 0);
+    REQUIRE(sceFiosFileGetSizeSync(nullptr, zeroFile.c_str()) == 0);
+    REQUIRE(sceFiosDeleteSync(nullptr, zeroFile.c_str()) == SCE_FIOS_OK);
+
+    const std::string growFile = directory + "/pm_truncate.bin";
+    REQUIRE(sceFiosFileWriteSync(nullptr, growFile.c_str(), "hello", 5, 0) == 5);
+    REQUIRE(sceFiosFileTruncateSync(nullptr, growFile.c_str(), 10) == SCE_FIOS_OK);
+    REQUIRE(holds(growFile, "hello\0\0\0\0\0", 10));
+    REQUIRE(sceFiosDeleteSync(nullptr, growFile.c_str()) == SCE_FIOS_OK);
+
+    const std::string overwriteSrc = directory + "/pm_overwrite_src.bin";
+    const std::string overwriteDst = directory + "/pm_overwrite_dst.bin";
+    REQUIRE(sceFiosFileWriteSync(nullptr, overwriteSrc.c_str(), "new source", 10, 0) == 10);
+    REQUIRE(sceFiosFileWriteSync(nullptr, overwriteDst.c_str(), "old dest", 8, 0) == 8);
+    REQUIRE(sceFiosRenameSync(nullptr, overwriteSrc.c_str(), overwriteDst.c_str()) == SCE_FIOS_OK);
+    REQUIRE(!sceFiosExistsSync(nullptr, overwriteSrc.c_str()));
+    REQUIRE(holds(overwriteDst, "new source", 10));
+    REQUIRE(sceFiosDeleteSync(nullptr, overwriteDst.c_str()) == SCE_FIOS_OK);
+
+    const std::string renameSrc = directory + "/pm_long_rename.bin";
+    const std::string longRename(1025, 'y');
+    REQUIRE(sceFiosFileWriteSync(nullptr, renameSrc.c_str(), "keep", 4, 0) == 4);
+    REQUIRE(sceFiosRenameSync(nullptr, renameSrc.c_str(), longRename.c_str()) == SCE_FIOS_ERROR_PATH_TOO_LONG);
+    REQUIRE(holds(renameSrc, "keep", 4));
+    REQUIRE(sceFiosDeleteSync(nullptr, renameSrc.c_str()) == SCE_FIOS_OK);
+
+    const std::string asyncFile = directory + "/pm_async.bin";
+    const char* data = "async write test";
+    const SceFiosSize length = 16;
+    const SceFiosOp op = sceFiosFileWrite(nullptr, asyncFile.c_str(), data, length, 0);
+    REQUIRE(op > 0);
+    REQUIRE(sceFiosOpWait(op) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetError(op) == SCE_FIOS_OK);
+    REQUIRE(sceFiosOpGetActualCount(op) == length);
+    sceFiosOpDelete(op);
+    REQUIRE(holds(asyncFile, "async write test", 16));
+    REQUIRE(sceFiosDeleteSync(nullptr, asyncFile.c_str()) == SCE_FIOS_OK);
+}
+
 static void CheckDirectoryCreateWithModeAnswers(const std::string& directory) {
     REQUIRE(sceFiosIsInitialized(nullptr));
     const std::string withMode = directory + "/mode777";
@@ -628,6 +738,8 @@ static void CheckFileHandles(const std::string& directory) {
     REQUIRE(sceFiosFHReadSync(nullptr, fh, buffer, 1) == SCE_FIOS_ERROR_BAD_FH);
     REQUIRE(sceFiosFHSeek(fh, 0, 0) == SCE_FIOS_ERROR_BAD_FH && sceFiosFHTell(fh) == SCE_FIOS_ERROR_BAD_FH);
     REQUIRE(sceFiosFHGetSize(fh) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(sceFiosFHSeek(999, 0, 0) == SCE_FIOS_ERROR_BAD_FH);
+    REQUIRE(sceFiosFHGetSize(999) == SCE_FIOS_ERROR_BAD_FH);
     REQUIRE(sceFiosFHStatSync(nullptr, fh, &stat) == SCE_FIOS_ERROR_BAD_FH);
     REQUIRE(sceFiosFHSyncSync(nullptr, fh) == SCE_FIOS_ERROR_BAD_FH);
 
@@ -981,6 +1093,58 @@ static void CheckOverlayResolve(const std::string& directory) {
     }
 }
 
+static void CheckOverlayUpdates(const std::string& directory) {
+    REQUIRE(Resolve(0, "/overlay-cache/file") == "/overlay-cache/file");
+    const auto first = AddOverlay(0, 5, "/overlay-cache", "/first//./");
+    REQUIRE(Resolve(0, "/overlay-cache/file") == "/first/file");
+    const auto second = AddOverlay(0, 5, "/overlay-cache", "/second");
+    REQUIRE(Resolve(0, "/overlay-cache/file") == "/first/file");
+    OverlayRecordTest changed{};
+    changed.order = 6;
+    std::strcpy(changed.destination, "/overlay-cache");
+    std::strcpy(changed.source, "/third");
+    REQUIRE(sceFiosOverlayModify(first, &changed) == SCE_FIOS_OK);
+    REQUIRE(Resolve(0, "/overlay-cache/file") == "/second/file");
+    changed.order = 5;
+    REQUIRE(sceFiosOverlayModify(first, &changed) == SCE_FIOS_OK);
+    REQUIRE(Resolve(0, "/overlay-cache/file") == "/third/file");
+    changed.type = 4;
+    REQUIRE(sceFiosOverlayModify(first, &changed) == SCE_FIOS_ERROR_BAD_FLAGS);
+    REQUIRE(Resolve(0, "/overlay-cache/file") == "/third/file");
+    changed.type = 0;
+    std::strcpy(changed.destination, "/renamed-cache");
+    REQUIRE(sceFiosOverlayModify(first, &changed) == SCE_FIOS_OK);
+    REQUIRE(Resolve(0, "/overlay-cache/file") == "/second/file");
+    REQUIRE(Resolve(0, "/renamed-cache/file") == "/third/file");
+    changed.order = 0x80;
+    REQUIRE(sceFiosOverlayModify(first, &changed) == SCE_FIOS_OK);
+    REQUIRE(Resolve(0, "/renamed-cache/file") == "/renamed-cache/file");
+    changed.order = 0x7f;
+    REQUIRE(sceFiosOverlayModify(first, &changed) == SCE_FIOS_OK);
+    REQUIRE(Resolve(0, "/renamed-cache/file") == "/third/file");
+    REQUIRE(sceFiosOverlayRemove(first) == SCE_FIOS_OK);
+    REQUIRE(Resolve(0, "/renamed-cache/file") == "/renamed-cache/file");
+    REQUIRE(sceFiosOverlayRemove(second) == SCE_FIOS_OK);
+    REQUIRE(Resolve(0, "/overlay-cache/file") == "/overlay-cache/file");
+
+    const std::string base = directory + "/snapshot-base";
+    const std::string source = directory + "/snapshot-source";
+    std::filesystem::create_directories(base);
+    std::filesystem::create_directories(source);
+    std::ofstream(base + "/file") << "base";
+    for (const std::uint8_t type : {1, 2, 3}) {
+        const auto id = AddOverlay(type, 0, base, source);
+        REQUIRE(Resolve(0, base + "/file") == base + "/file");
+        std::ofstream(source + "/file") << "source";
+        const auto originalTime = std::filesystem::last_write_time(base + "/file");
+        std::filesystem::last_write_time(source + "/file", originalTime + std::chrono::hours(1));
+        REQUIRE(Resolve(0, base + "/file") == source + "/file");
+        std::filesystem::remove(source + "/file");
+        REQUIRE(Resolve(0, base + "/file") == base + "/file");
+        REQUIRE(sceFiosOverlayRemove(id) == SCE_FIOS_OK);
+    }
+}
+
 static void CheckDirectories(const std::string& directory) {
     const std::string root = directory + "/listing";
     REQUIRE(sceFiosDirectoryCreateSync(nullptr, root.c_str()) == SCE_FIOS_OK);
@@ -1146,6 +1310,7 @@ int main() {
     CheckCallbacks(file);
     CheckSuspension(file);
     CheckMutations(directory.generic_string());
+    CheckPathMutations(directory.generic_string());
     CheckDirectoryCreateWithModeAnswers(directory.generic_string());
     CheckOpenFlagsAndVectors(directory.generic_string(), file);
     CheckAsyncHandleAnswers(directory.generic_string(), file);
@@ -1154,6 +1319,7 @@ int main() {
     CheckFileHandles(directory.generic_string());
     CheckDirectories(directory.generic_string());
     CheckOverlayResolve(directory.generic_string());
+    CheckOverlayUpdates(directory.generic_string());
     REQUIRE(sceFiosIOFilterGetInfo(0, nullptr, nullptr) == SCE_FIOS_ERROR_BAD_INDEX);
     CheckDates();
     CheckBadPointers(file);
@@ -1164,7 +1330,23 @@ int main() {
     params[0] = sizeof(params) << 1;
     params[6] = 7;
     REQUIRE(sceFiosInitialize(reinterpret_cast<const SceFiosParams*>(params)) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 3);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(0) == 1);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 1);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(1) == 1);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 1);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(2) == 2);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 2);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(3) == 3);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 3);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(4) == 3);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 3);
     REQUIRE(sceFiosArchiveSetDecompressorThreadCount(9) == 3);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 3);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(100) == 3);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 3);
+    REQUIRE(sceFiosArchiveSetDecompressorThreadCount(255) == 3);
+    REQUIRE(sceFiosArchiveGetDecompressorThreadCount() == 3);
     sceFiosTerminate();
     std::filesystem::remove_all(directory);
     std::puts("guest_fios2 ok");
