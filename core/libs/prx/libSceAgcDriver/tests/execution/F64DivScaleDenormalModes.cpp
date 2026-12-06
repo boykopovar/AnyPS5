@@ -217,7 +217,7 @@ int main() {
             skipped += modeSkipped;
         }
         if (skipped != 0u) {
-            std::printf("skipped, %u device-dependent results were not checked\n", skipped);
+            std::printf(flushed ? "skipped, the device flushes f64 denormals without DenormPreserve support, %u results not checked\n" : "skipped, %u device-dependent results were not checked\n", skipped);
             return VulkanTestSkipped;
         }
         std::puts("v_div_scale_f64 denormal mode tests passed");
