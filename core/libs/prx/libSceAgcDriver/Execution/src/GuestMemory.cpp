@@ -64,13 +64,13 @@
 #endif
 #include <pthread.h>
 #include <sys/ioctl.h>
+#include <sys/mman.h>
 #include <sys/uio.h>
 #include <unistd.h>
 #include "prx/libc/include/specifics/linux/HostMapping.hpp"
 #ifdef __APPLE__
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
-#include <sys/mman.h>
 #endif
 #endif
 
@@ -1000,6 +1000,17 @@ MapsScan mappingAbove(std::uintptr_t cursor, HostRun& run) {
 }
 #endif
 
+#if defined(__linux__)
+void readTrapProtection(std::uintptr_t cursor, std::uintptr_t& next, bool& readable, bool& writable) {
+    std::uintptr_t runEnd = next;
+    const int logical = GuestWriteWatch::GuestWriteWatchProtection_nid_postfix(cursor, next, &runEnd);
+    if (runEnd > cursor && runEnd < next) next = runEnd;
+    if (logical < 0) return;
+    readable = (logical & PROT_READ) != 0;
+    writable = readable && (logical & PROT_WRITE) != 0;
+}
+#endif
+
 // Calls `emit` with consecutive runs of uniform accessibility covering [address, address + bytes) in
 // order, stopping early when it returns false. Returns false when the address space cannot be queried.
 template <class Emit>
@@ -1075,9 +1086,12 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
                     cursor = gapEnd;
                     continue;
                 }
-                const bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
-                const bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
-                const auto next = std::min<std::uintptr_t>(end, query.vma_end);
+                bool readable = (query.vma_flags & PROCMAP_QUERY_VMA_READABLE) != 0;
+                bool writable = readable && (query.vma_flags & PROCMAP_QUERY_VMA_WRITABLE) != 0;
+                auto next = std::min<std::uintptr_t>(end, query.vma_end);
+#if defined(__linux__)
+                if (!readable) readTrapProtection(cursor, next, readable, writable);
+#endif
                 recordRun(next, readable, writable);
                 if (!emit(PageRun{cursor, next, readable, writable})) return true;
                 cursor = next;
@@ -1138,9 +1152,14 @@ bool describePages(std::uintptr_t address, std::size_t bytes, Emit&& emit) {
             cursor = gapEnd;
             continue;
         }
-        const auto next = std::min(end, run.last);
-        recordRun(next, run.readable, run.writable);
-        if (!emit(PageRun{cursor, next, run.readable, run.writable})) return true;
+        auto next = std::min(end, run.last);
+        bool readable = run.readable;
+        bool writable = run.writable;
+#if defined(__linux__)
+        if (!readable) readTrapProtection(cursor, next, readable, writable);
+#endif
+        recordRun(next, readable, writable);
+        if (!emit(PageRun{cursor, next, readable, writable})) return true;
         cursor = next;
 #endif
     }
