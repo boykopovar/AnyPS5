@@ -2181,9 +2181,7 @@ std::uint64_t effectiveBudget(const Context& context, HostImports& state) {
     if (context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) {
         const auto now = std::chrono::steady_clock::now();
         if (state.reportedDevice != context.physical || now - state.reportedAt >= std::chrono::seconds(1)) {
-            VkPhysicalDeviceMemoryBudgetPropertiesEXT report{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-            VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &report};
-            context.memoryProperties2(context.physical, &properties);
+            const auto report = context.ReportedBudget();
             state.reportedBudget = HostImportBudgetFor(context.memory, &report, std::numeric_limits<std::uint64_t>::max(), importedTotal(state));
             const auto heap = hostHeapIndex(context.memory);
             state.reportedHeap = heap.value_or(0);
@@ -6880,8 +6878,7 @@ bool deviceLocalHasRoom(const Context& context, std::size_t bytes) {
     if (const auto last = checkedMs.load(std::memory_order_relaxed); last == std::numeric_limits<std::int64_t>::min() || nowMs - last >= 250 || checkedDevice.load(std::memory_order_relaxed) != context.device) {
         checkedDevice.store(context.device, std::memory_order_relaxed);
         VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2, &reported};
-        if (context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) context.memoryProperties2(context.physical, &properties);
+        if (context.memoryProperties2 != nullptr && context.physical != VK_NULL_HANDLE) reported = context.ReportedBudget();
         std::optional<std::uint32_t> deviceHeap;
         for (std::uint32_t index = 0; index < context.memory.memoryTypeCount && !deviceHeap; ++index) {
             if ((context.memory.memoryTypes[index].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0) deviceHeap = context.memory.memoryTypes[index].heapIndex;
@@ -6894,7 +6891,7 @@ bool deviceLocalHasRoom(const Context& context, std::size_t bytes) {
             const auto budget = reported.heapBudget[heap];
             const auto usage = reported.heapUsage[heap];
             room.store(budget == 0 ? std::numeric_limits<std::uint64_t>::max() : usage + budget / 8u < budget ? budget - budget / 8u - usage : 0u, std::memory_order_relaxed);
-            liveShadowLimit.store(shadowBytesLimit(budget != 0 ? budget : context.memory.memoryHeaps[heap].size), std::memory_order_relaxed);
+            liveShadowLimit.store(shadowBytesLimit(budget != 0 ? budget : context.BudgetMemory().memoryHeaps[heap].size), std::memory_order_relaxed);
         }
         checkedMs.store(nowMs, std::memory_order_relaxed);
     }
