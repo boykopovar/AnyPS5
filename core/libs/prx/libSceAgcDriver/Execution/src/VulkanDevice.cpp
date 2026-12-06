@@ -3353,7 +3353,7 @@ void VulkanDevice::SubmitRecorded(bool reapFirst) {
     // after a completing batch already finished can go to the GPU instead of behind a completion.
     // Not for cross-queue submitters: a retired batch's write-back may sync a later batch under the
     // mutex (see the header), which a poller or compute worker must never do for queue 0.
-    if (reapFirst && OpportunisticReap()) state->recorder->Reap();
+    if (reapFirst && OpportunisticReap()) state->recorder->ReapForSubmission();
     state->recorder->Submit();
 }
 
@@ -3367,7 +3367,7 @@ bool VulkanDevice::CanWaitUnlocked() const {
 
 std::uint64_t VulkanDevice::SubmitAndEpoch() {
     if (!state->recorder) return 0;
-    if (OpportunisticReap()) state->recorder->Reap();
+    if (OpportunisticReap()) state->recorder->ReapForSubmission();
     return state->recorder->SubmitAndEpoch();
 }
 
