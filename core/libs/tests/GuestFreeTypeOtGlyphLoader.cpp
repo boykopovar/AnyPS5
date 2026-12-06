@@ -36,6 +36,7 @@ struct Recorder {
     std::int64_t lastCurrent = 0;
     std::int64_t lastNew = 0;
     bool fail = false;
+    int freeErrno = 0;
 };
 
 Recorder* Owner(GuestMemoryRec* memory) {
@@ -54,9 +55,11 @@ void* APS5_VABI RecordAlloc(GuestMemoryRec* memory, std::int64_t size) {
 }
 
 void APS5_VABI RecordFree(GuestMemoryRec* memory, void* block) {
-    ++Owner(memory)->frees;
-    --Owner(memory)->live;
+    auto* recorder = Owner(memory);
+    ++recorder->frees;
+    --recorder->live;
     std::free(block);
+    if (recorder->freeErrno != 0) errno = recorder->freeErrno;
 }
 
 void* APS5_VABI RecordRealloc(GuestMemoryRec* memory, std::int64_t current, std::int64_t size, void* block) {
@@ -466,6 +469,19 @@ void CreationGuestOutput() {
     Require(threwReadOnly, "New rejects an unwritable output pointer");
     Require(errno == ENOENT, "New preserves errno on unwritable output");
     Require(recorder.allocs == 1 && recorder.frees == 1 && recorder.live == 0, "New frees the allocated loader when copying out fails");
+
+    Reset(recorder);
+    recorder.freeErrno = EACCES;
+    errno = ENOENT;
+    bool threwReadOnlyWithFreeErrno = false;
+    try {
+        (void)FT_GlyphLoader_New_nid_postfix(&recorder.memory, static_cast<GuestGlyphLoaderRec**>(readOnlyPage));
+    } catch (const std::exception&) {
+        threwReadOnlyWithFreeErrno = true;
+    }
+    Require(threwReadOnlyWithFreeErrno, "New rejects an unwritable output pointer when free modifies errno");
+    Require(errno == ENOENT, "New preserves errno across cleanup free callback on unwritable output");
+    Require(recorder.allocs == 1 && recorder.frees == 1 && recorder.live == 0, "New frees the allocated loader when free modifies errno");
 
 #ifdef _WIN32
     VirtualFree(readOnlyPage, 0, MEM_RELEASE);

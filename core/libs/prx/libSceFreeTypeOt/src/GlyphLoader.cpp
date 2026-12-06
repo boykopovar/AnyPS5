@@ -88,6 +88,19 @@ void AdjustSubglyphs(GuestGlyphLoaderRec* loader) {
     loader->current.subglyphs = Offset(static_cast<GuestSubGlyphRec*>(loader->base.subglyphs), loader->base.num_subglyphs);
 }
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+struct LoaderGuard {
+    GuestMemoryRec* memory;
+    GuestGlyphLoaderRec* loader;
+    ~LoaderGuard() {
+        if (loader) ft_mem_free_nid_postfix(memory, loader);
+    }
+};
+
 }
 
 extern "C" {
@@ -98,13 +111,14 @@ std::int32_t APS5_VABI FT_GlyphLoader_New_nid_postfix(GuestMemoryRec* memory, Gu
     auto* loader = static_cast<GuestGlyphLoaderRec*>(ft_mem_alloc_nid_postfix(memory, sizeof(GuestGlyphLoaderRec), &error));
     if (!error) {
         loader->memory = memory;
-        const int savedErrno = errno;
-        const bool copied = GuestCopyOut_nid_no_patch(aloader, &loader, sizeof(loader));
-        errno = savedErrno;
-        if (!copied) {
-            ft_mem_free_nid_postfix(memory, loader);
-            GuestFault_nid_no_patch(__func__);
+        bool copied = false;
+        {
+            ErrnoGuard errnoGuard{};
+            LoaderGuard loaderGuard{memory, loader};
+            copied = GuestCopyOut_nid_no_patch(aloader, &loader, sizeof(loader));
+            if (copied) loaderGuard.loader = nullptr;
         }
+        if (!copied) GuestFault_nid_no_patch(__func__);
     }
     return error;
 }
