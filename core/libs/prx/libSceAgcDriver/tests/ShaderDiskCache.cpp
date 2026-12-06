@@ -177,6 +177,7 @@ void requireSameArtifact(const CompiledShaderArtifact& left, const CompiledShade
     require(left.memoryOffsetDword == right.memoryOffsetDword, prefix + "memory offset differs");
     require(left.shaderDataDwords == right.shaderDataDwords && left.imageMetadataDword == right.imageMetadataDword && left.runtimeImageCount == right.runtimeImageCount && left.runtimeImageResources == right.runtimeImageResources, prefix + "compact data layout differs");
     require(left.hostSubgroupSize == right.hostSubgroupSize && left.fullSubgroups == right.fullSubgroups, prefix + "host subgroup size differs");
+    require(left.windowSelects == right.windowSelects, prefix + "window-select form flag differs");
     require(left.vertexInputs == right.vertexInputs, prefix + "vertex inputs differ");
     require(left.vertexInputPatches == right.vertexInputPatches, prefix + "vertex type patches differ");
     require(left.registrationModule == right.registrationModule, prefix + "registration module flags differ");
@@ -284,6 +285,7 @@ RecompileResult sampleResult() {
     result.memoryOffsetDword = 7;
     result.hostSubgroupSize = 32;
     result.fullSubgroups = true;
+    result.windowSelects = true;
     result.workgroupMemoryDwords = 32769u;
     result.vertexInputs = {{1, 4, 2}, {5, 2, 0}};
     result.vertexInputPatches = {{1, 20, {7, 8, 9}}, {5, 40, {10, 11, 12}}};
@@ -1464,6 +1466,13 @@ void verifyAcrossProcesses(const std::filesystem::path& self) {
     require(after.misses == before.misses + 1 && after.writes == before.writes + 1, "the first compile was not looked up and stored");
     require(!compiled.spirv.empty(), "the compile produced no SPIR-V");
     require(RunSelf(self, "--load") == 0, "the loading process failed");
+}
+
+void verifyKeepSpecializedSwitchNeutral(const std::filesystem::path& self) {
+    setEnvironment("APS5_KEEP_SPECIALIZED_MIB", "64");
+    const auto status = RunSelf(self, "--load");
+    clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
+    require(status == 0, "changing APS5_KEEP_SPECIALIZED_MIB invalidated the disk cache");
 }
 
 struct ClockRequest {
@@ -3167,6 +3176,7 @@ int main(int argc, char** argv) {
         verifyDefaultDirectory(ArgumentPath(argv, 0));
         setEnvironment("ANYPS5_NO_SHADER_CACHE", "0");
         setPathEnvironment("ANYPS5_SHADER_CACHE_DIR", directory);
+        clearEnvironment("APS5_KEEP_SPECIALIZED_MIB");
         verifyNanSpeculationKey();
         verifyAtomicReplacement(directory);
         verifyResultRoundTrip();
@@ -3187,6 +3197,7 @@ int main(int argc, char** argv) {
         verifyPersist();
         verifyReleaseMapped();
         verifyAcrossProcesses(ArgumentPath(argv, 0));
+        verifyKeepSpecializedSwitchNeutral(ArgumentPath(argv, 0));
         verifyPrebuiltAcrossProcesses(ArgumentPath(argv, 0), directory);
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();
