@@ -512,6 +512,27 @@ int main() {
             check(!handling.queued && handling.drains >= 1, "an HTILE mask dispatch, which notes an HTILE fill, did not keep the inline path in round " + std::to_string(round) + ": " + Describe(handling));
             check(!AgcDriver::Graphics::HtileFillPendingOver(htileAddress, htileRecords * 16u), "HTILE round " + std::to_string(round) + ": the fill the recorded mask dispatch noted is still pending");
         }
+        {
+            Settle(FillPacket(htileSeeds[0], htile, htileRecords * 32u));
+            auto words = ComputeDispatch(HtileMaskCode.data(), {64u, 1u, 1u}, (12u << 1u) | 0x80u, htileData, {1u, 1u, 1u});
+            WaitUntil([] { return DrawPipeline::QueuedItems() == 0; }, "the pipeline to empty before the earlier queued item of the HTILE ordering check");
+            const auto released = std::make_shared<std::atomic<bool>>(false);
+            const auto sawPending = std::make_shared<std::atomic<int>>(-1);
+            struct Release {
+                std::atomic<bool>& flag;
+                ~Release() { flag.store(true, std::memory_order_release); }
+            } release{*released};
+            const auto drainsBefore = DrainRequests();
+            DrawPipeline::Queue0().Enqueue([released, sawPending, htileAddress] {
+                while (!released->load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                sawPending->store(AgcDriver::Graphics::HtileFillPendingOver(htileAddress, htileRecords * 16u) ? 1 : 0, std::memory_order_release);
+            }, {});
+            Submit(words);
+            WaitUntil([&] { return DrainRequests() != drainsBefore; }, "the HTILE mask dispatch to drain the earlier queued item");
+            released->store(true, std::memory_order_release);
+            AgcDriverWaitIdle_nid_postfix();
+            check(sawPending->load(std::memory_order_acquire) == 0, "an item queued before an HTILE mask dispatch saw that dispatch's fill as pending while it ran (" + std::to_string(sawPending->load(std::memory_order_acquire)) + ")");
+        }
 
         auto* keys = NewBlock();
         constexpr std::uint32_t keyDwords = 1024;
