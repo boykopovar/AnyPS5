@@ -33,7 +33,23 @@ records, not confirmation that each attempted operation succeeded; no matching e
 unmapped.
 
 The address query reads UTF-8 logs and logs with a UTF-16 or UTF-32 byte-order mark. It prints source line numbers
-from the saved log.
+from the saved log. `--length` defaults to one byte. The range starts at `--address` and ends just before
+`address + length`. For example, `--address 0x1000 --length 0x20` queries through `0x101f`, so an event starting
+at `0x1020` is outside the query.
+
+## Frame timing log
+
+Enable `APS5_ENABLE_TIMING_LOG` at build time. The title writes `frame-timing.log` in its working directory.
+From the repository root, pass the path to that log:
+
+```sh
+python3 tools/frame_timing_report.py "/path/to/title working directory/frame-timing.log" --match Driver.Draw --top 10
+```
+
+
+The match is a case-sensitive substring of the stage name and limits the displayed stages. The denominator for
+`ms_per_frame` and `calls_per_frame` is every logged flip in the selected time window. `us_per_call` divides that
+stage's total by its call count. With `--json`, `max_ms` is the largest recorded call duration for the stage.
 
 ## GPU and memory
 
@@ -42,7 +58,7 @@ from the saved log.
 | `APS5_TRACE_BIGBUF` | Each copied or written-back guest-memory range of at least 1 MiB. |
 | `APS5_TRACE_BDA` | Shader memory accesses that make a program use the buffer-device-address path. |
 | `APS5_TRACE_BUFFER_WRITTEN` | Guest buffer elements classified as writable or read-only after descriptor population. |
-| `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. |
+| `APS5_TRACE_CAPSYNC` | Waits for GPU writes needed by CPU accesses, including submission and range details. On Windows the trace summary line counts the same waits in `gpu_write_waits` without this switch. |
 | `APS5_TRACE_CONTEXT_STATE` | PM4 context-state operations and registers written while context state is pushed. |
 | `APS5_TRACE_COPY_HLE` | Pending host-side copies, their ranges, GPU batches and known writers. |
 | `APS5_TRACE_DCC_KEYS` | Display and storage-image DCC key reads, writes, fills and clears. |
@@ -119,6 +135,8 @@ A title's `files` in `tools/titles.json` adds files to its prepared folders befo
 - `tools/trace_intervals_csv.py <summary>` exports the trace interval summaries as CSV. `--require-complete` requires at least one interval, a consistent capture identity, no dropped events, and contiguous interval times and present numbers.
   Without this option, a file with no interval rows produces only the CSV header. Use `--require-complete` in scripts
   that need a usable capture. It requires an explicit `trace_dropped: false` in each interval.
+  CSV rows follow the interval records in file order. `identity_changed` compares each row with the preceding
+  interval. In the default export, `trace_dropped` is `False` when the source did not report that field.
   Use `--spreadsheet-safe` when importing the output into a spreadsheet. It changes formula-like worker and phase
   names by prefixing a tab. Keep the default output for consumers that need the original names.
 - `tools/ab_split_csv.py <log> [--program P] [--class C]` exports the existing in-run A/B comparison of a log as CSV.
