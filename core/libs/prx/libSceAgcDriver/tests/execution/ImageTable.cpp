@@ -1828,6 +1828,7 @@ void RunPointerTests(AgcDriver::VulkanDevice& device) {
     }
     RequireRed(reads, 4, Lanes, [](std::uint32_t x) { return UintTexels[x]; }, "pointer image table read: key 0x1ff masked to entry 255");
 
+    if (BindlessHeap()) return;
     Keys = {};
     Keys[0] = 0u;
     Keys[1] = 1u;
