@@ -141,9 +141,12 @@ static bool ThrowsNotImplemented(const char* name, Call call) {
 }
 
 static void CheckArchiveExportsThrow(const std::string& directory, const std::string& file) {
-    SceFiosSize mountSize = 0;
-    SceFiosFH archive = 0;
+    constexpr SceFiosSize InitialMountSize = 123;
+    constexpr SceFiosFH InitialArchive = 456;
+    SceFiosSize mountSize = InitialMountSize;
+    SceFiosFH archive = InitialArchive;
     const std::int32_t completedBefore = g_completed;
+    const std::int32_t deletedBefore = g_deleted;
     const SceFiosOpAttr attr = CountingAttr();
     REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSize", [&] { sceFiosArchiveGetMountBufferSize(&attr, file.c_str(), &mountSize); }));
     REQUIRE(ThrowsNotImplemented("sceFiosArchiveGetMountBufferSizeSync", [&] { sceFiosArchiveGetMountBufferSizeSync(nullptr, file.c_str(), &mountSize); }));
@@ -153,7 +156,8 @@ static void CheckArchiveExportsThrow(const std::string& directory, const std::st
     REQUIRE(ThrowsNotImplemented("sceFiosArchiveMountWithOrderSync", [&] { sceFiosArchiveMountWithOrderSync(nullptr, &archive, file.c_str(), directory.c_str(), nullptr, 0, nullptr, 0); }));
     REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmount", [&] { sceFiosArchiveUnmount(&attr, INT32_MAX); }));
     REQUIRE(ThrowsNotImplemented("sceFiosArchiveUnmountSync", [&] { sceFiosArchiveUnmountSync(nullptr, INT32_MAX); }));
-    REQUIRE(mountSize == 0 && archive == 0 && g_completed == completedBefore);
+    REQUIRE(mountSize == InitialMountSize && archive == InitialArchive);
+    REQUIRE(g_completed == completedBefore && g_deleted == deletedBefore);
     SceFiosOp ops[4]{};
     REQUIRE(sceFiosGetAllOps(ops, 4) == 0);
 }
