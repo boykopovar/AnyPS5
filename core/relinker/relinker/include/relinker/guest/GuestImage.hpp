@@ -61,9 +61,10 @@ struct GuestImage {
     std::uint64_t Fini = 0;
     bool HasFini = false;
     std::uint64_t Got = 0;
-    bool UsePlatformTlsResolver = true;
+    std::set<std::size_t> PlatformTlsResolverImports;
     bool Symbolic = false;
     bool FunctionSymbolRoots = false;
+    std::uint64_t IgnoredGlobDatAddends = 0;
     std::vector<std::size_t> NamedImports;
 };
 
@@ -86,11 +87,17 @@ struct GuestModuleInput {
     std::vector<GamePatch::PatchedRange> PatchedRanges;
 };
 
-std::vector<std::pair<std::filesystem::path, std::filesystem::path>> RemoveBackupCopies(std::vector<GuestModuleInput>& modules, bool functionSymbolRoots = false);
+struct BackupCopy {
+    std::filesystem::path Copy;
+    std::filesystem::path Kept;
+    std::string Match;
+};
+
+std::vector<BackupCopy> RemoveBackupCopies(std::vector<GuestModuleInput>& modules, bool functionSymbolRoots = false);
 
 class GuestModuleBuilder {
 public:
-    std::vector<GuestArtifact> Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, bool windows, bool macos, bool toIntel, Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, bool lazyBinding, bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, bool functionSymbolRoots = false) const;
+    std::vector<GuestArtifact> Build(const std::filesystem::path& inputPath, const std::filesystem::path& outputPath, Domain::SysVDynamicSection& dynamic, bool windows, bool macos, bool toIntel, Codegen::Amd64OnlyTarget target, ISyscallScanner& syscallScanner, bool lazyBinding, bool omitUnavailableDependencies, const std::string& runPath, const std::set<std::string>& excludedModules, const std::filesystem::path& root, const std::vector<std::filesystem::path>& runtimeDirectories, std::vector<GuestModuleInput> modules, Domain::IProgress& progress, bool functionSymbolRoots = false, const std::set<std::string>& executableModuleNames = {}) const;
 };
 
 }
