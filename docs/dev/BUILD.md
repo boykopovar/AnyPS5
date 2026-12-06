@@ -664,6 +664,10 @@ fingerprint comparisons are null when the case was observed on only one side.
 - `tools/sanitizer_report.py <junit> --json` writes structured sanitizer triage to stdout. If you also pass
   `--summary FILE`, it appends Markdown to that file. Exit status 0 means there were no unexpected failures,
   1 means at least one unexpected failure, and 2 means the input or output could not be processed.
+  With `--known FILE`, repeat `--sanitizer` for each sanitizer used by the build, such as `--sanitizer address --sanitizer undefined`.
+  A known-failure row applies when it names at least one of the selected sanitizers. In JSON, `known_not_run`
+  lists selected known tests absent from the JUnit file. A recorded `notrun` result without a CTest skip reason
+  is an unexpected failure, even for a listed test.
 
 ## Public-header archives
 
