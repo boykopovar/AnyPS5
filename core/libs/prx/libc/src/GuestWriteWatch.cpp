@@ -303,7 +303,8 @@ public:
                         }
                     }
                     const auto after = _publicationRunsGeneration.load(std::memory_order_acquire);
-                    if (before == after) break;
+                    if (before != after) consistent = false;
+                    break;
                 }
                 if (consistent && !opened) return publicationPageWritable(address);
             } else {
@@ -693,8 +694,15 @@ private:
                 return false;
             }
             if (!ours) continue;
-            if (::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) == 0) continue;
-            return false;
+            if (::mprotect(reinterpret_cast<void*>(page), PageBytes, PROT_READ | PROT_WRITE) != 0) return false;
+            try {
+                const auto restored = HostMapping::Find(static_cast<std::uint64_t>(page), "write watch publication restore verify");
+                if (!restored) return false;
+                const int protection = (restored->readable ? PROT_READ : 0) | (restored->writable ? PROT_WRITE : 0) | (restored->executable ? PROT_EXEC : 0);
+                if (protection != run.protection) return false;
+            } catch (...) {
+                return false;
+            }
         }
         return true;
     }
@@ -722,7 +730,7 @@ private:
             for (auto page = run.begin; page < run.end; page += PageBytes) {
                 try {
                     const auto mapping = HostMapping::Find(static_cast<std::uint64_t>(page), "write watch publication verify");
-                    if (mapping && !mapping->writable) return false;
+                    if (mapping && (!mapping->writable || (((run.protection & PROT_EXEC) != 0) && !mapping->executable))) return false;
                 } catch (...) {
                     return false;
                 }
@@ -1138,6 +1146,9 @@ public:
         if (end <= begin) return;
         const std::lock_guard lock(_lock);
         eraseProtections(begin, end);
+        cut(_unlearned, begin, end);
+        _unlearned.emplace(begin, end);
+        ++_protects;
     }
 
     bool BeginUntrapped(std::uintptr_t begin, std::uintptr_t end) {
