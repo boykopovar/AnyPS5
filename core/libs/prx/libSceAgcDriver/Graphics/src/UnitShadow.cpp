@@ -649,7 +649,9 @@ bool anyShadowedLocked(const Shadows& registry, std::uint64_t address, std::size
 
 std::shared_ptr<const LiveRanges> currentLiveRanges() {
     auto& registry = Registry();
-    std::lock_guard lock(registry.mutex);
+    std::unique_lock lock(registry.mutex, std::defer_lock);
+    if (!GuestMemory::RefusingWaits()) lock.lock();
+    else if (!lock.try_lock()) return nullptr;
     const auto serial = liveSerial.load(std::memory_order_relaxed);
     if (auto published = publishedLive.load(std::memory_order_acquire); published != nullptr && published->serial == serial) return published;
     auto built = std::make_shared<LiveRanges>();
@@ -680,6 +682,7 @@ bool LiveUnitsClear(std::uint64_t address, std::size_t bytes) {
         auto published = publishedLive.load(std::memory_order_acquire);
         copy = published != nullptr && published->serial == serial ? std::move(published) : currentLiveRanges();
     }
+    if (copy == nullptr) return false;
     const auto end = bytes > std::numeric_limits<std::uint64_t>::max() - address ? std::numeric_limits<std::uint64_t>::max() : address + bytes;
     const auto it = std::upper_bound(copy->ranges.begin(), copy->ranges.end(), address, [](std::uint64_t value, const std::pair<std::uint64_t, std::uint64_t>& range) { return value < range.second; });
     return it == copy->ranges.end() || it->first >= end;
@@ -701,6 +704,7 @@ bool AnyShadowedOverlaps(std::span<const std::pair<std::uint64_t, std::uint64_t>
         auto published = publishedLive.load(std::memory_order_acquire);
         copy = published != nullptr && published->serial == serial ? std::move(published) : currentLiveRanges();
     }
+    if (copy == nullptr) return true;
     if (copy->ranges.empty()) return false;
     for (const auto& [begin, end] : ranges) {
         if (end <= begin) continue;
