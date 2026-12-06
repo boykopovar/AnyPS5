@@ -1256,6 +1256,7 @@ struct SuspendMark {
     bool referenced = false;
     bool started = false;
     bool request = false;
+    std::uint32_t epoch = 0;
 };
 
 static bool HostAdoptedThread(const PthreadPrivate* thread) {
@@ -1275,6 +1276,7 @@ static void NoteGuestThreadStarted(PthreadPrivate* thread, SuspendMark& mark) {
 }
 
 static bool MarkGuestThreadSuspended(PthreadPrivate* thread, SuspendMark& mark) {
+    mark.epoch = thread->parkEpoch.load(std::memory_order_acquire);
     thread->suspended.store(true, std::memory_order_seq_cst);
     if (thread->parked.load(std::memory_order_seq_cst) != 0) return false;
     if (thread->started.load(std::memory_order_seq_cst)) NoteGuestThreadStarted(thread, mark);
@@ -1291,7 +1293,7 @@ static bool WaitGuestThreadParked(PthreadPrivate* thread, SuspendMark mark) {
                 if (!RequestGuestThreadPark(thread)) return false;
             } catch (...) {
                 const auto live = LockLiveGuestThread(thread);
-                if (live.owns_lock()) ReleaseParkedThread(thread);
+                if (live.owns_lock() && thread->parkEpoch.load(std::memory_order_acquire) == mark.epoch) ReleaseParkedThread(thread);
                 throw;
             }
         }
