@@ -541,6 +541,7 @@
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/HostEntropy.hpp"
 
 namespace {
@@ -1221,20 +1222,27 @@ LibreSsl3Bignum* DuplicateRsaBignum_nid_no_patch(const LibreSsl3Bignum* number) 
 
 void FreeRsa_nid_no_patch(LibreSsl3Rsa* rsa) {
     if (!rsa) return;
+    struct ErrnoRestore {
+        int saved = errno;
+        ~ErrnoRestore() { errno = saved; }
+    } const restoreErrno;
     LibreSsl3Rsa copy{};
-    const bool readable = GuestCopyIn_nid_no_patch(&copy, rsa, sizeof(copy));
-    const bool writable = readable && GuestWritable_nid_no_patch(rsa, sizeof(*rsa));
-    if (!readable) throw std::invalid_argument(std::string(__func__) + ": unreadable rsa");
-    if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable rsa");
-    const int remaining = std::atomic_ref<std::int32_t>(rsa->references).fetch_add(-1) - 1;
-    if (remaining > 0) return;
-    if (copy.pss || copy.blinding || copy.mtBlinding || copy.extraData)
-        NotImplemented_nid_no_patch("RSA_free of a key holding PSS parameters, blinding state or extra data");
-    if (copy.methodModN || copy.methodModP || copy.methodModQ || copy.method)
-        NotImplemented_nid_no_patch("RSA_free of a key with method data");
-    for (void* component : {copy.n, copy.e, copy.d, copy.p, copy.q, copy.dmp1, copy.dmq1, copy.iqmp})
-        BN_clear_free_nid_postfix(static_cast<LibreSsl3Bignum*>(component));
-    Wipe(rsa, sizeof(*rsa));
+    if (!GuestCopyIn_nid_no_patch(&copy, rsa, sizeof(copy)))
+        throw std::invalid_argument(std::string(__func__) + ": unreadable rsa");
+    {
+        const GuestArena::HostWrite writeGuard(rsa, sizeof(*rsa));
+        if (!writeGuard.Open() || !GuestWritable_nid_no_patch(rsa, sizeof(*rsa)))
+            throw std::invalid_argument(std::string(__func__) + ": unwritable rsa");
+        const int remaining = std::atomic_ref<std::int32_t>(rsa->references).fetch_add(-1) - 1;
+        if (remaining > 0) return;
+        if (copy.pss || copy.blinding || copy.mtBlinding || copy.extraData)
+            NotImplemented_nid_no_patch("RSA_free of a key holding PSS parameters, blinding state or extra data");
+        if (copy.methodModN || copy.methodModP || copy.methodModQ || copy.method)
+            NotImplemented_nid_no_patch("RSA_free of a key with method data");
+        for (void* component : {copy.n, copy.e, copy.d, copy.p, copy.q, copy.dmp1, copy.dmq1, copy.iqmp})
+            BN_clear_free_nid_postfix(static_cast<LibreSsl3Bignum*>(component));
+        Wipe(rsa, sizeof(*rsa));
+    }
     free_nid_postfix(rsa);
 }
 
@@ -1867,13 +1875,20 @@ extern "C" {
 void APS5_VABI RSA_free_nid_disambig1_nid_postfix(LibreSsl3Rsa* rsa) {
     if (!rsa) return;
     LibreSsl3Rsa copy{};
-    const bool readable = GuestCopyIn_nid_no_patch(&copy, rsa, sizeof(copy));
-    const bool writable = readable && GuestWritable_nid_no_patch(rsa, sizeof(*rsa));
-    if (!readable) throw std::invalid_argument(std::string(__func__) + ": unreadable rsa");
-    if (!writable) throw std::invalid_argument(std::string(__func__) + ": unwritable rsa");
-    if (copy.method) {
-        LibreSslRsaFree_nid_no_patch(reinterpret_cast<LibreSslRsa*>(rsa));
-        return;
+    {
+        struct ErrnoRestore {
+            int saved = errno;
+            ~ErrnoRestore() { errno = saved; }
+        } const restoreErrno;
+        if (!GuestCopyIn_nid_no_patch(&copy, rsa, sizeof(copy)))
+            throw std::invalid_argument(std::string(__func__) + ": unreadable rsa");
+        if (copy.method) {
+            const GuestArena::HostWrite writeGuard(rsa, sizeof(*rsa));
+            if (!writeGuard.Open() || !GuestWritable_nid_no_patch(rsa, sizeof(*rsa)))
+                throw std::invalid_argument(std::string(__func__) + ": unwritable rsa");
+            LibreSslRsaFree_nid_no_patch(reinterpret_cast<LibreSslRsa*>(rsa));
+            return;
+        }
     }
     LibreSsl3::FreeRsa_nid_no_patch(rsa);
 }
