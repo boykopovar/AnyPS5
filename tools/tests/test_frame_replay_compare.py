@@ -401,11 +401,13 @@ class RunnerTests(ReplayFixture):
         report = self.run_comparison(self.root / "devices")
         self.assertEqual(len(report["runs"]), 4)
         self.assertTrue(any("context differs" in issue for issue in report["issues"]))
+        self.assertEqual(runner._offline_report(self.root / "devices")["issues"], report["issues"])
         self.device_mismatch = False
         self.workload_mismatch = True
         report = self.run_comparison(self.root / "workloads")
         self.assertEqual(len(report["runs"]), 4)
         self.assertTrue(any("counts differ" in issue for issue in report["issues"]))
+        self.assertEqual(runner._offline_report(self.root / "workloads")["issues"], report["issues"])
 
     def test_incomplete_capture_metadata_and_low_disk_stop_before_native_launch(self):
         path = self.root / "capture" / "capture.json"
@@ -425,6 +427,10 @@ class RunnerTests(ReplayFixture):
                 self.assertEqual(self.commands, [])
                 self.assertEqual(json.loads((output / "capture" / "capture.json").read_text()), metadata)
                 self.assertTrue((output / "report.json").is_file())
+        path.write_text(json.dumps({**original, "warnings": ["unverified host memory"] * 2}), encoding="utf-8")
+        report = self.run_comparison(self.root / "repeated-warning")
+        self.assertEqual(report["issues"].count("capture warning: unverified host memory"), 1)
+        self.assertEqual(runner._offline_report(self.root / "repeated-warning")["issues"], report["issues"])
         path.write_text(json.dumps(original), encoding="utf-8")
         with mock.patch.object(runner.shutil, "disk_usage", return_value=mock.Mock(free=1)):
             report = self.run_comparison(self.root / "disk")
