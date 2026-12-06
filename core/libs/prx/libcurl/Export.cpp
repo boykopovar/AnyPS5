@@ -1052,6 +1052,7 @@ int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_p
     std::shared_ptr<EasyContext> copy;
     try {
         copy = std::make_shared<EasyContext>(*source);
+        ForgetEasyMime(easy);
         {
             std::lock_guard lock(contextMutex);
             easies.insert_or_assign(easy, copy);
@@ -1418,6 +1419,7 @@ CURL* APS5_VABI curl_easy_duphandle_nid_postfix(CURL* handle) {
     if (!source) throw std::invalid_argument("curl_easy_duphandle: unknown easy handle");
     auto* easy = ::curl_easy_duphandle(handle);
     if (!easy) return nullptr;
+    ForgetEasyMime(easy);
     std::shared_ptr<EasyContext> context;
     try {
         context = std::make_shared<EasyContext>(*source);
@@ -1479,6 +1481,7 @@ CURL* APS5_VABI curl_easy_init_nid_postfix() {
     }
     auto* easy = ::curl_easy_init();
     if (!easy) return nullptr;
+    ForgetEasyMime(easy);
     std::shared_ptr<EasyContext> context;
     try {
         context = std::make_shared<EasyContext>();
