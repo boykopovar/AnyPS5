@@ -945,7 +945,7 @@ static int PathError(const char* path, std::string& copy) {
 
 #ifdef _WIN32
 bool DescriptorIsOpen_nid_no_patch(int descriptor) {
-    return descriptor >= 0 && WithoutParameterHandler([descriptor] {
+    return descriptor >= 0 && !GuestSockets::Releasing(descriptor) && WithoutParameterHandler([descriptor] {
         const auto handle = ::_get_osfhandle(descriptor);
         if (handle == -1) return -1;
         DWORD flags = 0;
@@ -954,7 +954,7 @@ bool DescriptorIsOpen_nid_no_patch(int descriptor) {
 }
 #else
 bool DescriptorIsOpen_nid_no_patch(int descriptor) {
-    return descriptor >= 0 && ::fcntl(descriptor, F_GETFD) >= 0;
+    return descriptor >= 0 && !GuestSockets::Releasing(descriptor) && ::fcntl(descriptor, F_GETFD) >= 0;
 }
 #endif
 
@@ -1735,7 +1735,7 @@ int APS5_VABI sceKernelFstat(int d, FileStat* sb) {
 static int KernelFsync(int fd) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return SceErrorFromErrno(GUEST_EISDIR);
     if (GuestSockets::IsOpen(fd) || IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return SceErrorFromErrno(GUEST_EINVAL);
-    File::RefuseArchivedFile(fd, "fsync");
+    if (File::IsArchivedFile(fd) || AppArchiveMaterializedDescriptor_nid_no_patch(fd, nullptr)) return 0;
 #ifdef _WIN32
     if (NativeSync(fd) != 0) return SceErrorFromErrno(errno);
 #else
@@ -1751,7 +1751,7 @@ int APS5_VABI sceKernelFsync(int fd) {
 static int KernelFdatasync(int fd) {
     if (File::IsVirtualDirectoryDescriptor(fd)) return SceErrorFromErrno(GUEST_EISDIR);
     if (GuestSockets::IsOpen(fd) || IsKqueueDescriptor_nid_no_patch(fd) || IsKsemDescriptor(fd) || File::IsSharedMemoryDescriptor_nid_no_patch(fd)) return SceErrorFromErrno(GUEST_EINVAL);
-    File::RefuseArchivedFile(fd, "fdatasync");
+    if (File::IsArchivedFile(fd) || AppArchiveMaterializedDescriptor_nid_no_patch(fd, nullptr)) return 0;
 #ifdef _WIN32
     if (NativeSync(fd) != 0) return SceErrorFromErrno(errno);
 #elif defined(__APPLE__)
@@ -1768,7 +1768,12 @@ int APS5_VABI sceKernelFdatasync(int fd) {
 
 int APS5_VABI sceKernelWriteThrottlingStatus(std::uint64_t* status) {
     if (status == nullptr) return SceErrorFromErrno(GUEST_EINVAL);
-    if (!GuestWritable_nid_no_patch(status, 4 * sizeof(*status))) return SceErrorFromErrno(GUEST_EFAULT);
+    struct ErrnoRestorer {
+        int saved = errno;
+        ~ErrnoRestorer() { errno = saved; }
+    } errnoRestorer;
+    const GuestArena::HostWrite writeGuard(status, 4 * sizeof(*status));
+    if (!writeGuard.Open() || !GuestWritable_nid_no_patch(status, 4 * sizeof(*status))) return SceErrorFromErrno(GUEST_EFAULT);
     return SCE_KERNEL_ERROR_ESRCH;
 }
 

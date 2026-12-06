@@ -955,13 +955,8 @@ bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
         return true;
     }
 #ifdef __APPLE__
-    thread_basic_info_data_t info{};
-    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    if (thread_info(thread->hostMachThread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS)
+    if (!HostMachThreadCpuNanos_nid_no_patch(thread->hostMachThread, nanos))
         return false;
-    const auto microseconds = (static_cast<std::uint64_t>(info.user_time.seconds) + static_cast<std::uint64_t>(info.system_time.seconds)) * 1000000ULL +
-        static_cast<std::uint64_t>(info.user_time.microseconds) + static_cast<std::uint64_t>(info.system_time.microseconds);
-    *nanos = microseconds * 1000ULL;
 #else
     struct timespec time{};
     if (clock_gettime(thread->hostCpuClock, &time) != 0)
