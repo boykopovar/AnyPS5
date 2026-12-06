@@ -1093,15 +1093,29 @@ void TestMalformedCommandSizes() {
     const Apr::CommandHeader overflowing{Apr::Opcode::PopMarker, std::numeric_limits<std::uint32_t>::max()};
     std::memcpy(memory.data(), &first, sizeof(first));
     std::memcpy(memory.data() + sizeof(first), &overflowing, sizeof(overflowing));
-    Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, sizeof(memory), 2, sizeof(memory), memory.data()};
-    bool rejected = false;
-    try {
-        sceKernelAprSubmitCommandBuffer(&buffer, 0);
+    const auto rejection = [](std::uint8_t* base, std::uint32_t bytes, std::uint32_t commands) {
+        Apr::CommandBufferObject buffer{Apr::BufferType::Generic, 0, bytes, commands, bytes, base};
+        try {
+            sceKernelAprSubmitCommandBuffer(&buffer, 0);
+        } catch (const std::runtime_error& error) {
+            return std::string(error.what());
+        }
+        return std::string();
+    };
+    const auto at = [](const void* base, const char* format) {
+        char text[192];
+        std::snprintf(text, sizeof(text), format, static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(base)));
+        return std::string(text);
+    };
+    Require(rejection(memory.data(), sizeof(memory), 2) == at(memory.data(), "APR: malformed command at offset 0x8 of the 0x10-byte command buffer at 0x%llx: 0x0000000b 0xffffffff"));
 
-    } catch (const std::runtime_error& error) {
-        rejected = std::string(error.what()).starts_with("APR: malformed command");
-    }
-    Require(rejected);
+    std::array<std::uint32_t, 2> partial{Apr::NopHeader(0), Apr::NopHeader(0)};
+    auto* const partialBase = reinterpret_cast<std::uint8_t*>(partial.data());
+    Require(rejection(partialBase, 7u, 2) == at(partialBase, "APR: truncated command buffer at offset 0x4 of the 0x7-byte command buffer at 0x%llx: 0x0f 0x00 0x52"));
+
+    std::array<std::uint32_t, 6> unknown{Apr::NopHeader(0), 0x2fu, 0x14u, 0x11223344u, 0x55667788u, 0x99aabbccu};
+    auto* const unknownBase = reinterpret_cast<std::uint8_t*>(unknown.data());
+    Require(rejection(unknownBase, sizeof(unknown), 2) == at(unknownBase, "APR: unknown opcode 47 at offset 0x4 of the 0x18-byte command buffer at 0x%llx: 0x0000002f 0x00000014 0x11223344 0x55667788"));
 }
 
 void TestResolveSymbolicLink() {
