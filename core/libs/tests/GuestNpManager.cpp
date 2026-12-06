@@ -414,6 +414,38 @@ void CheckWaitAsync() {
     int result = resultSentinel;
     Require(sceNpWaitAsync(liveId, &result) == RequestNotFound, "wait after delete");
     Require(result == resultSentinel, "wait must not touch the result after delete");
+
+    const int syncId = sceNpCreateRequest();
+    Require(syncId > 0, "sceNpCreateRequest must return a positive request id");
+    Require(sceNpPollAsync(syncId, nullptr) == InvalidArgument, "poll must reject a null result on a sync request");
+    Require(sceNpWaitAsync(syncId, nullptr) == InvalidArgument, "wait must reject a null result on a sync request");
+    result = resultSentinel;
+    Require(sceNpPollAsync(syncId, &result) == InvalidId, "poll must reject a sync request with InvalidId");
+    Require(result == resultSentinel, "poll must not touch the result for a sync request");
+    Require(sceNpWaitAsync(syncId, &result) == InvalidId, "wait must reject a sync request with InvalidId");
+    Require(result == resultSentinel, "wait must not touch the result for a sync request");
+    Require(sceNpAbortRequest(syncId) == 0, "abort on a live sync request");
+    Require(sceNpPollAsync(syncId, &result) == InvalidId && result == resultSentinel,
+        "poll after abort on a sync request must still return InvalidId without writing result");
+    Require(sceNpWaitAsync(syncId, &result) == InvalidId && result == resultSentinel,
+        "wait after abort on a sync request must still return InvalidId without writing result");
+    Require(sceNpDeleteRequest(syncId) == 0, "delete sync request");
+    Require(sceNpPollAsync(syncId, &result) == RequestNotFound && result == resultSentinel, "poll after sync delete");
+    Require(sceNpWaitAsync(syncId, &result) == RequestNotFound && result == resultSentinel, "wait after sync delete");
+
+    const int reusedAsAsync = sceNpCreateAsyncRequest(&param);
+    Require(reusedAsAsync == syncId, "reused request id must match deleted sync id");
+    Require(sceNpPollAsync(reusedAsAsync, &result) == 0 && result == SignedOut, "poll on reused id as async");
+    result = resultSentinel;
+    Require(sceNpWaitAsync(reusedAsAsync, &result) == 0 && result == SignedOut, "wait on reused id as async");
+    Require(sceNpDeleteRequest(reusedAsAsync) == 0, "delete reused async request");
+
+    const int reusedAsSync = sceNpCreateRequest();
+    Require(reusedAsSync == syncId, "reused request id must match deleted async id");
+    result = resultSentinel;
+    Require(sceNpPollAsync(reusedAsSync, &result) == InvalidId && result == resultSentinel, "poll on reused id as sync");
+    Require(sceNpWaitAsync(reusedAsSync, &result) == InvalidId && result == resultSentinel, "wait on reused id as sync");
+    Require(sceNpDeleteRequest(reusedAsSync) == 0, "delete reused sync request");
 }
 
 void CheckIdMapperRequests() {
