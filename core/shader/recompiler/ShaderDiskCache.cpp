@@ -870,6 +870,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(image.written);
         out.Value(image.atomic);
         out.Value(image.atomic64);
+        out.Value(image.narrowAtomicCompatible);
         out.Value(image.depthCompare);
         out.Value(image.cube);
         out.Value(image.r128);
@@ -990,6 +991,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(image.written);
         in.Value(image.atomic);
         in.Value(image.atomic64);
+        in.Value(image.narrowAtomicCompatible);
         in.Value(image.depthCompare);
         in.Value(image.cube);
         in.Value(image.r128);

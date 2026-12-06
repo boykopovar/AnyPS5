@@ -125,6 +125,10 @@ target counts as up to date, so a stale patched module is not rebuilt.
 
 `tools/public_headers_manifest.py [--root <dir>]` inventories the inputs of the public header package, with a content hash for each file, without creating an archive. `--root` defaults to the repository that contains the script.
 
+Each manifest entry uses its path in the archive, such as `include/anyps5/...` or `LICENSE`. The `headers` count
+excludes the license. Compare `entries` by `path`, using `size` in bytes and `sha256` to find changed inputs before
+building an archive.
+
 ## Windows setup and troubleshooting
 
 The full build also requires Python 3 for glslang and Git for Windows with Bash for libusb's version-header generation. A minimal Git installation without Bash is insufficient for the full build.
@@ -249,6 +253,8 @@ python3 tools/check_compile.py --build build-relinker core/relinker/cli/src/CliA
 With a built Ninja tree, add `--headers` to check the compile commands of translation units that include a header. For example, `python3 tools/check_compile.py --build build-relinker --headers core/relinker/cli/include/Cli.hpp`. The tool uses recorded Ninja dependencies and reports stale or missing entries. Rebuild the affected targets if coverage is incomplete or include relationships changed since the last build. Rebuild after include changes even if the tool reports no coverage warning.
 
 Real compile errors still fail. Syntax checks do not replace a full build and test run.
+
+Without file arguments the tool checks the `.c`, `.cpp`, `.cc` and `.cxx` files changed since the branch left `--base` (by default `upstream/main`, then `origin/main`, then `main`), including uncommitted changes to tracked files and non-ignored untracked files, and succeeds when there are none; with `--headers` it also takes the changed headers and checks the translation units that include them. A selected source file without a compile command in the build is reported as `no compile command` and skipped; if no selected file can be checked, the run fails. `--jobs N` checks up to N translation units at once; diagnostics stay in input order.
 
 For a header change, add `--headers` and use a Ninja build that has already compiled its consumers.
 The tool uses recorded dependencies to select translation units. Rebuild first if the dependency records are stale.
@@ -457,6 +463,8 @@ Inside the window the queue workers, the presenter and the draw committer and fi
 
 The summary line has `commit` and `dirty` of the build, `env` (every `APS5_*` variable; a value containing `/` or `\` is written as `<path>`), `gpu`, `driver`, `os`, `cpu` (the CPU brand string), `cpu_threads` and `memory_mib` (physical memory) of the host (all three absent on a host that is not x86 or reports no brand string), `title_id`, `title` and `content_version` from `app0/sce_sys/param.json` (only when the title has one; `content_version` is empty when the file has no `contentVersion`, or one that is not a string of at most 15 characters), `resolution` (the video output's), `window`, `presents`, `frame_ms` (p50, p90, p99 and max of the intervals between presents), `gpu_busy_ms_per_present` (the batch timestamps behind `[present]`), `worker_busy_pct` (share of the window each queue worker spends in `Driver.Packet`, `Driver.Suspend`, `Driver.EndSubmission`, `Driver.Rewind`, `Driver.Completion` and `Driver.FinisherDrain`), `phase_totals_ms` (total milliseconds for every recorded scope and stage, summed across threads, without `Driver.WorkerWait`), `top_phases_ms_per_frame` (the eight largest scopes and stages, without `Driver.WorkerWait`), `phase_totals` (only with `APS5_TRACE_ALL_PHASES=1`: every recorded scope and stage, each with `count`, `sum_ms` and `ms_per_present`, including the stages that the eight-entry top list folds away), `graphics_track` (counts summed across threads: `Graphics.RenderPass` for begun passes, `Graphics.RenderPass.Continued` for draws that continued one, `Graphics.RenderPass.Close.<reason>` for each closed pass, `Graphics.Barrier.<class>` and `Graphics.BarrierMerged.<class>` for recorded and elided barriers, and `Graphics.Copy` with `Graphics.Copy.bytes`; the timed `Graphics.Draw`, `Graphics.DrawWithRecipe`, `Graphics.Submit` and `Graphics.Wait` scopes stay in `phase_totals_ms` and `top_phases_ms_per_frame`), `device_allocations` (Windows only: memory the driver allocated and freed during the line's span, by owner, each with `allocations`, `allocated_bytes`, `frees` and `freed_bytes`: `buffer_pool` for the device memory of a buffer that the buffer pool could not serve from a retained allocation (a whole slab block for a small buffer) and its release when the pool evicts, trims or refuses to keep it, `reference_storage` for the host copies of written heap mirrors that the reference store could not serve and the ones it drops after two idle seconds, evicts or refuses to keep, `staging_shadow` for a device-local staging shadow made and released, whether or not the pool served its buffer, and `host_import` for a guest range imported as device memory and released), `device_allocations_per_present` (the same divided by `presents`; neither field is written on Linux or macOS, where the driver counts nothing), `trace_dropped`, `trace_dropped_threads` and `trace`. `trace_dropped` is `true` when any thread lost a slice, any thread's totals table (512 scope and stage entries) was full, or the `gpu` track was full. `trace_dropped_threads` is present only then and has one entry per such thread name (threads that share a name, such as the shader prepare threads, share one entry: `events_lost` is summed, `events_full_after_s` is the earliest, `totals_full` is true if any is): `events_full_after_s` (seconds from the first present of the window to the start of the first lost slice; absent for `gpu` and, in every summary line (windowed `APS5_TRACE_FRAMES`/`APS5_TRACE_SECONDS` and `APS5_TRACE_SUMMARY_EVERY`), whenever the first lost slice starts outside the line's span of presents, including a slice whose scope began before the window opened or one lost after the window's last present), `events_lost` (slices not recorded; absent when 0; in `APS5_TRACE_SUMMARY_EVERY` lines it counts the thread buffer's losses since it started, not only those of the line's span) and `totals_full` (`true` when the thread's totals table overflowed, which makes the summary numbers incomplete; a thread with `events_lost` only has complete totals). The raw phase totals are not divided by presents, including when no presents were recorded. Nested scopes and parallel threads can overlap; these are inclusive recorded durations, not exclusive CPU time or timings for uninstrumented background work. A buffer taken from the pool's retained allocations counts no allocation, and a staging shadow's buffer is counted in both `staging_shadow` and, when the pool allocated it, `buffer_pool`. Line boundaries are approximate for these counts: the totals are read without stopping other threads, so an allocation or free made while a line closes can land in that line or the next, and its count and its bytes can land in different lines. While no trace switch is set the allocation counts cost one call that reads the recording flag per allocation and free. A trace holds timings, scope names, counts and thread names; no guest memory, paths or strings of the title.
 
+The summary does not record how the build was configured, so compare traces from builds configured the same way, including `BUILD_TESTING`. With `BUILD_TESTING=ON` and MinGW, `agc_driver_graphics_tests.cmake` links `tests/AllocationCounter.cpp` into `libSceAgcDriver` and wraps `operator new(std::size_t)` (`--wrap=_Znwy`). The wrapper reads a host C++ `thread_local` flag on each call routed through it. In the tested MinGW builds, the compiler implements the flag access through `__emutls_get_address`. Builds with the default `BUILD_TESTING=OFF` do not have the wrapper.
+
 The summary's scope durations are wall time aggregated across threads. Nested scopes include their children, and scopes on different threads can overlap; adding them does not give a frame's exclusive CPU or GPU cost. Only the eight largest aggregates are listed: a missing scope or stage does not establish that it did not run or cost nothing, even when `trace_dropped` is false. `worker_busy_pct` measures occupancy in the listed scopes, including waits inside them, rather than CPU utilization. Use the full trace and separately measured thread CPU time to distinguish these cases.
 
 The shader preparation threads are traced as well, `shader prepare`, with a buffer for 32,768 events each. A wait for the GPU mutex on a traced thread is a `GpuMutex.wait.<site>` slice (`dispatch`, `draw`, `present`, `flush` and so on, as on the `[lock]` line).
@@ -618,7 +626,9 @@ The tool reserves host memory before launching, cancels remaining work when avai
   lists log outputs absent from the database. The sum counts each matched output once and measures cumulative
   compile work. Compiles can overlap and a log can span multiple invocations. Relative log paths use the common
   directory of the compile commands. Use `--ninja-build-dir <original-build-directory>` when that differs from the
-  original Ninja working directory.
+  original Ninja working directory. For copied artifacts, pass the original path recorded on the build host,
+  even if it does not exist locally. Supplying the local download directory can prevent matching relative log paths
+  to compilation outputs.
 
 ## Test selection tools
 
@@ -646,6 +656,11 @@ The reader checks the original report sizes and SHA-256 hashes before parsing av
 
 The report lists observed per-case outcomes, added and missing names, diagnostic and output changes, provenance differences and unavailable context. Original report hashes identify the file bytes; parsed-case fingerprints describe the retained XML content. Equal names or diagnostic fingerprints do not prove equal test semantics or the same failure cause. Different selections leave unobserved cases, not passing tests. The producer does not pin per-test commands, effective environments, fixture plans or runtime binaries, and repeated CTest runs can retain only their final JUnit result. These limits remain visible; the reader does not exonerate failures or change existing gates.
 
+In JSON, inspect `cases[NAME]` to separate outcome, diagnostic and content changes. `case_equal` compares the
+retained testcase element, including attributes such as duration. `diagnostics_equal` compares the recorded status,
+outcome details and captured output. `output_equal` compares only the captured stdout and stderr. The three
+fingerprint comparisons are null when the case was observed on only one side.
+
 ## Checker scripts
 
 - `tools/check_test_registration.py [build]` fails when a test executable is built but no ctest test runs it, or when a library source that defines exports is never compiled. `--list` and `--json` print the findings.
@@ -653,7 +668,9 @@ The report lists observed per-case outcomes, added and missing names, diagnostic
   test scripts omitted from CTest or workflows and test classes omitted from explicitly selected suites.
 - `tools/check_skips.py <junit> [--job linux|windows] [--require-tests]` fails when a test is skipped for a reason the job's device is not expected to hit.
   Use `--list` to inspect reported skip reasons without applying the job's policy. Use `--json` for policy decisions
-  and the list of unexpected skips in machine-readable form.
+  and the list of unexpected skips in machine-readable form. Add `--require-tests` for CI jobs expected to run
+  tests so an empty JUnit report fails. Invalid input exits with 2. In the policy modes, an unexpected skip
+  exits with 1.
 - `tools/compare_configure_checks.py <baseline> <candidate>` compares the recognized configure checks in two CMake caches without writing anything. It prints a JSON object with `added`, `removed` and `changed` lists. Exit status 0 means the recognized checks match, 1 means they differ, and 2 means the command could not read or compare the inputs.
   Each record includes the check value and its CMake help text. A help-text-only difference also appears in `changed`,
   with both the `before` and `after` records.

@@ -34,7 +34,7 @@ std::int64_t Required(std::int64_t used, std::uint32_t requested) {
 }
 
 GuestGlyphLoaderRec* Require(GuestGlyphLoaderRec* loader, const char* function) {
-    if (!loader) NotImplemented_nid_no_patch(function);
+    if (!loader) GuestFault_nid_no_patch(function);
     return loader;
 }
 
