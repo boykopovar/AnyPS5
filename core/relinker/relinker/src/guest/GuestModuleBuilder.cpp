@@ -335,6 +335,21 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (candidate != found->second.end()) declaredProvider = &*candidate;
         }
         if (needed != 1 && declaredProvider == nullptr) rejectSharedImport(base, Io::Utf8Path(inputPath));
+        if (windows && (dynamic.DynSymData[offset + 4] & 15) == 6 && executableReferences[offset / 24]) {
+            const auto& library = executableModules[offset / 24];
+            const auto guest = library.empty() ? guestNames.end() : findGuest(library);
+            const GuestExport* provider = nullptr;
+            if (found != exports.end()) {
+                for (const auto& candidate : found->second) {
+                    if (!library.empty() && (guest == guestNames.end() || guest->second != candidate.Provider)) continue;
+                    if (provider != nullptr) throw Domain::RelinkerException("Ambiguous guest import after stripping #: " + name);
+                    provider = &candidate;
+                }
+            }
+            if (provider == nullptr) throw Domain::RelinkerException("Windows executable TLS import requires a guest TLS export: " + name);
+            if (provider->Type != 6) throw Domain::RelinkerException("Guest import/export type mismatch: " + name);
+            dynamic.GuestTlsImportSymbols.insert(offset / 24);
+        }
         if (!windows && found != exports.end() && (declared == guestNames.end() || declaredProvider != nullptr)) {
             if (declaredProvider != nullptr) {
                 const auto type = dynamic.DynSymData[offset + 4] & 15;
