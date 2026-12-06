@@ -485,11 +485,32 @@ bool _waitSatisfied(std::uint32_t compare, std::uint64_t value, std::uint64_t re
     }
 }
 
+[[noreturn]] void _reject(const Apr::CommandBufferObject& buffer, std::uintptr_t origin, std::uint32_t cursor, std::string_view reason) {
+    std::string text(reason);
+    char part[96];
+    std::snprintf(part, sizeof(part), " at offset 0x%x of the 0x%x-byte command buffer at 0x%llx", cursor, buffer.offset, static_cast<unsigned long long>(origin));
+    text += part;
+    const auto left = cursor < buffer.offset ? std::min<std::uint32_t>(buffer.offset - cursor, 16u) : 0u;
+    if (left != 0) text += ':';
+    std::uint32_t at = 0;
+    for (; left - at >= sizeof(std::uint32_t); at += sizeof(std::uint32_t)) {
+        std::uint32_t word;
+        std::memcpy(&word, buffer.base + cursor + at, sizeof(word));
+        std::snprintf(part, sizeof(part), " 0x%08x", word);
+        text += part;
+    }
+    for (; at < left; ++at) {
+        std::snprintf(part, sizeof(part), " 0x%02x", buffer.base[cursor + at]);
+        text += part;
+    }
+    throw std::runtime_error(text);
+}
+
 template<class TCommand>
-TCommand _read(const Apr::CommandBufferObject& buffer, std::uint32_t cursor) {
+TCommand _read(const Apr::CommandBufferObject& buffer, std::uintptr_t origin, std::uint32_t cursor) {
     Apr::CommandHeader header;
     std::memcpy(&header, buffer.base + cursor, sizeof(header));
-    if (header.bytes < sizeof(TCommand)) throw std::runtime_error("APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(sizeof(TCommand)) + ")");
+    if (header.bytes < sizeof(TCommand)) _reject(buffer, origin, cursor, "APR: truncated command payload (opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)) + ", has " + std::to_string(header.bytes) + ", needs " + std::to_string(sizeof(TCommand)) + ")");
     TCommand command;
     std::memcpy(&command, buffer.base + cursor, sizeof(command));
     return command;
@@ -798,31 +819,31 @@ struct Deferred {
     int status = 0;
 };
 
-std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& status, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false) {
+std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, std::uintptr_t origin, int& status, std::uint32_t start = 0, ReadCursor read = {}, bool defer = false) {
     std::uint32_t cursor = start;
     while (cursor < buffer.offset) {
-        if (buffer.offset - cursor < Apr::NopHeaderBytes) throw std::runtime_error("APR: truncated command buffer");
+        if (buffer.offset - cursor < Apr::NopHeaderBytes) _reject(buffer, origin, cursor, "APR: truncated command buffer");
         std::uint32_t first;
         std::memcpy(&first, buffer.base + cursor, sizeof(first));
         if (Apr::IsNopHeader(first)) {
             const std::uint32_t bytes = Apr::NopDwords(first) * Apr::NopHeaderBytes;
-            if (bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command");
+            if (bytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: malformed command");
             cursor += bytes;
             continue;
         }
         if ((first & 0xffu) == 0x28u) {
             const auto format = first & 0xc0000fffu;
-            if (format != 0x428u && format != 0x528u) throw std::runtime_error("APR: unsupported native read header");
+            if (format != 0x428u && format != 0x528u) _reject(buffer, origin, cursor, "APR: unsupported native read header");
             const std::uint32_t bytes = format == 0x528u ? 24u : 20u;
-            if (bytes > buffer.offset - cursor) throw std::runtime_error("APR: truncated native read command");
+            if (bytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated native read command");
             std::array<std::uint32_t, 6> words{};
             std::memcpy(words.data(), buffer.base + cursor, bytes);
             if ((words[2] & 0x80000000u) != 0u || (words[4] & 0x30000u) != 0u || words[5] > 0xffu)
-                throw std::runtime_error("APR: unsupported native read flags");
+                _reject(buffer, origin, cursor, "APR: unsupported native read flags");
             const auto destination = (static_cast<std::uint64_t>(words[4] & 0xffffu) << 32u) | words[3];
             const auto size = static_cast<std::uint64_t>(words[1]) + 1u;
             constexpr std::uint64_t userLimit = 0xf00000000000ull;
-            if (destination > userLimit || size > userLimit - destination) throw std::runtime_error("APR: malformed native read range");
+            if (destination > userLimit || size > userLimit - destination) _reject(buffer, origin, cursor, "APR: malformed native read range");
             const auto offset = (static_cast<std::uint64_t>(words[5]) << 32u) | (words[4] & 0xfffc0000u) | (first >> 12u);
             _readResolved(Apr::Opcode::ReadFile, Apr::ReadFileCommand{{}, words[2], 0, destination, size, offset}, read, status);
             cursor += bytes;
@@ -830,7 +851,7 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
         }
         if ((first & 0xfffu) == 0x205u) {
             constexpr std::uint32_t writeBytes = 12u;
-            if (writeBytes > buffer.offset - cursor) throw std::runtime_error("APR: truncated compact write-address command");
+            if (writeBytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated compact write-address command");
             std::array<std::uint32_t, 3> words{};
             std::memcpy(words.data(), buffer.base + cursor, writeBytes);
             const auto address = (static_cast<std::uint64_t>((words[0] >> 16) & 0xffu) << 32u) | words[1];
@@ -839,20 +860,20 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             cursor += writeBytes;
             continue;
         }
-        if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) throw std::runtime_error("APR: truncated command buffer");
+        if (cursor + sizeof(Apr::CommandHeader) > buffer.offset) _reject(buffer, origin, cursor, "APR: truncated command buffer");
         Apr::CommandHeader header;
         std::memcpy(&header, buffer.base + cursor, sizeof(header));
         if ((first & 0xffu) == static_cast<std::uint32_t>(Apr::Opcode::CompactReadFileGather)) {
-            if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) throw std::runtime_error("APR: truncated compact gather command");
+            if (sizeof(Apr::CompactReadFileGatherCommand) > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: truncated compact gather command");
             Apr::CompactReadFileGatherCommand command;
             std::memcpy(&command, buffer.base + cursor, sizeof(command));
             const auto offset = static_cast<std::uint64_t>(command.opcodeAndOffsetHigh >> 8u) << 32u | command.offsetLow;
-            if (offset >= 0x10000000000ull) throw std::runtime_error("APR: malformed compact gather offset");
+            if (offset >= 0x10000000000ull) _reject(buffer, origin, cursor, "APR: malformed compact gather offset");
             _readResolved(Apr::Opcode::ReadFileGather, Apr::ReadFileCommand{{}, 0, 0, 0, static_cast<std::uint64_t>(command.sizeMinusOne) + 1u, offset}, read, status);
             cursor += sizeof(command);
             continue;
         }
-        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) throw std::runtime_error("APR: malformed command");
+        if (header.bytes < sizeof(header) || header.bytes > buffer.offset - cursor) _reject(buffer, origin, cursor, "APR: malformed command");
         switch (header.opcode) {
         case Apr::Opcode::PushMarker:
         case Apr::Opcode::PopMarker:
@@ -862,52 +883,52 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
         case Apr::Opcode::ReadFileGather:
         case Apr::Opcode::ReadFileScatter:
         case Apr::Opcode::ReadFileGatherScatter:
-            _readResolved(header.opcode, _read<Apr::ReadFileCommand>(buffer, cursor), read, status);
+            _readResolved(header.opcode, _read<Apr::ReadFileCommand>(buffer, origin, cursor), read, status);
             break;
         case Apr::Opcode::ResetGatherScatterState:
             read = {};
             break;
         case Apr::Opcode::AmmMap:
         case Apr::Opcode::AmmMapDirect:
-            _ammMap(_read<Apr::AmmMapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMapDirect);
+            _ammMap(_read<Apr::AmmMapCommand>(buffer, origin, cursor), header.opcode == Apr::Opcode::AmmMapDirect);
             break;
         case Apr::Opcode::AmmUnmap:
-            _ammUnmap(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+            _ammUnmap(_read<Apr::AmmUnmapCommand>(buffer, origin, cursor));
             break;
         case Apr::Opcode::AmmRemap:
         case Apr::Opcode::AmmMultiMap:
-            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmMultiMap, false);
+            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, origin, cursor), header.opcode == Apr::Opcode::AmmMultiMap, false);
             break;
         case Apr::Opcode::AmmRemapIntoPrt:
-            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, cursor), false, true);
+            _ammRemap(_read<Apr::AmmRemapCommand>(buffer, origin, cursor), false, true);
             break;
         case Apr::Opcode::AmmMapAsPrt:
-            _ammMapAsPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+            _ammMapAsPrt(_read<Apr::AmmUnmapCommand>(buffer, origin, cursor));
             break;
         case Apr::Opcode::AmmUnmapToPrt:
-            _ammUnmapToPrt(_read<Apr::AmmUnmapCommand>(buffer, cursor));
+            _ammUnmapToPrt(_read<Apr::AmmUnmapCommand>(buffer, origin, cursor));
             break;
         case Apr::Opcode::AmmAllocatePaForPrt:
-            _ammAllocatePrt(_read<Apr::AmmProtectCommand>(buffer, cursor));
+            _ammAllocatePrt(_read<Apr::AmmProtectCommand>(buffer, origin, cursor));
             break;
         case Apr::Opcode::AmmModifyProtect:
         case Apr::Opcode::AmmModifyMtypeProtect:
-            _ammProtect(_read<Apr::AmmProtectCommand>(buffer, cursor), header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
+            _ammProtect(_read<Apr::AmmProtectCommand>(buffer, origin, cursor), header.opcode == Apr::Opcode::AmmModifyMtypeProtect);
             break;
         case Apr::Opcode::MapEnd:
             break;
         case Apr::Opcode::WriteAddress: {
-            const auto command = _read<Apr::WriteAddressCommand>(buffer, cursor);
+            const auto command = _read<Apr::WriteAddressCommand>(buffer, origin, cursor);
             _writeAddress(command);
             break;
         }
         case Apr::Opcode::WriteCounter: {
-            _writeCounter(_read<Apr::WriteCounterCommand>(buffer, cursor));
+            _writeCounter(_read<Apr::WriteCounterCommand>(buffer, origin, cursor));
             break;
         }
         case Apr::Opcode::WaitOnAddress:
         case Apr::Opcode::WaitOnCounter: {
-            const auto command = _read<Apr::WaitCommand>(buffer, cursor);
+            const auto command = _read<Apr::WaitCommand>(buffer, origin, cursor);
             const bool counter = header.opcode == Apr::Opcode::WaitOnCounter;
             const std::uint32_t unused = counter ? 64u - _counterField(command.access).bits : 0u;
             if (!counter) static_cast<void>(_loadGuestAddress(command.address));
@@ -921,26 +942,26 @@ std::optional<Deferred> _execute(const Apr::CommandBufferObject& buffer, int& st
             break;
         }
         case Apr::Opcode::WriteKernelEventQueue: {
-            const auto command = _read<Apr::WriteKernelEventQueueCommand>(buffer, cursor);
+            const auto command = _read<Apr::WriteKernelEventQueueCommand>(buffer, origin, cursor);
             EqueueTriggerEvent_nid_postfix(static_cast<KernelEqueue>(command.equeue), static_cast<uintptr_t>(command.ident), EVFILT_AMPR, reinterpret_cast<void*>(command.data));
 
             break;
         }
         case Apr::Opcode::WriteAddressFromTimeCounter: {
-            const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, cursor);
+            const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, origin, cursor);
             _storeGuestAddress(command.address, sceKernelGetProcessTimeCounter());
             break;
         }
         case Apr::Opcode::WriteAddressFromCounter:
         case Apr::Opcode::WriteAddressFromCounterPair: {
-            const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, cursor);
+            const auto command = _read<Apr::WriteAddressFromCounterCommand>(buffer, origin, cursor);
             std::uint64_t value = _counter(command.counter0);
             if (header.opcode == Apr::Opcode::WriteAddressFromCounterPair) value |= static_cast<std::uint64_t>(_counter(command.counter1)) << 32u;
             _storeGuestAddress(command.address, value);
             break;
         }
         default:
-            throw std::runtime_error("APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
+            _reject(buffer, origin, cursor, "APR: unknown opcode " + std::to_string(static_cast<std::uint32_t>(header.opcode)));
         }
         cursor += header.bytes;
     }
@@ -1016,6 +1037,7 @@ struct AprQueue {
         std::vector<std::uint8_t> commands;
         Deferred resume;
         std::uint32_t id = 0;
+        std::uintptr_t origin = 0;
     };
     std::deque<Work> pending;
     bool running = false;
@@ -1064,7 +1086,7 @@ AprQueue* _startQueue(bool amm) {
             int status = work.resume.status;
             try {
                 const auto bytes = static_cast<std::uint32_t>(work.commands.size());
-                _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, work.commands.data()}, status, work.resume.cursor, work.resume.read);
+                _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, work.commands.data()}, work.origin, status, work.resume.cursor, work.resume.read);
             } catch (const std::exception& error) {
                 std::fprintf(stderr, "APR: %s\n", error.what());
                 std::fflush(stderr);
@@ -1093,7 +1115,7 @@ AprQueue& _queue(bool amm, std::uint32_t priority) {
     return *queue;
 }
 
-std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t bytes, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
+std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t bytes, std::uintptr_t origin, bool amm, std::uint32_t priority = 0, std::uint32_t* guestId = nullptr, std::uint32_t* guestResult = nullptr) {
     auto& queue = _queue(amm, priority);
     auto& completion = _completion(amm);
     std::lock_guard submitLock(queue.submit);
@@ -1116,7 +1138,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
     const auto enqueue = [&](Deferred resume) {
         {
             std::lock_guard lock(queue.mutex);
-            queue.pending.push_back({std::vector<std::uint8_t>(base, base + bytes), resume, id});
+            queue.pending.push_back({std::vector<std::uint8_t>(base, base + bytes), resume, id, origin});
         }
         queue.ready.notify_one();
     };
@@ -1125,7 +1147,7 @@ std::optional<std::uint32_t> _submit(const std::uint8_t* base, std::uint32_t byt
         return id;
     }
     int status = 0;
-    if (const auto deferred = _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)}, status, 0, {}, true)) {
+    if (const auto deferred = _execute(Apr::CommandBufferObject{Apr::BufferType::Generic, 0, bytes, 0, bytes, const_cast<std::uint8_t*>(base)}, origin, status, 0, {}, true)) {
         enqueue(*deferred);
         return id;
     }
@@ -1146,7 +1168,7 @@ void _waitSubmitted(std::uint32_t id, bool amm) {
 }
 
 std::uint32_t AmmSubmit_nid_no_patch(void* base, std::uint32_t bytes) {
-    return *_submit(static_cast<const std::uint8_t*>(base), bytes, true);
+    return *_submit(static_cast<const std::uint8_t*>(base), bytes, reinterpret_cast<std::uintptr_t>(base), true);
 }
 
 bool AmmSubmitted_nid_no_patch(std::uint32_t id) {
@@ -1215,7 +1237,7 @@ int _submitGuest(const Apr::CommandBufferObject* buffer, uint32_t priority, uint
     if (!GuestCopyIn_nid_no_patch(&object, buffer, sizeof(object))) return _fail(GUEST_EFAULT);
     const auto commands = _guestCommands(object);
     if (!commands) return _fail(GUEST_EFAULT);
-    if (!_submit(commands->data(), static_cast<std::uint32_t>(commands->size()), false, priority, id, result)) return _fail(GUEST_EFAULT);
+    if (!_submit(commands->data(), static_cast<std::uint32_t>(commands->size()), reinterpret_cast<std::uintptr_t>(object.base), false, priority, id, result)) return _fail(GUEST_EFAULT);
     return 0;
 }
 
