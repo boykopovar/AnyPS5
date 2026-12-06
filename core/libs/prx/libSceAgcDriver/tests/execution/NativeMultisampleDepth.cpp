@@ -4434,6 +4434,23 @@ int CheckFillOverPendingImports() {
         const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
         auto* recorder = Recorder::Active();
         Require(recorder != nullptr && recorder->Device() == context.device, "the driver's device did not activate its recorder");
+        if (context.settleQueue == VK_NULL_HANDLE || context.settleQueueMutex == nullptr) {
+            std::printf("skipped, the device has no queue to settle host imports on, so they are compared and never wait for a settle: an HTILE fill over a pending import not tested\n");
+            return VulkanTestSkipped;
+        }
+#ifdef _WIN32
+        {
+            constexpr std::size_t settledBytes = std::size_t{1} << 20u;
+            TargetMemory probe(settledBytes, true);
+            const auto* settled = HostImportFor(context, probe.Address(), settledBytes);
+            const bool compared = settled == nullptr || settled->unwatched;
+            ClearHostImports(context.device);
+            if (compared) {
+                std::printf("skipped, a 1 MiB private host import is compared here, not settled into the write watch, so no import waits for a settle: an HTILE fill over a pending import not tested\n");
+                return VulkanTestSkipped;
+            }
+        }
+#endif
         std::uint32_t checked = 0u, unavailable = 0u;
         for (const auto samples : {2u, 4u, 8u}) {
             if (!DepthSupported(context, VK_FORMAT_D32_SFLOAT, samples)) { ++unavailable; continue; }
