@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
@@ -18,6 +19,7 @@
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "VulkanTestDevice.hpp"
+#include "ControlFlow/RequestSerializer.hpp"
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -264,7 +266,7 @@ std::vector<std::vector<std::uint32_t>> ReplayedCodes() {
     return codes;
 }
 
-ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device, const std::vector<std::uint32_t>& code, std::span<const std::uint32_t> userData, std::uint32_t waveSize) {
+ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device, const std::vector<std::uint32_t>& code, std::span<const std::uint32_t> userData, std::uint32_t waveSize, bool recordInput = false) {
     using namespace ShaderRecompiler;
     const std::span<const std::uint32_t> words(code);
     const std::array<MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(words.data()), std::as_bytes(words)}}};
@@ -274,7 +276,12 @@ ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device
         {waveSize, 0, userData, compute, std::nullopt, std::nullopt, memory},
         device.Target(), {0, 0, 0, 128}, std::nullopt, false,
     };
-    return Recompile(request);
+    auto result = Recompile(request);
+    if (recordInput) {
+        request.context.memory = {};
+        AgcDriver::Graphics::RecordComputePipelineInput(request, memory, result, nullptr);
+    }
+    return result;
 }
 
 void ExpectConstantStore(const Block& block, const char* what) {
@@ -898,6 +905,12 @@ int main(int argc, char** argv) {
         SetEnvironment("APS5_VERIFY_SET_LAYOUTS", "1");
         SetEnvironment("APS5_PIPELINE_JOURNAL_THREADS", "2");
         SetEnvironment("APS5_PIPELINE_JOURNAL_MAX_MIB", "1");
+        const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
+        const bool computeInput = recoverInputHeader || (argc == 2 && std::string_view(argv[1]) == "--compute-input");
+        if (computeInput) {
+            SetEnvironment("APS5_PIPELINE_INPUTS", "1");
+            SetEnvironment("APS5_PIPELINE_INPUTS_MAX_MIB", "4");
+        }
         struct Cleanup {
             std::filesystem::path directory;
             ~Cleanup() {
@@ -909,6 +922,46 @@ int main(int argc, char** argv) {
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            if (computeInput) {
+                using namespace AgcDriver::Graphics;
+                if (recoverInputHeader) {
+                    const auto path = PipelineInputsPath();
+                    std::filesystem::create_directories(path.parent_path());
+                    std::ofstream partialHeader(path, std::ios::binary);
+                    const auto header = EncodePipelineInputsHeader();
+                    partialHeader.put(static_cast<char>(header.front()));
+                    partialHeader.close();
+                    Require(static_cast<bool>(partialHeader) && std::filesystem::file_size(path) == 1,
+                            "could not seed the incomplete input store header");
+                }
+                Block block(BlockBytes);
+                const auto words = AddressWords(block);
+                const auto code = ComputeCode(0);
+                const auto shader = CompileCompute(*device, code, words, 32, true);
+                FlushPipelineInputs();
+                const auto contents = ReadPipelineInputs(PipelineInputsPath());
+                Require(contents.headerValid && contents.requests.size() == 1 && contents.compute.size() == 1, "the input store did not record the compute pipeline");
+                const auto& input = contents.requests.front();
+                const auto decoded = ShaderRecompiler::RequestSerializer{}.Deserialize(input.request);
+                Require(contents.compute.front().output == DescribedPipelineIdentity(shader) && contents.compute.front().request == input.id,
+                        "the compute pipeline lost its recorded input identity");
+                Require(decoded.request.context.memory.size() == 1 && std::ranges::equal(decoded.request.context.memory.front().bytes, std::as_bytes(std::span(code))),
+                        "the recorded request omitted the materialized memory");
+                const auto path = PipelineInputsPath();
+                {
+                    std::ofstream torn(path, std::ios::binary | std::ios::app);
+                    torn.put('x');
+                    torn.close();
+                    Require(torn.good(), "could not append an incomplete pipeline input record");
+                }
+                static_cast<void>(CompileCompute(*device, code, words, 32, true));
+                FlushPipelineInputs();
+                const auto recovered = ReadPipelineInputs(path);
+                Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
+                        recovered.requests.size() == 1 && recovered.compute.size() == 1,
+                        "an identical compute input did not repair the incomplete tail");
+                return 0;
+            }
         }
         if (argc >= 2 && std::string(argv[1]) == "--benchmark") {
             Benchmark(argc >= 3 ? static_cast<std::uint32_t>(std::strtoul(argv[2], nullptr, 10)) : 24u);
