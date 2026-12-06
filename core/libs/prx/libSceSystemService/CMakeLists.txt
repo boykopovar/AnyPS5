@@ -100,8 +100,9 @@ if(BUILD_TESTING)
     target_link_libraries(guest_system_service_tests PRIVATE libSceSystemService libc)
     configure_windows_unwind(guest_system_service_tests)
     add_test(NAME guest_system_service COMMAND guest_system_service_tests)
+    set_tests_properties(guest_system_service PROPERTIES ENVIRONMENT_MODIFICATION "ANYPS5_NOTICE_SKIP_PERSIST=set:0")
     if(WIN32)
-        set_tests_properties(guest_system_service PROPERTIES ENVIRONMENT_MODIFICATION
+        set_property(TEST guest_system_service APPEND PROPERTY ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test_executable(guest_system_service_ps4_enter_button_tests ${LIBS_INCLUDE_DIR}/tests/GuestSystemServicePs4EnterButton.cpp)
