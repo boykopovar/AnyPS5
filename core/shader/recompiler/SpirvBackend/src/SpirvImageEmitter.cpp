@@ -682,7 +682,7 @@ SpirvBufferFormatInfo ImageConversionFormat(const ImageResource& image) {
     }
     const auto info = GetImageFormatInfo(format);
     const auto remapped = image.resourceClass == ImageResourceClass::Storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
-    if (SampledTextureNumericClass(remapped) != IrTextureNumericClass::Uint || remapped == format || (info.type != SpirvFormatComponentType::Uint && info.type != SpirvFormatComponentType::Unorm && info.type != SpirvFormatComponentType::Float) || !info.packedBitfield || (info.byteSize != 2u && info.byteSize != 4u) || info.componentCount == 0u || info.componentCount > 4u) {
+    if (SampledTextureNumericClass(remapped) != IrTextureNumericClass::Uint || remapped == format || (info.type != SpirvFormatComponentType::Uint && info.type != SpirvFormatComponentType::Unorm && info.type != SpirvFormatComponentType::Float && info.type != SpirvFormatComponentType::Uscaled && info.type != SpirvFormatComponentType::Sscaled) || !info.packedBitfield || (info.byteSize != 2u && info.byteSize != 4u) || info.componentCount == 0u || info.componentCount > 4u) {
         throw std::runtime_error("image conversion format is not a packed 16-bit or 32-bit unsigned integer, unorm or float format");
     }
     return info;
@@ -764,16 +764,25 @@ std::uint32_t UnpackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess
         return texel;
     }
     const bool unorm = info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Float;
+    const bool scaled = info.type == SpirvFormatComponentType::Uscaled || info.type == SpirvFormatComponentType::Sscaled;
+    const bool signExtend = info.type == SpirvFormatComponentType::Sscaled;
     if (unorm) {
         RequireConvertedUnormAccess(ctx, access, info);
     }
     const auto packed = state.module.AllocateId();
     state.module.AddFunction(spv::OpCompositeExtract, TypeU32(state), packed, texel, 0u);
+    const auto packedBase = signExtend ? Unary(state, spv::OpBitcast, TypeI32(state), packed) : packed;
     std::array<std::uint32_t, 4> components{ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0), ConstantU32(state, 0)};
     for (std::uint32_t component = 0; component < info.componentCount; component++) {
-        components[component] = state.module.AllocateId();
-        state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), components[component], packed, ConstantU32(state, info.componentBitOffset[component]), ConstantU32(state, info.componentBits[component]));
-        if (unorm) {
+        if (signExtend) {
+            const auto signedValue = state.module.AllocateId();
+            state.module.AddFunction(spv::OpBitFieldSExtract, TypeI32(state), signedValue, packedBase, ConstantU32(state, info.componentBitOffset[component]), ConstantU32(state, info.componentBits[component]));
+            components[component] = Unary(state, spv::OpBitcast, TypeU32(state), signedValue);
+        } else {
+            components[component] = state.module.AllocateId();
+            state.module.AddFunction(spv::OpBitFieldUExtract, TypeU32(state), components[component], packed, ConstantU32(state, info.componentBitOffset[component]), ConstantU32(state, info.componentBits[component]));
+        }
+        if (unorm || scaled) {
             components[component] = NormalizeFormatComponent(state, info, component, components[component]);
         }
     }
@@ -798,7 +807,7 @@ std::uint32_t LoadedTexelResult(SpirvValueEmitContext& ctx, const ImageEmitAcces
         return ResultVector(ctx, access, unpacked, numericClass, false, false);
     }
     const auto info = ImageConversionFormat(access.image);
-    if (info.format == IrBufferFormat::Invalid || (info.type != SpirvFormatComponentType::Unorm && info.type != SpirvFormatComponentType::Float)) {
+    if (info.format == IrBufferFormat::Invalid || (info.type != SpirvFormatComponentType::Unorm && info.type != SpirvFormatComponentType::Float && info.type != SpirvFormatComponentType::Uscaled && info.type != SpirvFormatComponentType::Sscaled)) {
         return ResultVector(ctx, access, unpacked, numericClass, false, false);
     }
     return ResultVector(ctx, access, Unary(state, spv::OpBitcast, TypeF32Vector(state, 4), unpacked), IrTextureNumericClass::Float, false, false);
@@ -1221,6 +1230,9 @@ std::uint32_t PackImageTexel(SpirvValueEmitContext& ctx, const ImageEmitAccess& 
     }
     if (info.format == IrBufferFormat::Format6E4Float) {
         ctx.Fail(access.inst, "stores a 10_10_10_2 float image, which is not implemented");
+    }
+    if (info.type == SpirvFormatComponentType::Uscaled || info.type == SpirvFormatComponentType::Sscaled) {
+        ctx.Fail(access.inst, "stores a converted scaled image, which is not implemented");
     }
     const bool unorm = info.type == SpirvFormatComponentType::Unorm || info.type == SpirvFormatComponentType::Float;
     if (unorm) {
@@ -1945,6 +1957,9 @@ SampleSetup MakeSampleSetup(SpirvValueEmitContext& ctx, const ImageEmitAccess& a
     }
     if (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Float) {
         ctx.Fail(access.inst, "samples or gathers a converted float image, which needs filtering in the shader and is not implemented");
+    }
+    if (access.inst.Opcode() == IrOpcode::ImageGatherRaw && (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Uscaled || ImageConversionFormat(access.image).type == SpirvFormatComponentType::Sscaled)) {
+        ctx.Fail(access.inst, "gathers a converted scaled image, which is not implemented");
     }
     auto coord = CoordF32(ctx, access, layout.coord, dimensionInfo.coordinateComponents, AddressDimension(access).coordinateComponents);
     if (access.image.layerRows) {
