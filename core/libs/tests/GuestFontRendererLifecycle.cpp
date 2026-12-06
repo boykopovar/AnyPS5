@@ -61,6 +61,11 @@ int main() {
     renderer = reinterpret_cast<FontRenderer>(&memory);
     Require(sceFontCreateRendererWithEdition(&memory, nullptr, 0, &renderer) == SCE_FONT_ERROR_INVALID_PARAMETER && renderer == nullptr);
     Require(sceFontCreateRendererWithEdition(&memory, &selection, 0, nullptr) == SCE_FONT_ERROR_INVALID_PARAMETER);
+    const Font::RendererSelection smallSelection{0, sizeof(Font::RendererNative) - 1, CreateRenderer, DestroyRenderer, QueryRenderer};
+    renderer = reinterpret_cast<FontRenderer>(&memory);
+    errno = 71;
+    Require(sceFontCreateRendererWithEdition(&memory, &smallSelection, 0, &renderer) == SCE_FONT_ERROR_INVALID_PARAMETER && renderer == nullptr);
+    Require(errno == 71 && allocations == 0);
     FontMemory uninitialized{};
     Require(sceFontCreateRendererWithEdition(&uninitialized, &selection, 0, &renderer) == SCE_FONT_ERROR_INVALID_MEMORY && renderer == nullptr);
 
