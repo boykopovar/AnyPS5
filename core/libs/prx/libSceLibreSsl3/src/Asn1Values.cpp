@@ -175,8 +175,10 @@ int APS5_VABI ASN1_OCTET_STRING_cmp_nid_postfix(const Asn1String* first, const A
         std::array<unsigned char, ChunkBytes> leftChunk{};
         std::array<unsigned char, ChunkBytes> rightChunk{};
         const std::size_t totalLength = static_cast<std::size_t>(left.length);
-        for (std::size_t offset = 0; offset < totalLength; offset += leftChunk.size()) {
-            const std::size_t chunk = std::min(leftChunk.size(), totalLength - offset);
+        for (std::size_t offset = 0, chunk = 0; offset < totalLength; offset += chunk) {
+            const auto leftAddress = reinterpret_cast<std::uintptr_t>(left.data + offset);
+            const auto rightAddress = reinterpret_cast<std::uintptr_t>(right.data + offset);
+            chunk = std::min({totalLength - offset, ChunkBytes - (leftAddress & (ChunkBytes - 1)), ChunkBytes - (rightAddress & (ChunkBytes - 1))});
             if (!GuestCopyIn_nid_no_patch(leftChunk.data(), left.data + offset, chunk) ||
                 !GuestCopyIn_nid_no_patch(rightChunk.data(), right.data + offset, chunk))
                 GuestFault_nid_no_patch("ASN1_OCTET_STRING_cmp");

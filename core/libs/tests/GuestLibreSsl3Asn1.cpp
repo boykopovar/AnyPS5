@@ -179,6 +179,15 @@ static void ProtectReadOnly(unsigned char* memory, std::size_t size) {
 #endif
 }
 
+static void ProtectNoAccess(unsigned char* memory, std::size_t size) {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(memory, size, PAGE_NOACCESS, &previous) != 0);
+#else
+    Require(mprotect(memory, size, PROT_NONE) == 0);
+#endif
+}
+
 static void UnmapPages(unsigned char* memory, std::size_t size) {
 #ifdef _WIN32
     static_cast<void>(size);
@@ -186,6 +195,25 @@ static void UnmapPages(unsigned char* memory, std::size_t size) {
 #else
     munmap(memory, size);
 #endif
+}
+
+static void TestCmpStopsAtMismatch() {
+    std::size_t page = 0;
+    unsigned char* memory = MapPages(page, 2);
+    ProtectNoAccess(memory + page, page);
+    unsigned char* edge = memory + page - 2;
+    edge[0] = 1;
+    edge[1] = 2;
+    unsigned char differs[4]{9, 2, 3, 4};
+    unsigned char matches[4]{1, 2, 3, 4};
+    Asn1String crossing{4, 4, edge, 0};
+    Asn1String first{4, 4, differs, 0};
+    Asn1String second{4, 4, matches, 0};
+    Require(ASN1_OCTET_STRING_cmp_nid_postfix(&crossing, &first) < 0);
+    Require(ASN1_OCTET_STRING_cmp_nid_postfix(&first, &crossing) > 0);
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&crossing, &second); });
+    RequireFault([&] { ASN1_OCTET_STRING_cmp_nid_postfix(&second, &crossing); });
+    UnmapPages(memory, page * 2);
 }
 
 static Asn1Object_nid_no_patch* NewObject(int flags) {
@@ -276,5 +304,6 @@ int main() {
     TestIntegerFree();
     TestGuestPointers();
     TestFreeGuestPointers();
+    TestCmpStopsAtMismatch();
     std::puts("libSceLibreSsl3 ASN.1 tests passed");
 }
