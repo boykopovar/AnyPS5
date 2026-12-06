@@ -206,6 +206,33 @@ std::vector<std::byte> readFile(const std::filesystem::path& path) {
     return result;
 }
 
+std::string pipelineCacheLines(const std::filesystem::path& log) {
+    const auto bytes = readFile(log);
+    const std::string_view text(reinterpret_cast<const char*>(bytes.data()), bytes.size());
+    std::string lines;
+    for (std::size_t start = 0; start < text.size();) {
+        const auto end = std::min(text.find('\n', start), text.size());
+        const auto line = text.substr(start, end - start);
+        if (line.find("[pipeline-cache]") != std::string_view::npos) lines += "\n  " + std::string(line);
+        start = end + 1;
+    }
+    return lines.empty() ? std::string("\n  no [pipeline-cache] line") : lines;
+}
+
+std::string pipelineCacheFiles() {
+    std::string files;
+    if (const char* directory = std::getenv("ANYPS5_SHADER_CACHE_DIR"); directory != nullptr && *directory != '\0') {
+        std::error_code error;
+        for (std::filesystem::recursive_directory_iterator entry(directory, error), end; !error && entry != end; entry.increment(error)) {
+            if (!entry->path().filename().string().starts_with("vk-pipelines-")) continue;
+            std::error_code sizeError;
+            const auto bytes = entry->file_size(sizeError);
+            files += "\n  " + entry->path().string() + (sizeError ? std::string(", size unknown") : ", " + std::to_string(bytes) + " bytes");
+        }
+    }
+    return files.empty() ? std::string("\n  no vk-pipelines file") : files;
+}
+
 bool equal(const std::byte* bytes, const std::vector<std::byte>& expected) {
     return std::memcmp(bytes, expected.data(), expected.size()) == 0;
 }
@@ -285,11 +312,11 @@ void testCaptureAndReplay(const std::filesystem::path& tool, bool pipelines) {
         const auto warm = capture / "warm output.json";
         replay("", warm);
         const auto warmLog = readFile(warm.string() + ".log");
-        check(std::string(reinterpret_cast<const char*>(warmLog.data()), warmLog.size()).find("[pipeline-cache] loaded ") != std::string::npos, "the warm replay did not load the seeded pipeline cache");
+        check(std::string(reinterpret_cast<const char*>(warmLog.data()), warmLog.size()).find("[pipeline-cache] loaded ") != std::string::npos, "the warm replay did not load the seeded pipeline cache; the first replay logged:" + pipelineCacheLines(capture / "replay output.json.log") + "\nthe warm replay logged:" + pipelineCacheLines(warm.string() + ".log") + "\npipeline cache files:" + pipelineCacheFiles());
         const auto cold = capture / "cold output.json";
         replay("--cold-pipelines", cold);
         const auto coldLog = readFile(cold.string() + ".log");
-        check(std::string(reinterpret_cast<const char*>(coldLog.data()), coldLog.size()).find("[pipeline-cache] loaded ") == std::string::npos, "--cold-pipelines loaded a cache with APS5_HEADLESS_PIPELINE_CACHE inherited");
+        check(std::string(reinterpret_cast<const char*>(coldLog.data()), coldLog.size()).find("[pipeline-cache] loaded ") == std::string::npos, "--cold-pipelines loaded a cache with APS5_HEADLESS_PIPELINE_CACHE inherited; the cold replay logged:" + pipelineCacheLines(cold.string() + ".log"));
         return;
     }
     const auto repeated = replay("--repeat 3 --verify-reset", capture / "repeat output.json");
