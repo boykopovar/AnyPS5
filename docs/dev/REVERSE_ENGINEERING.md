@@ -183,6 +183,8 @@ debt entry, never in code or test names.
 - `tools/export_gap.py --module <name> --nids <file> --db <nid-db>` lists the console exports an AnyPS5 library does not provide. To read a genstub export table, replace `--nids <file>` with `--export-table <dir>`, where `<dir>` contains `<name>.c`.
 - With the console module in ELF format, use `--elf <module.prx>` in place of `--nids <file>`. This compares one module at a time. It reads NID-shaped names from the dynamic exports, including sectionless SCE symbol tables, and ignores imports and other names. An ELF without any matching exports produces an error.
 - `tools/stubgen.py --module <name> --nids <file> --db <nid-db> --out <file>` writes an `Export.cpp` skeleton to the named file and prints the matching technical-debt lines. Pass `--td-out <file>` to save those lines separately.
+  Keep the input NID list and name database separate from both destinations. The CLI rejects output paths that
+  alias an input or each other before writing. Existing output files at distinct paths can be replaced.
 - `tools/audit_nid_names.py <database>` audits the hash consistency of a local NID/name database using the stub generator's duplicate handling.
   It reports one selected name per NID. A later name replaces the first when the later name hashes to that NID
   and the earlier name does not. Exit 1 means at least one selected name still fails the hash check.
