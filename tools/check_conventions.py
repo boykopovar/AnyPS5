@@ -247,6 +247,7 @@ class Check:
             source = raw.split("\n")
             stripped = cpp_text(raw)
             expanded = expand_abi_aliases(stripped).split("\n")
+            plain = stripped.split("\n")
             masked = cpp_text(raw, preserve_comments=True).split("\n")
             assembly = asm_exports(raw) if core and path.startswith("core/libs/prx/") else {}
             constants, starts = None, None
@@ -254,7 +255,7 @@ class Check:
                 bare = masked[number - 1]
                 if ("//" in bare or "/*" in bare) and not ALLOWED_COMMENT.match(bare) and not license_run(source, expanded, number - 1):
                     self.report("comment", path, number)
-                ext = EXTENSION.search(bare)
+                ext = EXTENSION.search(plain[number - 1])
                 if ext:
                     self.report("extension", path, number, ext.group(0))
                 if "alignas" in bare:
@@ -408,8 +409,9 @@ class Check:
         for path, lines in self.files(lambda p: p.name == "CMakeLists.txt" or p.suffix == ".cmake"):
             if path == "cmake/SystemDeps.cmake":
                 continue
+            code = cmake_code(self.show(path)).split("\n")
             for number, text in lines:
-                if SYSTEM_DEPENDENCY.search(text.split("#", 1)[0]):
+                if SYSTEM_DEPENDENCY.search(code[number - 1] if 0 < number <= len(code) else text.split("#", 1)[0]):
                     self.report("system-dependency", path, number, text.strip())
         for number, text in self.added.get(".gitmodules", []):
             match = re.match(r"\s*path\s*=\s*(\S+)", text)
@@ -613,10 +615,31 @@ class Check:
                     self.report("ci-gate", path, number, name)
 
     def commits(self):
-        for line in filter(None, git("log", "--no-merges", "--format=%h %s", f"{self.base}..{self.head}").split("\n")):
-            sha, subject = line.split(" ", 1)
-            if not CONVENTIONAL.match(subject):
-                self.report("commit-subject", "", 0, f"{sha} {subject}")
+        for line in filter(None, git("log", "--no-merges", "--format=%H %h %s", f"{self.base}..{self.head}").split("\n")):
+            commit, short, subject = line.split(" ", 2)
+            if CONVENTIONAL.match(subject):
+                continue
+            headers = git("cat-file", "commit", commit, text=False).partition(b"\n\n")[0]
+            if sum(line.startswith(b"parent ") for line in headers.splitlines()) < 2:
+                self.report("commit-subject", "", 0, f"{short} {subject}")
+
+    def environment_source_paths(self, ref, tokens, extensions=CPP):
+        patterns = [arg for token in tokens for arg in ("-e", token)]
+        result = subprocess.run(["git", "grep", "--no-color", "--full-name", "-F", "-l", "-z", *patterns, ref, "--", ":(top)core"],
+                                capture_output=True, encoding="utf-8", errors="replace")
+        if result.returncode not in (0, 1):
+            result.check_returncode()
+        paths = {entry.partition(":")[2] for entry in result.stdout.split("\0") if entry}
+        return {path for path in paths if PurePosixPath(path).suffix in extensions}
+
+    def switch_literals(self, paths, load):
+        reads = {}
+        for path in sorted(paths):
+            text = env_reference.cpp_reads(load(path))
+            for reader, match in env_reference.line_reads(text):
+                if reader == "SwitchOn":
+                    reads.setdefault(match.group("name"), (path, text.count("\n", 0, match.start()) + 1))
+        return reads
 
     def env_reference(self):
         doc = "docs/dev/ENVIRONMENT.md"
@@ -635,23 +658,51 @@ class Check:
                         dropped.update(env_reference.documented_pattern(env_reference.PREFIXES).findall(line[1:]))
                 elif line.startswith("+"):
                     number += 1
-                    for _, match in env_reference.line_reads(line[1:]):
-                        added.setdefault(match.group("name"), (path, number))
+                    for reader, match in env_reference.line_reads(line[1:]):
+                        if reader != "SwitchOn":
+                            added.setdefault(match.group("name"), (path, number))
                 elif line.startswith("-"):
-                    removed.update(match.group("name") for _, match in env_reference.line_reads(line[1:]))
+                    removed.update(match.group("name") for reader, match in env_reference.line_reads(line[1:])
+                                   if reader != "SwitchOn")
             elif line.startswith("+++ b/"):
                 path = line[6:].removesuffix("\t")
+        changed_core = {path for path in self.status.keys() | self.renamed_from
+                        if path.startswith("core/") and PurePosixPath(path).suffix in CPP}
+        head_switches = self.environment_source_paths(self.head, ("SwitchOn",)) if changed_core or dropped else set()
+        base_switches = self.environment_source_paths(self.base, ("SwitchOn",)) if changed_core else set()
+        previous = self.switch_literals(base_switches & changed_core, lambda path: git("show", f"{self.base}:{path}"))
+        current = self.switch_literals(head_switches & changed_core, self.show)
+        removed_switches = previous.keys() - current.keys()
+        removed.update(removed_switches)
+        for name in current.keys() - previous.keys():
+            added.setdefault(name, current[name])
         if not added and not removed and not dropped:
             return
         reads = set()
         need_reads = sorted(removed | dropped)
+        verify_in_source = removed_switches | ((removed | dropped) if head_switches else set())
         if need_reads:
             patterns = [arg for name in need_reads for arg in ("-e", name)] if len(need_reads) <= 64 else ["-e", "APS5_", "-e", "ANYPS5_"]
             result = subprocess.run(["git", "grep", "--no-color", "-nF", "--full-name", *patterns,
                                      self.head, "--", ":(top)core"],
                                     capture_output=True, encoding="utf-8", errors="replace")
             for line in result.stdout.split("\n"):
-                reads.update(match.group("name") for _, match in env_reference.line_reads(line))
+                reads.update(match.group("name") for reader, match in env_reference.line_reads(line)
+                             if reader != "SwitchOn" and match.group("name") not in verify_in_source)
+        missing = verify_in_source - reads
+        if missing:
+            tokens = sorted(missing) if len(missing) <= 64 else env_reference.PREFIXES
+            paths = self.environment_source_paths(self.head, tokens, CPP | {".py"})
+            self.read(paths)
+            for source in paths:
+                strip_comments = env_reference.python_reads if PurePosixPath(source).suffix == ".py" else env_reference.cpp_reads
+                text = strip_comments(self.show(source))
+                reads.update(match.group("name") for _, match in env_reference.line_reads(text))
+        if set(need_reads) - reads:
+            readers = self.environment_source_paths(self.head, env_reference.IDENTIFIER_READERS)
+            candidates = [PurePosixPath(path) for path in self.objects if path.startswith("core/") and PurePosixPath(path).suffix in CPP]
+            reads.update(env_reference.reads_with_includes(
+                map(PurePosixPath, readers), candidates, lambda path: self.show(path.as_posix())))
         pattern = env_reference.documented_pattern(env_reference.PREFIXES)
         documented = set(pattern.findall(self.show(doc))) if doc in self.tree else set()
         if git("ls-tree", "--full-tree", "--name-only", self.target, "--", doc).strip() == doc:
@@ -665,9 +716,11 @@ class Check:
         for name in sorted(dropped & reads - documented):
             self.report("env-reference", doc, 0, f"{name} is still read by the code but this pull request removes its row")
 
-    def pull_request(self, title, body):
-        if not CONVENTIONAL.match(title):
+    def pull_request(self, title, body, check_title=True, check_body=True):
+        if check_title and not CONVENTIONAL.match(title):
             self.report("pr-title", "", 0, title)
+        if not check_body:
+            return
         body = re.sub(r"<!--.*?-->", "", body or "", flags=re.S)
         sections = dict(zip(SECTION.findall(body), SECTION.split(body)[2::2]))
         for name in ("What", "Tested", "Checklist"):
@@ -1008,6 +1061,10 @@ def _blank_span(raw):
     return _NON_NEWLINE.sub(lambda match: " " * (match.end() - match.start()), raw) if "\n" in raw else " " * len(raw)
 
 
+def cmake_code(text):
+    return CMAKE_TOKEN.sub(lambda match: match.group() if match.group().startswith("\\") else _blank_span(match.group()), text)
+
+
 def _numeric_token_end(text, pos, floor):
     if pos <= floor or text[pos - 1] not in _NUM_PREFIX_CHARS:
         return None
@@ -1333,5 +1390,5 @@ if __name__ == "__main__":
     if pr:
         check.pull_request(pr["title"], pr["body"])
     elif args.title is not None or args.body:
-        check.pull_request(args.title or "", body)
+        check.pull_request(args.title or "", body, check_title=args.title is not None, check_body=bool(args.body))
     raise SystemExit(output(check, os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")))

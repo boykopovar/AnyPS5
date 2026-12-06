@@ -182,6 +182,41 @@ void Expect(const char* name, SwapFunction swap, const std::vector<std::uint8_t>
     Require(std::memcmp(back.data(), data.data(), size) == 0, label + " round trip");
 }
 
+std::vector<std::uint8_t> Utrie(bool is32, bool latin1Linear) {
+    const std::uint32_t options = 5u | (2u << 4) | (is32 ? 0x100u : 0u) | (latin1Linear ? 0x200u : 0u);
+    const std::uint32_t header[] = {0x54726965u, options, 2048u, 288u};
+    std::vector<std::uint8_t> bytes(sizeof(header) + 2048 * 2 + 288 * (is32 ? 4 : 2));
+    std::memcpy(bytes.data(), header, sizeof(header));
+    for (std::size_t index = sizeof(header); index < bytes.size(); ++index) bytes[index] = static_cast<std::uint8_t>(index * 31 + 7);
+    return bytes;
+}
+
+void ExpectUtrie(bool is32, bool latin1Linear) {
+    const auto data = Utrie(is32, latin1Linear);
+    const auto size = static_cast<std::int32_t>(data.size());
+    const std::string label = std::string("utrie_swap ") + (is32 ? "32" : "16") + (latin1Linear ? " linear" : "");
+    const UDataSwapper* ds = Open(false, true, U_ASCII_FAMILY);
+    UErrorCode hostStatus = U_ZERO_ERROR;
+    std::vector<std::uint8_t> expected(data.size(), 0xa5);
+    Require(utrie_swap(Reference, data.data(), size, expected.data(), &hostStatus) == size && U_SUCCESS(hostStatus), label + " host");
+    std::int32_t status = U_ZERO_ERROR;
+    Require(utrie_swap_nid_postfix(ds, data.data(), -1, nullptr, &status) == size && status == U_ZERO_ERROR, label + " preflight");
+    std::vector<std::uint8_t> out(data.size(), 0xa5);
+    Require(utrie_swap_nid_postfix(ds, data.data(), size, out.data(), &status) == size && status == U_ZERO_ERROR, label + " length");
+    Require(out == expected && out != data, label + " bytes differ from host utrie_swap");
+    const std::size_t dataStart = 16 + 2048 * 2;
+    for (std::size_t index = 0; index < data.size(); ++index) {
+        const std::size_t unit = index < 16 || (is32 && index >= dataStart) ? 4 : 2;
+        const std::size_t start = index < 16 ? 0 : index < dataStart ? 16 : dataStart;
+        const std::size_t offset = (index - start) % unit;
+        Require(out[index] == data[index - offset + (unit - 1 - offset)], label + " byte order");
+    }
+    Require(Calls > 0 && !Mismatch && Messages.empty(), label + " guest swapper calls");
+    ds = Open(true, false, U_ASCII_FAMILY);
+    std::vector<std::uint8_t> back(data.size(), 0xa5);
+    Require(utrie_swap_nid_postfix(ds, out.data(), size, back.data(), &status) == size && back == data, label + " round trip");
+}
+
 void ExpectError(const char* name, SwapFunction swap, const UDataSwapper* ds, const std::vector<std::uint8_t>& data,
     std::int32_t length, std::int32_t expected, const std::string& message) {
     std::vector<std::uint8_t> out(data.size(), 0xa5);
@@ -281,6 +316,21 @@ int main() {
     status = U_ZERO_ERROR;
     Require(unorm2_swap_nid_postfix(ds, nfkc.data(), static_cast<std::int32_t>(nfkc.size()), header.data(), &status) == 0 &&
         status == U_UNSUPPORTED_ERROR, "unorm2_swap version 5 without printError");
+    for (const bool is32 : {false, true}) {
+        for (const bool latin1Linear : {false, true}) ExpectUtrie(is32, latin1Linear);
+    }
+    const auto trie = Utrie(false, false);
+    ds = Open(false, true, U_ASCII_FAMILY);
+    ExpectError("utrie_swap short header", utrie_swap_nid_postfix, ds, trie, 15, U_INDEX_OUTOFBOUNDS_ERROR, "");
+    ExpectError("utrie_swap truncated", utrie_swap_nid_postfix, ds, trie, static_cast<std::int32_t>(trie.size()) - 1, U_INDEX_OUTOFBOUNDS_ERROR, "");
+    auto notTrie = trie;
+    notTrie[0] ^= 1;
+    ExpectError("utrie_swap signature", utrie_swap_nid_postfix, ds, notTrie, static_cast<std::int32_t>(notTrie.size()), U_INVALID_FORMAT_ERROR, "");
+    auto shortLinear = Utrie(false, true);
+    const std::uint32_t tooShort = 64;
+    std::memcpy(shortLinear.data() + 12, &tooShort, sizeof(tooShort));
+    ExpectError("utrie_swap linear Latin-1 too short", utrie_swap_nid_postfix, ds, shortLinear, -1, U_INVALID_FORMAT_ERROR, "");
+    ExpectError("utrie_swap null swapper", utrie_swap_nid_postfix, nullptr, trie, static_cast<std::int32_t>(trie.size()), U_ILLEGAL_ARGUMENT_ERROR, "");
     udata_closeSwapper(Reference);
     return 0;
 }

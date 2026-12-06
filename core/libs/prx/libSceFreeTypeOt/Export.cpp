@@ -149,7 +149,15 @@ int APS5_VABI sceFreeTypeOtOutlineGetBitmap_nid_no_patch(FreeType::GuestLibrary*
 APS5_EXPORT("4RRjK-Wd1lU", sceFreeTypeOtOutlineGetBitmap_nid_no_patch);
 
 int APS5_VABI FT_Render_Glyph_Internal_nid_postfix(FreeType::GuestLibrary* library, FreeType::GuestGlyphSlotRec* slot, std::int32_t renderMode) {
-    if (!library || !slot || !slot->face || slot->library != library) NotImplemented_nid_no_patch(__func__);
+    if (!library || !slot || !FreeTypeIsRegisteredLibrary_nid_no_patch(library)) NotImplemented_nid_no_patch(__func__);
+    FreeType::GuestGlyphSlotRec guestSlot{};
+    {
+        const int savedErrno = errno;
+        const bool copiedSlot = GuestCopyIn_nid_no_patch(&guestSlot, slot, sizeof(guestSlot));
+        errno = savedErrno;
+        if (!copiedSlot) NotImplemented_nid_no_patch(__func__);
+    }
+    if (!library->host || !guestSlot.face || guestSlot.library != library) NotImplemented_nid_no_patch(__func__);
     bool owned = false;
     for (const auto& face : library->faces) owned = owned || &face->slot == slot;
     if (!owned) NotImplemented_nid_no_patch(__func__);
