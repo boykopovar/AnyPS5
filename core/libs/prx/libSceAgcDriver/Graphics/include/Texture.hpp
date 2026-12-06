@@ -9,6 +9,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -143,6 +144,7 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
     // the source image's own (snapshots, views over other metadata); one per cache entry, so every
@@ -236,7 +238,11 @@ public:
     };
 
     void assign(std::size_t size, bool flag) {
-        words.assign((size + WordBits - 1u) / WordBits, flag ? ~std::uint64_t{0} : 0u);
+        const auto wordCount = (size + WordBits - 1u) / WordBits;
+        const auto retainedWords = std::min(words.size(), wordCount);
+        const auto fillWord = flag ? ~std::uint64_t{0} : 0u;
+        words.resize(wordCount, fillWord);
+        std::fill_n(words.begin(), retainedWords, fillWord);
         if (flag && size % WordBits != 0u) words.back() &= (std::uint64_t{1} << (size % WordBits)) - 1u;
         count = size;
     }
@@ -660,6 +666,8 @@ public:
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
     VkDeviceSize AllocationBytes() const { return memoryBytes; }
+    VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
+    bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
     bool AnyLayerPending() const;
 
 private:
