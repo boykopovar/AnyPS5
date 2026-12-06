@@ -28,6 +28,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureCache.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
 #include "prx/libSceAgcDriver/Execution/include/BdaFeatures.hpp"
@@ -5346,10 +5347,10 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
                 surface.dstSelY = 5;
                 surface.dstSelZ = 6;
                 surface.dstSelW = 7;
+                auto* backing = reinterpret_cast<std::uint8_t*>(surface.baseAddress);
+                std::memset(backing, 0x29, DescribeSurfaceGuestBytes(surface));
                 TextureDetiler detiler(context);
                 auto image = StorageTexture::Create(context, detiler, surface, 0);
-                auto* backing = reinterpret_cast<std::uint8_t*>(surface.baseAddress);
-                std::memset(backing, 0x29, image->GuestBytes());
                 writeWhite(image);
                 Require(StorageTexture::FindPending(surface.baseAddress, image->GuestBytes()) == image, "the capped alias fixture has no pending storage result");
                 auto& staged = *kept.emplace_back(std::make_unique<GuestBufferMemory>(context));
