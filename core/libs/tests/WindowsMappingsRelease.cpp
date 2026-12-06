@@ -240,6 +240,18 @@ static void CheckSectionEndingLessThanAPageEarlyIsMapped() {
     CloseHandle(section);
 }
 
+static void CheckFailedAliasUnmapReturns() {
+    static_assert(noexcept(std::declval<GuestArena::WindowsMappings&>().UnmapAlias(nullptr)));
+    constexpr std::size_t page = 65536;
+    auto* region = static_cast<unsigned char*>(VirtualAlloc(nullptr, page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(region != nullptr);
+    region[0] = 73;
+    GuestArena::WindowsMappings::Get().UnmapAlias(region + 16);
+    MEMORY_BASIC_INFORMATION kept{};
+    Require(VirtualQuery(region, &kept, sizeof kept) == sizeof kept && kept.State == MEM_COMMIT && region[0] == 73);
+    Require(VirtualFree(region, 0, MEM_RELEASE));
+}
+
 int main(int argc, char** argv) {
     try {
         if (argc == 2) CheckMetadataMismatch(static_cast<unsigned>(argv[1][0] - '0'));
@@ -250,6 +262,7 @@ int main(int argc, char** argv) {
             CheckOpenHostWriteCollected();
             CheckSectionEndingAPageEarlyIsRejected();
             CheckSectionEndingLessThanAPageEarlyIsMapped();
+            CheckFailedAliasUnmapReturns();
         }
     } catch (const std::exception& failure) {
         std::fprintf(stderr, "%s\n", failure.what());
