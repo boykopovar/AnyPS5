@@ -88,9 +88,12 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     VkDeviceSize released = 0;
     const auto exhausted = [](VkResult value) { return value == VK_ERROR_OUT_OF_DEVICE_MEMORY || value == VK_ERROR_OUT_OF_HOST_MEMORY || value == VK_ERROR_TOO_MANY_OBJECTS; };
     const auto failedHeap = [&](VkResult value) { return value == VK_ERROR_OUT_OF_DEVICE_MEMORY && allocation.memoryTypeIndex < memoryProperties.memoryTypeCount ? std::optional<std::uint32_t>(memoryProperties.memoryTypes[allocation.memoryTypeIndex].heapIndex) : std::nullopt; };
+    bool otherHeapsKept = false;
     if (exhausted(result)) {
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
-        reclaimed = trim(failedHeap(result));
+        const auto heap = failedHeap(result);
+        reclaimed = trim(heap);
+        otherHeapsKept = heap.has_value();
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
         if (reclaimed != 0) {
             memory = VK_NULL_HANDLE;
@@ -101,8 +104,14 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     if (exhausted(result)) {
         if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
-        if (released != 0) {
-            reclaimed += trim(failedHeap(result));
+        const auto heap = failedHeap(result);
+        VkDeviceSize trimmed = 0;
+        if (released != 0 || (otherHeapsKept && !heap.has_value())) {
+            trimmed = trim(heap);
+            otherHeapsKept = otherHeapsKept && heap.has_value();
+        }
+        reclaimed += trimmed;
+        if (released != 0 || trimmed != 0) {
             memory = VK_NULL_HANDLE;
             result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;
@@ -115,6 +124,16 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
         memory = VK_NULL_HANDLE;
         result = allocateMemory(device, &host, nullptr, &memory);
         ++attempts;
+        if (exhausted(result) && otherHeapsKept) {
+            const auto trimmed = trim(*hostType < memoryProperties.memoryTypeCount ? std::optional<std::uint32_t>(memoryProperties.memoryTypes[*hostType].heapIndex) : std::nullopt);
+            reclaimed += trimmed;
+            if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;
+            if (trimmed != 0) {
+                memory = VK_NULL_HANDLE;
+                result = allocateMemory(device, &host, nullptr, &memory);
+                ++attempts;
+            }
+        }
         if (result == VK_SUCCESS) {
             if (allocatedType != nullptr) *allocatedType = *hostType;
             MemoryAccounting::Record(device, memory, host, memoryProperties, operation);
