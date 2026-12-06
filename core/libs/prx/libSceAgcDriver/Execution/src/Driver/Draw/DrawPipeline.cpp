@@ -419,6 +419,13 @@ std::size_t DrawPipeline::ResumeDepth() {
     return Depth() / 2;
 }
 
+bool DrawPipeline::MoreQueuedBehindCommit() {
+    auto& pipeline = Queue0();
+    if (committerPipeline != &pipeline) return false;
+    std::lock_guard lock(pipeline.mutex);
+    return pipeline.items.size() > 1;
+}
+
 std::size_t DrawPipeline::QueuedItems() {
     auto& pipeline = Queue0();
     std::lock_guard lock(pipeline.mutex);

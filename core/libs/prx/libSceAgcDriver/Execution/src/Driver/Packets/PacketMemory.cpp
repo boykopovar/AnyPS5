@@ -612,6 +612,8 @@ void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
     const bool due = pending.has_value() && age >= labelIdleDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
     if (!due && !capped) return;
+    static const bool holdWhileQueued = std::getenv("APS5_LABEL_HOLD_WHILE_QUEUED") != nullptr;
+    if (holdWhileQueued && !capped && age < labelFlushBusyDeadline() && DrawPipeline::MoreQueuedBehindCommit()) return;
     const PerformanceTrace::SubmitCauseScope cause(due ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);
     localDevice->SubmitRecorded(true);
 }
