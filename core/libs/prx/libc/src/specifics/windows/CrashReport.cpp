@@ -721,6 +721,7 @@ DWORD WINAPI HangWatchdog(LPVOID param) {
     const auto seconds = static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(param));
     Sleep(static_cast<DWORD>(seconds * 1000ull));
     ArmDumpDeadline();
+    LibcRunEndFlush_nid_no_patch();
     Report("\nFATAL: timed dump after %llu s (APS5_HANG_DUMP_SECS); aborting\n", seconds);
     ReportCallTrace(g_watchdogScratch);
     ReportAllThreads(g_watchdogScratch);
