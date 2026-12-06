@@ -52,6 +52,7 @@ extern "C" {
 std::size_t NetCtlDefaultRoutes_nid_no_patch(const char*, std::size_t, NetCtlDefaultRoute*, std::size_t);
 #endif
 void NetCtlSetStunServers_nid_no_patch(const sockaddr_in*, std::size_t, int);
+unsigned int NetCtlInitCalls_nid_no_patch();
 
 }
 
@@ -108,6 +109,9 @@ void APS5_VABI UnregisterSelf(int event, void* arg) {
 }
 
 void CheckCallbacks() {
+    const unsigned int initCalls = NetCtlInitCalls_nid_no_patch();
+    Require(sceInetStatInit() == 0);
+    Require(NetCtlInitCalls_nid_no_patch() == initCalls + 1);
     int state = -1;
     Require(sceNetCtlGetState(&state) == 0);
     const int event = state == kStateIpObtained ? kEventIpObtained : kEventDisconnected;
@@ -155,7 +159,6 @@ void CheckCallbacks() {
     Require(sceNetCtlCheckCallback() == 0);
     Require(g_first.calls == 1 && g_second.calls == 2);
     Require(sceNetCtlInit() == 0);
-    Require(sceInetStatInit() == 0);
     Require(sceNetCtlUnregisterCallback(first) == 0);
     Require(sceNetCtlUnregisterCallback(second) == 0);
     Require(sceNetCtlUnregisterCallbackV6(v6) == 0);
