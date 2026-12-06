@@ -343,15 +343,15 @@ GuestLocale::OutputIterator APS5_VABI _ZNKSt7num_putIwSt19ostreambuf_iteratorIwS
     std::vector<std::uint16_t> text = WidenDigits(localeImpl, raw.data(), count);
     const GuestLocale::Facet* punct = StreamWideNumpunct(localeImpl);
     if (punct != nullptr) {
-        GuestLocale::Facet punctFacet{};
-        if (!CopyIn(punctFacet, punct) || punctFacet.vtable == nullptr) {
+        const auto* widePunct = reinterpret_cast<const GuestLocale::WideNumpunctFacet*>(punct);
+        GuestLocale::WideNumpunctFacet punctFacet{};
+        if (!CopyIn(punctFacet, widePunct) || punctFacet.base.vtable == nullptr) {
             throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable numpunct facet");
         }
         GuestLocale::WideNumpunctVtable vtable{};
-        if (!CopyIn(vtable, reinterpret_cast<const GuestLocale::WideNumpunctVtable*>(punctFacet.vtable))) {
+        if (!CopyIn(vtable, reinterpret_cast<const GuestLocale::WideNumpunctVtable*>(punctFacet.base.vtable))) {
             throw std::invalid_argument("num_put<wchar_t>::_Iput: unreadable numpunct vtable");
         }
-        const auto* widePunct = reinterpret_cast<const GuestLocale::WideNumpunctFacet*>(punct);
         const std::string grouping = TakeGrouping(widePunct, vtable);
         if (!grouping.empty() && static_cast<signed char>(grouping[0]) != CHAR_MAX && static_cast<signed char>(grouping[0]) > 0) {
             if (!vtable.thousandsSep || !IsExecutableAddress(reinterpret_cast<const void*>(vtable.thousandsSep))) {

@@ -250,6 +250,11 @@ void CheckGuestPointers() {
     std::memcpy(roLargePtr - sizeof(void*), &roLargeRaw, sizeof(roLargeRaw));
     roLargePtr[0] = 3;
     roLargePtr[1] = 0;
+    GuestLocale::Facet* builtinPunct = nullptr;
+    _ZNSt8numpunctIwE7_GetcatEPPKNSt6locale5facetEPKS1__nid_postfix(&builtinPunct, nullptr);
+    Require(builtinPunct != nullptr, "resolve built-in wide numpunct facet");
+    auto* straddlingPunct = reinterpret_cast<GuestLocale::Facet*>(guard - sizeof(GuestLocale::Facet));
+    std::memcpy(straddlingPunct, builtinPunct, sizeof(GuestLocale::Facet));
 #ifdef _WIN32
     DWORD previous = 0;
     Require(VirtualProtect(roPage, page, PAGE_READONLY, &previous) != 0, "protect readonly page");
@@ -393,6 +398,11 @@ void CheckGuestPointers() {
     Require(ThrowsInvalidArgument([&] {
         WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
     }), "rejects guard-page numpunct facet");
+
+    facets[punctId] = straddlingPunct;
+    Require(ThrowsInvalidArgument([&] {
+        WideIntegerPut(nullptr, GuestLocale::OutputIterator{false, &stream.buffer}, &customIos, u'*', &digit, 1);
+    }), "rejects wide numpunct facet whose derived fields extend into guard page");
 
     GuestLocale::WideNumpunctVtable malformedGroupingVtable = g_wideGroupVtable;
     malformedGroupingVtable.grouping = MalformedGrouping;
