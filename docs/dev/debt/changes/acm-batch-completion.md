@@ -2,7 +2,7 @@
 
 ## add Unknown function info
 
-- [ACM batch submission](../../../core/libs/prx/libSceAcm/Export.cpp) (libSceAcm) - `sceAcmBatchStartBuffers` consumes `batch_info[0]` in mode zero. The other modes and the return code for waiting on a batch ID not issued by the context are unknown and throw. Submission returns `SCE_ACM_ERROR_BAD_POINTER` on inaccessible host storage.
+- [ACM batch submission](../../../core/libs/prx/libSceAcm/Export.cpp) (libSceAcm) - `sceAcmBatchStartBuffers` consumes `batch_info[0]` in mode zero and accepts a null entry as an empty submission. Nonzero modes retain the host's descriptor-count validation without execution until their firmware semantics are known. Waiting on a batch ID not issued by the context throws. Submission returns `SCE_ACM_ERROR_BAD_POINTER` on inaccessible host storage.
 
 ## remove batches execute as silent no-ops
 
