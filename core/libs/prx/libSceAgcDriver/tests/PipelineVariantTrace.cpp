@@ -602,7 +602,7 @@ void CheckBootFileReplace() {
         std::filesystem::remove_all(Tracker::TemporaryPath(path, attempt), error);
     }
     WriteFile(path, header + record);
-    for (const auto* suffix : {".lock", ".tmp"}) {
+    for (const auto* suffix : {".lock", ".tmp", ".LOCK", ".Tmp"}) {
         const auto reserved = std::filesystem::path(path).concat(suffix);
         WriteFile(reserved, "");
         Tracker holder;

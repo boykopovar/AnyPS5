@@ -85,7 +85,8 @@ public:
     [[nodiscard]] static std::filesystem::path TemporaryPath(const std::filesystem::path& path, std::uint32_t attempt);
 
     [[nodiscard]] static bool ReservedName(const std::filesystem::path& path) {
-        const auto name = path.filename().string();
+        auto name = path.filename().string();
+        std::transform(name.begin(), name.end(), name.begin(), [](unsigned char c) { return static_cast<char>(c >= 'A' && c <= 'Z' ? c - 'A' + 'a' : c); });
         return name.ends_with(".lock") || name.ends_with(".tmp");
     }
 
