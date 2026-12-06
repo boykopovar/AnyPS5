@@ -657,12 +657,9 @@ namespace {
 
 constexpr std::int64_t DefaultFilebufBufferSize = 4096;
 
-void APS5_VABI UnimplementedFilebufDestroy(void*) {
-    NotImplemented_nid_no_patch("_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev");
-}
-
-void APS5_VABI UnimplementedFilebufDelete(void*) {
-    NotImplemented_nid_no_patch("_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED0Ev");
+void APS5_VABI DeleteFilebuf(void* self) {
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(self);
+    _ZdlPv_nid_postfix(self);
 }
 
 const LibcException::TypeRecord FilebufType{
@@ -703,8 +700,8 @@ constinit const FilebufCompleteVtable FilebufVtableObject{
     0,
     &FilebufType,
     {
-        UnimplementedFilebufDestroy,
-        UnimplementedFilebufDelete,
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix,
+        DeleteFilebuf,
         _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5imbueERKNS_6localeE_nid_postfix,
         _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix,
         _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekoffExNS_8ios_base7seekdirEj_nid_postfix,
@@ -772,4 +769,48 @@ extern "C" void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_ni
     }
     _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(buffer, nullptr, DefaultFilebufBufferSize);
     rollback.base = nullptr;
+}
+
+extern "C" void APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(void* self) {
+    auto* const buffer = static_cast<Filebuf*>(self);
+    const auto state = Read(buffer);
+    Write(&buffer->vtable, reinterpret_cast<const FilebufVtable*>(&FilebufVtableObject.methods));
+    if (state.file != nullptr) {
+        try {
+            static_cast<void>(_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(buffer));
+        } catch (...) {
+        }
+        try {
+            FileStream* const currentFile = Read(&buffer->file);
+            if (currentFile != nullptr) {
+                Write(&buffer->file, static_cast<FileStream*>(nullptr));
+                static_cast<void>(fclose_nid_postfix(currentFile));
+            }
+        } catch (...) {
+        }
+    }
+    const auto afterClose = Read(buffer);
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(Filebuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(Filebuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        buffer->external = nullptr;
+        buffer->externalWindow = {};
+        buffer->externalSize = 0;
+        buffer->internal = nullptr;
+        buffer->internalSize = 0;
+        buffer->ownsExternal = 0;
+        buffer->ownsInternal = 0;
+    }
+    if (afterClose.ownsExternal && afterClose.external != nullptr)
+        _ZdaPv_nid_postfix(afterClose.external);
+    if (afterClose.ownsInternal && afterClose.internal != nullptr &&
+        (!afterClose.ownsExternal || afterClose.internal != afterClose.external))
+        _ZdaPv_nid_postfix(afterClose.internal);
+    {
+        const GuestArena::HostWrite access(buffer, sizeof(LibcxxStreambuf));
+        if (!access.Open() || !GuestWritable_nid_no_patch(buffer, sizeof(LibcxxStreambuf)))
+            throw std::invalid_argument("libc++ filebuf: unwritable buffer state");
+        _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(reinterpret_cast<LibcxxStreambuf*>(buffer));
+    }
 }

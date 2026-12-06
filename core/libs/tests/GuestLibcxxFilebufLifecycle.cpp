@@ -10,6 +10,7 @@
 #include <cstring>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -159,11 +160,88 @@ void CheckConstructedState(const char* path) {
     _ZNSt3__115basic_streambufIcNS_11char_traitsIcEEED2Ev_nid_postfix(reinterpret_cast<LibcxxStreambuf*>(buffer));
 }
 
+void CheckDestructorNullRejected() {
+    bool threw = false;
+    try {
+        _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(nullptr);
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw, "destructor rejects null pointer");
+}
+
+void CheckDestructorFlushesOpenFile(const char* path) {
+    alignas(Filebuf) std::byte storage[sizeof(Filebuf)];
+    auto* const buffer = reinterpret_cast<Filebuf*>(storage);
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(buffer);
+    const auto* const filebufVtable = buffer->vtable;
+
+    Require(_ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4openEPKcj_nid_postfix(buffer, path, Out | Trunc) == buffer,
+            "open output file for destructor flush check");
+    const char payload[] = "flushed-by-dtor";
+    Require(buffer->vtable->xsputn(reinterpret_cast<LibcxxStreambuf*>(buffer), payload, sizeof(payload) - 1) ==
+            static_cast<std::int64_t>(sizeof(payload) - 1),
+            "write buffered output without explicit close");
+
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(buffer);
+
+    Require(buffer->file == nullptr, "destructor closes open file");
+    Require(buffer->ownsExternal == 0 && buffer->ownsInternal == 0, "destructor clears buffer ownership flags");
+    Require(buffer->external == nullptr && buffer->internal == nullptr, "destructor clears buffer pointers");
+    Require(buffer->vtable != nullptr && buffer->vtable != filebufVtable,
+            "destructor transitions vtable to basic_streambuf");
+    Require(ReadAll(path) == payload, "destructor flushes pending bytes to disk");
+    Require(std::remove(path) == 0, "remove temporary file after destructor flush");
+}
+
+void CheckDestructorOwnedAndBorrowedBuffers() {
+    alignas(Filebuf) std::byte unopenedStorage[sizeof(Filebuf)];
+    auto* const unopened = reinterpret_cast<Filebuf*>(unopenedStorage);
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(unopened);
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(unopened);
+    Require(unopened->file == nullptr && unopened->ownsExternal == 0 && unopened->ownsInternal == 0,
+            "unopened filebuf destroys cleanly");
+
+    alignas(Filebuf) std::byte borrowedStorage[sizeof(Filebuf)];
+    auto* const borrowed = reinterpret_cast<Filebuf*>(borrowedStorage);
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(borrowed);
+    char stackBuffer[64];
+    std::memset(stackBuffer, 'B', sizeof(stackBuffer));
+    Require(borrowed->vtable->setbuf(borrowed, stackBuffer, sizeof(stackBuffer)) == borrowed,
+            "install borrowed stack buffer");
+    Require(borrowed->external == stackBuffer && borrowed->ownsExternal == 0,
+            "borrowed buffer is not owned");
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(borrowed);
+    Require(stackBuffer[0] == 'B' && stackBuffer[sizeof(stackBuffer) - 1] == 'B',
+            "destructor does not corrupt or free borrowed buffer");
+
+    alignas(Filebuf) std::byte ownedBothStorage[sizeof(Filebuf)];
+    auto* const ownedBoth = reinterpret_cast<Filebuf*>(ownedBothStorage);
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(ownedBoth);
+    ownedBoth->internal = static_cast<char*>(_Znam_nid_postfix(64));
+    ownedBoth->internalSize = 64;
+    ownedBoth->ownsInternal = 1;
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEED1Ev_nid_postfix(ownedBoth);
+    Require(ownedBoth->ownsExternal == 0 && ownedBoth->ownsInternal == 0,
+            "destructor releases both owned external and owned internal buffers");
+
+    auto* const heapBuffer = static_cast<Filebuf*>(_Znwm_nid_postfix(sizeof(Filebuf)));
+    _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(heapBuffer);
+    heapBuffer->vtable->deleteObject(reinterpret_cast<LibcxxStreambuf*>(heapBuffer));
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
-    Require(argc == 2, "supply a temporary file path");
     ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
+    if (argc == 3 && std::string_view(argv[2]) == "--dtor") {
+        CheckDestructorNullRejected();
+        CheckDestructorFlushesOpenFile(argv[1]);
+        CheckDestructorOwnedAndBorrowedBuffers();
+        std::puts("PASS: libc++ filebuf destructor");
+        return 0;
+    }
+    Require(argc == 2, "supply a temporary file path");
     CheckNullRejected();
     CheckConstructedState(argv[1]);
     std::puts("PASS: libc++ filebuf constructor");
