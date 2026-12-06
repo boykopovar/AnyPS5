@@ -50,8 +50,8 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
     std::int64_t resume = -1;
     const std::int64_t logical = stream->TellSeekable();
     if (logical >= 0) {
-        if (stream->PushbackLive() && !stream->PushedBackBytes().empty()) {
-            kept = stream->PushedBackBytes();
+        if (const auto bytes = stream->PushedBackBytes(); !bytes.empty()) {
+            kept = bytes;
             resume = logical + static_cast<std::int64_t>(kept.size());
         } else {
             const std::int64_t descriptor = DescriptorPosition(native);
@@ -68,12 +68,20 @@ extern "C" int APS5_VABI fpurge_nid_postfix(FileStream* stream) {
 #else
     if (resume < 0 && ::fpurge(native) != 0) return -1;
 #endif
+    std::size_t restored = 0;
     if (resume >= 0) {
         SeekDescriptor(native, resume);
-        for (const char byte : kept) stream->PushBack(static_cast<unsigned char>(byte));
+        for (const char byte : kept) {
+            if (stream->PushBack(static_cast<unsigned char>(byte)) == EOF) break;
+            ++restored;
+        }
     }
+    const bool complete = restored == kept.size();
+    const int restoreError = errno;
+    kept.resize(restored);
     stream->GuestState().position = stream->GuestState().buffer;
-    stream->SyncUnlockedStatus();
-    for (const char byte : kept) stream->NotePushedBackByte(byte, stream->PushbackLive());
-    return 0;
+    stream->RefreshUnlockedStatus();
+    for (const char byte : kept) stream->NotePushedBackByte(byte);
+    if (!complete) errno = restoreError;
+    return complete ? 0 : -1;
 }
