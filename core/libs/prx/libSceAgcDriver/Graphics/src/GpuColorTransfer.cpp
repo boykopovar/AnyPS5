@@ -1,6 +1,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/shaders/ColorTransfer_spv.h"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PqToSdr.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/HalfFloatScanout.hpp"
 #include <array>
@@ -122,6 +123,7 @@ void GpuColorTransfer::Upload(std::uint64_t address, std::uint32_t newWidth, std
     prepare(newWidth, newHeight, newMode, newElementBytes);
     const ColorTargetLayout layout(width, height, mode, elementBytes);
     GuestMemory::Read(address, tiled->Bytes(), layout.Alignment());
+    PerformanceTrace::Transferred(TransferReason::PresentUpload, tiled->Bytes().size());
 }
 
 void GpuColorTransfer::convert(VkCommandBuffer commands, bool toTiled, bool swapRedBlue, bool tenBit, bool halfFloat, std::optional<float> pqWhiteNits) {
