@@ -20,6 +20,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace {
 
@@ -38,6 +39,7 @@ struct AcmContext {
 std::mutex g_mutex;
 std::unordered_map<AcmContextId, std::shared_ptr<AcmContext>> g_contexts;
 std::atomic<AcmContextId> g_nextContext{1};
+std::atomic<void (*)()> g_destroyWaitHook{nullptr};
 
 std::shared_ptr<AcmContext> FindContext(AcmContextId id) {
     std::lock_guard lock(g_mutex);
@@ -414,9 +416,13 @@ BatchResult ExecuteTransformJob(const TransformJob& job) {
 }
 
 bool GuestAccessible(std::uint64_t address, std::uint64_t bytes, bool write, std::vector<std::byte>& scratch) {
-    scratch.resize(bytes);
     auto* pointer = reinterpret_cast<void*>(address);
-    return GuestCopyIn_nid_no_patch(scratch.data(), pointer, bytes) && (!write || GuestCopyOut_nid_no_patch(pointer, scratch.data(), bytes));
+    if (write) {
+        const GuestArena::HostWrite guard(pointer, bytes);
+        return guard.Open() && GuestWritable_nid_no_patch(pointer, bytes);
+    }
+    scratch.resize(bytes);
+    return GuestCopyIn_nid_no_patch(scratch.data(), pointer, bytes);
 }
 
 bool JobAccessible(const TransformJob& job, std::vector<std::byte>& scratch) {
@@ -942,11 +948,17 @@ int APS5_VABI sceAcmContextCreate(AcmContextId* context) {
     return 0;
 }
 
+void AcmSetDestroyWaitHook_nid_no_patch(void (*hook)()) {
+    g_destroyWaitHook.store(hook, std::memory_order_release);
+}
+
 int APS5_VABI sceAcmContextDestroy(AcmContextId context) {
     if (context == 0) return SCE_ACM_ERROR_BAD_CONTEXT;
     const auto state = FindContext(context);
     if (state == nullptr) return SCE_ACM_ERROR_BAD_CONTEXT;
-    std::lock_guard contextLock(state->mutex);
+    std::unique_lock contextLock(state->mutex, std::defer_lock);
+    if (const auto hook = g_destroyWaitHook.load(std::memory_order_acquire); hook && !contextLock.try_lock()) hook();
+    if (!contextLock.owns_lock()) contextLock.lock();
     if (state->destroyed) return SCE_ACM_ERROR_BAD_CONTEXT;
     std::lock_guard registryLock(g_mutex);
     state->destroyed = true;

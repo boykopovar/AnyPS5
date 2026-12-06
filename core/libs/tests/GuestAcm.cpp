@@ -46,6 +46,20 @@ static void TestForwardTransformExecution() {
         Require(std::abs(spectrum[2 * bin + 1] - (bin == 0 ? 1.0f : 0.0f)) <= 1e-6f);
     }
     Require(spectrum[512] == -9.0f);
+#ifdef __linux__
+    const auto pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* const writeOnly = static_cast<std::byte*>(mmap(nullptr, pageSize, PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(writeOnly != MAP_FAILED);
+    auto* const writeOnlyId = reinterpret_cast<AcmBatchId*>(writeOnly + sizeof(spectrum));
+    outputs[0] = writeOnly;
+    info.offset = 0;
+    Require(sceAcm_FFT(&info, 512, 1, 0, sources, 0, outputs, 1) == 0);
+    Require(sceAcmBatchStartBuffer(context, commands, info.offset, nullptr, writeOnlyId) == 0);
+    Require(mprotect(writeOnly, pageSize, PROT_READ) == 0);
+    Require(*writeOnlyId == id + 1 && sceAcmBatchWait(context, *writeOnlyId, 0) == 0);
+    Require(std::memcmp(writeOnly, spectrum, 512 * sizeof(float)) == 0);
+    Require(munmap(writeOnly, pageSize) == 0);
+#endif
     Require(sceAcmContextDestroy(context) == 0);
 }
 
@@ -81,10 +95,15 @@ struct PausedAcmWrite {
     std::uintptr_t output;
     unsigned writes = 0;
     std::promise<void> entered;
+    std::promise<void> destroyBlocked;
     std::future<void> resume;
 };
 
 static PausedAcmWrite* pausedWrite;
+
+static void AcmDestroyBlocked() {
+    pausedWrite->destroyBlocked.set_value();
+}
 
 static void PauseAcmWrite(std::uintptr_t address, std::size_t) {
     if (address != pausedWrite->output || ++pausedWrite->writes != 2) return;
@@ -111,10 +130,12 @@ static void TestIndependentContexts(bool useBuffers) {
     const AcmBatchInfo* infos[]{&info};
 
     std::promise<void> resume;
-    PausedAcmWrite pause{reinterpret_cast<std::uintptr_t>(output), 0, {}, resume.get_future()};
+    PausedAcmWrite pause{reinterpret_cast<std::uintptr_t>(output), 0, {}, {}, resume.get_future()};
     auto entered = pause.entered.get_future();
+    auto destroyBlocked = pause.destroyBlocked.get_future();
     pausedWrite = &pause;
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(PauseAcmWrite);
+    AcmSetDestroyWaitHook_nid_no_patch(AcmDestroyBlocked);
     AcmBatchId submitted = 0;
     auto submit = std::async(std::launch::async, [&] {
         return useBuffers ? sceAcmBatchStartBuffers(submitting, 0, infos, nullptr, &submitted)
@@ -124,15 +145,16 @@ static void TestIndependentContexts(bool useBuffers) {
     auto destroy = std::async(std::launch::async, [&] { return sceAcmContextDestroy(submitting); });
     auto wait = std::async(std::launch::async, [&] { return sceAcmBatchWait(independent, completed, 0); });
     const auto independentWait = wait.wait_for(2s);
-    const auto sameContextDestroy = destroy.wait_for(0s);
+    const auto sameContextDestroy = destroyBlocked.wait_for(2s);
     resume.set_value();
     const auto submitResult = submit.get();
     const auto destroyResult = destroy.get();
     const auto waitResult = wait.get();
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    AcmSetDestroyWaitHook_nid_no_patch(nullptr);
     pausedWrite = nullptr;
 
-    Require(reached == std::future_status::ready && independentWait == std::future_status::ready && sameContextDestroy == std::future_status::timeout);
+    Require(reached == std::future_status::ready && independentWait == std::future_status::ready && sameContextDestroy == std::future_status::ready);
     Require(submitResult == 0 && submitted != 0 && destroyResult == 0 && waitResult == 0);
     for (std::size_t i = 0; i < 256; ++i) Require(output[i] == 1.0f);
     Require(output[256] == -9.0f);
@@ -567,7 +589,7 @@ int main() {
     Require(sceAcm_ConvReverb_SharedInput(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr) == BadPointer);
     Require(sceAcm_FFT(nullptr, 0, 0, 0, nullptr, 0, nullptr, 0) == BadPointer);
     alignas(128) std::byte commands[256]{};
-    alignas(128) std::uint32_t sourceData[256]{};
+    alignas(128) std::uint32_t sourceData[512]{};
     alignas(128) const void* sources[16]{sourceData};
     alignas(128) void* outputs[16]{sourceData};
     AcmBatchInfo commandBatch{commands, 0, sizeof(commands)};
