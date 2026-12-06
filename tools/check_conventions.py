@@ -247,6 +247,7 @@ class Check:
             source = raw.split("\n")
             stripped = cpp_text(raw)
             expanded = expand_abi_aliases(stripped).split("\n")
+            plain = stripped.split("\n")
             masked = cpp_text(raw, preserve_comments=True).split("\n")
             assembly = asm_exports(raw) if core and path.startswith("core/libs/prx/") else {}
             constants, starts = None, None
@@ -254,7 +255,7 @@ class Check:
                 bare = masked[number - 1]
                 if ("//" in bare or "/*" in bare) and not ALLOWED_COMMENT.match(bare) and not license_run(source, expanded, number - 1):
                     self.report("comment", path, number)
-                ext = EXTENSION.search(bare)
+                ext = EXTENSION.search(plain[number - 1])
                 if ext:
                     self.report("extension", path, number, ext.group(0))
                 if "alignas" in bare:
