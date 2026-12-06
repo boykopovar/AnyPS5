@@ -1182,7 +1182,7 @@ void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay
     }
     if (overlaps.empty()) return;
     for (const auto& overlap : overlaps) {
-        GuestMemory::CollectWrites(overlap.cBegin, static_cast<std::size_t>(overlap.cEnd - overlap.cBegin));
+        GuestMemory::CollectWritesUncached(overlap.cBegin, static_cast<std::size_t>(overlap.cEnd - overlap.cBegin));
     }
     auto& registry = Registry();
     std::lock_guard lock(registry.mutex);
