@@ -191,10 +191,20 @@ bool zeroUpper16(const IrValue* value, int depth = 0) {
             return true;
         case IrOpcode::Identity:
             return value->ArgumentCount() == 1u && zeroUpper16(value->Argument(0), depth + 1);
-        case IrOpcode::BitFieldUExtract:
-            return value->ArgumentCount() == 3u && value->Argument(2)->Resolve()->HasImmediate() && value->Argument(2)->Resolve()->ImmediateU32() <= 16u;
-        case IrOpcode::ShiftRightLogical32:
-            return value->ArgumentCount() == 2u && value->Argument(1)->Resolve()->HasImmediate() && value->Argument(1)->Resolve()->ImmediateU32() >= 16u;
+        case IrOpcode::BitFieldUExtract: {
+            if (value->ArgumentCount() != 3u) return false;
+            const IrValue* offset = value->Argument(1)->Resolve();
+            const IrValue* width = value->Argument(2)->Resolve();
+            if (!offset->HasImmediate() || !width->HasImmediate()) return false;
+            const std::uint32_t offsetBits = offset->ImmediateU32();
+            const std::uint32_t widthBits = width->ImmediateU32();
+            return offsetBits <= 32u && widthBits <= 16u && widthBits <= 32u - offsetBits;
+        }
+        case IrOpcode::ShiftRightLogical32: {
+            if (value->ArgumentCount() != 2u || !value->Argument(1)->Resolve()->HasImmediate()) return false;
+            const std::uint32_t shift = value->Argument(1)->Resolve()->ImmediateU32();
+            return shift >= 16u && shift < 32u;
+        }
         case IrOpcode::BitwiseAnd32: {
             if (value->ArgumentCount() != 2u) return false;
             const auto imm = anyImmediate(*value);
@@ -612,7 +622,10 @@ public:
                             changed = true;
                         }
                     }
-                    if (!changed) continue;
+                    if (!changed) {
+                        if (user->Opcode() == IrOpcode::CompositeConstructF32x2) pending.push_back(user);
+                        continue;
+                    }
                     states.at(user->Id()) = merged;
                     causes.at(user->Id()) = nextCause;
                     pending.push_back(user);
@@ -1083,7 +1096,7 @@ private:
         if (opcode == IrOpcode::BitwiseXor32) {
             const auto mask = anyImmediate(user);
             if (worst == Difference::NanPayloadF32) {
-                return {mask == 0x80000000u || mask == 0x00400000u ? Difference::NanPayloadF32 : Difference::Arbitrary, single};
+                return {mask == 0x80000000u ? Difference::NanPayloadF32 : Difference::Arbitrary, single};
             }
             if (isNanPayloadF16(worst) && mask.has_value()) {
                 if (*mask == 0x8000u || *mask == 0x80000000u || *mask == 0x80008000u) return {worst, worst == Difference::NanPayloadF16Both ? NanCause{} : single};

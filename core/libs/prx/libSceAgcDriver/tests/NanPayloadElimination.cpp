@@ -441,14 +441,25 @@ int main() {
     });
 
     passed &= run("packed f16 lane isolation drops selects only on the clamped lane", [] {
-        Builder b;
-        auto& packed = b.packedNanRule16(IrOpcode::FPAdd16x2, b.unknown(), b.unknown());
-        auto& low = b.clampF16(b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&packed, &b.constant(0xffffu)}), true);
-        auto& high = b.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&packed, &b.constant(16u)});
-        b.keep(low);
-        b.keep(high);
-        const auto stats = b.eliminate();
-        return stats.removedSelects == 3u;
+        const auto laneIsSelect = [](const IrValue& packed, bool highLane) {
+            const IrValue* value = packed.Argument(highLane ? 1u : 0u)->Resolve()->Argument(0)->Resolve();
+            if (highLane) value = value->Argument(0)->Resolve();
+            return value->Opcode() == IrOpcode::SelectU32;
+        };
+
+        Builder lowClamped;
+        auto& packedLow = lowClamped.packedNanRule16(IrOpcode::FPAdd16x2, lowClamped.unknown(), lowClamped.unknown());
+        lowClamped.keep(lowClamped.clampF16(lowClamped.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&packedLow, &lowClamped.constant(0xffffu)}), true));
+        lowClamped.keep(lowClamped.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&packedLow, &lowClamped.constant(16u)}));
+        const auto lowStats = lowClamped.eliminate();
+        if (lowStats.removedSelects != 3u || laneIsSelect(packedLow, false) || !laneIsSelect(packedLow, true)) return false;
+
+        Builder highClamped;
+        auto& packedHigh = highClamped.packedNanRule16(IrOpcode::FPAdd16x2, highClamped.unknown(), highClamped.unknown());
+        highClamped.keep(highClamped.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&packedHigh, &highClamped.constant(0xffffu)}));
+        highClamped.keep(highClamped.clampF16(highClamped.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&packedHigh, &highClamped.constant(16u)}), true));
+        const auto highStats = highClamped.eliminate();
+        return highStats.removedSelects == 3u && laneIsSelect(packedHigh, false) && !laneIsSelect(packedHigh, true);
     });
 
     passed &= run("chained packed f16 math clamped on both lanes drops selects while an observed branch stays", [] {
@@ -505,6 +516,71 @@ int main() {
         return true;
     });
 
+    passed &= run("PackHalf2x16 keeps selects when both components share a cause through bitcasts", [] {
+        for (const bool reversePairOrder : {false, true}) {
+            for (const bool observeHigh : {false, true}) {
+                Builder b;
+                auto& s = b.nanRule(IrOpcode::FPAdd32, b.unknown(), b.unknown());
+                auto& a = b.f32(s);
+                auto& bitcastChain = b.f32(b.bits(a));
+                auto& pair = reversePairOrder
+                    ? b.emit(IrOpcode::CompositeConstructF32x2, IrType::F32x2, {&bitcastChain, &a})
+                    : b.emit(IrOpcode::CompositeConstructF32x2, IrType::F32x2, {&a, &bitcastChain});
+                auto& packed = b.emit(IrOpcode::PackHalf2x16, IrType::U32, {&pair});
+                auto& low = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&packed, &b.constant(0xffffu)});
+                auto& high = b.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&packed, &b.constant(16u)});
+                b.keep(observeHigh ? b.clampF16(low, true) : high);
+                b.keep(observeHigh ? high : b.clampF16(high, true));
+                if (b.eliminate().removedSelects != 0u || !s.HasUses()) return false;
+            }
+        }
+        return true;
+    });
+
+    passed &= run("zeroUpper16 rejects out-of-range shift and bitfield extract counts", [] {
+        Builder oversizedShift;
+        auto& sIn = oversizedShift.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&oversizedShift.unknown(), &oversizedShift.constant(32u)});
+        auto& sSel = oversizedShift.select(oversizedShift.isNan16(sIn), oversizedShift.constant(0xfe00u), sIn);
+        oversizedShift.keep(oversizedShift.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&sSel, &oversizedShift.constant(16u)}));
+        if (oversizedShift.eliminate().removedSelects != 0u || !sSel.HasUses()) return false;
+
+        Builder overflowingExtract;
+        auto& eIn = overflowingExtract.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&overflowingExtract.unknown(), &overflowingExtract.constant(24u), &overflowingExtract.constant(16u)});
+        auto& eSel = overflowingExtract.select(overflowingExtract.isNan16(eIn), overflowingExtract.constant(0xfe00u), eIn);
+        overflowingExtract.keep(overflowingExtract.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&eSel, &overflowingExtract.constant(16u)}));
+        if (overflowingExtract.eliminate().removedSelects != 0u || !eSel.HasUses()) return false;
+
+        Builder dynamicOffset;
+        auto& dIn = dynamicOffset.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&dynamicOffset.unknown(), &dynamicOffset.unknown(), &dynamicOffset.constant(16u)});
+        auto& dSel = dynamicOffset.select(dynamicOffset.isNan16(dIn), dynamicOffset.constant(0xfe00u), dIn);
+        dynamicOffset.keep(dynamicOffset.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&dSel, &dynamicOffset.constant(16u)}));
+        if (dynamicOffset.eliminate().removedSelects != 0u || !dSel.HasUses()) return false;
+
+        Builder validExtract;
+        auto& vIn = validExtract.emit(IrOpcode::BitFieldUExtract, IrType::U32, {&validExtract.unknown(), &validExtract.constant(16u), &validExtract.constant(16u)});
+        auto& vSel = validExtract.select(validExtract.isNan16(vIn), validExtract.constant(0xfe00u), vIn);
+        validExtract.keep(validExtract.clampF16(vSel, true));
+        if (validExtract.eliminate().removedSelects != 1u || vSel.HasUses()) return false;
+
+        return true;
+    });
+
+    passed &= run("quiet-bit xor on widened f16 or f32 NaNs keeps repair selects", [] {
+        Builder widened;
+        auto& u = widened.unknown();
+        auto& sel = widened.select(widened.isNan16(u), widened.constant(0x7e00u), u);
+        auto& widenedBits = widened.bits(widened.convertF32FromF16Bits(sel));
+        widened.keep(widened.saturate(widened.emit(IrOpcode::BitwiseXor32, IrType::U32, {&widenedBits, &widened.constant(0x00400000u)})));
+        if (widened.eliminate().removedSelects != 0u || !sel.HasUses()) return false;
+
+        Builder float32;
+        auto& sum = float32.nanRule(IrOpcode::FPAdd32, float32.unknown(), float32.unknown());
+        float32.keep(float32.saturate(float32.emit(IrOpcode::BitwiseXor32, IrType::U32, {&sum, &float32.constant(0x00400000u)})));
+        if (float32.eliminate().removedSelects != 0u || !sum.HasUses()) return false;
+
+        return true;
+    });
+
     passed &= run("through Recompile, clamped add and multiply stored to a buffer drops the NaN tests an unclamped one keeps", [] {
         std::array<std::uint32_t, 6> clamped{
             0x06020100u,
@@ -550,7 +626,7 @@ int main() {
                 scalarUnclamped[1] = opcode;
                 const auto kept = NanTests(Recompiled(scalarUnclamped, nativeF16), 0x7c00u);
                 const auto left = NanTests(Recompiled(scalarClamped, nativeF16), 0x7c00u);
-                if (kept <= 1u || left >= kept) {
+                if (kept <= 1u || left != 1u) {
                     std::fprintf(stderr, "  scalar f16 (native=%d) %08x: %zu NaN16 tests with clamp, %zu without\n", nativeF16 ? 1 : 0, opcode, left, kept);
                     return false;
                 }
