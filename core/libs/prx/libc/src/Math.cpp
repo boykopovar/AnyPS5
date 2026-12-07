@@ -4045,9 +4045,13 @@ static void SincosHost(double x, double& sine, double& cosine) {
     }
 }
 
+extern "C" void SincosHost_nid_no_patch(double x, double* sine, double* cosine) {
+    SincosHost(x, *sine, *cosine);
+}
+
 void APS5_VABI sincos_nid_postfix(double x, double* sinp, double* cosp) {
     double sine, cosine;
-    SincosHost(x, sine, cosine);
+    SincosHost_nid_no_patch(x, &sine, &cosine);
     if (!GuestCopyOut_nid_no_patch(sinp, &sine, sizeof(sine))) GuestFault_nid_no_patch(__func__);
     if (!GuestCopyOut_nid_no_patch(cosp, &cosine, sizeof(cosine))) GuestFault_nid_no_patch(__func__);
 }
