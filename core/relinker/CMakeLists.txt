@@ -939,6 +939,9 @@ if(BUILD_TESTING)
         add_test(NAME guest_tls_export_references COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_tls_export_references.py $<TARGET_FILE:relinker>)
         set_tests_properties(guest_tls_export_references PROPERTIES TIMEOUT 30)
+        add_test(NAME windows_executable_tls_imports COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_windows_executable_tls_imports.py $<TARGET_FILE:relinker>)
+        set_tests_properties(windows_executable_tls_imports PROPERTIES TIMEOUT 30)
         add_test(NAME tls_initial_image COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_tls_initial_image.py $<TARGET_FILE:relinker>)
         set_tests_properties(tls_initial_image PROPERTIES TIMEOUT 20)
@@ -1178,6 +1181,9 @@ if(BUILD_TESTING)
         add_test(NAME guest_import_slot_addends COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_guest_import_slot_addends.py $<TARGET_FILE:relinker>)
         set_tests_properties(guest_import_slot_addends PROPERTIES TIMEOUT 60)
+        add_test(NAME local_defined_relocations COMMAND ${Python3_EXECUTABLE}
+            ${CMAKE_CURRENT_SOURCE_DIR}/relinker/tests/test_local_defined_relocations.py $<TARGET_FILE:relinker>)
+        set_tests_properties(local_defined_relocations PROPERTIES TIMEOUT 20)
         foreach(symbolInput IN ITEMS executable guest)
             foreach(symbolRelocation IN ITEMS 1 6 7)
                 add_test(NAME restricted_undefined_symbols_${symbolInput}_${symbolRelocation} COMMAND ${Python3_EXECUTABLE}

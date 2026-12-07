@@ -16,7 +16,7 @@ def main(argv=None):
     args = parser.parse_args(argv)
     def load(path):
         try:
-            return checks(path)
+            return checks(path, for_seed=False)
         except (OSError, ValueError) as error:
             parser.error(f"{path}: {error}")
     before, after = load(args.baseline), load(args.candidate)
