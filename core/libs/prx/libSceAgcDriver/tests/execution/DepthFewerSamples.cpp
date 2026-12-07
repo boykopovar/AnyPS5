@@ -817,15 +817,6 @@ void MemoryWritingPixelShaderRefusedThenShutdown() {
     }
 }
 
-void SkipUnsupportedLocations(const std::function<void()>& run, const char* skipped) {
-    try {
-        run();
-    } catch (const std::exception& error) {
-        if (std::string_view(error.what()).find("custom sample locations require VK_EXT_sample_locations support") == std::string_view::npos) throw;
-        std::puts(skipped);
-    }
-}
-
 }
 
 int main(int argc, char** argv) {
@@ -849,6 +840,10 @@ int main(int argc, char** argv) {
         AgcDriverResolveShaderAbi_nid_postfix(&StorePixelHeader.shader, pixelContext, {});
         const bool stencilWriting = argc == 2 && std::string_view(argv[1]) == "--stencil-writing-color";
         if (stencilWriting) {
+            if (!SampleRateShading) {
+                std::puts("skipped, the stencil-writing color test needs sampleRateShading");
+                return VulkanTestSkipped;
+            }
 #ifdef _WIN32
             Require(GuestArena::GuestArenaAvailable_nid_postfix() && GuestArena::GuestArenaWriteWatched_nid_postfix(), "the stencil-writing color test needs the guest arena reserved with page write watching");
             DepthMemory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(PlaneBytes * 2, PlaneBytes));
@@ -875,9 +870,9 @@ int main(int argc, char** argv) {
         }
         std::fill(EqaaCmask, EqaaCmask + ColorBlockBytes, std::byte{0xff});
         if (stencilWriting) {
-            StencilWritingColorCollapses(0x622ae6aeu, "the standard four-sample locations");
-            StencilWritingColorCollapses(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
-            SkipUnsupportedLocations([] { StencilWritingColorCollapses(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317)"); }, "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case is skipped, the device lacks VK_EXT_sample_locations for its sample count");
+            if (Runs(Placed(StandardFourSampleLocations, 2u), "the standard four-sample locations case is skipped, the device lacks VK_EXT_sample_locations for its leading two samples")) StencilWritingColorCollapses(StandardFourSampleLocations, "the standard four-sample locations");
+            if (Runs(Placed(0x4cc4a66au, 2u) && Placed(0x4cc4a66au, 4u), "the custom (-6,6), (6,-6), (4,-4), (-4,4) locations case is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) StencilWritingColorCollapses(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
+            if (Runs(Placed(0x22eea66au, 2u) && Placed(0x22eea66au, 4u), "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) StencilWritingColorCollapses(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317)");
             AgcDriverShutdown_nid_postfix();
 #ifdef _WIN32
             {
