@@ -5498,17 +5498,23 @@ void verifyGuardedTableOffset() {
         compiles(siblingRequest, "guarded table offset: the sibling-read table did not compile");
     });
 
-    const auto reloadedSiblings = program({0x7e220500u, 0xbf06800cu, 0xbf850007u, 0x9310a011u, 0xf4080100u, 0xfa000000u, 0xbf8cc07fu, 0xf42c0502u, 0x20000000u, 0xbf820006u, 0x9310a011u, 0xf4080100u, 0xfa000000u, 0xbf8cc07fu, 0xf42c0502u, 0x20000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u});
+    const auto reloadedSiblings = [&](std::uint32_t heapOffset) {
+        return program({0x7e220500u, 0xbf06800cu, 0xbf850007u, 0x9310a011u, 0xf4080100u, heapOffset, 0xbf8cc07fu, 0xf42c0502u, 0x20000000u, 0xbf820006u, 0x9310a011u, 0xf4080100u, heapOffset, 0xbf8cc07fu, 0xf42c0502u, 0x20000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u});
+    };
     attempt("the sibling heap reloads", [&] {
+        const auto reloadedPlan = GetResourcePlan(TableRequest(reloadedSiblings(0xfa000000u), userData));
+        check(reloadedPlan->info.images.size() == 1u && reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value(), "guarded table offset: T# reads in two branches through the heap V# each branch loaded again from the same SRT slot were not planned as one table");
+    });
+    attempt("the sibling heap reads at a runtime offset", [&] {
         bool refused = false;
         try {
-            const auto reloadedPlan = GetResourcePlan(TableRequest(reloadedSiblings, userData));
+            const auto reloadedPlan = GetResourcePlan(TableRequest(reloadedSiblings(0x22000000u), userData));
             refused = reloadedPlan->info.images.size() != 1u || !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
         } catch (const std::runtime_error& error) {
             refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
-            check(refused, std::string("guarded table offset: the sibling heap reloads failed with an unexpected error: ") + error.what());
+            check(refused, std::string("guarded table offset: the sibling heap reads at a runtime offset failed with an unexpected error: ") + error.what());
         }
-        check(refused, "guarded table offset: T# reads in two branches through heap V#s each branch loaded again were planned as one table through the first heap read");
+        check(refused, "guarded table offset: T# reads in two branches through heap V#s each branch read at a runtime offset were planned as one table through the first heap read");
     });
 
     heap[1] = heap[0];
