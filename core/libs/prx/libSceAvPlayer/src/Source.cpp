@@ -20,6 +20,7 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavformat/avio.h>
+#include <libavutil/common.h>
 #include <libavutil/mathematics.h>
 #include <libavutil/mem.h>
 #include <libswresample/swresample.h>
@@ -60,11 +61,17 @@ std::uint64_t StreamDuration(const AVFormatContext& format, const AVStream& stre
     return duration != 0 ? duration : ToMillis(format.duration, AVRational{1, AV_TIME_BASE});
 }
 
-std::uint64_t FrameMillis(const AVFrame& frame, AVRational timeBase) {
+std::int64_t SourceStart(const AVFormatContext& format) {
+    return format.start_time == AV_NOPTS_VALUE ? 0 : format.start_time;
+}
+
+std::uint64_t FrameMillis(const AVFormatContext& format, const AVFrame& frame, AVRational timeBase) {
     auto timestamp = frame.best_effort_timestamp;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pts;
     if (timestamp == AV_NOPTS_VALUE) timestamp = frame.pkt_dts;
-    return ToMillis(timestamp, timeBase);
+    if (timestamp == AV_NOPTS_VALUE || timeBase.num <= 0 || timeBase.den <= 0) return 0;
+    const auto origin = av_rescale_q(SourceStart(format), AVRational{1, AV_TIME_BASE}, timeBase);
+    return ToMillis(av_sat_sub64(timestamp, origin), timeBase);
 }
 
 bool IsStreamSupported(const AVStream& stream) {
@@ -774,9 +781,11 @@ private:
     }
 
     void seek(std::uint64_t milliseconds) {
-        const auto target = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
+        const auto position = static_cast<std::int64_t>(std::min<std::uint64_t>(milliseconds, static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() / 1000)) * 1000);
+        const auto origin = SourceStart(*format);
+        const auto target = av_sat_add64(origin, position);
         if (avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), target, target, 0) < 0) {
-            avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), 0, 0, 0);
+            avformat_seek_file(format, -1, std::numeric_limits<std::int64_t>::min(), origin, origin, 0);
         }
     }
 
@@ -1044,7 +1053,7 @@ private:
 
     bool deliverVideo(Decoder& decoder, const AVFrame& frame) {
         const int index = decoder.stream;
-        const auto timestamp = FrameMillis(frame, format->streams[index]->time_base);
+        const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
         std::uint64_t epoch = 0;
         std::uint64_t skipBefore = 0;
         bool seamless = false;
@@ -1115,7 +1124,7 @@ private:
 
     bool deliverAudio(Decoder& decoder, const AVFrame& frame) {
         const int index = decoder.stream;
-        const auto timestamp = FrameMillis(frame, format->streams[index]->time_base);
+        const auto timestamp = FrameMillis(*format, frame, format->streams[index]->time_base);
         const auto channels = frame.ch_layout.nb_channels;
         if (channels <= 0 || channels > static_cast<int>(AudioMaxChannels) || frame.sample_rate <= 0) {
             events.OnError();
