@@ -184,13 +184,16 @@ static void CheckPointerImportsAgainstStores() {
         });
 
         Require(mappings.BeginPointerImport(start, 65536));
-        ExpectStoreWaits(mappings, start, 65536, start + 4096);
+        Require(mappings.BeginPointerImport(start, 65536));
         std::atomic<bool> nested{false};
         std::thread late([&] {
             Require(mappings.BeginHostWrite(start + 4096, 64));
             nested.store(true, std::memory_order_release);
             mappings.EndHostWrite(start + 4096, 64);
         });
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        Require(!nested.load(std::memory_order_acquire));
+        mappings.EndPointerImport(start, 65536);
         std::this_thread::sleep_for(std::chrono::milliseconds(100));
         Require(!nested.load(std::memory_order_acquire));
         mappings.EndPointerImport(start, 65536);
