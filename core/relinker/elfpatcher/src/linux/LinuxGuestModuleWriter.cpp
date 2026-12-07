@@ -17,6 +17,8 @@ namespace Elfpatcher {
 
 namespace {
 
+constexpr std::uint64_t kGuestLoadAlignmentLimit = 0x80000000;
+
 void validateRelroCoverage(
     const std::vector<Domain::ProgramHeader>& inputHeaders,
     Domain::ProgramHeader& relro
@@ -88,7 +90,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         if (header.Type != 1 && header.Type != 7 && header.Type != 0x6474e550 && header.Type != PT_GNU_STACK) continue;
         if (header.Type == 1) {
             end = std::max(end, header.MappedAddress + header.MemorySize);
-            if (header.Flags == 0) continue;
+            if (header.Flags == 0 || header.MemorySize == 0) continue;
             header.Flags |= 4;
         }
         if (header.Type == 7) header.Alignment = std::max<std::uint64_t>(header.Alignment, 1);
@@ -137,14 +139,8 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         Io::AppendString(strings, value);
         return offset;
     };
-    bool needsTlsResolver = false;
-    for (std::size_t index = 1; index < image.Symbols.size(); ++index) {
-        const auto& symbol = image.Symbols[index];
-        if (image.UsePlatformTlsResolver && symbol.Section == 0 && symbol.Name == "vNe1w4diLCs") {
-            Io::WriteU32(symbols, index * 24, addString("__tls_get_addr"));
-            needsTlsResolver = true;
-        }
-    }
+    for (const auto index : image.PlatformTlsResolverImports)
+        Io::WriteU32(symbols, index * 24, addString("__tls_get_addr"));
     std::optional<std::uint64_t> zeroExportThunk;
     for (std::size_t index = 1; index < image.Symbols.size(); ++index) {
         const auto& symbol = image.Symbols[index];
@@ -188,7 +184,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
     }
     std::vector<std::uint64_t> needed;
     for (const auto& dependency : dependencies) needed.push_back(addString(dependency));
-    if (needsTlsResolver) needed.push_back(addString("ld-linux-x86-64.so.2"));
+    if (!image.PlatformTlsResolverImports.empty()) needed.push_back(addString("ld-linux-x86-64.so.2"));
     const auto addUndefinedImport = [&](const std::string& name) {
         const auto nameOffset = addString(name);
         const auto entry = symbols.size();
@@ -438,6 +434,7 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         if (headers[index].Type == 1) order.push_back(index);
     std::vector<std::vector<std::uint8_t>> prefixes(headers.size());
     std::vector<bool> moved(headers.size(), false);
+    std::vector<std::uint64_t> copyStarts(headers.size(), 0);
     auto cursor = static_cast<std::uint64_t>(bytes.size() + phCount * 56);
     for (std::size_t position = 0; position < order.size(); ++position) {
         auto& load = headers[order[position]];
@@ -447,12 +444,10 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         const auto pageStart = load.MappedAddress - prefix;
         std::vector<std::uint8_t> page(static_cast<std::size_t>(prefix), 0);
         std::vector<bool> covered(static_cast<std::size_t>(prefix), false);
-        bool sharesMoved = false;
         for (std::size_t below = 0; below < position; ++below) {
             const auto& other = sources[order[below]];
             const auto start = std::max(other.MappedAddress, pageStart);
             const auto end = std::min(other.MappedAddress + other.MemorySize, load.MappedAddress);
-            if (start < end && moved[order[below]]) sharesMoved = true;
             for (auto address = start; address < end; ++address) {
                 const auto relative = address - other.MappedAddress;
                 covered[static_cast<std::size_t>(address - pageStart)] = true;
@@ -461,14 +456,16 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
         }
         const auto mapped = load.Offset - prefix;
         bool differs = !congruent;
-        for (std::size_t index = 0; index < page.size() && !differs && sharesMoved; ++index)
+        for (std::size_t index = 0; index < page.size() && !differs; ++index)
             differs = covered[index] && bytes[static_cast<std::size_t>(mapped) + index] != page[index];
         if (!differs) continue;
-        if (load.Alignment > kDefaultLoadAlignment)
-            throw Domain::RelinkerException("Guest PT_LOAD sharing a page with a moved load is aligned above the page", load.MappedAddress);
-        cursor = Io::AlignUp64(cursor, kDefaultLoadAlignment) + prefix;
-        load.Offset = cursor;
-        cursor += load.FileSize;
+        const auto alignment = std::max<std::uint64_t>(load.Alignment, kDefaultLoadAlignment);
+        if (alignment >= kGuestLoadAlignmentLimit)
+            throw Domain::RelinkerException("Guest PT_LOAD alignment is too large to place after a shared page", load.MappedAddress);
+        const auto start = Io::AlignUp64(cursor, alignment) + load.MappedAddress % alignment - prefix;
+        load.Offset = start + prefix;
+        cursor = load.Offset + load.FileSize;
+        copyStarts[order[position]] = start;
         prefixes[order[position]] = std::move(page);
         moved[order[position]] = true;
     }
@@ -486,7 +483,9 @@ std::vector<std::uint8_t> GuestModuleWriter::WriteLinux(const Relinker::GuestIma
     }
     for (const auto index : order) {
         if (!moved[index]) continue;
-        Io::AlignBuffer(bytes, static_cast<std::size_t>(kDefaultLoadAlignment));
+        if (bytes.size() > copyStarts[index])
+            throw Domain::RelinkerException("Guest load copy overlaps the output", sources[index].MappedAddress);
+        bytes.resize(static_cast<std::size_t>(copyStarts[index]), 0);
         bytes.insert(bytes.end(), prefixes[index].begin(), prefixes[index].end());
         const auto offset = bytes.size();
         bytes.resize(offset + static_cast<std::size_t>(sources[index].FileSize));
