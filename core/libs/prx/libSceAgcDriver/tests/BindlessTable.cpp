@@ -164,6 +164,7 @@ public:
             enabled12.timelineSemaphore = supported12.timelineSemaphore == VK_TRUE && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
+            enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
             timestampBits = selectedTimestampBits;
             const float priority = 1;
             VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
@@ -740,8 +741,14 @@ void discardTests(const Device& device) {
     Require(Mismatches(initial->Bytes(), Threads, [&](std::uint32_t id) { return fixture.Expected(id, Iterations, false, imageOf, modeOf); }, "initial lookup before discard") == 0u, "initial lookup before discard failed");
     Require(!table.TakeMisses().empty(), "missing keys were not reported before ForgetReportedMisses");
     table.ForgetReportedMisses();
-    const auto changed = std::ranges::find_if(fixture.order, [](std::uint32_t key) { return key < Records; });
-    Require(changed != fixture.order.end(), "the discard fixture does not sample a resident key");
+    std::optional<std::uint32_t> changed;
+    for (std::uint32_t id = 0; id < Threads && !changed; ++id) {
+        for (std::uint32_t iteration = 0; iteration < Iterations && !changed; ++iteration) {
+            const auto key = fixture.order[(id * 7u + iteration * 131u) & fixture.listMask];
+            if (key < Records) changed = key;
+        }
+    }
+    Require(changed.has_value(), "the discard fixture does not sample a resident key");
     const auto updated = *changed;
     ++modeOf[updated];
     Require(table.Insert(RecordKey(updated), DeviceImageValue{fixture.slots[updated], modeOf[updated], 0u, 0u}) == DeviceImageKeys::Insertion::Updated,
