@@ -407,7 +407,7 @@ void encodeStage(Writer& writer, const ShaderRecompiler::RecompileResult& result
     writer.U32(result.splitStateLanes);
     writer.U32(result.scratchPoolSlotDwords);
     writer.U32(result.workgroupMemoryDwords);
-    writer.Raws(std::span<const std::byte>(result.pushConstants));
+    writer.U64(result.pushConstants.size());
     writer.Bool(result.readsDepthRemapPush);
     writer.Raws(std::span<const std::uint32_t>(result.stencilReferences));
     writer.Bool(result.bdaWrites);
@@ -448,7 +448,9 @@ bool decodeStage(std::span<const std::byte> bytes, ShaderRecompiler::RecompileRe
     result.splitStateLanes = reader.U32();
     result.scratchPoolSlotDwords = reader.U32();
     result.workgroupMemoryDwords = reader.U32();
-    reader.Raws(result.pushConstants, 65536u);
+    const auto pushBytes = reader.U64();
+    if (!reader.Ok() || pushBytes > 65536u) return false;
+    result.pushConstants.resize(static_cast<std::size_t>(pushBytes));
     result.readsDepthRemapPush = reader.Bool();
     reader.Raws(result.stencilReferences, 65536u);
     result.bdaWrites = reader.Bool();

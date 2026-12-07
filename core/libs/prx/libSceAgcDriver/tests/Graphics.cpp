@@ -15532,7 +15532,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
                     Require(!DecodePipelineJournalStage(std::span(bytes).first(length), truncated), "a truncated journal stage decoded");
                 }
                 Require(stored.Identity() == full.Identity() && DescribedPipelineIdentity(stored) == DescribedPipelineIdentity(full), "a journal stage changed the pipeline identity");
-                Require(stored.spirv == full.spirv && stored.specialization == full.specialization && stored.pushConstants == full.pushConstants && stored.readsDepthRemapPush == full.readsDepthRemapPush && stored.stencilReferences == full.stencilReferences && stored.bdaWrites == full.bdaWrites && stored.scratchPoolSlotDwords == full.scratchPoolSlotDwords && stored.splitStateLanes == full.splitStateLanes && stored.workgroupMemoryDwords == full.workgroupMemoryDwords && stored.functionLdsBuffer == full.functionLdsBuffer && stored.meshWindowBuffer == full.meshWindowBuffer && stored.hostSubgroupSize == full.hostSubgroupSize && stored.fullSubgroups == full.fullSubgroups, "a journal stage lost a field pipeline creation reads");
+                Require(stored.spirv == full.spirv && stored.specialization == full.specialization && stored.pushConstants.size() == full.pushConstants.size() && stored.readsDepthRemapPush == full.readsDepthRemapPush && stored.stencilReferences == full.stencilReferences && stored.bdaWrites == full.bdaWrites && stored.scratchPoolSlotDwords == full.scratchPoolSlotDwords && stored.splitStateLanes == full.splitStateLanes && stored.workgroupMemoryDwords == full.workgroupMemoryDwords && stored.functionLdsBuffer == full.functionLdsBuffer && stored.meshWindowBuffer == full.meshWindowBuffer && stored.hostSubgroupSize == full.hostSubgroupSize && stored.fullSubgroups == full.fullSubgroups, "a journal stage lost a field pipeline creation reads");
                 Require(stored.fragmentParameters.size() == full.fragmentParameters.size() && stored.bindings.size() == full.bindings.size(), "a journal stage lost parameters or bindings");
                 for (std::size_t index = 0; index < full.fragmentParameters.size(); ++index) {
                     const auto& left = stored.fragmentParameters[index];
@@ -15556,6 +15556,17 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
                 Require(DecodePipelineJournalStage(EncodePipelineJournalStage(full), stored), "a journal stage does not decode");
                 return stored;
             };
+            {
+                auto otherPush = fragment;
+                std::ranges::fill(otherPush.pushConstants, std::byte{0xa5});
+                Require(EncodePipelineJournalStage(otherPush) == EncodePipelineJournalStage(fragment), "a journal stage stored the push constant values of the invocation that recorded it");
+                const std::array<CompiledShader, 2> otherShaders{{{Stage::Vertex, &vertex, 0}, {Stage::Fragment, &otherPush, PipelinePushSlotBytes}}};
+                std::vector<std::byte> recordedKey;
+                std::vector<std::byte> otherKey;
+                BuildPipelineStoreKey(recordedKey, context, state, input, layouts.View(), shaders, VK_IMAGE_LAYOUT_GENERAL);
+                BuildPipelineStoreKey(otherKey, context, state, input, DescribeSetLayouts(context, otherShaders).View(), otherShaders, VK_IMAGE_LAYOUT_GENERAL);
+                Require(!recordedKey.empty() && recordedKey == otherKey, "an invocation with other push constant values keys another pipeline than the journaled one");
+            }
             const auto storedVertex = storedOf(vertex);
             const auto storedFragment = storedOf(fragment);
             const std::array<CompiledShader, 2> storedShaders{{{Stage::Vertex, &storedVertex, 0}, {Stage::Fragment, &storedFragment, PipelinePushSlotBytes}}};
