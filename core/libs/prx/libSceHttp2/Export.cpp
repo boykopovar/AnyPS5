@@ -592,16 +592,6 @@ int APS5_VABI sceHttp2AuthCacheFlush(int lib_http2_ctx_id) {
     return FindHandle(lib_http2_ctx_id, Http2Kind::Context) ? 0 : ERROR_INVALID_ID;
 }
 
-int APS5_VABI sceHttp2CookieExport(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceHttp2CookieImport(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceHttp2GetAuthEnabled(int id, int* is_enable) {
     return Read(id, [&](const auto& settings) {
         if (!is_enable) throw std::invalid_argument("sceHttp2GetAuthEnabled: null out-pointer");
@@ -693,4 +683,8 @@ extern "C" void Http2SetCheckHook_nid_no_patch(Http2::CheckHook hook) {
 
 extern "C" void Http2SetWriteHook_nid_no_patch(Http2::WriteHook hook) {
     Http2::WriteHookSlot().store(hook, std::memory_order_release);
+}
+
+extern "C" void Http2SetReadHook_nid_no_patch(Http2::ReadHook hook) {
+    Http2::ReadHookSlot().store(hook, std::memory_order_release);
 }

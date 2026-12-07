@@ -375,6 +375,16 @@ class MainTests(unittest.TestCase):
         self.assertEqual(calls, [])
         self.assertIn("would change #7", out)
 
+    def test_rejects_nonpositive_queue_issue_before_discovering_repository(self):
+        for issue in ("0", "-1"):
+            with self.subTest(issue=issue):
+                with patch("pr_ready.pr_labels.repository") as repository, \
+                        contextlib.redirect_stderr(io.StringIO()) as errors, self.assertRaises(SystemExit) as status:
+                    pr_ready.main(["--issue", issue])
+                self.assertEqual(status.exception.code, 2)
+                self.assertIn("--issue must be positive", errors.getvalue())
+                repository.assert_not_called()
+
     def test_the_issue_body_is_updated(self):
         calls = []
         self.run_main(["--issue", "3"], [node(number=7)], calls)

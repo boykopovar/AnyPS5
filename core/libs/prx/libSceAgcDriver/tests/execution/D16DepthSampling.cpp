@@ -883,7 +883,8 @@ void RequireStoreOverwrite(AgcDriver::VulkanDevice& device, const Context& conte
     ClearDepthSurfaces(context.device);
 }
 
-void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, const Context& context, const Shaders& shaders, const char* name) {
+void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, Context context, const Shaders& shaders, const char* name, bool forceUpload) {
+    context.depthUploadImage = context.depthUploadImage || forceUpload;
     GuestBlock block;
     const auto depth0 = Address(block.Plane(0));
     const auto stencil0 = Address(block.Plane(2));
@@ -911,14 +912,28 @@ void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, const Co
     WriteTextureValues(context, layered, Width, Height, layer0, 0);
     WriteTextureValues(context, layered, Width, Height, layer1, 1);
     device.WaitIdle();
+    const auto uploads = AgcDriver::Graphics::DepthUploadCount();
     Require(DepthSurfaceStoreBack(context, *layered), std::string(name) + ": the layered depth store-back was not taken");
     device.WaitIdle();
+    const auto expectedUploads = AgcDriver::Graphics::DepthUploadImage(context) ? 2u : 0u;
+    Require(AgcDriver::Graphics::DepthUploadCount() == uploads + expectedUploads, std::string(name) + ": the layered store-back did not use each slice's upload image when enabled");
     auto afterStorage = DepthSurfaceStorage(context, words, resource, 0);
     Require(afterStorage != nullptr, std::string(name) + ": the layered depth re-export was not served");
     device.WaitIdle();
     const auto after = ReadStorage(context, afterStorage, Width, Height, 2);
     Expect(after, 0x2000u, std::string(name) + ": layered depth store-back layer 0", 0);
     Expect(after, 0x6000u, std::string(name) + ": layered depth store-back layer 1", 1);
+    if (forceUpload) {
+        const auto singleWords = StorageView(depth0, Format16Unorm, Type2D, 0u, 0u);
+        const auto singleResource = AgcDriver::Graphics::DecodeTextureResource(singleWords);
+        auto single = DepthSurfaceStorage(context, singleWords, singleResource, 0);
+        Require(single != nullptr, std::string(name) + ": the single depth slice was not served");
+        device.WaitIdle();
+        const auto singleUploads = AgcDriver::Graphics::DepthUploadCount();
+        Require(DepthSurfaceStoreBack(context, *single), std::string(name) + ": the single depth slice was not stored back");
+        device.WaitIdle();
+        Require(AgcDriver::Graphics::DepthUploadCount() == singleUploads + 1u, std::string(name) + ": the single converted slice did not use its upload image");
+    }
     for (const std::uint32_t format : {7u, 8u, 11u, 12u, 13u}) {
         const auto aliasWords = StorageView(depth0, format, Type2DArray, 1u, 0u);
         const auto aliasResource = AgcDriver::Graphics::DecodeTextureResource(aliasWords);
@@ -943,6 +958,11 @@ void RequireLayeredStencilPreservation(AgcDriver::VulkanDevice& device, const Co
         const auto exported = ReadStorage(context, aliasAfter, Width, Height, 2);
         Expect(exported, 0x3000u, std::string(name) + ": layered alias store-back layer 0", 0);
         Expect(exported, 0x7000u, std::string(name) + ": layered alias store-back layer 1", 1);
+    }
+    if (forceUpload && device.DriverId() == VK_DRIVER_ID_MESA_LLVMPIPE) {
+        std::puts("Forced upload stencil readback skipped: llvmpipe copies whole depth-stencil texels in depth-aspect image copies");
+        ClearDepthSurfaces(context.device);
+        return;
     }
     const auto stencilWords0 = StorageView(stencil0, Format8Uint, Type2D);
     const auto stencilWords1 = StorageView(stencil1, Format8Uint, Type2D);
@@ -1252,7 +1272,8 @@ void RunMode(AgcDriver::VulkanDevice& device, const Context& base, const Shaders
     RequireAliasCoveringStoreBack(device, context, shaders, name);
     RequireDepthBitsArrayGuest(device, context, shaders, name);
     RequireDepthBitsCubeGuest(device, context, shaders, name);
-    RequireLayeredStencilPreservation(device, context, shaders, name);
+    RequireLayeredStencilPreservation(device, context, shaders, name, false);
+    RequireLayeredStencilPreservation(device, context, shaders, name, true);
     RequireStoreOverwrite(device, context, shaders, name);
     RequireRefusals(device, context, shaders, name);
     ClearDepthSurfaces(base.device);

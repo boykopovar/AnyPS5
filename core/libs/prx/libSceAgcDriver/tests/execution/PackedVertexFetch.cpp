@@ -92,6 +92,7 @@ unsigned run(AgcDriver::VulkanDevice& device) {
             info.fetchAttribReg = 8;
             info.fetchBufferReg = 10;
             info.fetchEmbedded = true;
+            ApplyPointSize(consumer, info);
             ShaderRecompiler::RecompileRequest request{{ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(vertexCode.data()), vertexCode, 0, {}},
                 {64u, 0, userData, std::nullopt, std::nullopt, info, memory}, device.Target(), {0, 0, 0, 64}};
             const auto vertex = ShaderRecompiler::Recompile(request);
