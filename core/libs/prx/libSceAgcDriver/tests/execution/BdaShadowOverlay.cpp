@@ -15,8 +15,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -27,6 +29,7 @@
 #include <mutex>
 #include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace AgcDriver {
@@ -43,6 +46,54 @@ using AgcDriver::Graphics::PublishReason;
 using AgcDriver::Graphics::PublishScope;
 using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
+
+class StderrCapture {
+public:
+    StderrCapture() {
+        std::fflush(stderr);
+        file = std::tmpfile();
+        Require(file != nullptr, "cannot open a temporary file for stderr");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        _dup2(_fileno(file), _fileno(stderr));
+#else
+        saved = dup(fileno(stderr));
+        dup2(fileno(file), fileno(stderr));
+#endif
+    }
+
+    ~StderrCapture() {
+        if (saved != -1) static_cast<void>(Finish());
+    }
+
+    StderrCapture(const StderrCapture&) = delete;
+    StderrCapture& operator=(const StderrCapture&) = delete;
+
+    std::string Finish() {
+        if (saved == -1) return {};
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        saved = -1;
+        std::rewind(file);
+        std::string text;
+        char buffer[4096];
+        for (std::size_t read = 0; (read = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, read);
+        std::fclose(file);
+        file = nullptr;
+        std::fwrite(text.data(), 1, text.size(), stderr);
+        return text;
+    }
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
 
 constexpr std::uint32_t Threads = 1;
 constexpr std::size_t BlockBytes = 1u << 20u;
@@ -339,11 +390,17 @@ int main() {
         const auto publishedBefore4 = PublishedAddressBytes();
         {
             const auto compiled = Compile(*device, faultCode, MakeUserData(unit3Begin + Unit1StoreOffset, 0x1000u, output));
+            bool sawFault = false;
+            StderrCapture log;
             try {
                 device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(faultCode.data()));
                 device->WaitIdle();
-            } catch (const std::exception&) {
+            } catch (const std::exception& error) {
+                sawFault = std::string_view(error.what()).find("BDA access failed") != std::string_view::npos;
             }
+            const auto stderrText = log.Finish();
+            if (!sawFault) sawFault = stderrText.find("BDA access failed") != std::string::npos;
+            Require(sawFault, "BDA shadow overlay scenario 4: expected 'BDA access failed' report for unmapped BDA read");
         }
         Require(PublishedAddressBytes() == publishedBefore4, "BDA shadow overlay scenario 4: unexpected address publish occurred");
         Require(AnyShadowedOverlaps(unit3Begin, Unit), "BDA shadow overlay scenario 4: unit3 lost its fresh shadow after faulted BDA write");
@@ -358,6 +415,34 @@ int main() {
         Require(StorageTexture::PublishShadowsOnly(unit3Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay scenario 4: CPU publish did not publish fresh unit3 shadow");
         SyncRecorder();
         Require(guest.Words()[(3 * Unit) / 4u] == ShadowUnit1 && guest.Words()[(3 * Unit + Unit1StoreOffset) / 4u] == BdaWrite1, "BDA shadow overlay scenario 4: guest RAM missing slab values after faulted BDA write");
+
+#ifdef _WIN32
+        {
+            const auto unit0Begin = guest.Address();
+            AgcDriver::GuestMemory::CollectWritesUncached(unit0Begin, Unit);
+            std::uint64_t baseline = 0;
+            static_cast<void>(AgcDriver::GuestMemory::MarkPossiblyWritten(unit0Begin, sizeof(std::uint32_t), baseline));
+            Require(baseline != 0, "BDA shadow overlay scenario 5: baseline generation was zero");
+            struct FreshHookReset {
+                ~FreshHookReset() { AgcDriver::GuestMemory::SetFreshCollectHook(nullptr); }
+            } reset;
+            AgcDriver::GuestMemory::SetFreshCollectHook([](std::uintptr_t address, std::size_t bytes, void (*written)(void*, std::uintptr_t, std::uintptr_t), void* context) {
+                std::array<void*, 64> pages{};
+                std::size_t count = pages.size();
+                if (!GuestArena::GuestArenaCollectWrites_nid_postfix(address, bytes, pages.data(), &count, true)) return false;
+                for (std::size_t i = 0; i < count; ++i) {
+                    const auto page = reinterpret_cast<std::uintptr_t>(pages[i]);
+                    written(context, page, page + 4096u);
+                }
+                return true;
+            });
+            guest.Words()[0] = InitialUnit1 ^ 0x1u;
+            std::uint64_t afterOrder = 0;
+            static_cast<void>(AgcDriver::GuestMemory::MarkPossiblyWritten(unit0Begin + Unit1StoreOffset, sizeof(std::uint32_t), afterOrder));
+            AgcDriver::GuestMemory::SetFreshCollectHook(nullptr);
+            Require(!AgcDriver::GuestMemory::CpuUnchangedSinceLastCollect(unit0Begin, Unit, baseline), "BDA shadow overlay scenario 5: CPU write consumed by Fresh MarkPossiblyWritten was not reported by CpuUnchangedSinceLastCollect");
+        }
+#endif
 
         std::puts("BDA shadow overlay tests passed");
         return 0;

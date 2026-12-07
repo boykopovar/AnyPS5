@@ -1215,18 +1215,18 @@ void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay
         const auto first = shadow->UnitOf(overlap.cBegin);
         const auto last = shadow->UnitOf(overlap.cEnd - 1);
         changedUnits(*shadow, first, last, changed, cpu);
-        bool any = false;
+        std::uint32_t dropped = 0;
         for (auto unit = first; unit <= last; ++unit) {
             const auto k = static_cast<std::size_t>(unit - first);
             if (shadow->Live(unit) && changed[k] == GuestMemory::BlockWritten) {
                 shadow->generation[unit] = 0;
                 shadow->published[unit] = 0;
                 (cpu[k] != 0 ? Stats().staleDroppedCpu : Stats().staleDroppedDriver).fetch_add(1, std::memory_order_relaxed);
-                any = true;
+                ++dropped;
             }
         }
-        if (any) {
-            shadow->Recount();
+        if (dropped != 0) {
+            shadow->liveUnits -= dropped;
             cleared = true;
         }
     }
@@ -1257,6 +1257,8 @@ void AdvanceShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverla
                 const auto k = static_cast<std::size_t>(unit - first);
                 if (cpu[k] != 0 || shadow->generation[unit] == 0) continue;
                 if (shadow->generation[unit] >= it->generation && shadow->generation[unit] < newGeneration && shadow->published[unit] == 0) {
+                    const auto [uBegin, uEnd] = shadow->UnitRange(unit);
+                    if (!GuestMemory::CpuUnchangedSinceLastCollect(uBegin, static_cast<std::size_t>(uEnd - uBegin), shadow->generation[unit])) continue;
                     shadow->generation[unit] = newGeneration;
                     updated = true;
                 }

@@ -724,10 +724,22 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
     const auto count = words[Abi::WrittenCountWord];
     if (count == 0) return;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> collected;
+    const auto commitCollected = [&] {
+        if (collected.empty()) return;
+        if (memory != nullptr && memory->HasShadowOverlays()) memory->FilterShadowOverlayWrites(collected);
+        for (const auto& [begin, end] : collected) {
+            std::uint64_t order = 0;
+            static_cast<void>(GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order));
+            writtenPagesGeneration = std::max(writtenPagesGeneration, order);
+            writtenPages.emplace_back(begin, end);
+        }
+        collected.clear();
+    };
     Require(Abi::ForEachWrittenRange(words, [&](std::uint64_t begin, std::size_t bytes) {
         const auto end = begin + bytes;
         for (const auto& [base, size] : imageTableRanges) {
             if (size != 0 && begin < base + size && base < end) {
+                commitCollected();
                 std::ostringstream message;
                 message << "image table at 0x" << std::hex << base << " is written by its own dispatch";
                 Require(false, message.str());
@@ -735,13 +747,7 @@ void BdaResources::markWrittenPages(const BdaResources& record, const GuestBuffe
         }
         collected.emplace_back(begin, end);
     }), "invalid BDA written-page record");
-    if (memory != nullptr && memory->HasShadowOverlays()) memory->FilterShadowOverlayWrites(collected);
-    for (const auto& [begin, end] : collected) {
-        std::uint64_t order = 0;
-        static_cast<void>(GuestMemory::MarkPossiblyWritten(begin, static_cast<std::size_t>(end - begin), order));
-        writtenPagesGeneration = std::max(writtenPagesGeneration, order);
-        writtenPages.emplace_back(begin, end);
-    }
+    commitCollected();
     for (std::uint32_t claim = 0; claim < count; ++claim) {
         const auto slot = words[Abi::WrittenListWord + claim];
         words[Abi::WrittenSlotsWord + 2 * slot] = 0;
