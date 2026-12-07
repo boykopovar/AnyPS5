@@ -857,7 +857,7 @@ public:
     }
 
     bool Run(std::function<void()> work, std::size_t bytes) {
-        if (!Enabled()) return false;
+        if (!work || !Enabled()) return false;
         {
             std::lock_guard lock(mutex);
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
@@ -1871,7 +1871,7 @@ bool RunOnPipelineJournalWriter(std::function<void()> work, std::size_t bytes) {
 
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr && journal->Enabled()) journal->Flush();
+    if (journal != nullptr) journal->Flush();
 }
 
 void ReportPipelineJournal() {
