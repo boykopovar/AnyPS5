@@ -291,9 +291,20 @@ static void CheckCheckedRanges() {
         "mbsrtowcs rejects a read-only source slot");
     Require(wide[0] == 'a' && wide[1] == 'b', "mbsrtowcs converted before the slot write failed");
 
+    const char* lengthCursor = text;
+    std::memset(state, 0, sizeof(state));
+    Require(mbsrtowcs_nid_postfix(nullptr, &lengthCursor, 8, state) == 2 && lengthCursor == text,
+        "mbsrtowcs leaves the source slot alone on a length query");
+
+    void* lengthSlotPage = MapReadOnly(&text, sizeof(text));
+    auto* readOnlyLengthSlot = static_cast<const char**>(lengthSlotPage);
+    Require(mbsrtowcs_nid_postfix(nullptr, readOnlyLengthSlot, 8, state) == 2 && *readOnlyLengthSlot == text,
+        "mbsrtowcs completes a length query through a read-only source slot");
+
     ReleasePage(inaccessible);
     ReleasePage(readOnlyWide);
     ReleasePage(slotPage);
+    ReleasePage(lengthSlotPage);
 }
 
 int main() {
