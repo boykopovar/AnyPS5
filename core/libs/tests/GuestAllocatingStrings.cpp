@@ -12,6 +12,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
 #include <vector>
 #ifdef _WIN32
 #include <fcntl.h>
@@ -169,6 +170,36 @@ int main() {
     Require(CallVasprintf(inaccessibleDestination, "value=%d", 42) == -1);
     Require(*__error_nid_postfix() == 22);
     Require(allocations == allocationsBeforeBadDestination);
+
+#ifdef _WIN32
+    const auto rejectsArgument = [](const char* format, std::uint32_t gp, std::uint32_t fp, void* overflow, void* registers) {
+        VaList list{};
+        list.gp_offset = gp;
+        list.fp_offset = fp;
+        list.overflow_arg_area = overflow;
+        list.reg_save_area = registers;
+        char* output = nullptr;
+        try {
+            (void)vasprintf_nid_postfix(&output, format, &list);
+        } catch (const std::invalid_argument&) {
+            return true;
+        }
+        return false;
+    };
+    void* const unmapped = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
+    Require(rejectsArgument("%d", 0, 0, unmapped, unmapped));
+    Require(rejectsArgument("%d", 48, 0, unmapped, unmapped));
+    Require(rejectsArgument("%f", 0, 176, unmapped, unmapped));
+    Require(rejectsArgument("%Lf", 0, 0, unmapped, unmapped));
+    bool listRejected = false;
+    try {
+        (void)vasprintf_nid_postfix(&allocated, "value=%d", reinterpret_cast<VaList*>(unmapped));
+    } catch (const std::invalid_argument&) {
+        listRejected = true;
+    }
+    Require(listRejected);
+    Require(allocated == nullptr);
+#endif
 
     InitializeHeap();
 

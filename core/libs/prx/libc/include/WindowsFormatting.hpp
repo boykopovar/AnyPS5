@@ -5,6 +5,7 @@
 #if defined(__x86_64__)
 #include "prx/libc/include/ExtendedPrecisionParts.hpp"
 #endif
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestLongDouble.hpp"
 #include <algorithm>
 #include <array>
@@ -40,7 +41,8 @@ class FormatArguments {
 
 public:
     explicit FormatArguments(const void* source) {
-        std::memcpy(&args, source, sizeof(args));
+        if (!GuestCopyIn_nid_no_patch(&args, source, sizeof(args)))
+            throw std::invalid_argument("Unreadable format argument list");
     }
 
     void Number(const std::vector<ArgumentClass>& classes) {
@@ -92,10 +94,14 @@ private:
             }
         }
         if constexpr (std::is_same_v<T, long double>) {
-            return GuestLongDoubleLoad(address);
+            unsigned char bytes[GuestLongDoubleBytes];
+            if (!GuestCopyIn_nid_no_patch(bytes, address, sizeof(bytes)))
+                throw std::invalid_argument("Unreadable format argument");
+            return GuestLongDoubleLoad(bytes);
         } else {
             T value;
-            std::memcpy(&value, address, sizeof(value));
+            if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value)))
+                throw std::invalid_argument("Unreadable format argument");
             return value;
         }
     }
