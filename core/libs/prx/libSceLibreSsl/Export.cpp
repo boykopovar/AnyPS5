@@ -388,14 +388,6 @@ int APS5_VABI SSL_CTX_load_verify_mem_nid_postfix(void) {
 
 
 
-int APS5_VABI SSL_CTX_use_PrivateKey_nid_postfix(LibreSslCtx*, void* pkey) {
-    if (!pkey) {
-        LibreSslPutError_nid_no_patch(20, 0xfff, 67);
-        return 0;
-    }
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI SSL_CTX_use_PrivateKey_file_nid_postfix(LibreSslCtx* ctx, const char* file, int type) {
     constexpr int ErrorLibrarySsl = 20;
     constexpr int ErrorFunctionUnknown = 0xfff;
