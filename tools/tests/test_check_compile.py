@@ -99,6 +99,22 @@ class CheckCompilePrepareTests(CheckCompileFixture):
             self.assertTrue(check_compile.prepare_objects(self.build, tasks))
         self.assertEqual(run.call_args.args[0], ["ninja", "-C", str(self.build), "unit.o"])
 
+    def test_prepare_keeps_the_ninja_name_of_a_symlinked_object(self):
+        source = self.source("unit.cpp")
+        cached = self.root / "cached.o"
+        cached.touch()
+        object_path = self.build / "unit.o"
+        try:
+            object_path.symlink_to(cached)
+        except OSError as error:
+            self.skipTest(f"cannot create an object symlink: {error}")
+        entry = {"directory": str(self.build), "file": str(source), "output": str(object_path)}
+        with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
+                patch.object(check_compile.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            self.assertTrue(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])]))
+        self.assertEqual(run.call_args.args[0], ["ninja", "-C", str(self.build), "unit.o"])
+
     def test_prepare_reports_a_failed_ninja_run(self):
         source = self.source("unit.cpp")
         entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}

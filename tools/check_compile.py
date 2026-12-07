@@ -568,6 +568,7 @@ def prepare_objects(build, tasks):
     if program is None:
         raise ValueError("--prepare needs Ninja and a configured Ninja project")
     build_root = build.resolve()
+    declared_root = Path(os.path.abspath(build))
     outputs = []
     seen = set()
     for _, name, _, configurations in tasks:
@@ -575,9 +576,15 @@ def prepare_objects(build, tasks):
             output = compilation_output(entry)
             if output is None:
                 raise ValueError(f"{name}: no object output in {build}")
-            absolute_output = (Path(entry["directory"]) / output).resolve()
-            if absolute_output.is_relative_to(build_root):
-                output = absolute_output.relative_to(build_root).as_posix()
+            absolute_output = Path(os.path.abspath(Path(entry["directory"]) / output))
+            for root in (declared_root, build_root):
+                if absolute_output.is_relative_to(root):
+                    output = absolute_output.relative_to(root).as_posix()
+                    break
+            else:
+                resolved_output = absolute_output.resolve()
+                if resolved_output.is_relative_to(build_root):
+                    output = resolved_output.relative_to(build_root).as_posix()
             if output not in seen:
                 seen.add(output)
                 outputs.append(output)
