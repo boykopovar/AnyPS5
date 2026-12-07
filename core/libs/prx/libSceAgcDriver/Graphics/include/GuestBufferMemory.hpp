@@ -360,6 +360,10 @@ struct AddressStoreStats {
     std::uint64_t maskedBytes = 0;
 };
 AddressStoreStats AddressStoreCounters();
+// Bytes of writable GPU copies written back through a GPU readback since the process started.
+std::uint64_t CopyReadbackBytes();
+// Tests only: reads a writable copy back even when its buffer is already in cached host memory.
+void ForceCopyReadback(bool force);
 std::uint64_t SnapshotMismatches();
 struct HeapMirrorHold {
     std::uint64_t mirrors = 0;
@@ -738,6 +742,7 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingReferenceCopies;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReferenceCopies;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReadbacks;
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> copyReadbacks;
     std::vector<std::uint64_t> evictedRanges;
     // UploadPrepare ran (regions are frozen); `uploaded` once UploadFinish ran.
     bool prepared = false;

@@ -26,6 +26,8 @@ public:
     std::span<std::byte> Bytes();
     std::size_t Size() const { return size; }
     bool Mapped() const { return mapping != nullptr; }
+    // Whether the CPU reads the mapping through its cache; reads of other host memory are very slow.
+    bool HostCached() const { return (context.memory.memoryTypes[memoryType].propertyFlags & VK_MEMORY_PROPERTY_HOST_CACHED_BIT) != 0; }
     void Invalidate();
 
 private:
