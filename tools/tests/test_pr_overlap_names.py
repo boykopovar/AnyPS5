@@ -1,11 +1,16 @@
+import contextlib
+import io
 import os
 import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import pr_overlap
@@ -163,6 +168,20 @@ class NamesLookupTests(unittest.TestCase):
         self.assertEqual(status["legacy_target"], {library: "stub"})
         self.assertEqual(status["absent"], {})
 
+    def test_reports_the_state_on_the_base_without_tar_extraction_filters(self):
+        extract = tarfile.TarFile.extractall
+
+        def extract_without_filters(archive, path=".", members=None, *, numeric_owner=False):
+            return extract(archive, path, members, numeric_owner=numeric_owner)
+
+        without_filters = types.SimpleNamespace(open=tarfile.open)
+        with mock.patch.object(pr_overlap, "tarfile", without_filters), \
+                mock.patch.object(tarfile.TarFile, "extractall", extract_without_filters):
+            status = pr_overlap.main_status(["done", "pending"], "refs/pr/base")
+        library = "core/libs/prx/libSceExample"
+        self.assertEqual(status["done"], {library: "implemented"})
+        self.assertEqual(status["pending"], {library: "stub"})
+
     def test_report_lists_state_and_pull_requests(self):
         names = ["pending", "absent"]
         found = pr_overlap.pull_requests_with(names, self.prs, 2)
@@ -190,9 +209,53 @@ class NamesLookupTests(unittest.TestCase):
         self.assertIn("open: no matching PS5 export changes", text)
         self.assertNotIn("open: none", text)
 
+    def test_names_from_a_subdirectory_matches_the_root(self):
+        outputs = {}
+        for subdirectory in (".", "core/libs/prx"):
+            os.chdir(Path(self.tmp.name, subdirectory))
+            stdout = io.StringIO()
+            with patch.object(pr_overlap, "open_prs", return_value=self.prs), patch.object(pr_overlap, "fetch_heads"), \
+                    patch.object(pr_overlap, "base_commit", return_value="refs/pr/base"), patch.object(pr_overlap, "BASE_REF"), \
+                    patch.object(pr_overlap, "progress"), contextlib.redirect_stdout(stdout):
+                self.assertEqual(pr_overlap.main(["--repo", "owner/project", "--names", "pending", "done"]), 0)
+            outputs[subdirectory] = stdout.getvalue()
+        self.assertIn("pending\n  main: core/libs/prx/libSceExample (stub)\n", outputs["."])
+        self.assertIn("done\n  main: core/libs/prx/libSceExample (implemented)\n", outputs["."])
+        self.assertEqual(outputs["core/libs/prx"], outputs["."])
+
     def test_names_excludes_the_other_modes(self):
         with self.assertRaises(SystemExit):
             pr_overlap.main(["--names", "pending", "--branch", "HEAD"])
+
+    def test_names_with_whitespace_or_control_characters_are_refused_before_any_lookup(self):
+        for name in ("pending\r", "pending\n", " pending", "pen ding", "pending\t", "pending\x00", "pending\x7f", ""):
+            with self.subTest(name=name):
+                with patch.object(pr_overlap, "upstream") as upstream, patch.object(pr_overlap, "open_prs") as open_prs, \
+                        self.assertRaises(SystemExit) as raised:
+                    pr_overlap.main(["--names", "done", name, "pending"])
+                self.assertEqual(raised.exception.code, "pr_overlap: --names takes one function name per argument, "
+                                                        "without whitespace or control characters: " + ascii(name))
+                upstream.assert_not_called()
+                open_prs.assert_not_called()
+
+    def test_every_refused_name_is_listed(self):
+        with self.assertRaises(SystemExit) as raised:
+            pr_overlap.main(["--names", "pending\r", "done", "absent\r"])
+        self.assertTrue(raised.exception.code.endswith(": 'pending\\r', 'absent\\r'"))
+
+    def test_names_without_whitespace_reach_the_lookup_unchanged(self):
+        names = ["pending_nid_postfix", "_ZN3sce3Xml3Dom4NodeC1Ev", "legacy_target_nid_disambig2"]
+        seen = []
+
+        def record(wanted, prs, jobs):
+            seen.extend(wanted)
+            return {}
+
+        with patch.object(pr_overlap, "upstream", return_value="owner/project"), patch.object(pr_overlap, "open_prs", return_value={}), \
+                patch.object(pr_overlap, "base_commit", return_value="refs/pr/base"), patch.object(pr_overlap, "fetch_heads"), \
+                patch.object(pr_overlap, "pull_requests_with", side_effect=record), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(pr_overlap.main(["--names", *names]), 0)
+        self.assertEqual(seen, names)
 
 
 class LibraryStatusScanTests(unittest.TestCase):
