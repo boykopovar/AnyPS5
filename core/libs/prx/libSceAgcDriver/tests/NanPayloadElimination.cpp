@@ -529,7 +529,7 @@ int main() {
                 auto& packed = b.emit(IrOpcode::PackHalf2x16, IrType::U32, {&pair});
                 auto& low = b.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&packed, &b.constant(0xffffu)});
                 auto& high = b.emit(IrOpcode::ShiftRightLogical32, IrType::U32, {&packed, &b.constant(16u)});
-                b.keep(observeHigh ? b.clampF16(low, true) : high);
+                b.keep(observeHigh ? b.clampF16(low, true) : low);
                 b.keep(observeHigh ? high : b.clampF16(high, true));
                 if (b.eliminate().removedSelects != 0u || !s.HasUses()) return false;
             }
@@ -567,11 +567,12 @@ int main() {
 
     passed &= run("quiet-bit xor on widened f16 or f32 NaNs keeps repair selects", [] {
         Builder widened;
-        auto& u = widened.unknown();
+        auto& u = widened.emit(IrOpcode::BitwiseAnd32, IrType::U32, {&widened.unknown(), &widened.constant(0xffffu)});
         auto& sel = widened.select(widened.isNan16(u), widened.constant(0x7e00u), u);
         auto& widenedBits = widened.bits(widened.convertF32FromF16Bits(sel));
         widened.keep(widened.saturate(widened.emit(IrOpcode::BitwiseXor32, IrType::U32, {&widenedBits, &widened.constant(0x00400000u)})));
-        if (widened.eliminate().removedSelects != 0u || !sel.HasUses()) return false;
+        const auto widenedStats = widened.eliminate();
+        if (widenedStats.candidates == 0u || widenedStats.removedSelects != 0u || !sel.HasUses()) return false;
 
         Builder float32;
         auto& sum = float32.nanRule(IrOpcode::FPAdd32, float32.unknown(), float32.unknown());
