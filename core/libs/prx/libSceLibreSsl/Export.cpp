@@ -1,8 +1,10 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include <array>
 #include <atomic>
 #include <cerrno>
 #include <climits>
+#include <cstdarg>
 #include <cinttypes>
 #include <cstdio>
 #include <cstddef>
@@ -11,6 +13,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 #include "SceTypes.hpp"
 #include "prx/libSceLibreSsl/include/Bio.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
@@ -60,7 +63,13 @@ void PutAsn1Error(int reason) {
     LibreSslPutError_nid_no_patch(Asn1Library, ErrorFunctionUnknown, reason, __FILE__, __LINE__);
 }
 
-bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
+unsigned char ReadGuestByte(const unsigned char* data, std::size_t offset, const char* function) {
+    unsigned char byte = 0;
+    CopyGuestIn(&byte, data + offset, sizeof(byte), function);
+    return byte;
+}
+
+bool ParseX509OuterSequenceHeader(const unsigned char* data, int length, const char* function) {
     if (length == 0) {
         PutAsn1Error(Asn1HeaderTooLong);
         PutAsn1Error(Asn1BadObjectHeader);
@@ -70,7 +79,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
 
     std::size_t cursor = 0;
     const std::size_t available = static_cast<std::size_t>(length);
-    const unsigned char first = data[cursor++];
+    const unsigned char first = ReadGuestByte(data, cursor++, function);
     const bool constructed = (first & 0x20) != 0;
     const int objectClass = first & 0xc0;
     int tag = first & 0x1f;
@@ -82,7 +91,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
             return false;
         }
         std::uint64_t highTag = 0;
-        unsigned char byte = data[cursor++];
+        unsigned char byte = ReadGuestByte(data, cursor++, function);
         while ((byte & 0x80) != 0) {
             highTag = (highTag << 7) | (byte & 0x7f);
             if (cursor == available || highTag > (static_cast<std::uint64_t>(INT_MAX) >> 7)) {
@@ -91,7 +100,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
                 PutAsn1Error(Asn1NestedError);
                 return false;
             }
-            byte = data[cursor++];
+            byte = ReadGuestByte(data, cursor++, function);
         }
         highTag = (highTag << 7) | (byte & 0x7f);
         if (highTag > static_cast<std::uint64_t>(INT_MAX)) {
@@ -110,7 +119,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
         return false;
     }
 
-    const unsigned char firstLength = data[cursor++];
+    const unsigned char firstLength = ReadGuestByte(data, cursor++, function);
     bool indefinite = false;
     std::uint64_t contentLength = 0;
     if (firstLength == 0x80) {
@@ -131,7 +140,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
             PutAsn1Error(Asn1NestedError);
             return false;
         }
-        while (lengthBytes != 0 && data[cursor] == 0) {
+        while (lengthBytes != 0 && ReadGuestByte(data, cursor, function) == 0) {
             ++cursor;
             --lengthBytes;
         }
@@ -142,7 +151,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
             return false;
         }
         for (std::size_t index = 0; index < lengthBytes; ++index)
-            contentLength = (contentLength << 8) | data[cursor++];
+            contentLength = (contentLength << 8) | ReadGuestByte(data, cursor++, function);
         if (contentLength > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             PutAsn1Error(Asn1HeaderTooLong);
             PutAsn1Error(Asn1BadObjectHeader);
@@ -186,14 +195,49 @@ static_assert(offsetof(X509Extension, object) == 0);
 static_assert(offsetof(X509Extension, critical) == 8);
 static_assert(offsetof(X509Extension, value) == 16);
 
+int writeFormatted(LibreSsl::Bio* bio, const char* data, int length) {
+    return LibreSslBioWrite_nid_no_patch(bio, data, length);
+}
+
 } // namespace
 
 extern "C" {
 
 APS5_DUMMY_FUN
-int APS5_VABI BIO_printf_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI BIO_printf_nid_postfix(LibreSsl::Bio* bio, const char* format, ...) {
+    if (!format) throw std::invalid_argument("BIO_printf: null format");
+#ifdef _WIN32
+    __builtin_sysv_va_list arguments;
+    __builtin_sysv_va_start(arguments, format);
+    __builtin_sysv_va_list again;
+    __builtin_sysv_va_copy(again, arguments);
+#else
+    std::va_list arguments;
+    va_start(arguments, format);
+    std::va_list again;
+    va_copy(again, arguments);
+#endif
+    std::array<char, 512> small{};
+    const int length = vsnprintf_nid_postfix(small.data(), small.size(), format, reinterpret_cast<VaList*>(arguments));
+#ifdef _WIN32
+    __builtin_sysv_va_end(arguments);
+#else
+    va_end(arguments);
+#endif
+    int result = -1;
+    if (length >= 0 && static_cast<std::size_t>(length) < small.size()) {
+        result = writeFormatted(bio, small.data(), length);
+    } else if (length >= 0) {
+        std::vector<char> large(static_cast<std::size_t>(length) + 1);
+        vsnprintf_nid_postfix(large.data(), large.size(), format, reinterpret_cast<VaList*>(again));
+        result = writeFormatted(bio, large.data(), length);
+    }
+#ifdef _WIN32
+    __builtin_sysv_va_end(again);
+#else
+    va_end(again);
+#endif
+    return result;
 }
 
 int APS5_VABI BIO_write_nid_postfix(LibreSsl::Bio* bio, const void* source, int size) {
@@ -398,7 +442,8 @@ int APS5_VABI SSL_CTX_use_PrivateKey_file_nid_postfix(LibreSslCtx* ctx, const ch
 int APS5_VABI SSL_CTX_use_certificate_ASN1_nid_postfix(LibreSslCtx* context, int length, const unsigned char* data) {
     static_cast<void>(context);
     if (length < 0) {
-        if (length == INT_MIN || data == nullptr || (data[0] & 0x1f) == 0x1f) NotImplemented_nid_no_patch(__func__);
+        if (length == INT_MIN || data == nullptr) NotImplemented_nid_no_patch(__func__);
+        if ((ReadGuestByte(data, 0, __func__) & 0x1f) == 0x1f) NotImplemented_nid_no_patch(__func__);
         PutAsn1Error(Asn1HeaderTooLong);
         PutAsn1Error(Asn1BadObjectHeader);
         PutAsn1Error(Asn1NestedError);
@@ -406,7 +451,7 @@ int APS5_VABI SSL_CTX_use_certificate_ASN1_nid_postfix(LibreSslCtx* context, int
         return 0;
     }
     if (length > 0 && data == nullptr) NotImplemented_nid_no_patch(__func__);
-    if (!ParseX509OuterSequenceHeader(data, length)) {
+    if (!ParseX509OuterSequenceHeader(data, length, __func__)) {
         LibreSslPutError_nid_no_patch(SslLibrary, ErrorFunctionUnknown, ErrorAsn1Library, __FILE__, __LINE__);
         return 0;
     }
@@ -479,11 +524,6 @@ void APS5_VABI SSL_SESSION_free_nid_postfix(void* session) {
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI SSL_get0_param_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 void* APS5_VABI SSL_get1_session_nid_postfix(LibreSslSsl* ssl) {
     if (!ssl) NotImplemented_nid_no_patch(__func__);
     if (!ssl->session) return nullptr;
@@ -500,13 +540,6 @@ LibreSslX509* APS5_VABI SSL_get_peer_certificate_nid_postfix(const LibreSslSsl* 
     if (!ssl || !ssl->session) return nullptr;
     NotImplemented_nid_no_patch(__func__);
 }
-
-
-int APS5_VABI SSL_get_servername_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 
 int APS5_VABI SSL_library_init_nid_postfix(void) {
     return 1;
