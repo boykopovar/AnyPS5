@@ -331,7 +331,8 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
     if (base.atomic64 && format != IrBufferFormat::Format32_32UInt && format != IrBufferFormat::Format32_32SInt && format != IrBufferFormat::Format32_32Float) {
         return rejectImage(PoisonReason::InvalidFormat, "64-bit atomic image descriptor uses an unsupported format " + std::to_string(static_cast<std::uint32_t>(format)));
     }
-    if (base.atomic && !base.atomic64 && format != IrBufferFormat::Format32UInt && format != IrBufferFormat::Format32SInt && format != IrBufferFormat::Format32Float) {
+    const bool narrowAtomic = base.atomic && !base.atomic64 && base.narrowAtomicCompatible && (format == IrBufferFormat::Format8UInt || format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format16UInt || format == IrBufferFormat::Format16SInt);
+    if (base.atomic && !base.atomic64 && !narrowAtomic && format != IrBufferFormat::Format32UInt && format != IrBufferFormat::Format32SInt && format != IrBufferFormat::Format32Float) {
         return rejectImage(PoisonReason::InvalidFormat, "atomic image descriptor uses an unsupported format " + std::to_string(static_cast<std::uint32_t>(format)));
     }
     const bool storage = base.resourceClass == ImageResourceClass::Storage;
@@ -401,7 +402,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         decoded.shaderSwizzle = descriptorImageSwizzle(descriptor);
     }
     const bool wideSint = format == IrBufferFormat::Format32SInt || format == IrBufferFormat::Format32_32SInt || format == IrBufferFormat::Format32_32_32_32SInt;
-    const bool narrowSint = format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;
+    const bool narrowSint = format == IrBufferFormat::Format8SInt || format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt || format == IrBufferFormat::Format8_8_8_8SInt || format == IrBufferFormat::Format16_16_16_16SInt;
     const bool packedNarrowSint = format == IrBufferFormat::Format16SInt || format == IrBufferFormat::Format8_8SInt || format == IrBufferFormat::Format16_16SInt;
     const bool rawSintStorage = storage && (wideSint || (narrowSint && (!base.packed || packedNarrowSint))) && base.written && !base.read && !base.atomic;
     const bool rawPackedStorage = storage && base.packed && base.written && !base.read && !base.atomic && (format == IrBufferFormat::Format8UNorm || format == IrBufferFormat::Format8SNorm || format == IrBufferFormat::Format16UNorm || format == IrBufferFormat::Format16SNorm || format == IrBufferFormat::Format16Float || format == IrBufferFormat::Format8_8UNorm || format == IrBufferFormat::Format8_8SNorm || format == IrBufferFormat::Format16_16UNorm || format == IrBufferFormat::Format16_16SNorm || format == IrBufferFormat::Format16_16Float || format == IrBufferFormat::Format8_8_8_8UNorm || format == IrBufferFormat::Format8_8_8_8SNorm || format == IrBufferFormat::Format16_16_16_16UNorm || format == IrBufferFormat::Format16_16_16_16SNorm || format == IrBufferFormat::Format16_16_16_16Float);
@@ -428,6 +429,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
         if ((rawSintStorage || rawFloat16Storage || (base.atomic && format == IrBufferFormat::Format32SInt)) && !base.packed) {
             decoded.conversionFormat = format;
         }
+        if (narrowAtomic) decoded.conversionFormat = format;
     } else if (decoded.numericClass == IrTextureNumericClass::Unsupported || (base.depthCompare && decoded.numericClass != IrTextureNumericClass::Float)) {
         char words[96];
         std::snprintf(words, sizeof(words), " (T# %08x %08x %08x %08x %08x %08x %08x %08x)", descriptor.dwords[0], descriptor.dwords[1], descriptor.dwords[2], descriptor.dwords[3], descriptor.dwords[4], descriptor.dwords[5], descriptor.dwords[6], descriptor.dwords[7]);
@@ -1046,17 +1048,21 @@ private:
         DescriptorValue value;
         std::uint64_t low = std::numeric_limits<std::uint64_t>::max();
         std::uint64_t high = 0;
+        std::uint32_t inBoundDwords = 0;
         bool completed = false;
         for (std::uint32_t attempt = 0; attempt < 3u; ++attempt) {
             value = {};
             value.dwordCount = 8u;
             low = std::numeric_limits<std::uint64_t>::max();
             high = 0;
+            inBoundDwords = 0;
+            bool contiguousInBound = true;
             const SrtForceSyncScope forceSync(runtime, attempt == 2u);
             const auto invalidationsBefore = runtime.descriptorScope != nullptr ? runtime.descriptorScope(runtime.userContext, 0u) : 0u;
             for (std::uint32_t dword = 0; dword < column.dwordCount; dword++) {
                 const auto position = ImageTableAbi::ScalarBufferDword(offset, column.offset + dword * 4u, size);
                 if (!position.has_value()) {
+                    contiguousInBound = false;
                     value.availableDwordMask |= static_cast<std::uint8_t>(1u << dword);
                     continue;
                 }
@@ -1069,6 +1075,7 @@ private:
                 value.dwords[dword] = Read(address);
                 if (runtime.descriptorScope != nullptr) static_cast<void>(runtime.descriptorScope(runtime.userContext, 0u));
                 value.availableDwordMask |= static_cast<std::uint8_t>(1u << dword);
+                if (contiguousInBound) ++inBoundDwords;
                 low = std::min(low, address);
                 high = std::max(high, address + sizeof(std::uint32_t));
                 if (runtime.descriptorScope != nullptr && runtime.descriptorScope(runtime.userContext, 0u) != invalidationsBefore) break;
@@ -1079,6 +1086,7 @@ private:
             }
         }
         if (!completed) throw std::runtime_error("image table: selected descriptor snapshot did not stabilize");
+        records.size = entry + static_cast<std::uint64_t>(inBoundDwords) * sizeof(std::uint32_t);
         records.words.front() = WordsIndex(records, value);
         if (low < high) tables.ranges.emplace_back(low, high - low);
     }
@@ -2445,7 +2453,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 53, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 54, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -2477,6 +2485,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix((image.flatVolumeCompatible ? 1u : 0u) | (image.flatLineCompatible ? 2u : 0u) | (image.foldTexelOffsetsOnly ? 4u : 0u) | (image.table != NoTable ? 8u : 0u) | (image.cubeFaceCompatible ? 16u : 0u) | (image.singleMipPlaneBiasCompatible ? 32u : 0u) | (image.flatVolumeLineCompatible ? 64u : 0u) | (image.volumeArraySampleCompatible ? 128u : 0u));
     mix((image.adjustedSample ? 1u : 0u) | (image.dimensionQueryOnly ? 2u : 0u) | (image.sampledOnly ? 4u : 0u) | (image.convertedSamples ? 8u : 0u) | (image.remappedDepth1D ? 16u : 0u) | (image.gathered ? 32u : 0u) | (image.layerRowsCompatible ? 64u : 0u) | (image.layerRows ? 128u : 0u));
     mix((image.optionalDescriptor ? 1u : 0u) | (image.volumeGather ? 2u : 0u) | (image.nestedTable ? 4u : 0u) | (image.targetMerge ? 8u : 0u) | (image.overwrite.proved ? 16u : 0u));
+    mix(image.narrowAtomicCompatible ? 1u : 0u);
     mix(image.srgbDecodeFormats);
     mix(image.maxArrayLayers);
     mix(image.byElements);
@@ -2596,15 +2605,20 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
         const auto mask = static_cast<std::uint8_t>((1u << dwords) - 1u);
         return (value.availableDwordMask & mask) == mask ? &value : nullptr;
     };
-    const auto address = [](const ImageTableColumnSnapshot& column, std::uint32_t key) -> std::optional<std::uint64_t> {
+    const auto address = [](const ImageTableColumnSnapshot& column, std::uint32_t key, std::uint32_t dwords) -> std::optional<std::uint64_t> {
         if (column.indirect) return key < column.addresses.size() && column.addresses[key] != 0u ? std::optional<std::uint64_t>(column.addresses[key]) : std::nullopt;
         const std::uint32_t offset = column.addend + key * column.stride;
         if (column.pointer) {
             const auto found = Abi::ScalarAddressDword(column.base, offset, column.offset);
             return found.has_value() && (*found & 3u) == 0u ? found : std::nullopt;
         }
-        const auto dword = Abi::ScalarBufferDword(offset, column.offset, column.size);
-        return dword.has_value() ? std::optional<std::uint64_t>(column.base + *dword) : std::nullopt;
+        const auto first = Abi::ScalarBufferDword(offset, column.offset, column.size);
+        if (!first.has_value()) return std::nullopt;
+        for (std::uint32_t dword = 1u; dword < dwords; ++dword) {
+            const auto next = Abi::ScalarBufferDword(offset, column.offset + dword * 4u, column.size);
+            if (!next.has_value() || *next != *first + dword * 4u) return std::nullopt;
+        }
+        return column.base + *first;
     };
     std::map<std::uint32_t, std::set<Bindless::TableUse>> uses;
     for (std::uint32_t resource = 0; resource < info.images.size(); ++resource) {
@@ -2631,6 +2645,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
                 std::copy_n(words->dwords.begin(), use.sampler.size(), use.sampler.begin());
                 tableUses.insert(use);
             }
+            if (!samplerColumn.pointerKeyed) tableUses.insert(Bindless::TableUse{id, Bindless::TableSamplerClass, {}});
         }
         if (!image.sampledOnly) tableUses.insert(Bindless::TableUse{id, Bindless::NoSamplerClass, {}});
     }
@@ -2649,7 +2664,7 @@ std::vector<BindlessImageAbi::TableRegistration> ResourceMaterializer::BindlessT
             count = 0;
         };
         for (std::uint32_t key = 0; key < column.codes.size(); ++key) {
-            const auto at = readable(column, key, dwords) != nullptr ? address(column, key) : std::nullopt;
+            const auto at = readable(column, key, dwords) != nullptr ? address(column, key, dwords) : std::nullopt;
             if (!at.has_value()) {
                 flush();
                 continue;
@@ -2701,7 +2716,7 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
                 offer(declaredArray ? RdnaImageDimension::Dim1DArray : RdnaImageDimension::Dim3D);
             }
             if (declaredArray) offer(RdnaImageDimension::Dim2D);
-            if (!declaredArray && !table && image.read && image.fmaskCompatible && image.cubeFaceCompatible) offer(RdnaImageDimension::Dim2DMsaa);
+            if (!declaredArray && !table && image.read && image.fmaskCompatible && image.cubeFaceCompatible && NarrowImageAtomicBits(mode) == 0u) offer(RdnaImageDimension::Dim2DMsaa);
             auto cube = mode;
             cube.dimension = RdnaImageDimension::Dim2DArray;
             cube.cube = true;
@@ -2854,9 +2869,14 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
         }
     }
     if (storage && !image.packed && !image.atomic64 && ((image.written && !image.read) || image.atomic)) {
-        constexpr std::array formats{IrBufferFormat::Format32SInt, IrBufferFormat::Format32_32SInt, IrBufferFormat::Format32_32_32_32SInt, IrBufferFormat::Format16SInt, IrBufferFormat::Format8_8SInt, IrBufferFormat::Format16_16SInt, IrBufferFormat::Format8_8_8_8SInt, IrBufferFormat::Format16_16_16_16SInt};
+        constexpr std::array formats{IrBufferFormat::Format32SInt, IrBufferFormat::Format32_32SInt, IrBufferFormat::Format32_32_32_32SInt, IrBufferFormat::Format8SInt, IrBufferFormat::Format16SInt, IrBufferFormat::Format8_8SInt, IrBufferFormat::Format16_16SInt, IrBufferFormat::Format8_8_8_8SInt, IrBufferFormat::Format16_16_16_16SInt};
         for (const auto format : formats) {
             if (image.atomic && format != IrBufferFormat::Format32SInt) continue;
+            append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
+        }
+    }
+    if (storage && image.narrowAtomicCompatible && image.atomic && !image.atomic64 && !table && !image.packed) {
+        for (const auto format : {IrBufferFormat::Format8UInt, IrBufferFormat::Format8SInt, IrBufferFormat::Format16UInt, IrBufferFormat::Format16SInt}) {
             append(IrTextureNumericClass::Uint, format, IrBufferFormat::Invalid, false, false);
         }
     }
@@ -3056,6 +3076,25 @@ std::uint32_t ResourceMaterializer::VolumeGatherState(const ShaderInfo& info, co
 
 std::uint32_t ResourceMaterializer::EmulatedCompareState(const ShaderInfo& info, const ResourceSnapshot& snapshot, std::uint32_t index) {
     return emulatedCompareState(info, snapshot, index);
+}
+
+void ResourceMaterializer::MarkNarrowImageAtomics(IrProgram& program, bool enabled) {
+    auto& resources = program.Resources();
+    auto& images = resources.info.images;
+    std::vector<bool> blocked(images.size(), !enabled);
+    for (const auto& block : program.Blocks()) {
+        for (const auto* inst : block->Instructions()) {
+            const auto opcode = inst->Opcode();
+            if (ImageOpcodeInfoOf(opcode).access != ImageAccess::Atomic) continue;
+            if (opcode != IrOpcode::ImageAtomicFCmpSwap32 && opcode != IrOpcode::ImageAtomicFMin32 && opcode != IrOpcode::ImageAtomicFMax32 && !IsImageAtomic64Opcode(opcode)) continue;
+            const auto resource = resources.memoryInfo.at(inst->Flags<MemoryFlags>().index).resource;
+            if (resource < blocked.size()) blocked[resource] = true;
+        }
+    }
+    for (std::size_t index = 0; index < images.size(); ++index) {
+        auto& image = images[index];
+        image.narrowAtomicCompatible = !blocked[index] && image.atomic && !image.atomic64 && image.resourceClass == ImageResourceClass::Storage && image.table == NoTable && !image.packed && image.byElements == 0u && image.dimension != RdnaImageDimension::Dim2DMsaa && image.dimension != RdnaImageDimension::Dim2DMsaaArray;
+    }
 }
 
 void ResourceMaterializer::ApplyStaticInterface(IrProgram& program, bool nativeSampleOffsets) const {
