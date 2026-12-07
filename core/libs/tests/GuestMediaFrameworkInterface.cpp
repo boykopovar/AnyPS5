@@ -88,6 +88,34 @@ int main() {
     Require(volume == 0.3);
     Require(sceMediaFwRemoveSrc(newHandle) == 0);
 
+    std::int32_t playing = -1;
+    std::int32_t paused = -1;
+    std::int32_t stopped = -1;
+    std::int32_t ended = -1;
+    std::int32_t seeking = -1;
+    Require(sceMediaFwAddSrc(out, out, &newHandle) == 0);
+    Require(sceMediaFwLoad(newHandle) == 0);
+    Require(sceMediaFwPlay(newHandle) == 0);
+    Require(sceMediaFwIsPlaying(newHandle, &playing) == 0);
+    Require(playing == 1);
+    Require(sceMediaFwIsPaused(newHandle, &paused) == 0);
+    Require(paused == 0);
+    Require(sceMediaFwIsStopped(newHandle, &stopped) == 0);
+    Require(stopped == 0);
+    Require(sceMediaFwPause(newHandle) == 0);
+    Require(sceMediaFwIsPlaying(newHandle, &playing) == 0);
+    Require(playing == 0);
+    Require(sceMediaFwIsPaused(newHandle, &paused) == 0);
+    Require(paused == 1);
+    Require(sceMediaFwStop(newHandle) == 0);
+    Require(sceMediaFwIsStopped(newHandle, &stopped) == 0);
+    Require(stopped == 1);
+    Require(sceMediaFwIsEnded(newHandle, &ended) == 0);
+    Require(ended == 0);
+    Require(sceMediaFwIsSeeking(newHandle, &seeking) == 0);
+    Require(seeking == 0);
+    Require(sceMediaFwRemoveSrc(newHandle) == 0);
+
     try {
         sceMediaFwGetVolume(newHandle, &volume);
     } catch (const std::runtime_error& error) {
