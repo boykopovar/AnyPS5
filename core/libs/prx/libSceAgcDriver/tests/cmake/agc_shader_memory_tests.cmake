@@ -16,6 +16,21 @@ configure_windows_unwind(agc_shader_memory_tests)
 target_include_directories(agc_driver_image_table_cache_bounds_tests PRIVATE $<TARGET_PROPERTY:shader_recompiler_agc_driver,INTERFACE_INCLUDE_DIRECTORIES>)
 
 if(BUILD_TESTING)
+    foreach(mode IN ITEMS on off)
+        add_test(NAME agc_shader_table_repeat_counter_${mode} COMMAND agc_shader_memory_tests --table-repeat-counter)
+        set_tests_properties(agc_shader_table_repeat_counter_${mode} PROPERTIES TIMEOUT 30
+            WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
+        if(WIN32)
+            set_tests_properties(agc_shader_table_repeat_counter_${mode} PROPERTIES
+                ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+        endif()
+    endforeach()
+    set_tests_properties(agc_shader_table_repeat_counter_on PROPERTIES
+        ENVIRONMENT "APS5_TRACE_TABLE_REPEATS=1;APS5_TRACE_SUMMARY_EVERY=1"
+        PASS_REGULAR_EXPRESSION "\\[table-repeats\\] uses=5 sources=1 repeats=3 zero=2 le_1pct=3 slots=9216 compared_slots=6144 changed_slots=1 fallback=2 dirty_page_candidates=1 evictions=0 sources_capped=0 mapping_changed=0 descriptor_fallback=2.*decode_hits=1 decode_misses=2")
+    set_tests_properties(agc_shader_table_repeat_counter_off PROPERTIES
+        ENVIRONMENT "APS5_TRACE_TABLE_REPEATS=0;APS5_TRACE_SUMMARY_EVERY=1"
+        FAIL_REGULAR_EXPRESSION "\\[table-repeats\\]")
     add_test(NAME agc_shader_bindless COMMAND agc_shader_memory_tests --bindless)
     add_test(NAME agc_shader_table_binding_growth COMMAND agc_shader_memory_tests --table-binding-growth)
     add_test(NAME agc_shader_table_resolution_growth COMMAND agc_shader_memory_tests --table-resolution-growth)
@@ -111,6 +126,11 @@ if(BUILD_TESTING)
     set_tests_properties(agc_shader_guarded_table_offset PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
     if(WIN32)
         set_tests_properties(agc_shader_guarded_table_offset PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_shader_half_wave_reduction COMMAND agc_shader_memory_tests --half-wave-reduction)
+    set_tests_properties(agc_shader_half_wave_reduction PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}" TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_shader_half_wave_reduction PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     set_tests_properties(agc_shader_entry_lane_proof_budget PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}")
     if(WIN32)
