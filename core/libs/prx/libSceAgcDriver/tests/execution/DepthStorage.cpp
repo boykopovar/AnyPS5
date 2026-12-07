@@ -31,6 +31,7 @@ using namespace AgcDriver::Graphics;
 constexpr std::uint32_t Side = 64;
 constexpr std::size_t BlockBytes = 65536;
 alignas(4096) std::array<std::uint8_t, BlockBytes * 2> Storage{};
+alignas(4096) std::array<std::uint8_t, BlockBytes * 3> UploadStorage{};
 constexpr std::uint32_t Format32Float = 22;
 constexpr std::uint32_t Format8Uint = 5;
 
@@ -280,6 +281,7 @@ void Run(Context context, std::uint8_t* block) {
     Require(CountFloats(block, 0.5f) == Side * Side, "the two-layer 2D array view did not receive the layer the depth surface holds");
     layeredDepth.baseArray = 1;
     Require(DepthSurfaceStorage(context, {}, layeredDepth, 0) != nullptr, "a 2D array view from layer 1 of the depth plane was not taken as a storage image");
+    Require(DepthSurfaceStorage(context, {}, layeredDepth, 0)->ImageLayers() == 1, "a 2D array view of layer 1 alone over the depth plane was not given a storage image of that layer alone");
     const auto own = StorageTexture::Create(context, *context.detiler, PlaneResource(address, Format32Float), 0);
     const std::array<std::uint32_t, 4> eighth{std::bit_cast<std::uint32_t>(0.125f), std::bit_cast<std::uint32_t>(0.125f), std::bit_cast<std::uint32_t>(0.125f), std::bit_cast<std::uint32_t>(0.125f)};
     Require(own->FillClear(eighth, StorageTexture::WholeImage, refusal), refusal != nullptr ? refusal : "the storage image could not be filled");
@@ -308,6 +310,11 @@ void Run(Context context, std::uint8_t* block) {
     submit(recorder);
     readBack(*spanningView);
     Require(CountFloats(block + layerPitch, overlapping) == Side * Side, "the layer that only overlaps the depth surface did not hold the guest bytes that were there");
+    auto limited = context;
+    limited.limits.maxImageArrayLayers = 2;
+    auto threeLayers = spanning;
+    threeLayers.depthOrLastArray = 2;
+    ExpectFailure([&] { static_cast<void>(DepthSurfaceStorage(limited, {}, threeLayers, 0)); }, "maxImageArrayLayers", "a three-layer view under a two-layer limit was built, so the store back below would not follow a failed construction");
     Require(!DepthSurfaceStoreBack(context, *StorageTexture::Create(context, *context.detiler, PlaneResource(address, Format32Float, Side / 2), 0)), "a storage image of another extent over the depth memory was stored into the depth surface");
 }
 
@@ -448,6 +455,50 @@ void RunRoundTrips(Context context, std::uint8_t* block) {
     SetDepthTransferPasses(true);
 }
 
+bool RunLayeredUpload(Context context, std::uint8_t* block) {
+    context.depthUploadImage = true;
+    context.maintenance8 = false;
+    constexpr std::uint32_t side = 128;
+    const auto address = reinterpret_cast<std::uint64_t>(block);
+    auto resource = PlaneResource(address, Format32Float, side);
+    resource.dimension = TextureDimension::k2DArray;
+    resource.depthOrLastArray = 1u;
+    Require(DescribeSurface(resource).GuestLayerOffset(1) == BlockBytes, "the native layered upload fixture has an unexpected layer pitch");
+    Recorder recorder(context);
+    recorder.Activate();
+    const auto submit = [&] {
+        recorder.Submit();
+        Check(context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue), "vkQueueWaitIdle");
+    };
+    for (std::uint64_t layer = 0; layer < 2; ++layer) {
+        const DepthTarget target{address + BlockBytes * layer, 0, {side, side}, VK_FORMAT_D32_SFLOAT, 1.0f};
+        Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "the native layered upload fixture could not create a depth surface");
+    }
+    auto storage = DepthSurfaceStorage(context, {}, resource, 0);
+    Require(storage != nullptr && storage->ImageLayers() == 2u, "the native layered upload fixture could not bind a two-layer image");
+    constexpr std::array values{0.25f, 0.75f};
+    for (std::uint32_t layer = 0; layer < values.size(); ++layer) {
+        const auto bits = std::bit_cast<std::uint32_t>(values[layer]);
+        const std::array pattern{bits, bits, bits, bits};
+        const char* refusal = nullptr;
+        Require(storage->FillClear(pattern, layer, refusal), refusal != nullptr ? refusal : "the native layered storage image could not be filled");
+    }
+    const auto uploads = DepthUploadCount();
+    Require(DepthSurfaceStoreBack(context, *storage), "the native layered storage image was not stored back");
+    submit();
+    const bool uploadedBothSlices = DepthUploadCount() == uploads + 2u;
+    Require(DepthSurfaceStorage(context, {}, resource, 0) == storage, "the native layered storage image was not reused");
+    storage->MarkDirty();
+    storage->WriteBack();
+    submit();
+    for (std::size_t layer = 0; layer < values.size(); ++layer) {
+        const std::vector<float> expected(side * side, values[layer]);
+        Require(std::memcmp(block + BlockBytes * layer, expected.data(), BlockBytes) == 0, "the native layered storage image wrote incorrect depth");
+    }
+    ClearDepthSurfaces(context.device);
+    return uploadedBothSlices;
+}
+
 }
 
 int main(int argc, char** argv) {
@@ -475,9 +526,18 @@ int main(int argc, char** argv) {
             ClearDepthSurfaces(context.device);
             RunRoundTrips(context, block);
         }
+        auto* upload = UploadStorage.data() + (BlockBytes - reinterpret_cast<std::uintptr_t>(UploadStorage.data()) % BlockBytes) % BlockBytes;
+        GuestAllocations::Mutation().Add(upload, BlockBytes * 2, true, true, true);
+        bool uploadedBothSlices = false;
+        {
+            std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+            uploadedBothSlices = RunLayeredUpload(context, upload);
+        }
+        GuestAllocations::Mutation().Remove(upload);
         const bool passesOff = std::getenv("APS5_NO_DEPTH_TRANSFER_PASS") != nullptr;
         Require(passesOff ? DepthTransferPassCount() == 0 : !context.pushDescriptors || DepthTransferPassCount() > 0, passesOff ? "a depth plane transfer ran in shader passes with APS5_NO_DEPTH_TRANSFER_PASS set" : "the device enables VK_KHR_push_descriptor but no depth plane transfer ran in shader passes");
         GuestAllocations::Mutation().Remove(block);
+        Require(uploadedBothSlices, "the native layered store-back did not use each slice's upload image");
         std::cout << "depth surface storage access tests passed\n";
         return 0;
     } catch (const std::exception& error) {
