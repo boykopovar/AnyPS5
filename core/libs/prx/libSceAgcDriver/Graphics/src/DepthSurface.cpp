@@ -2203,6 +2203,7 @@ public:
             stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(resource.baseAddress, stencilBaseline);
         stencilGeneration = generation;
         if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return;
+        TakeStencilBaseline();
         StorageTexture::NoteRefreshWork();
         stencilStale = false;
         {
@@ -2216,7 +2217,6 @@ public:
         }
         copyPlane(stencilMirror, stencilMirror.storage, true, false, true);
         written = ++depthWrites;
-        TakeStencilBaseline();
     }
 
     std::shared_ptr<StorageTexture> StoreStencilPlane(const GuestTextureResource& resource) {
