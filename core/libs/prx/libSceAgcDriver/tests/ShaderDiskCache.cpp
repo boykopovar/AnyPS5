@@ -2460,12 +2460,24 @@ void verifyResolutionMemoReadRanges(const IrResourcePlan& plan, const ResourceSn
         return Resolved{first == second, after.resolutions - before.resolutions, after.resolutionsShared - before.resolutionsShared};
     };
     const auto plain = resolveTwice(snapshot, PlainKey);
-    require(plain.same && plain.resolutions == 1u && plain.shared == 1u, "resolution memo read ranges: the snapshot without read ranges was not memoized");
+    // Resolutions are shared across programs, so an earlier check may already hold this snapshot: then both calls share it.
+    require(plain.same && plain.shared >= 1u && plain.resolutions + plain.shared == 2u, "resolution memo read ranges: the snapshot without read ranges was not memoized");
     for (const bool nested : {false, true}) {
         auto ranged = snapshot;
         std::vector<std::pair<std::uint64_t, std::uint64_t>> ranges(BudgetRanges);
         for (std::size_t index = 0; index < ranges.size(); index++) ranges[index] = {0x100000000ull + index * 0x40u, 0x20u};
         auto& column = nested ? ranged.tables.nested.at(0) : ranged.tables.tables.at(0);
+        // Change the column too, so the lookup cannot find the plain snapshot's entry (read ranges are not compared).
+        if (!column.codes.empty()) {
+            auto codes = column.codes.Copy();
+            codes[0] = ImageTableAbi::PoisonCode(ImageTableAbi::OutsideDomainPoison);
+            column.codes = SharedValues<std::uint32_t>(std::move(codes));
+        } else {
+            auto pointers = column.pointers.Copy();
+            require(!pointers.empty(), "resolution memo read ranges: the column fixture is empty");
+            pointers[0] += 0x120u;
+            column.pointers = SharedValues<std::uint64_t>(std::move(pointers));
+        }
         column.readRanges = SharedValues<std::pair<std::uint64_t, std::uint64_t>>(std::move(ranges));
         const auto counted = resolveTwice(ranged, PlainKey + (nested ? 2u : 1u));
         require(!counted.same && counted.resolutions == 2u && counted.shared == 0u, nested ? "resolution memo read ranges: a nested table's read ranges past the memo budget were not counted" : "resolution memo read ranges: a table's read ranges past the memo budget were not counted");
