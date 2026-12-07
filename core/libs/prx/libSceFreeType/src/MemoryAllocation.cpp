@@ -1,5 +1,6 @@
 #include "prx/libSceFreeType/include/MemoryAllocation.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <ft2build.h>
 #include FT_FREETYPE_H
@@ -12,24 +13,19 @@
 namespace {
 
 void CopyIn(void* destination, const void* source, std::size_t bytes, const char* caller) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    if (!copied) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!GuestCopyIn_nid_no_patch(destination, source, bytes)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 void CopyOut(void* destination, const void* source, std::size_t bytes, const char* caller) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    if (!copied) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    if (!GuestCopyOut_nid_no_patch(destination, source, bytes)) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 void RequireWritable(void* destination, std::size_t bytes, const char* caller) {
-    const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(destination, bytes);
-    errno = savedErrno;
-    if (!writable) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    const int saved = errno;
+    const GuestArena::HostWrite guard(destination, bytes);
+    const bool ok = guard.Open() && GuestWritable_nid_no_patch(destination, bytes);
+    errno = saved;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
 }
 
 FreeType::GuestMemoryRec Record(FreeType::GuestMemoryRec* memory, const char* caller) {

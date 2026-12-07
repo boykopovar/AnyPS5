@@ -1,5 +1,6 @@
 #include "prx/libSceNpCppWebApi/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
@@ -8,6 +9,16 @@
 #include <cstdio>
 #include <source_location>
 #include <string>
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -673,9 +684,185 @@ void TestVectorCopyFromResolvesDirectBodies() {
     Require(VectorGuardIntact(target));
 }
 
+void TestStringSubstrings() {
+    alignas(8) unsigned char params[64]{};
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+    CommonString source{}, needle{};
+    const auto construct = _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE;
+    const auto copy = _ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc;
+    const auto destroy = _ZN3sce2Np9CppWebApi6Common6StringD1Ev;
+    const auto find = _ZNK3sce2Np9CppWebApi6Common6String4findERKS3_;
+    const auto findFrom = _ZNK3sce2Np9CppWebApi6Common6String4findERKS3_m;
+    const auto replace = _ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_;
+    const auto npos = _ZN3sce2Np9CppWebApi6Common6String4nposE;
+    Require(npos == static_cast<std::size_t>(-1));
+    construct(&source, &context);
+    construct(&needle, &context);
+    Require(find(&source, &needle) == 0 && findFrom(&source, &needle, 1) == npos);
+    Require(replace(&source, 0, 0, &needle) == 0 && !source.buffer && source.bufferSize == 0);
+    Require(copy(&needle, "") == 0);
+    Require(replace(&source, 0, 0, &needle) == 0 && source.buffer && source.bufferSize == 1);
+    Require(copy(&source, "ababa") == 0);
+    Require(findFrom(&source, &needle, 5) == 5 && findFrom(&source, &needle, 6) == npos);
+    Require(copy(&needle, "aba") == 0);
+    Require(find(&source, &needle) == 0 && findFrom(&source, &needle, 1) == 2);
+    Require(findFrom(&source, &needle, 3) == npos && findFrom(&source, &needle, npos) == npos);
+    char* original = source.buffer;
+    Require(replace(&source, 6, 0, &needle) == static_cast<int>(0x8055351a));
+    Require(source.buffer == original && source.bufferSize == 6);
+    std::uint64_t uninitialized = 0;
+    source.libContext = &uninitialized;
+    Require(replace(&source, 1, 2, &needle) == static_cast<int>(0x80553504));
+    Require(source.buffer == original && std::strcmp(source.buffer, "ababa") == 0);
+    source.libContext = &context;
+    Require(replace(&source, 1, 2, &source) == 0);
+    Require(std::strcmp(source.buffer, "aabababa") == 0 && source.bufferSize == 9);
+    Require(replace(&source, 3, 100, &needle) == 0 && std::strcmp(source.buffer, "aababa") == 0);
+    Require(replace(&source, 0, npos, &needle) == 0 && std::strcmp(source.buffer, "aba") == 0);
+    const char* prior = source.buffer;
+    Require(replace(&source, 3, 0, &needle) == 0 && source.buffer != prior);
+    Require(std::strcmp(source.buffer, "abaaba") == 0 && source.bufferSize == 7);
+    Require(std::strcmp(needle.buffer, "aba") == 0 && source.libContext == &context);
+    destroy(&source);
+    destroy(&needle);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+}
+
+template <typename TAction>
+void RequireInvalidArgument(TAction action, std::source_location at = std::source_location::current()) {
+    try {
+        action();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    Require(false, at);
+}
+
+struct GuardedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 4096;
+
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 3, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(base != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(base, pageSize, PAGE_READONLY, &previous) != 0);
+        Require(VirtualProtect(base + pageSize * 2, pageSize, PAGE_NOACCESS, &previous) != 0);
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        pageSize = size > 0 ? static_cast<std::size_t>(size) : 4096;
+        void* mapped = mmap(nullptr, pageSize * 3, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        base = static_cast<unsigned char*>(mapped);
+        Require(mprotect(base, pageSize, PROT_READ) == 0);
+        Require(mprotect(base + pageSize * 2, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * 3);
+#endif
+    }
+
+    unsigned char* ReadOnly() const { return base; }
+    unsigned char* Writable() const { return base + pageSize; }
+    unsigned char* Guard() const { return base + pageSize * 2; }
+};
+
+void TestStringSubstringsGuardedPointers() {
+    GuardedPages pages;
+    alignas(8) unsigned char params[64]{};
+    std::uint64_t context = 0;
+    _ZN3sce2Np9CppWebApi6Common10InitParamsC1Ev(params);
+    _ZN3sce2Np9CppWebApi6Common10LibContextC1Ev(&context);
+    Require(_ZN3sce2Np9CppWebApi6Common10initializeERKNS2_10InitParamsERNS2_10LibContextE(params, &context) == 0);
+
+    CommonString source{}, needle{};
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&source, &context);
+    _ZN3sce2Np9CppWebApi6Common6StringC1EPNS2_10LibContextE(&needle, &context);
+    Require(_ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&source, "ababa") == 0);
+    Require(_ZN3sce2Np9CppWebApi6Common6String8copyFromEPKc(&needle, "ba") == 0);
+
+    auto* guardString = reinterpret_cast<CommonString*>(pages.Guard());
+    auto* roString = reinterpret_cast<CommonString*>(pages.ReadOnly());
+    auto* straddlingString = reinterpret_cast<CommonString*>(pages.Guard() - sizeof(void*));
+    char* originalBuffer = source.buffer;
+
+    errno = EAGAIN;
+    for (CommonString* invalid : {static_cast<CommonString*>(nullptr), guardString, straddlingString}) {
+        RequireInvalidArgument([&] { (void)_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_(invalid, &needle); });
+        RequireInvalidArgument([&] { (void)_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_(&source, invalid); });
+        RequireInvalidArgument([&] { (void)_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_m(invalid, &needle, 0); });
+        RequireInvalidArgument([&] { (void)_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_m(&source, invalid, 0); });
+        RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(invalid, 0, 1, &needle); });
+        RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(&source, 0, 1, invalid); });
+    }
+    RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(roString, 0, 0, &needle); });
+
+    CommonString badSourceBuf = source;
+    badSourceBuf.buffer = reinterpret_cast<char*>(pages.Guard());
+    RequireInvalidArgument([&] { (void)_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_(&badSourceBuf, &needle); });
+    RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(&badSourceBuf, 0, 1, &needle); });
+
+    CommonString badNeedleBuf = needle;
+    badNeedleBuf.buffer = reinterpret_cast<char*>(pages.Guard());
+    RequireInvalidArgument([&] { (void)_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_(&source, &badNeedleBuf); });
+    RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(&source, 0, 1, &badNeedleBuf); });
+
+    unsigned char* unterminated = pages.Guard() - 4;
+    std::memcpy(unterminated, "abcd", 4);
+    CommonString unterminatedSource = source;
+    unterminatedSource.buffer = reinterpret_cast<char*>(unterminated);
+    RequireInvalidArgument([&] { (void)_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_(&unterminatedSource, &needle); });
+    RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(&unterminatedSource, 0, 1, &needle); });
+
+    CommonString unterminatedNeedle = needle;
+    unterminatedNeedle.buffer = reinterpret_cast<char*>(unterminated);
+    RequireInvalidArgument([&] { (void)_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_(&source, &unterminatedNeedle); });
+    RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(&source, 0, 1, &unterminatedNeedle); });
+
+    CommonString badContext = source;
+    badContext.libContext = pages.Guard();
+    RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(&badContext, 0, 1, &needle); });
+    badContext.libContext = pages.Guard() - 4;
+    RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(&badContext, 0, 1, &needle); });
+
+    CommonString roBufferSource = source;
+    roBufferSource.buffer = reinterpret_cast<char*>(pages.ReadOnly());
+    RequireInvalidArgument([&] { (void)_ZN3sce2Np9CppWebApi6Common6String7replaceEmmRS3_(&roBufferSource, 0, 0, &needle); });
+
+    unsigned char* terminatedAtBoundary = pages.Guard() - 3;
+    terminatedAtBoundary[0] = 'b';
+    terminatedAtBoundary[1] = 'a';
+    terminatedAtBoundary[2] = '\0';
+    CommonString boundaryNeedle = needle;
+    boundaryNeedle.buffer = reinterpret_cast<char*>(terminatedAtBoundary);
+    Require(_ZNK3sce2Np9CppWebApi6Common6String4findERKS3_(&source, &boundaryNeedle) == 1);
+
+    Require(errno == EAGAIN);
+    Require(source.buffer == originalBuffer && std::strcmp(source.buffer, "ababa") == 0 && source.bufferSize == 6);
+
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&source);
+    _ZN3sce2Np9CppWebApi6Common6StringD1Ev(&needle);
+    Require(_ZN3sce2Np9CppWebApi6Common9terminateERNS2_10LibContextE(&context) == 0);
+}
+
 int main(int argc, char** argv) {
     if (argc == 2 && std::strcmp(argv[1], "alias-append") == 0) return TestAppendAliased() ? 1 : 0;
     if (argc == 2 && std::strcmp(argv[1], "alias-vector") == 0) return TestVectorAliased();
+    TestStringSubstrings();
+    TestStringSubstringsGuardedPointers();
     TestConstructedStringIsEmpty();
     TestNullLibContextIsStored();
     TestAppendBuildsAndClearsBuffer();

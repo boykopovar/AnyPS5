@@ -230,7 +230,7 @@ inline Registers BuildInitialContextRegisters() {
         {0x1b1, 0}, {0x1b3, 0}, {0x1b4, 0}, {0x1b6, 0}, {0x1c3, 0}, {0x1c4, 0}, {0x1c5, 0},
         {0x1ff, 0}, {0x280, 0x00080008}, {0x281, 0xffff0000}, {0x282, 0x00000008}, {0x292, 2}, {0x293, 0}, {0x29b, 0},
         {0x2ce, 0}, {0x2d3, 0}, {0x2d5, 0}, {0x2d6, 0}, {0x2db, 0},
-        {0x2dc, 0xaa00}, {0x2df, 0}, {0x2e4, 0}, {0x2f8, 0}, {0x2f9, 0x2d},
+        {0x2dc, 0xaa00}, {0x2df, 0}, {0x2e0, 0}, {0x2e1, 0}, {0x2e2, 0}, {0x2e3, 0}, {0x2e4, 0}, {0x2f8, 0}, {0x2f9, 0x2d},
         {0x30e, 0xffffffff}, {0x30f, 0xffffffff}, {0x313, 0x6000},
         {0x318, 0}, {0x31b, 0}, {0x31c, 0}, {0x31d, 0},
         {0x390, 0}, {0x3b0, 0}, {0x3b8, 0}
@@ -278,6 +278,8 @@ inline Registers ClearStateContextRegisters() {
     return cleared;
 }
 
+inline constexpr std::uint32_t AllSampleDumpBlocks = 0xffffu;
+
 struct Predication {
     std::uint64_t address = 0;
     std::uint32_t operation = 0;
@@ -301,6 +303,9 @@ struct QueueState {
     std::uint32_t instanceCount = 1;
     std::vector<std::string> markers;
     Predication predication;
+    std::uint32_t sampleDumpBlocks = AllSampleDumpBlocks;
+    std::optional<std::array<std::uint32_t, 2>> splitRenderExtent;
+    bool splitPrepare = false;
 
     void ClearContext() {
         context = ClearStateContextRegisters();
