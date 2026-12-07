@@ -836,6 +836,10 @@ int main(int argc, char** argv) {
             std::puts("skipped, the stencil-writing color test needs sampleRateShading");
             return VulkanTestSkipped;
         }
+        if (stencilWriting && !Placed(StandardFourSampleLocations, 2u) && !(Placed(0x4cc4a66au, 2u) && Placed(0x4cc4a66au, 4u)) && !(Placed(0x22eea66au, 2u) && Placed(0x22eea66au, 4u))) {
+            std::puts("skipped, the stencil-writing color test needs VK_EXT_sample_locations at the sample counts of at least one of its cases");
+            return VulkanTestSkipped;
+        }
 #ifndef _WIN32
         if (stencilWriting && !GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
             std::printf("skipped, the stencil-writing color test needs the guest write watch: %s\n", GuestWriteWatch::GuestWriteWatchUnavailableReason_nid_postfix());
