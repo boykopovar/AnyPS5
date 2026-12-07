@@ -358,6 +358,7 @@ LibreSslX509Lookup* APS5_VABI X509_STORE_add_lookup_nid_postfix(LibreSslX509Stor
     auto* lookupMethods = static_cast<Stack*>(CopyGuestRecord(store, __func__).lookupMethods);
     if (auto* existing = FindLookup(lookupMethods, method, __func__)) return existing;
     if (!method) throw std::invalid_argument(std::string(__func__) + ": null method");
+    const auto guestMethod = CopyGuestRecord(method, __func__);
     auto* lookup = static_cast<LibreSslX509Lookup*>(malloc_nid_postfix(sizeof(LibreSslX509Lookup)));
     if (!lookup) return nullptr;
     lookup->init = 0;
@@ -365,7 +366,7 @@ LibreSslX509Lookup* APS5_VABI X509_STORE_add_lookup_nid_postfix(LibreSslX509Stor
     lookup->method = method;
     lookup->methodData = nullptr;
     lookup->storeContext = nullptr;
-    if (method->newItem && !reinterpret_cast<LookupCallback>(method->newItem)(lookup)) {
+    if (guestMethod.newItem && !reinterpret_cast<LookupCallback>(guestMethod.newItem)(lookup)) {
         free_nid_postfix(lookup);
         return nullptr;
     }
