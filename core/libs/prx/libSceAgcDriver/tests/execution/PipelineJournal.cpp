@@ -1250,6 +1250,9 @@ int main(int argc, char** argv) {
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
                 Require(!RunOnPipelineJournalWriter({}, 0), "the journal writer accepted an empty input callback");
+                device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                device->WaitIdle();
+                FlushPipelineJournal();
                 std::ifstream journal(PipelineJournalPath(), std::ios::binary);
                 std::array<std::uint64_t, 4> journalHeader{};
                 journal.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
