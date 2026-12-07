@@ -899,13 +899,18 @@ int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
 
 #else
 
+static int PrintHost(const char* format, std::va_list args) {
+    auto* output = GuestStandardOutputForWriting_nid_no_patch();
+    return output ? std::vfprintf(output, format, args) : -1;
+}
+
 int APS5_VABI printf_nid_postfix(const char* format, ...) {
     const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
     if (!operation.Open()) { errno = 9; return -1; }
     std::va_list args;
     va_start(args, format);
     _Stdout_nid_postfix.Orientation(-1);
-    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : std::vfprintf(GuestStandardOutputFile_nid_no_patch(), format, args);
+    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : PrintHost(format, args);
     va_end(args);
     return result;
 }
@@ -916,7 +921,7 @@ int APS5_VABI libc_printf_nid_postfix(const char* format, ...) {
     std::va_list args;
     va_start(args, format);
     _Stdout_nid_postfix.Orientation(-1);
-    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : std::vfprintf(GuestStandardOutputFile_nid_no_patch(), format, args);
+    const int result = RequiresGuestFormatting(format) ? LibcDetail::PrintWindows(format, args) : PrintHost(format, args);
     va_end(args);
     return result;
 }
@@ -1002,7 +1007,7 @@ int APS5_VABI vprintf_nid_postfix(const char* str, VaList* c) {
     if (RequiresGuestFormatting(str)) return LibcDetail::PrintWindows(str, c);
     std::va_list copy;
     va_copy(copy, *reinterpret_cast<std::va_list*>(c));
-    const int result = std::vfprintf(GuestStandardOutputFile_nid_no_patch(), str, copy);
+    const int result = PrintHost(str, copy);
     va_end(copy);
     return result;
 #endif
