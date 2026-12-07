@@ -658,6 +658,21 @@ void TestMultisampleStencilAliases(Context context) {
 
 }
 
+void TestRetiredMultisampleHtileReplacement(Context context) {
+    context.imageFormatProperties = sampledDepthProperties;
+    ClearDepthSurfaces(context.device);
+    std::vector<std::uint32_t> htileWords(static_cast<std::size_t>(HtileMetadataBytes({256, 256})) / 4u, 0xffffffffu);
+    DepthTarget target{0x74000000, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false, 4};
+    target.htileAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(htileWords.data()));
+    Require(DepthSurfaceView(context, target) != VK_NULL_HANDLE, "a multisampled depth target with HTILE must retain attachment rendering");
+    const auto image = lastImage;
+    RetireDepthSurfaces(context.device, target.address, MultisampledDepthBytes_nid_no_patch(target.extent, 4u, target.samples));
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(target.htileAddress), htileWords.size() * sizeof(std::uint32_t));
+    DepthSurfaceView(context, target);
+    Require(lastImage != image, "binding a retired multisampled depth surface again after only its HTILE memory was replaced must create a new surface");
+    ClearDepthSurfaces(context.device);
+}
+
 void TestRetiredSurfaceRelease(const Context& context) {
     ClearDepthSurfaces(context.device);
     constexpr VkExtent2D extent{256, 256};
@@ -1293,12 +1308,11 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     };
 
     const DepthTarget first{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
-    DepthSurfaceView(owned, first);
+    const auto firstView = DepthSurfaceView(owned, first);
     const auto firstImage = lastImage;
     DepthSurfaceView(owned, {base, base + 3u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0});
     const auto secondImage = lastImage;
-    DepthSurfaceView(owned, first);
-    Require(lastImage == secondImage, "rebinding the first pairing must reuse its surface");
+    Require(DepthSurfaceView(owned, first) == firstView, "rebinding the first pairing must reuse its view");
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
         Recorder recorder(owned);
@@ -1318,7 +1332,7 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     std::vector<std::uint32_t> htileWords(static_cast<std::size_t>(HtileMetadataBytes({256, 256})) / 4u, 0xffffffffu);
     DepthTarget retiredTarget{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
     retiredTarget.htileAddress = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(htileWords.data()));
-    DepthSurfaceView(owned, retiredTarget);
+    const auto retiredView = DepthSurfaceView(owned, retiredTarget);
     const auto retiredImage = lastImage;
     RetireDepthSurfaces(owned.device, base, stride);
     NoteHtileDepthClear(retiredTarget.htileAddress, htileWords.size() * sizeof(std::uint32_t));
@@ -1332,11 +1346,9 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
         Require(DepthSurfaceStoreBack(owned, *covering), "a storage image covering the plane of a retired depth surface that no live surface owns must be stored back");
         Require(touches(retiredImage), "a covering store-back with no live plane owner must write the retired surface that will be bound again");
     }
-    const auto beforeRebind = lastImage;
     AgcDriver::GuestMemory::BumpCollectEpoch();
     clearedImages.clear();
-    DepthSurfaceView(owned, retiredTarget);
-    Require(lastImage == beforeRebind, "rebinding a retired depth surface must reuse it");
+    Require(DepthSurfaceView(owned, retiredTarget) == retiredView, "rebinding a retired depth surface must reuse its view");
     Require(std::ranges::find(clearedImages, retiredImage) == clearedImages.end(), "a storage write over a retired depth plane must supersede a depth clear noted on it before");
     ClearDepthSurfaces(owned.device);
 
@@ -1357,28 +1369,25 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     pairingB.htileAddress = htileAddress;
     for (const bool newerFirst : {false, true}) {
         const std::string which = newerFirst ? "newer" : "older";
-        DepthSurfaceView(owned, pairingA);
+        const auto viewA = DepthSurfaceView(owned, pairingA);
         const auto imageA = lastImage;
-        DepthSurfaceView(owned, pairingB);
+        const auto viewB = DepthSurfaceView(owned, pairingB);
         const auto imageB = lastImage;
-        DepthSurfaceView(owned, pairingA);
-        Require(lastImage == imageB, "rebinding the first of two pairings over one depth plane and HTILE must reuse its surface");
+        Require(DepthSurfaceView(owned, pairingA) == viewA, "rebinding the first of two pairings over one depth plane and HTILE must reuse its view");
         RetireDepthSurfaces(owned.device, base, stride);
         NoteHtileDepthClear(htileAddress, htileBytes);
         Require(storeCovering(), "a storage image covering a depth plane that two retired pairings share must be stored back");
         Require(touches(imageB) && touches(imageA), "a proven whole-plane store-back must write both retired pairings");
-        const auto beforePairing = lastImage;
         AgcDriver::GuestMemory::BumpCollectEpoch();
         clearedImages.clear();
-        DepthSurfaceView(owned, newerFirst ? pairingB : pairingA);
-        Require(lastImage == beforePairing, "rebinding the " + which + " of two retired pairings first must reuse its surface");
+        Require(DepthSurfaceView(owned, newerFirst ? pairingB : pairingA) == (newerFirst ? viewB : viewA), "rebinding the " + which + " of two retired pairings first must reuse its surface");
         Require(std::ranges::find(clearedImages, newerFirst ? imageB : imageA) == clearedImages.end(), "the proven whole-plane write must supersede the clear on the " + which + " pairing");
         ClearDepthSurfaces(owned.device);
     }
 
     DepthTarget retiredBeside{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
     retiredBeside.htileAddress = htileAddress;
-    DepthSurfaceView(owned, retiredBeside);
+    const auto retiredBesideView = DepthSurfaceView(owned, retiredBeside);
     const auto besideImage = lastImage;
     DepthSurfaceView(owned, {base, base + 3u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0});
     const auto liveImage = lastImage;
@@ -1386,27 +1395,23 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     NoteHtileDepthClear(htileAddress, htileBytes);
     Require(storeCovering(), "a storage image covering a depth plane with a live owner must be stored back");
     Require(touches(liveImage) && touches(besideImage), "a proven whole-plane store-back must write the live owner and the retired covering surface");
-    const auto beforeBeside = lastImage;
     AgcDriver::GuestMemory::BumpCollectEpoch();
     clearedImages.clear();
-    DepthSurfaceView(owned, retiredBeside);
-    Require(lastImage == beforeBeside, "rebinding a retired surface beside a covering plane owner must reuse it");
+    Require(DepthSurfaceView(owned, retiredBeside) == retiredBesideView, "rebinding a retired surface beside a covering plane owner must reuse it");
     Require(std::ranges::find(clearedImages, besideImage) == clearedImages.end(), "the proven whole-plane write must supersede the clear on the retired surface");
     ClearDepthSurfaces(owned.device);
 
-    const auto rebindKeepsWrite = [&](const DepthTarget& target, VkImage image, const std::string& what) {
-        const auto before = lastImage;
+    const auto rebindKeepsWrite = [&](const DepthTarget& target, VkImageView view, VkImage image, const std::string& what) {
         AgcDriver::GuestMemory::BumpCollectEpoch();
         clearedImages.clear();
-        DepthSurfaceView(owned, target);
-        Require(lastImage == before, "rebinding " + what + " must reuse its surface");
+        Require(DepthSurfaceView(owned, target) == view, "rebinding " + what + " must reuse its surface");
         Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "a storage write over a depth plane must supersede a depth clear noted before it on " + what);
         ClearDepthSurfaces(owned.device);
     };
 
     DepthTarget keeper{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
     keeper.htileAddress = htileAddress;
-    DepthSurfaceView(owned, keeper);
+    const auto keeperView = DepthSurfaceView(owned, keeper);
     const auto keeperImage = lastImage;
     DepthSurfaceView(owned, {base, 0, {256, 256}, VK_FORMAT_D16_UNORM, 1.0f, 0});
     const auto keeperAlias = lastImage;
@@ -1414,11 +1419,11 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     NoteHtileDepthClear(htileAddress, htileBytes);
     Require(storeCovering(), "a storage image covering the depth plane of a pairing displaced by a D16 surface but keeping its stencil plane must be stored back");
     Require(touches(keeperImage) && !touches(keeperAlias), "a covering store-back must write a live pairing displaced from the depth plane by a D16 surface");
-    rebindKeepsWrite(keeper, keeperImage, "a live D32S8 pairing displaced from its depth plane by a D16 surface");
+    rebindKeepsWrite(keeper, keeperView, keeperImage, "a live D32S8 pairing displaced from its depth plane by a D16 surface");
 
     DepthTarget shadowed{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
     shadowed.htileAddress = htileAddress;
-    DepthSurfaceView(owned, shadowed);
+    const auto shadowedView = DepthSurfaceView(owned, shadowed);
     const auto shadowedImage = lastImage;
     DepthSurfaceView(owned, {base + stride, base, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0});
     const auto stencilOwnerImage = lastImage;
@@ -1426,7 +1431,7 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     NoteHtileDepthClear(htileAddress, htileBytes);
     Require(storeCovering(), "a storage image covering a depth plane whose newer stencil owner does not cover it must be stored back");
     Require(touches(shadowedImage) && !touches(stencilOwnerImage), "a covering store-back must write the live depth owner of a plane that a newer pairing binds as stencil, and not that pairing");
-    rebindKeepsWrite(shadowed, shadowedImage, "a live D32 depth owner whose plane a newer pairing binds as stencil");
+    rebindKeepsWrite(shadowed, shadowedView, shadowedImage, "a live D32 depth owner whose plane a newer pairing binds as stencil");
 
     const auto storeThroughOwner = [&] {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -1441,59 +1446,91 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
     for (const bool throughOwner : {false, true}) {
         const std::string path = throughOwner ? " through the owner's plane storage" : "";
         const DepthTarget olderCover{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
-        DepthSurfaceView(owned, olderCover);
+        const auto olderCoverView = DepthSurfaceView(owned, olderCover);
         const auto olderCoverImage = lastImage;
         DepthTarget newerRetired{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
         newerRetired.htileAddress = htileAddress;
-        DepthSurfaceView(owned, newerRetired);
+        const auto newerRetiredView = DepthSurfaceView(owned, newerRetired);
         const auto newerRetiredImage = lastImage;
-        DepthSurfaceView(owned, olderCover);
+        Require(DepthSurfaceView(owned, olderCover) == olderCoverView, "the older covering surface did not reuse its view");
         Require(DepthSurfaceAt(base), "rebinding the older D32S8 pairing must give the depth plane a live owner");
         NoteHtileDepthClear(htileAddress, htileBytes);
         Require(throughOwner ? storeThroughOwner() : storeCovering(), "a storage write covering a depth plane with a rebound covering owner must be stored back" + path);
         Require(touches(olderCoverImage), "a covering store-back" + path + " must write the rebound owner");
         Require(touches(newerRetiredImage) != throughOwner, throughOwner ? "a store-back through the owner's plane storage must not write a retired D32 surface with a pending clear" : "an independent covering store-back must write the newest retired D32 surface that covers the plane");
         if (!throughOwner) {
-            rebindKeepsWrite(newerRetired, newerRetiredImage, "a retired D32 surface created after the D32S8 pairing that took its plane back, written");
+            rebindKeepsWrite(newerRetired, newerRetiredView, newerRetiredImage, "a retired D32 surface created after the D32S8 pairing that took its plane back, written");
             continue;
         }
-        const auto beforeRebind = lastImage;
         AgcDriver::GuestMemory::BumpCollectEpoch();
         clearedImages.clear();
-        DepthSurfaceView(owned, newerRetired);
-        Require(lastImage == beforeRebind, "rebinding a retired D32 surface beside an owner written through its plane storage must reuse it");
+        Require(DepthSurfaceView(owned, newerRetired) == newerRetiredView, "rebinding a retired D32 surface beside an owner written through its plane storage must reuse it");
         Require(std::ranges::find(clearedImages, newerRetiredImage) != clearedImages.end(), "a store-back through the owner's plane storage, which may store nothing, must keep a depth clear noted on a retired D32 surface");
         ClearDepthSurfaces(owned.device);
     }
 
     DepthTarget unclearedCover{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
     unclearedCover.htileAddress = htileAddress;
-    DepthSurfaceView(owned, unclearedCover);
+    const auto unclearedView = DepthSurfaceView(owned, unclearedCover);
     const auto unclearedImage = lastImage;
     const DepthTarget storageOwner{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
     DepthSurfaceView(owned, storageOwner);
     Require(lastImage != unclearedImage, "a D32S8 pairing over the plane of a D32 surface must create its own surface");
     Require(storeThroughOwner(), "a storage write through the owner's plane storage must be stored back");
     Require(touches(unclearedImage), "a store-back through the owner's plane storage must still write a retired D32 surface with no pending clear");
-    rebindKeepsWrite(unclearedCover, unclearedImage, "a retired D32 surface with no pending clear, written through the owner's plane storage");
+    rebindKeepsWrite(unclearedCover, unclearedView, unclearedImage, "a retired D32 surface with no pending clear, written through the owner's plane storage");
 
     const DepthTarget planeOwner{base, base + 2u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
     DepthSurfaceView(owned, planeOwner);
     DepthTarget sameFormat{base, base + 3u * stride, {256, 256}, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0};
     sameFormat.htileAddress = htileAddress;
-    DepthSurfaceView(owned, sameFormat);
+    const auto sameFormatView = DepthSurfaceView(owned, sameFormat);
     const auto sameFormatImage = lastImage;
     DepthSurfaceView(owned, planeOwner);
     NoteHtileDepthClear(htileAddress, htileBytes);
     Require(storeCovering(), "a storage image covering a depth plane that two D32S8 pairings share must be stored back");
     Require(touches(sameFormatImage), "a covering store-back must write a D32S8 pairing of the owner's format that covers the plane without owning it");
     DepthSurfaceView(owned, {base, 0, {256, 256}, VK_FORMAT_D16_UNORM, 1.0f, 0});
-    rebindKeepsWrite(sameFormat, sameFormatImage, "a D32S8 pairing of the plane owner's format, after a D16 surface took the plane from that owner");
+    rebindKeepsWrite(sameFormat, sameFormatView, sameFormatImage, "a D32S8 pairing of the plane owner's format, after a D16 surface took the plane from that owner");
+
+    DepthTarget metadataReplaced{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
+    metadataReplaced.htileAddress = htileAddress;
+    const auto metadataReplacedView = DepthSurfaceView(owned, metadataReplaced);
+    RetireDepthSurfaces(owned.device, base, stride);
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+    Require(DepthSurfaceView(owned, metadataReplaced) == metadataReplacedView, "binding a retired depth surface again after only its HTILE memory was replaced must reuse it");
+    ClearDepthSurfaces(owned.device);
+
+    for (const bool newClear : {false, true}) {
+        const std::string what = newClear ? "with clear metadata" : "with metadata that is not a clear";
+        std::ranges::fill(htileWords, 0xffffffffu);
+        const auto queuedView = DepthSurfaceView(owned, metadataReplaced);
+        const auto queuedImage = lastImage;
+        RetireDepthSurfaces(owned.device, base, stride);
+        NoteHtileDepthClear(htileAddress, htileBytes);
+        if (newClear) std::ranges::fill(htileWords, 0xfffffff0u);
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+        AgcDriver::GuestMemory::BumpCollectEpoch();
+        clearedImages.clear();
+        Require(DepthSurfaceView(owned, metadataReplaced) == queuedView, "binding a retired depth surface again after only its HTILE memory was replaced " + what + " must reuse it");
+        Require((std::ranges::find(clearedImages, queuedImage) != clearedImages.end()) == newClear, newClear ? "a retired depth surface whose HTILE memory was replaced with clear metadata must fast-clear when bound again" : "a depth clear queued on a retired surface must not survive the replacement of its HTILE memory with metadata that is not a clear");
+        ClearDepthSurfaces(owned.device);
+    }
+    std::ranges::fill(htileWords, 0xffffffffu);
+    const auto laterClearView = DepthSurfaceView(owned, metadataReplaced);
+    const auto laterClearImage = lastImage;
+    RetireDepthSurfaces(owned.device, base, stride);
+    RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(htileAddress), htileBytes);
+    NoteHtileDepthClear(htileAddress, htileBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    clearedImages.clear();
+    Require(DepthSurfaceView(owned, metadataReplaced) == laterClearView && std::ranges::find(clearedImages, laterClearImage) != clearedImages.end(), "a depth clear noted on a retired surface after only its HTILE memory was replaced must fast-clear it when bound again");
+    ClearDepthSurfaces(owned.device);
 
     const auto displacedByNonCovering = [&](const DepthTarget& alias, const std::string& what) {
         DepthTarget displaced{base, 0, {256, 256}, VK_FORMAT_D32_SFLOAT, 1.0f, 0};
         displaced.htileAddress = htileAddress;
-        DepthSurfaceView(owned, displaced);
+        const auto displacedView = DepthSurfaceView(owned, displaced);
         const auto displacedImage = lastImage;
         DepthSurfaceView(owned, alias);
         const auto aliasImage = lastImage;
@@ -1501,11 +1538,9 @@ void TestCoveringStorageOverRetiredSurfaces(const Context& context) {
         NoteHtileDepthClear(htileAddress, htileBytes);
         Require(storeCovering(), "a storage image covering a depth plane whose live owner is " + what + " must be stored back");
         Require(touches(displacedImage) && !touches(aliasImage), "a covering store-back whose live plane owner is " + what + " must write the retired surface that covers the plane");
-        const auto beforeRebind = lastImage;
         AgcDriver::GuestMemory::BumpCollectEpoch();
         clearedImages.clear();
-        DepthSurfaceView(owned, displaced);
-        Require(lastImage == beforeRebind, "rebinding a depth surface displaced by " + what + " must reuse it");
+        Require(DepthSurfaceView(owned, displaced) == displacedView, "rebinding a depth surface displaced by " + what + " must reuse it");
         Require(std::ranges::find(clearedImages, displacedImage) == clearedImages.end(), "a storage write over a depth plane whose live owner is " + what + " must supersede a depth clear noted before it on the retired surface");
         ClearDepthSurfaces(owned.device);
     };
@@ -1559,6 +1594,7 @@ void RunDepthSurfaceReuseTests() {
     TestFilledHtileAfterCopyClears(context);
     TestMultisampleDepthOwnership(context);
     TestMultisampleStencilAliases(context);
+    TestRetiredMultisampleHtileReplacement(context);
     TestStencilUnormView(context);
     TestUntrackedHtileScan(context);
     TestUntrackedHtileStencilScan(context);
