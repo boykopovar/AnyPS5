@@ -118,6 +118,10 @@ def validate_forms(forms):
         if key in keys:
             raise ValueError(f"duplicate ISA encoding: {keys[key]} and {row}")
         keys[key] = row
+    base = {(name, encoding) for name, encoding, form, _ in forms if form == "base"}
+    for row in forms:
+        if row[2] != "base" and (row[0], row[1]) not in base:
+            raise ValueError(f"modified ISA form without a base form: {row}")
     return forms
 
 
@@ -132,7 +136,7 @@ def generate_gfx1013_forms(rdna1_xmltext, rdna2_xmltext):
 def load_gfx1013_forms(path=None):
     path = Path(path) if path is not None else Path(__file__).with_name("gfx1013_isa_forms.txt")
     forms = []
-    for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1):
+    for number, line in enumerate(path.read_text(encoding="utf-8-sig").splitlines(), 1):
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         try:

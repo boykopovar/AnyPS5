@@ -21,11 +21,13 @@
 #include <utility>
 #include <limits>
 #include <cstdarg>
+#include <deque>
 #include <memory>
 #include <new>
 #include <mutex>
 #include <iterator>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #ifdef _WIN32
@@ -221,6 +223,48 @@ namespace {
 long HostLong(int64_t value) {
     if (value < LONG_MIN || value > LONG_MAX) throw std::out_of_range("libcurl guest long");
     return static_cast<long>(value);
+}
+
+struct HostForm {
+    std::deque<curl_httppost> nodes;
+    std::unordered_set<const guest_curl_httppost*> visited;
+    bool cyclic = false;
+};
+
+curl_httppost* HostFormFromGuest(const guest_curl_httppost* guest, HostForm& form) {
+    if (!guest) return nullptr;
+    if (!form.visited.insert(guest).second) {
+        form.cyclic = true;
+        return nullptr;
+    }
+    guest_curl_httppost node;
+    if (!GuestCopyIn_nid_no_patch(&node, guest, sizeof(node))) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    auto& host = form.nodes.emplace_back();
+    host.more = HostFormFromGuest(node.more, form);
+    host.next = HostFormFromGuest(node.next, form);
+    host.name = node.name;
+    host.namelength = HostLong(node.namelength);
+    host.contents = node.contents;
+    host.contentslength = HostLong(node.contentslength);
+    host.buffer = node.buffer;
+    host.bufferlength = HostLong(node.bufferlength);
+    host.contenttype = node.contenttype;
+    host.contentheader = reinterpret_cast<curl_slist*>(node.contentheader);
+    host.flags = HostLong(node.flags);
+    host.showfilename = node.showfilename;
+    host.userp = node.userp;
+    host.contentlen = node.contentlen;
+    return &host;
+}
+
+struct FormGetTarget {
+    guest_curl_formget_callback append;
+    void* arg;
+};
+
+size_t FormGetAppend(void* target, const char* buffer, size_t length) {
+    const auto* const guest = static_cast<FormGetTarget*>(target);
+    return guest->append(guest->arg, buffer, length);
 }
 
 struct CallbackSlot {
@@ -569,6 +613,7 @@ bool NamesFile(CURLoption option) {
     case CURLOPT_NETRC_FILE:
     case CURLOPT_HSTS:
     case CURLOPT_ALTSVC:
+    case CURLOPT_UNIX_SOCKET_PATH:
         return true;
     default:
         return false;
@@ -984,6 +1029,17 @@ std::shared_ptr<ShareContext> FindShare(CURLSH* share) {
 
 extern "C" {
 
+#ifndef _WIN32
+char* CurlGuestGetenv_nid_no_patch(const char* variable) {
+    thread_local std::string value;
+    try {
+        return CopyGuestEnvironment_nid_no_patch(variable, value) ? value.data() : nullptr;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+#endif
+
 int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_pushheaders* headers, void* opaque) {
     auto* context = static_cast<MultiContext*>(opaque);
     std::shared_ptr<EasyContext> source;
@@ -1092,7 +1148,12 @@ std::int32_t APS5_VABI curl_formadd_nid_postfix(struct guest_curl_httppost** htt
 }
 
 int APS5_VABI curl_formget_nid_postfix(struct guest_curl_httppost* form, void* arg, guest_curl_formget_callback append) {
-    NotImplemented_nid_no_patch(__func__);
+    if (!append) return CURLE_BAD_FUNCTION_ARGUMENT;
+    HostForm host;
+    auto* const first = HostFormFromGuest(form, host);
+    if (host.cyclic) return CURLE_BAD_FUNCTION_ARGUMENT;
+    FormGetTarget target{append, arg};
+    return ::curl_formget(first, &target, FormGetAppend);
 }
 
 std::int32_t APS5_VABI curl_multi_socket_action_nid_postfix(CURLM* multi_handle, int s, int ev_bitmask, int* running_handles) {
@@ -1447,7 +1508,6 @@ std::int32_t APS5_VABI curl_mime_data_cb_nid_postfix(curl_mimepart* part, std::i
 std::int32_t APS5_VABI curl_multi_fdset_nid_postfix(CURLM* multi_handle, guest_fd_set* read_fd_set, guest_fd_set* write_fd_set, guest_fd_set* exc_fd_set, int* max_fd) {
     const auto context = FindMulti(multi_handle);
     if (!context) return CURLM_BAD_HANDLE;
-    if (!max_fd) NotImplemented_nid_no_patch(__func__);
     return CurlSockets::Fdset_nid_no_patch(multi_handle, &context->sockets, read_fd_set, write_fd_set, exc_fd_set, max_fd);
 }
 

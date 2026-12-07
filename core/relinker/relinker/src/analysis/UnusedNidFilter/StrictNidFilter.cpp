@@ -23,7 +23,7 @@ public:
         requireRange(header.ProgramHeaderOffset, static_cast<std::uint64_t>(header.ProgramHeaderCount) * 56);
         headers = reader.ReadProgramHeaders();
         for (const auto& segment : headers) {
-            if (segment.Type == Elfpatcher::PT_GNU_STACK) continue;
+            if (segment.Type == Elfpatcher::PT_NULL || segment.Type == Elfpatcher::PT_GNU_STACK) continue;
             requireRange(segment.Offset, segment.FileSize);
             if (segment.MemorySize > std::numeric_limits<VirtualAddress>::max() - segment.MappedAddress)
                 throw RelinkerException("Strict filter: segment address overflow", segment.MappedAddress);
@@ -54,7 +54,7 @@ public:
         }
     }
 
-    UnusedNidFilter::StrictReachabilityInput Build(const std::vector<NidReference>& references, const std::vector<std::uint8_t>& text, VirtualAddress textVaddr) const {
+    UnusedNidFilter::StrictReachabilityInput Build(const std::vector<NidReference>& references, const std::vector<std::uint8_t>& text, VirtualAddress textVaddr, const std::map<VirtualAddress, VirtualAddress>& extraPointers = {}) const {
         UnusedNidFilter::StrictReachabilityInput input{text, textVaddr, {reader.ReadHeader().EntryPoint}, {}, {}, {}, {}};
         std::size_t codeSegments = 0;
         for (const auto& segment : headers) {
@@ -101,6 +101,13 @@ public:
                     throw RelinkerException("Strict filter: overlapping pointer relocations", slot);
 
             }
+        }
+        for (const auto& [slot, target] : extraPointers) {
+            if (slot > std::numeric_limits<VirtualAddress>::max() - 8)
+                throw RelinkerException("Strict filter: pointer slot address overflow", slot);
+            const auto [recorded, inserted] = input.Pointers.emplace(slot, target);
+            if (input.ImportSlots.contains(slot) || (!inserted && recorded->second != target))
+                throw RelinkerException("Strict filter: overlapping pointer relocations", slot);
         }
 
         for (const auto tag : {12, 13}) {
@@ -174,7 +181,6 @@ public:
                         throw RelinkerException("Strict filter: invalid GNU hash bucket", gnuAddress);
                     lastBucket = std::max(lastBucket, static_cast<std::uint64_t>(bucket));
                 }
-                count = firstSymbol;
                 if (lastBucket != 0) {
                     count = lastBucket;
                     for (;;) {
@@ -189,6 +195,8 @@ public:
                             throw RelinkerException("Strict filter: invalid GNU hash chain", gnuAddress);
                         if (chain & 1) break;
                     }
+                } else {
+                    count = reader.ReadDynamicSymbolCount(*symbols, firstSymbol);
                 }
             } else {
                 throw RelinkerException("Strict filter: cannot establish dynamic symbol table bounds");
@@ -264,9 +272,9 @@ class StrictNidFilter : public IUnusedNidFilter {
 
 public:
     explicit StrictNidFilter(Domain::IProgress& progress) : progress(progress) {}
-    std::vector<NidReference> Filter(const std::vector<NidReference>& nidRefs, const std::vector<std::uint8_t>& elfBytes, const std::vector<std::uint8_t>& textSection, VirtualAddress textVAddr, const std::vector<VirtualAddress>&) override {
+    std::vector<NidReference> Filter(const std::vector<NidReference>& nidRefs, const std::vector<std::uint8_t>& elfBytes, const std::vector<std::uint8_t>& textSection, VirtualAddress textVAddr, const std::vector<VirtualAddress>&, const std::map<VirtualAddress, VirtualAddress>& extraPointers) override {
         const StrictImage image(elfBytes);
-        const auto input = image.Build(nidRefs, textSection, textVAddr);
+        const auto input = image.Build(nidRefs, textSection, textVAddr, extraPointers);
         const auto analysis = UnusedNidFilter::AnalyzeStrictReachability(input);
         std::vector<NidReference> result;
         for (const auto& reference : nidRefs) {
