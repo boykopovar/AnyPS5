@@ -657,9 +657,10 @@ int APS5_VABI setenv_np(const char* name, const char* value, int overwrite) {
     }
     for (auto& entry : ModuleEnvTable()) {
         if (!entry.used) {
-            entry.used = true;
-            entry.name.assign(nameView.data(), nameView.size());
+            if (nameOnHeap) entry.name = std::move(nameHeap);
+            else entry.name.assign(nameView.data(), nameView.size());
             entry.value = std::move(valueCopy);
+            entry.used = true;
             return 0;
         }
     }
