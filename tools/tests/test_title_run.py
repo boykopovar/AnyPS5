@@ -11,6 +11,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from types import SimpleNamespace
 import unittest
@@ -1636,6 +1637,193 @@ class PreparationTests(unittest.TestCase):
         self.assertIn("PPSA00001: --content lacks pak0.pak; running without\n", progress)
         self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: exited\n", progress)
         self.assertIn(f"written to {out.resolve()}", progress)
+
+    def cancelled_main(self, prepare, run_title):
+        package(self.root / "games/PPSA00001", "PPSA00001")
+        out = self.root / "out"
+        with tempfile.TemporaryFile("w+", encoding="utf-8") as stdout:
+            with unittest.mock.patch.object(title_run, "prepare", side_effect=prepare), \
+                    unittest.mock.patch.object(title_run, "run_title", side_effect=run_title), \
+                    unittest.mock.patch("sys.stdout", stdout):
+                result = title_run.main(["--games", str(self.root / "games"), "--out", str(out), "--build", str(self.root / "build"),
+                                         "--runs", "2", "PPSA00001"])
+            stdout.seek(0)
+            printed = stdout.read()
+        [report] = out.glob("*/summary.json")
+        lock = title_run.lock_work(out / "work/PPSA00001.lock")
+        self.assertIsNotNone(lock)
+        lock.close()
+        return result, printed, json.loads(report.read_text(encoding="utf-8")), report.with_suffix(".md").read_text(encoding="utf-8")
+
+    def test_cancelling_a_run_records_the_completed_runs_and_the_cancelled_one(self):
+        def prepare(title_id, found, entry, platform, build, work):
+            work.mkdir(parents=True, exist_ok=True)
+            (work / "relink.log").write_text("", encoding="utf-8")
+            return work / title_id
+
+        results = iter([{"outcome": "exited", "exit_code": 0, "seconds": 0.1, "presents": 0, "fps": 0.0, "first_error": "", "warnings": {},
+                         "frames": [], "report": None, "os": "", "gpu": "", "driver": "", "cpu": ""}, KeyboardInterrupt()])
+
+        def run_title(*args, **kwargs):
+            result = next(results)
+            if isinstance(result, BaseException):
+                raise result
+            return result
+
+        result, printed, summary, markdown = self.cancelled_main(prepare, run_title)
+        self.assertEqual(result, title_run.CANCELLED_EXIT)
+        self.assertEqual(summary["cancelled"], {"title": "PPSA00001", "name": "Game", "run": 2})
+        self.assertEqual([run["outcome"] for run in summary["titles"]["PPSA00001"]["runs"]], ["exited"])
+        self.assertIn("Cancelled: Game (PPSA00001) during run 2", markdown)
+        self.assertIn("PPSA00001 run1: exited\nPPSA00001 run2: cancelled\n", printed)
+
+    def test_cancelling_the_preparation_records_no_run(self):
+        def prepare(*args):
+            raise KeyboardInterrupt
+
+        result, printed, summary, markdown = self.cancelled_main(prepare, None)
+        self.assertEqual(result, title_run.CANCELLED_EXIT)
+        self.assertEqual(summary["cancelled"], {"title": "PPSA00001", "name": "Game", "run": None})
+        self.assertEqual(summary["titles"], {})
+        self.assertIn("Cancelled: Game (PPSA00001) during preparation", markdown)
+        self.assertIn("PPSA00001 preparation: cancelled\n", printed)
+
+    def test_a_cancelled_run_kills_its_session(self):
+        work = self.root / "work"
+        work.mkdir()
+        with patch.object(title_run, "Session") as session, patch.object(title_run.time, "sleep", side_effect=KeyboardInterrupt), \
+                self.assertRaises(KeyboardInterrupt):
+            session.return_value.alive.return_value = True
+            title_run.run_title(work / "PPSA00001.exe", work, self.root / "run1", 60, {})
+        session.return_value.kill.assert_called_once_with()
+
+    def test_a_stop_signal_while_the_title_starts_kills_it(self):
+        number = getattr(title_run.signal, title_run.STOP_SIGNALS[0])
+        work = self.root / "work"
+        work.mkdir()
+        popen = subprocess.Popen
+        stages = {"process": None}
+        if os.name == "nt":
+            stages.update(job=(title_run.kernel32, "AssignProcessToJobObject"), watcher=(title_run.threading.Event, "wait"))
+
+        def interrupting(function):
+            def call(*args, **kwargs):
+                result = function(*args, **kwargs)
+                title_run.signal.raise_signal(number)
+                return result
+            return call
+
+        for stage, target in stages.items():
+            with self.subTest(stage=stage):
+                children = []
+
+                def start(command, *args, **kwargs):
+                    child = popen([sys.executable, "-c", "import time; time.sleep(60)"], *args, **kwargs)
+                    children.append(child)
+                    self.addCleanup(lambda: child.poll() is None and (child.kill(), child.wait()))
+                    return child
+
+                with contextlib.ExitStack() as stack:
+                    stack.enter_context(patch.object(title_run.subprocess, "Popen", interrupting(start) if target is None else start))
+                    if target is not None:
+                        stack.enter_context(patch.object(*target, interrupting(getattr(*target))))
+                    stack.enter_context(title_run.cancel_on_stop_signals())
+                    with self.assertRaises(KeyboardInterrupt):
+                        title_run.run_title(work / "PPSA00001.exe", work, self.root / f"run-{stage}", 60, {})
+                self.assertEqual(len(children), 1)
+                self.assertTrue(wait_until(lambda: children[0].poll() is not None, 5), f"the title outlived a stop signal during {stage}")
+
+    def held_work(self):
+        work = self.root / "work"
+        work.mkdir()
+        held = (work / "PPSA00001.exe").open("wb")
+        self.addCleanup(held.close)
+        return work, held
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_resetting_waits_for_a_file_held_open_for_a_moment(self):
+        work, held = self.held_work()
+        release = threading.Timer(0.5, held.close)
+        release.start()
+        self.addCleanup(release.join)
+        title_run.reset_work(work)
+        self.assertEqual(list(work.iterdir()), [])
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_resetting_stops_waiting_for_a_file_that_stays_open(self):
+        work, _ = self.held_work()
+        started = time.monotonic()
+        with patch.object(title_run, "LOCKED_SECONDS", 0.5), self.assertRaisesRegex(OSError, "still in use by another process after 0.5 s"):
+            title_run.reset_work(work)
+        self.assertLess(time.monotonic() - started, 5)
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_starting_waits_for_an_executable_held_for_a_moment(self):
+        popen = subprocess.Popen
+        attempts = []
+
+        def start(*args, **kwargs):
+            attempts.append(args)
+            if len(attempts) == 1:
+                raise OSError(13, "The process cannot access the file because it is being used by another process", None, 32)
+            return popen(*args, **kwargs)
+
+        with patch.object(title_run.subprocess, "Popen", side_effect=start), \
+                title_run.running([sys.executable, "-c", "import time; time.sleep(60)"], Path.cwd(), dict(os.environ),
+                                  subprocess.DEVNULL, subprocess.DEVNULL) as session:
+            self.assertTrue(session.alive())
+        self.assertEqual(len(attempts), 2)
+        self.assertFalse(session.alive())
+
+    @unittest.skipUnless(os.name == "nt", "job objects are Windows-specific")
+    def test_a_refused_job_assignment_fails_at_once_without_relaunching(self):
+        popen = subprocess.Popen
+        attempts = []
+
+        def start(*args, **kwargs):
+            attempts.append(popen(*args, **kwargs))
+            return attempts[-1]
+
+        started = time.monotonic()
+        with patch.object(title_run.subprocess, "Popen", side_effect=start), \
+                patch.object(title_run.kernel32, "AssignProcessToJobObject", return_value=0), \
+                patch.object(title_run.ctypes, "get_last_error", return_value=5), \
+                self.assertRaises(OSError) as caught:
+            with title_run.running([sys.executable, "-c", "import time; time.sleep(60)"], Path.cwd(), dict(os.environ),
+                                   subprocess.DEVNULL, subprocess.DEVNULL):
+                pass
+        self.assertEqual(getattr(caught.exception, "winerror", None), 5)
+        self.assertNotIn("still in use", str(caught.exception))
+        self.assertEqual(len(attempts), 1)
+        self.assertLess(time.monotonic() - started, 5)
+        attempts[0].wait(10)
+        self.assertIsNotNone(attempts[0].poll())
+
+    @unittest.skipUnless(os.name == "nt", "sharing violations are Windows-specific")
+    def test_a_stop_signal_ends_the_wait_for_a_held_executable(self):
+        attempts = []
+
+        def start(*args, **kwargs):
+            attempts.append(args)
+            title_run.cancellation["pending"] = True
+            raise OSError(13, "The process cannot access the file because it is being used by another process", None, 32)
+
+        started = time.monotonic()
+        with patch.object(title_run.subprocess, "Popen", side_effect=start), self.assertRaises(KeyboardInterrupt):
+            with title_run.running([sys.executable, "-c", "pass"], Path.cwd(), dict(os.environ), subprocess.DEVNULL, subprocess.DEVNULL):
+                pass
+        self.assertEqual(len(attempts), 1)
+        self.assertFalse(title_run.cancellation["pending"])
+        self.assertLess(time.monotonic() - started, 5)
+
+    def test_a_stop_signal_cancels_and_the_previous_handler_returns(self):
+        number = getattr(title_run.signal, title_run.STOP_SIGNALS[0])
+        previous = title_run.signal.getsignal(number)
+        with title_run.cancel_on_stop_signals():
+            with self.assertRaises(KeyboardInterrupt):
+                title_run.signal.raise_signal(number)
+            self.assertEqual(title_run.signal.getsignal(number), title_run.signal.SIG_IGN)
+        self.assertEqual(title_run.signal.getsignal(number), previous)
 
 
 def wait_until(condition, seconds=10):
