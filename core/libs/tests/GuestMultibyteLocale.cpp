@@ -209,6 +209,93 @@ static void CheckDinkumwareHelpers() {
     Require(_Wcrtomb_nid_postfix(nullptr, 'A', nullptr) == 1, "_Wcrtomb accepts a null destination");
 }
 
+static std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO information{};
+    GetSystemInfo(&information);
+    return static_cast<std::size_t>(information.dwPageSize);
+#else
+    const auto size = sysconf(_SC_PAGESIZE);
+    Require(size > 0, "query page size");
+    return static_cast<std::size_t>(size);
+#endif
+}
+
+static void* MapInaccessible() {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, PageSize(), MEM_RESERVE | MEM_COMMIT, PAGE_NOACCESS);
+    Require(page != nullptr, "allocate inaccessible page");
+#else
+    void* page = mmap(nullptr, PageSize(), PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED, "allocate inaccessible page");
+#endif
+    return page;
+}
+
+static void* MapReadOnly(const void* contents, std::size_t size) {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, PageSize(), MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+    Require(page != nullptr, "allocate read-only page");
+    if (contents) std::memcpy(page, contents, size);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, PageSize(), PAGE_READONLY, &previous) != 0, "protect read-only page");
+#else
+    void* page = mmap(nullptr, PageSize(), PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED, "allocate read-only page");
+    if (contents) std::memcpy(page, contents, size);
+    Require(mprotect(page, PageSize(), PROT_READ) == 0, "protect read-only page");
+#endif
+    return page;
+}
+
+static void ReleasePage(void* page) {
+#ifdef _WIN32
+    Require(VirtualFree(page, 0, MEM_RELEASE) != 0, "release page");
+#else
+    Require(munmap(page, PageSize()) == 0, "release page");
+#endif
+}
+
+static void CheckCheckedRanges() {
+    std::uint16_t wide[4];
+    const char* text = "ab";
+    unsigned char state[16]{};
+
+    std::memset(wide, 0xcc, sizeof(wide));
+    void* inaccessible = MapInaccessible();
+    const char* unreadable = static_cast<const char*>(inaccessible);
+    *__error_nid_postfix() = 0;
+    Require(mbstowcs_nid_postfix(wide, unreadable, 4) == Invalid && *__error_nid_postfix() == 14,
+        "mbstowcs rejects an unreadable source");
+
+    auto* unreadableSlot = reinterpret_cast<const char**>(inaccessible);
+    *__error_nid_postfix() = 0;
+    Require(mbsrtowcs_nid_postfix(wide, unreadableSlot, 4, state) == Invalid && *__error_nid_postfix() == 14,
+        "mbsrtowcs rejects an unreadable source slot");
+
+    auto* readOnlyWide = static_cast<std::uint16_t*>(MapReadOnly(nullptr, 0));
+    *__error_nid_postfix() = 0;
+    Require(mbstowcs_nid_postfix(readOnlyWide, text, 4) == Invalid && *__error_nid_postfix() == 14,
+        "mbstowcs rejects a read-only destination");
+
+    *__error_nid_postfix() = 0;
+    Require(mbsrtowcs_nid_postfix(readOnlyWide, &text, 4, state) == Invalid && *__error_nid_postfix() == 14,
+        "mbsrtowcs rejects a read-only destination");
+
+    void* slotPage = MapReadOnly(&text, sizeof(text));
+    auto* readOnlySlot = static_cast<const char**>(slotPage);
+    std::memset(wide, 0xcc, sizeof(wide));
+    std::memset(state, 0, sizeof(state));
+    *__error_nid_postfix() = 0;
+    Require(mbsrtowcs_nid_postfix(wide, readOnlySlot, 4, state) == Invalid && *__error_nid_postfix() == 14,
+        "mbsrtowcs rejects a read-only source slot");
+    Require(wide[0] == 'a' && wide[1] == 'b', "mbsrtowcs converted before the slot write failed");
+
+    ReleasePage(inaccessible);
+    ReleasePage(readOnlyWide);
+    ReleasePage(slotPage);
+}
+
 int main() {
     CheckDecoding();
     CheckState();
@@ -216,6 +303,7 @@ int main() {
     CheckEncoding();
     CheckStrings();
     CheckZeroCapacity();
+    CheckCheckedRanges();
     CheckDinkumwareHelpers();
     return 0;
 }
