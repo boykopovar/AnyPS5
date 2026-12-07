@@ -429,13 +429,17 @@ public:
         }
     }
 
+    bool HostStoresOverlap(std::uintptr_t address, std::size_t bytes) {
+        std::lock_guard lock(mutex);
+        if (ownedHostStores.empty()) return false;
+        return hostStoresOverlap(pointerImportSpans(address, address + bytes));
+    }
+
     bool BeginPointerImport(std::uintptr_t address, std::size_t bytes) {
         std::lock_guard lock(mutex);
         const auto end = address + bytes;
         auto spans = pointerImportSpans(address, end);
-        for (const auto& [first, last] : spans) {
-            if (overlapsOwnedRange(ownedHostStores, first, last)) return false;
-        }
+        if (hostStoresOverlap(spans)) return false;
         openPointerImports.push_back({GetCurrentThreadId(), address, end, std::move(spans)});
         return true;
     }
@@ -992,6 +996,10 @@ private:
             }
         }
         return spans;
+    }
+
+    bool hostStoresOverlap(const std::vector<std::pair<std::uintptr_t, std::uintptr_t>>& spans) const {
+        return std::any_of(spans.begin(), spans.end(), [&](const auto& span) { return overlapsOwnedRange(ownedHostStores, span.first, span.second); });
     }
 
     bool waitsForPointerImport(std::uintptr_t address, std::uintptr_t end, DWORD thread) const {

@@ -2708,6 +2708,12 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         ++state.budgetRefusals;
         return nullptr;
     }
+#ifdef _WIN32
+    if (GuestArena::GuestArenaHostStoresOverlap_nid_no_patch(reinterpret_cast<const void*>(base), static_cast<std::size_t>(bytes))) {
+        ++counts.deferredByHostStores;
+        return nullptr;
+    }
+#endif
     const UntrappedImport untrapped(base, bytes);
     if (!untrapped.Held()) return nullptr;
     if (!label && live + bytes > budget) retireLeastRecent(context, state, lease, live + bytes - budget, base, base + bytes);

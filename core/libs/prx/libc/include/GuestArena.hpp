@@ -99,6 +99,7 @@ bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes);
 void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes);
+bool GuestArenaHostStoresOverlap_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);

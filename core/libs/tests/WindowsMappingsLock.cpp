@@ -144,7 +144,10 @@ static void CheckPointerImportsAgainstStores() {
         const auto start = view.start;
         reinterpret_cast<unsigned char*>(start)[0] = 1;
 
+        Require(!mappings.HostStoresOverlap(start, bytes));
         Require(mappings.BeginHostWrite(start + 65536, 4096));
+        Require(mappings.HostStoresOverlap(start, bytes));
+        Require(!mappings.HostStoresOverlap(start + 131072, 65536));
         Require(!mappings.BeginPointerImport(start, bytes));
         Require(!mappings.BeginPointerImport(start + 65536 + 4095, 1));
         Require(mappings.BeginPointerImport(start + 131072, 65536));
@@ -206,6 +209,7 @@ static void CheckPointerImportsAgainstStores() {
         reinterpret_cast<unsigned char*>(first.start)[0] = 2;
         Require(reinterpret_cast<unsigned char*>(second.start)[0] == 2);
         Require(mappings.BeginHostWrite(second.start + 32768, 64));
+        Require(mappings.HostStoresOverlap(first.start, 65536));
         Require(!mappings.BeginPointerImport(first.start, 65536));
         Require(mappings.BeginPointerImport(first.start + 65536, 65536));
         mappings.EndPointerImport(first.start + 65536, 65536);
