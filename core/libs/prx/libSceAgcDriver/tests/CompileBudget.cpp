@@ -248,7 +248,7 @@ void CheckBackgroundWaitsForHeadroom() {
 }
 
 void CheckRetryWaitsForBackground() {
-    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; }, 1ms);
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; }, 1ms, 0, {}, 60s);
     std::atomic<bool> backgroundHeld{false};
     std::atomic<bool> releaseBackground{false};
     std::thread background([&] {
@@ -287,8 +287,38 @@ void CheckRetryWaitsForBackground() {
     foreground.join();
     late.join();
     Require(retried, "a VK_ERROR_UNKNOWN foreground compile was not retried");
+    Require(memory.DrainedRetries() == 1 && memory.ExpiredRetries() == 0, "the retry ran before background compiles drained");
     Require(lateWaited && !lateEarly && lateAdmitted, "a late background compile was not held until the retry finished");
     Require(calls.load() == 2 && result.load() == VK_SUCCESS, "the retried foreground compile did not succeed on its second attempt");
+}
+
+void CheckRetryAfterDrainTimeout() {
+    constexpr auto timeout = 20ms;
+    CompileMemory memory([] { return std::optional<std::uint64_t>{ModuleCost * 4}; }, 1ms, 0, {}, timeout);
+    std::atomic<bool> backgroundHeld{false};
+    std::atomic<bool> releaseBackground{false};
+    std::thread background([&] {
+        const CompileMemory::Background admission(memory, Module);
+        backgroundHeld = admission.Admitted();
+        while (!releaseBackground) std::this_thread::sleep_for(1ms);
+    });
+    WaitForGatedWorker([&] { return backgroundHeld.load(); }, releaseBackground, background, "the background compile was not admitted");
+    int calls = 0;
+    std::chrono::steady_clock::time_point failedAt, retriedAt;
+    const auto result = memory.Compile(Module, "test", [&] {
+        if (calls++ == 0) {
+            failedAt = std::chrono::steady_clock::now();
+            return VK_ERROR_UNKNOWN;
+        }
+        retriedAt = std::chrono::steady_clock::now();
+        return VK_SUCCESS;
+    });
+    const auto held = memory.BackgroundInFlight();
+    releaseBackground = true;
+    background.join();
+    Require(calls == 2 && result == VK_SUCCESS, "a foreground compile was not retried after the drain timeout");
+    Require(held == 1 && memory.ExpiredRetries() == 1 && memory.DrainedRetries() == 0, "the retry did not record an expired drain while a background compile stayed held");
+    Require(retriedAt - failedAt >= timeout, "the retry ran before the drain timeout elapsed");
 }
 
 void CheckRetryOnlyOnce() {
@@ -430,6 +460,7 @@ int main() {
         CheckBackgroundWaitsForForeground();
         CheckBackgroundWaitsForHeadroom();
         CheckRetryWaitsForBackground();
+        CheckRetryAfterDrainTimeout();
         CheckRetryOnlyOnce();
         CheckRetryWithBackgroundStillHeld();
         CheckCgroupHeadroom();
