@@ -4,6 +4,7 @@
 #include <atomic>
 #include <array>
 #include <cstdio>
+#include <fstream>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -243,10 +244,34 @@ std::filesystem::path MatchedModuleOrPath(const std::filesystem::path& path, con
     return match.path && std::filesystem::is_regular_file(*match.path, error) ? *match.path : path;
 }
 
+bool IsUnconvertedModule(const std::filesystem::path& path) {
+    std::error_code error;
+    if (!std::filesystem::is_regular_file(path, error)) return false;
+    std::array<unsigned char, 18> header{};
+    std::ifstream file(path, std::ios::binary);
+    file.read(reinterpret_cast<char*>(header.data()), static_cast<std::streamsize>(header.size()));
+    const auto size = file.gcount();
+    if (size < 4) return false;
+    const std::array<unsigned char, 4> magic{header[0], header[1], header[2], header[3]};
+    if (magic == std::array<unsigned char, 4>{0x4f, 0x15, 0x3d, 0x1d} ||
+        magic == std::array<unsigned char, 4>{0x54, 0x14, 0xf5, 0xee}) return true;
+    return size == static_cast<std::streamsize>(header.size()) &&
+        magic == std::array<unsigned char, 4>{0x7f, 'E', 'L', 'F'} &&
+        header[4] == 2 && header[5] == 1 && header[16] == 0x18 && header[17] == 0xfe;
+}
+
 std::filesystem::path PathOrRelinkedModule(const std::filesystem::path& path) {
     std::error_code error;
-    if (std::filesystem::exists(std::filesystem::symlink_status(path, error))) return path;
-    return RelinkedModulePath_nid_no_patch(path);
+    if (!std::filesystem::exists(std::filesystem::symlink_status(path, error))) return RelinkedModulePath_nid_no_patch(path);
+    if (IsUnconvertedModule(path)) {
+        const auto relinked = RelinkedModuleName(path);
+        if (std::filesystem::is_regular_file(relinked, error)) return relinked;
+        NameMatch names[] = {{relinked.filename().string()}};
+        const auto parent = relinked.parent_path().empty() ? std::filesystem::path(".") : relinked.parent_path();
+        MatchNames(parent, names);
+        return MatchedModuleOrPath(path, relinked, names[0]);
+    }
+    return path;
 }
 
 std::vector<std::string> SplitNames(std::string_view text) {
@@ -282,10 +307,10 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
     auto first = relative.begin();
 #ifdef _WIN32
     const auto attributes = GetFileAttributesW(direct.c_str());
-    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return direct;
+    if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) == 0) return module ? PathOrRelinkedModule(direct) : direct;
     const auto failure = GetLastError();
     const bool missing = attributes == INVALID_FILE_ATTRIBUTES && (failure == ERROR_FILE_NOT_FOUND || failure == ERROR_PATH_NOT_FOUND);
-    if (!missing && std::filesystem::exists(direct, error)) return direct;
+    if (!missing && std::filesystem::exists(direct, error)) return module ? PathOrRelinkedModule(direct) : direct;
     for (auto last = relative.end(); last != relative.begin();) {
         const auto parent = Child(root, JoinNames(std::vector<std::string>(relative.begin(), std::prev(last))));
         const auto parentAttributes = GetFileAttributesW(parent.c_str());
@@ -296,7 +321,7 @@ std::filesystem::path ResolveHostPath(std::filesystem::path root, const std::vec
         break;
     }
 #else
-    if (std::filesystem::exists(direct, error)) return direct;
+    if (std::filesystem::exists(direct, error)) return module ? PathOrRelinkedModule(direct) : direct;
 #endif
     for (auto part = first; part != relative.end(); ++part) {
         const auto candidate = Child(root, *part);
