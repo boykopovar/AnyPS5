@@ -37,71 +37,61 @@ public:
 
     class Iterator {
     public:
-        Iterator(Slot* cur, Slot* end) : cur_(cur), end_(end) { advance(); }
-        Slot& operator*() const { return *cur_; }
-        Slot* operator->() const { return cur_; }
+        Iterator(Slot* slots, const std::size_t* pos) : slots_(slots), pos_(pos) {}
+        Slot& operator*() const { return slots_[*pos_]; }
+        Slot* operator->() const { return &slots_[*pos_]; }
         Iterator& operator++() {
-            ++cur_;
-            advance();
+            ++pos_;
             return *this;
         }
-        bool operator==(const Iterator& other) const { return cur_ == other.cur_; }
-        bool operator!=(const Iterator& other) const { return cur_ != other.cur_; }
+        bool operator==(const Iterator& other) const { return pos_ == other.pos_; }
+        bool operator!=(const Iterator& other) const { return pos_ != other.pos_; }
 
     private:
-        void advance() {
-            while (cur_ < end_ && cur_->first == nullptr) ++cur_;
-        }
-
         friend class FlatPtrMap;
-        Slot* cur_;
-        Slot* end_;
+        Slot* slots_;
+        const std::size_t* pos_;
     };
 
     class ConstIterator {
     public:
-        ConstIterator(const Slot* cur, const Slot* end) : cur_(cur), end_(end) { advance(); }
-        const Slot& operator*() const { return *cur_; }
-        const Slot* operator->() const { return cur_; }
+        ConstIterator(const Slot* slots, const std::size_t* pos) : slots_(slots), pos_(pos) {}
+        const Slot& operator*() const { return slots_[*pos_]; }
+        const Slot* operator->() const { return &slots_[*pos_]; }
         ConstIterator& operator++() {
-            ++cur_;
-            advance();
+            ++pos_;
             return *this;
         }
-        bool operator==(const ConstIterator& other) const { return cur_ == other.cur_; }
-        bool operator!=(const ConstIterator& other) const { return cur_ != other.cur_; }
+        bool operator==(const ConstIterator& other) const { return pos_ == other.pos_; }
+        bool operator!=(const ConstIterator& other) const { return pos_ != other.pos_; }
 
     private:
-        void advance() {
-            while (cur_ < end_ && cur_->first == nullptr) ++cur_;
-        }
-
-        const Slot* cur_;
-        const Slot* end_;
+        const Slot* slots_;
+        const std::size_t* pos_;
     };
 
-    Iterator begin() { return Iterator(slots_.data(), slots_.data() + slots_.size()); }
-    Iterator end() { Slot* p = slots_.data() + slots_.size(); return Iterator(p, p); }
-    ConstIterator begin() const { return ConstIterator(slots_.data(), slots_.data() + slots_.size()); }
-    ConstIterator end() const { const Slot* p = slots_.data() + slots_.size(); return ConstIterator(p, p); }
+    Iterator begin() { return Iterator(slots_.data(), activeSlots_.data()); }
+    Iterator end() { return Iterator(slots_.data(), activeSlots_.data() + activeSlots_.size()); }
+    ConstIterator begin() const { return ConstIterator(slots_.data(), activeSlots_.data()); }
+    ConstIterator end() const { return ConstIterator(slots_.data(), activeSlots_.data() + activeSlots_.size()); }
 
-    bool empty() const { return size_ == 0; }
-    std::size_t size() const { return size_; }
+    bool empty() const { return activeSlots_.empty(); }
+    std::size_t size() const { return activeSlots_.size(); }
 
     Iterator find(void* key) {
-        if (key == nullptr || size_ == 0) return end();
+        if (key == nullptr || activeSlots_.empty()) return end();
         const std::size_t idx = findSlot(key);
-        return idx < slots_.size() ? Iterator(&slots_[idx], slots_.data() + slots_.size()) : end();
+        return idx < slots_.size() ? Iterator(slots_.data(), activeSlots_.data() + slotToActive_[idx]) : end();
     }
 
     ConstIterator find(void* key) const {
-        if (key == nullptr || size_ == 0) return end();
+        if (key == nullptr || activeSlots_.empty()) return end();
         const std::size_t idx = findSlot(key);
-        return idx < slots_.size() ? ConstIterator(&slots_[idx], slots_.data() + slots_.size()) : end();
+        return idx < slots_.size() ? ConstIterator(slots_.data(), activeSlots_.data() + slotToActive_[idx]) : end();
     }
 
     bool contains(void* key) const {
-        return key != nullptr && size_ != 0 && findSlot(key) < slots_.size();
+        return key != nullptr && !activeSlots_.empty() && findSlot(key) < slots_.size();
     }
 
     template <typename... Args>
@@ -115,7 +105,8 @@ public:
         }
         slots_[idx].first = key;
         slots_[idx].second = V(std::forward<Args>(args)...);
-        ++size_;
+        slotToActive_[idx] = activeSlots_.size();
+        activeSlots_.push_back(idx);
     }
 
     V& operator[](void* key) {
@@ -128,29 +119,28 @@ public:
         }
         slots_[idx].first = key;
         slots_[idx].second = V{};
-        ++size_;
+        slotToActive_[idx] = activeSlots_.size();
+        activeSlots_.push_back(idx);
         return slots_[idx].second;
     }
 
     void erase(void* key) {
-        if (key == nullptr || size_ == 0) return;
+        if (key == nullptr || activeSlots_.empty()) return;
         const std::size_t idx = findSlot(key);
         if (idx < slots_.size()) eraseAt(idx);
     }
 
     void erase(Iterator it) {
         if (it == end()) return;
-        eraseAt(static_cast<std::size_t>(it.cur_ - slots_.data()));
+        eraseAt(*it.pos_);
     }
 
     void clear() {
-        for (auto& slot : slots_) {
-            if (slot.first != nullptr) {
-                slot.first = nullptr;
-                slot.second = V{};
-            }
+        for (const std::size_t idx : activeSlots_) {
+            slots_[idx].first = nullptr;
+            slots_[idx].second = V{};
         }
-        size_ = 0;
+        activeSlots_.clear();
     }
 
 private:
@@ -173,43 +163,58 @@ private:
     }
 
     void ensureCapacity() {
-        if ((size_ + 1) * 10 >= slots_.size() * 6) {
+        if ((activeSlots_.size() + 1) * 10 >= slots_.size() * 6) {
             rehash(slots_.empty() ? 16 : slots_.size() * 2);
         }
     }
 
     void eraseAt(std::size_t hole) {
+        const std::size_t deadAct = slotToActive_[hole];
+        const std::size_t lastSlot = activeSlots_.back();
+        activeSlots_[deadAct] = lastSlot;
+        slotToActive_[lastSlot] = deadAct;
+        activeSlots_.pop_back();
         const std::size_t mask = slots_.size() - 1;
         std::size_t cur = (hole + 1) & mask;
         while (slots_[cur].first != nullptr) {
             const std::size_t home = hashPtr(slots_[cur].first) & mask;
             if (((cur - home) & mask) >= ((cur - hole) & mask)) {
                 slots_[hole] = std::move(slots_[cur]);
+                const std::size_t movedAct = slotToActive_[cur];
+                activeSlots_[movedAct] = hole;
+                slotToActive_[hole] = movedAct;
                 hole = cur;
             }
             cur = (cur + 1) & mask;
         }
         slots_[hole].first = nullptr;
         slots_[hole].second = V{};
-        --size_;
     }
 
     void rehash(std::size_t capacity) {
         std::vector<Slot> grown(capacity);
+        std::vector<std::size_t> grownToActive(capacity, 0);
+        std::vector<std::size_t> grownActive;
+        grownActive.reserve(activeSlots_.size());
         const std::size_t mask = capacity - 1;
-        for (auto& slot : slots_) {
-            if (slot.first == nullptr) continue;
+        for (const std::size_t oldSlot : activeSlots_) {
+            auto& slot = slots_[oldSlot];
             std::size_t idx = hashPtr(slot.first) & mask;
             while (grown[idx].first != nullptr) {
                 idx = (idx + 1) & mask;
             }
             grown[idx] = std::move(slot);
+            grownToActive[idx] = grownActive.size();
+            grownActive.push_back(idx);
         }
         slots_ = std::move(grown);
+        slotToActive_ = std::move(grownToActive);
+        activeSlots_ = std::move(grownActive);
     }
 
     std::vector<Slot> slots_;
-    std::size_t size_ = 0;
+    std::vector<std::size_t> slotToActive_;
+    std::vector<std::size_t> activeSlots_;
 };
 
 std::mutex gMutex;
