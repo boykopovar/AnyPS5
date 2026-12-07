@@ -21620,6 +21620,14 @@ void unknownImageReadRunAccessTests(const Device& device, Recorder& recorder) {
     Require(covered == expectedAccess && coveredStages == (VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT), "stage-scoped MarkCovered did not propagate");
     static_cast<void>(recorder.Commands(&covered, &coveredStages));
     Require(covered == 0 && coveredStages == 0, "covered stages survived a Commands call");
+    recorder.MarkCovered(expectedAccess, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT, true);
+    covered = 0;
+    static_cast<void>(recorder.Commands(&covered));
+    Require(covered == 0, "access-only Commands leaked stage-scoped coverage");
+    recorder.MarkCovered(expectedAccess, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, false);
+    covered = 0;
+    static_cast<void>(recorder.Commands(&covered));
+    Require(covered == expectedAccess, "access-only Commands dropped ALL_COMMANDS coverage");
     recorder.NoteGraphicsWrites();
     Require(recorder.HasUncoveredGraphicsWrites(), "NoteGraphicsWrites did not mark graphics writes pending");
     recorder.ClearGraphicsWrites();

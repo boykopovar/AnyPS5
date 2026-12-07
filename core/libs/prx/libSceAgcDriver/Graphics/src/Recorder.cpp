@@ -2291,7 +2291,7 @@ VkCommandBuffer Recorder::Commands(PassBreak closedBy, VkAccessFlags* coveredAcc
     // for a caller whose ranges overlap a queued store: FlushStores).
     if (open->renderPass.open) endOpenRenderPass(closedBy);
     if (open->run.open && !LabelRunsPerBatch()) closeStoreRun();
-    if (coveredAccess != nullptr) *coveredAccess = open->coveredAccess;
+    if (coveredAccess != nullptr) *coveredAccess = coveredStages != nullptr || (open->coveredStages & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT) != 0 ? open->coveredAccess : 0;
     if (coveredStages != nullptr) *coveredStages = open->coveredStages;
     open->coveredAccess = 0;
     open->coveredStages = 0;
