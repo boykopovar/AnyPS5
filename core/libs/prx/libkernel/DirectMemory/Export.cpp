@@ -39,6 +39,7 @@
 #include <system_error>
 #include <iterator>
 #include <map>
+#include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <mutex>
@@ -48,6 +49,14 @@
 extern "C" std::uint64_t GuestImageSegmentBytes_nid_no_patch();
 
 namespace {
+
+void TraceTruncatedQuery(const char* function, std::atomic<std::uint64_t>& truncations, std::uint64_t requested, std::size_t full) {
+    static const bool trace = std::getenv("APS5_TRACE_MEMORY") != nullptr;
+    if (!trace || requested >= full) return;
+    const auto truncation = ++truncations;
+    if (!std::has_single_bit(truncation)) return;
+    std::fprintf(stderr, "[memory] %s: info_size 0x%llx is below the 0x%zx-byte result; copied the first 0x%llx bytes (truncation %llu)\n", function, static_cast<unsigned long long>(requested), full, static_cast<unsigned long long>(requested), static_cast<unsigned long long>(truncation));
+}
 
 size_t _configuredFlexibleSize() {
     static const size_t size = [] {
@@ -379,6 +388,8 @@ int APS5_VABI sceKernelDirectMemoryQuery(int64_t offset, int flags, void* info, 
  if (mode != 0 && mode != FindNextFlag) throw std::runtime_error("sceKernelDirectMemoryQuery: on a block, flag bits 29 and 31 write records of another layout, which is not measured");
  if (info_size == 0) return 0;
  if (!GuestCopyOut_nid_no_patch(info, &q, std::min(info_size, sizeof(q)))) return SCE_KERNEL_ERROR_EFAULT;
+ static std::atomic<std::uint64_t> truncations{0};
+ TraceTruncatedQuery(__func__, truncations, info_size, sizeof(q));
  return 0;
 }
 
@@ -631,6 +642,8 @@ int APS5_VABI sceKernelVirtualQuery(const void* addr, int flags, VirtualQueryInf
  if (result != 0) return result;
  const auto bytes = std::min<std::uint64_t>(info_size, sizeof(found));
  if (bytes != 0 && !GuestCopyOut_nid_no_patch(info, &found, bytes)) return SCE_KERNEL_ERROR_EFAULT;
+ static std::atomic<std::uint64_t> truncations{0};
+ TraceTruncatedQuery(__func__, truncations, info_size, sizeof(found));
  return 0;
 }
 
@@ -1089,6 +1102,10 @@ extern "C" {
 
 bool APS5_VABI DirectMemoryAliased_nid_postfix(std::uintptr_t address, std::size_t bytes) {
     return DirectMemoryAliased(address, bytes);
+}
+
+bool APS5_VABI DirectMemoryUse_nid_no_patch(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped) {
+    return DirectMemoryUse(bounds, count, direct, mapped);
 }
 
 int APS5_VABI sceKernelMlock_nid_postfix(void* address, std::uint64_t length) {
