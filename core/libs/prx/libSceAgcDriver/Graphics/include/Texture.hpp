@@ -140,6 +140,7 @@ public:
     VkImageLayout Layout() const { return layout; }
     VkDeviceSize AllocationBytes() const { return allocationBytes; }
     const void* AllocationIdentity() const { return owned != nullptr ? static_cast<const void*>(owned.get()) : this; }
+    VkDeviceSize RetainedBytes() const { return allocationBytes != 0u || owned == nullptr ? allocationBytes : owned->memoryBytes; }
     VkFormat ViewFormat() const { return viewFormat; }
     const VkComponentMapping& ViewComponents() const { return viewComponents; }
     // Whether this texture is a view of a storage image (no snapshot of its own).
