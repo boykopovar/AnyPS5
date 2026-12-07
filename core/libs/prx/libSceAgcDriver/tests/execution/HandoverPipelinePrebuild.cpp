@@ -45,7 +45,8 @@ using namespace std::chrono_literals;
 constexpr std::size_t Variants = 41;
 constexpr std::size_t TargetCount = Variants * 2;
 constexpr std::size_t TiledBytes = 65536;
-constexpr std::size_t LinearBytes = 1024;
+constexpr std::size_t LinearBytes = 65536;
+constexpr std::uint32_t Float32x4Info = 0x28000u | (14u << 2u) | (7u << 8u);
 constexpr std::uint32_t RenderTargetTileMode = 0x1b;
 
 struct alignas(256) Code {
@@ -154,7 +155,7 @@ std::vector<std::uint32_t> Draws(const std::vector<DrawOf>& draws) {
         {0x2f9, 0x2d}, {0x313, 0x6000}, {0x30e, 0xffffffff}, {0x30f, 0xffffffff},
         {0x206, 0x43f}, {0x204, 0x80000}, {0x205, 0x240},
         {0x8e, 0xf}, {0x8f, 0xf}, {0x202, 0xcc0010},
-        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, 0x28028},
+        {0x1c4, 0}, {0x1c5, 9}, {0x1c3, 4}, {0x31c, Float32x4Info},
         {0x31b, 0}, {0x31d, 0}, {0x3b0, (63u << 14u) | 3u},
         {0x3b8, Linear ? 0x9000000u : 0x9000000u | (RenderTargetTileMode << 14u)}, {0x1e0, 0},
         {0xc, 0}, {0xd, 0x40040},
@@ -212,20 +213,25 @@ std::string Describe(const Counters& counters) {
     return "requested " + std::to_string(counters.requested) + ", prebuilt " + std::to_string(counters.prebuilt) + ", in flight " + std::to_string(counters.inFlight) + ", joined " + std::to_string(counters.joined) + ", taken over " + std::to_string(counters.takenOver) + ", saturated " + std::to_string(counters.saturated) + ", dropped " + std::to_string(counters.dropped) + ", failed " + std::to_string(counters.failed) + ", created at use " + std::to_string(counters.createdAtUse) + " (" + std::to_string(counters.createdLocked) + " under the GPU mutex), constructed " + std::to_string(counters.constructed) + " (" + std::to_string(counters.constructedForRequests) + " for hand-over requests)";
 }
 
+float VariantGreen(std::size_t variant) {
+    return static_cast<float>(variant + 1) * 0.25f;
+}
+
 std::uint64_t CheckPixels(const std::vector<DrawOf>& draws) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     for (const auto& draw : draws) {
         const auto* bytes = TargetAt(draw.target);
         AgcDriver::GuestMemory::FlushGpuWrites(reinterpret_cast<std::uintptr_t>(bytes), TargetBytes());
-        const auto expected = static_cast<std::uint8_t>(Sources[draw.target][0] * 255.0f + 0.5f);
+        const auto red = Sources[draw.target][0];
+        const std::array<float, 4> expected{red, VariantGreen(draw.variant), VariantGreen(draw.variant), red};
         std::size_t covered = 0;
-        for (std::size_t pixel = 0; pixel < TargetBytes(); pixel += 4) {
-            std::array<std::uint8_t, 4> rgba{};
-            std::memcpy(rgba.data(), bytes + pixel, 4);
-            for (const auto byte : rgba) hash = (hash ^ byte) * 0x100000001b3ull;
-            if (rgba == std::array<std::uint8_t, 4>{}) continue;
+        for (std::size_t pixel = 0; pixel < TargetBytes(); pixel += sizeof(expected)) {
+            std::array<float, 4> rgba{};
+            std::memcpy(rgba.data(), bytes + pixel, sizeof(rgba));
+            for (const auto channel : rgba) hash = (hash ^ std::bit_cast<std::uint32_t>(channel)) * 0x100000001b3ull;
+            if (rgba == std::array<float, 4>{}) continue;
             ++covered;
-            Require(rgba[0] == expected && rgba[3] == expected, "target " + std::to_string(draw.target) + " pixel " + std::to_string(pixel / 4) + " holds " + std::to_string(rgba[0]) + "/" + std::to_string(rgba[3]) + " in red/alpha, expected " + std::to_string(expected));
+            Require(std::memcmp(rgba.data(), expected.data(), sizeof(rgba)) == 0, "target " + std::to_string(draw.target) + " pixel " + std::to_string(pixel / sizeof(rgba)) + " holds " + std::to_string(rgba[0]) + ", " + std::to_string(rgba[1]) + ", " + std::to_string(rgba[2]) + ", " + std::to_string(rgba[3]) + ", expected the source " + std::to_string(red) + " in red and alpha and the pixel shader's " + std::to_string(expected[1]) + " in green and blue");
         }
         Require(covered != 0, "the draw into target " + std::to_string(draw.target) + " wrote no pixel");
     }
@@ -236,7 +242,7 @@ void Setup() {
     if (!Linear) AllocateTiledTargets();
     Registered(VertexHeader, VertexCode.words.data(), sizeof(VertexCode.words), 2);
     for (std::size_t variant = 0; variant < Variants; ++variant) {
-        PixelCodes[variant].words = {0xf4000080u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e020280u + static_cast<std::uint32_t>(variant), 0xf800180fu, 0x00010100u, 0xbf810000u};
+        PixelCodes[variant].words = {0xf4000080u, 0xfa000000u, 0xbf8cc07fu, 0x7e000202u, 0x7e0202ffu, std::bit_cast<std::uint32_t>(VariantGreen(variant)), 0xf800180fu, 0x00010100u, 0xbf810000u};
         Registered(PixelHeaders[variant], PixelCodes[variant].words.data(), sizeof(PixelCodes[variant].words), 1);
     }
     for (std::size_t target = 0; target < Sources.size(); ++target) Sources[target] = {static_cast<float>(target + 1) / static_cast<float>(Sources.size() + 1), 0.0f, 0.0f, 1.0f};
