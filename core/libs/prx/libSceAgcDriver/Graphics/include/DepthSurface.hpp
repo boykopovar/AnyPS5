@@ -5,7 +5,9 @@
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include <array>
+#include <atomic>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <span>
@@ -28,6 +30,8 @@ DepthSampleLocations DepthSurfaceSampleLocations(const Context& context, const D
 enum class DepthPlaneScope { Overlapped, Whole };
 std::vector<std::pair<std::uint64_t, std::uint64_t>> FlushDepthPlanes(std::uint64_t address, std::size_t bytes, DepthPlaneScope scope = DepthPlaneScope::Overlapped);
 bool DepthPlanesStale();
+std::uint64_t NextRecordOrder();
+std::uint64_t KeepNewerDepthUnits(std::uint64_t address, std::size_t bytes, std::uint64_t recorded, const std::function<std::uint64_t()>& stamp);
 bool DepthSurfacePendingResultsOverlap(std::uint64_t address, std::size_t bytes);
 struct DepthPlaneStoreStatistics {
     std::uint64_t stores = 0;
@@ -41,6 +45,7 @@ std::uint64_t DepthSurfacesSerial();
 std::uint64_t DepthSurfaceStorageScans();
 std::uint64_t DepthSurfacesReleased();
 std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel);
+std::uint64_t DepthPlaneBytes(const DepthTarget& target, std::uint32_t bytesPerTexel);
 bool DirectDepthCopy(const Context& context, VkFormat depthFormat, VkImageAspectFlagBits aspect, VkFormat colorFormat);
 void SetDirectDepthCopy(bool enabled);
 bool DepthUploadImage(const Context& context);
@@ -86,8 +91,15 @@ std::size_t HtileDepthClearBytes_nid_no_patch(std::span<const std::uint32_t> cod
 bool NoteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes, std::size_t nativeBytes = 0u);
 void NoteCopyDestination(std::uint64_t address, std::size_t bytes);
 void ArmHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes);
-void QueueHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes);
-void CompleteHtileDepthClear(std::uint64_t htileAddress, std::size_t bytes);
+struct HtileClearDispatch {
+    std::vector<std::shared_ptr<const std::atomic<bool>>> surfaces;
+};
+void QueueHtileDepthClear(HtileClearDispatch& dispatch, std::uint64_t htileAddress, std::size_t bytes);
+void CompleteHtileDepthClear(const HtileClearDispatch& dispatch, std::uint64_t htileAddress, std::size_t bytes);
+void DiscardHtileDepthClear(const HtileClearDispatch& dispatch, std::uint64_t htileAddress, std::size_t bytes);
+std::uint64_t ArmedHtileDepthClearCount();
+std::uint64_t DiscardedHtileDepthClearCount();
+std::uint32_t PendingHtileDepthClearDispatches(std::uint64_t htileAddress);
 struct HtileMaskClear {
     std::uint64_t address = 0;
     std::size_t bytes = 0;
@@ -127,7 +139,7 @@ VkDeviceSize DepthPlaneCopyBytes();
 VkFormat HostDepthFormat(const Context& context, VkFormat format);
 float HostDepthBiasConstant(const Context& context, VkFormat format, float constant);
 std::shared_ptr<StorageTexture> DepthSurfaceStorage(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip);
-bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage);
+bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage, bool wholePlaneWritten = false);
 void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass);
 void StoreDepthExpandWrites(const Context& context);
 struct DepthExpandStatistics {

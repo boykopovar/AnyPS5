@@ -16,7 +16,6 @@
 #ifdef _WIN32
 #include <fcntl.h>
 #include <io.h>
-#include <windows.h>
 #else
 #include <unistd.h>
 #endif
@@ -191,7 +190,6 @@ int main() {
     Require(_pipe(descriptors, 4096, _O_BINARY) == 0);
     FileStream pipe(_fdopen(descriptors[0], "rb"));
     Require(_close(descriptors[1]) == 0);
-    Require(CloseHandle(reinterpret_cast<HANDLE>(_get_osfhandle(descriptors[0]))) != 0);
 #else
     Require(::pipe(descriptors) == 0);
     FileStream pipe(::fdopen(descriptors[0], "rb"));
@@ -205,11 +203,7 @@ int main() {
     Require(fgetpos_nid_postfix(&pipe, &position) != 0);
     Require(errno == expectedError);
     Require(position == 123);
-#ifdef _WIN32
-    Require(std::fclose(pipe.GetHandle()) == EOF);
-#else
     pipe.Close();
-#endif
 
     FileStream probe(TemporaryFile::Open());
     auto* unmapped = reinterpret_cast<std::int64_t*>(std::uintptr_t{0x10});
