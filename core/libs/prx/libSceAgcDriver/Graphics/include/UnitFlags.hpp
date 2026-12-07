@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_UNITFLAGS_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_UNITFLAGS_HPP
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <cstddef>
@@ -43,22 +44,24 @@ public:
     };
 
     void assign(std::size_t size, bool flag) {
-        if (size != count) {
-            const auto wordCount = (size + WordBits - 1u) / WordBits;
-            if (wordCount > words.capacity()) {
-                std::vector<std::uint64_t> grown(wordCount, 0u);
-                words.swap(grown);
-            } else {
-                words.assign(wordCount, 0u);
+        const auto fillWord = flag ? ~std::uint64_t{0} : 0u;
+        const auto tailBits = size % WordBits;
+        const auto tailWord = flag && tailBits != 0u ? (std::uint64_t{1} << tailBits) - 1u : fillWord;
+        if constexpr (TConcurrent) {
+            if (size == count) {
+                for (std::size_t index = 0; index < words.size(); ++index) {
+                    const auto value = index + 1u == words.size() ? tailWord : fillWord;
+                    std::atomic_ref(words[index]).store(value, std::memory_order_relaxed);
+                }
+                return;
             }
-            count = size;
         }
-        for (std::size_t index = 0; index < words.size(); ++index) {
-            auto value = flag ? ~std::uint64_t{0} : 0u;
-            if (flag && index + 1u == words.size() && size % WordBits != 0u) value &= (std::uint64_t{1} << (size % WordBits)) - 1u;
-            if constexpr (TConcurrent) std::atomic_ref(words[index]).store(value, std::memory_order_relaxed);
-            else words[index] = value;
-        }
+        const auto wordCount = (size + WordBits - 1u) / WordBits;
+        const auto retainedWords = std::min(words.size(), wordCount);
+        words.resize(wordCount, fillWord);
+        std::fill_n(words.begin(), retainedWords, fillWord);
+        if (flag && tailBits != 0u) words.back() = tailWord;
+        count = size;
     }
     void clear() {
         words.clear();
