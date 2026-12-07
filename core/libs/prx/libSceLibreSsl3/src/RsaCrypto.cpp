@@ -1984,11 +1984,16 @@ int APS5_VABI RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(LibreSsl3Rsa* rsa, unsi
 
 int APS5_VABI RSA_check_key_nid_postfix(const LibreSsl3Rsa* rsa) {
     constexpr auto function = "RSA_check_key";
-    if (!rsa) NotImplemented_nid_no_patch("RSA_check_key of a null key");
+    const auto field = [rsa](std::size_t offset) {
+        void* value = nullptr;
+        const auto address = reinterpret_cast<const void*>(reinterpret_cast<std::uintptr_t>(rsa) + offset);
+        if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch("RSA_check_key");
+        return value;
+    };
     LibreSsl3Rsa key{};
-    const bool readable = GuestCopyIn_nid_no_patch(&key, rsa, sizeof(key));
-    if (!readable) throw std::invalid_argument(std::string(function) + ": unreadable rsa");
-    if (!key.p || !key.q || !key.n || !key.e || !key.d) {
+    if (!(key.p = field(offsetof(LibreSsl3Rsa, p))) || !(key.q = field(offsetof(LibreSsl3Rsa, q))) ||
+        !(key.n = field(offsetof(LibreSsl3Rsa, n))) || !(key.e = field(offsetof(LibreSsl3Rsa, e))) ||
+        !(key.d = field(offsetof(LibreSsl3Rsa, d)))) {
         QueueError(ReasonValueMissing);
         return 0;
     }
@@ -2044,7 +2049,9 @@ int APS5_VABI RSA_check_key_nid_postfix(const LibreSsl3Rsa* rsa) {
         result = 0;
         QueueError(ReasonDeNotCongruentToOne);
     }
-    if (!key.dmp1 || !key.dmq1 || !key.iqmp) return result;
+    if (!(key.dmp1 = field(offsetof(LibreSsl3Rsa, dmp1))) || !(key.dmq1 = field(offsetof(LibreSsl3Rsa, dmq1))) ||
+        !(key.iqmp = field(offsetof(LibreSsl3Rsa, iqmp))))
+        return result;
     const auto dmp1 = ComponentNumber(RequireComponent(key.dmp1, function, "dmp1"), function);
     const auto dmq1 = ComponentNumber(RequireComponent(key.dmq1, function, "dmq1"), function);
     const auto iqmp = ComponentNumber(RequireComponent(key.iqmp, function, "iqmp"), function);

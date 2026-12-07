@@ -753,6 +753,9 @@ extern "C" bool PadFetchOutputForPort_nid_postfix(int port, std::uint32_t* seenS
     if (seenSequence == nullptr || out == nullptr || *seenSequence == slot.output.sequence) return false;
     *seenSequence = slot.output.sequence;
     *out = slot.output;
+    if (out->triggerDisabled) {
+        for (auto& trigger : out->trigger) trigger.fallback = 0;
+    }
     return true;
 }
 
