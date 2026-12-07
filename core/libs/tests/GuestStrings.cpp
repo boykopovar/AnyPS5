@@ -323,6 +323,37 @@ static bool CheckDirnameLengths() {
     return passed;
 }
 
+static void CheckBasenameGuestPath() {
+    std::size_t page = 0;
+    char* memory = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    page = info.dwPageSize;
+    memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    page = static_cast<std::size_t>(size);
+    memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED);
+    Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    char* path = memory + page - 4;
+    std::memcpy(path, "a/b", 4);
+    char buffer[1024];
+    *__error_nid_postfix() = 71;
+    Require(basename_r_nid_postfix(path, buffer) == buffer && std::strcmp(buffer, "b") == 0 && *__error_nid_postfix() == 71);
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, 2 * page);
+#endif
+}
+
 static void CheckBcopy() {
     constexpr std::array<unsigned char, 12> original = {0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187};
     for (std::size_t source = 0; source < original.size(); ++source) {
@@ -456,6 +487,7 @@ int main() {
     CheckStrtonum();
     CheckBcopy();
     if (!CheckDirnameLengths()) return 1;
+    CheckBasenameGuestPath();
     CheckCharacterConversionInSearches();
     CheckStrnlenSBounds();
     CheckBoundsCheckedFunctions();
