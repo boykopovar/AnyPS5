@@ -51,6 +51,7 @@ struct HostImport {
     std::uint64_t lead = 0;
     std::uint64_t memoryBase = 0;
     std::uint64_t pinnedBytes = 0;
+    std::uint64_t knownZeroBytes = 0;
     std::uint32_t memoryType = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
@@ -125,6 +126,21 @@ HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
 
+struct HostImportUse {
+    bool measured = false;
+    std::uint64_t imports = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t retiredPinned = 0;
+    std::uint64_t direct = 0;
+    std::uint64_t mapped = 0;
+    std::uint64_t knownZero = 0;
+    double walkMs = 0.0;
+};
+
+HostImportUse MeasureHostImportUse();
+std::string FormatHostImportUse(const HostImportUse& use);
+void ReportHostImportUse();
+
 // The host import of the registered allocation containing [address, address + bytes), made on demand
 // (alignment and budget permitting), or null. Bytes at `address` are at `HostImportOffset(*import,
 // address)` in the import's buffer.
@@ -193,8 +209,6 @@ struct RegisteredPiece {
     bool writable;
     bool gpu;
 };
-// Whether a readable registered allocation contains [address, address + bytes) right now (one
-// registry lease): a storage image whose memory was freed or re-registered has nothing to store to.
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces = nullptr);
 std::uint64_t RegisteredReadableEnd(std::uint64_t address);
 

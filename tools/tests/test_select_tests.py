@@ -425,6 +425,28 @@ class SelectArgumentTests(SelectFixture):
             subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
             subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
 
+    def test_selected_relative_env_runner_keeps_a_shared_executable(self):
+        cmake = self.source / "alpha/CMakeLists.txt"
+        original = cmake.read_text(encoding="utf-8")
+        try:
+            cmake.write_text(original.replace("NAME alpha_data COMMAND alpha_tests",
+                                              "NAME alpha_data COMMAND ${CMAKE_COMMAND} -E env ./alpha_tests${CMAKE_EXECUTABLE_SUFFIX}"),
+                             encoding="utf-8")
+            subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
+            graph = self.build / "relative-env-graph.json"
+            self.tool("dump", self.build, graph)
+            subprocess.run(["ninja", "-C", str(self.build), "-t", "clean"], check=True, capture_output=True)
+            self.assertEqual(self.select("data/input.txt", graph=graph)[1], {"alpha_data", "script"})
+            subprocess.run(["ninja", "-C", str(self.build), "-f", "select.ninja", "selected"],
+                           check=True, capture_output=True)
+            output = self.tool("ctest", self.build, "--output-on-failure")
+            self.assertIn("100% tests passed", output)
+        finally:
+            cmake.write_text(original, encoding="utf-8")
+            subprocess.run(["cmake", "-S", str(self.source), "-B", str(self.build)], check=True, capture_output=True)
+            subprocess.run(["cmake", "--build", str(self.build)], check=True, capture_output=True)
+
     def test_build_argument_inputs_select_their_consuming_tests(self):
         cmake, source = self.source / "alpha/CMakeLists.txt", self.source / "alpha/tool.c"
         header = self.source / "alpha/tool.h"
@@ -1120,6 +1142,7 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(count, 1)
         build.tests.assert_called_once_with()
 
+    @unittest.skipUnless(shutil.which("ctest"), "needs ctest")
     def test_selection_of_only_disabled_tests_runs_nothing_and_succeeds(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
