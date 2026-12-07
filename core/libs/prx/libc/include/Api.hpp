@@ -367,6 +367,10 @@ size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t coun
 int APS5_VABI fpurge_nid_postfix(FileStream*);
 int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int origin);
 std::int64_t APS5_VABI ftello_nid_postfix(FileStream* stream);
+int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(void* self);
+int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix(void* self);
+int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* self, int character);
+void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(void* self, char* storage, std::int64_t size);
 int APS5_VABI fseek_nid_postfix(FileStream* stream, std::int64_t offset, int origin);
 std::int64_t APS5_VABI ftell_nid_postfix(FileStream* stream);
 int APS5_VABI fgetpos_nid_postfix(FileStream* stream, std::int64_t* position);
@@ -393,6 +397,7 @@ void* APS5_VABI memalign_nid_postfix(size_t alignment, size_t size);
 void* APS5_VABI aligned_alloc_nid_postfix(size_t alignment, size_t size);
 void* APS5_VABI reallocalign_nid_postfix(void* ptr, size_t size, size_t alignment);
 void* APS5_VABI calloc_nid_postfix(size_t count, size_t size);
+void* APS5_VABI __std_calloc_crt_nid_postfix(size_t count, size_t size);
 int APS5_VABI posix_memalign_nid_postfix(void** pointer, size_t alignment, size_t size);
 void* APS5_VABI bsearch_nid_postfix(const void* key, const void* base, size_t count, size_t size, int (APS5_VABI *compare)(const void*, const void*));
 struct HsearchEntry {
@@ -617,6 +622,7 @@ int APS5_VABI fwide_nid_postfix(FileStream* stream, int mode);
 int APS5_VABI chdir_nid_postfix(const char* path);
 char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size);
 char* APS5_VABI getwd_nid_postfix(char* buffer);
+std::int64_t APS5_VABI ftok_nid_postfix(const char* path, int id);
 void* APS5_VABI valloc_nid_postfix(std::size_t size);
 void APS5_VABI sceLibcInternalBacktraceForGame_nid_postfix(const char* heapName);
 void APS5_VABI sceLibcInternalHeapErrorReportForGame_nid_postfix(void* heap, void* block, std::uint32_t error);
@@ -1943,6 +1949,9 @@ void APS5_VABI _ZNSt8ios_base7failureD1Ev_nid_postfix(LibcException::ExceptionOb
 void APS5_VABI _ZNSt8ios_base7failureD2Ev_nid_postfix(LibcException::ExceptionObject* self);
 void APS5_VABI _ZNSt8ios_base7failureD0Ev_nid_postfix(LibcException::ExceptionObject* self);
 const char* APS5_VABI _ZNKSt8ios_base7failure4whatEv_nid_postfix(const LibcException::ExceptionObject* self);
+void APS5_VABI _ZNSt8ios_base7failureC1EPKcRKSt10error_code_nid_postfix(LibcException::SystemErrorObject* self, const char* message, const LibcException::ErrorCode* code);
+void APS5_VABI _ZNSt8ios_base7failureC2EPKcRKSt10error_code_nid_postfix(LibcException::SystemErrorObject* self, const char* message, const LibcException::ErrorCode* code);
+void APS5_VABI _ZNSt8ios_base7failureC1ERKS0__nid_postfix(LibcException::SystemErrorObject* self, const LibcException::SystemErrorObject* source);
 _Unwind_Word APS5_VABI _Unwind_GetGR_nid_postfix(_Unwind_Context* context, int index);
 void APS5_VABI _Unwind_SetGR_nid_postfix(_Unwind_Context* context, int index, _Unwind_Word value);
 _Unwind_Ptr APS5_VABI _Unwind_GetIP_nid_postfix(_Unwind_Context* context);

@@ -1105,7 +1105,18 @@ void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_post
             FileStream* const empty = nullptr;
             std::memcpy(&buffer->file, &empty, sizeof(empty));
         }
-        return fclose_nid_postfix(state.file);
+        try {
+            return fclose_nid_postfix(state.file);
+        } catch (...) {
+            const FileStreamOperation_nid_no_patch operation(state.file);
+            if (operation.Open()) {
+                const GuestArena::HostWrite access(&buffer->file, sizeof(buffer->file));
+                FileStream* current = nullptr;
+                if (access.Open() && GuestCopyIn_nid_no_patch(&current, &buffer->file, sizeof(current)) && current == nullptr)
+                    std::memcpy(&buffer->file, &state.file, sizeof(state.file));
+            }
+            throw;
+        }
     };
 
     int syncResult;
@@ -1607,6 +1618,10 @@ void* APS5_VABI calloc_nid_postfix(size_t count, size_t size) {
         return nullptr;
     }
     return defaultHeapAllocation(count * size, 0, allocate);
+}
+
+void* APS5_VABI __std_calloc_crt_nid_postfix(size_t count, size_t size) {
+    return calloc_nid_postfix(count, size);
 }
 
 int APS5_VABI posix_memalign_nid_postfix(void** pointer, size_t alignment, size_t size) {

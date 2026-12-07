@@ -1020,6 +1020,23 @@ static void CheckLibcxxFilebufClose(const std::string& base) {
         rethrown = std::strcmp(error.what(), "filebuf sync fixture") == 0;
     }
     Require(rethrown && buffer.file == nullptr && buffer.calls == 1);
+
+    FilebufCloseFixture refused{&table};
+    auto* const kept = fopen_nid_postfix(path.c_str(), "wb");
+    Require(kept != nullptr);
+    refused.file = kept;
+    LibcRegisterClosedDescriptors_nid_no_patch([](int) -> void* { throw std::runtime_error("closing descriptor fixture"); },
+                                               [](void*) {});
+    bool closeRethrown = false;
+    try {
+        close(&refused);
+    } catch (const std::runtime_error& error) {
+        closeRethrown = std::strcmp(error.what(), "closing descriptor fixture") == 0;
+    }
+    LibcRegisterClosedDescriptors_nid_no_patch(nullptr, nullptr);
+    Require(closeRethrown && refused.file == kept && refused.calls == 1);
+    refused.calls = 0;
+    Require(close(&refused) == &refused && refused.file == nullptr && refused.calls == 2);
     Require(std::remove(path.c_str()) == 0);
 }
 
