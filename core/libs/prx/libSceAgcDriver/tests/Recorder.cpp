@@ -2062,6 +2062,18 @@ int gpuTimingCompletionTests(const Device& device, bool incomplete) {
     return 0;
 }
 
+int gpuTimingPeriodInvalidTests(const Device& device) {
+    bool refused = false;
+    try {
+        Recorder recorder(device.GetContext());
+    } catch (const std::exception&) {
+        refused = true;
+    }
+    Require(refused, "a recorder was created under a malformed APS5_PROFILE_GPU_EVERY");
+    std::cout << "malformed GPU timing period refused at recorder creation\n";
+    return 0;
+}
+
 int gpuTimingSampledTests(const Device& device) {
     const auto& context = device.GetContext();
     if (!device.Timestamps()) {
@@ -20290,6 +20302,7 @@ int main(int argc, char** argv) {
             return gpuTimingCompletionTests(device, std::string_view(argv[1]) == "--gpu-timing-incomplete-only");
         }
         if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-sampled-only") return gpuTimingSampledTests(device);
+        if (argc == 2 && std::string_view(argv[1]) == "--gpu-timing-period-invalid-only") return gpuTimingPeriodInvalidTests(device);
         if (argc == 2 && std::string_view(argv[1]) == "--import-watch-only") {
             importWatchTests(device);
             return 0;

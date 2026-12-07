@@ -1405,6 +1405,7 @@ struct Recorder::ProgressWatcher {
 };
 
 Recorder::Recorder(const Context& context, bool timelineSemaphores) : context(context), id(nextRecorderId.fetch_add(1)) {
+    static_cast<void>(ClassTimingPeriod());
     {
         std::lock_guard lock(liveRecordersMutex);
         liveRecorders.push_back(id);
