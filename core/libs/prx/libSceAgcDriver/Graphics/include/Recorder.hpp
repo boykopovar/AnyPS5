@@ -350,6 +350,7 @@ public:
     enum class ReadKind : std::uint8_t { DispatchElement = 0, GpuCopy, AddressBased, Indirect, StorageUpload, CopySource, DrawInput, AddressBasedReadOnly, Count };
     static bool ReadTracking();
     void NotePendingRead(std::uint64_t address, std::size_t bytes, ReadKind kind);
+    void NoteGpuCopyAliases(std::uint64_t serial);
     void NotePendingReads(std::span<const std::pair<std::uint64_t, std::uint64_t>> ranges, ReadKind kind);
     using ReadList = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
     void NotePendingReadList(std::shared_ptr<const ReadList> ranges, ReadKind kind);
@@ -850,6 +851,8 @@ private:
             ReadKind kind;
         };
         std::vector<Read> reads;
+        bool gpuCopyWithUnknownAliases = false;
+        std::uint64_t gpuCopyAliasSerial = 0;
         struct ReadListNote {
             std::shared_ptr<const ReadList> ranges;
             std::size_t position;
