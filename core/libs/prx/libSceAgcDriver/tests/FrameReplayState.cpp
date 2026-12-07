@@ -1630,21 +1630,37 @@ void testColdPipelines() {
     check(inherited != nullptr && std::string_view(inherited) == "1", "pipeline cache setting was not inherited");
     Options options;
     options.coldPipelines = true;
-    configureEnvironment(options);
+    ColdDriverCacheGuard firstColdCache;
+    configureEnvironment(options, firstColdCache);
     check(std::getenv("APS5_HEADLESS_PIPELINE_CACHE") == nullptr, "cold replay kept the inherited pipeline cache setting");
     check(std::getenv("APS5_FRAME_CAPTURE") == nullptr, "replay kept the capture setting");
+    const auto* diskCache = std::getenv("__GL_SHADER_DISK_CACHE");
+    check(diskCache != nullptr && std::string_view(diskCache) == "0", "cold replay did not disable the driver shader disk cache");
+    const auto* diskCachePath = std::getenv("__GL_SHADER_DISK_CACHE_PATH");
+    check(!firstColdCache.dir.empty() && std::filesystem::exists(firstColdCache.dir), "cold replay did not create a temporary driver shader cache directory");
+    check(diskCachePath != nullptr && std::filesystem::path(diskCachePath) == firstColdCache.dir, "cold replay did not point the driver shader cache at its temporary directory");
+    const auto firstColdDir = firstColdCache.dir;
+    firstColdCache.Cleanup();
+    check(firstColdCache.dir.empty() && !std::filesystem::exists(firstColdDir), "cold replay cache cleanup did not remove the temporary directory");
     options.coldPipelines = false;
-    configureEnvironment(options);
+    ColdDriverCacheGuard warmCache;
+    configureEnvironment(options, warmCache);
     const auto* warm = std::getenv("APS5_HEADLESS_PIPELINE_CACHE");
     check(warm != nullptr && std::string_view(warm) == "1", "warm replay did not enable the pipeline cache");
+    check(warmCache.dir.empty(), "warm replay created a temporary driver shader cache directory");
 #ifdef _WIN32
     _putenv_s("APS5_HEADLESS_PIPELINE_CACHE", "0");
 #else
     setenv("APS5_HEADLESS_PIPELINE_CACHE", "0", 1);
 #endif
     options.coldPipelines = true;
-    configureEnvironment(options);
+    ColdDriverCacheGuard secondColdCache;
+    configureEnvironment(options, secondColdCache);
     check(std::getenv("APS5_HEADLESS_PIPELINE_CACHE") == nullptr, "cold replay kept a present zero pipeline cache setting");
+    check(!secondColdCache.dir.empty() && std::filesystem::exists(secondColdCache.dir), "second cold replay did not create a temporary driver shader cache directory");
+    const auto secondColdDir = secondColdCache.dir;
+    secondColdCache.Cleanup();
+    check(secondColdCache.dir.empty() && !std::filesystem::exists(secondColdDir), "second cold replay cache cleanup did not remove the temporary directory");
 }
 
 std::optional<std::pair<std::uint64_t, std::byte>> lastRecorded(const FrameCaptureReader& reader, const std::byte* at) {
