@@ -597,6 +597,9 @@ extern const char GuardedCompareWideLoad[];
 extern const char GuardedCompareByteLoad[];
 extern const char GuardedReadFailed[];
 extern const char GuardedReadFailedAvx2[];
+int GuardedDigestStripes(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes);
+extern const char GuardedDigestLoads[];
+extern const char GuardedDigestLoadsEnd[];
 int GuardedStore(std::uintptr_t destination, const void* source, std::size_t bytes);
 extern const char GuardedStoreWideStore[];
 extern const char GuardedStoreByteStore[];
@@ -712,6 +715,57 @@ asm(".text\n"
     "    ret\n"
     ".seh_endproc\n");
 
+asm(".section .rdata,\"dr\"\n"
+    ".p2align 3\n"
+    "GuardedDigestPrime1:\n"
+    "    .quad 0x9e3779b185ebca87\n"
+    "GuardedDigestPrime2:\n"
+    "    .quad 0xc2b2ae3d27d4eb4f\n"
+    ".text\n"
+    ".seh_proc GuardedDigestStripes\n"
+    "GuardedDigestStripes:\n"
+    ".seh_endprologue\n"
+    "    leaq (%rcx,%r8), %r9\n"
+    "    movq %rdx, %xmm0\n"
+    "    movq (%rdx), %r8\n"
+    "    movq 8(%rdx), %r10\n"
+    "    movq 16(%rdx), %r11\n"
+    "    movq 24(%rdx), %rdx\n"
+    "    jmp 2f\n"
+    "GuardedDigestLoads:\n"
+    "1:  movq (%rcx), %rax\n"
+    "    imulq GuardedDigestPrime2(%rip), %rax\n"
+    "    addq %rax, %r8\n"
+    "    rolq $31, %r8\n"
+    "    imulq GuardedDigestPrime1(%rip), %r8\n"
+    "    movq 8(%rcx), %rax\n"
+    "    imulq GuardedDigestPrime2(%rip), %rax\n"
+    "    addq %rax, %r10\n"
+    "    rolq $31, %r10\n"
+    "    imulq GuardedDigestPrime1(%rip), %r10\n"
+    "    movq 16(%rcx), %rax\n"
+    "    imulq GuardedDigestPrime2(%rip), %rax\n"
+    "    addq %rax, %r11\n"
+    "    rolq $31, %r11\n"
+    "    imulq GuardedDigestPrime1(%rip), %r11\n"
+    "    movq 24(%rcx), %rax\n"
+    "    imulq GuardedDigestPrime2(%rip), %rax\n"
+    "    addq %rax, %rdx\n"
+    "    rolq $31, %rdx\n"
+    "    imulq GuardedDigestPrime1(%rip), %rdx\n"
+    "    addq $32, %rcx\n"
+    "GuardedDigestLoadsEnd:\n"
+    "2:  cmpq %r9, %rcx\n"
+    "    jb 1b\n"
+    "    movq %xmm0, %rax\n"
+    "    movq %r8, (%rax)\n"
+    "    movq %r10, 8(%rax)\n"
+    "    movq %r11, 16(%rax)\n"
+    "    movq %rdx, 24(%rax)\n"
+    "    xorl %eax, %eax\n"
+    "    ret\n"
+    ".seh_endproc\n");
+
 asm(".text\n"
     ".seh_proc GuardedStore\n"
     "GuardedStore:\n"
@@ -765,6 +819,15 @@ bool GuestArenaCompareOwned_nid_no_patch(std::uintptr_t source, const void* expe
     return result >= 0;
 }
 
+bool GuestArenaOwned_nid_no_patch(std::uintptr_t source, std::size_t bytes) {
+    return OwnedByGuest(source, bytes);
+}
+
+bool GuestArenaDigestGuarded_nid_no_patch(std::uintptr_t source, std::uint64_t* lanes, std::size_t bytes) {
+    if (bytes == 0) return true;
+    return lanes != nullptr && bytes % 32 == 0 && bytes <= std::numeric_limits<std::uintptr_t>::max() - source && GuardedDigestStripes(source, lanes, bytes) == 0;
+}
+
 bool GuestArenaStoreOwned_nid_no_patch(std::uintptr_t destination, const void* source, std::size_t bytes) {
     return OwnedByGuest(destination, bytes) && GuardedStore(destination, source, bytes) == 0;
 }
@@ -789,7 +852,9 @@ bool GuestArenaRecoverRead_nid_no_patch(EXCEPTION_POINTERS* exception) {
     auto* context = exception->ContextRecord;
     const auto at = reinterpret_cast<const char*>(context->Rip);
     const bool avx2 = at == GuardedCopyAvx2Load || at == GuardedCopyAvx2HighLoad || at == GuardedCompareAvx2Load || at == GuardedCompareAvx2HighLoad;
-    if (!avx2 && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
+    const auto rip = reinterpret_cast<std::uintptr_t>(at);
+    const bool digest = rip >= reinterpret_cast<std::uintptr_t>(GuardedDigestLoads) && rip < reinterpret_cast<std::uintptr_t>(GuardedDigestLoadsEnd);
+    if (!avx2 && !digest && at != GuardedCopyWideLoad && at != GuardedCopyByteLoad && at != GuardedCompareWideLoad && at != GuardedCompareByteLoad) return false;
     const auto address = static_cast<std::uintptr_t>(record->ExceptionInformation[1]);
     if (address < context->Rcx || address >= context->R9) return false;
     context->Rip = reinterpret_cast<DWORD64>(avx2 ? GuardedReadFailedAvx2 : GuardedReadFailed);

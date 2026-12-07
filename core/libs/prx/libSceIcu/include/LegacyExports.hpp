@@ -1169,7 +1169,6 @@ int APS5_VABI _ZN6icu_687UObjectD2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_6816LocaleKeyFactoryD2Ev_nid_postfix();
 int APS5_VABI _ZN6icu_685EditsaSERKS0__nid_postfix();
 int APS5_VABI _ZNK6icu_6819FilteredNormalizer216isNormalizedUTF8ENS_11StringPieceER10UErrorCode_nid_postfix();
-int APS5_VABI ucnv_swap_nid_postfix();
 int APS5_VABI ubrk_openBinaryRules_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_X_plus__plus_EgTQvxIo_nid_no_patch();
 int APS5_VABI _ZNK6icu_6813UnicodeString8refCountEv_nid_postfix();
