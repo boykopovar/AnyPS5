@@ -113,12 +113,14 @@ static int CheckMasteringModuleOption(const Ngs2CustomRackModuleInfo& info) {
 }
 
 static int CheckMasteringModules(const Ngs2CustomRackOption& option) {
-    if (PS4_LIBRARY) throw std::runtime_error("NGS2: custom mastering racks with modules are not implemented in the PS4 library");
     if (option.num_buffers != 1) throw std::runtime_error("NGS2: custom mastering racks with modules and several buffers are not implemented");
     if (option.state_size < SCE_NGS2_CUSTOM_MASTERING_MIN_STATE_SIZE) return SCE_NGS2_ERROR_INVALID_STATE_SIZE;
     for (std::uint32_t m = 0; m < option.num_modules; m++) {
         const auto& info = option.module[m];
         if (!IsMasteringModule(info.module_id)) throw std::runtime_error("NGS2: the custom mastering module " + Ngs2Hex(info.module_id) + " is not implemented");
+        if (PS4_LIBRARY && (info.option != nullptr || info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_OUTPUT)) {
+            NotImplemented_nid_no_patch("NGS2: legacy custom mastering module options and output module");
+        }
         if (std::any_of(option.module, option.module + m, [&info](const auto& other) { return other.module_id == info.module_id; })) {
             throw std::runtime_error("NGS2: several custom mastering modules " + Ngs2Hex(info.module_id) + " are not implemented");
         }
@@ -443,6 +445,7 @@ int Ngs2CheckMasteringParamId(const Ngs2Rack& rack, std::uint32_t id) {
 }
 
 void Ngs2CheckMasteringModuleParam(const Ngs2VoiceParamHeader& param) {
+    if ((param.id & 0xe0u) != 0) throw Ngs2ReturnCode{SCE_NGS2_ERROR_INVALID_PARAM_ID};
     switch (param.id & ~0xffu) {
         case SCE_NGS2_CUSTOM_VOICE_PARAM_CHANNEL_MIXER:
             if (param.size < sizeof(Ngs2CustomVoiceChannelMixerParam)) throw std::runtime_error("NGS2: a channel mixer param shorter than its table is not implemented");
