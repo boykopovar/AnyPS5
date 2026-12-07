@@ -140,7 +140,7 @@ void AppendType(std::vector<unsigned char>& out, const LibreSslAsn1TypeValue* gu
     case BooleanType: {
         const auto number = static_cast<std::int32_t>(reinterpret_cast<std::uintptr_t>(value.value.pointer));
         if (number == -1) return;
-        const unsigned char content = static_cast<unsigned char>(number);
+        const unsigned char content = number != 0 ? 0xff : 0x00;
         Append(out, BooleanType, &content, 1);
         return;
     }

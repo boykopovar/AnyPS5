@@ -121,6 +121,17 @@ void Run() {
             "an absent boolean parameter is omitted");
     Require(std::memcmp(booleanBuffer.data(), expectedBoolean.data(), expectedBoolean.size()) == 0,
             "the omitted boolean changes the DER");
+    booleanParameter.value.pointer = reinterpret_cast<void*>(static_cast<std::uintptr_t>(1));
+    algor.parameter = &booleanParameter;
+    const std::vector<unsigned char> expectedBooleanTrue = {
+        0x30, 0x16, 0x30, 0x0e, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d,
+        0x01, 0x01, 0x01, 0x01, 0x01, 0xff, 0x03, 0x04, 0x00, 0x01, 0x02, 0x03};
+    std::array<unsigned char, 32> booleanTrueBuffer{};
+    unsigned char* booleanTrueCursor = booleanTrueBuffer.data();
+    Require(i2d_X509_PUBKEY_nid_postfix(&key, &booleanTrueCursor) == static_cast<int>(expectedBooleanTrue.size()),
+            "a present boolean parameter is encoded");
+    Require(std::memcmp(booleanTrueBuffer.data(), expectedBooleanTrue.data(), expectedBooleanTrue.size()) == 0,
+            "a present boolean true is encoded as 0xff");
     algor.parameter = &parameter;
     unsigned char alignedValue[] = {0x01, 0x02, 0x03};
     Asn1String aligned{3, 3, alignedValue, 0x08};
