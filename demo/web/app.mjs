@@ -215,6 +215,7 @@ async function fail(value, { keepInspection = false } = {}) {
     }
   };
   if (keepInspection) {
+    $("status").hidden = true;
     $("error").hidden = false;
     $("cancel").hidden = true;
     working = false;
@@ -501,6 +502,7 @@ $("convert").onclick = async () => {
   progressState = count > 1
     ? { phaseKey: "phasePreparingConversion", fileKey: "batchArchiveName", fileValues: { count } }
     : { phaseKey: "phasePreparingConversion" };
+  $("status").hidden = false;
   $("current-file").textContent = count === 1 ? selectedInputs[0].name : "";
   $("percent").textContent = "";
   $("progress").removeAttribute("value");
@@ -530,7 +532,6 @@ $("convert").onclick = async () => {
       outputDirectory = transaction.directory;
     }
     preparingOutput = false;
-    $("status").hidden = false;
     $("cancel").hidden = false;
     $("error").hidden = true;
     const patchFile = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
@@ -543,6 +544,7 @@ $("convert").onclick = async () => {
     if (currentWorker !== worker) return;
     if (error.name === "AbortError") {
       progressState = null;
+      $("status").hidden = true;
       $("cancel").hidden = true;
       working = false;
       lock(false);

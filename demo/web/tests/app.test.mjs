@@ -697,6 +697,50 @@ for (const outcome of ["saved", "failed"]) {
   });
 }
 
+for (const mode of ["zip", "disk"]) {
+  for (const outcome of ["success", "cancelled", "denied"]) {
+    test(`preparation progress is visible while the ${mode} picker is pending (${outcome})`, async t => {
+      const picker = deferred();
+      const { get, workers } = await setup(t, `preparation-${mode}-${outcome}`, {
+        showSaveFilePicker: () => picker.promise,
+        showDirectoryPicker: () => picker.promise
+      });
+      const current = await selected(get, workers, "first.zip");
+      get("save").value = mode;
+      get("save").listeners.get("change")();
+      assert.equal(get("status").hidden, true);
+
+      const converting = get("convert").onclick();
+      assert.equal(get("status").hidden, false);
+      assert.equal(get("phase").textContent, translate("en", "phasePreparingConversion"));
+      assert.equal(get("progress").value, undefined);
+      assert.deepEqual(current.messages.map(message => message.type), ["inspect"]);
+
+      if (outcome === "success") {
+        picker.resolve({
+          async createWritable() { return {}; },
+          async getDirectoryHandle(name, options) {
+            if (!options?.create) throw new DOMException("Folder not found", "NotFoundError");
+            return { name };
+          }
+        });
+      } else {
+        picker.reject(new DOMException(outcome, outcome === "cancelled" ? "AbortError" : "NotAllowedError"));
+      }
+      await converting;
+
+      assert.equal(get("status").hidden, outcome !== "success");
+      assert.deepEqual(current.messages.map(message => message.type),
+        outcome === "success" ? ["inspect", "convert"] : ["inspect"]);
+      if (outcome !== "success") {
+        assert.equal(get("error").hidden, outcome === "cancelled");
+        assert.equal(get("selection").hidden, false);
+        assert.equal(get("convert").disabled, false);
+      }
+    });
+  }
+}
+
 for (const stage of ["picker", "writable", "root"]) {
   test(`a late ${stage} result cleans only the obsolete output`, async t => {
     const pending = deferred();
