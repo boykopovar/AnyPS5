@@ -5133,7 +5133,7 @@ void verifySharedImageTableResolution() {
             require(resolved == held, "shared image tables: an unchanged snapshot was not reused");
         }
         const auto allocations = allocationCount - before;
-        require(allocations <= (count <= 64u ? 0u : 100u), ("shared image tables: " + std::to_string(count) + " images required " + std::to_string(allocations) + " allocations on cache hits").c_str());
+        require(std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") != nullptr || allocations <= (count <= 64u ? 0u : 100u), ("shared image tables: " + std::to_string(count) + " images required " + std::to_string(allocations) + " allocations on cache hits").c_str());
         snapshot.samplers[0].dwords[0] |= 1u << 29u;
         const auto reducing = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
         const auto mapStart = reducing->map.at(Abi::TableHeader(0u) + Abi::TableMapStart);
@@ -5157,6 +5157,178 @@ void verifySharedImageTableResolution() {
         }
         require(rejected, "shared image tables: an invalid sampled image index was accepted");
     }
+}
+
+struct GuestShaderMode {
+    explicit GuestShaderMode(bool gcn) : previous(ShaderRecompiler::GcnGuestShaders()) { ShaderRecompiler::SetGcnGuestShaders(gcn); }
+    ~GuestShaderMode() { ShaderRecompiler::SetGcnGuestShaders(previous); }
+    GuestShaderMode(const GuestShaderMode&) = delete;
+    GuestShaderMode& operator=(const GuestShaderMode&) = delete;
+    bool previous;
+};
+
+void verifyTableDecodeMemoGuestMode() {
+    using namespace ShaderRecompiler;
+    const GuestShaderMode rdna(false);
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Float;
+    image.read = true;
+    image.depthCompare = true;
+    image.table = 0u;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo info;
+    info.images.push_back(image);
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+    const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), static_cast<std::uint32_t>(IrBufferFormat::Format32Float), static_cast<std::uint32_t>(ImageType::Color1D)), 8u, 0xffu};
+    ImageTableColumnSnapshot column;
+    column.base = 0x200000u;
+    column.size = 32u;
+    column.records = 1u;
+    column.keys = 1u;
+    column.codes = SharedValues<std::uint32_t>({0u});
+    column.words = SharedValues<DescriptorValue>({words});
+    column.resourceViews.push_back({0u, SharedValues<DescriptorValue>({words}), {}});
+    ResourceSnapshot snapshot;
+    snapshot.tables.tables.push_back(column);
+    constexpr std::uint64_t memoKey = 0x6d6f64652d6b6579ull;
+    const auto rdnaTables = ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey);
+    require(rdnaTables.elements.size() == 1u && rdnaTables == ResourceMaterializer::ResolveImageTables(info, snapshot), "table decode memo: an RDNA guest did not decode a depth comparison through a 1D descriptor");
+    {
+        const GuestShaderMode gcn(true);
+        const auto gcnTables = ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey);
+        require(gcnTables.elements.empty() && gcnTables == ResourceMaterializer::ResolveImageTables(info, snapshot), "table decode memo: a GCN resolution took a decode memoized for an RDNA guest");
+    }
+    require(ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey) == rdnaTables, "table decode memo: an RDNA resolution took a decode memoized for a GCN guest");
+    std::cout << "table decode memo guest mode passed\n";
+}
+
+void verifySharedImageTableResolutionInputs() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Uint;
+    image.read = true;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo base;
+    base.images.assign(2u, image);
+    base.images[0].table = 0u;
+    base.images[0].source = 1u;
+    base.images[0].firstUsePc = 0x40u;
+    base.images[1].table = 1u;
+    base.images[1].source = 2u;
+    base.images[1].firstUsePc = 0x80u;
+    for (const auto& resource : base.images) base.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
+    base.samplers.resize(2u);
+    base.sampledPairs.push_back({0u, 0u});
+    ResourceSnapshot snapshot;
+    snapshot.samplers.push_back({{0x600u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u});
+    snapshot.samplers.push_back({{0x600u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u});
+    const auto column = [](std::uint64_t base, std::uint32_t first) {
+        ImageTableColumnSnapshot table;
+        table.base = base;
+        table.size = 64u;
+        table.records = 2u;
+        table.keys = 2u;
+        table.codes = SharedValues<std::uint32_t>({0u, 1u});
+        std::vector<DescriptorValue> words;
+        for (std::uint32_t index = 0; index < 2u; ++index) words.push_back({TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull + (first + index) * 256ull}), TableFormat32UInt, TableType2D), 8u, 0xffu});
+        table.words = SharedValues<DescriptorValue>(std::move(words));
+        return table;
+    };
+    snapshot.tables.tables = {column(0x200000u, 0u), column(0x300000u, 8u)};
+    std::uint64_t memoKey = 0x696e707574730000ull;
+    const auto resolve = [&](const ShaderInfo& info, const ResourceSnapshot& tables, std::uint64_t& resolutions) {
+        const auto before = ResourceMaterializer::TableReuse();
+        auto resolved = ResourceMaterializer::ResolveImageTablesShared(info, tables, ++memoKey);
+        resolutions = ResourceMaterializer::TableReuse().resolutions - before.resolutions;
+        require(*resolved == ResourceMaterializer::ResolveImageTables(info, tables), "shared image table inputs: a resolution differs from resolving the table afresh");
+        return resolved;
+    };
+    std::uint64_t resolutions = 0;
+    const auto held = resolve(base, snapshot, resolutions);
+    require(resolutions == 1u && held->faults == 0u && held->elements.size() == 4u, "shared image table inputs: the first program did not resolve its tables");
+    auto other = base;
+    other.images[0].source = 7u;
+    other.images[0].firstUsePc = 0x400u;
+    other.images[1].source = 9u;
+    other.images[1].firstUsePc = 0x800u;
+    other.images[0].overwrite.proved = true;
+    other.images[0].overwrite.fullGroups = 3u;
+    other.images[1].overwrite.axes[0].tile = 8u;
+    for (auto& modes : other.runtimeImageModes) {
+        for (auto& mode : modes) {
+            mode.source += 5u;
+            mode.firstUsePc += 0x100u;
+            mode.overwrite.ranges[0].bits = 4u;
+        }
+    }
+    const auto shared = resolve(other, snapshot, resolutions);
+    require(resolutions == 0u && shared == held, "shared image table inputs: another program with the same table inputs resolved the tables again");
+    const auto missed = [&](const char* what, const ShaderInfo& info, const ResourceSnapshot& tables) {
+        const auto resolved = resolve(info, tables, resolutions);
+        require(resolutions == 1u && resolved != held, (std::string("shared image table inputs: a changed ") + what + " shared the old resolution").c_str());
+        return resolved;
+    };
+    const auto changed = [&](const char* what, const ShaderInfo& info, const ResourceSnapshot& tables) {
+        const auto resolved = missed(what, info, tables);
+        require(*resolved != *held, (std::string("shared image table inputs: a changed ") + what + " did not change the resolution").c_str());
+    };
+    auto pairing = base;
+    pairing.sampledPairs[0].sampler = 1u;
+    changed("direct sampler pairing", pairing, snapshot);
+    auto sampled = base;
+    sampled.samplers[1].table = 1u;
+    changed("sampler flag", sampled, snapshot);
+    {
+        const GuestShaderMode gcn(true);
+        changed("guest shader mode", base, snapshot);
+    }
+    auto srgb = base;
+    srgb.images[0].srgbDecodeFormats = 1u;
+    missed("sRGB decode format set", srgb, snapshot);
+    std::vector<std::shared_ptr<const ResolvedImageTables>> layered;
+    for (std::uint32_t layers = 1u; layers <= 5u; ++layers) {
+        auto access = base;
+        access.images[0].maxArrayLayers = layers;
+        layered.push_back(missed("array layer limit", access, snapshot));
+    }
+    auto firstLayered = base;
+    firstLayered.images[0].maxArrayLayers = 1u;
+    require(resolve(firstLayered, snapshot, resolutions) == layered.front() && resolutions == 0u, "shared image table inputs: programs differing in one image field evicted each other");
+    auto reducing = snapshot;
+    reducing.samplers[0].dwords[0] |= 1u << 29u;
+    changed("reducing sampler", base, reducing);
+    auto modes = base;
+    auto& rotated = modes.runtimeImageModes[0];
+    require(rotated.size() > 1u, "shared image table inputs: the image has a single runtime mode");
+    std::rotate(rotated.begin(), rotated.begin() + 1, rotated.end());
+    changed("runtime image mode", modes, snapshot);
+    auto operation = base;
+    operation.images[0].tableOperation = TableOperation::Unsupported;
+    changed("table operation", operation, snapshot);
+    auto swapped = base;
+    std::swap(swapped.images[0].table, swapped.images[1].table);
+    changed("table index", swapped, snapshot);
+    auto rewritten = snapshot;
+    rewritten.tables.tables[1] = column(0x300000u, 16u);
+    changed("table snapshot", base, rewritten);
+    require(resolve(other, snapshot, resolutions) == held && resolutions == 0u, "shared image table inputs: the first resolution was not kept beside the changed ones");
+    std::array<ResourceSnapshot, 5> stableSnapshots;
+    std::array<std::shared_ptr<const ResolvedImageTables>, 5> stable;
+    for (std::uint32_t index = 0; index < stable.size(); ++index) {
+        auto& variant = stableSnapshots[index];
+        variant = snapshot;
+        variant.tables.tables[0] = column(0x200000u, 32u + index * 2u);
+        stable[index] = missed("stable table snapshot", base, variant);
+    }
+    for (std::size_t index = 0; index < stable.size(); ++index) {
+        require(resolve(other, stableSnapshots[index], resolutions) == stable[index] && resolutions == 0u, "equal-input table snapshots evicted each other during round-robin reuse");
+    }
+    std::cout << "shared image table inputs passed\n";
 }
 
 void verifyImageTableResolutionGrowth() {
@@ -14227,6 +14399,14 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution") {
             verifySharedImageTableResolution();
             std::cout << "Shared image table resolutions reuse allocations and preserve sampler invalidation\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
+            verifyTableDecodeMemoGuestMode();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution-inputs") {
+            verifySharedImageTableResolutionInputs();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-binding-growth") {
