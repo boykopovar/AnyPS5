@@ -100,6 +100,21 @@ void CheckRearm() {
     Require(notices.load() == 2u, "a re-armed page did not push a notice on its next store");
 }
 
+void CheckOverlap() {
+    Region region(Block);
+    Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), 2 * Page) == 2u, "two pages were not armed");
+    Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(1), 2 * Page) == 2u, "an arm over one armed and one unarmed page did not report both armed");
+    Require(Protection(region.base) == PAGE_READONLY && Protection(region.base + Page) == PAGE_READONLY && Protection(region.base + 2 * Page) == PAGE_READONLY, "an overlapping arm left a page writable");
+    region.base[Page + 5] = 7;
+    Require(notices.load() == 1u && noticeLog[0].begin == region.Address() && noticeLog[0].end == region.Address(2) && noticeLog[0].reason == GuestWriteTrapTitle, "an overlapping arm lifted and re-protected the run armed before it: the store reported " + std::to_string((noticeLog[0].end - noticeLog[0].begin) / Page) + " pages from page " + std::to_string((noticeLog[0].begin - region.Address()) / Page));
+    Require(GuestWriteWatchWritesArmed_nid_postfix(region.Address(2), Page), "the page only the overlapping arm covered is not armed");
+    region.base[2 * Page] = 8;
+    Require(notices.load() == 2u && noticeLog[1].begin == region.Address(2) && noticeLog[1].end == region.Address(3), "the page only the overlapping arm covered did not fire as its own run");
+    Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), 3 * Page) == 3u, "fired runs were not armed again under an overlapping arm");
+    region.base[0] = 9;
+    Require(notices.load() == 3u, "a store after re-arming over fired runs did not push a notice");
+}
+
 void CheckDisarm() {
     Region region(Block);
     Require(GuestWriteWatchArmWrites_nid_postfix(region.Address(), 4 * Page) == 4u, "four pages were not armed");
@@ -334,6 +349,7 @@ int main(int argc, char** argv) {
         if (mode == "arm") CheckArm();
         else if (mode == "rearm") CheckRearm();
         else if (mode == "disarm") CheckDisarm();
+        else if (mode == "overlap") CheckOverlap();
         else if (mode == "host") CheckHostWrite();
         else if (mode == "readtrap") CheckReadTrap();
         else if (mode == "import") CheckImport();

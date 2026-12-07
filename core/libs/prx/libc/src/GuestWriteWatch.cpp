@@ -2302,27 +2302,56 @@ public:
             _alreadyArmed.fetch_add(1, std::memory_order_relaxed);
             return (last - first) / PageBytes;
         }
-        static_cast<void>(open(first, last));
-        for (auto cursor = first; cursor < last;) {
-            MEMORY_BASIC_INFORMATION memory{};
-            if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) break;
-            const auto stop = std::min<std::uintptr_t>(last, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
-            DWORD previous = 0;
-            if (memory.State == MEM_COMMIT && memory.Protect == PAGE_READWRITE) {
-                const auto pages = (stop - cursor) / PageBytes;
-                _pages.fetch_add(pages, std::memory_order_acq_rel);
-                if (VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous)) {
-                    _armed.emplace(cursor, Run{stop, false});
-                    _changes.fetch_add(1, std::memory_order_acq_rel);
-                    armed += pages;
-                    _rearms.fetch_add(1, std::memory_order_relaxed);
-                } else {
-                    _pages.fetch_sub(pages, std::memory_order_acq_rel);
+        for (const auto& [gapBegin, gapEnd] : unarmedGaps(first, last, armed)) {
+            for (auto cursor = gapBegin; cursor < gapEnd;) {
+                MEMORY_BASIC_INFORMATION memory{};
+                if (VirtualQuery(reinterpret_cast<const void*>(cursor), &memory, sizeof(memory)) != sizeof(memory)) break;
+                const auto stop = std::min<std::uintptr_t>(gapEnd, reinterpret_cast<std::uintptr_t>(memory.BaseAddress) + memory.RegionSize);
+                DWORD previous = 0;
+                if (memory.State == MEM_COMMIT && memory.Protect == PAGE_READWRITE) {
+                    const auto pages = (stop - cursor) / PageBytes;
+                    _pages.fetch_add(pages, std::memory_order_acq_rel);
+                    if (VirtualProtect(reinterpret_cast<void*>(cursor), stop - cursor, PAGE_READONLY, &previous)) {
+                        _armed.emplace(cursor, Run{stop, false});
+                        _changes.fetch_add(1, std::memory_order_acq_rel);
+                        armed += pages;
+                        _rearms.fetch_add(1, std::memory_order_relaxed);
+                    } else {
+                        _pages.fetch_sub(pages, std::memory_order_acq_rel);
+                    }
                 }
+                cursor = stop;
             }
-            cursor = stop;
         }
         return armed;
+    }
+
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> unarmedGaps(std::uintptr_t first, std::uintptr_t last, std::size_t& kept) {
+        std::vector<std::pair<std::uintptr_t, std::uintptr_t>> gaps;
+        auto cursor = first;
+        auto run = _armed.upper_bound(first);
+        if (run != _armed.begin()) --run;
+        while (run != _armed.end() && run->first < last) {
+            const auto runBegin = run->first;
+            const auto [runEnd, wasOpen] = run->second;
+            if (runEnd <= first) {
+                ++run;
+                continue;
+            }
+            if (wasOpen) {
+                run = _armed.erase(run);
+                if (runBegin < first) _armed.emplace(runBegin, Run{first, true});
+                if (last < runEnd) run = _armed.emplace(last, Run{runEnd, true}).first;
+                continue;
+            }
+            if (cursor < runBegin) gaps.emplace_back(cursor, runBegin);
+            const auto keptEnd = std::min(last, runEnd);
+            if (std::max(cursor, runBegin) < keptEnd) kept += (keptEnd - std::max(cursor, runBegin)) / PageBytes;
+            cursor = std::max(cursor, runEnd);
+            ++run;
+        }
+        if (cursor < last) gaps.emplace_back(cursor, last);
+        return gaps;
     }
 
     bool Armed(std::uintptr_t begin, std::uintptr_t end) {
