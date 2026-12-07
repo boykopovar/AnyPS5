@@ -2,6 +2,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -137,6 +138,9 @@ void TestSetupPacketValidation() {
     std::uint8_t output[64]{};
     const WVorbisSetupPacketParameter valid{sizeof(WVorbisSetupPacketParameter), 2, 0, input, sizeof(input), output, sizeof(output), 0x5A5A};
     Require(sceAjmDecWVorbisCreateSetupPacket(nullptr) == InvalidParameter, "a null setup packet parameter is refused");
+    errno = 71;
+    Require(sceAjmDecWVorbisCreateSetupPacket(reinterpret_cast<WVorbisSetupPacketParameter*>(std::uintptr_t{0x10})) == InvalidParameter && errno == 71,
+            "an unreadable setup packet parameter is refused without changing errno");
     auto param = valid;
     param.size = 0x30;
     param.channels = -1;

@@ -335,6 +335,24 @@ void TestAacRaw51(std::uint32_t maxChannels) {
     Require(sceAudiodecDeleteDecoder(handle) == 0);
 }
 
+void TestClearedRawAacSearchesLayoutsAgain() {
+    AudiodecParamM4aac param{sizeof(param), 1, 2, 3, 6, 0};
+    AudiodecM4aacInfo info{sizeof(info), 0, 0, 0, 0};
+    AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
+    const std::int32_t handle = sceAudiodecCreateDecoder(&ctrl, 3);
+    Require(handle > 0);
+    Streams streams;
+    Require(Decode(handle, ctrl, streams, AAC_ADTS + 7, AdtsLength(AAC_ADTS) - 7) == 0);
+    Require(streams.pcm.ui_pcm_size == 1024 * 2 * 2 && info.ui_number_of_channels == 2);
+    Require(sceAudiodecClearContext(handle) == 0);
+    Require(Decode(handle, ctrl, streams, AAC_RAW_51, sizeof(AAC_RAW_51)) == 0);
+    Require(streams.pcm.ui_pcm_size == 1024 * 6 * 2 && info.ui_number_of_channels == 6 && info.i_result == 0);
+    Require(sceAudiodecClearContext(handle) == 0);
+    Require(Decode(handle, ctrl, streams, AAC_ADTS + 7, AdtsLength(AAC_ADTS) - 7) == 0);
+    Require(streams.pcm.ui_pcm_size == 1024 * 2 * 2 && info.ui_number_of_channels == 2);
+    Require(sceAudiodecDeleteDecoder(handle) == 0);
+}
+
 double UpperHalfEnergyShare(const std::int16_t* samples, std::size_t count, std::size_t stride) {
     double upper = 0;
     double total = 0;
@@ -474,6 +492,39 @@ void TestOversizedPcmCapacity(std::uint32_t type, Param& param, Info& info,
     Require(Decode(handle, ctrl, streams, data, size, produced - 1) == errorInvalidPcmSize);
     Require(streams.au.ui_au_size == size && streams.pcm.ui_pcm_size == produced - 1);
     Require(sceAudiodecDeleteDecoder(handle) == 0);
+}
+
+template <typename Param, typename Info>
+void TestRetryAfterSmallPcm(std::uint32_t type, Param& param, Info& info, const std::uint8_t* data, std::size_t size, std::uint32_t frameBytes) {
+    AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
+    const std::int32_t reference = sceAudiodecCreateDecoder(&ctrl, type);
+    const std::int32_t retried = sceAudiodecCreateDecoder(&ctrl, type);
+    Require(reference > 0 && retried > 0);
+    Streams streams;
+    Require(Decode(reference, ctrl, streams, data, size) == 0);
+    const std::uint32_t first = streams.au.ui_au_size;
+    Require(first > 0 && first < size);
+    Require(Decode(reference, ctrl, streams, data + first, size - first) == 0 && streams.pcm.ui_pcm_size == frameBytes);
+    const std::uint32_t second = streams.au.ui_au_size;
+    const std::vector<std::uint8_t> expected(streams.output.begin(), streams.output.begin() + frameBytes);
+    Require(Decode(retried, ctrl, streams, data, size) == 0 && streams.au.ui_au_size == first);
+    Require(Decode(retried, ctrl, streams, data + first, size - first, frameBytes - 1) == errorInvalidPcmSize);
+    Require(streams.au.ui_au_size == size - first && streams.pcm.ui_pcm_size == frameBytes - 1);
+    std::fill(streams.output.begin(), streams.output.end(), 0);
+    Require(Decode(retried, ctrl, streams, data + first, size - first) == 0);
+    Require(streams.au.ui_au_size == second && streams.pcm.ui_pcm_size == frameBytes);
+    Require(std::equal(expected.begin(), expected.end(), streams.output.begin()));
+    Require(sceAudiodecDeleteDecoder(reference) == 0 && sceAudiodecDeleteDecoder(retried) == 0);
+}
+
+void TestRetriesAfterSmallPcm() {
+    AudiodecParamMp3 mp3{sizeof(mp3), 1};
+    AudiodecMp3Info mp3Info{};
+    mp3Info.ui_size = sizeof(mp3Info);
+    TestRetryAfterSmallPcm(2, mp3, mp3Info, MP3_MONO, sizeof(MP3_MONO), 1152 * 2);
+    AudiodecParamM4aac aacAdts{sizeof(aacAdts), 1, 1, 3, 2, 0};
+    AudiodecM4aacInfo adtsInfo{sizeof(adtsInfo), 0, 0, 0, 0};
+    TestRetryAfterSmallPcm(3, aacAdts, adtsInfo, AAC_ADTS, sizeof(AAC_ADTS), 1024 * 2 * 2);
 }
 
 void TestLargePcmCapacity() {
@@ -746,6 +797,7 @@ int main(int argc, char** argv) {
     TestAac(true, 2, 32, 1, 1);
     TestAacRaw51(6);
     TestAacRaw51(8);
+    TestClearedRawAacSearchesLayoutsAgain();
     for (const bool adts : {true, false}) {
         for (const bool highEfficiency : {true, false}) {
             TestHeAac(HEAAC_V2_MONO, sizeof(HEAAC_V2_MONO), 1, adts, highEfficiency);
@@ -786,6 +838,7 @@ int main(int argc, char** argv) {
         Require(sceAudiodecDeleteDecoder(copyHandle) == 0);
     }
     TestLargePcmCapacity();
+    TestRetriesAfterSmallPcm();
     TestAuEndsAtUnreadablePage();
     for (std::uint32_t type = 1; type <= 3; ++type) Require(sceAudiodecTermLibrary(type) == 0);
 }

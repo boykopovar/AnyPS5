@@ -193,8 +193,31 @@ static void CheckReceiveMessageFaults() {
         *__error_nid_postfix() = 0;
         Require(recvmsg_nid_postfix(pair[1], &message, flag) == -1 && *__error_nid_postfix() == 45);
     }
+    message = {nullptr, 0, &good, 1, nullptr, 0, 0};
+    for (const int flag : {1, -1, Peek | 1, NoSignal | 1}) {
+        *__error_nid_postfix() = 0;
+        Require(sendmsg_nid_postfix(pair[0], &message, flag) == -1 && *__error_nid_postfix() == 45);
+    }
 
     Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+
+    Require(socketpair_nid_postfix(Unix, Stream, 0, pair) == 0);
+    Require(Queue(pair[0], pair[1], "abc"));
+    vector = {inaccessible, sizeof(data)};
+    message = {nullptr, 0, &vector, 1, nullptr, 0, -1};
+    Require(ReceiveFaults(pair[1], &message));
+    char kept[8]{};
+    Require(recv_nid_postfix(pair[1], kept, sizeof(kept), Peek | 0x80) == 3);
+    vector.base = readOnly + 128;
+    Require(ReceiveFaults(pair[1], &message));
+    *__error_nid_postfix() = 0;
+    Require(recvmsg_nid_postfix(pair[1], &message, 0x40) == -1 && *__error_nid_postfix() == 14);
+    KernelIovec split[2]{{inaccessible, 0}, {kept, sizeof(kept)}};
+    GuestMsghdr skipped{nullptr, 0, split, 2, nullptr, 0, -1};
+    Require(recvmsg_nid_postfix(pair[1], &skipped, 0x80) == 3 && std::memcmp(kept, "abc", 3) == 0);
+    Require(close_nid_postfix(pair[0]) == 0);
+    Require(recvmsg_nid_postfix(pair[1], &message, 0) == 0);
+    Require(close_nid_postfix(pair[1]) == 0);
     Require(sceKernelMprotect(memory, page * 3, 3) == 0 && sceKernelMunmap(reinterpret_cast<std::uint64_t>(memory), page * 3) == 0);
 }
 
@@ -518,7 +541,19 @@ int main(int argc, char** argv) {
     *__error_nid_postfix() = 0;
     Require(sockatmark_nid_postfix(-1) == -1 && *__error_nid_postfix() == 9);
     *__error_nid_postfix() = 0;
-    Require(sockatmark_nid_postfix(1) == -1 && *__error_nid_postfix() == 38);
+    Require(sockatmark_nid_postfix(1) == -1 && *__error_nid_postfix() == 25);
+    int atmarkPipe[2] = {-1, -1};
+    Require(pipe_nid_postfix(atmarkPipe) == 0);
+    *__error_nid_postfix() = 0;
+    Require(sockatmark_nid_postfix(atmarkPipe[0]) == -1 && *__error_nid_postfix() == 25);
+    Require(close_nid_postfix(atmarkPipe[0]) == 0 && close_nid_postfix(atmarkPipe[1]) == 0);
+    *__error_nid_postfix() = 0;
+    Require(sockatmark_nid_postfix(atmarkPipe[0]) == -1 && *__error_nid_postfix() == 9);
+    const int atmarkQueue = kqueue_nid_postfix();
+    Require(atmarkQueue >= 0);
+    *__error_nid_postfix() = 0;
+    Require(sockatmark_nid_postfix(atmarkQueue) == -1 && *__error_nid_postfix() == 25);
+    Require(close_nid_postfix(atmarkQueue) == 0);
     const int atmarkDatagram = socket_nid_postfix(2, Datagram, 0);
     Require(atmarkDatagram >= 0 && sockatmark_nid_postfix(atmarkDatagram) == 0);
     Require(close_nid_postfix(atmarkDatagram) == 0);

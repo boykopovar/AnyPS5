@@ -14,6 +14,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ParallelCompare.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineLibrary.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "ShaderDiskCache.hpp"
@@ -169,6 +170,7 @@ Driver::~Driver() {
 
 void Driver::Shutdown() {
     stop();
+    raiseIndirectFault();
     std::lock_guard lock(mutex);
     rethrowFailure();
 }
@@ -349,6 +351,9 @@ void Driver::WaitIdle() {
         ReportFailure(waitFailure);
         std::rethrow_exception(waitFailure);
     }
+    raiseIndirectFault();
+    std::lock_guard lock(mutex);
+    rethrowFailure();
 }
 
 void Driver::WaitDeviceIdle() {
@@ -387,6 +392,23 @@ bool Driver::WaitIdleUnlessTitleWaitsFor(std::chrono::milliseconds timeout) {
     return idle();
 }
 
+bool Driver::WaitSubmissionPacedFor(std::chrono::milliseconds timeout) {
+    require(!onWorkerThread(), "worker cannot wait for itself");
+    std::unique_lock lock(mutex);
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    const auto paced = [&] {
+        if (failure != nullptr || stopping) return true;
+        return submissionPaced();
+    };
+    ++idleWaiters;
+    bool done = paced();
+    while (!done && std::chrono::steady_clock::now() < deadline) done = changed.wait_for(lock, std::chrono::milliseconds(1), paced);
+    --idleWaiters;
+    rethrowFailure();
+    checkStopping();
+    return done;
+}
+
 bool Driver::WaitSettledFor(std::chrono::milliseconds timeout) {
     require(!onWorkerThread(), "worker cannot wait for itself");
     std::unique_lock lock(mutex);
@@ -406,6 +428,24 @@ bool Driver::WaitSettledFor(std::chrono::milliseconds timeout) {
     rethrowFailure();
     checkStopping();
     return done;
+}
+
+bool Driver::WaitSettledAtReleasedRewindFor(std::uint32_t queue, std::chrono::milliseconds timeout) {
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    while (true) {
+        {
+            std::lock_guard lock(mutex);
+            rethrowFailure();
+            checkStopping();
+            captureHold.store(true, std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            if (parkedOnTitle(queue)) return true;
+            captureHold.store(false, std::memory_order_relaxed);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        if (queue == 0 && completionsPending()) reapCompletionLabels();
+        PollSleep();
+    }
 }
 
 bool Driver::SettledHeld() {
@@ -458,7 +498,20 @@ std::pair<std::uint64_t, std::uint64_t> Driver::SerialProgress() {
     return {accepted, completed};
 }
 
+void Driver::raiseIndirectFault() {
+    const auto fault = Graphics::Recorder::IndirectFault();
+    if (fault.empty()) return;
+    ReportFailure(std::make_exception_ptr(std::runtime_error(fault)));
+    static_cast<void>(Graphics::Recorder::TakeIndirectFault());
+}
+
+std::pair<std::uint64_t, std::uint64_t> Driver::WorkProgress() {
+    std::lock_guard lock(mutex);
+    return {completed + completedOutOfOrder.size(), packetsDone.load(std::memory_order_relaxed)};
+}
+
 void Driver::CheckFailure() {
+    raiseIndirectFault();
     if (failed.load(std::memory_order_acquire)) {
         std::lock_guard lock(mutex);
         rethrowFailure();
