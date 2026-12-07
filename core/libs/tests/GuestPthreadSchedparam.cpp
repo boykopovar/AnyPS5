@@ -6,6 +6,9 @@
 #include <cstdint>
 #include <future>
 #include <initializer_list>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 static constexpr int SCE_OK = 0;
 static constexpr int GUEST_EINVAL = 22;
@@ -69,6 +72,13 @@ static void* APS5_VABI Run(void*) {
     for (int priority : {256, 767, 896, 959}) {
         Require(SceSet(GUEST_SCHED_FIFO, priority) == SCE_OK);
         RequireSched(GUEST_SCHED_FIFO, priority);
+#ifdef _WIN32
+        const int expectedHost = priority < 700 ? THREAD_PRIORITY_ABOVE_NORMAL
+                               : priority > 767 ? THREAD_PRIORITY_LOWEST
+                               : priority > 700 ? THREAD_PRIORITY_BELOW_NORMAL
+                                                : THREAD_PRIORITY_NORMAL;
+        Require(GetThreadPriority(GetCurrentThread()) == expectedHost);
+#endif
     }
     for (int priority : {-1, 0, 255, 768, 895, 960, 1023, 4096}) {
         Require(SceSet(GUEST_SCHED_FIFO, priority) == SCE_KERNEL_ERROR_EINVAL);
@@ -85,6 +95,9 @@ static void* APS5_VABI Run(void*) {
     }
     Require(PosixSet(GUEST_SCHED_FIFO, 700) == 0);
     RequireSched(GUEST_SCHED_FIFO, 700);
+#ifdef _WIN32
+    Require(GetThreadPriority(GetCurrentThread()) == THREAD_PRIORITY_NORMAL);
+#endif
     Require(scePthreadSetschedparam(scePthreadSelf(), GUEST_SCHED_FIFO, nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(scePthreadSetschedparam(scePthreadSelf(), GUEST_SCHED_RR, reinterpret_cast<const KernelSchedParam*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     RequireSched(GUEST_SCHED_FIFO, 700);
