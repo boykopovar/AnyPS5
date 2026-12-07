@@ -1369,16 +1369,37 @@ int main(int argc, char** argv) {
                         legacyRecipe.stages.insert(legacyRecipe.stages.begin() + 1 + index, {stage.stage, stage.output, 0, false});
                     }
                     const auto previous = directory / "legacy-pipelines.journal";
-                    std::vector<std::byte> file(JournalHeaderBytes);
-                    std::ifstream source(journal, std::ios::binary);
-                    source.read(reinterpret_cast<char*>(file.data()), file.size());
-                    Require(static_cast<bool>(source), "could not read the journal header for the coverage fixture");
-                    source.close();
+                    std::vector<std::byte> file;
+                    {
+                        std::ifstream source(journal, std::ios::binary);
+                        const std::vector<char> bytes((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
+                        Require(bytes.size() >= JournalHeaderBytes, "could not read the journal for the coverage fixture");
+                        for (const auto byte : bytes) file.push_back(static_cast<std::byte>(byte));
+                    }
+                    for (std::size_t index = 0; index < generated.size(); ++index) {
+                        std::vector<std::byte> module(32u);
+                        const std::array<std::uint64_t, 2> identity{17u + index, 21u + index};
+                        const std::array<std::uint32_t, 2> stageBytes{static_cast<std::uint32_t>(generated[index]), 8u};
+                        std::memcpy(module.data(), identity.data(), sizeof(identity));
+                        std::memcpy(module.data() + sizeof(identity), stageBytes.data(), sizeof(stageBytes));
+                        AppendJournalRecord(file, JournalModuleRecord, module);
+                    }
+                    const auto withoutGraphics = file;
                     AppendJournalRecord(file, JournalGraphicsRecord, EncodeGraphicsPipelineRecipe(legacyRecipe));
-                    std::ofstream out(previous, std::ios::binary);
-                    out.write(reinterpret_cast<const char*>(file.data()), file.size());
-                    out.close();
-                    Require(out.good(), "could not write the legacy barycentric journal");
+                    const auto writeJournal = [&](const std::vector<std::byte>& bytes) {
+                        std::ofstream out(previous, std::ios::binary | std::ios::trunc);
+                        out.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+                        out.close();
+                        Require(out.good(), "could not write the legacy barycentric journal");
+                    };
+                    {
+                        auto missing = withoutGraphics;
+                        missing.resize(missing.size() - JournalRecordBytes(32u));
+                        AppendJournalRecord(missing, JournalGraphicsRecord, EncodeGraphicsPipelineRecipe(legacyRecipe));
+                        writeJournal(missing);
+                        Require(!ReadJournalPipelineRecipes(previous), "a graphics recipe without its stage modules was reported as journaled");
+                    }
+                    writeJournal(file);
                     for (std::size_t index = 1; index <= generated.size(); ++index) legacyRecipe.stages[index].generated = true;
                     legacyRecipe.state.depthBiasClamp = 1.0f;
                     barycentric.recipe = EncodeGraphicsPipelineRecipe(legacyRecipe);
