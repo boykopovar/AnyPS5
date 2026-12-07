@@ -998,6 +998,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
 }
 
 thread_local bool buildingRequest = false;
+thread_local const void* requestClaim = nullptr;
 std::atomic<std::uint64_t> pipelinesConstructed{0};
 std::atomic<std::uint64_t> pipelinesConstructedForRequests{0};
 
@@ -1852,6 +1853,7 @@ struct PipelineStore {
         std::vector<std::byte> key;
         VkDevice device = VK_NULL_HANDLE;
         bool queued = false;
+        bool settled = false;
         std::promise<std::shared_ptr<Pipeline>> promise;
         std::shared_future<std::shared_ptr<Pipeline>> result = promise.get_future().share();
     };
@@ -1942,6 +1944,8 @@ void reportPipelines(PipelineStore& store) {
 void settleBuild(PipelineStore& store, std::uint64_t hash, const std::shared_ptr<PipelineStore::Build>& claim, const std::shared_ptr<Pipeline>& pipeline, std::exception_ptr error) {
     if (claim == nullptr) return;
     if (const auto found = store.building.find(hash); found != store.building.end() && found->second == claim) store.building.erase(found);
+    if (claim->settled) return;
+    claim->settled = true;
     if (error != nullptr) claim->promise.set_exception(error);
     else claim->promise.set_value(pipeline);
 }
@@ -1999,6 +2003,7 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
         std::lock_guard lock(store.mutex);
         reportPipelines(store);
         if (!buildingRequest && !store.retired.empty()) store.retired.erase(context.device);
+        if (buildingRequest && store.retired.contains(context.device)) return nullptr;
         bool collision = false;
         if (auto pipeline = lookup(collision)) {
             ++store.hits;
@@ -2048,7 +2053,10 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
             claim->device = context.device;
             store.building.emplace(hash, claim);
         } else if (std::ranges::equal(found->second->key, key)) {
-            if (found->second->queued) {
+            if (buildingRequest && found->second.get() == requestClaim) {
+                claim = found->second;
+                ++store.handover.prebuilt;
+            } else if (found->second->queued) {
                 claim = found->second;
                 claim->queued = false;
                 ++(buildingRequest ? store.handover.prebuilt : store.handover.takenOver);
@@ -2373,25 +2381,44 @@ void buildRequested(const RequestedPipeline& job) {
     {
         std::lock_guard lock(store.mutex);
         const auto found = store.building.find(job.build->hash);
-        if (found == store.building.end() || found->second != job.claim || !job.claim->queued) {
+        if (found == store.building.end() || found->second != job.claim || !job.claim->queued || store.retired.contains(job.claim->device)) {
+            if (found != store.building.end() && found->second == job.claim && job.claim->queued) store.building.erase(found);
             ++store.handover.dropped;
             return;
         }
+        job.claim->queued = false;
     }
     struct Scope {
-        Scope() { buildingRequest = true; }
-        ~Scope() { buildingRequest = false; }
-    } scope;
-    try {
-        const auto& build = *job.build;
-        const PipelineSetLayouts layouts{build.mainLayout, build.fragmentLayout, build.split, build.mainKey, build.fragmentKey};
-        static_cast<void>(CachedPipeline(build.context, build.state, build.vertexInput, layouts, build.shaders, build.attachmentLayout));
-    } catch (const std::exception& error) {
-        std::lock_guard lock(store.mutex);
-        ++store.handover.failed;
-        if (std::getenv("APS5_PROFILE_DRAW") != nullptr) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] hand-over build 0x%016llx failed: %s\n", static_cast<unsigned long long>(job.build->hash), error.what());
+        explicit Scope(const void* claim) {
+            buildingRequest = true;
+            requestClaim = claim;
+        }
+        ~Scope() {
+            buildingRequest = false;
+            requestClaim = nullptr;
+        }
+    };
+    std::shared_ptr<Pipeline> pipeline;
+    std::exception_ptr failure;
+    {
+        const Scope scope(job.claim.get());
+        try {
+            const auto& build = *job.build;
+            const PipelineSetLayouts layouts{build.mainLayout, build.fragmentLayout, build.split, build.mainKey, build.fragmentKey};
+            pipeline = CachedPipeline(build.context, build.state, build.vertexInput, layouts, build.shaders, build.attachmentLayout);
+        } catch (const std::exception& error) {
+            failure = std::current_exception();
+            std::lock_guard lock(store.mutex);
+            ++store.handover.failed;
+            if (std::getenv("APS5_PROFILE_DRAW") != nullptr) AgcDriver::ProfilePrint_nid_no_patch("[pipecache] hand-over build 0x%016llx failed: %s\n", static_cast<unsigned long long>(job.build->hash), error.what());
+        }
     }
-    dropRequest(store, job.build->hash, job.claim);
+    std::lock_guard lock(store.mutex);
+    if (pipeline == nullptr && failure == nullptr) {
+        ++store.handover.dropped;
+        failure = std::make_exception_ptr(std::runtime_error("AGC graphics: the device of a handed-over pipeline build was retired before the build"));
+    }
+    settleBuild(store, job.build->hash, job.claim, pipeline, failure);
 }
 
 }
