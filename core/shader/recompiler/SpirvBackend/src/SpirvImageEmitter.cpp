@@ -3189,10 +3189,12 @@ BindlessArguments EmitBindlessArguments(SpirvValueEmitContext& ctx, const IrValu
         addressed = 1u;
     } else if (samplerClass == BindlessImageAbi::DirectSamplerClass) {
         const auto words = BindlessDirectSampler(ctx, inst);
-        const auto raw0 = ctx.Def(words[0]);
-        const auto reduction = Binary(state, spv::OpBitwiseAnd, u32, raw0, ConstantU32(state, 3u << 29u));
-        const auto word0 = Select(state, u32, Binary(state, spv::OpIEqual, boolean, reduction, ConstantU32(state, 3u << 29u)), Binary(state, spv::OpBitwiseAnd, u32, raw0, ConstantU32(state, ~(3u << 29u))), raw0);
-        samplerWords = BindlessVector(state, word0, ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
+        const auto word0 = ctx.Def(words[0]);
+        constexpr std::uint32_t reductionMask = 3u << 29u;
+        const auto reduction = EmitAndConstant(state, word0, reductionMask);
+        const auto blending = Binary(state, spv::OpIEqual, boolean, reduction, ConstantU32(state, reductionMask));
+        const auto normalized = Select(state, u32, blending, EmitAndConstant(state, word0, ~reductionMask), word0);
+        samplerWords = BindlessVector(state, normalized, ctx.Def(words[1]), ctx.Def(words[2]), ctx.Def(words[3]));
     }
     const auto id = ResourceMaterializer::BindlessInterfaceId(info.images.at(memory.resource), info.runtimeImageModes.at(memory.resource));
     auto counts = Binary(state, spv::OpBitwiseOr, u32, image.count, Binary(state, spv::OpShiftLeftLogical, u32, samplerCount, ConstantU32(state, 4u)));

@@ -1116,7 +1116,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     const auto remaining = reader.Remaining();
     const bool legacyDescriptorLimits = version == LegacyDescriptorLimitsRequestVersion &&
         (remaining == DescriptorLimitsRequestBytes || remaining == DescriptorLimitsRequestBytes + 1u);
-    if ((version == LegacyDescriptorLimitsRequestVersion && !legacyDescriptorLimits) || version == ReplayOptionsRequestVersion || version >= DescriptorLimitsRequestVersion) {
+    if ((version >= LegacyDescriptorLimitsRequestVersion && version <= ReplayOptionsRequestVersion && !legacyDescriptorLimits) || version >= DescriptorLimitsRequestVersion) {
         result.request.context.convertedSamples = reader.ReadBool();
         result.request.context.layerRowSamples = reader.ReadBool();
         result.request.target.robustBufferAccess2 = reader.ReadBool();

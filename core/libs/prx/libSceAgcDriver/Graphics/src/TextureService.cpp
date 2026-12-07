@@ -460,17 +460,20 @@ void TextureService::ensureSlot(DescriptorHeap::Array array, Recorder& recorder,
     if (heap.HasFreeSlot(array)) return;
     heap.Collect(recorder.CompletedThrough());
     if (heap.HasFreeSlot(array)) return;
-    const bool evicted = evictIdle(recorder, 1u, recorder.OpenSerial(), 0u, array);
-    if (evicted || heap.PendingReleases() != 0u) {
-        lock.unlock();
-        try {
-            recorder.Sync();
-        } catch (...) {
+    for (const bool reachable : {false, true}) {
+        const bool evicted = evictIdle(recorder, 1u, recorder.OpenSerial(), 0u, array, reachable);
+        if (evicted || heap.PendingReleases() != 0u) {
+            lock.unlock();
+            try {
+                recorder.Sync();
+            } catch (...) {
+                lock.lock();
+                throw;
+            }
             lock.lock();
-            throw;
+            heap.Collect(recorder.CompletedThrough());
         }
-        lock.lock();
-        heap.Collect(recorder.CompletedThrough());
+        if (heap.HasFreeSlot(array)) return;
     }
     const auto* kind = array == DescriptorHeap::Array::SampledImages ? "sampled-image" : "sampler";
     if (!heap.HasFreeSlot(array)) throw std::runtime_error(std::string("bindless images: ") + kind + " heap exhausted with no reclaimable slot, and no per-draw fallback is available");
@@ -571,6 +574,9 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
         ++totals.servingEvictions;
         if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     }
+    while (evictIdle(recorder, 1u, recorder.OpenSerial(), 0u, std::nullopt, true)) {
+        if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
+    }
     const auto counts = table.Totals();
     throw std::runtime_error("AGC graphics: the bindless key table is full (" + std::to_string(counts.entries) + " entries in " + std::to_string(counts.buckets) + " buckets) and " + (serving.empty() ? std::string("every entry is used by the batch being recorded") : std::string("no entry outside the tables being served and the keys found through misses can be retired")));
 }
@@ -588,16 +594,23 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         throw;
     }
     holdBackings(resolution);
+    const bool perUse = resolution.perUse;
+    bool stored = false;
+    bool listed = false;
     try {
+        stored = entries.emplace(key, Entry{value, {}, recorder.OpenSerial()}).second;
+        Require(stored, "the texture service placed a key it already holds");
+        if (perUse) listed = perUseKeys.insert(key).second;
         insertValue(key, value, recorder);
     } catch (...) {
+        if (listed) perUseKeys.erase(key);
+        if (stored) entries.erase(key);
         releaseResolution(resolution, recorder);
         throw;
     }
-    const bool perUse = resolution.perUse;
-    entries[key] = Entry{value, std::move(resolution), recorder.OpenSerial()};
+    entries.find(key)->second.resolution = std::move(resolution);
     ++surfaceEpoch;
-    if (perUse && perUseKeys.insert(key).second) ++perUseEpoch;
+    if (listed) ++perUseEpoch;
 }
 
 BindlessResolution TextureService::take(const DeviceImageKeys::Key& key) {
@@ -686,9 +699,13 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         throw;
     }
     holdBackings(fresh);
+    const bool perUse = fresh.perUse;
+    bool listed = false;
     try {
+        if (perUse) listed = perUseKeys.insert(key).second;
         insertValue(key, value, recorder);
     } catch (...) {
+        if (listed) perUseKeys.erase(key);
         if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
         releaseResolution(fresh, recorder);
         throw;
@@ -697,14 +714,9 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     Require(found != entries.end(), "the texture service lost the entry being replaced");
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
-    const bool perUse = fresh.perUse;
     found->second = Entry{value, std::move(fresh), lastUsed, found->second.gpuDerived};
     ++surfaceEpoch;
-    if (perUse) {
-        if (perUseKeys.insert(key).second) ++perUseEpoch;
-    } else if (perUseKeys.erase(key) != 0u) {
-        ++perUseEpoch;
-    }
+    if (listed || (!perUse && perUseKeys.erase(key) != 0u)) ++perUseEpoch;
     releaseResolution(old, recorder);
 }
 
@@ -1022,23 +1034,21 @@ std::uint64_t TextureService::currentBudget() {
     return budgetBytes;
 }
 
-bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::optional<DescriptorHeap::Array> needSlot) {
+bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::optional<DescriptorHeap::Array> needSlot, bool reachable) {
     std::set<DeviceImageKeys::Key> protectedKeys;
     std::set<BindlessUse> protectedUses;
     for (const auto& [id, tracked] : tables) {
         if (tracked.lastUsed < idleBefore && std::ranges::find(serving, id) == serving.end()) continue;
-        if (options.lazy) {
-            protectedUses.insert(tracked.registration.uses.begin(), tracked.registration.uses.end());
-        } else {
-            for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
-                for (const auto& key : recordKeys(tracked, record)) protectedKeys.insert(key);
-            }
+        protectedUses.insert(tracked.registration.uses.begin(), tracked.registration.uses.end());
+        if (options.lazy) continue;
+        for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
+            for (const auto& key : recordKeys(tracked, record)) protectedKeys.insert(key);
         }
     }
     std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> idle;
     for (const auto& [key, entry] : entries) {
         if (entry.lastUsed >= idleBefore || protectedKeys.contains(key) || retiring.contains(key)) continue;
-        if (std::ranges::any_of(protectedUses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) continue;
+        if (!reachable && (options.lazy || entry.gpuDerived) && std::ranges::any_of(protectedUses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); })) continue;
         idle.emplace_back(entry.lastUsed, key);
     }
     std::sort(idle.begin(), idle.end());

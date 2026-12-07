@@ -136,7 +136,7 @@ public:
                 VkPhysicalDeviceVulkan12Features features12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &robustness};
                 VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &features12};
                 physicalFeatures2(physical, &features);
-                const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
+                const AgcDriver::Graphics::BindlessFeatureSupport support{features12.bufferDeviceAddress == VK_TRUE, robustness.nullDescriptor == VK_TRUE, features12.runtimeDescriptorArray == VK_TRUE, features12.descriptorBindingPartiallyBound == VK_TRUE, features12.shaderSampledImageArrayNonUniformIndexing == VK_TRUE, features12.shaderStorageImageArrayNonUniformIndexing == VK_TRUE, features12.descriptorBindingSampledImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingStorageImageUpdateAfterBind == VK_TRUE, features12.descriptorBindingUpdateUnusedWhilePending == VK_TRUE, features.features.shaderSampledImageArrayDynamicIndexing == VK_TRUE, candidate.limits.maxBoundDescriptorSets};
                 if (AgcDriver::Graphics::BindlessUnsupported(support).has_value() || features.features.shaderInt64 != VK_TRUE) continue;
                 VkPhysicalDeviceSubgroupProperties subgroup{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
                 VkPhysicalDeviceProperties2 props2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &subgroup};
@@ -616,9 +616,9 @@ struct Fixture {
     static constexpr std::uint32_t Records = 4096u;
     static constexpr std::uint32_t Groups = Records / 64u;
 
-    Fixture(const Device& device, std::uint32_t buckets = DeviceImageKeys::InitialBuckets, std::uint32_t maxBuckets = DeviceImageKeys::MaxBuckets, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity) : context(device.GetContext()) {
+    Fixture(const Device& device, std::uint32_t buckets = DeviceImageKeys::InitialBuckets, std::uint32_t maxBuckets = DeviceImageKeys::MaxBuckets, std::uint32_t ringCapacity = BindlessTable::DefaultRingCapacity, std::uint32_t imageSlots = 16384u) : context(device.GetContext()) {
         const auto capacities = DescriptorHeap::DeviceCapacities(context);
-        table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, 16384u), std::min(capacities.storageImages, 64u)}, buckets, maxBuckets, ringCapacity);
+        table = std::make_unique<BindlessTable>(context, DescriptorHeap::Capacities{std::min(capacities.samplers, 64u), std::min(capacities.sampledImages, imageSlots), std::min(capacities.storageImages, 64u)}, buckets, maxBuckets, ringCapacity);
         images = std::make_unique<Images>(context, DistinctImages);
         pipeline = std::make_unique<LookupPipeline>(context, table->Heap(), images->View(0));
         descriptors = std::make_shared<Buffer>(context, static_cast<std::size_t>(Records) * 32u, AddressUsage);
@@ -1031,6 +1031,15 @@ void fullTests(const Device& device) {
         refused = std::string(error.what()).find("bindless key table is full") != std::string::npos;
     }
     Require(refused, "a table larger than the key table was not refused when every entry is in use");
+    const auto afterRefusal = service.Totals();
+    std::uint32_t disagreeing = 0;
+    std::set<std::uint32_t> residentImages;
+    for (std::uint32_t record = 0; record < 270u; ++record) {
+        const bool resident = service.Find(fixture.Key(record)).has_value();
+        disagreeing += resident != fixture.table->Find(fixture.Key(record)).has_value() ? 1u : 0u;
+        if (resident) residentImages.insert(fixture.records[record].image);
+    }
+    Require(disagreeing == 0u && afterRefusal.imageSlots == residentImages.size() && afterRefusal.pinnedBytes == residentImages.size() * TextureService::PageBytes, "a refused insert kept references the service no longer holds: " + std::to_string(disagreeing) + " keys disagree with the key table, " + std::to_string(afterRefusal.imageSlots) + " image slots and " + std::to_string(afterRefusal.pinnedBytes / TextureService::PageBytes) + " pinned surfaces for " + std::to_string(residentImages.size()) + " resident images");
     recorder.Sync();
     std::cout << "full key table: " << afterSecond.evicted << " idle entries evicted for the served table, the evicted table completed again on its next use, an oversized table refused\n";
 }
@@ -1700,6 +1709,39 @@ void stateConsistencyTests(const Device& device) {
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
+    for (const bool lazy : {false, true}) {
+        Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, 64u);
+        fixture.mask = 15u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = lazy;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> whole{service.Register(fixture.Registration(0u, 16u))};
+        const std::array<std::uint64_t, 1> upper{service.Register(fixture.Registration(8u, 8u))};
+        service.Serve(whole, recorder);
+        service.Serve(upper, recorder);
+        fixture.Dispatch(recorder, 0xe10u);
+        Present(service, recorder);
+        const auto key = fixture.Key(5u);
+        const auto original = service.Find(key);
+        Require(original.has_value() && original->slot != 0u, "the overlapping views did not make record 5 resident");
+        fixture.memory->Touch(fixture.resolver->Surface(fixture.records[5].image), TextureService::PageBytes);
+        fixture.resolver->reused.insert(fixture.records[5].image);
+        const auto before = service.Totals();
+        service.Serve(upper, recorder);
+        if (!lazy) Require(service.Totals().servedStale == before.servedStale && service.Find(key) == original, "serving the 8-15 view refreshed record 5, which only the 0-15 view holds");
+        service.Serve(whole, recorder);
+        const auto after = service.Totals();
+        Require(after.servedStale - before.servedStale == 1u && service.Find(key) != original, "a rewritten resident image was not refreshed exactly once before the 0-15 view sampled it");
+        fixture.Dispatch(recorder, 0xe11u);
+        recorder.Submit();
+        recorder.Sync();
+        Require(fixture.Check(lazy ? "lazy overlapping views" : "overlapping views", [](std::uint32_t) { return true; }) == 0u, "record 5 served stale texels after its image was rewritten");
+        recorder.FlushDeferredReleases();
+    }
     {
         Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, 64u);
         fixture.mask = 15u;
@@ -1805,7 +1847,73 @@ void stateConsistencyTests(const Device& device) {
         recorder.Sync();
         recorder.FlushDeferredReleases();
     }
-    std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, and idle table reclamation passed\n";
+    {
+        Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, 64u, 2u);
+        fixture.mask = 0u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = true;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        service.Serve(served, recorder);
+        fixture.Dispatch(recorder, 0xf00u);
+        Present(service, recorder);
+        const auto replaced = fixture.Key(0u);
+        Require(service.Find(replaced).has_value(), "a lazy miss did not make record 0 resident");
+        fixture.records[0].image = (fixture.records[0].image + 1u) % DistinctImages;
+        fixture.write(0u, true);
+        service.Serve(served, recorder);
+        fixture.Dispatch(recorder, 0xf01u);
+        Advance(recorder);
+        recorder.Sync();
+        service.Serve(served, recorder);
+        const auto current = service.Find(fixture.Key(0u));
+        Require(current.has_value() && current->slot != 0u && !service.Find(replaced).has_value(), "a full heap kept the replaced texture of the served lazy table instead of the new one");
+        fixture.Dispatch(recorder, 0xf02u);
+        recorder.Submit();
+        recorder.Sync();
+        Require(fixture.Check("lazy record rewritten under a full heap", [](std::uint32_t) { return true; }) == 0u, "the served lazy table did not sample its new texture");
+        recorder.FlushDeferredReleases();
+    }
+    {
+        Fixture fixture(device, DeviceImageKeys::InitialBuckets, DeviceImageKeys::MaxBuckets, 64u, 4u);
+        fixture.mask = 0u;
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> drawn{service.Register(fixture.Registration(0u, 1u))};
+        const std::array<std::uint64_t, 1> idle{service.Register(fixture.Registration(1u, 1u))};
+        const auto rewrite = [&](std::uint32_t image, std::uint32_t pc) {
+            fixture.records[0].image = image;
+            fixture.write(0u, false);
+            fixture.Dispatch(recorder, pc);
+            Advance(recorder);
+            recorder.Sync();
+            service.Serve(drawn, recorder);
+            return fixture.Key(0u);
+        };
+        service.Serve(drawn, recorder);
+        const auto primed = fixture.Key(0u);
+        Advance(recorder);
+        const auto derived = rewrite(2u, 0xf10u);
+        Require(service.Find(primed).has_value() && service.Find(derived).has_value(), "a GPU miss did not make the record the snapshot missed resident");
+        Advance(recorder);
+        service.Serve(idle, recorder);
+        const auto other = fixture.Key(1u);
+        Require(service.Find(other).has_value() && service.Totals().imageSlots == 3u, "the idle table did not fill the last image slot");
+        Advance(recorder);
+        const auto latest = rewrite(3u, 0xf11u);
+        Require(service.Find(latest).has_value() && service.Find(derived).has_value() && !service.Find(other).has_value(), "a full heap retired a GPU-derived key of the served table while an idle table's entry could go");
+        recorder.Sync();
+        recorder.FlushDeferredReleases();
+    }
+    std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, idle table reclamation, and eviction of keys reached through misses passed\n";
 }
 
 }
