@@ -913,6 +913,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.largePixelFunctionLdsBuffer = request.target.largePixelFunctionLdsBuffer;
     targetOptions.pixelFunctionStorageDwords = request.target.pixelFunctionStorageDwords;
     targetOptions.meshBarycentricPixel = request.shader.stage == ShaderStage::Fragment && request.graphics && request.graphics->mesh;
+    if (request.target.meshAsCompute && request.shader.stage == ShaderStage::Mesh && request.graphics && request.graphics->meshBarycentrics) throw std::runtime_error("barycentric emulation in a mesh program run as compute is not implemented");
     if (request.shader.stage == ShaderStage::Mesh && request.graphics && request.graphics->meshBarycentrics) {
         const auto& paired = *request.graphics->meshBarycentrics;
         const auto emulated = DescribeEmulatedInterface(paired.parameters, paired.emulation, true);
@@ -956,6 +957,8 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     targetOptions.spannedShuffleThroughMemory = request.target.spannedShuffleThroughMemory;
     targetOptions.spannedUnreachableStays = request.target.spannedUnreachableStays || request.target.spannedUnreachableVerify;
     targetOptions.spannedUnreachableVerify = request.target.spannedUnreachableVerify;
+    targetOptions.meshAsCompute = request.target.meshAsCompute;
+    if (targetOptions.meshAsCompute && request.shader.stage == ShaderStage::Mesh && request.graphics && request.graphics->mesh && request.graphics->mesh->outputPrimitiveSize == 1u) throw std::runtime_error("mesh-path points in a mesh program run as compute are not implemented");
     targetOptions.bindlessImages = BindlessLowering(request);
 
     constexpr SpirvEmitter spirvEmitter;
@@ -1015,9 +1018,16 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.instanceOffsetShared = program.Info().instanceOffsetShared;
     result.vertexOffsetConflict = program.Info().vertexOffsetConflict;
     result.instanceOffsetConflict = program.Info().instanceOffsetConflict;
+    std::uint32_t clipDistances = 0;
+    std::uint32_t cullDistances = 0;
+    bool layer = false;
     for (const auto& output : program.Info().outputs) {
         if (output.kind == StageOutputKind::Parameter) result.parameterExports.push_back(output.location);
+        if (output.kind == StageOutputKind::ClipDistance) clipDistances = std::max(clipDistances, output.index + 1u);
+        if (output.kind == StageOutputKind::CullDistance) cullDistances = std::max(cullDistances, output.index + 1u);
+        layer = layer || output.kind == StageOutputKind::Layer;
     }
+    if (targetOptions.meshAsCompute && request.shader.stage == ShaderStage::Mesh) result.meshRecordLayout = MeshRecordLayout(clipDistances, cullDistances, layer, inputInfo.vertex->mesh.provokingVertex, inputInfo.vertex->mesh.outputPrimitiveSize);
     if (request.shader.stage == ShaderStage::Fragment) {
         result.fragmentParameters = DescribeFragmentParameters(program, inputInfo);
         const auto& inputs = program.Info().inputs;
@@ -1679,6 +1689,7 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .bdaWrites = artifact.bdaWrites,
         .layerReplaySafe = artifact.layerReplaySafe,
         .stencilReferenceDword = artifact.stencilReferenceDword,
+        .meshRecordLayout = artifact.meshRecordLayout,
         .bindlessHeap = artifact.bindlessHeap,
         .variantId = artifact.variantId
     };
