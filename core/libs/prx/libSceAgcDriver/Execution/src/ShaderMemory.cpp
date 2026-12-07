@@ -1356,7 +1356,13 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> ShaderMemory::capture(c
     runtime.normalizeImageView = &normalizeImageView;
     runtime.imageViewGeneration = &imageViewGeneration;
     runtime.snapshotCurrent = &snapshotCurrent;
-    auto capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
+    std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
+    try {
+        capture = invocation != nullptr ? invocation->Capture(runtime) : handle != nullptr ? ShaderRecompiler::CaptureResources(request, runtime, *handle) : ShaderRecompiler::CaptureResources(request, runtime);
+    } catch (...) {
+        if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
+        throw;
+    }
     if (std::exchange(queuedWritesRecorded, false)) GuestMemory::SubmitQueuedWrites();
     if (profile) {
         totals.captureNanoseconds += NanosecondsSince(started);
