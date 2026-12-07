@@ -233,6 +233,13 @@ struct FlipModeMismatch final : std::runtime_error {
     FlipModeMismatch() : std::runtime_error("flip mode does not match the port's flip master") {}
 };
 
+// Wakes flip-room waiters under the queue lock. A submitter that found the queue full under that lock
+// is then either before its next check, and sees the released slot, or already waiting.
+void notifyFlipRoom(FlipQueue& queue) {
+    std::lock_guard lock(queue.mutex);
+    queue.changed.NotifyAll();
+}
+
 class RenderingWait final : public AgcDriver::IRenderingWait {
     std::shared_ptr<VideoOutConfig> _config;
     std::uint32_t _index;
@@ -623,7 +630,7 @@ bool VideoOutDriver::close(int handle) {
         std::lock_guard masterLock(master->mutex);
         --master->flipSlaves;
     }
-    flipQueue->changed.NotifyAll();
+    notifyFlipRoom(*flipQueue);
     return true;
 }
 
@@ -965,7 +972,7 @@ void VideoOutDriver::parkSlaveFlip(std::shared_ptr<FlipRequest> req) {
         shown = captor->shown;
     }
     completeSlaveFlip(*req, shown);
-    flipQueue->changed.NotifyAll();
+    notifyFlipRoom(*flipQueue);
 }
 
 void VideoOutDriver::settleCapturedFlips(FlipRequest& captor) {
@@ -985,7 +992,7 @@ void VideoOutDriver::settleCapturedFlips(FlipRequest& captor) {
         }
     }
     for (const auto& req : captured) completeSlaveFlip(*req, shown);
-    if (!captured.empty()) flipQueue->changed.NotifyAll();
+    if (!captured.empty()) notifyFlipRoom(*flipQueue);
 }
 
 int VideoOutDriver::SetFlipMaster(int handle, int masterHandle) {
