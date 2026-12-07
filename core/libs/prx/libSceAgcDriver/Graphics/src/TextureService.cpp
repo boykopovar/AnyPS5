@@ -570,7 +570,7 @@ void TextureService::insertValue(const DeviceImageKeys::Key& key, const DeviceIm
     while (evictIdle(recorder, wanted, recorder.OpenSerial(), 0u)) {
         if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     }
-    while (!serving.empty() && evictUnserved(recorder, wanted)) {
+    while (!serving.empty() && evictUnserved(recorder, wanted, key)) {
         ++totals.servingEvictions;
         if (table.Insert(key, value) != DeviceImageKeys::Insertion::Full) return;
     }
@@ -1094,7 +1094,7 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
     return true;
 }
 
-bool TextureService::evictUnserved(Recorder& recorder, std::size_t wanted) {
+bool TextureService::evictUnserved(Recorder& recorder, std::size_t wanted, const DeviceImageKeys::Key& inserting) {
     std::set<DeviceImageKeys::Key> kept;
     std::set<DeviceImageKeys::Key> named;
     for (const auto& [id, tracked] : tables) {
@@ -1106,7 +1106,7 @@ bool TextureService::evictUnserved(Recorder& recorder, std::size_t wanted) {
     std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> order;
     for (const auto& key : named) {
         const auto found = entries.find(key);
-        if (found == entries.end() || kept.contains(key) || retiring.contains(key)) continue;
+        if (key == inserting || found == entries.end() || kept.contains(key) || retiring.contains(key)) continue;
         order.emplace_back(found->second.lastUsed, key);
     }
     if (order.empty()) return false;
