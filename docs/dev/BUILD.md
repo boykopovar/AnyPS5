@@ -670,6 +670,8 @@ fingerprint comparisons are null when the case was observed on only one side.
 - `tools/compare_configure_checks.py <baseline> <candidate>` compares the recognized configure checks in two CMake caches without writing anything. It prints a JSON object with `added`, `removed` and `changed` lists. Exit status 0 means the recognized checks match, 1 means they differ, and 2 means the command could not read or compare the inputs.
   Each record includes the check value and its CMake help text. A help-text-only difference also appears in `changed`,
   with both the `before` and `after` records.
+  The comparison includes recognized architecture-dependent type-size and TRY_COMPILE records even when seed
+  generation omits those records from the same cache.
 - `tools/sanitizer_report.py <junit> --json` writes structured sanitizer triage to stdout. If you also pass
   `--summary FILE`, it appends Markdown to that file. Exit status 0 means there were no unexpected failures,
   1 means at least one unexpected failure, and 2 means the input or output could not be processed.
