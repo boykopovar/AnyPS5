@@ -52,6 +52,8 @@
 
 namespace {
 
+constexpr int NullPointer = static_cast<int>(0x817B1225);
+
 void Require(bool condition, const char* message) {
     if (!condition) { std::fprintf(stderr, "HTTP2: %s\n", message); std::abort(); }
 }
@@ -747,6 +749,177 @@ void Http1CookieRedirect(int ssl) {
     Require(sceHttp2DeleteCookieBox(box) == 0, "HTTP1 redirect delete cookie box");
 }
 
+struct CookieCallbackRecorder {
+    int recvCalls = 0;
+    int sendCalls = 0;
+    int lastRecvRequest = 0;
+    int lastSendRequest = 0;
+    std::string lastRecvUrl;
+    std::string lastSendUrl;
+    std::string lastSendCookie;
+    std::vector<std::string> recvCookies;
+    int sendResult = 0;
+    int recvResult = 0;
+    std::string rejectPrefix;
+    int deleteCookieBoxId = 0;
+    bool deleteRequestOnRecv = false;
+};
+
+int APS5_VABI RecordCookieRecv(int requestId, const char* url, const char* cookieHeader, std::size_t headerLen, void* userArg) {
+    auto& state = *static_cast<CookieCallbackRecorder*>(userArg);
+    ++state.recvCalls;
+    state.lastRecvRequest = requestId;
+    state.lastRecvUrl = url ? url : "";
+    Require(cookieHeader != nullptr && std::strlen(cookieHeader) == headerLen, "cookie recv callback header length");
+    state.recvCookies.emplace_back(cookieHeader, headerLen);
+    if (state.deleteRequestOnRecv) Require(sceHttp2DeleteRequest(requestId) == 0, "delete request inside cookie recv callback");
+    if (!state.rejectPrefix.empty() && std::string_view(cookieHeader, headerLen).starts_with(state.rejectPrefix)) return -1;
+    return state.recvResult;
+}
+
+int APS5_VABI RecordCookieSend(int requestId, const char* url, const char* cookieHeader, void* userArg) {
+    auto& state = *static_cast<CookieCallbackRecorder*>(userArg);
+    ++state.sendCalls;
+    state.lastSendRequest = requestId;
+    state.lastSendUrl = url ? url : "";
+    state.lastSendCookie = cookieHeader ? cookieHeader : "";
+    if (state.deleteCookieBoxId > 0) Require(sceHttp2DeleteCookieBox(state.deleteCookieBoxId) == 0, "delete cookie box inside cookie send callback");
+    return state.sendResult;
+}
+
+void CookieCallbacks(int ssl) {
+    {
+        Server server(Mode::Cookie);
+        Client client(ssl);
+        const std::string url = server.Url("127.0.0.1");
+        const std::string expectedUrl = url.substr(0, url.find('#'));
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Require(box > 0 && sceHttp2AddCookie(box, url.c_str(), "stored=old", 10) == 0, "seed cookie for callbacks");
+        Require(sceHttp2SetCookieBox(client.tmpl, box) == 0, "bind cookie box for callbacks");
+        CookieCallbackRecorder recorder{};
+        Require(sceHttp2SetCookieRecvCallback(client.tmpl, RecordCookieRecv, &recorder) == 0, "set template cookie recv callback");
+        Require(sceHttp2SetCookieSendCallback(client.tmpl, RecordCookieSend, &recorder) == 0, "set template cookie send callback");
+        client.Create(url);
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP2 send with cookie callbacks");
+        std::array<char, 64> buffer{};
+        while (sceHttp2ReadData(client.request, buffer.data(), buffer.size()) > 0) {}
+        server.Join();
+        Require(recorder.sendCalls == 1 && recorder.lastSendRequest == client.request && recorder.lastSendUrl == expectedUrl && recorder.lastSendCookie == "stored=old",
+            "HTTP2 cookie send callback invoked with expected arguments");
+        Require(recorder.recvCalls == 1 && recorder.lastRecvRequest == client.request && recorder.lastRecvUrl == expectedUrl && recorder.recvCookies.size() == 1 && recorder.recvCookies[0] == "session=fresh; Path=/",
+            "HTTP2 cookie recv callback invoked with expected arguments");
+        const auto& headers = server.Headers();
+        Require(headers.count("cookie") == 1 && headers.find("cookie")->second == "stored=old", "HTTP2 accepted cookie sent");
+        std::array<char, 64> cookie{};
+        std::size_t required = 0;
+        Require(sceHttp2GetCookie(box, url.c_str(), cookie.data(), &required, cookie.size()) == 0, "HTTP2 accepted cookie stored");
+        Require(std::string_view(cookie.data()) == "session=fresh; stored=old", "HTTP2 stored cookie matches");
+        Require(sceHttp2DeleteCookieBox(box) == 0, "delete HTTP2 callback cookie box");
+    }
+    {
+        Server server(Mode::Cookie);
+        Client client(ssl);
+        const std::string url = server.Url("127.0.0.1");
+        const std::string expectedUrl = url.substr(0, url.find('#'));
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Require(box > 0 && sceHttp2AddCookie(box, url.c_str(), "stored=old", 10) == 0, "seed cookie for rejection");
+        Require(sceHttp2SetCookieBox(client.tmpl, box) == 0, "bind cookie box for rejection");
+        CookieCallbackRecorder templateRecorder{};
+        Require(sceHttp2SetCookieRecvCallback(client.tmpl, RecordCookieRecv, &templateRecorder) == 0, "template recv callback");
+        Require(sceHttp2SetCookieSendCallback(client.tmpl, RecordCookieSend, &templateRecorder) == 0, "template send callback");
+        client.Create(url);
+        CookieCallbackRecorder requestRecorder{};
+        requestRecorder.sendResult = -1;
+        requestRecorder.recvResult = -1;
+        Require(sceHttp2SetCookieRecvCallback(client.request, RecordCookieRecv, &requestRecorder) == 0, "override request recv callback");
+        Require(sceHttp2SetCookieSendCallback(client.request, RecordCookieSend, &requestRecorder) == 0, "override request send callback");
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP2 send with rejecting cookie callbacks");
+        std::array<char, 64> buffer{};
+        while (sceHttp2ReadData(client.request, buffer.data(), buffer.size()) > 0) {}
+        server.Join();
+        Require(templateRecorder.sendCalls == 0 && templateRecorder.recvCalls == 0, "request callbacks override template callbacks");
+        Require(requestRecorder.sendCalls == 1 && requestRecorder.lastSendUrl == expectedUrl && requestRecorder.recvCalls == 1 && requestRecorder.lastRecvUrl == expectedUrl &&
+            requestRecorder.recvCookies.size() == 1 && requestRecorder.recvCookies[0] == "session=fresh; Path=/", "rejecting callbacks invoked");
+        Require(server.Headers().count("cookie") == 0, "HTTP2 send callback rejection suppresses box cookie");
+        std::array<char, 64> cookie{};
+        std::size_t required = 0;
+        Require(sceHttp2GetCookie(box, url.c_str(), cookie.data(), &required, cookie.size()) == 0, "existing cookie remains");
+        Require(std::string_view(cookie.data()) == "stored=old", "HTTP2 recv callback rejection drops response cookie");
+        Require(sceHttp2DeleteCookieBox(box) == 0, "delete rejecting cookie box");
+    }
+    {
+        Server server(Mode::Http11, "/another", 302, {"accept=yes; Path=/", "reject=no; Path=/"});
+        Client client(ssl, 1, 0, 2);
+        const std::string url = server.Url();
+        const std::string expectedUrl = url.substr(0, url.find('#'));
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Require(box > 0 && sceHttp2AddCookie(box, url.c_str(), "stored=old; Path=/", 18) == 0, "HTTP1 seed cookie for callbacks");
+        Require(sceHttp2SetCookieBox(client.tmpl, box) == 0, "HTTP1 bind cookie box for callbacks");
+        client.Create(url);
+        CookieCallbackRecorder recorder{};
+        recorder.sendResult = -1;
+        recorder.rejectPrefix = "reject=";
+        Require(sceHttp2SetCookieRecvCallback(client.request, RecordCookieRecv, &recorder) == 0, "HTTP1 set recv callback");
+        Require(sceHttp2SetCookieSendCallback(client.request, RecordCookieSend, &recorder) == 0, "HTTP1 set send callback");
+        Require(sceHttp2AddRequestHeader(client.request, "Cookie", "manual=one", 0) == 0, "HTTP1 manual cookie header");
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP1 send with cookie callbacks");
+        std::array<char, 128> buffer{};
+        while (sceHttp2ReadData(client.request, buffer.data(), buffer.size()) > 0) {}
+        server.Join();
+        Require(recorder.sendCalls == 1 && recorder.lastSendUrl == expectedUrl && recorder.lastSendCookie == "stored=old", "HTTP1 send callback sees box cookie");
+        const auto& headers = server.Headers();
+        Require(headers.count("cookie") == 1 && headers.find("cookie")->second == "manual=one", "HTTP1 send callback suppresses box cookie while keeping manual cookie");
+        Require(recorder.recvCalls == 2 && recorder.lastRecvUrl == expectedUrl, "HTTP1 recv callback invoked for each Set-Cookie");
+        std::size_t required = 0;
+        Require(sceHttp2GetCookie(box, url.c_str(), buffer.data(), &required, buffer.size()) == 0, "HTTP1 get stored cookies");
+        const std::string_view stored(buffer.data());
+        Require(stored.find("accept=yes") != std::string_view::npos && stored.find("reject=no") == std::string_view::npos,
+            "HTTP1 recv callback selectively stores accepted cookie");
+        Require(sceHttp2DeleteCookieBox(box) == 0, "delete HTTP1 callback cookie box");
+    }
+    {
+        Server server(Mode::Cookie);
+        Client client(ssl);
+        const std::string url = server.Url("127.0.0.1");
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Require(box > 0 && sceHttp2AddCookie(box, url.c_str(), "stored=old", 10) == 0, "seed cookie for send callback box deletion");
+        Require(sceHttp2SetCookieBox(client.tmpl, box) == 0, "bind cookie box for send callback deletion");
+        client.Create(url);
+        CookieCallbackRecorder recorder{};
+        recorder.deleteCookieBoxId = box;
+        Require(sceHttp2SetCookieSendCallback(client.request, RecordCookieSend, &recorder) == 0, "set send callback deleting cookie box");
+        Require(sceHttp2SendRequest(client.request, nullptr, 0) == 0, "HTTP2 send after cookie box deleted in send callback");
+        std::array<char, 64> buffer{};
+        while (sceHttp2ReadData(client.request, buffer.data(), buffer.size()) > 0) {}
+        server.Join();
+        Require(recorder.sendCalls == 1, "send callback invoked before withdrawing deleted box cookie");
+        Require(server.Headers().count("cookie") == 0, "deleting cookie box inside send callback withdraws selected cookie");
+    }
+    {
+        Server server(Mode::Cookie);
+        Client client(ssl);
+        const std::string url = server.Url("127.0.0.1");
+        const int box = sceHttp2CreateCookieBox(0x10000);
+        Require(box > 0 && sceHttp2SetCookieBox(client.tmpl, box) == 0, "bind cookie box for recv callback request deletion");
+        client.Create(url);
+        CookieCallbackRecorder recorder{};
+        recorder.deleteRequestOnRecv = true;
+        Require(sceHttp2SetCookieRecvCallback(client.request, RecordCookieRecv, &recorder) == 0, "set recv callback deleting request");
+        bool threw = false;
+        try {
+            static_cast<void>(sceHttp2SendRequest(client.request, nullptr, 0));
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        server.Join();
+        Require(threw && recorder.recvCalls == 1, "deleting request inside HTTP2 cookie recv callback unwinds safely");
+        std::size_t required = 0;
+        Require(sceHttp2GetCookie(box, url.c_str(), nullptr, &required, 0) == static_cast<int>(0x817B1025),
+            "deleting request inside cookie recv callback does not store cookie");
+        Require(sceHttp2DeleteCookieBox(box) == 0, "delete recv self-delete cookie box");
+    }
+}
+
 void Http1EmptyCookie(int ssl, bool explicitCookie) {
     Server server(Mode::Http1Plain);
     Client client(ssl, 1, 0, 2);
@@ -1080,6 +1253,7 @@ void Http1Transport(int ssl) {
         char* raw = nullptr;
         std::size_t size = 0;
         Require(sceHttp2GetAllResponseHeaders(client.request, &raw, &size) == 0 && raw && size > 0, "HTTP1 received headers");
+        Require(raw[size - 1] == '\0' && std::strlen(raw) == size - 1, "HTTP1 header size counts the terminating NUL");
         Require(std::string_view(raw, size).starts_with(version == 1 ? "HTTP/1.0 200" : "HTTP/1.1 200"), "HTTP1 status line retained");
         Response(client, 200);
         server.Join();
@@ -1413,7 +1587,11 @@ std::string StripScenario(int ssl, int version, Mode mode, int inflate, int stri
     std::size_t againSize = 0;
     Require(sceHttp2GetAllResponseHeaders(client.request, &again, &againSize) == 0 && again == raw && againSize == size,
         "strip scenario headers are returned from the same block");
-    const std::string block(raw, size);
+    Require(sceHttp2SetStripGZIPHeadersEnabled(client.request, strip ? 0 : 1) == 0, "strip option on a request after a send");
+    Require(sceHttp2GetAllResponseHeaders(client.request, &again, &againSize) == 0 && again == raw && againSize == size,
+        "strip option after a send changes nothing");
+    if (version < 3) Require(raw[size - 1] == '\0' && std::strlen(raw) == size - 1, "HTTP1 strip scenario size counts the terminating NUL");
+    const std::string block(raw, version < 3 ? size - 1 : size);
     std::string body;
     std::array<char, 64> buffer;
     for (;;) {
@@ -1460,6 +1638,15 @@ void StripGzipHeaders(int ssl) {
             "strip option takes any value");
         Require(sceHttp2DeleteTemplate(client.tmpl) == 0, "strip option template delete");
         Require(sceHttp2SetStripGZIPHeadersEnabled(client.tmpl, 1) == static_cast<int>(0x817b1100), "strip option on a deleted template");
+    }
+    {
+        Client client(ssl);
+        client.Create("https://127.0.0.1:1/unsent");
+        char* header = nullptr;
+        std::size_t size = 0;
+        Require(sceHttp2GetAllResponseHeaders(client.request, &header, &size) == static_cast<int>(0x817b1065), "response headers before a send");
+        Require(sceHttp2GetAllResponseHeaders(0x7fffffff, &header, &size) == static_cast<int>(0x817b1100), "response headers on an unknown id");
+        Require(sceHttp2SetStripGZIPHeadersEnabled(client.request, 1) == 0, "strip option on a request before a send");
     }
     for (const int version : {1, 2, 3}) {
         const auto modes = version == 3 ? std::vector<Mode>{Mode::Gzip, Mode::Normal} : std::vector<Mode>{Mode::Http11Gzip, Mode::Http11GzipChunked, Mode::Http11};
@@ -1527,6 +1714,14 @@ void Success(int ssl, Mode mode, bool disableCa = false) {
     Require(sceHttp2GetResponseContentLength(client.request, &kind, &length) == 0, "length getter");
     Require(kind == (mode == Mode::NoLength ? 1 : 0), "length kind");
     if (kind == 0) Require(length == (mode == Mode::Large ? 200000 : 13), "actual content length");
+    if (mode == Mode::Normal) {
+        int preservedKind = -7;
+        std::uint64_t preservedLength = 777;
+        Require(sceHttp2GetResponseContentLength(client.request, reinterpret_cast<int*>(0x10), &preservedLength) == NullPointer &&
+            preservedLength == 777, "unmapped content-length kind output");
+        Require(sceHttp2GetResponseContentLength(client.request, &preservedKind, reinterpret_cast<std::uint64_t*>(0x10)) == NullPointer &&
+            preservedKind == -7, "unmapped content-length value output");
+    }
     std::string body;
     std::array<char, 317> buffer;
     for (;;) {
@@ -1550,6 +1745,14 @@ void Success(int ssl, Mode mode, bool disableCa = false) {
     char* rawHeaders = nullptr;
     std::size_t rawSize = 0;
     Require(sceHttp2GetAllResponseHeaders(client.request, &rawHeaders, &rawSize) == 0, "response header serialization");
+    if (mode == Mode::Normal) {
+        char* preservedHeader = rawHeaders;
+        std::size_t preservedSize = 777;
+        Require(sceHttp2GetAllResponseHeaders(client.request, reinterpret_cast<char**>(0x10), &preservedSize) == NullPointer &&
+            preservedSize == 777, "unmapped response-header pointer output");
+        Require(sceHttp2GetAllResponseHeaders(client.request, &preservedHeader, reinterpret_cast<std::size_t*>(0x10)) == NullPointer &&
+            preservedHeader == rawHeaders, "unmapped response-header size output");
+    }
     const std::string blob(rawHeaders, rawSize);
     Require(blob.starts_with("HTTP/2.0 ") && blob.ends_with("\r\n\r\n") && blob.find("x-loopback: yes\r\n") != std::string::npos,
         "response header block");
@@ -1573,6 +1776,12 @@ void Success(int ssl, Mode mode, bool disableCa = false) {
         char* rawTrailers = nullptr;
         std::size_t rawTrailerSize = 0;
         Require(sceHttp2GetAllTrailingHeaders(client.request, &rawTrailers, &rawTrailerSize) == 0, "trailing header serialization");
+        char* preservedTrailers = rawTrailers;
+        std::size_t preservedTrailerSize = 777;
+        Require(sceHttp2GetAllTrailingHeaders(client.request, reinterpret_cast<char**>(0x10), &preservedTrailerSize) == NullPointer &&
+            preservedTrailerSize == 777, "unmapped trailing-header pointer output");
+        Require(sceHttp2GetAllTrailingHeaders(client.request, &preservedTrailers, reinterpret_cast<std::size_t*>(0x10)) == NullPointer &&
+            preservedTrailers == rawTrailers, "unmapped trailing-header size output");
         Require(std::string(rawTrailers, rawTrailerSize) == "x-trailer: yes\r\nx-trailer-two: 2\r\n\r\n", "trailing header block");
     }
     Require(sceHttp2SendRequest(client.request, nullptr, 0) == static_cast<int>(0x817b1066), "another send after a complete response");
@@ -2467,6 +2676,8 @@ int main(int argc, char** argv) {
         for (const bool explicitCookie : {false, true}) Http1EmptyCookie(ssl, explicitCookie);
         CookieBoxDelete(ssl, Mode::Http11);
         CookieBoxDelete(ssl, Mode::Http1Plain);
+    } else if (argc == 2 && std::string_view(argv[1]) == "--cookie-callbacks") {
+        CookieCallbacks(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--ssl-callbacks") {
         SslCallbacks(ssl);
     } else if (argc == 2 && std::string_view(argv[1]) == "--redirects") {
