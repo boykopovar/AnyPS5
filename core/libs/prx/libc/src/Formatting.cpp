@@ -793,12 +793,14 @@ int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaLis
     const int previousError = errno;
     errno = 0;
 #ifdef __APPLE__
+    ::flockfile(native);
     const bool streamFailed = (native->_flags & __SERR) != 0;
     native->_flags &= static_cast<short>(~__SERR);
 #endif
     const int result = std::vfprintf(native, format, copy);
 #ifdef __APPLE__
     if (streamFailed) native->_flags |= __SERR;
+    ::funlockfile(native);
 #endif
     errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError;
     va_end(copy);
