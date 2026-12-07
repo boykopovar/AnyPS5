@@ -393,7 +393,7 @@ struct Image {
     std::vector<std::size_t> Ends;
 };
 
-Image place(const std::vector<Leaf>& leaves) {
+Image place(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}) {
     Image image;
     std::size_t at = 0x40;
     for (const auto& leaf : leaves) {
@@ -409,6 +409,7 @@ Image place(const std::vector<Leaf>& leaves) {
         image.Bytes.resize(image.Starts[index], 0xcc);
         image.Bytes.insert(image.Bytes.end(), leaves[index].Code.begin(), leaves[index].Code.end());
         image.Ends.push_back(image.Bytes.size());
+        image.Bytes.insert(image.Bytes.end(), gap.begin(), gap.end());
     }
     image.Bytes.resize((image.Bytes.size() + 15) / 16 * 16 + 16, 0xcc);
     require(image.Bytes.size() <= kStubBase, "the leaves do not fit before the stubs");
@@ -438,7 +439,7 @@ Framing load(const Image& image, const bool frame, const bool relocate = false) 
     const std::vector<Domain::ProgramHeader> segments{{1, 5, 0, base, base, image.Bytes.size(), image.Bytes.size(), 16}};
     std::vector<Codegen::RedZoneFunction> functions;
     for (std::size_t index = 0; index < image.Starts.size(); ++index) functions.push_back({base + image.Starts[index], base + image.Ends[index]});
-    framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements, relocate);
+    framing.Sites = Codegen::FrameRedZoneFunctions(image.Bytes, segments, functions, {}, framing.Report, framing.Displacements, {}, relocate);
     for (const auto& moved : framing.Displacements) std::copy(moved.Bytes.begin(), moved.Bytes.end(), arena + moved.Offset);
     std::size_t cursor = kStubBase;
     for (const auto& site : framing.Sites) {
@@ -507,8 +508,8 @@ std::string hex(const std::uint64_t value) {
     return text.str();
 }
 
-Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const bool relocate = false) {
-    const auto image = place(leaves);
+Codegen::RedZoneFrameReport runLeaves(const std::vector<Leaf>& leaves, const std::vector<std::uint8_t>& gap = {}, const bool relocate = false) {
+    const auto image = place(leaves, gap);
     load(image, false);
     std::vector<Run> plain, clobbered;
     for (std::size_t index = 0; index < leaves.size(); ++index) {
@@ -567,11 +568,12 @@ int main() {
         }
         const SingleStepHandler singleStepHandler;
         runLeaves(framedLeaves());
+        runLeaves(framedLeaves(), std::vector<std::uint8_t>(16, 0x66));
         const auto stubbed = runLeaves(stubbedLeaves());
         require(stubbed.OperandStubs == 3 && stubbed.StubbedOperands == 5, "the leaves were framed with " + std::to_string(stubbed.OperandStubs) + " operand stubs carrying " + std::to_string(stubbed.StubbedOperands) + " rsp operands, not 3 carrying 5");
         const auto backward = runLeaves(backwardStubbedLeaves());
         require(backward.OperandStubs == 2 && backward.StubbedOperands == 3 && backward.MovedOperands == 5, "the leaves comparing at rsp before a branch were framed with " + std::to_string(backward.OperandStubs) + " operand stubs carrying " + std::to_string(backward.StubbedOperands) + " rsp operands and " + std::to_string(backward.MovedOperands) + " moved in place, not 2 carrying 3 and 5");
-        const auto relocated = runLeaves(relocatedLeaves(), true);
+        const auto relocated = runLeaves(relocatedLeaves(), {}, true);
         require(relocated.RelocatedOperands == 16, "the relocated leaves moved " + std::to_string(relocated.RelocatedOperands) + " rsp operands, not 16");
         const auto widened = runLeaves(widenedLeaves());
         require(widened.WidenedPrologues == 8 && widened.WidenedExits == 9 && widened.WidenedOperands == 12, "the leaves with short prologues and exits were framed with " + std::to_string(widened.WidenedPrologues) + " widened prologues, " + std::to_string(widened.WidenedExits) + " widened exits and " + std::to_string(widened.WidenedOperands) + " rsp operands in them, not 8, 9 and 12");

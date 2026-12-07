@@ -357,7 +357,12 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             if (final || size < CheckedSaveBytes) return true;
             const auto memory = hostMemory();
             const auto reserve = saveReserveBytes(memory);
-            if (reserve == 0 || memory.available == 0 || (memory.available >= held && memory.available - held >= reserve)) return true;
+            if (AffordsSave(memory.available, held, reserve, 0)) return true;
+            if (AffordsSave(memory.available, held, reserve, putOffInARow)) {
+                std::fprintf(stderr, "[pipeline-cache] saving %.1f KiB with %.0f MiB of host memory free, under the %.0f MiB that are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB): %llu saves in a row were put off\n", static_cast<double>(size) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(putOffInARow));
+                return true;
+            }
+            ++putOffInARow;
             const auto postponed = postponedSaves.fetch_add(1, std::memory_order_relaxed) + 1;
             static std::atomic<std::int64_t> nextReport{0};
             const auto now = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -371,7 +376,11 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             if (!affordable(window != 0 && window < size / 4 ? 4 * static_cast<std::uint64_t>(window) : size)) return;
             std::error_code error;
             const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-            if (!error) mapped = MappedCacheFile::Create(native, sizeof(FileHeader) + size, window, [](std::function<void()> body) { return Libc::StartHostThread(std::move(body)); });
+            if (!error) {
+                const auto sweep = MappedCacheFile::RemoveOrphans(native);
+                if (sweep.removed != 0) std::fprintf(stderr, "[pipeline-cache] removed %zu abandoned mapped saves beside %s\n", sweep.removed, path.string().c_str());
+                mapped = MappedCacheFile::Create(native, sizeof(FileHeader) + size, window, [](std::function<void()> body) { return Libc::StartHostThread(std::move(body)); });
+            }
             if (mapped != nullptr) contents = mapped->Data();
             else std::fprintf(stderr, "[pipeline-cache] cannot map a new file beside %s; saving from a buffer\n", path.string().c_str());
         }
@@ -381,6 +390,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             file.resize(sizeof(FileHeader) + size);
             contents = file.data();
         }
+        putOffInARow = 0;
         const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
         if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
     }
@@ -442,6 +452,12 @@ std::uint64_t PipelineCache::PostponedSaves() {
     return postponedSaves.load(std::memory_order_relaxed);
 }
 
+bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow) {
+    if (reserve == 0 || available == 0) return true;
+    if (available < held) return false;
+    return available - held >= reserve || putOffInARow >= PutOffsBeforeForcedSave;
+}
+
 void PipelineCache::SaveNow() {
     save(false, true);
 }
@@ -450,13 +466,25 @@ void PipelineCache::SaveUnlessBusy() {
     save(false, false);
 }
 
+std::chrono::seconds PipelineCache::SaveInterval() {
+    constexpr auto name = "APS5_PIPELINE_CACHE_SAVE_INTERVAL_S";
+    constexpr std::uint64_t longestSeconds = 100ull * 365u * 24u * 60u * 60u;
+    const auto value = setting(name, std::getenv(name), 0u, 4u).value_or(SaveIntervalSeconds);
+    return std::chrono::seconds(std::min(value, longestSeconds));
+}
+
 void PipelineCache::run() {
     std::unique_lock lock(mutex);
+    const auto interval = SaveInterval();
+    const auto woken = [&] { return stopping || skippedSave.load(std::memory_order_acquire); };
     for (;;) {
         if (skippedSave.load(std::memory_order_acquire)) {
             static_cast<void>(wake.wait_for(lock, std::chrono::milliseconds(SkippedSaveRetryMilliseconds), [&] { return stopping; }));
-        } else if (wake.wait_for(lock, std::chrono::seconds(SaveIntervalSeconds), [&] { return stopping || skippedSave.load(std::memory_order_acquire); }) && !stopping) {
-            continue;
+        } else {
+            bool interrupted = true;
+            if (interval.count() == 0) wake.wait(lock, woken);
+            else interrupted = wake.wait_for(lock, interval, woken);
+            if (interrupted && !stopping) continue;
         }
         if (stopping) break;
         lock.unlock();

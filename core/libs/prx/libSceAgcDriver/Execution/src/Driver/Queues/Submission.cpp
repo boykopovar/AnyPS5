@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/SubmissionRing.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
@@ -615,7 +616,7 @@ bool Driver::slotsHeldStill(std::span<const HeldSlot> held) const {
     return std::all_of(held.begin(), held.end(), [](const HeldSlot& slot) { return awaitedUnchanged(*slot.first, slot.second); });
 }
 
-bool Driver::parkedOnTitle() const {
+bool Driver::parkedOnTitle(std::optional<std::uint32_t> releasing) const {
     if (!queue0Uncommitted.empty() || DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || Graphics::Recorder::QueuedLabelsPending()) return false;
     std::array<HeldSlot, std::tuple_size_v<decltype(awaitedSlots)>> held{};
     std::size_t count = 0;
@@ -627,11 +628,30 @@ bool Driver::parkedOnTitle() const {
             continue;
         }
         if (!awaitsTitle(awaited)) return false;
-        const auto fields = blockedOn(slot, awaited);
+        const auto fields = releasing == queue ? readAwaited(slot, awaited) : blockedOn(slot, awaited);
         if (!fields) return false;
         held[count++] = {&slot, *fields};
     }
     return count != 0 && slotsHeldStill(std::span<const HeldSlot>(held.data(), count));
+}
+
+bool Driver::submissionPaced() const {
+    if (!queue0Uncommitted.empty() || DrawPipeline::Queue0().Busy() || DrawFinisher::Busy() || Graphics::Recorder::QueuedLabelsPending()) return false;
+    const auto q0 = workers.find(0);
+    if (q0 != workers.end()) {
+        if (!q0->second.pending.empty() || queue0Executing != 0) return false;
+    }
+    for (const auto& [queue, worker] : workers) {
+        if (queue == 0) continue;
+        const auto& slot = awaitedSlots[queue - 0x20 + 1];
+        const auto awaited = slot.address.load(std::memory_order_acquire);
+        if (awaited == 0) {
+            if (!worker.pending.empty() || worker.executingWaitFree != 0 || worker.executingWaits) return false;
+        } else {
+            if (!awaitsTitle(awaited) || !stillAwaited(slot, awaited)) return false;
+        }
+    }
+    return true;
 }
 
 void Driver::noteAwaitingTitle(std::uint32_t queue, std::uint64_t awaited) {
@@ -859,6 +879,7 @@ void Driver::executeRewindTail(const Submission& stalled) {
             if (stalled.queue == 0 && completionsPending()) reapCompletionLabels();
             PollSleep();
         }
+        if (auto* const recorder = FrameRecorder::Active()) recorder->RewindReleased(stalled.queue);
     }
     Submission tail{};
     tail.queue = stalled.queue;

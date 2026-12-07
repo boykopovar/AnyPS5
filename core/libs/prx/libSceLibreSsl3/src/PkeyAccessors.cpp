@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <stdexcept>
 #include <string>
@@ -32,7 +33,11 @@ LibreSsl3EvpPkey ReadKey_nid_no_patch(const LibreSsl3EvpPkey* key, const char* f
 
 void EnsureWritableKey_nid_no_patch(LibreSsl3EvpPkey* key, const char* function) {
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(key, sizeof(*key));
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(key, sizeof(*key));
+        writable = guard.Open() && GuestWritable_nid_no_patch(key, sizeof(*key));
+    }
     errno = savedErrno;
     if (!writable)
         throw std::invalid_argument(std::string(function) + ": unwritable EVP_PKEY");
