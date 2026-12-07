@@ -21,7 +21,7 @@ bool IsSkippedTextType(std::uint32_t type) {
     return (~type & 7u) == 0;
 }
 
-void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, std::uint64_t offset, std::uint64_t maxOffset, SeenOffsets& seenNodes) {
+void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, std::uint64_t offset, SeenOffsets& seenNodes) {
     for (std::uint64_t current = offset; current != 0; current = reader.Sibling(current)) {
         if (!seenNodes.Insert(current)) throw std::logic_error("libSceXml: a node cycle was not measured");
         const std::uint32_t type = reader.NodeType(current);
@@ -29,7 +29,7 @@ void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, s
         if (IsElementType(type)) {
             const char* name = reader.NodeName(current);
             if (name != nullptr) node->name = name;
-            SeenOffsets seenAttributes(maxOffset);
+            SeenOffsets seenAttributes;
             for (std::uint64_t attr = reader.FirstAttribute(current); attr != 0; attr = reader.NextAttribute(attr)) {
                 if (!seenAttributes.Insert(attr)) throw std::logic_error("libSceXml: an attribute cycle was not measured");
                 DomNode* attrNode = tree.CreateNode(NodeTypeAttribute);
@@ -57,7 +57,7 @@ void ConvertSubtree(WritableTree& tree, const Reader& reader, DomNode* parent, s
         node->parent = parent;
         parent->children.push_back(node);
         const std::uint64_t child = reader.FirstChild(current);
-        if (child != 0) ConvertSubtree(tree, reader, node, child, maxOffset, seenNodes);
+        if (child != 0) ConvertSubtree(tree, reader, node, child, seenNodes);
     }
 }
 
@@ -136,7 +136,7 @@ std::unique_ptr<WritableTree> WritableTree::FromBuffers(const Buffers& buffers) 
     if (root == 0) return tree;
     const std::uint64_t maxOffset = buffers.nodes.size() + 2;
     SeenOffsets seenNodes(maxOffset);
-    ConvertSubtree(*tree, reader, tree->docRoot, root, maxOffset, seenNodes);
+    ConvertSubtree(*tree, reader, tree->docRoot, root, seenNodes);
     return tree;
 }
 

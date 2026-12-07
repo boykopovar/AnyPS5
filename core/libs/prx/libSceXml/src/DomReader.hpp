@@ -17,7 +17,7 @@ public:
     explicit SeenOffsets(std::uint64_t maxOffset = 0) : maxOffset(maxOffset) {}
 
     bool Insert(std::uint64_t offset) {
-        if (spilled) return InsertBit(offset);
+        if (spilled) return maxOffset != 0 ? InsertBit(offset) : InsertSparse(offset);
         for (std::size_t i = 0; i < smallCount; ++i) {
             if (small[i] == offset) return false;
         }
@@ -26,19 +26,21 @@ public:
             return true;
         }
         Spill();
-        return InsertBit(offset);
+        return maxOffset != 0 ? InsertBit(offset) : InsertSparse(offset);
     }
 
 private:
     static constexpr std::size_t InlineWords = 64;
     void Spill();
     bool InsertBit(std::uint64_t offset);
+    bool InsertSparse(std::uint64_t offset);
 
     std::uint64_t maxOffset = 0;
     std::array<std::uint64_t, 16> small;
     std::size_t smallCount = 0;
     bool spilled = false;
     std::size_t wordCount = 0;
+    std::size_t sparseCount = 0;
     std::array<std::uint64_t, InlineWords> inlineWords;
     std::vector<std::uint64_t> overflow;
 };

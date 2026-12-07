@@ -14,6 +14,15 @@ constexpr std::uint64_t MeasuredTail = 2;
 constexpr std::uint64_t ZeroedTextCapacity = 5240;
 constexpr std::uint64_t ZeroedNameCapacity = 2024;
 
+constexpr std::uint64_t EmptySparseOffset = ~std::uint64_t{0};
+
+std::size_t HashOffset(std::uint64_t x) {
+    x ^= x >> 33;
+    x *= 0xff51afd7ed558ccduLL;
+    x ^= x >> 33;
+    return static_cast<std::size_t>(x);
+}
+
 std::uint64_t FieldLength(std::uint8_t lead) {
     constexpr std::uint8_t Lengths[] = {3, 4, 1, 1, 4};
     return lead >= 0xf0 && lead <= 0xf4 ? Lengths[lead - 0xf0] : 1;
@@ -22,17 +31,48 @@ std::uint64_t FieldLength(std::uint8_t lead) {
 }
 
 void SeenOffsets::Spill() {
-    const std::size_t words = std::max<std::size_t>(static_cast<std::size_t>((maxOffset >> 6) + 1), 1);
+    spilled = true;
+    if (maxOffset == 0) {
+        overflow.assign(64, EmptySparseOffset);
+        for (std::size_t i = 0; i < smallCount; ++i) {
+            InsertSparse(small[i]);
+        }
+        return;
+    }
+    const std::size_t words = static_cast<std::size_t>((maxOffset >> 6) + 1);
     if (words <= InlineWords) {
         wordCount = words;
         std::memset(inlineWords.data(), 0, wordCount * sizeof(std::uint64_t));
     } else {
         overflow.assign(words, 0);
     }
-    spilled = true;
     for (std::size_t i = 0; i < smallCount; ++i) {
         InsertBit(small[i]);
     }
+}
+
+bool SeenOffsets::InsertSparse(std::uint64_t offset) {
+    if ((sparseCount + 1) * 10 > overflow.size() * 7) {
+        const std::size_t nextCap = overflow.empty() ? 64 : overflow.size() * 2;
+        std::vector<std::uint64_t> next(nextCap, EmptySparseOffset);
+        const std::size_t mask = nextCap - 1;
+        for (const std::uint64_t value : overflow) {
+            if (value == EmptySparseOffset) continue;
+            std::size_t index = HashOffset(value) & mask;
+            while (next[index] != EmptySparseOffset) index = (index + 1) & mask;
+            next[index] = value;
+        }
+        overflow = std::move(next);
+    }
+    const std::size_t mask = overflow.size() - 1;
+    std::size_t index = HashOffset(offset) & mask;
+    while (overflow[index] != EmptySparseOffset) {
+        if (overflow[index] == offset) return false;
+        index = (index + 1) & mask;
+    }
+    overflow[index] = offset;
+    ++sparseCount;
+    return true;
 }
 
 bool SeenOffsets::InsertBit(std::uint64_t offset) {
@@ -279,7 +319,7 @@ const char* Reader::Attribute(std::uint64_t node, const char* name) const {
 }
 
 const char* Reader::Attribute(std::uint64_t node, const std::function<bool(const char*)>& matches) const {
-    SeenOffsets seen(buffers.nodes.size() + MeasuredTail);
+    SeenOffsets seen;
     for (std::uint64_t attribute = FirstAttribute(node); attribute != 0; attribute = NextAttribute(attribute)) {
         if (!seen.Insert(attribute)) throw std::logic_error("libSceXml: an attribute cycle was not measured");
         const char* attributeName = AttributeName(attribute);
