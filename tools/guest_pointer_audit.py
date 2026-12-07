@@ -1,8 +1,10 @@
 import argparse
+import errno
 import functools
 import json
 import os
 import re
+import sys
 from collections import Counter
 from pathlib import Path
 
@@ -11,7 +13,8 @@ import progress
 ROOT = Path(__file__).resolve().parent.parent
 PRX = ROOT / "core" / "libs" / "prx"
 SAFE = {"GuestCopyIn_nid_no_patch": (0, 1), "GuestCopyOut_nid_no_patch": (0, 1), "CopyGuestString_nid_no_patch": (0,),
-        "CopyGuestPath_nid_no_patch": (0,), "CopyGuestEnvironment_nid_no_patch": (0,)}
+        "CopyGuestPath_nid_no_patch": (0,), "CopyGuestEnvironment_nid_no_patch": (0,),
+        "ReadGuest": (0, 1), "WriteGuest": (0, 1), "ReadGuestBytes": (0, 1), "WriteGuestBytes": (0, 1)}
 UNEVALUATED = ("sizeof", "alignof", "decltype", "noexcept")
 RAW_CALLS = {
     "memcpy": (0, 1), "memmove": (0, 1), "memset": (0,), "memcmp": (0, 1), "memchr": (0,),
@@ -20,7 +23,7 @@ RAW_CALLS = {
     "strspn": (0, 1), "strcspn": (0, 1), "strtoll": (0, 1),
     "snprintf": (0, 2), "sprintf": (0, 1), "copy": (0, 1, 2), "copy_n": (0, 2), "fill": (0, 1), "fill_n": (0,),
 }
-PARAMETER = re.compile(r"([A-Za-z_][\w:<>,\s]*?(?:[*&]+\s*(?:const\b\s*)?)+)\s*(\w+)\s*$")
+PARAMETER = re.compile(r"([A-Za-z_][\w:<>,\s]*?(?:[*&]+\s*(?:(?:const|volatile|__restrict__|__restrict|restrict)\b\s*)*)+)\s*(\w+)\s*$")
 ARRAY_PARAMETER = re.compile(r"[A-Za-z_][\w:<>,\s*]*[\s*](\w+)\s*\[[^\]]*\]$")
 RAW_CALL = re.compile(rf"\b(?:std::|::)?({'|'.join(RAW_CALLS)})\s*\(")
 QUIET_CALL = re.compile(rf"\b({'|'.join((*SAFE, *UNEVALUATED))})\s*\(")
@@ -40,12 +43,12 @@ _OPERAND = rf"(?<![.>:])(?:\b(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\
 _ACCESS_PATTERNS = (
     ("member", re.compile(rf"{_OPERAND}\s*->")),
     ("index", re.compile(rf"{_OPERAND}\s*\[")),
-    ("dereference", re.compile(rf"(?:^|[=(),;{{}}!&|?:+\-]|\breturn)\s*\*\s*{_OPERAND}(?!\s*(?:->|\[))")),
+    ("dereference", re.compile(rf"(?:^|[=(),;{{}}!&|?:+\-<>\[*/%^~]|\breturn|\belse|\bdo)\s*\*\s*{_OPERAND}(?!\s*(?:->|\[))")),
 )
 _SIMPLE_ACCESS_PATTERNS = (
     ("member", "->", re.compile(r"(?<![.>:])\b(?P<direct>\w+)\b\s*->")),
     ("index", "[", re.compile(r"(?<![.>:])\b(?P<direct>\w+)\b\s*\[")),
-    ("dereference", "*", re.compile(r"(?:^|[=(),;{}!&|?:+\-]|\breturn)\s*\*\s*(?<![.>:])\b(?P<direct>\w+)\b(?!\s*(?:->|\[))")),
+    ("dereference", "*", re.compile(r"(?:^|[=(),;{}!&|?:+\-<>\[*/%^~]|\breturn|\belse|\bdo)\s*\*\s*(?<![.>:])\b(?P<direct>\w+)\b(?!\s*(?:->|\[))")),
 )
 _DEREF_PATTERN = _ACCESS_PATTERNS[2][1]
 _SIMPLE_DEREF_PATTERN = _SIMPLE_ACCESS_PATTERNS[2][2]
@@ -209,7 +212,49 @@ def _all_accesses(body, names):
     return found_by_name
 
 
-def _all_checked_argument_dereferences(body, names):
+def _strip_leading_casts(argument):
+    argument = argument.strip()
+    while True:
+        stripped = CAST.sub("", argument, count=1).lstrip()
+        if stripped == argument:
+            return argument
+        argument = stripped
+
+
+def _addressed_access(argument, name, index, kind):
+    word = re.escape(name)
+    operand = rf"(?:{word}|(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\(\s*{word}\s*\)|\(\s*[\w\s:*<>]+\)\s*{word})"
+    endings = {
+        "member": rf"\(*\s*{operand}\s*\)*\s*->",
+        "index": rf"\(*\s*{operand}\s*\)*\s*\[",
+        "dereference": rf"\(*\s*\*\s*{operand}",
+    }
+    before = argument[:index + 1]
+    starts = [0]
+    starts.extend(position + 1 for position, character in enumerate(before)
+                  if character == "?" or (character == ":" and
+                                            (position == 0 or before[position - 1] != ":") and
+                                            (position + 1 == len(before) or before[position + 1] != ":")))
+    for start in reversed(starts):
+        prefix = _strip_leading_casts(before[start:])
+        if not prefix.startswith("&"):
+            continue
+        if re.fullmatch(endings.get(kind, r"(?!)") + r"\s*", prefix[1:].lstrip()) is not None:
+            return True
+    return False
+
+
+def _whole_member_operand(call, position, argument, name):
+    if call in {"WriteGuest", "WriteGuestBytes"} and position != 0:
+        return False
+    argument = argument.strip()
+    word = re.escape(name)
+    operand = rf"(?:{word}|(?:reinterpret|static|const)_cast\s*{CAST_TYPE}\s*\(\s*{word}\s*\)|\(\s*[\w\s:*<>]+\)\s*{word})"
+    member = rf"(?:->|\.)\s*\w+"
+    return re.fullmatch(rf"{operand}\s*{member}(?:\s*{member})*\s*\)*", argument) is not None
+
+
+def _all_checked_argument_accesses(body, names):
     found_by_name = {name: [] for name in names}
     for match in _SAFE_CALL.finditer(body):
         open_paren = match.end() - 1
@@ -217,27 +262,24 @@ def _all_checked_argument_dereferences(body, names):
         for position in SAFE[match.group(1)]:
             if position < len(arguments):
                 offset, argument = arguments[position]
-                if "*" not in argument:
-                    continue
                 active = {name for name in names if name in argument}
                 if not active:
                     continue
                 cleaned = quiet(argument)
-                per_arg = {name: [] for name in active}
-                if "_cast" in cleaned:
-                    _scan_pattern_for_names(cleaned, "dereference", _DEREF_PATTERN, active, per_arg)
-                else:
-                    _scan_simple_pattern_for_names(cleaned, "dereference", _SIMPLE_DEREF_PATTERN, active, per_arg)
+                per_arg = _all_accesses(cleaned, active)
                 base = open_paren + 1 + offset
+                call = match.group(1)
                 for name, hits in per_arg.items():
-                    if hits:
-                        found_by_name[name].extend((base + index, kind) for index, kind in hits)
+                    found_by_name[name].extend((base + index, kind) for index, kind in hits
+                                               if not _addressed_access(cleaned, name, index, kind)
+                                               and not (kind == "member" and _whole_member_operand(call, position, cleaned, name)))
     return found_by_name
 
 
 def checked_argument_dereferences(body, name):
     if _IDENTIFIER.fullmatch(name):
-        return _all_checked_argument_dereferences(body, {name})[name]
+        return [(index, kind) for index, kind in _all_checked_argument_accesses(body, {name})[name]
+                if kind == "dereference"]
     found = []
     for match in _SAFE_CALL.finditer(body):
         open_paren = match.end() - 1
@@ -494,7 +536,7 @@ def audit_text(text):
         by_param = _all_accesses(body, active_set)
         if "Guest" in original_body and _SAFE_CALL.search(original_body) is not None:
             evaluated_body = quiet(original_body, safe=False)
-            checked = _all_checked_argument_dereferences(evaluated_body, active_set)
+            checked = _all_checked_argument_accesses(evaluated_body, active_set)
         else:
             checked = None
         line_base += text.count("\n", line_pos, body_start)
@@ -537,9 +579,10 @@ def audit(libraries):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="List exported functions that access a guest pointer parameter directly instead of through GuestCopyIn, GuestCopyOut or the CopyGuest* helpers. A report, not a gate: it always exits 0 and does not follow a pointer passed to another function. Definitions with internal linkage are callbacks rather than exports and are left out.")
+    parser = argparse.ArgumentParser(description="List exported functions that access a guest pointer parameter directly instead of through GuestCopyIn, GuestCopyOut or the CopyGuest* helpers. A report by default; --require-zero makes it a gate for the named libraries, and it does not follow a pointer passed to another function. Definitions with internal linkage are callbacks rather than exports and are left out.")
     parser.add_argument("libraries", nargs="*", help="library directories under core/libs/prx (default: all)")
     parser.add_argument("--json", action="store_true", help="print the findings as JSON")
+    parser.add_argument("--require-zero", action="store_true", help="exit 1 when any finding is reported")
     args = parser.parse_args(argv)
     available = {path.name for path in PRX.iterdir() if path.is_dir() and not path.is_symlink()}
     names = args.libraries or sorted(available)
@@ -547,16 +590,29 @@ def main(argv=None):
     if missing:
         parser.error(f"not a library under core/libs/prx: {', '.join(missing)}")
     report = audit([PRX / name for name in names])
-    if args.json:
-        print(json.dumps(report, indent=2))
-        return 0
-    for entry in report:
-        print(f"{entry['file']}:{entry['line']}: {entry['function']}: parameter {entry['parameter']} ({', '.join(entry['kinds'])})")
-    counts = Counter(entry["library"] for entry in report)
-    print(f"{len(report)} direct guest pointer accesses in {len({(e['file'], e['function']) for e in report})} exported functions")
-    for library, count in counts.most_common():
-        print(f"  {count:5} {library}")
-    return 0
+    try:
+        if args.json:
+            print(json.dumps(report, indent=2))
+            sys.stdout.flush()
+            return 1 if args.require_zero and report else 0
+        for entry in report:
+            print(f"{entry['file']}:{entry['line']}: {entry['function']}: parameter {entry['parameter']} ({', '.join(entry['kinds'])})")
+        counts = Counter(entry["library"] for entry in report)
+        print(f"{len(report)} direct guest pointer accesses in {len({(e['file'], e['function']) for e in report})} exported functions")
+        for library, count in counts.most_common():
+            print(f"  {count:5} {library}")
+        sys.stdout.flush()
+    except OSError as exc:
+        if not (isinstance(exc, BrokenPipeError) or (sys.platform == "win32" and exc.errno == errno.EINVAL)):
+            raise
+        devnull = os.open(os.devnull, os.O_WRONLY)
+        try:
+            os.dup2(devnull, sys.stdout.fileno())
+        except (AttributeError, OSError, ValueError):
+            pass
+        finally:
+            os.close(devnull)
+    return 1 if args.require_zero and report else 0
 
 
 if __name__ == "__main__":
