@@ -3027,15 +3027,23 @@ void Unwatch(std::uint64_t address, std::size_t bytes) {
 
 #ifdef _WIN32
 static void StampRewatchedPages(WriteTracker& tracker, std::uint64_t begin, std::uint64_t end) {
+    const auto walked = tracker.generation.load(std::memory_order_relaxed);
     ++tracker.generation;
-    tracker.noteCpuStore(begin, end, tracker.generation);
-    tracker.notePages(tracker.rewatchPages, begin, end, tracker.generation);
     for (auto block = tracker.blockOf(begin); block <= tracker.blockOf(end - 1); ++block) {
+        const auto blockStart = tracker.blockBegin(block);
+        const auto noted = tracker.cpuPages.find(block);
+        bool stored = false;
+        for (auto page = std::max(begin, blockStart); page < std::min<std::uint64_t>(end, blockStart + WriteBlockBytes); page += WritePageBytes) {
+            if (noted != tracker.cpuPages.end() && noted->second.pages[(page - blockStart) / WritePageBytes] == walked) stored = true;
+            else tracker.notePages(tracker.rewatchPages, page, page + WritePageBytes, tracker.generation);
+        }
         if (const auto found = tracker.driverPieces.find(block); found != tracker.driverPieces.end()) found->second.dropped = std::max<std::uint64_t>(found->second.dropped, tracker.generation);
         tracker.stamp(block, tracker.generation, StampKind::Cpu);
+        if (stored) continue;
         tracker.rewatchStamps[block] = tracker.stampOf(block);
         tracker.anyRewatchStamp.store(true, std::memory_order_release);
     }
+    tracker.noteCpuStore(begin, end, tracker.generation);
 }
 #endif
 
@@ -3075,11 +3083,15 @@ bool RewatchPrivate(std::uint64_t address, std::size_t bytes) {
     tracker.initialize();
     if (!tracker.watched || first < tracker.base || stop - tracker.base > tracker.size || tracker.coverage.Covers(first, span)) return false;
     if (GuestArena::GuestArenaHostRegionOverlaps_nid_postfix(blockFirst, blockBytes) || !GuestArena::GuestArenaCompareWhenUnshared_nid_no_patch(blockFirst, blockBytes)) return false;
-    try {
-        if (!walkWrites(tracker, first, stop, StampKind::Cpu, false, nullptr, true)) return false;
-    } catch (const std::system_error&) {
+    const auto refuse = [&] {
         for (auto block = tracker.blockOf(first); block <= tracker.blockOf(stop - 1); ++block) tracker.clearHint(block);
+        unwatchLocked(tracker, first, span);
         return false;
+    };
+    try {
+        if (!walkWrites(tracker, first, stop, StampKind::Cpu, false, nullptr, true)) return refuse();
+    } catch (const std::system_error&) {
+        return refuse();
     }
     if (!tracker.coverage.Restore(first, span)) return false;
     if (GuestArena::GuestArenaSharedViewsOverlap_nid_no_patch(blockFirst, blockBytes)) {
