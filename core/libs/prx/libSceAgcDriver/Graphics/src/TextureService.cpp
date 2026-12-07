@@ -587,15 +587,13 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         releaseResolution(partial, recorder);
         throw;
     }
+    holdBackings(resolution);
     try {
         insertValue(key, value, recorder);
     } catch (...) {
-        auto partial = resolution;
-        partial.owner.reset();
-        releaseResolution(partial, recorder);
+        releaseResolution(resolution, recorder);
         throw;
     }
-    holdBackings(resolution);
     const bool perUse = resolution.perUse;
     entries[key] = Entry{value, std::move(resolution), recorder.OpenSerial()};
     ++surfaceEpoch;
@@ -687,18 +685,16 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         releaseResolution(partial, recorder);
         throw;
     }
+    holdBackings(fresh);
     try {
         insertValue(key, value, recorder);
     } catch (...) {
         if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
-        auto partial = fresh;
-        partial.owner.reset();
-        releaseResolution(partial, recorder);
+        releaseResolution(fresh, recorder);
         throw;
     }
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
-    holdBackings(fresh);
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
