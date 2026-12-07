@@ -596,6 +596,7 @@ bool TextureCountersReported() {
 }
 
 void reportTextureCounters() {
+    ReportHostImportUse();
     if (!TextureCountersReported()) return;
     auto& counters = TextureCounts();
     const auto nowMs = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
@@ -6691,12 +6692,12 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
             const auto minLod = context.shaderImageMinLod && resource.minLod > resource.baseLevel * 256u && resource.lastLevel > resource.baseLevel ? std::min(resource.minLod - resource.baseLevel * 256u, (resource.lastLevel - resource.baseLevel) * 256u) : 0u;
             if (minLod != 0u && !shaderSamplers.empty()) {
                 const auto firstSampler = static_cast<std::size_t>(shaderSamplers.data() - samplers.data());
-                for (std::uint32_t sampler = 0; sampler < shaderSamplers.size() && sampler < 32u; ++sampler) {
+                ForEachPairedSampler(binding.imageSamplers[element], shaderSamplers.size(), [&](std::uint32_t sampler) {
                     auto& source = samplerSources.at(firstSampler + sampler);
-                    if (((binding.imageSamplers[element] >> sampler) & 1u) == 0 || !HoldsLodAtZero(source.words)) continue;
+                    if (!HoldsLodAtZero(source.words)) return;
                     Require(!source.pinnedLod.has_value() || *source.pinnedLod == minLod, "an S# that holds the LOD at 0 is paired with images of different minimum LODs");
                     source.pinnedLod = minLod;
-                }
+                });
             }
             const bool forcedSrgb = ForcesDegammaOn(resource.format, binding.imageSamplers[element], shaderSamplers);
             RequireNonSeamlessCube(resource.dimension == TextureDimension::kCube, binding.imageSamplers[element], shaderSamplers);
@@ -6741,13 +6742,11 @@ void ShaderResources::resolveImageBinding(const ShaderRecompiler::DescriptorBind
                 const bool singleLevel = DescriptorSingleLevel(words);
                 const OpaqueBlackPairing pairing{{texture->ViewComponents(), forcedSrgb || IsSrgbViewFormat(texture->ViewFormat())}, {resource.dstSelX, resource.dstSelY, resource.dstSelZ, resource.dstSelW}};
                 const auto firstSampler = static_cast<std::size_t>(shaderSamplers.data() - samplers.data());
-                for (auto mask = binding.imageSamplers[element]; mask != 0u; mask &= mask - 1u) {
-                    const auto sampler = static_cast<std::uint32_t>(std::countr_zero(mask));
-                    if (sampler >= shaderSamplers.size()) break;
+                ForEachPairedSampler(binding.imageSamplers[element], shaderSamplers.size(), [&](std::uint32_t sampler) {
                     auto& source = samplerSources.at(firstSampler + sampler);
                     (singleLevel ? source.singleLevelImage : source.mipmappedImage) = true;
                     if (!context.borderColorSwizzleFromImage && shaderSamplers[sampler]->ReadsOpaqueBlackBorder()) source.opaqueBlackPairings.push_back(pairing);
-                }
+                });
             }
             if (words.size() == 8) {
                 std::copy(words.begin(), words.end(), previousSampled.words.begin());
@@ -8575,7 +8574,7 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> ShaderResources::readsLeftI
     return reads;
 }
 
-void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bindings) {
+void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* drawBindings, const CompiledShader* compute) {
     if (bda != nullptr && recorder.Device() == context.device) bda->NoteUse(recorder.OpenSerial());
     // The ranges this use reads in place through their host imports (read-only and written elements
     // alike, and an address-based build's whole leased heaps), before the writes: a CPU store into
@@ -8585,17 +8584,30 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bind
     if (auto split = guestMemory.SplitInPlaceReads()) {
         recorder.NotePendingReadList(std::move(split->space), kind);
         recorder.NotePendingReads(split->own, kind);
-    } else if (bindings != nullptr && !bindings->snapshots.empty() && !guestMemory.HoldsLease()) {
-        recorder.NotePendingReads(readsLeftInPlace(*bindings), kind);
+    } else if (drawBindings != nullptr && !drawBindings->snapshots.empty() && !guestMemory.HoldsLease()) {
+        recorder.NotePendingReads(readsLeftInPlace(*drawBindings), kind);
     } else {
         recorder.NotePendingReads(guestMemory.InPlaceReads(), kind);
     }
     const auto inRun = std::exchange(afterRunSelf, nullptr);
     if (SkipWriteBack()) return;
+    std::vector<std::size_t> wholePlanes;
+    if (compute != nullptr && compute->program != nullptr && OverwriteDispatch() != nullptr && RuntimeSwitches::Set(RuntimeSwitch::ProvenOverwrite)) {
+        forEachImageElement(*compute->program, [&](const ShaderRecompiler::DescriptorBinding& binding, std::uint32_t element, std::span<const std::uint32_t> words) {
+            if (binding.kind != ShaderRecompiler::DescriptorKind::StorageImage || element >= binding.imageOverwrites.size() || !binding.imageOverwrites[element].proved) return;
+            const auto mapped = std::ranges::find_if(bindings, [&](const Binding& item) { return item.layout.binding == binding.binding && item.layout.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE; });
+            if (mapped == bindings.end() || element >= mapped->imageAllocations.size()) return;
+            const auto index = mapped->imageAllocations[element];
+            if (index >= storageTextures.size() || storageTextures[index] == nullptr || !storageWritten[index] || storageTextures[index]->Descriptor().mipCount != 1) return;
+            const auto resource = DecodeTextureResource(words);
+            if (resource.mipCount != 1 || resource.baseAddress != storageTextures[index]->Descriptor().baseAddress) return;
+            if (OverwriteClaimFor(std::span(compute, 1), binding, element, resource, storageMips[index], storageFirstLayer[index])) wholePlanes.push_back(index);
+        });
+    }
     for (std::size_t index = 0; index < storageTextures.size(); ++index) {
         if (!storageWritten[index] || storageTextures[index] == nullptr) continue;
         storageTextures[index]->MarkDirty();
-        static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index]));
+        static_cast<void>(DepthSurfaceStoreBack(context, *storageTextures[index], std::ranges::find(wholePlanes, index) != wholePlanes.end()));
     }
     // Written sub-ranges of buffers the GPU copied out of a host import go back into it by the GPU,
     // recorded here after the work: those regions then need no CPU write-back (HasCopiedWrites),
@@ -8611,14 +8623,14 @@ void ShaderResources::MarkGpuWrites(Recorder& recorder, const DrawBindings* bind
     // Only the written elements' ranges (AddWritable): a read-only element is neither noted here
     // nor marked as a direct write, so CPU reads of its memory never wait for this work.
     recorder.NotePendingWrites(guestMemory.Writes());
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
     if (usesBda && !bdaReadOnly) {
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> reachable;
         guestMemory.AddressStores(reachable);
         recorder.NotePendingReach(reachable);
     }
     guestMemory.MarkDirectWrites();
-    guestMemory.NoteCarriedShadows(recorder);
-    guestMemory.NotePassShadows(recorder);
+    guestMemory.NoteCarriedShadows(recorder, reachable);
+    guestMemory.NotePassShadows(recorder, reachable);
     if (!BuildProfiled()) return;
     auto& counters = BufferWrites();
     // Recorded uses only (dispatches and recorded draws): a synchronous draw writes back in
