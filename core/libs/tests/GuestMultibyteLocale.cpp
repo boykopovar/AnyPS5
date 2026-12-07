@@ -249,6 +249,34 @@ static void* MapReadOnly(const void* contents, std::size_t size) {
     return page;
 }
 
+static const char** MapStraddlingSlot(const char* contents) {
+#ifdef _WIN32
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, PageSize() * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr, "allocate the straddling page pair");
+#else
+    auto* pages = static_cast<unsigned char*>(mmap(nullptr, PageSize() * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(pages != MAP_FAILED, "allocate the straddling page pair");
+#endif
+    auto* slot = reinterpret_cast<const char**>(pages + PageSize() - sizeof(const char*) / 2);
+    *slot = contents;
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(pages + PageSize(), PageSize(), PAGE_READONLY, &previous) != 0, "protect the second page read-only");
+#else
+    Require(mprotect(pages + PageSize(), PageSize(), PROT_READ) == 0, "protect the second page read-only");
+#endif
+    return slot;
+}
+
+static void ReleaseStraddlingSlot(const char** slot) {
+    auto* pages = reinterpret_cast<unsigned char*>(slot) - (PageSize() - sizeof(const char*) / 2);
+#ifdef _WIN32
+    Require(VirtualFree(pages, 0, MEM_RELEASE) != 0, "release the straddling page pair");
+#else
+    Require(munmap(pages, PageSize() * 2) == 0, "release the straddling page pair");
+#endif
+}
+
 static void ReleasePage(void* page) {
 #ifdef _WIN32
     Require(VirtualFree(page, 0, MEM_RELEASE) != 0, "release page");
@@ -311,10 +339,21 @@ static void CheckCheckedRanges() {
     Require(mbsrtowcs_nid_postfix(nullptr, readOnlyLengthSlot, 8, state) == 2 && *readOnlyLengthSlot == text,
         "mbsrtowcs completes a length query through a read-only source slot");
 
+    auto* straddlingSlot = MapStraddlingSlot(text);
+    const void* entrySlot = *straddlingSlot;
+    std::memset(wide, 0xcc, sizeof(wide));
+    std::memset(state, 0, sizeof(state));
+    Require(faults([&] { mbsrtowcs_nid_postfix(wide, straddlingSlot, 4, state); }),
+        "mbsrtowcs faults on a source slot that straddles a read-only page");
+    Require(std::memcmp(straddlingSlot, &entrySlot, sizeof(entrySlot)) == 0,
+        "mbsrtowcs leaves a straddling source slot unchanged");
+    Require(wide[0] == 'a' && wide[1] == 'b', "mbsrtowcs keeps the converted output when the slot write fails");
+
     ReleasePage(inaccessible);
     ReleasePage(readOnlyWide);
     ReleasePage(slotPage);
     ReleasePage(lengthSlotPage);
+    ReleaseStraddlingSlot(straddlingSlot);
 }
 
 int main() {

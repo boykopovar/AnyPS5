@@ -1027,6 +1027,7 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
     const RestoreErrno restore;
     const GuestArena::HostWrite guard(destination, bytes);
     if (!guard.Open()) return false;
+    if (bytes > HostPageSize() - start % HostPageSize() && !GuestWritable_nid_no_patch(destination, bytes)) return false;
 #ifdef _WIN32
     if (GuestArena::GuestArenaStoreOwned_nid_no_patch(start, source, bytes)) return true;
     auto* target = static_cast<std::uint8_t*>(destination);
