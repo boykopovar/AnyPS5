@@ -1091,18 +1091,25 @@ bool TextureService::evictIdle(Recorder& recorder, std::size_t wanted, std::uint
 bool TextureService::evictUnserved(Recorder& recorder, std::size_t wanted) {
     std::set<DeviceImageKeys::Key> kept;
     std::set<DeviceImageKeys::Key> named;
+    std::set<BindlessUse> servedUses;
     for (const auto& [id, tracked] : tables) {
-        auto& into = std::find(serving.begin(), serving.end(), id) != serving.end() ? kept : named;
+        const bool served = std::find(serving.begin(), serving.end(), id) != serving.end();
+        if (served) servedUses.insert(tracked.registration.uses.begin(), tracked.registration.uses.end());
+        auto& into = served ? kept : named;
         for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
             for (const auto& key : recordKeys(tracked, record)) into.insert(key);
         }
     }
     std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> order;
+    std::vector<std::pair<std::uint64_t, DeviceImageKeys::Key>> reachedByMisses;
     for (const auto& key : named) {
         const auto found = entries.find(key);
         if (found == entries.end() || kept.contains(key) || retiring.contains(key)) continue;
-        order.emplace_back(found->second.lastUsed, key);
+        const bool missed = (options.lazy || found->second.gpuDerived) &&
+            std::ranges::any_of(servedUses, [&](const BindlessUse& use) { return KeyMatchesUse(key, use); });
+        (missed ? reachedByMisses : order).emplace_back(found->second.lastUsed, key);
     }
+    if (order.empty()) order = std::move(reachedByMisses);
     if (order.empty()) return false;
     std::sort(order.begin(), order.end());
     if (order.size() > wanted) order.resize(wanted);
