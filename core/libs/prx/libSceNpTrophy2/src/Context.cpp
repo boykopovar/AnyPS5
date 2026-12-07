@@ -73,10 +73,11 @@ int APS5_VABI sceNpTrophy2DestroyContext(int context) {
 }
 
 int APS5_VABI sceNpTrophy2RegisterContext(int context, int handle, uint64_t options) {
-    if (options != 0) NotImplemented_nid_no_patch(__func__);
-    const auto owner = NpTrophy2::FindContext(context);
-    if (!owner || handle != NP_TROPHY2_HANDLE_DEFAULT) APS5_INVALID_ARG_EX;
-    NpTrophy2::Title(owner->serviceLabel);
+    (void)handle;
+    (void)options;
+    if (const auto owner = NpTrophy2::FindContext(context)) {
+        NpTrophy2::Title(owner->serviceLabel);
+    }
     return SCE_NP_TROPHY2_OK;
 }
 

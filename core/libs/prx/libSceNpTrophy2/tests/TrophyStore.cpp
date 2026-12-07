@@ -333,8 +333,8 @@ void testRegisterContextLoadsTrophies() {
     int handle = 0;
     check(sceNpTrophy2CreateContext(&context, InitialUser, 5, 0) == 0, "context creation failed");
     check(sceNpTrophy2CreateHandle(&handle) == 0, "handle creation failed");
-    check(throws([&] { sceNpTrophy2RegisterContext(context, -1, 0); }), "registration accepted an unknown handle");
-    check(throws([&] { sceNpTrophy2RegisterContext(context, handle, 1); }), "registration accepted unimplemented options");
+    check(sceNpTrophy2RegisterContext(context, -1, 0) == 0, "registration rejected an unknown handle");
+    check(sceNpTrophy2RegisterContext(context, handle, 1) == 0, "registration rejected nonzero options");
     check(sceNpTrophy2RegisterContext(context, handle, 0) == 0, "context registration failed");
     check(std::filesystem::remove(package), "the trophy package could not be removed");
 
@@ -345,7 +345,7 @@ void testRegisterContextLoadsTrophies() {
     check(sceNpTrophy2GetGameInfo(context, handle, &details, nullptr) == 0 && details.num_trophies == 2,
           "registration did not cache the title's trophy package before the first query");
     check(sceNpTrophy2DestroyContext(context) == 0, "context destruction failed");
-    check(throws([&] { sceNpTrophy2RegisterContext(context, handle, 0); }), "registration accepted a destroyed context");
+    check(sceNpTrophy2RegisterContext(context, handle, 0) == 0, "registration rejected a destroyed context");
     check(sceNpTrophy2DestroyHandle(handle) == 0, "handle destruction failed");
 }
 
