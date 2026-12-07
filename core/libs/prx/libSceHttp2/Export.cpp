@@ -113,7 +113,7 @@ static void CompleteAsyncRead(const std::shared_ptr<Http2AsyncState>& state, con
     std::lock_guard lock(state->mutex);
     if (state->inFlight[1] != 0) --state->inFlight[1];
     if (state->deleted || state->retired) return;
-    if (result > 0) std::memcpy(data, staged.data(), static_cast<std::size_t>(result));
+    if (result > 0 && !Http2Guest::CopyOut(data, staged.data(), static_cast<std::size_t>(result))) result = ERROR_INVALID_VALUE;
     PublishAsync(*state, function, req_id, option, 1, result, std::move(failure));
 }
 
@@ -427,8 +427,8 @@ int APS5_VABI sceHttp2SendRequestAsync(int req_id, const void* post_data, size_t
     }
     const auto request = Transport(req_id, true, &state, true);
     if (!request) return ERROR_INVALID_ID;
-    std::vector<std::uint8_t> body;
-    if (size) body.assign(static_cast<const std::uint8_t*>(post_data), static_cast<const std::uint8_t*>(post_data) + size);
+    std::vector<std::uint8_t> body(size);
+    if (size && !Http2Guest::CopyIn(body.data(), post_data, size)) return ERROR_INVALID_VALUE;
     {
         std::lock_guard lock(state->mutex);
         if (state->deleted || state->retired) return ERROR_INVALID_ID;
