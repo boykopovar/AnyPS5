@@ -78,6 +78,15 @@ void reserveKeys(std::size_t keyBytes, std::size_t writableBytes) {
 #endif
 }
 
+void restoreKeyWrites() {
+#ifdef _WIN32
+    DWORD previous = 0;
+    Require(VirtualProtect(Keys, KeyCapacity, PAGE_READWRITE, &previous) != 0, "restoring write access to the DCC keys");
+#else
+    Require(mprotect(Keys, KeyCapacity, PROT_READ | PROT_WRITE) == 0, "restoring write access to the DCC keys");
+#endif
+}
+
 void releaseKeys() {
 #ifdef _WIN32
     VirtualFree(Keys, 0, MEM_RELEASE);
@@ -124,6 +133,22 @@ void draw(AgcDriver::VulkanDevice& device, const ColorTarget& color) {
     device.WaitIdle();
 }
 
+std::size_t texelsOutsideDrawEqualTo(AgcDriver::VulkanDevice& device, const ColorTarget& color, std::uint32_t value) {
+    std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+    StorageTexture::FlushPending(color.address, color.bytes, nullptr, "test");
+    device.WaitIdle();
+    const ColorTargetLayout layout(color.extent.width, color.extent.height, color.tileMode, 4);
+    std::size_t equal = 0;
+    for (std::uint32_t y = 0; y < color.extent.height; ++y) {
+        for (std::uint32_t x = 20; x < color.extent.width; ++x) {
+            std::uint32_t stored = 0;
+            std::memcpy(&stored, Surface + layout.Offset(x, y), sizeof(stored));
+            if (stored == value) ++equal;
+        }
+    }
+    return equal;
+}
+
 std::size_t changedOutsideDraw(AgcDriver::VulkanDevice& device, const ColorTarget& color) {
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
     StorageTexture::FlushPending(color.address, color.bytes, nullptr, "test");
@@ -164,7 +189,16 @@ void unwritableKeys(AgcDriver::VulkanDevice& device, const Case& scenario) {
     Require(refused, what + ": drew and reported success");
     const auto changed = changedOutsideDraw(device, color);
     Require(changed == 0, what + ": " + std::to_string(changed) + " texels outside the draw were written before the keys were refused");
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        Require(StorageTexture::FindPending(color.address, color.bytes) == nullptr, what + ": the refused draw left resident output pending for the target");
+    }
     const auto kept = unchangedKeys(color);
+    restoreKeyWrites();
+    draw(device, color);
+    const auto outside = static_cast<std::size_t>(color.extent.width - 20u) * color.extent.height;
+    const auto cleared = texelsOutsideDrawEqualTo(device, color, 0u);
+    Require(cleared == outside, what + ": after the refusal and a retry with writable keys only " + std::to_string(cleared) + " of " + std::to_string(outside) + " texels outside the draw hold the clear value");
     releaseKeys();
     Require(kept == color.bytes / 256u, what + ": the keys changed although they are not writable");
 }
