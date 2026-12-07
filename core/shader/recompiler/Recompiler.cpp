@@ -331,6 +331,8 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         splitState.plan.assumed = splitState.assumed;
         translateOptions.splitState = &splitState.plan;
     }
+    if (!request.context.liftedOffsets.empty() && stageKind != ShaderStageKind::Compute) throw std::runtime_error("only a compute program lifts load offsets");
+    translateOptions.liftedOffsets = request.context.liftedOffsets;
     auto program = translator.Translate(decoded, cfg, translateOptions);
     if (emulatedBarycentrics) program.Metadata().barycentricEmulation = true;
     // Debug aid: APS5_DUMP_IR=<hex code address> (or "all") prints the program after each front-end pass.
@@ -515,6 +517,7 @@ struct SourceEntry : std::enable_shared_from_this<SourceEntry> {
     std::vector<std::uint32_t> code;
     std::vector<std::uint32_t> linkedCallFallbacks;
     std::vector<std::uint32_t> splitState;
+    std::vector<std::uint32_t> liftedOffsets;
     std::shared_ptr<const IrResourcePlan> plan;
     std::vector<std::byte> planKey;
     std::uint64_t planShaderHash = 0;
@@ -753,6 +756,7 @@ std::shared_ptr<SourceEntry> getSource(const RecompileRequest& request, ShaderPr
             source->code.assign(request.shader.code.begin(), request.shader.code.end());
             source->linkedCallFallbacks.assign(request.context.linkedCallFallbacks.begin(), request.context.linkedCallFallbacks.end());
             source->splitState.assign(request.context.splitState.begin(), request.context.splitState.end());
+            source->liftedOffsets.assign(request.context.liftedOffsets.begin(), request.context.liftedOffsets.end());
             auto& bucket = sources[key];
             if (!bucket.empty()) {
                 // A second entry under one key is a code hash collision (or the unhashed key with
@@ -1001,6 +1005,7 @@ CompiledVariant emitVariant(const RecompileRequest& request, IrProgram& program)
     result.descriptorFaults = 0;
     for (const auto& block : program.Blocks()) result.descriptorFaults += static_cast<std::uint32_t>(std::ranges::count_if(block->Instructions(), [](const IrValue* value) { return value->Opcode() == IrOpcode::DescriptorFault; }));    result.memoryOffsetDword = bindings.layout.memoryOffsetDword;
     result.shaderDataDwords = bindings.layout.ShaderDataDwords();
+    result.liftedOffsetValues = program.Metadata().liftedOffsetValues;
     result.imageMetadataDword = bindings.layout.ImageMetadataDword();
     result.runtimeImageCount = bindings.layout.runtimeImageCount;
     result.hostSubgroupSize = emitted.anySubgroupSize ? 0u : HostSubgroupSize(request);
@@ -1682,7 +1687,8 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
         .layerReplaySafe = artifact.layerReplaySafe,
         .stencilReferenceDword = artifact.stencilReferenceDword,
         .bindlessHeap = artifact.bindlessHeap,
-        .variantId = artifact.variantId
+        .variantId = artifact.variantId,
+        .liftedOffsetValues = artifact.liftedOffsetValues
     };
     for (const auto reg : variant.bindings.layout.userDataRegisters) {
         const auto index = reg - request.context.userDataBaseRegister;
@@ -1855,6 +1861,19 @@ RecompileResult materializeResult(const CompiledVariant& variant, const Recompil
             const auto data = std::ranges::find_if(result.bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::ShaderData; });
             if (data == result.bindings.end() || first + layout.runtimeStateDwords > data->guestDescriptor.size()) throw std::runtime_error("vertex selector state lies outside the shader data");
             std::copy_n(runtimeSelectors.begin(), layout.runtimeStateDwords, data->guestDescriptor.begin() + first);
+        }
+    }
+    if (layout.liftedOffsetCount != 0u) {
+        const auto& values = artifact.liftedOffsetValues;
+        const auto first = layout.LiftedOffsetDword();
+        if (values.size() != layout.liftedOffsetCount) throw std::runtime_error("lifted load offsets do not match their layout");
+        if (layout.UsesPushData()) {
+            if ((first + layout.liftedOffsetCount) * sizeof(std::uint32_t) > result.pushConstants.size()) throw std::runtime_error("lifted load offsets lie outside the push data");
+            std::memcpy(result.pushConstants.data() + first * sizeof(std::uint32_t), values.data(), values.size() * sizeof(std::uint32_t));
+        } else {
+            const auto data = std::ranges::find_if(result.bindings, [](const DescriptorBinding& binding) { return binding.role == DescriptorRole::ShaderData; });
+            if (data == result.bindings.end() || first + layout.liftedOffsetCount > data->guestDescriptor.size()) throw std::runtime_error("lifted load offsets lie outside the shader data");
+            std::ranges::copy(values, data->guestDescriptor.begin() + first);
         }
     }
     result.shaderDataUserWords = std::move(bindings.shaderDataUserWords);
@@ -2911,6 +2930,7 @@ std::span<const std::uint32_t> GetPreparedCode(const SourceHandle& handle) {
 PreparedShaderInvocation::PreparedShaderInvocation(const RecompileRequest& request, const std::shared_ptr<const SourceHandle>& handle) : request(request), handle(handle) {
     this->request.context.linkedCallFallbacks = handle->source->linkedCallFallbacks;
     this->request.context.splitState = handle->source->splitState;
+    this->request.context.liftedOffsets = handle->source->liftedOffsets;
 }
 
 std::optional<PreparedShaderInvocation> PreparedShaderInvocation::TryCreate(const RecompileRequest& request, const std::shared_ptr<const SourceHandle>& handle) {

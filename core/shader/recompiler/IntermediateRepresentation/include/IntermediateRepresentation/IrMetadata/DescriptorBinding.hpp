@@ -37,6 +37,8 @@ struct IrDescriptorBinding {
     bool operator==(const IrDescriptorBinding& other) const = default;
 };
 
+inline constexpr std::uint32_t LiftedOffsetCapacity = 16;
+
 struct IrBindingLayout {
     std::uint32_t pushDataStartDword = PushData::NoStart;
     std::uint32_t stencilReferenceDword = PushData::NoStart;
@@ -45,6 +47,7 @@ struct IrBindingLayout {
     bool dispatchThreadLimit = false;
     std::uint32_t runtimeImageCount = 0;
     std::uint32_t runtimeStateDwords = 0;
+    std::uint32_t liftedOffsetCount = 0;
     std::vector<std::uint32_t> userDataRegisters;
     std::vector<IrDescriptorBinding> descriptors;
 
@@ -57,8 +60,11 @@ struct IrBindingLayout {
     [[nodiscard]] std::uint32_t RuntimeStateDword() const {
         return ImageMetadataDword() + runtimeImageCount * (sizeof(RuntimeAbi::ResourceMetadata) / sizeof(std::uint32_t));
     }
-    [[nodiscard]] std::uint32_t ShaderDataDwords() const {
+    [[nodiscard]] std::uint32_t LiftedOffsetDword() const {
         return RuntimeStateDword() + runtimeStateDwords;
+    }
+    [[nodiscard]] std::uint32_t ShaderDataDwords() const {
+        return LiftedOffsetDword() + liftedOffsetCount;
     }
     [[nodiscard]] bool UsesPushData() const {
         return pushDataStartDword != PushData::NoStart;
