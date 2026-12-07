@@ -112,11 +112,11 @@ VKAPI_ATTR VkResult VKAPI_CALL bindImageMemory(VkDevice, VkImage, VkDeviceMemory
     return VK_SUCCESS;
 }
 
-VkImage lastViewedImage = VK_NULL_HANDLE;
+std::map<VkImageView, VkImage> viewedImages;
 
 VKAPI_ATTR VkResult VKAPI_CALL createImageView(VkDevice, const VkImageViewCreateInfo* info, const VkAllocationCallbacks*, VkImageView* view) {
-    lastViewedImage = info->image;
     *view = newHandle<VkImageView>();
+    viewedImages[*view] = info->image;
     return VK_SUCCESS;
 }
 
@@ -476,7 +476,7 @@ void TestCopiedHtileProvesNoClear(const Context& context) {
     DepthSurfaceView(context, target);
     Require(std::ranges::find(clearedImages, image) == clearedImages.end(), "clear words that a copy wrote into an HTILE must not fast-clear its depth surface");
     const auto sampled = lookup(context, {target.address, FormatR32Float, extent.width, extent.height});
-    Require(sampled != nullptr && lastViewedImage == image, "the pending depth fixture needs the attachment's own sampled image");
+    Require(sampled != nullptr && viewedImages.contains(sampled->View()) && viewedImages.at(sampled->View()) == image, "the pending depth fixture needs the attachment's own sampled image");
     NoteHtileDepthClear(htile, bytes);
     std::array<DepthResultsQuery, 2> queries{{
         {target.address, target.address + 4u, sampled.get()},
