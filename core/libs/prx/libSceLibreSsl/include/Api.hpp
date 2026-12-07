@@ -290,13 +290,16 @@ struct LibreSslSslInternal {
     unsigned char beforeVerifyCallback[8];
     void* verifyCallback;
     void* infoCallback;
-    unsigned char beforeRwstate[52];
+    unsigned char beforeTlsextDebugArg[8];
+    void* tlsextDebugArg;
+    unsigned char beforeRwstate[36];
     int rwstate;
     unsigned char beforeShutdown[8];
     int shutdown;
     unsigned char beforeReadAhead[40];
     int readAhead;
-    unsigned char beforeAeadReadCtx[24];
+    int hit;
+    unsigned char beforeAeadReadCtx[20];
     void* aeadReadCtx;
     void* aeadWriteCtx;
     void* encWriteCtx;
