@@ -364,7 +364,7 @@ struct CertificateFixture {
             &version, &serial, &sigAlg, &issuer, &validity, &subject, &pubkey,
             nullptr, nullptr, &extStack, {},
         };
-        cert = LibreSslX509{&info, &sigAlg, &signature, 1, 1};
+        cert = LibreSslX509{&info, reinterpret_cast<LibreSslX509Algorithm*>(&sigAlg), &signature, 1, 1};
     }
 };
 
