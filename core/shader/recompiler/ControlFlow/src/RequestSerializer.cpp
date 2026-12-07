@@ -636,6 +636,7 @@ void writeMeshConfiguration(Writer& writer, const MeshConfiguration& configurati
     writer.WriteU32(configuration.provokingVertex);
     writer.WriteU32(configuration.esgsItemSize);
     writer.WriteU32(configuration.outputPrimitiveSize);
+    writer.WriteU32(configuration.verticesPerPrimitive);
 }
 
 MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
@@ -650,6 +651,7 @@ MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
     configuration.provokingVertex = reader.ReadU32();
     configuration.esgsItemSize = version >= 4u ? reader.ReadU32() : 4u;
     if (version >= 31u) configuration.outputPrimitiveSize = reader.ReadU32();
+    if (version >= 67u) configuration.verticesPerPrimitive = reader.ReadU32();
     return configuration;
 }
 
@@ -927,7 +929,7 @@ std::string RequestSerializer::Serialize(const RecompileRequest& request) const 
     Writer writer(buffer);
     writer.WriteU32(0x41505335u);
     const bool heapOptions = request.target.bindlessImages || !request.target.bindlessFragmentSubgroups;
-    writer.WriteU32(heapOptions ? 74u : 66u);
+    writer.WriteU32(heapOptions ? 74u : 67u);
     writeShaderBinary(writer, request.shader);
     writeGuestContext(writer, request.context);
     writeSpirvTarget(writer, request.target);
@@ -1007,7 +1009,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     Reader reader(decoded);
     if (reader.ReadU32() != 0x41505335u) throw std::runtime_error("invalid recompile request signature");
     const auto version = reader.ReadU32();
-    if (version < 1u || (version > 66u && version != 74u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
+    if (version < 1u || (version > 67u && version != 74u) || version == 50u || (version >= 58u && version <= 61u)) throw std::runtime_error("unsupported recompile request serialization version");
     DeserializedRequest result{};
     result.request.shader = readShaderBinary(reader, result.shaderCode, result.shaderHeader);
     result.request.context = readGuestContext(reader, result, version);

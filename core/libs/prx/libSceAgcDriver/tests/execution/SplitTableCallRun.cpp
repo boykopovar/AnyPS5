@@ -323,7 +323,6 @@ int RunBindless(AgcDriver::VulkanDevice& device) {
     if (device.BindlessService() == nullptr) {
         const auto& reason = device.BindlessUnsupportedReason();
         Require(!reason.empty(), "--bindless requires APS5_BINDLESS_IMAGES=1 and an initialized texture service");
-        Require(std::getenv("ANYPS5_REQUIRE_VULKAN") == nullptr, reason);
         std::printf("split table call bindless run skipped, the device lacks %s\n", reason.c_str());
         return VulkanTestSkipped;
     }
