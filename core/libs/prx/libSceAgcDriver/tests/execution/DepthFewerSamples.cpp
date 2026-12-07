@@ -743,14 +743,15 @@ void StencilWritingColorCollapses(std::uint32_t locations, const std::string& wh
 constexpr std::uint32_t TallerHeight = 8;
 constexpr std::string_view UnrecordedLocationsRefusal = "when no draw since its last other write recorded the sample locations it was rendered with";
 
-void AliasedTallerTargetRefusedThenShutdown() {
-    std::fill(PlaneStorage.begin(), PlaneStorage.end(), std::byte{0});
+void AliasedTallerTargetRefusedThenShutdown(bool discarded) {
+    ClearPlanes();
     const std::vector<std::pair<std::uint32_t, std::uint32_t>> taller{{0x007, ((TallerHeight - 1u) << 16u) | (Width - 1u)}};
-    const std::array<std::pair<DrawOptions, const char*>, 3> fills{{
+    std::array<std::pair<DrawOptions, const char*>, 3> fills{{
         {{.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = 0xa66au}, "the two-sample stencil fill of the 64x4 target at (-6,6) and (6,-6)"},
         {{.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = StandardTwoSampleLocations, .extra = taller}, "the two-sample stencil fill of a 64x8 target at the same address at the standard locations"},
         {{.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = 0xa66au}, "a second two-sample stencil draw of the 64x4 target at (-6,6) and (6,-6)"},
     }};
+    if (discarded) fills[2] = {{.color = reinterpret_cast<std::uintptr_t>(Unused.data()), .targetMask = 0, .depthControl = StencilEnable | Always, .stencilOperations = ReplaceWithTest, .stencilRefMask = CoverStencil | 0xff00u | 0xff0000u, .coverAll = true, .aaConfig = TwoSamples, .locations = 0xa66au, .extra = {{0x1c3, 0u}}}, "a two-sample stencil-writing draw of the 64x4 target under rasterizer discard at (-6,6) and (6,-6)"};
     for (const auto& [options, what] : fills) {
         std::vector<std::uint32_t> commands;
         AppendDraw(commands, options);
@@ -782,7 +783,7 @@ void AliasedTallerTargetRefusedThenShutdown() {
         if (barrier.perPixel != 2u) continue;
         for (const auto& location : barrier.locations) named += " (" + std::to_string(location.x) + ", " + std::to_string(location.y) + ")";
     }
-    Require(refusal.find(UnrecordedLocationsRefusal) != std::string::npos, "a stencil-tested color draw over a 64x8 two-sample target, after a draw into the 64x4 target at the same address that the 64x8 target was not drawn by, was not refused for its unrecorded sample locations; its stored-sample copy named" + (named.empty() ? std::string(" no two-sample locations") : named) + (refusal.empty() ? std::string() : ": " + refusal));
+    Require(refusal.find(UnrecordedLocationsRefusal) != std::string::npos, "a stencil-tested color draw over a 64x8 two-sample target, after a" + std::string(discarded ? " stencil-writing draw under rasterizer discard" : " draw") + " into the 64x4 target at the same address that the 64x8 target was not drawn by, was not refused for its unrecorded sample locations; its stored-sample copy named" + (named.empty() ? std::string(" no two-sample locations") : named) + (refusal.empty() ? std::string() : ": " + refusal));
     try {
         AgcDriverShutdown_nid_postfix();
     } catch (const std::exception& error) {
@@ -885,13 +886,14 @@ int main(int argc, char** argv) {
             std::puts("color draws that write the stencil of a two-sample target under a four-sample rasterizer wrote stored sample i from coverage sample i and left the stored depth as drawn, indirect draws with an empty record, two-sample and four-sample, kept the stored sample locations, and a later stencil-EQUAL color draw read the written stencil back");
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--aliased-target-locations") {
+        for (const bool discarded : {false, true}) {
+            if (argc != 2 || std::string_view(argv[1]) != (discarded ? "--aliased-target-locations-discarded" : "--aliased-target-locations")) continue;
             if (!SampleRateShading || !Placed(0xa66au, 2u)) {
                 std::puts("skipped, the aliased target case needs sampleRateShading and VK_EXT_sample_locations for two samples");
                 return VulkanTestSkipped;
             }
-            AliasedTallerTargetRefusedThenShutdown();
-            std::puts("a color draw over a two-sample target whose same-address alias was drawn after it was refused for its unrecorded sample locations");
+            AliasedTallerTargetRefusedThenShutdown(discarded);
+            std::puts(discarded ? "a color draw over a two-sample target whose same-address alias was drawn under rasterizer discard after it was refused for its unrecorded sample locations" : "a color draw over a two-sample target whose same-address alias was drawn after it was refused for its unrecorded sample locations");
             return 0;
         }
         if (Runs(SampleRateShading, "the color-writing draws over the two-sample target are skipped, the device lacks sampleRateShading")) {
