@@ -1734,6 +1734,17 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
     Journal::Instance().RecordGraphics(recipe, shaders);
 }
 
+static std::filesystem::path NativeJournalPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    std::error_code error;
+    auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal path", path, error);
+    return native;
+#else
+    return path;
+#endif
+}
+
 namespace {
 
 struct ComputeJournalScan {
@@ -1807,7 +1818,7 @@ ComputeJournalScan readComputeJournal(const std::filesystem::path& path, bool sa
 }
 
 std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path) {
-    auto scan = readComputeJournal(path, true);
+    auto scan = readComputeJournal(NativeJournalPath(path), true);
     Require(scan.complete, "the pipeline journal scan was incomplete");
     return std::move(scan.pipelines);
 }
@@ -1832,7 +1843,8 @@ std::optional<JournalComputeRecipes> ReadJournalComputeRecipes(const std::filesy
     }
 }
 
-std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline) {
+std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& requested, const JournalComputePipeline& pipeline) {
+    const auto path = NativeJournalPath(requested);
     Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
     std::ifstream file(path, std::ios::binary);
     Require(file.good(), "cannot open the pipeline journal");
