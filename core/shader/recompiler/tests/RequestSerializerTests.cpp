@@ -905,7 +905,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 69u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 69u, 72u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1377,7 +1377,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{69u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{69u, 3u}, std::pair{74u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1497,6 +1497,18 @@ void VerifyBindlessTarget() {
     }
     request.target.bindlessImages = false;
     Require(!serializer.Deserialize(serializer.Serialize(request)).request.target.bindlessImages);
+    ShaderRecompiler::RecompileRequest mesh{};
+    mesh.shader.stage = ShaderRecompiler::ShaderStage::Mesh;
+    mesh.graphics.emplace();
+    mesh.graphics->mesh = ShaderRecompiler::MeshConfiguration{4u, 21u, 63u, 64u, 21u, 64u, 256u, 0u, 12u, 3u, 5u};
+    mesh.target.descriptorLimits = ShaderRecompiler::DescriptorTargetLimits{.heapSampledImages = 1024u};
+    for (const bool bindless : {false, true}) {
+        mesh.target.bindlessImages = bindless;
+        const auto encoded = serializer.Serialize(mesh);
+        const auto replay = serializer.Deserialize(encoded);
+        Require(replay.request.target.bindlessImages == bindless && replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
+        Require(serializer.Serialize(replay.request) == encoded);
+    }
 }
 
 void VerifyMeshAcrossTargetVersions() {
