@@ -8,6 +8,7 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +25,19 @@ namespace {
 
 using AgcDriver::Graphics::Require;
 using ShaderRecompiler::ShaderStage;
+
+PFN_vkGetDeviceProcAddr realDeviceProc = nullptr;
+std::atomic<int> queueWaitIdleCalls = 0;
+
+VKAPI_ATTR VkResult VKAPI_CALL CountQueueWaitIdle(VkQueue) {
+    ++queueWaitIdleCalls;
+    return VK_SUCCESS;
+}
+
+VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL CountingDeviceProc(VkDevice device, const char* name) {
+    if (std::string_view(name) == "vkQueueWaitIdle") return reinterpret_cast<PFN_vkVoidFunction>(&CountQueueWaitIdle);
+    return realDeviceProc(device, name);
+}
 
 constexpr std::uint32_t Threads = 64;
 
@@ -156,8 +170,10 @@ int main(int argc, char** argv) {
         Require(exp2.compared == 254u, "f32 exp2 probe: wrong number of compared results");
         Require(exp2.mismatches == 0u, "f32 exp2 probe: range-reduced path changed an integer result");
         const auto hostExp2 = AgcDriver::ProbeFloat32HostExp2(*device, target, true);
-        Require(target.float32HostExp2 == (hostExp2.mismatches == 0u) || std::getenv("APS5_NO_HOST_F32_EXP2") != nullptr, "f32 exp2 probe: the device target does not follow the host probe");
-        const auto context = device->graphicsContext();
+        Require(target.float32HostExp2 == (!hostExp2.timedOut && hostExp2.mismatches == 0u) || std::getenv("APS5_NO_HOST_F32_EXP2") != nullptr, "f32 exp2 probe: the device target does not follow the host probe");
+        auto context = device->graphicsContext();
+        realDeviceProc = context.deviceProc;
+        context.deviceProc = &CountingDeviceProc;
         const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         VkFence fence = VK_NULL_HANDLE;
         AgcDriver::Graphics::Check(context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &fence), "vkCreateFence f32 exp2 timeout");
@@ -167,6 +183,7 @@ int main(int argc, char** argv) {
             std::_Exit(1);
         }
         Require(!timedWait.get(), "f32 exp2 probe: an unsignaled fence counted as a finished probe");
+        Require(queueWaitIdleCalls == 0, "f32 exp2 probe: the timed-out wait waited for the queue");
         Require(context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus")(context.device, fence) == VK_NOT_READY, "f32 exp2 probe: the timed-out wait released or signaled the fence");
         context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
         if (!supports(spv::CapabilityFloat16) || !supports(spv::CapabilityRoundingModeRTE) || !supports(spv::CapabilityDenormPreserve)) {
