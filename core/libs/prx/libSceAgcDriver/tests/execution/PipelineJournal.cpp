@@ -1683,7 +1683,16 @@ int main(int argc, char** argv) {
                         std::ifstream source(journal, std::ios::binary);
                         const std::vector<char> bytes((std::istreambuf_iterator<char>(source)), std::istreambuf_iterator<char>());
                         Require(bytes.size() >= JournalHeaderBytes, "could not read the journal for the coverage fixture");
-                        for (const auto byte : bytes) file.push_back(static_cast<std::byte>(byte));
+                        const auto* data = reinterpret_cast<const std::byte*>(bytes.data());
+                        file.assign(data, data + JournalHeaderBytes);
+                        for (std::size_t cursor = JournalHeaderBytes; bytes.size() - cursor >= sizeof(JournalRecordHeader);) {
+                            JournalRecordHeader record{};
+                            std::memcpy(&record, data + cursor, sizeof(record));
+                            const auto recordBytes = JournalRecordBytes(record.payloadBytes);
+                            Require(recordBytes <= bytes.size() - cursor, "the journal for the coverage fixture ends inside a record");
+                            if (record.kind == JournalModuleRecord) file.insert(file.end(), data + cursor, data + cursor + recordBytes);
+                            cursor += recordBytes;
+                        }
                     }
                     for (std::size_t index = 0; index < generated.size(); ++index) {
                         std::vector<std::byte> module(32u);
@@ -1815,6 +1824,9 @@ int main(int argc, char** argv) {
                     AppendLargeSavedRequests(path, input);
                 }
                 Require(!RunOnPipelineJournalWriter({}, 0), "the journal writer accepted an empty input callback");
+                device->Dispatch(shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(code.data()));
+                device->WaitIdle();
+                FlushPipelineJournal();
                 std::ifstream journal(PipelineJournalPath(), std::ios::binary);
                 std::array<std::uint64_t, 4> journalHeader{};
                 journal.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
