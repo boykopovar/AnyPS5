@@ -1121,10 +1121,12 @@ void ComputeInputIdentityTests() {
     Require(check().matched == 1, "a repeated compute record hid its matching request");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
-    Require(check().matched == 0, "an input with different push constants matched the journal");
+    const auto mismatchedPush = check();
+    Require(mismatchedPush.readable && mismatchedPush.compute == 1 && mismatchedPush.matched == 0, "an input with different push constants matched the journal or was not read");
     recipe.pushConstants = pushConstants;
     writeStore(false);
-    Require(check().matched == 0, "a compute input without its request matched the journal");
+    const auto missingRequest = check();
+    Require(missingRequest.readable && missingRequest.compute == 1 && missingRequest.matched == 0, "a compute input without its request matched the journal or was not read");
     writeStore(true);
     const auto journalSize = std::filesystem::file_size(journalPath);
     {
@@ -1174,21 +1176,28 @@ void WarmMemoryCapTests(const char* tool, const std::filesystem::path& directory
         device->WaitIdle();
         AgcDriver::Graphics::FlushPipelineJournal();
     }
-    const auto warm = [&](const char* cap, int expectedStatus) {
-        std::array<std::string, 13> arguments{tool, "--cache-root", directory.string(), "--workers", "2",
+    const auto warm = [&](const char* cap, int expectedStatus, bool dryRun = false) {
+        std::vector<std::string> arguments{tool, "--cache-root", directory.string(), "--workers", "2",
             "--reserve-mib", "1024", "--stop-free-mib", "512", "--kill-free-mib", "256", "--memory-cap-mib", cap};
-        std::array<char*, arguments.size() + 1> argv{};
-        for (std::size_t index = 0; index < arguments.size(); ++index) argv[index] = arguments[index].data();
+        if (dryRun) arguments.emplace_back("--dry-run");
+        std::vector<char*> argv;
+        for (auto& argument : arguments) argv.push_back(argument.data());
+        argv.push_back(nullptr);
         pid_t child = 0;
         Require(posix_spawn(&child, tool, nullptr, nullptr, argv.data(), *_NSGetEnviron()) == 0, "could not start the pipeline warmer");
         int status = 0;
         pid_t waited;
         do { waited = waitpid(child, &status, 0); } while (waited == -1 && errno == EINTR);
         Require(waited == child && WIFEXITED(status) && WEXITSTATUS(status) == expectedStatus,
-                std::string("unexpected pipeline warm status with a ") + cap + " MiB process cap");
+                std::string("unexpected pipeline warm status with a ") + cap + " MiB process cap" + (dryRun ? " in a dry run" : ""));
     };
     warm("1", 3);
     warm("2048", 0);
+    const auto lockPath = AgcDriver::Graphics::PipelineJournalPath().parent_path() / "pipelines.journal.users";
+    std::filesystem::remove(lockPath);
+    Require(std::filesystem::create_directory(lockPath), "could not set up a cache lock that cannot be opened");
+    warm("2048", 1, true);
+    std::filesystem::remove(lockPath);
 }
 #endif
 

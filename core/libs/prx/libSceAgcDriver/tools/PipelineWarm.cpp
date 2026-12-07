@@ -326,10 +326,15 @@ int Run(const Options& options) {
     const auto cap = options.dryRun ? 0 : AgcDriver::PipelineWarm::MemoryCapBytes(available, options);
     const ProcessBounds bounds(options, cap);
     if (!sourcePath.empty()) std::filesystem::create_directories(directory);
-    const auto use = AgcDriver::Graphics::PipelineJournalUse::TryAcquire(directory, AgcDriver::Graphics::PipelineJournalUse::Mode::Exclusive);
+    auto useFailure = AgcDriver::Graphics::PipelineJournalUse::Failure::Io;
+    const auto use = AgcDriver::Graphics::PipelineJournalUse::TryAcquire(directory, AgcDriver::Graphics::PipelineJournalUse::Mode::Exclusive, &useFailure);
     if (use == nullptr) {
-        std::fprintf(stderr, "pipeline warm: another process (a title or a warm) uses %s; not starting\n", directory.string().c_str());
-        return InUse;
+        if (useFailure == AgcDriver::Graphics::PipelineJournalUse::Failure::Contended) {
+            std::fprintf(stderr, "pipeline warm: another process (a title or a warm) uses %s; not starting\n", directory.string().c_str());
+            return InUse;
+        }
+        std::fprintf(stderr, "pipeline warm: cannot open the cache-use lock in %s; every mode, --dry-run and --probe included, needs a writable cache directory to hold its claim\n", directory.string().c_str());
+        return Failed;
     }
     Watchdog watchdog(options, bounds);
     std::unique_ptr<AgcDriver::Graphics::PipelineJournalUse> sourceUse;
@@ -398,11 +403,15 @@ int Run(const Options& options) {
     std::fflush(stdout);
     if (samplingFailed) return Failed;
     if (stopped || journal.replayMemoryRefused != 0) return Memory;
-    if (!journal.loadedHeaderValid) {
-        std::fputs("pipeline warm: the pipeline journal is unreadable or incompatible with this device\n", stderr);
-        return Failed;
+    switch (AgcDriver::PipelineWarm::JudgeJournal(journal.loadedHeaderValid, journal.replayFailed, journal.replayRejected)) {
+        case AgcDriver::PipelineWarm::JournalOutcome::Done: return Done;
+        case AgcDriver::PipelineWarm::JournalOutcome::Uncovered:
+            std::fprintf(stderr, "pipeline warm: %llu journal records were rejected (a missing or unreadable module, or a record this device cannot build); their pipelines stay unbuilt\n", static_cast<unsigned long long>(journal.replayRejected));
+            return Uncovered;
+        case AgcDriver::PipelineWarm::JournalOutcome::Failed: break;
     }
-    return journal.replayFailed != 0 ? Failed : Done;
+    if (!journal.loadedHeaderValid) std::fputs("pipeline warm: the pipeline journal is unreadable or incompatible with this device\n", stderr);
+    return Failed;
 }
 
 }
@@ -416,7 +425,7 @@ int main(int argc, char** argv) {
                          "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
                          "Use --retranslate OLDKEY or --inputs FILE to translate recorded compute and graphics requests into the current key.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
-                         "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs, 6 deferred inputs.\n";
+                         "Exit codes: 0 done, 1 failed, 2 no input, 3 stopped or refused for memory, 4 the cache is in use, 5 uncovered inputs or journal records rejected and left unbuilt, 6 deferred inputs.\n";
             return Done;
         }
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", options.cacheRoot.string(), false);
