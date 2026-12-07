@@ -1486,15 +1486,26 @@ private:
                 outcome("rejected", result == nullptr ? "(module unreadable)" : "(no bindless heap)");
                 return;
             }
-            const auto replayed = hooks.compute(*result, entry.pushConstants);
-            const bool built = replayed == PipelineReplayOutcome::Built;
-            (built ? counters.compute : counters.present).fetch_add(1, std::memory_order_relaxed);
-            switch (replayed) {
-                case PipelineReplayOutcome::Built: outcome("built"); break;
-                case PipelineReplayOutcome::Present: outcome("present"); break;
-                case PipelineReplayOutcome::Building: break;
-                case PipelineReplayOutcome::Empty: outcome("empty"); break;
-                case PipelineReplayOutcome::Refused: outcome("refused", "(admission or memory)"); break;
+            switch (hooks.compute(*result, entry.pushConstants)) {
+                case PipelineReplayOutcome::Built:
+                    counters.compute.fetch_add(1, std::memory_order_relaxed);
+                    outcome("built");
+                    break;
+                case PipelineReplayOutcome::Present:
+                    counters.present.fetch_add(1, std::memory_order_relaxed);
+                    outcome("present");
+                    break;
+                case PipelineReplayOutcome::Building:
+                    counters.present.fetch_add(1, std::memory_order_relaxed);
+                    break;
+                case PipelineReplayOutcome::Empty:
+                    counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                    outcome("empty");
+                    break;
+                case PipelineReplayOutcome::Refused:
+                    counters.rejected.fetch_add(1, std::memory_order_relaxed);
+                    outcome("refused", "(admission or memory)");
+                    break;
             }
             return;
         }
