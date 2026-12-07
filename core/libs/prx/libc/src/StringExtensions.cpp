@@ -116,7 +116,8 @@ char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     }
     if (name.size() >= 1024) { errno = 63; return nullptr; }
     const std::string text(name);
-    if (!GuestCopyOut_nid_no_patch(buffer, text.c_str(), text.size() + 1)) { errno = 14; return nullptr; }
+    if (!GuestWritable_nid_no_patch(buffer, text.size() + 1) ||
+        !GuestCopyOut_nid_no_patch(buffer, text.c_str(), text.size() + 1)) { errno = 14; return nullptr; }
     return buffer;
 }
 

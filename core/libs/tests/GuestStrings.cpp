@@ -347,6 +347,10 @@ static void CheckBasenameGuestPath() {
     char buffer[1024];
     *__error_nid_postfix() = 71;
     Require(basename_r_nid_postfix(path, buffer) == buffer && std::strcmp(buffer, "b") == 0 && *__error_nid_postfix() == 71);
+    char* partial = memory + page - 2;
+    std::memcpy(partial, "ke", 2);
+    *__error_nid_postfix() = 0;
+    Require(basename_r_nid_postfix("abc", partial) == nullptr && *__error_nid_postfix() == 14 && std::memcmp(partial, "ke", 2) == 0);
 #ifdef _WIN32
     VirtualFree(memory, 0, MEM_RELEASE);
 #else
