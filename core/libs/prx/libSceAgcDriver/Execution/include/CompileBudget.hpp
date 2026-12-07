@@ -172,7 +172,7 @@ public:
         Background* held;
     };
 
-    explicit CompileMemory(Headroom headroom, std::chrono::milliseconds poll = std::chrono::milliseconds(500), std::uint64_t reserve = 0, Headroom jobHeadroom = {}) : headroom(std::move(headroom)), jobHeadroom(std::move(jobHeadroom)), poll(poll), reserve(reserve) {}
+    explicit CompileMemory(Headroom headroom, std::chrono::milliseconds poll = std::chrono::milliseconds(500), std::uint64_t reserve = 0, Headroom jobHeadroom = {}, std::chrono::milliseconds retryDrainTimeout = RetryDrainTimeout) : headroom(std::move(headroom)), jobHeadroom(std::move(jobHeadroom)), poll(poll), retryDrainTimeout(retryDrainTimeout), reserve(reserve) {}
 
     VkResult Compile(std::uint64_t spirvBytes, const char* what, const std::function<VkResult()>& create) {
         if (current != nullptr && &current->memory == this) return create();
@@ -201,8 +201,8 @@ public:
             ++retrying;
             leave.retrying = true;
             ++retries;
-            std::fprintf(stderr, "[pipeline-compile] %s returned %d for %llu SPIR-V bytes; waiting up to %lld ms for %llu background compiles before retrying once\n", what, static_cast<int>(result), static_cast<unsigned long long>(spirvBytes), static_cast<long long>(RetryDrainTimeout.count()), static_cast<unsigned long long>(background));
-            changed.wait_for(lock, RetryDrainTimeout, [&] { return background == 0; });
+            std::fprintf(stderr, "[pipeline-compile] %s returned %d for %llu SPIR-V bytes; waiting up to %lld ms for %llu background compiles before retrying once\n", what, static_cast<int>(result), static_cast<unsigned long long>(spirvBytes), static_cast<long long>(retryDrainTimeout.count()), static_cast<unsigned long long>(background));
+            ++(changed.wait_for(lock, retryDrainTimeout, [&] { return background == 0; }) ? drainedRetries : expiredRetries);
         }
         return create();
     }
@@ -227,6 +227,16 @@ public:
         return retries;
     }
 
+    std::uint64_t DrainedRetries() const {
+        std::lock_guard lock(mutex);
+        return drainedRetries;
+    }
+
+    std::uint64_t ExpiredRetries() const {
+        std::lock_guard lock(mutex);
+        return expiredRetries;
+    }
+
     std::uint64_t Skipped() const {
         std::lock_guard lock(mutex);
         return skipped;
@@ -248,6 +258,7 @@ private:
     Headroom headroom;
     Headroom jobHeadroom;
     std::chrono::milliseconds poll;
+    std::chrono::milliseconds retryDrainTimeout;
     std::uint64_t reserve;
     std::uint64_t background = 0;
     std::uint64_t backgroundWaiting = 0;
@@ -256,6 +267,8 @@ private:
     std::uint64_t foregroundBytes = 0;
     std::uint64_t retrying = 0;
     std::uint64_t retries = 0;
+    std::uint64_t drainedRetries = 0;
+    std::uint64_t expiredRetries = 0;
     std::uint64_t skipped = 0;
 };
 
