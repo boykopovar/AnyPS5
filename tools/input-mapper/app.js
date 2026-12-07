@@ -19,6 +19,12 @@ const snapshot = () => ({
     titleId: byId('profile-title-id').value
 });
 let savedConfiguration = snapshot();
+const recoveryKey = 'anyps5-controls-draft';
+const maximumDraftLength = 4 * 1024 * 1024;
+const settingNames = new Set(settingDefinitions.map(({name}) => name));
+const pendingRecovery = byId('draft-dialog');
+let pendingDraft = readDraft();
+let storedDraft = pendingDraft?.raw;
 let replacementRequest = 0;
 let captureTarget;
 let captureButton;
@@ -131,6 +137,68 @@ function element(tag, text, className) {
 function isDirty(includeTitleId = true) {
     return mappingSnapshot() !== savedConfiguration.mapping ||
         (includeTitleId && byId('profile-title-id').value !== savedConfiguration.titleId);
+}
+
+function readDraft() {
+    try {
+        const raw = sessionStorage.getItem(recoveryKey);
+        if (!raw || raw.length > maximumDraftLength) return;
+        const draft = JSON.parse(raw);
+        if (draft?.version !== 1 || typeof draft.titleId !== 'string' ||
+            typeof draft.mappingDirty !== 'boolean' || typeof draft.titleDirty !== 'boolean' ||
+            (!draft.mappingDirty && !draft.titleDirty)) return;
+        if (!Array.isArray(draft.entries) || !draft.entries.every(entry => entry && actions.includes(entry.action) &&
+            (entry.type === '' || typesForAction(entry.action).includes(entry.type)) && typeof entry.value === 'string')) return;
+        if (!Array.isArray(draft.settings) || !draft.settings.every(item => item && settingNames.has(item.name) &&
+            typeof item.value === 'string') || new Set(draft.settings.map(({name}) => name)).size !== draft.settings.length) return;
+        if (!Array.isArray(draft.controllerRemaps) || !draft.controllerRemaps.every(item => item &&
+            sdlControllerButtons.includes(item.button) && controllerDestinations.includes(item.destination)) ||
+            new Set(draft.controllerRemaps.map(({button}) => button)).size !== draft.controllerRemaps.length) return;
+        return {draft, raw};
+    } catch {}
+}
+
+function storeDraft() {
+    if (pendingDraft) return;
+    const {mapping, titleId} = snapshot();
+    const mappingDirty = mapping !== savedConfiguration.mapping;
+    const titleDirty = titleId !== savedConfiguration.titleId;
+    try {
+        if (mappingDirty || titleDirty) {
+            const raw = JSON.stringify({version: 1, titleId, entries, settings, controllerRemaps, mappingDirty, titleDirty});
+            if (raw !== storedDraft && raw.length <= maximumDraftLength) {
+                sessionStorage.setItem(recoveryKey, raw);
+                storedDraft = raw;
+            }
+        } else if (storedDraft !== undefined) {
+            sessionStorage.removeItem(recoveryKey);
+            storedDraft = undefined;
+        }
+    } catch {}
+}
+
+function resolveDraft(restore) {
+    if (!pendingDraft) return;
+    const {draft} = pendingDraft;
+    pendingDraft = undefined;
+    pendingRecovery.close();
+    if (restore) {
+        entries = draft.entries.map(({action, type, value}) => ({action, type, value}));
+        settings = draft.settings.map(({name, value}) => ({name, value}));
+        controllerRemaps = draft.controllerRemaps.map(({button, destination}) => ({button, destination}));
+        byId('profile-title-id').value = draft.titleId;
+        savedConfiguration = {
+            mapping: draft.mappingDirty ? undefined : mappingSnapshot(),
+            titleId: draft.titleDirty ? undefined : draft.titleId
+        };
+        renderControllerRemaps();
+        renderInputSettings();
+        render();
+        setStatus('draftRestored');
+    } else {
+        storeDraft();
+    }
+    byId('content').focus({preventScroll: true});
 }
 
 async function confirmReplacement(dirty) {
@@ -462,6 +530,7 @@ function updateOutput() {
     const invalidSettings = new Set(settingErrors.map(error => settings[error.index].name));
     for (const [name, control] of settingControls) control.setAttribute('aria-invalid', String(invalidSettings.has(name)));
     filterActions();
+    storeDraft();
 }
 
 function cancelCapture(message) {
@@ -578,6 +647,7 @@ byId('download').addEventListener('click', () => {
     setTimeout(() => URL.revokeObjectURL(url), 1000);
     savedConfiguration = snapshot();
     saveRequest++;
+    storeDraft();
     setStatus('downloaded');
 });
 byId('copy').addEventListener('click', async () => {
@@ -588,6 +658,7 @@ byId('copy').addEventListener('click', async () => {
         await navigator.clipboard.writeText(content);
         if (request !== saveRequest) return;
         savedConfiguration.mapping = copiedMapping;
+        storeDraft();
         setStatus('copied');
     } catch {
         if (request !== saveRequest) return;
@@ -636,4 +707,8 @@ function updateClock() {
 }
 updateClock();
 setInterval(updateClock, 60000);
+byId('restore-draft').addEventListener('click', () => resolveDraft(true));
+byId('discard-draft').addEventListener('click', () => resolveDraft(false));
+pendingRecovery.addEventListener('cancel', event => event.preventDefault());
 applyLocale();
+if (pendingDraft) pendingRecovery.showModal();
