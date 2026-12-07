@@ -886,6 +886,15 @@ void htileDescriptorProofTests() {
         NoteHtileDepthClear(address, bytes);
         Require(keysOf(resource, 0xc0c0c0c0u) == DccKeys::Uncompressed, name + " over a recorded fill must read words that prove no HTILE clear as stored");
         forget();
+        NoteCopyDestination(address + bytes / 2u, 16u);
+        Require(keysOf(resource, 0xc0c0c0c0u) == DccKeys::Clear1111, name + " over copied uniform DCC keys of a clear to 1111 must keep the DCC clear, not read the texels as stored");
+        stored(resource, name + " over copied words that look like an HTILE clear");
+        {
+            PendingHtileFill fill;
+            NoteHtileDepthClear(address, bytes, 0u, fill.note);
+            Require(keysOf(resource, 0xc0c0c0c0u) == DccKeys::Uncompressed, name + " over copied words under a fill whose dispatch is not recorded yet must read the texels as stored");
+        }
+        forgetCopies();
     }
 
     NoteCopyDestination(address + bytes / 2u, 16u);

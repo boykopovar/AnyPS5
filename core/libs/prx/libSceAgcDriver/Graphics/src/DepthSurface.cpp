@@ -5630,12 +5630,16 @@ HtileSample SampledHtileClear(const GuestTextureResource& resource) {
     }
     if (!GuestMemory::Accessible(reinterpret_cast<const void*>(resource.dccAddress), bytes)) return notProved();
     if (!GuestMemory::GpuMutex().HeldByThisThread()) return notProved();
-    if (guarded()) return HtileSample::Stored;
     const std::span words(reinterpret_cast<const std::uint32_t*>(resource.dccAddress), bytes / sizeof(std::uint32_t));
     const auto proves = [&](float depth) { return std::ranges::any_of(std::array{true, false}, [&](bool depthOnly) { return std::ranges::all_of(words, [&](std::uint32_t word) { return htileProvesClear(word, depthOnly, depth); }); }); };
     const bool zero = proves(0.0f);
     const bool one = !zero && proves(1.0f);
-    if (!zero && !one) return notProved();
+    if (!zero && !one) {
+        if (!descriptorHtile) return HtileSample::Stored;
+        const bool htileOwned = HtileFillPendingOver(resource.dccAddress, bytes) || (registeredHtileFills.load(std::memory_order_acquire) != 0u && covered());
+        return htileOwned ? HtileSample::Stored : HtileSample::Unknown;
+    }
+    if (guarded()) return HtileSample::Stored;
     if (!descriptorHtile && !covered()) return HtileSample::Unknown;
     return zero ? HtileSample::ClearZero : HtileSample::ClearOne;
 }
