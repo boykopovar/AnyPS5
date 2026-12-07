@@ -89,6 +89,18 @@ alignas(256) constexpr std::array<std::uint32_t, 22> UserLoad{
     0x80010a00u, 0x7e1c02ffu, 0x600d600du, 0xe0700010u, 0x80010e00u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 6> VertexCode{
+    0xe0382000u, 0x80000005u, 0xbf8c3f70u, 0xf80008cfu, 0x03020100u, 0xbf810000u,
+};
+
+constexpr std::array<std::uint32_t, 3> PixelExport{0x7e0e02f2u, 0xf800180fu, 0x07070707u};
+
+alignas(256) constexpr std::array<std::array<float, 4>, 3> Triangle{{{-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}}};
+
+constexpr std::uint32_t TargetWidth = 64;
+constexpr std::uint32_t TargetHeight = 16;
+alignas(256) std::array<std::byte, TargetWidth * TargetHeight * 4> Pixels{};
+
 constexpr std::size_t Word3Read = 8;
 constexpr std::uint32_t MoveWord3 = 0xbe8b03ffu;
 
@@ -116,7 +128,7 @@ const char* Name(Path path) {
         case Path::Runtime: return "run-time V#";
         case Path::ConstantWord3: return "run-time V# with a constant word 3";
         case Path::Specialized: return "specialized V#";
-        case Path::Registration: return "registration-module V#";
+        case Path::Registration: return "registration-module V# in a pixel shader";
     }
     return "";
 }
@@ -132,7 +144,53 @@ std::string Hex(std::uint32_t value) {
     return text;
 }
 
-ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::span<const std::uint32_t> code, Path path, const std::array<std::uint32_t, 4>& descriptor) {
+struct VertexStage {
+    ShaderRecompiler::RecompileResult result;
+    std::uint32_t push = 0;
+};
+
+VertexStage CompileVertex(AgcDriver::VulkanDevice& device) {
+    const auto address = reinterpret_cast<std::uintptr_t>(Triangle.data());
+    const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>((address >> 32u) & 0xffffu) | (16u << 16u), static_cast<std::uint32_t>(Triangle.size()), 0x01016facu};
+    const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(VertexCode.data()), std::as_bytes(std::span(VertexCode))}}};
+    ShaderRecompiler::RecompileRequest request{
+        {ShaderStage::Vertex, reinterpret_cast<std::uintptr_t>(VertexCode.data()), VertexCode, 0, {}},
+        {64, 0, userData, std::nullopt, std::nullopt, ShaderRecompiler::ShaderVertexStageInfo{}, memory},
+        device.Target(),
+        {0, 0, 0, 64}
+    };
+    request.useCache = false;
+    VertexStage stage{ShaderRecompiler::Recompile(request)};
+    stage.push = static_cast<std::uint32_t>(stage.result.pushConstants.size());
+    return stage;
+}
+
+void Draw(AgcDriver::VulkanDevice& device, const VertexStage& vertex, const ShaderRecompiler::RecompileResult& pixel) {
+    const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
+        {ShaderStage::Vertex, &vertex.result, 0},
+        {ShaderStage::Fragment, &pixel, PixelPushOffset(vertex.push, device.Target())}
+    }};
+    AgcDriver::Graphics::State state{};
+    state.stages = {AgcDriver::Graphics::ShaderPath::Vertex, 0u, 64u, 64u, std::nullopt, std::nullopt};
+    state.color = {reinterpret_cast<std::uintptr_t>(Pixels.data()), {TargetWidth, TargetHeight}, VK_FORMAT_R8G8B8A8_UNORM, Pixels.size(), 0xe4u};
+    state.colors = {state.color};
+    state.hasColorTarget = true;
+    state.renderExtent = {TargetWidth, TargetHeight};
+    state.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    state.viewport = {0, static_cast<float>(TargetHeight), static_cast<float>(TargetWidth), -static_cast<float>(TargetHeight), 0, 1};
+    state.negativeOneToOne = false;
+    state.scissor = {{0, 0}, {1u, 1u}};
+    state.cullMode = VK_CULL_MODE_NONE;
+    state.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    state.blend.colorWriteMask = 15;
+    state.blends = {state.blend};
+    state.blendConstants = {};
+    const AgcDriver::Pm4::DrawParameters draw{0, static_cast<std::uint32_t>(Triangle.size()), 0, 1, 0, false};
+    device.Draw(state, draw, shaders);
+    device.WaitIdle();
+}
+
+ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, GuestBlock& guest, std::span<const std::uint32_t> code, Path path, const std::array<std::uint32_t, 4>& descriptor, std::uint32_t vertexPush) {
     const auto control = Descriptor(guest.Control().data(), 0u, static_cast<std::uint32_t>(guest.Control().size_bytes()), 0x31016facu);
     const auto output = Descriptor(guest.Output().data(), 0u, static_cast<std::uint32_t>(guest.Output().size_bytes()), 0x31016facu);
     std::array<std::uint32_t, 12> userData{};
@@ -140,9 +198,27 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, Guest
     std::copy(output.begin(), output.end(), userData.begin() + 4);
     if (path == Path::Specialized || path == Path::Registration) std::copy(descriptor.begin(), descriptor.end(), userData.begin() + 8);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
+    if (path == Path::Registration) {
+        ShaderRecompiler::ShaderPixelStageInfo pixel{};
+        pixel.wave32 = false;
+        pixel.inputAddr = ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionX) | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::PositionY);
+        pixel.posX = true;
+        pixel.posY = true;
+        pixel.targetOutputMode[0] = 9;
+        pixel.targetExportMapping.fill(0xe4u);
+        auto target = device.Target();
+        target.registrationModules = true;
+        ShaderRecompiler::RecompileRequest request{
+            {ShaderStage::Fragment, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
+            {64, 0, userData, std::nullopt, pixel, std::nullopt, memory},
+            target,
+            PixelPushLayout(vertexPush, target)
+        };
+        request.useCache = false;
+        return ShaderRecompiler::Recompile(request);
+    }
     const ShaderRecompiler::ShaderComputeStageInfo compute{{1, 1, 1}, 0u, {false, false, false}, false, 1};
     auto target = device.ComputeTarget(32);
-    target.registrationModules = path == Path::Registration;
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {32, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -154,6 +230,8 @@ ShaderRecompiler::RecompileResult Compile(AgcDriver::VulkanDevice& device, Guest
 }
 
 void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
+    std::optional<VertexStage> vertex;
+    if (path == Path::Registration) vertex = CompileVertex(device);
     for (const auto& row : Rows) {
         const auto descriptor = Descriptor(guest.Data().data(), row.input[0], row.input[1], row.input[2]);
         std::copy(descriptor.begin(), descriptor.end(), guest.Control().begin());
@@ -166,6 +244,7 @@ void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
             words.insert(words.begin() + Word3Read, {MoveWord3, row.input[2]});
         }
         if (path == Path::Specialized || path == Path::Registration) words.assign(UserLoad.begin(), UserLoad.end());
+        if (path == Path::Registration) words.insert(words.end() - 1, PixelExport.begin(), PixelExport.end());
         alignas(256) std::array<std::uint32_t, 32> code{};
         std::copy(words.begin(), words.end(), code.begin());
         const std::span<const std::uint32_t> program(code.data(), words.size());
@@ -173,16 +252,21 @@ void Loads(AgcDriver::VulkanDevice& device, GuestBlock& guest, Path path) {
         const bool specialized = path == Path::Specialized || path == Path::Registration;
         std::optional<ShaderRecompiler::RecompileResult> shader;
         try {
-            shader = Compile(device, guest, program, path, descriptor);
+            shader = Compile(device, guest, program, path, descriptor, vertex ? vertex->push : 0u);
         } catch (const std::runtime_error& error) {
             const std::string message(error.what());
             Require(!row.expected && specialized && message.find("buffer specialization has a reserved component selector") != std::string::npos, context + ": the compile failed: " + message);
             continue;
         }
         Require(row.expected || !specialized, context + ": a reserved selector was specialized");
+        Require(path != Path::Registration || shader->registrationModule, context + ": the pixel shader was not emitted in registration form");
         std::fill(guest.Output().begin(), guest.Output().end(), Fill);
-        device.Dispatch(*shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(program.data()));
-        device.WaitIdle();
+        if (vertex) {
+            Draw(device, *vertex, *shader);
+        } else {
+            device.Dispatch(*shader, 1, 1, 1, {}, reinterpret_cast<std::uintptr_t>(program.data()));
+            device.WaitIdle();
+        }
         if (!row.expected) {
             Require(std::all_of(guest.Output().begin(), guest.Output().end(), [](std::uint32_t word) { return word == Fill; }), context + ": a reserved selector did not stop the invocation before its stores");
             continue;
