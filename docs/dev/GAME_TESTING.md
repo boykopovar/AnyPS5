@@ -13,6 +13,10 @@ onto a different target. Exit status 1 lists differences to review. Status 2 mea
 
 - Build `main` or the PR head in a clean worktree. With `BUILD_TESTING=OFF`, build the `libs` target explicitly. With `BUILD_TESTING=ON`, the default build includes it. If a new test breaks the build, `cmake --build build --target libs relinker` is enough to convert and run a title.
 - In the worktree, run `python3 tools/check_main_sync.py --fetch` on Linux or `py -3 tools/check_main_sync.py --fetch` on Windows. The command reports whether the branch is in step with upstream `main`.
+  With `--fetch`, the tool fetches from `upstream` if it exists, then falls back to `origin` if there is no
+  `upstream` remote. With neither remote configured, it fetches nothing and can use a stale local `main`.
+  If `origin` is your fork or the project remote has another name, pass `--base <project-remote>/main`
+  with `--fetch` to update and check that remote's main branch.
   Add `--strict` to reject a branch that is behind the base even when the test merge is clean.
   A conflict or a strict-mode rejection exits with status 1. Use `--json` to inspect the counts in scripts.
 - Convert the title from plain ELF files (`tools/unwrap_self.py` unwraps a dump's `eboot.bin` and `.prx`):
