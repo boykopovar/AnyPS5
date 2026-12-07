@@ -172,7 +172,7 @@ int main() {
     Require(allocations == allocationsBeforeBadDestination);
 
 #ifdef _WIN32
-    const auto rejectsArgument = [](const char* format, std::uint32_t gp, std::uint32_t fp, void* overflow, void* registers) {
+    const auto faultsOnArgument = [](const char* format, std::uint32_t gp, std::uint32_t fp, void* overflow, void* registers) {
         VaList list{};
         list.gp_offset = gp;
         list.fp_offset = fp;
@@ -181,23 +181,23 @@ int main() {
         char* output = nullptr;
         try {
             (void)vasprintf_nid_postfix(&output, format, &list);
-        } catch (const std::invalid_argument&) {
-            return true;
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
         }
         return false;
     };
     void* const unmapped = reinterpret_cast<void*>(static_cast<std::uintptr_t>(0x10));
-    Require(rejectsArgument("%d", 0, 0, unmapped, unmapped));
-    Require(rejectsArgument("%d", 48, 0, unmapped, unmapped));
-    Require(rejectsArgument("%f", 0, 176, unmapped, unmapped));
-    Require(rejectsArgument("%Lf", 0, 0, unmapped, unmapped));
-    bool listRejected = false;
+    Require(faultsOnArgument("%d", 0, 0, unmapped, unmapped));
+    Require(faultsOnArgument("%d", 48, 0, unmapped, unmapped));
+    Require(faultsOnArgument("%f", 0, 176, unmapped, unmapped));
+    Require(faultsOnArgument("%Lf", 0, 0, unmapped, unmapped));
+    bool listFaulted = false;
     try {
         (void)vasprintf_nid_postfix(&allocated, "value=%d", reinterpret_cast<VaList*>(unmapped));
-    } catch (const std::invalid_argument&) {
-        listRejected = true;
+    } catch (const std::runtime_error& error) {
+        listFaulted = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
     }
-    Require(listRejected);
+    Require(listFaulted);
     Require(allocated == nullptr);
 #endif
 

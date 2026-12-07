@@ -41,8 +41,7 @@ class FormatArguments {
 
 public:
     explicit FormatArguments(const void* source) {
-        if (!GuestCopyIn_nid_no_patch(&args, source, sizeof(args)))
-            throw std::invalid_argument("Unreadable format argument list");
+        if (!GuestCopyIn_nid_no_patch(&args, source, sizeof(args))) GuestFault_nid_no_patch(__func__);
     }
 
     void Number(const std::vector<ArgumentClass>& classes) {
@@ -95,13 +94,11 @@ private:
         }
         if constexpr (std::is_same_v<T, long double>) {
             unsigned char bytes[GuestLongDoubleBytes];
-            if (!GuestCopyIn_nid_no_patch(bytes, address, sizeof(bytes)))
-                throw std::invalid_argument("Unreadable format argument");
+            if (!GuestCopyIn_nid_no_patch(bytes, address, sizeof(bytes))) GuestFault_nid_no_patch(__func__);
             return GuestLongDoubleLoad(bytes);
         } else {
             T value;
-            if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value)))
-                throw std::invalid_argument("Unreadable format argument");
+            if (!GuestCopyIn_nid_no_patch(&value, address, sizeof(value))) GuestFault_nid_no_patch(__func__);
             return value;
         }
     }
