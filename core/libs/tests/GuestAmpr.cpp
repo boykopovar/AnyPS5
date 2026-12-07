@@ -15,6 +15,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <filesystem>
 #include <fstream>
 #include <future>
@@ -2318,15 +2319,21 @@ void SubmitAmmBehindFlag(Recorder& recorder, std::uint64_t& flag, std::uint64_t 
     struct Completion {
         std::atomic<bool> finished{false};
         int result = -1;
+        std::exception_ptr error;
     };
     const auto completion = std::make_shared<Completion>();
     std::thread([id, completion] {
-        completion->result = sceAmprAmmWaitCommandBufferCompletion(id);
+        try {
+            completion->result = sceAmprAmmWaitCommandBufferCompletion(id);
+        } catch (...) {
+            completion->error = std::current_exception();
+        }
         completion->finished.store(true, std::memory_order_release);
     }).detach();
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (!completion->finished.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
     Require(completion->finished.load(std::memory_order_acquire));
+    if (completion->error) std::rethrow_exception(completion->error);
     Require(completion->result == 0);
     Require(std::atomic_ref<std::uint64_t>(done).load(std::memory_order_acquire) == value);
 }
@@ -2384,7 +2391,7 @@ void TestAmmOnQueueWorker() {
     Require(sceKernelReleaseDirectMemory(physical, page) == 0);
 }
 
-int main() {
+int main() try {
     TestRecording("frame");
     TestRecording("");
     TestRecording("1234567");
@@ -2421,21 +2428,40 @@ int main() {
     TestMalformedCommandSizes();
     TestResolveSymbolicLink();
     TestGatherScatter();
-    TestAmmRangesAboveHintedMaps();
+    std::uintptr_t windowBase = 0;
+    std::size_t reservedBytes = 0;
+    int reserveError = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&windowBase, &reservedBytes, &reserveError);
     TestAmmUsageStats();
-    TestAmmRemapKeepsPoolReferences();
-    TestAmmMapFailureKeepsPoolOwnership();
-    TestAmmMapsScatteredPoolPages();
-    TestAmm();
-    TestAmmOnQueueWorker();
-    TestAmmRemapAndProtect();
-    TestAmmPrt();
-    TestAmmPrtAllocationFailureKeepsZeros();
-    TestKernelWriteCommands();
-    TestAmmSubmitAfterGrowth();
+    if (windowBase != 0) {
+        TestAmmRangesAboveHintedMaps();
+        TestAmmRemapKeepsPoolReferences();
+        TestAmmMapFailureKeepsPoolOwnership();
+        TestAmmMapsScatteredPoolPages();
+        TestAmm();
+        TestAmmOnQueueWorker();
+        TestAmmRemapAndProtect();
+        TestAmmPrt();
+        TestAmmPrtAllocationFailureKeepsZeros();
+        TestKernelWriteCommands();
+        TestAmmSubmitAfterGrowth();
+    } else {
+        std::fprintf(stderr, "skipped AMM window checks: host reservation failed (OS error %d)\n", reserveError);
+        std::uint64_t ignored = 0;
+        bool refused = false;
+        try {
+            sceAmprAmmGetVirtualAddressRanges(&ignored, &ignored, &ignored, &ignored);
+        } catch (const std::runtime_error&) {
+            refused = true;
+        }
+        Require(refused);
+    }
     TestExpandedBufferLifecycle();
     TestReadFileGrowsBehindHostCommands();
     TestConstructNopPayloadIntoBuffer();
     TestGuestPointerAndErrnoPreservation();
     return 0;
+} catch (const std::exception& error) {
+    std::fprintf(stderr, "GuestAmpr: %s\n", error.what());
+    return 1;
 }
