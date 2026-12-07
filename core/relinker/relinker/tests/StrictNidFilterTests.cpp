@@ -1149,6 +1149,59 @@ void sceDynlibDataOffsets() {
                           "PT_SCE_DYNLIBDATA segment out of bounds",
                           "PT_SCE_DYNLIBDATA extending beyond file was accepted");
 
+    auto relaAtSceEnd = bytes;
+    write<std::uint64_t>(relaAtSceEnd, 264, 0x418);
+    write<std::uint64_t>(relaAtSceEnd, 272, 0x418);
+    require(Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(relaAtSceEnd)->TargetOfSlot(0x2040) == 0x1010,
+            "SCE RELA ending exactly at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto relaPastSceEnd = bytes;
+    write<std::uint64_t>(relaPastSceEnd, 264, 0x417);
+    write<std::uint64_t>(relaPastSceEnd, 272, 0x417);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(relaPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "SCE RELA extending past PT_SCE_DYNLIBDATA into file bytes was accepted");
+
+    auto emptyRelaAtSceEnd = bytes;
+    write<std::uint64_t>(emptyRelaAtSceEnd, 264, 0x400);
+    write<std::uint64_t>(emptyRelaAtSceEnd, 272, 0x400);
+    write<std::uint64_t>(emptyRelaAtSceEnd, 0x318, 0);
+    require(!Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyRelaAtSceEnd)->TargetOfSlot(0x2040),
+            "Empty SCE RELA at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto emptyRelaPastSceEnd = emptyRelaAtSceEnd;
+    write<std::uint64_t>(emptyRelaPastSceEnd, 0x308, 0x401);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyRelaPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "Empty SCE RELA past PT_SCE_DYNLIBDATA inside file was accepted");
+
+    auto jmprelAtSceEnd = jmprel;
+    write<std::uint64_t>(jmprelAtSceEnd, 0x338, 0x430);
+    write<std::uint64_t>(jmprelAtSceEnd, 264, 0x448);
+    write<std::uint64_t>(jmprelAtSceEnd, 272, 0x448);
+    require(Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(jmprelAtSceEnd)->TargetOfSlot(0x2050) == 0x1010,
+            "SCE JMPREL ending exactly at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto jmprelPastSceEnd = jmprelAtSceEnd;
+    write<std::uint64_t>(jmprelPastSceEnd, 264, 0x447);
+    write<std::uint64_t>(jmprelPastSceEnd, 272, 0x447);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(jmprelPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "SCE JMPREL extending past PT_SCE_DYNLIBDATA into file bytes was accepted");
+
+    auto emptyJmprelAtSceEnd = jmprelAtSceEnd;
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 264, 0x430);
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 272, 0x430);
+    write<std::uint64_t>(emptyJmprelAtSceEnd, 0x348, 0);
+    require(!Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyJmprelAtSceEnd)->TargetOfSlot(0x2050),
+            "Empty SCE JMPREL at PT_SCE_DYNLIBDATA end was rejected");
+
+    auto emptyJmprelPastSceEnd = emptyJmprelAtSceEnd;
+    write<std::uint64_t>(emptyJmprelPastSceEnd, 0x338, 0x431);
+    requireFailureMessage([&] { (void)Relinker::UnusedNidFilter::BuildRelativeRelocationIndex(emptyJmprelPastSceEnd); },
+                          "Relocation table is outside PT_SCE_DYNLIBDATA",
+                          "Empty SCE JMPREL past PT_SCE_DYNLIBDATA inside file was accepted");
+
     auto strictRel = bytes;
     write<std::int64_t>(strictRel, 0x320, 17);
     write<std::uint64_t>(strictRel, 0x328, 0);
