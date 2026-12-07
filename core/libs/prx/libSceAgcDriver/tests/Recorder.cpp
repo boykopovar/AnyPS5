@@ -5278,6 +5278,10 @@ bool residentPendingWriterTests(const Device& device, Recorder& recorder) {
         std::cout << "host imports unavailable: resident pending writers not tested\n";
         return false;
     }
+    if (RuntimeSwitches::Set(RuntimeSwitch::NoResidentRanges)) {
+        std::cout << "resident ranges are disabled: resident pending writers not tested\n";
+        return false;
+    }
     constexpr std::size_t bytes = 4u << 20u;
 #ifdef _WIN32
     void* block = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
