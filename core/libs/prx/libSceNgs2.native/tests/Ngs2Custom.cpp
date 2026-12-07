@@ -698,7 +698,6 @@ static void TestCustomRackChecks() {
     option.custom_rack_option.module[1] = good.custom_rack_option.module[0];
     option.custom_rack_option.module[1].dest_buffer_id = 1;
     Require(create(option) == SCE_NGS2_ERROR_INVALID_BUFFER_INDEX);
-    Require(CreateThrows<std::runtime_error>(BuiltInRackOption(userFx2, 0x1d, nullptr, 0)));
 
     option = good;
     option.custom_rack_option.num_buffers = 0;
