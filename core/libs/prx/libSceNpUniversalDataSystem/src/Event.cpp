@@ -40,8 +40,9 @@ void post(const NpUniversalDataSystemEvent& event, int context) {
         return;
     case Uds::TrophyEventKind::Unlock:
         if (const auto owner = Uds::FindContext(context)) {
+            const auto statEvent = Uds::StatEvent(event);
             if (NpTrophy2RecordUnlock_nid_no_patch(owner->userId, owner->serviceLabel, trophy.trophyId)) {
-                NpTrophy2ApplyEvent_nid_no_patch(owner->userId, owner->serviceLabel, Uds::StatEvent(event));
+                NpTrophy2ApplyEvent_nid_no_patch(owner->userId, owner->serviceLabel, statEvent);
             }
         } else {
             ignore(event, context, "the context does not exist");
