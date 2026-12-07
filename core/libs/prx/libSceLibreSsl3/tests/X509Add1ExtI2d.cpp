@@ -375,6 +375,13 @@ void CheckFlags() {
                                           6 | SilentFlag) == -1);
     Require(ERR_get_error_nid_postfix() == 0);
     Require(certificate.Count() == 1);
+
+    ClearErrors();
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, UnregisteredNid, &octetValue, 1, 6) == -1);
+    Require(ERR_get_error_nid_postfix() == ErrorCode(117));
+    Require(X509_add1_ext_i2d_nid_postfix(&certificate.x509, UnregisteredNid, &octetValue, 1, 6 | SilentFlag) == -1);
+    Require(ERR_get_error_nid_postfix() == 0);
+    Require(certificate.Count() == 1);
 }
 
 void CheckUnsupportedOrdering() {

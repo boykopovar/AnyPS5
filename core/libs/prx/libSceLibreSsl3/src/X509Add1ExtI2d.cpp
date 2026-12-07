@@ -40,6 +40,19 @@ constexpr std::uint64_t KeepExistingOperation = 4;
 constexpr std::uint64_t DeleteOperation = 5;
 constexpr std::uint64_t SilentFlag = 0x10;
 
+constexpr bool IsOperation(std::uint64_t operation) {
+    switch (operation) {
+    case DefaultOperation:
+    case AppendOperation:
+    case ReplaceOperation:
+    case ReplaceExistingOperation:
+    case KeepExistingOperation:
+    case DeleteOperation:
+        return true;
+    }
+    return false;
+}
+
 constexpr unsigned char IntegerTag = 2;
 constexpr unsigned char BitStringTag = 3;
 constexpr unsigned char OctetStringTag = 4;
@@ -395,6 +408,10 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate
 
     LibreSslStack* stack = StackOf(certificate);
     const std::uint64_t operation = flags & OperationMask;
+    if (!IsOperation(operation)) {
+        if ((flags & SilentFlag) == 0) PutError(UnsupportedOptionReason);
+        return -1;
+    }
     int position = -1;
     if (operation != AppendOperation) {
         position = X509_get_ext_by_NID_nid_postfix(reinterpret_cast<const LibreSsl3Certificate*>(certificate), nid, -1);
@@ -430,9 +447,6 @@ int APS5_VABI X509_add1_ext_i2d_nid_postfix(LibreSsl3ExtensionsX509* certificate
             return 0;
         }
         return RemoveExtensionAt(stack, position) ? 1 : -1;
-    default:
-        if ((flags & SilentFlag) == 0) PutError(UnsupportedOptionReason);
-        return -1;
     }
 
     const Method* method = FindMethod(nid);
