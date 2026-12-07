@@ -86,6 +86,7 @@ PHDR_NAMES = {
 }
 
 PT_TLS = 7
+PT_SCE_VERSION = 0x6FFFFF01
 
 
 class Refused(Exception):
@@ -116,10 +117,7 @@ def read_records(data):
     return records
 
 
-def parse_elf(data):
-    inner = data.find(b"\x7fELF")
-    if inner < 0:
-        raise Refused("no inner ELF header")
+def parse_elf_at(data, inner):
     if inner + 0x40 > len(data):
         raise Refused("inner ELF header is truncated")
     header = bytearray(data[inner:inner + 0x40])
@@ -166,6 +164,22 @@ def parse_elf(data):
             "align": alignment, "source": file_offset, "host": None, "container": None,
         })
     return inner, header, headers
+
+
+
+def parse_elf(data):
+    inner = data.find(b"\x7fELF")
+    if inner < 0:
+        raise Refused("no inner ELF header")
+    first_error = None
+    while inner >= 0:
+        try:
+            return parse_elf_at(data, inner)
+        except Refused as error:
+            if first_error is None:
+                first_error = error
+        inner = data.find(b"\x7fELF", inner + 1)
+    raise first_error
 
 
 def place_segments(data, headers, records):
@@ -215,6 +229,8 @@ def place_segments(data, headers, records):
             header["source"] = cursor
             cursor += header["size"]
             if cursor > len(data):
+                if header["type"] != PT_SCE_VERSION:
+                    raise Refused("segment %d does not fit the file" % header["index"])
                 header["source"] = 0
                 header["size"] = 0
     for header in loads:
@@ -290,6 +306,8 @@ def place_segments(data, headers, records):
             if header["source"] > len(data):
                 header["source"] = len(data)
             keep = max(0, len(data) - header["source"])
+            if header["size"] > keep and header["type"] not in (PT_SCE_VERSION, PT_NOTE):
+                raise Refused("segment %d does not fit the file" % header["index"])
             header["size"] = min(header["size"], keep)
             header["memory"] = min(header["memory"], keep)
 

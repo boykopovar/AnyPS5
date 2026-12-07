@@ -30,12 +30,14 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/charstr.cpp
     ${ICU_SOURCE_DIR}/common/cmemory.cpp
     ${ICU_SOURCE_DIR}/common/cstring.cpp
+    ${ICU_SOURCE_DIR}/common/dictionarydata.cpp
     ${ICU_SOURCE_DIR}/common/edits.cpp
     ${ICU_SOURCE_DIR}/common/emojiprops.cpp
     ${ICU_SOURCE_DIR}/common/filterednormalizer2.cpp
     ${ICU_SOURCE_DIR}/common/loadednormalizer2impl.cpp
     ${ICU_SOURCE_DIR}/common/errorcode.cpp
         ${ICU_SOURCE_DIR}/common/locavailable.cpp
+    ${ICU_SOURCE_DIR}/common/locresdata.cpp
         ${ICU_SOURCE_DIR}/common/locmap.cpp
     ${ICU_SOURCE_DIR}/common/normalizer2.cpp
     ${ICU_SOURCE_DIR}/common/normalizer2impl.cpp
@@ -43,6 +45,7 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/patternprops.cpp
     ${ICU_SOURCE_DIR}/common/propname.cpp
     ${ICU_SOURCE_DIR}/common/putil.cpp
+    ${ICU_SOURCE_DIR}/common/rbbidata.cpp
     ${ICU_SOURCE_DIR}/common/ruleiter.cpp
     ${ICU_SOURCE_DIR}/common/stringpiece.cpp
     ${ICU_SOURCE_DIR}/common/uarrsort.cpp
@@ -101,10 +104,12 @@ add_library(icu_common STATIC EXCLUDE_FROM_ALL
     ${ICU_SOURCE_DIR}/common/unormcmp.cpp
     ${ICU_SOURCE_DIR}/common/uobject.cpp
     ${ICU_SOURCE_DIR}/common/uprops.cpp
+    ${ICU_SOURCE_DIR}/common/uscript.cpp
     ${ICU_SOURCE_DIR}/common/uscript_props.cpp
     ${ICU_SOURCE_DIR}/common/ustrcase.cpp
     ${ICU_SOURCE_DIR}/common/ustring.cpp
     ${ICU_SOURCE_DIR}/common/ustrtrns.cpp
+    ${ICU_SOURCE_DIR}/common/utext.cpp
     ${ICU_SOURCE_DIR}/common/utf_impl.cpp
     ${ICU_SOURCE_DIR}/common/util.cpp
     ${ICU_SOURCE_DIR}/common/utrace.cpp
@@ -117,10 +122,14 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/fixedstring.cpp
     ${ICU_SOURCE_DIR}/common/localebuilder.cpp
     ${ICU_SOURCE_DIR}/common/locid.cpp
+    ${ICU_SOURCE_DIR}/common/locdispnames.cpp
     ${ICU_SOURCE_DIR}/common/loclikely.cpp
     ${ICU_SOURCE_DIR}/common/loclikelysubtags.cpp
+    ${ICU_SOURCE_DIR}/common/locresdata.cpp
     ${ICU_SOURCE_DIR}/common/lsr.cpp
     ${ICU_SOURCE_DIR}/common/resource.cpp
+    ${ICU_SOURCE_DIR}/common/simpleformatter.cpp
+    ${ICU_SOURCE_DIR}/common/static_unicode_sets.cpp
     ${ICU_SOURCE_DIR}/common/ucol_swp.cpp
     ${ICU_SOURCE_DIR}/common/uloc.cpp
     ${ICU_SOURCE_DIR}/common/uloc_keytype.cpp
@@ -135,6 +144,7 @@ endif()
 target_include_directories(icu_common SYSTEM PUBLIC ${ICU_SOURCE_DIR}/common)
 target_compile_definitions(icu_common PUBLIC U_STATIC_IMPLEMENTATION PRIVATE U_COMMON_IMPLEMENTATION UCONFIG_NO_FILE_IO=1 UCONFIG_USE_WINDOWS_LCID_MAPPING_API=0)
 target_compile_features(icu_common PUBLIC cxx_std_17)
+target_sources(icu_common PRIVATE ${ICU_SOURCE_DIR}/common/uset.cpp)
 set_target_properties(icu_common PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(icu_common INTERFACE LINKER:--exclude-libs,libicu_common.a)
@@ -161,6 +171,12 @@ if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 target_sources(icu_i18n PRIVATE
+    ${ICU_SOURCE_DIR}/i18n/formatted_string_builder.cpp
+    ${ICU_SOURCE_DIR}/i18n/formattedval_iterimpl.cpp
+    ${ICU_SOURCE_DIR}/i18n/formattedval_sbimpl.cpp
+    ${ICU_SOURCE_DIR}/i18n/formattedvalue.cpp
+    ${ICU_SOURCE_DIR}/i18n/listformatter.cpp
+    ${ICU_SOURCE_DIR}/i18n/ulistformatter.cpp
     ${ICU_SOURCE_DIR}/i18n/ufieldpositer.cpp
     ${ICU_SOURCE_DIR}/i18n/fpositer.cpp
     ${CMAKE_SOURCE_DIR}/core/libs/prx/libSceIcu/FieldPositionBackend.cpp

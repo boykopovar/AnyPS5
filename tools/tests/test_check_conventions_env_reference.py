@@ -135,6 +135,97 @@ class EnvReferenceDiffTests(unittest.TestCase):
         self.assertEqual(self.run_case(base, head), [("env-reference", SAMPLE, 2,
                                                     f"APS5_NEW_READ is read here but has no row in {DOC}")])
 
+    def test_a_new_switch_on_literal_is_reported_at_its_line(self):
+        base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
+        head = {SAMPLE: base[SAMPLE] + 'auto value = SwitchOn ("APS5_NEW_READ");\n'
+                'auto unrelated = MySwitchOn("APS5_OTHER_READ");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", SAMPLE, 2,
+                                                    f"APS5_NEW_READ is read here but has no row in {DOC}")])
+
+    def test_wrapping_a_switch_on_call_keeps_its_documented_name(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: 'auto value = SwitchOn(\n    "APS5_DOCUMENTED");\n'}
+        self.assertEqual(self.run_case(base, head), [])
+
+    def test_a_new_multiline_switch_on_read_is_reported_at_the_call(self):
+        base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
+        head = {SAMPLE: base[SAMPLE] + 'auto value = SwitchOn(\n    "APS5_NEW_READ");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", SAMPLE, 2,
+                                                    f"APS5_NEW_READ is read here but has no row in {DOC}")])
+
+    def test_switch_on_addition_works_from_a_subdirectory_with_git_color(self):
+        base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
+        head = {SAMPLE: 'auto value = SwitchOn("APS5_NEW_READ");\n'}
+        root = self.create_repository(base, head)
+        subprocess.run(["git", "config", "color.grep", "always"], cwd=root, check=True)
+        expected = [("env-reference", SAMPLE, 1, f"APS5_NEW_READ is read here but has no row in {DOC}")]
+        self.assertEqual(findings_of(root, base, head, directory="core"), expected)
+
+    def test_a_wrapped_getenv_keeps_a_name_after_switch_on_is_removed(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n',
+                "core/Other.cpp": 'auto value = std::getenv(\n    "APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: "int unrelated;\n"}
+        self.assertEqual(self.run_case(base, head), [])
+
+    def test_a_python_read_keeps_its_row_when_a_cpp_read_is_removed(self):
+        base = {
+            DOC: DOC_TEXT,
+            SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n',
+            "core/Other.cpp": 'auto value = SwitchOn("APS5_GONE");\n',
+            "core/settings.py": 'import os\nvalue = os.getenv("APS5_DOCUMENTED")\n',
+        }
+        self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
+
+    def test_switch_on_in_a_comment_does_not_keep_a_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: '// SwitchOn("APS5_DOCUMENTED");\n'}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
+    def test_replacing_getenv_with_switch_on_keeps_the_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = std::getenv("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n'}
+        self.assertEqual(self.run_case(base, head), [])
+
+    def test_getenv_in_a_comment_does_not_keep_a_removed_switch_on_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n',
+                "core/Other.cpp": '// std::getenv("APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: "int unrelated;\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
+    def test_removing_the_last_multiline_switch_on_read_reports_its_row(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn(\n    "APS5_DOCUMENTED");\n'}
+        head = {SAMPLE: "int unrelated;\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED has a row but the code no longer reads it")])
+
+    def test_switch_on_read_through_an_included_constant_keeps_its_documented_name(self):
+        base = {DOC: DOC_TEXT, SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n'}
+        head = {
+            SAMPLE: '#include "Settings.hpp"\nauto value = SwitchOn(SwitchName);\n',
+            "core/libs/prx/libSceExample/Settings.hpp": '#include "SwitchName.hpp"\n',
+            "core/libs/prx/libSceExample/SwitchName.hpp": 'inline constexpr const char* SwitchName = "APS5_DOCUMENTED";\n',
+        }
+        self.assertEqual(self.run_case(base, head), [])
+
+    def test_getenv_through_an_included_constant_keeps_a_name_after_the_last_switch_on_is_removed(self):
+        base = {
+            DOC: DOC_TEXT,
+            SAMPLE: 'auto value = SwitchOn("APS5_DOCUMENTED");\n',
+            "core/Other.cpp": '#include "Settings.hpp"\nauto value = std::getenv(ReadName);\n',
+            "core/Settings.hpp": '#include "Name.hpp"\n',
+            "core/Name.hpp": 'inline constexpr const char* ReadName = "APS5_DOCUMENTED";\n',
+        }
+        self.assertEqual(self.run_case(base, {SAMPLE: "int unrelated;\n"}), [])
+
+    def test_switch_on_read_through_a_constant_keeps_its_required_row(self):
+        base = {DOC: DOC_TEXT,
+                SAMPLE: 'constexpr auto SwitchName = "APS5_DOCUMENTED";\nauto value = SwitchOn(SwitchName);\n'}
+        head = {DOC: "| `APS5_GONE` | presence |\n"}
+        self.assertEqual(self.run_case(base, head), [("env-reference", DOC, 0,
+                                                    "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
+
     def test_a_new_read_in_a_path_with_spaces_is_reported_at_its_exact_path(self):
         spaced = "core/my dir/a b.cpp"
         base = {DOC: DOC_TEXT, SAMPLE: "int unrelated;\n"}
@@ -276,6 +367,31 @@ class EnvReferenceDiffTests(unittest.TestCase):
         head = {DOC: "| `APS5_GONE` | presence |\n"}
         self.assertEqual(self.run_case(base, head, target), [("env-reference", DOC, 0,
                                                               "APS5_DOCUMENTED is still read by the code but this pull request removes its row")])
+
+    def test_brace_scopes_names_nested_namespaces(self):
+        scopes = check_conventions.brace_scopes("namespace A { namespace B { int x = 1; } }\n")
+        keys = {key for _, _, key in scopes}
+        self.assertIn(("namespace", "::A"), keys)
+        self.assertIn(("namespace", "::A::B"), keys)
+        for start, end, _ in scopes:
+            self.assertLess(start, end)
+
+    def test_scope_chain_lists_enclosing_scopes_innermost_first(self):
+        scopes = check_conventions.brace_scopes("namespace A { namespace B { int x = 1; } }\n")
+        chain = check_conventions.scope_chain(scopes, 35)
+        self.assertEqual(chain[0], ("namespace", "::A::B"))
+        self.assertIn(("namespace", "::A"), chain)
+        self.assertEqual(check_conventions.scope_chain(scopes, 0), [("namespace", "")])
+
+    def test_constant_value_uses_a_definition_visible_from_the_position(self):
+        scopes = check_conventions.brace_scopes("namespace A { namespace B { int x = 1; } }\n")
+        outer = ("namespace", "::A")
+        self.assertEqual(check_conventions.constant_value(([("K", 5, 0, outer)], scopes), "K", 35), 5)
+        self.assertEqual(check_conventions.constant_value(([("K", 5, 0, ("namespace", "::Z"))], scopes), "K", 35), 0)
+        self.assertEqual(check_conventions.constant_value(([("K", 5, 0, outer)], scopes), "Missing", 35), 0)
+
+    def test_library_names_the_prx_library_folder(self):
+        self.assertEqual(check_conventions.library('core/libs/prx/libX/Export.cpp'), 'libX')
 
 
 if __name__ == "__main__":
