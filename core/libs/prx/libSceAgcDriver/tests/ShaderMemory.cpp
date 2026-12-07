@@ -8082,8 +8082,136 @@ void verifyFusedExactArithmetic() {
     require(plain.looseFmas == 0u && fused.looseFmas == 0u, "fused exact arithmetic: a fused multiply-add is not marked NoContraction, so a driver may rewrite it as an inexact multiply or add and reassociate it");
 }
 
+enum class EntryLaneRetry { CarriedSelect, RuntimeSelect, NestedJunction };
+
+void emitEntryLaneRetry(EntryLaneRetry shape) {
+    using namespace ShaderRecompiler;
+    IrProgram program;
+    IrBuilder builder{program};
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Pixel;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& entry = program.CreateBlock();
+    auto& header = program.CreateBlock();
+    auto& latch = program.CreateBlock();
+    auto& exit = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    for (IrBlock* block : {&entry, &header, &latch, &exit}) {
+        program.BlockOrder().push_back(block);
+        program.Metadata().blockInfo.emplace_back().id = block->Id();
+    }
+    builder.SetInsertionPoint(entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& runtime = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& entryInfo = program.Metadata().blockInfo[entry.Id()];
+    entryInfo.terminator.kind = TerminatorKind::Branch;
+    entryInfo.terminator.trueBlock = header.Id();
+    auto& headerInfo = program.Metadata().blockInfo[header.Id()];
+    headerInfo.condition = &runtime;
+    headerInfo.terminator.kind = TerminatorKind::ConditionalBranch;
+    headerInfo.terminator.trueBlock = latch.Id();
+    headerInfo.terminator.falseBlock = exit.Id();
+    headerInfo.terminator.mergeBlock = exit.Id();
+    headerInfo.terminator.continueBlock = latch.Id();
+    headerInfo.terminator.loopHeader = true;
+    auto& latchInfo = program.Metadata().blockInfo[latch.Id()];
+    latchInfo.terminator.kind = TerminatorKind::Branch;
+    latchInfo.terminator.trueBlock = header.Id();
+    entry.AddBranch(&header);
+    header.AddBranch(&latch);
+    header.AddBranch(&exit);
+    latch.AddBranch(&header);
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    const auto phi = [&](IrBlock& block, std::initializer_list<std::pair<IrBlock*, IrValue*>> operands) -> IrValue& {
+        builder.SetInsertionPoint(block);
+        auto& value = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+        for (const auto& [predecessor, operand] : operands) value.AddPhiOperand(predecessor, operand);
+        return value;
+    };
+    auto& flag = phi(header, {{&entry, &yes}, {&latch, &no}});
+    IrValue* mask = nullptr;
+    if (shape == EntryLaneRetry::CarriedSelect) {
+        auto& carried = phi(header, {});
+        auto& taken = phi(header, {{&entry, &no}, {&latch, &carried}});
+        auto& stale = phi(header, {{&entry, &yes}, {&latch, &no}});
+        builder.SetInsertionPoint(header);
+        auto& selected = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&flag, &taken, &stale});
+        auto& guarded = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&runtime, &selected, &yes});
+        carried.AddPhiOperand(&latch, &guarded);
+        carried.AddPhiOperand(&entry, &yes);
+        builder.SetInsertionPoint(exit);
+        mask = &builder.Emit(IrOpcode::LogicalAnd, IrType::Bool, {&carried, &taken});
+    } else if (shape == EntryLaneRetry::RuntimeSelect) {
+        auto& kept = phi(header, {{&entry, &no}});
+        auto& dropped = phi(header, {{&entry, &yes}, {&latch, &no}});
+        builder.SetInsertionPoint(header);
+        auto& tagged = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&flag, &kept, &dropped});
+        auto& guarded = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&runtime, &tagged, &yes});
+        kept.AddPhiOperand(&latch, &guarded);
+        builder.SetInsertionPoint(exit);
+        mask = &builder.Emit(IrOpcode::LogicalAnd, IrType::Bool, {&guarded, &kept});
+    } else {
+        auto& kept = phi(header, {{&entry, &no}, {&latch, &yes}});
+        auto& dropped = phi(header, {{&entry, &yes}, {&latch, &no}});
+        auto& keptBelow = phi(exit, {{&header, &kept}});
+        auto& droppedBelow = phi(exit, {{&header, &dropped}});
+        builder.SetInsertionPoint(exit);
+        mask = &builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&flag, &keptBelow, &droppedBelow});
+    }
+    auto& key = builder.Emit(IrOpcode::SelectU32, IrType::U32, {mask, &lane, &builder.Constant(0u)});
+    IrValue* scan = &key;
+    for (const auto control : {0x111u, 0x112u, 0x114u, 0x118u}) {
+        DppMoveFlags flags{};
+        flags.control = control;
+        auto& moved = builder.Emit(IrOpcode::DppMoveU32, IrType::U32, {scan, &yes}, flags);
+        auto& combined = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&moved, scan});
+        scan = &builder.Emit(IrOpcode::DppUpdateU32, IrType::U32, {&combined, scan, &yes}, flags);
+    }
+    PermlaneFlags crossing{};
+    crossing.x16 = true;
+    auto& crossed = builder.Emit(IrOpcode::Permlane16U32, IrType::U32, {scan, &builder.Constant(0xffffffffu), &builder.Constant(0xffffffffu), &yes, scan}, crossing);
+    auto& total = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {scan, &crossed});
+    auto& read = builder.Emit(IrOpcode::ReadLane, IrType::U32, {&total, &builder.Constant(63u)});
+    static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&read}));
+    static constexpr std::array<std::uint32_t, 4> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    ShaderPixelInputInfo pixel;
+    ShaderStageInputInfo inputs;
+    inputs.pixel = &pixel;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.supportedCapabilities = capabilities;
+    static_cast<void>(SpirvEmitter().Emit(program, inputs, bindings, target));
+}
+
+void verifyEntryLaneProofRetry() {
+    const std::array<std::pair<EntryLaneRetry, const char*>, 3> shapes{{
+        {EntryLaneRetry::CarriedSelect, "entry-lane proof retry: Q = Phi(false, P), assumed zero while P was open and kept after the both-arms attempt on select(flag, Q, stale) failed, proved P && Q although P is a Phi of true and select(runtime, ..., true)"},
+        {EntryLaneRetry::RuntimeSelect, "entry-lane proof retry: P = Phi(false, Y), assumed zero while Y was open and kept after the both-arms attempt on X = select(tag, P, Q) failed, proved Y && P although Y = select(runtime, X, true)"},
+        {EntryLaneRetry::NestedJunction, "entry-lane proof retry: a select whose arms reach the flag's junction only through Phis of another block was proven per edge"},
+    }};
+    std::string failures;
+    for (const auto& entry : shapes) {
+        const auto shape = entry.first;
+        try {
+            expectFailure([shape] { emitEntryLaneRetry(shape); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", entry.second);
+        } catch (const std::runtime_error& error) {
+            failures += std::string(failures.empty() ? "" : "; ") + error.what();
+        }
+    }
+    require(failures.empty(), failures.c_str());
+}
+
 void verifyHalfWaveReduction() {
     using namespace ShaderRecompiler;
+    verifyEntryLaneProofRetry();
     static constexpr std::array<std::uint32_t, 5> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityClipDistance};
     static constexpr std::array<std::uint32_t, 6> quadCapabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformQuad, spv::CapabilityClipDistance};
     const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported) {
@@ -8184,6 +8312,17 @@ void verifyHalfWaveReduction() {
     expectFailure([&] { static_cast<void>(pixel(upperHelperLoop, 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: the low-word loop proof was reused for helper-inclusive upper lanes");
     require(reductions(pixel(loopScan, 32u, true), spv::OpGroupNonUniformUMin) == 1u, "half-wave reduction: a loop-carried saved EXEC mask exhausted the entry-lane proof on 32 lanes");
     require(halves(pixel(loopScan, 64u, true), spv::OpGroupNonUniformUMin, 0xffffffffu), "half-wave reduction: a loop-carried saved EXEC mask did not preserve the two half-wave UMin reductions");
+    const auto retaggedLoop = [&](std::uint32_t low, std::uint32_t high) {
+        auto code = scan(0u, 0x38000000u, 0x88000000u);
+        code[18] = 0xd7600002u;
+        code[20] = 0xd7600003u;
+        code[22] = 0x88080302u;
+        code.insert(code.begin() + 23, {0xbe8604c1u, low, high, 0x80248124u, 0xbf0a8424u, 0xbf850000u | static_cast<std::uint16_t>(3 - 29)});
+        code.insert(code.begin() + 3, {0xbe900406u, 0xbea40380u});
+        return code;
+    };
+    require(reductions(pixel(retaggedLoop(0xbe860310u, 0xbe870311u), 32u, true), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask register holds the entry EXEC copy on entry and its saved words, written by s_mov_b32, on the back edge did not read lane 31 as a subgroup OR on 32 lanes");
+    expectFailure([&] { static_cast<void>(pixel(retaggedLoop(0xbe8603c1u, 0xbe8703c1u), 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose mask register holds -1, written by s_mov_b32, on the back edge was proven to exclude helper lanes");
     auto comparedScan = scan(0u, 0x38000000u, 0x88000000u);
     *std::find(comparedScan.begin(), comparedScan.end(), 0xbe98047eu) = 0x8a986a7eu;
     comparedScan.insert(comparedScan.begin(), 0x7c080080u);
@@ -14163,6 +14302,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--entry-lane-proof-budget") {
             verifyEntryLaneProofBudget();
             std::cout << "The wave64 pixel entry-lane proof handles loop-carried saved EXEC masks on a 32-lane host\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--half-wave-reduction") {
+            verifyHalfWaveReduction();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--bindless") {
