@@ -63,6 +63,11 @@ void Driver::UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<I
     outputs.erase(it);
 }
 
+bool Driver::VideoOutputRegistered(std::uint32_t handle) {
+    std::lock_guard lock(mutex);
+    return outputs.contains(handle);
+}
+
 void Driver::AttachWindow(const PresentationWindow& window) {
     CheckFailure();
     std::unique_lock replacing(deviceReplacement);
@@ -105,6 +110,10 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     std::shared_ptr<VulkanDevice> presenting;
     timing.Mark("validate");
     try {
+        if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
+            bindless->BindlessPresentWait();
+            timing.Mark("bindless_wait");
+        }
         bool submitted = false;
         bool presentable = false;
         bool trailing = false;
@@ -202,7 +211,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
 }
 
 void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
-    static std::vector<double> waits;
+    static auto& waits = *new std::vector<double>;
     static VulkanDevice::PresentStatistics previous{};
     static std::uint64_t previousFlips = 0, windowSerial = 0, previousUnsignaled = 0;
     static auto lastReport = std::chrono::steady_clock::now();
