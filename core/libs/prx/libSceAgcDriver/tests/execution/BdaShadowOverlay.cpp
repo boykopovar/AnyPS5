@@ -81,6 +81,19 @@ std::array<std::uint32_t, 16> MakeReadTwoAndWriteBCode(std::uint32_t writeValue)
     };
 }
 
+std::array<std::uint32_t, 12> MakeWriteAThenLoadBCode(std::uint32_t writeValue) {
+    return {
+        0x7e020280u,
+        0x7e0402ffu, writeValue,
+        0xdc708000u, 0x00000201u,
+        0xbf8c3f70u,
+        0xdc308000u, 0x03020001u,
+        0xbf8c3f70u,
+        0xe0701000u, 0x80010301u,
+        0xbf810000u,
+    };
+}
+
 class GuestBlock {
 public:
     explicit GuestBlock(std::size_t bytes = BlockBytes) : bytes(bytes) {
@@ -236,8 +249,10 @@ int main() {
         const OutputBlock output;
         const auto unit1Begin = guest.Address() + Unit;
         const auto unit2Begin = guest.Address() + 2 * Unit;
+        const auto unit3Begin = guest.Address() + 3 * Unit;
         std::fill(guest.Words() + Unit / 4u, guest.Words() + (2 * Unit) / 4u, InitialUnit1);
         std::fill(guest.Words() + (2 * Unit) / 4u, guest.Words() + (3 * Unit) / 4u, InitialUnit2);
+        std::fill(guest.Words() + (3 * Unit) / 4u, guest.Words() + (4 * Unit) / 4u, InitialUnit1);
         AgcDriver::GuestMemory::CollectWritesUncached(guest.Address(), guest.Bytes());
 
         const HostImport* import = nullptr;
@@ -249,7 +264,7 @@ int main() {
             std::puts("skipped, BDA host import is unavailable for this allocation");
             return VulkanTestSkipped;
         }
-        if (!AgcDriver::GuestMemory::Watched(unit1Begin, 2 * Unit)) {
+        if (!AgcDriver::GuestMemory::Watched(unit1Begin, 3 * Unit)) {
             std::puts("skipped, guest units are not write-watched after import");
             return VulkanTestSkipped;
         }
@@ -316,6 +331,33 @@ int main() {
         Require(guest.Words()[(2 * Unit) / 4u] == ShadowUnit2, "BDA shadow overlay scenario 3: partial shadow prefix lost in guest RAM");
         Require(guest.Words()[(2 * Unit + PartialShadowBytes) / 4u] == InitialUnit2, "BDA shadow overlay scenario 3: adjacent guest bytes past partial shadow were overwritten");
         Require(guest.Words()[(2 * Unit + Unit2ReadOffset) / 4u] == BdaWrite2, "BDA shadow overlay scenario 3: BDA write at +8192 lost in guest RAM");
+
+        ShadowFillRange(context, *import, unit3Begin, Unit, ShadowUnit1);
+        alignas(256) const auto faultCode = MakeWriteAThenLoadBCode(BdaWrite1);
+        output.Data()[0] = 0u;
+        output.Data()[1] = 0u;
+        const auto publishedBefore4 = PublishedAddressBytes();
+        {
+            const auto compiled = Compile(*device, faultCode, MakeUserData(unit3Begin + Unit1StoreOffset, 0x1000u, output));
+            try {
+                device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(faultCode.data()));
+                device->WaitIdle();
+            } catch (const std::exception&) {
+            }
+        }
+        Require(PublishedAddressBytes() == publishedBefore4, "BDA shadow overlay scenario 4: unexpected address publish occurred");
+        Require(AnyShadowedOverlaps(unit3Begin, Unit), "BDA shadow overlay scenario 4: unit3 lost its fresh shadow after faulted BDA write");
+        output.Data()[0] = 0u;
+        output.Data()[1] = 0u;
+        {
+            const auto compiled = Compile(*device, LoadTwoCode, MakeUserData(unit3Begin, unit3Begin + Unit1StoreOffset, output));
+            device->Dispatch(compiled, 1u, 1u, 1u, {}, reinterpret_cast<std::uintptr_t>(LoadTwoCode.data()));
+            device->WaitIdle();
+        }
+        Require(output.Data()[0] == ShadowUnit1 && output.Data()[1] == BdaWrite1, "BDA shadow overlay scenario 4: subsequent read-only BDA missed slab update after fault");
+        Require(StorageTexture::PublishShadowsOnly(unit3Begin, Unit, PublishScope::Whole, "memory access"), "BDA shadow overlay scenario 4: CPU publish did not publish fresh unit3 shadow");
+        SyncRecorder();
+        Require(guest.Words()[(3 * Unit) / 4u] == ShadowUnit1 && guest.Words()[(3 * Unit + Unit1StoreOffset) / 4u] == BdaWrite1, "BDA shadow overlay scenario 4: guest RAM missing slab values after faulted BDA write");
 
         std::puts("BDA shadow overlay tests passed");
         return 0;

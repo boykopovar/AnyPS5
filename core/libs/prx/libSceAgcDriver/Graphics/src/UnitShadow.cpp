@@ -1177,10 +1177,29 @@ void FilterShadowOverlayWrites(VkDevice device, std::span<const ShadowBdaOverlay
         for (; it != overlays.end() && it->begin < wEnd; ++it) {
             const auto cBegin = std::max(wBegin, it->begin);
             const auto cEnd = std::min(wEnd, it->end);
-            if (cEnd > cBegin) overlaps.push_back({it->importBase, it->importAddress, cBegin, cEnd});
+            if (cEnd <= cBegin) continue;
+            const auto unitBegin = std::max(it->begin, cBegin & ~(UnitBytes - 1));
+            const auto roundedEnd = (cEnd - 1) & ~(UnitBytes - 1);
+            const auto unitEnd = roundedEnd > std::numeric_limits<std::uint64_t>::max() - UnitBytes ? it->end : std::min(it->end, roundedEnd + UnitBytes);
+            if (unitEnd > unitBegin) overlaps.push_back({it->importBase, it->importAddress, unitBegin, unitEnd});
         }
     }
     if (overlaps.empty()) return;
+    std::sort(overlaps.begin(), overlaps.end(), [](const Overlap& a, const Overlap& b) {
+        if (a.importBase != b.importBase) return a.importBase < b.importBase;
+        if (a.importAddress != b.importAddress) return a.importAddress < b.importAddress;
+        if (a.cBegin != b.cBegin) return a.cBegin < b.cBegin;
+        return a.cEnd < b.cEnd;
+    });
+    std::size_t mergedCount = 0;
+    for (const auto& overlap : overlaps) {
+        if (mergedCount != 0 && overlaps[mergedCount - 1].importBase == overlap.importBase && overlaps[mergedCount - 1].importAddress == overlap.importAddress && overlaps[mergedCount - 1].cEnd >= overlap.cBegin) {
+            overlaps[mergedCount - 1].cEnd = std::max(overlaps[mergedCount - 1].cEnd, overlap.cEnd);
+        } else {
+            overlaps[mergedCount++] = overlap;
+        }
+    }
+    overlaps.resize(mergedCount);
     for (const auto& overlap : overlaps) {
         GuestMemory::CollectWritesUncached(overlap.cBegin, static_cast<std::size_t>(overlap.cEnd - overlap.cBegin));
     }

@@ -8746,6 +8746,9 @@ void ShaderResources::WriteBackBuffers() {
             bda->CheckFault(&guestMemory);
         } catch (const BdaUnalignedAccess&) {
             unaligned = std::current_exception();
+        } catch (...) {
+            guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeWrittenPagesGeneration());
+            throw;
         }
         guestMemory.NoteAddressStores(bda->TakeWrittenPages(), bda->TakeWrittenPagesGeneration());
         guestMemory.NoteStorePages(bda->TakeStorePages());
