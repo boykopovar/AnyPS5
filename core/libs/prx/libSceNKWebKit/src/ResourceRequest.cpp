@@ -534,10 +534,14 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
     String initiator = IsolatedString(from.initiatorIdentifier);
 
     UpdateResourceRequest(to);
+    ValidateGuestStringImpl(to.firstPartyForCookies.impl, function);
+    ValidateGuestStringImpl(to.httpMethod.impl, function);
+    const bool replaceFirstParty = !_ZN3WTF5equalEPKNS_10StringImplES2_(to.firstPartyForCookies.impl, from.firstPartyForCookies.impl);
+    const bool replaceMethod = !_ZN3WTF5equalEPKNS_10StringImplES2_(to.httpMethod.impl, from.httpMethod.impl);
     std::deque<GuestWriteScope> targetScopes;
     OpenStringWrite(to.url.impl, targetScopes, function);
-    OpenStringWrite(to.firstPartyForCookies.impl, targetScopes, function);
-    OpenStringWrite(to.httpMethod.impl, targetScopes, function);
+    if (replaceFirstParty) OpenStringWrite(to.firstPartyForCookies.impl, targetScopes, function);
+    if (replaceMethod) OpenStringWrite(to.httpMethod.impl, targetScopes, function);
     OpenStringWrite(to.initiatorIdentifier.impl, targetScopes, function);
     OpenHeaderMapRelease(HeaderFields(to), targetScopes, function);
     AssignIsolatedURL(to.url, url, from.url);
@@ -550,11 +554,11 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
         to.timeoutInterval = from.timeoutInterval;
         to.platformRequestUpdated = false;
     }
-    if (!_ZN3WTF5equalEPKNS_10StringImplES2_(to.firstPartyForCookies.impl, from.firstPartyForCookies.impl)) {
+    if (replaceFirstParty) {
         AssignIsolatedURL(to.firstPartyForCookies, firstParty, from.firstPartyForCookies);
         to.platformRequestUpdated = false;
     }
-    if (!_ZN3WTF5equalEPKNS_10StringImplES2_(to.httpMethod.impl, from.httpMethod.impl)) {
+    if (replaceMethod) {
         AssignIsolatedString(to.httpMethod, method);
         to.platformRequestUpdated = false;
     }
