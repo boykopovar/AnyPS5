@@ -156,6 +156,12 @@ inline FaultToken ClaimBatchBeginToken(FaultTokenRing& ring, std::uint64_t submi
     return ring.Publish(token, entry) ? token : 0;
 }
 
+struct StalledProgress {
+    std::uint64_t waited = 0;
+    std::uint64_t firstUnfinished = 0;
+    std::uint64_t submitted = 0;
+};
+
 class StalledBatches {
 public:
     StalledBatches() = default;
@@ -174,16 +180,9 @@ public:
     void NoteSubmitted(std::uint64_t serial) noexcept {
         submittedSerial.store(serial, std::memory_order_release);
     }
-    std::uint64_t Waited() const noexcept {
+    StalledProgress Progress() const noexcept {
         std::lock_guard lock(mutex);
-        return waitedSerial;
-    }
-    std::uint64_t FirstUnfinished() const noexcept {
-        std::lock_guard lock(mutex);
-        return firstUnfinishedSerial;
-    }
-    std::uint64_t Submitted() const noexcept {
-        return submittedSerial.load(std::memory_order_acquire);
+        return {waitedSerial, firstUnfinishedSerial, submittedSerial.load(std::memory_order_acquire)};
     }
 private:
     void Advance(std::uint64_t serial) noexcept {

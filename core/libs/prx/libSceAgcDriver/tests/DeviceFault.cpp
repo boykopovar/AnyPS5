@@ -1091,19 +1091,19 @@ void StalledBatchLifecycle() {
     AgcDriver::StalledBatches stalled;
     stalled.NoteTimeout(12, 9);
     stalled.NoteTimeout(10, 8);
-    Require(stalled.Waited() == 10 && stalled.FirstUnfinished() == 9, "two timed-out waits do not keep the lowest wait and the newest first unfinished serial");
+    Require(stalled.Progress().waited == 10 && stalled.Progress().firstUnfinished == 9, "two timed-out waits do not keep the lowest wait and the newest first unfinished serial");
     stalled.NoteReached(9);
-    Require(stalled.Waited() == 10, "an earlier batch finishing cleared the stall");
+    Require(stalled.Progress().waited == 10, "an earlier batch finishing cleared the stall");
     stalled.NoteReached(12);
-    Require(stalled.Waited() == 0 && stalled.FirstUnfinished() == 13, "a completed wait did not advance past its batch");
+    Require(stalled.Progress().waited == 0 && stalled.Progress().firstUnfinished == 13, "a completed wait did not advance past its batch");
     stalled.NoteTimeout(12, 9);
-    Require(stalled.Waited() == 0, "a delayed timeout restored a cleared wait");
+    Require(stalled.Progress().waited == 0, "a delayed timeout restored a cleared wait");
     stalled.NoteTimeout(14, 14);
-    Require(stalled.Waited() == 14, "a timeout for an unfinished batch was discarded");
+    Require(stalled.Progress().waited == 14, "a timeout for an unfinished batch was discarded");
     stalled.NoteReached(13);
-    Require(stalled.FirstUnfinished() == 14, "a reached serial did not advance the first unfinished batch");
+    Require(stalled.Progress().firstUnfinished == 14, "a reached serial did not advance the first unfinished batch");
     stalled.NoteTimeout(0, 20);
-    Require(stalled.Waited() == 14 && stalled.FirstUnfinished() == 14, "a wait for serial 0 changed the active stall");
+    Require(stalled.Progress().waited == 14 && stalled.Progress().firstUnfinished == 14, "a wait for serial 0 changed the active stall");
 }
 
 void LastWorkDiscardedBatch() {
