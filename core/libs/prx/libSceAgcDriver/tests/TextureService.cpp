@@ -1280,6 +1280,12 @@ void transactionalRetirementTests(const Device& device) {
     const auto before = service.Totals();
     const auto published = fixture.table->Totals();
     const auto releases = fixture.table->Heap().PendingReleases();
+    std::vector<std::optional<DeviceImageValue>> residents;
+    residents.reserve(lateRecord);
+    for (std::uint32_t record = 0u; record < lateRecord; ++record) {
+        residents.push_back(service.Find(fixture.Key(record)));
+        Require(residents.back().has_value() && residents.back() == fixture.table->Find(fixture.Key(record)), "a resident key was not admitted before the refused admission");
+    }
     const std::array<std::uint64_t, 2> served{window[0], late};
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool refused = false;
@@ -1296,7 +1302,7 @@ void transactionalRetirementTests(const Device& device) {
             fixture.table->Heap().PendingReleases() == releases, "failed admission retired existing keys or descriptor slots");
         for (std::uint32_t record = 0u; record < lateRecord; ++record) {
             const auto key = fixture.Key(record);
-            Require(service.Find(key).has_value() && service.Find(key) == fixture.table->Find(key),
+            Require(service.Find(key) == residents[record] && fixture.table->Find(key) == residents[record],
                 "failed admission lost or changed a resident key");
         }
         Require(!service.Find(fixture.Key(lateRecord)).has_value(), "a refused key entered the table");
