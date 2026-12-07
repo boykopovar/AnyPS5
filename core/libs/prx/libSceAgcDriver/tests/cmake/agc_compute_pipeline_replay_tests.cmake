@@ -21,5 +21,8 @@ if(BUILD_TESTING AND ANYPS5_ENABLE_SPIRV_TOOLS)
     if(WIN32)
         set_tests_properties(agc_compute_pipeline_bindless_capture PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
-    add_dependencies(agc_compute_pipeline_replay_tests agc_compute_pipeline_replay agc_driver_branch_past_endpgm_tests)
+    add_dependencies(agc_compute_pipeline_replay_tests
+            agc_compute_pipeline_replay
+            agc_driver_branch_past_endpgm_tests
+            agc_driver_image_table_tests)
 endif()
