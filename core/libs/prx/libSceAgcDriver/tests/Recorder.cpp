@@ -15011,12 +15011,14 @@ void passShadowAliasTest(const Context& context, Recorder& recorder, std::uint64
     const auto afterJoin = GuestBufferMemory::PassStagingTotals();
     const auto accepted = AgcDriver::GuestMemory::TrackerGeneration();
     AgcDriver::GuestMemory::MarkWritten(alias + 8192, 4096);
-    Require(!AgcDriver::GuestMemory::UnchangedSince(alias + 8192, 4096, accepted), "the fixture did not publish an alias write to the tracker");
-    Require(AgcDriver::GuestMemory::UnchangedSince(element + 8192, 4096, accepted), "the fixture also stamped the pass shadow's own view");
+    const bool aliasStamped = !AgcDriver::GuestMemory::UnchangedSince(alias + 8192, 4096, accepted);
+    const bool viewKept = AgcDriver::GuestMemory::UnchangedSince(element + 8192, 4096, accepted);
     publish(*joined);
     auto next = upload();
     const auto afterWrite = GuestBufferMemory::PassStagingTotals();
     recorder.Sync();
+    Require(aliasStamped, "the fixture did not publish an alias write to the tracker");
+    Require(viewKept, "the fixture also stamped the pass shadow's own view");
     Require(afterJoin.deferred == before.deferred + 1 && afterJoin.joined == before.joined + 1, "the pass shadow alias fixture did not join the resident staging buffer");
     Require(afterWrite.joined == afterJoin.joined, "a pass shadow accepted an alias store collected between joining and publication");
     std::cout << "pass shadow late alias write checked\n";
