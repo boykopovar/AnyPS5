@@ -107,7 +107,7 @@ static Outcome LaterStallHoldsTheSleepUntilTheChainLimit() {
     KernelEndHostStall_nid_no_patch(later);
     Require(WaitFor(sleeper.done, milliseconds(5000)));
     if (HeldGuestSleepsForTesting() == heldBefore || !sleeper.DeadlineBefore(handOver, milliseconds(500))) return Outcome::StartedLate;
-    return woke && sleeper.ended - sleeper.began >= milliseconds(4500) ? Outcome::Held : Outcome::Released;
+    return woke && sleeper.ended - sleeper.began >= milliseconds(4500) && sleeper.ended - sleeper.began < milliseconds(5500) ? Outcome::Held : Outcome::Released;
 }
 
 static Clock::time_point RunStallChain(Clock::time_point until, milliseconds length, milliseconds gap) {
