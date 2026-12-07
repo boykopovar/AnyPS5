@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "ShaderCacheDirectory.hpp"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -13,6 +14,12 @@ namespace {
 
 void RequireCodec(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void RehashRecordHeader(std::vector<std::byte>& record) {
+    constexpr std::size_t hashedBytes = 2 * sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t);
+    const auto hash = ShaderRecompiler::HashBytes(std::span<const std::byte>(record.data(), hashedBytes));
+    std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
 }
 
 }
@@ -43,6 +50,7 @@ int main() try {
     auto unsupported = EncodePipelineInputCompute(withoutPushConstants);
     const std::uint32_t unsupportedVersion = PipelineInputsRecordVersion + 1;
     std::memcpy(unsupported.data() + sizeof(std::uint32_t), &unsupportedVersion, sizeof(unsupportedVersion));
+    RehashRecordHeader(unsupported);
     std::uint64_t goodBytes = 0;
     {
         std::ofstream out(file, std::ios::binary);
