@@ -159,11 +159,17 @@ bool HasNarrowScan(const char* format, const char* conversions) {
 bool HasNarrowCharacterScan(const char* format) {
     return HasNarrowScan(format, "c");
 }
-#else
-bool ScansInProcess(const char* format) {
-    return HasGuestWideScan(format) || HasNarrowScan(format, "cxXipaAeEfFgG");
-}
 #endif
+
+const char* PercentDirectiveEnd(const char* cursor) {
+    if (*cursor == '*') ++cursor;
+    while (std::isdigit(static_cast<unsigned char>(*cursor))) ++cursor;
+    if (*cursor == 'h' || *cursor == 'l') {
+        const char first = *cursor++;
+        if (*cursor == first) ++cursor;
+    } else if (*cursor != '\0' && std::strchr("jztL", *cursor)) ++cursor;
+    return *cursor == '%' ? cursor + 1 : nullptr;
+}
 
 const char* CutAtQuadScanDirective(const char* format, std::string& head) {
     const char* const quad = LibcDetail::FindQuadScanDirective(format);
@@ -430,13 +436,16 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
             while (std::isspace(source.Peek())) source.Skip();
             continue;
         }
-        if (*cursor != '%' || cursor[1] == '%') {
-            const char expected = *cursor == '%' ? '%' : *cursor;
-            cursor += *cursor == '%' ? 2 : 1;
-            if (expected == '%') while (std::isspace(source.Peek())) source.Skip();
+        const char* const percentEnd = *cursor == '%' ? PercentDirectiveEnd(cursor + 1) : nullptr;
+        if (*cursor != '%' || percentEnd != nullptr) {
+            const bool percent = percentEnd != nullptr;
+            const char expected = percent ? '%' : *cursor;
+            cursor = percent ? percentEnd : cursor + 1;
+            if (percent) while (std::isspace(source.Peek())) source.Skip();
             if (static_cast<unsigned char>(expected) >= 0x80) return finish(assigned);
-            if (source.Peek() != static_cast<unsigned char>(expected)) return finish(!converted && source.Peek() == EOF ? EOF : assigned);
+            if (source.Peek() != static_cast<unsigned char>(expected)) return finish(percent && !converted && source.Peek() == EOF ? EOF : assigned);
             source.Skip();
+            if (percent) converted = true;
             continue;
         }
         ++cursor;
@@ -942,9 +951,6 @@ int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
 int APS5_VABI vsscanf_nid_postfix(const char* input, const char* format, VaList* args) {
     std::string head;
     format = CutAtQuadScanDirective(format, head);
-#ifdef _WIN32
-    if (!ScansInProcess(format)) return LibcDetail::ScanWindows(input, format, args);
-#endif
     LibcDetail::FormatArguments arguments(args);
     return ScanGuest(input, format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
 }

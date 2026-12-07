@@ -134,13 +134,11 @@ unsigned int APS5_VABI _Atomic_load_4_nid_postfix(volatile unsigned int* target,
 }
 
 std::intmax_t APS5_VABI strtoimax_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, false) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
-    return ParseInteger<std::intmax_t>(str, endptr, base, std::strtoimax);
+    return ParseInteger<std::intmax_t>(str, endptr, base, std::strtoimax, false);
 }
 
 std::uintmax_t APS5_VABI strtoumax_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, false) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
-    return ParseInteger<std::uintmax_t>(str, endptr, base, std::strtoumax);
+    return ParseInteger<std::uintmax_t>(str, endptr, base, std::strtoumax, false);
 }
 
 unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix() {
@@ -342,8 +340,7 @@ int APS5_VABI ftrylockfile_nid_postfix(FileStream* stream) {
 }
 
 std::uint64_t APS5_VABI _Stoul_nid_postfix(const char* str, char** endptr, int base) {
-    if (RejectIntegerBase_nid_no_patch(str, endptr, base, false) || StopAtPrefixLetter_nid_no_patch(str, endptr, base)) return 0;
-    return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull);
+    return ParseInteger<unsigned long long>(str, endptr, base, std::strtoull, false);
 }
 
 void APS5_VABI _Locksyslock_nid_postfix() {
