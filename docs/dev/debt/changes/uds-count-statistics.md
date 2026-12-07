@@ -1,0 +1,9 @@
+# libSceNpTrophy2
+
+## add Functional
+
+- [UDS scalar count aggregation](../../../core/libs/prx/libSceNpTrophy2/src/TitleTrophies.cpp) counts matching extraction rules with no input or a present scalar property input. The [Silksong trace](https://github.com/boykopovar/AnyPS5/pull/14437#issuecomment-6558530414) shows 18 rules previously dropped because they target a count statistic. It does not establish the console accumulation, saturation, absent-input or reset rules, or which trophies depend on those definitions. The host persists per-user and per-service counts and saturates at the declared maximum. Collection and eachLatest are unsupported.
+
+## change [Trophy progress statistics]
+
+- [Trophy progress statistics](../../../core/libs/prx/libSceNpTrophy2/src/TrophyPackage.cpp): `max` (the largest value posted, starting from `initialValue`, or `minValue` without one), `int32` (0 to 2147483647) and a rule condition of an `eventName` and one `property` whose `comparator` is `==` and `value` an unsigned integer, or whose `comparator` is `>` and `value` an integer, follow the rules a title ships for its progressive trophies, not a console measurement. Demon's Souls (PPSA01341) feeds its three collection trophies (stats 152 to 154) from `DsCollection` rules filtered by `> -1`, and Horizon Call of the Mountain (PPSA05666) feeds three trophies through `> 0`; no other comparator appears in the `udsNN.ucp` files of 116 titles. A string property, or a number that does not print as an integer, does not pass a `>` filter. Borderlands 4 (PPSA01494) feeds each one's `udsStatId` from `$._trophy_progress` of `_UpdateTrophyProgress`, through an `int32` `max` statistic and a rule on `$._trophy_id`. `latest` and the unsigned types follow KytyPS5. In the PPSA12544 run, collection stat 1 was skipped and four rules that use it were dropped.
