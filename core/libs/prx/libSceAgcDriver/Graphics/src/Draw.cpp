@@ -1147,6 +1147,7 @@ bool ValidationKey(const Context& context, std::span<const CompiledShader> shade
             add(mesh.ldsSizeDwords);
             add(mesh.provokingVertex);
             add(mesh.outputPrimitiveSize);
+            add(mesh.verticesPerPrimitive);
         }
         add(state.stages.tessellation.has_value());
         if (state.stages.tessellation) {
@@ -1743,7 +1744,8 @@ const HostImport* InPlaceIndexBehindWriter(const Context& context, std::uint64_t
     if (meshStage) return leave(IndexBehindWriter::MeshStage, nullptr);
     if (primitiveRestart) return leave(IndexBehindWriter::PrimitiveRestart, nullptr);
     const std::uint32_t largestIndex = indexSize == 2 ? 0xffffu : std::numeric_limits<std::uint32_t>::max();
-    if (firstVertex > std::numeric_limits<std::uint32_t>::max() - largestIndex) return leave(IndexBehindWriter::VertexOffset, nullptr);
+    const auto vertexOffset = static_cast<std::int64_t>(static_cast<std::int32_t>(firstVertex));
+    if (vertexOffset < 0 || vertexOffset > static_cast<std::int64_t>(std::numeric_limits<std::uint32_t>::max() - largestIndex)) return leave(IndexBehindWriter::VertexOffset, nullptr);
     if (AnyShadowedOverlaps(address, bytes)) return leave(IndexBehindWriter::UnitShadow, nullptr);
     if (PendingStorageOverlaps(address, bytes, nullptr)) return leave(IndexBehindWriter::PendingStorage, nullptr);
     if (recorder->PendingLabelIn(address, bytes) || recorder->CompletionLabelIn(address, bytes) || recorder->QueuedStoreOverlaps(address, bytes)) return leave(IndexBehindWriter::LabelOrStore, nullptr);
@@ -2240,6 +2242,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         auto indexCopy = std::make_shared<Buffer>(context, expandedIndexBytes, VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
         auto* outIndices = reinterpret_cast<std::uint32_t*>(indexCopy->Bytes().data());
         std::uint32_t maxIdx = 0;
+        std::uint32_t minIdx = std::numeric_limits<std::uint32_t>::max();
         const bool lastProvoking = state.provokingVertexMode == VK_PROVOKING_VERTEX_MODE_LAST_VERTEX_EXT;
         const auto expand = [&](const auto& source) {
             for (std::uint32_t primitive = 0; primitive < primitives; ++primitive) {
@@ -2276,7 +2279,10 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                         out[2] = source(primitive + 2u - odd);
                     }
                 }
-                for (std::uint32_t corner = 0; corner < corners; ++corner) maxIdx = std::max(maxIdx, out[corner]);
+                for (std::uint32_t corner = 0; corner < corners; ++corner) {
+                    maxIdx = std::max(maxIdx, out[corner]);
+                    minIdx = std::min(minIdx, out[corner]);
+                }
             }
         };
         if (draw.indexed) {
@@ -2294,13 +2300,15 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
                 }
             };
             expand(readIndex);
-            Require(draw.firstVertex <= std::numeric_limits<std::uint32_t>::max() - maxIdx, "indexed draw vertex range overflow");
+            const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(draw.firstVertex));
+            Require(static_cast<std::int64_t>(minIdx) + offset >= 0 && static_cast<std::int64_t>(maxIdx) + offset <= std::numeric_limits<std::uint32_t>::max(), "indexed draw vertex range overflow");
         } else {
             const std::uint32_t lastVertex = state.quadList ? primitives * 4u - 1u : primitives + 1u;
             Require(draw.firstVertex <= std::numeric_limits<std::uint32_t>::max() - lastVertex, "auto draw vertex range overflow");
             expand([](std::uint32_t idx) { return idx; });
         }
         inputs.maxIndex = draw.indexed ? maxIdx : maxIdx + draw.firstVertex;
+        if (draw.indexed && minIdx <= maxIdx) inputs.minIndex = minIdx;
         Require(inputs.maxIndex <= context.limits.maxDrawIndexedIndexValue, "index exceeds the device's indexed draw limit");
         inputs.indexHandle = indexCopy->Handle();
         inputs.indexOffset = 0;
@@ -2322,7 +2330,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         auto bounds = DrawIndexRange(kept, draw.indexSize, restartLeft);
         constexpr std::uint32_t ZeroFetchSlack = 0x10000u;
         if (const auto zeroFrom = bounds && !shaders.front().program->vertexAttributes.empty() ? ZeroFetchVertex(shaders.front().program->vertexAttributes) : std::nullopt) {
-            const auto limit = *zeroFrom > draw.firstVertex ? *zeroFrom - draw.firstVertex : 0u;
+            const auto limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(*zeroFrom) - static_cast<std::int32_t>(draw.firstVertex), 0, std::numeric_limits<std::uint32_t>::max()));
             if (bounds->highest >= limit && bounds->highest - limit >= ZeroFetchSlack) bounds = ClampDrawIndices(kept, draw.indexSize, restartLeft, limit);
         }
         if (!bounds) {
@@ -2379,7 +2387,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         }
         constexpr std::uint32_t ZeroFetchSlack = 0x10000u;
         if (const auto zeroFrom = state.stages.mesh || shaders.front().program->vertexAttributes.empty() ? std::nullopt : ZeroFetchVertex(shaders.front().program->vertexAttributes)) {
-            const auto limit = *zeroFrom > draw.firstVertex ? *zeroFrom - draw.firstVertex : 0u;
+            const auto limit = static_cast<std::uint32_t>(std::clamp<std::int64_t>(static_cast<std::int64_t>(*zeroFrom) - static_cast<std::int32_t>(draw.firstVertex), 0, std::numeric_limits<std::uint32_t>::max()));
             if (*highest >= limit && *highest - limit >= ZeroFetchSlack) {
                 GuestMemory::FlushGpuWrites(draw.indexAddress, static_cast<std::size_t>(indexBytes));
                 auto clamped = std::make_shared<Buffer>(context, static_cast<std::size_t>(indexBytes), VK_BUFFER_USAGE_INDEX_BUFFER_BIT);
@@ -2430,7 +2438,8 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
     inputs.vertexHandles.reserve(attributes.size());
     // An indexed draw's vertex offset moves every fetch: the copy must reach the last one.
     if (draw.indexed) {
-        Require(draw.firstVertex <= std::numeric_limits<std::uint32_t>::max() - inputs.maxIndex, "indexed draw vertex range overflow");
+        const auto offset = static_cast<std::int64_t>(static_cast<std::int32_t>(draw.firstVertex));
+        Require(static_cast<std::int64_t>(inputs.minIndex) + offset >= 0 && static_cast<std::int64_t>(inputs.maxIndex) + offset <= std::numeric_limits<std::uint32_t>::max(), "indexed draw vertex range overflow");
         inputs.maxIndex += draw.firstVertex;
         inputs.minIndex += draw.firstVertex;
     }
@@ -2466,7 +2475,7 @@ DrawInputs prepareDrawInputs(const Context& context, const State& state, const P
         const auto bytes = (wholeRange ? VertexBufferExtent(attribute) : VertexBufferReadSize(attribute, inputs.maxIndex, draw.instanceCount, draw.firstInstance)) + widened;
         const auto& fields = attribute.resource.fields;
         const auto address = fields[0] | (static_cast<std::uint64_t>(fields[1] & 0xffffu) << 32u);
-        const auto firstByte = !wholeRange ? VertexBufferReadOffset(attribute, draw.firstVertex, draw.firstInstance) : 0;
+        const auto firstByte = !wholeRange ? VertexBufferReadOffset(attribute, draw.indexed ? inputs.minIndex : draw.firstVertex, draw.firstInstance) : 0;
         const bool aliasesTarget = state.hasColorTarget && address + bytes > state.color.MemoryAddress() && state.color.MemoryAddress() + state.color.bytes > address + firstByte;
         if (aliasesTarget && args != nullptr && args->capturedRecords) {
             inputs.result = DrawResult::NeedsIndividualRecords;
@@ -4018,7 +4027,7 @@ bool sameColorTarget(const ColorTarget& a, const ColorTarget& b) {
 }
 
 bool sameDepthTarget(const DepthTarget& a, const DepthTarget& b) {
-    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && std::bit_cast<std::uint32_t>(a.clearDepth) == std::bit_cast<std::uint32_t>(b.clearDepth) && a.clearStencil == b.clearStencil && a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn;
+    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && std::bit_cast<std::uint32_t>(a.clearDepth) == std::bit_cast<std::uint32_t>(b.clearDepth) && a.clearStencil == b.clearStencil && a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn && a.gcnSliceTiles == b.gcnSliceTiles && a.gcnDepthTileIndex == b.gcnDepthTileIndex && a.gcnStencilTileIndex == b.gcnStencilTileIndex && a.gcnDepthTileSplit == b.gcnDepthTileSplit && a.gcnStencilTileSplit == b.gcnStencilTileSplit;
 }
 
 struct AttachmentMemo {
@@ -4254,13 +4263,15 @@ struct DepthFootprint {
     std::uint32_t samples = 0;
     bool d16 = false;
     bool sliced = false;
+    bool gcn = false;
+    std::uint32_t gcnSliceTiles = 0;
     bool operator==(const DepthFootprint&) const = default;
 };
 
 std::optional<DepthFootprint> depthFootprint(const std::optional<DepthTarget>& depth) {
     if (!depth) return std::nullopt;
     return DepthFootprint{depth->address, depth->stencilAddress, depth->htileAddress, depth->extent.width, depth->extent.height, depth->samples,
-        depth->format == VK_FORMAT_D16_UNORM || depth->format == VK_FORMAT_D16_UNORM_S8_UINT, depth->firstSlice != 0u || depth->lastSlice != 0u};
+        depth->format == VK_FORMAT_D16_UNORM || depth->format == VK_FORMAT_D16_UNORM_S8_UINT, depth->firstSlice != 0u || depth->lastSlice != 0u, depth->gcn, depth->gcnSliceTiles};
 }
 
 struct ColorMemo {
@@ -4645,10 +4656,13 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 });
             }
             if (binding.resident != nullptr) {
-                timer.phase(PhaseReadTarget);
                 binding.proxied = AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED;
-                targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView() : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
-                continue;
+                if (binding.proxied || binding.resident->AllowsViewFormat(color.format)) {
+                    timer.phase(PhaseReadTarget);
+                    targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView() : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
+                    continue;
+                }
+                binding.resident.reset();
             }
             materializeCmaskClear(context, color, nullptr);
             Require(!color.mipTail || binding.gpuTiling, "rendering into a packed mip tail requires the GPU tiled fallback");
@@ -4810,7 +4824,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         if (state.depth) {
             const bool d16 = state.depth->format == VK_FORMAT_D16_UNORM || state.depth->format == VK_FORMAT_D16_UNORM_S8_UINT;
             const auto planeBytes = [&](std::uint32_t bytesPerTexel) {
-                return static_cast<std::size_t>(state.depth->samples > 1u ? MultisampledDepthBytes_nid_no_patch(state.depth->extent, bytesPerTexel, state.depth->samples) : DepthSliceBytes(state.depth->extent, bytesPerTexel));
+                return static_cast<std::size_t>(DepthPlaneBytes(*state.depth, bytesPerTexel));
             };
             const auto depthBytes = planeBytes(d16 ? 2u : 4u);
             const auto stencilBytes = state.depth->stencilAddress != 0u ? planeBytes(1u) : std::size_t{0};

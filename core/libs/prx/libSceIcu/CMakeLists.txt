@@ -909,6 +909,7 @@ set(ICU_RECOVERED_SOURCES
     NumberFormatter.cpp
     NumberingSystem.cpp
     PluralRules.cpp
+    PluralRulesBackend.cpp
     RelativeDateTimeFormatter.cpp
     RelativeDateTimeFormatterBackend.cpp
     ResourceBundle.cpp
@@ -1285,6 +1286,19 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_normalizer_combine PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_normalizer_combine PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_dynamic_loading_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/DynamicLoading.cpp)
+    target_include_directories(guest_icu_dynamic_loading_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_dynamic_loading_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_dynamic_loading_tests)
+    add_test(NAME guest_icu_dynamic_loading COMMAND guest_icu_dynamic_loading_tests)
+    set_tests_properties(guest_icu_dynamic_loading PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_dynamic_loading PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
