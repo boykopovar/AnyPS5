@@ -92,6 +92,8 @@ protected:
         return result;
     }
 
+    bool hasOpenContext() const { return context && avcodec_is_open(context); }
+
     bool tryReopen(std::vector<std::uint8_t> replacement) {
         avcodec_free_context(&context);
         extradata = std::move(replacement);
@@ -207,7 +209,7 @@ public:
 
     void Reset() override {
         const Sbr createdSbr = highEfficiency ? Sbr::Implicit : Sbr::Absent;
-        if (layouts == createdLayouts && sbr == createdSbr) return FfmpegDecoder::Reset();
+        if (layouts == createdLayouts && sbr == createdSbr && hasOpenContext()) return FfmpegDecoder::Reset();
         layouts = createdLayouts;
         sbr = createdSbr;
         tryReopen(layouts.empty() ? std::vector<std::uint8_t>{} : audioSpecificConfig(layouts.front(), sbr, 0));
