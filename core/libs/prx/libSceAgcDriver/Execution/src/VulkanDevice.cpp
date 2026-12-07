@@ -3846,7 +3846,7 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     // doubling chain in device memory, cached per pattern), one transfer into the import per fill.
     // Debug aid: APS5_FILL_CHAIN=1 seeds and doubles the pattern in place in the import, as before.
     static const bool chainInPlace = std::getenv("APS5_FILL_CHAIN") != nullptr;
-    constexpr std::size_t PatternBufferBytes = 16u << 20u;
+    static constexpr std::size_t PatternBufferBytes = 16u << 20u;
     constexpr std::size_t PatternBuffersKept = 8;
     const auto fillStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     ++fills;
@@ -3940,59 +3940,66 @@ bool VulkanDevice::FillBuffer(std::uint64_t address, std::size_t bytes, std::spa
     }
     // A queued label store over the range lands before the fill (program order).
     recorder.FlushStoresOverlapping(address, bytes);
-    VkAccessFlags covered = 0;
-    const auto commands = recorder.Commands(Graphics::PassBreak::Fill, &covered);
-    const auto timing = recorder.BeginGpuTiming(CommandClass::Fill);
-    if (Graphics::Recorder::BarrierValidate()) {
-        const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
-        recorder.NoteAccess(CommandClass::Fill, Graphics::Recorder::Access{{}, std::span(&range, 1), {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
-    }
-    // Every earlier recorded read or write of the range precedes the fill (WAR by the execution
-    // dependency, WAW by the writes made available), whichever stage made it; the previous
-    // command's trailing barrier already did that when it covered transfer writes.
-    if ((covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && Graphics::Recorder::MergeBarriers()) {
-        Graphics::Recorder::CountMerged(CommandClass::Fill);
-    } else {
-        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
-        Graphics::Recorder::CountBarriers(CommandClass::Fill);
-    }
     const auto offset = Graphics::HostImportOffset(*import, address);
-    if (uniform) {
-        ++uniformFills;
-        context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, import->buffer, offset, bytes, pattern[0]);
-    } else if (patternBuffer != nullptr) {
-        ++patternFills;
-        std::vector<VkBufferCopy> copies;
-        for (std::size_t done = 0; done < bytes; done += PatternBufferBytes) copies.push_back({0, offset + done, std::min(PatternBufferBytes, bytes - done)});
-        context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, patternBuffer->Handle(), import->buffer, static_cast<std::uint32_t>(copies.size()), copies.data());
-    } else {
-        ++patternFills;
-        // A 16-byte pattern is seeded once and doubled in place until the range is covered.
-        auto seed = std::make_shared<Graphics::Buffer>(context, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
-        std::memcpy(seed->Bytes().data(), pattern.data(), 16);
-        recorder.Keep(seed);
-        const VkBufferCopy first{0, offset, 16};
-        const auto copyBuffer = context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
-        copyBuffer(commands, seed->Handle(), import->buffer, 1, &first);
-        for (std::size_t done = 16; done < bytes;) {
-            const auto chunk = std::min(done, bytes - done);
-            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
-            Graphics::Recorder::CountBarriers(CommandClass::Fill);
-            const VkBufferCopy copy{offset, offset + done, chunk};
-            copyBuffer(commands, import->buffer, import->buffer, 1, &copy);
-            done += chunk;
-            ++doublingSteps;
+    const auto target = import->buffer;
+    const auto record = [address, bytes, offset, target, uniform, patternWords, patternBuffer](const Graphics::Context& context, Graphics::Recorder& on) {
+        VkAccessFlags covered = 0;
+        const auto commands = on.Commands(Graphics::PassBreak::Fill, &covered);
+        const auto timing = on.BeginGpuTiming(CommandClass::Fill);
+        if (Graphics::Recorder::BarrierValidate()) {
+            const std::pair<std::uint64_t, std::uint64_t> range{address, address + bytes};
+            on.NoteAccess(CommandClass::Fill, Graphics::Recorder::Access{{}, std::span(&range, 1), {}, VK_PIPELINE_STAGE_TRANSFER_BIT});
         }
-    }
-    // The filled bytes are visible to everything recorded after: shaders, transfers, the host, and
-    // an indirect dispatch reading its group counts in place (DispatchIndirect adds its own
-    // ALL_COMMANDS -> DRAW_INDIRECT barrier as well). A later GPU label store over the range is
-    // ordered behind the fill by its ALL_COMMANDS -> TRANSFER barrier (WriteLabelOnGpu).
-    constexpr VkAccessFlags filledAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
-    Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, filledAccess);
-    Graphics::Recorder::CountBarriers(CommandClass::Fill);
-    recorder.EndGpuTiming(timing, bytes);
-    recorder.MarkCovered(filledAccess);
+        // Every earlier recorded read or write of the range precedes the fill (WAR by the execution
+        // dependency, WAW by the writes made available), whichever stage made it; the previous
+        // command's trailing barrier already did that when it covered transfer writes.
+        if ((covered & VK_ACCESS_TRANSFER_WRITE_BIT) != 0 && Graphics::Recorder::MergeBarriers()) {
+            Graphics::Recorder::CountMerged(CommandClass::Fill);
+        } else {
+            Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_HOST_WRITE_BIT, VK_ACCESS_TRANSFER_WRITE_BIT);
+            Graphics::Recorder::CountBarriers(CommandClass::Fill);
+        }
+        if (uniform) {
+            ++uniformFills;
+            context.Resolved(&Graphics::DeviceFunctions::cmdFillBuffer, "vkCmdFillBuffer")(commands, target, offset, bytes, patternWords[0]);
+        } else if (patternBuffer != nullptr) {
+            ++patternFills;
+            std::vector<VkBufferCopy> copies;
+            for (std::size_t done = 0; done < bytes; done += PatternBufferBytes) copies.push_back({0, offset + done, std::min(PatternBufferBytes, bytes - done)});
+            context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer")(commands, patternBuffer->Handle(), target, static_cast<std::uint32_t>(copies.size()), copies.data());
+        } else {
+            ++patternFills;
+            // A 16-byte pattern is seeded once and doubled in place until the range is covered.
+            auto seed = std::make_shared<Graphics::Buffer>(context, 16, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
+            std::memcpy(seed->Bytes().data(), patternWords.data(), 16);
+            on.Keep(seed);
+            const VkBufferCopy first{0, offset, 16};
+            const auto copyBuffer = context.Resolved(&Graphics::DeviceFunctions::cmdCopyBuffer, "vkCmdCopyBuffer");
+            copyBuffer(commands, seed->Handle(), target, 1, &first);
+            for (std::size_t done = 16; done < bytes;) {
+                const auto chunk = std::min(done, bytes - done);
+                Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+                Graphics::Recorder::CountBarriers(CommandClass::Fill);
+                const VkBufferCopy copy{offset, offset + done, chunk};
+                copyBuffer(commands, target, target, 1, &copy);
+                done += chunk;
+                ++doublingSteps;
+            }
+        }
+        // The filled bytes are visible to everything recorded after: shaders, transfers, the host, and
+        // an indirect dispatch reading its group counts in place (DispatchIndirect adds its own
+        // ALL_COMMANDS -> DRAW_INDIRECT barrier as well). A later GPU label store over the range is
+        // ordered behind the fill by its ALL_COMMANDS -> TRANSFER barrier (WriteLabelOnGpu).
+        constexpr VkAccessFlags filledAccess = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_HOST_READ_BIT;
+        Graphics::RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_HOST_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, filledAccess);
+        Graphics::Recorder::CountBarriers(CommandClass::Fill);
+        on.EndGpuTiming(timing, bytes);
+        on.MarkCovered(filledAccess);
+    };
+    static const bool deferFills = std::getenv("APS5_PASS_DEFER_FILLS") != nullptr;
+    const std::pair<std::uint64_t, std::uint64_t> filled{address, address + bytes};
+    const bool deferred = deferFills && (uniform || patternBuffer != nullptr) && recorder.RenderPassOpen() && !Graphics::Recorder::BarrierValidate() && !Graphics::StorageTexture::AnyLiveOverlaps(std::span(&filled, 1)) && recorder.DeferPastPass(filled, [context, record](Graphics::Recorder& after) { record(context, after); });
+    if (!deferred) record(context, recorder);
     phase(recordMs);
     if (uniform) recorder.NotePendingWordFill(address, bytes, pattern[0]);
     else recorder.NotePendingWrite(address, bytes);
