@@ -348,8 +348,7 @@ std::vector<std::size_t> ChangedWords(const std::uint8_t* texels, std::uint32_t 
     return changed;
 }
 
-void RunTileClearMatchesDraw(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t slice, std::uint32_t tileX, std::uint32_t tileY, const std::string& what) {
-    using AgcDriver::Graphics::CmaskLayout;
+std::vector<std::size_t> DrawnTileWords(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t slice, std::uint32_t tileX, std::uint32_t tileY, const std::string& what) {
     const auto surface = AddressOf(texels);
     const auto fill = [&] {
         std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Kept);
@@ -367,8 +366,16 @@ void RunTileClearMatchesDraw(AgcDriver::VulkanDevice& device, std::uint8_t* texe
     const auto drawn = ChangedWords(texels, slice);
     Require(drawn.size() == 64u, what + ": the drawn tile changed " + std::to_string(drawn.size()) + " words of its slice, expected 64");
     for (std::uint32_t other = 0; other < Slices; ++other) Require(other == slice || ChangedWords(texels, other).empty(), what + ": the draw changed slice " + std::to_string(other));
+    return drawn;
+}
 
-    fill();
+void RunTileClearMatchesDraw(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t slice, std::uint32_t tileX, std::uint32_t tileY, const std::string& what) {
+    using AgcDriver::Graphics::CmaskLayout;
+    const auto surface = AddressOf(texels);
+    const auto drawn = DrawnTileWords(device, texels, slice, tileX, tileY, what);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Kept);
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
     const CmaskLayout cmaskLayout(Side, Side);
     std::vector<std::byte> mask(Cmask.size(), std::byte{0xff});
     const auto nibble = cmaskLayout.Nibble(tileX, tileY, slice);
@@ -384,6 +391,59 @@ void RunTileClearMatchesDraw(AgcDriver::VulkanDevice& device, std::uint8_t* texe
     const auto cleared = ChangedWords(texels, slice);
     for (std::uint32_t other = 0; other < Slices; ++other) Require(other == slice || ChangedWords(texels, other).empty(), what + ": the clear changed slice " + std::to_string(other));
     Require(cleared == drawn, what + ": the clear changed " + std::to_string(cleared.size()) + " words, the draw " + std::to_string(drawn.size()) + ", and they are not the same words");
+}
+
+// An eliminate pass over an array view, while a draw into the array is still only in its resident image.
+// Slices 0, 1 and 3 hold a fast-cleared tile; only those of the view may be written, and both the earlier
+// draw and the clear must survive a later draw into the array.
+void RunEliminateClear(AgcDriver::VulkanDevice& device, std::uint8_t* texels, std::uint32_t first, std::uint32_t layers, const std::string& what) {
+    using AgcDriver::Graphics::CmaskLayout;
+    constexpr std::uint32_t TileX = 5;
+    constexpr std::uint32_t TileY = 3;
+    constexpr std::size_t HalfWords = SliceBytes / 8u;
+    const auto surface = AddressOf(texels);
+    std::array<std::vector<std::size_t>, Slices> tileWords;
+    for (const std::uint32_t slice : {1u, 3u}) tileWords[slice] = DrawnTileWords(device, texels, slice, TileX, TileY, what);
+    std::fill_n(reinterpret_cast<std::uint32_t*>(texels), SurfaceBytes / 4u, Kept);
+    const CmaskLayout cmaskLayout(Side, Side);
+    std::vector<std::byte> mask(Cmask.size(), std::byte{0xff});
+    for (const std::uint32_t slice : {0u, 1u, 3u}) {
+        const auto nibble = cmaskLayout.Nibble(TileX, TileY, slice);
+        mask[slice * CmaskSliceBytes + nibble / 2u] &= std::byte{static_cast<std::uint8_t>((nibble % 2u) == 0 ? 0xf0u : 0x0fu)};
+    }
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        AgcDriver::GuestMemory::Write(AddressOf(Cmask.data()), mask);
+    }
+    AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
+    AgcDriver::GuestMemory::BumpCollectEpoch();
+    Draw(device, DecodeColor(surface, Slices - 1u, 1, 3), 0, false, VkRect2D{{0, static_cast<std::int32_t>(Side / 2u)}, {Side, Side / 2u}});
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {DecodeColor(surface, Slices - 1u, first, layers, true)}});
+    }
+    Draw(device, DecodeColor(surface, Slices - 1u, 1, 3), 0, false, VkRect2D{{0, static_cast<std::int32_t>(Side / 2u)}, {Side, Side / 2u}});
+    AgcDriver::Graphics::StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "layered array eliminate test");
+    device.WaitIdle();
+    for (std::uint32_t slice = 0; slice < Slices; ++slice) {
+        const bool eliminated = slice >= first && slice < first + layers && (slice == 1u || slice == 3u);
+        const auto* words = reinterpret_cast<const std::uint32_t*>(texels + slice * SliceBytes);
+        std::vector<std::size_t> cleared;
+        std::size_t drawn = 0;
+        std::size_t other = 0;
+        for (std::size_t word = 0; word < SliceBytes / 4u; ++word) {
+            if (words[word] == std::bit_cast<std::uint32_t>(ClearValue)) cleared.push_back(word);
+            else if (slice != 0 && words[word] == std::bit_cast<std::uint32_t>(LayerValue(slice - 1u))) ++drawn;
+            else if (words[word] != Kept) ++other;
+        }
+        Require(cleared == (eliminated ? tileWords[slice] : std::vector<std::size_t>{}), what + ": slice " + std::to_string(slice) + " holds " + std::to_string(cleared.size()) + " cleared words, expected " + (eliminated ? "exactly the words a draw of the tile writes" : "none"));
+        Require(drawn == (slice == 0 ? 0u : HalfWords) && other == 0, what + ": slice " + std::to_string(slice) + " holds " + std::to_string(drawn) + " drawn and " + std::to_string(other) + " unexpected words");
+        const bool inView = slice >= first && slice < first + layers;
+        std::vector<std::byte> stored(CmaskSliceBytes);
+        std::memcpy(stored.data(), Cmask.data() + slice * CmaskSliceBytes, CmaskSliceBytes);
+        const auto expected = inView ? std::vector<std::byte>(CmaskSliceBytes, std::byte{0xff}) : std::vector<std::byte>(mask.begin() + slice * CmaskSliceBytes, mask.begin() + (slice + 1u) * CmaskSliceBytes);
+        Require(stored == expected, what + ": the CMASK of slice " + std::to_string(slice) + (inView ? " was not stored as expanded" : " was changed"));
+    }
 }
 
 }
@@ -427,6 +487,14 @@ int main() {
             }
         }
         std::printf("tile clear against draw: %zu cases, %zu differ\n", cases, differing);
+        Require(failures.empty(), "\n" + failures);
+        for (const auto& [first, layers] : std::array<std::array<std::uint32_t, 2>, 3>{{{1, 3}, {1, 1}, {3, 1}}}) {
+            try {
+                RunEliminateClear(*device, array.Data(), first, layers, "a fast-clear eliminate of " + std::to_string(layers) + " slice(s) from " + std::to_string(first));
+            } catch (const std::exception& error) {
+                failures += std::string(error.what()) + "\n";
+            }
+        }
         Require(failures.empty(), "\n" + failures);
         GuestAllocations::Mutation().Remove(Cmask.data());
         std::puts("layered array color draw tests passed");
