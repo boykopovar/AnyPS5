@@ -873,12 +873,18 @@ int APS5_VABI RsaSign(LibreSsl3PkeyContext* context, unsigned char* signature, s
             }
             std::vector<unsigned char> contentCopy;
             CopyGuestBytes(content, contentLength, contentCopy, "EVP_PKEY_sign unreadable digest");
+            CheckedWrite signatureWrite;
+            signatureWrite.OpenOrReject(signature, static_cast<std::size_t>(keySize),
+                "EVP_PKEY_sign with an unwritable signature buffer");
             if (contentLength) std::memcpy(keyContext->temporaryBuffer, contentCopy.data(), contentLength);
             keyContext->temporaryBuffer[contentLength] =
                 static_cast<unsigned char>(LibreSsl3::RsaX931HashId_nid_no_patch(keyContext->digest->type));
+            std::vector<unsigned char> signatureBytes(static_cast<std::size_t>(LibreSsl3::RsaByteCount_nid_no_patch(rsa)));
             const int ret = LibreSsl3::RsaPrivateEncrypt_nid_no_patch(static_cast<int>(contentLength + 1),
-                keyContext->temporaryBuffer, signature, rsa, LibreSsl3RsaPaddingX931);
+                keyContext->temporaryBuffer, signatureBytes.data(), rsa, LibreSsl3RsaPaddingX931);
             if (ret < 0) return ret;
+            signatureWrite.WriteAtOrReject(0, signatureBytes.data(), static_cast<std::size_t>(ret),
+                "EVP_PKEY_sign with an unwritable signature buffer");
             *signatureLength = ret;
             return 1;
         } else {

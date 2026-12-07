@@ -5,6 +5,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <cstdint>
@@ -18,6 +19,12 @@
 #include <stdexcept>
 #include <string_view>
 #include <unordered_set>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -235,6 +242,46 @@ template<typename TCall> void GuestFaults(TCall call, std::source_location locat
     Require(faulted, location);
 }
 
+template<typename TCall> void Rejects(TCall call, std::string_view message, std::source_location location = std::source_location::current()) {
+    bool rejected = false;
+    try {
+        call();
+    } catch (const std::invalid_argument& error) {
+        rejected = std::string_view(error.what()).find(message) != std::string_view::npos;
+    }
+    Require(rejected, location);
+}
+
+class ReadOnlyPage {
+public:
+    ReadOnlyPage() {
+#ifdef _WIN32
+        bytes = static_cast<unsigned char*>(VirtualAlloc(nullptr, Size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(bytes != nullptr);
+        DWORD previous = 0;
+        Require(VirtualProtect(bytes, Size, PAGE_READONLY, &previous) != 0);
+#else
+        void* mapped = mmap(nullptr, Size, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapped != MAP_FAILED);
+        bytes = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    ~ReadOnlyPage() {
+#ifdef _WIN32
+        VirtualFree(bytes, 0, MEM_RELEASE);
+#else
+        munmap(bytes, Size);
+#endif
+    }
+
+    ReadOnlyPage(const ReadOnlyPage&) = delete;
+    ReadOnlyPage& operator=(const ReadOnlyPage&) = delete;
+
+    static constexpr std::size_t Size = 65536;
+    unsigned char* bytes = nullptr;
+};
+
 void* APS5_VABI HeapAllocate(std::size_t size) {
     void* pointer = std::malloc(size == 0 ? 1 : size);
     if (pointer) live.insert(pointer);
@@ -425,6 +472,12 @@ void Signatures() {
         Require(EVP_PKEY_sign_nid_postfix(context, signature.data(), &length, test.digestBytes,
             test.digestSize - 1) == -1);
         ExpectErrors({RsaCode(143)});
+        const ReadOnlyPage readOnly;
+        length = KeyBytes;
+        Rejects([&] { EVP_PKEY_sign_nid_postfix(context, readOnly.bytes, &length, test.digestBytes, test.digestSize); },
+            "EVP_PKEY_sign with an unwritable signature buffer");
+        Require(std::all_of(readOnly.bytes, readOnly.bytes + KeyBytes, [](unsigned char value) { return value == 0; }));
+        ExpectErrors({});
         EVP_PKEY_CTX_free_nid_postfix(context);
 
         context = X931Context(key, false, test.digest);
