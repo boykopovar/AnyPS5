@@ -128,6 +128,8 @@ void EmitReturnReleasingScratch(SpirvEmitterState& state);
 void VerifyScratchPoolReturns(const SpirvEmitterState& state, const std::vector<std::uint32_t>& words);
 std::uint32_t EmitLdsLockPointer(SpirvEmitterState& state);
 std::uint32_t EmitAtomicLockPointer(SpirvEmitterState& state, std::uint32_t index);
+bool DemoteToHelperAvailable(const SpirvEmitterState& state);
+std::uint32_t EmitLockSkipsInvocation(SpirvEmitterState& state);
 std::uint32_t EmitQwordAtomicLockPointer(SpirvEmitterState& state, std::uint32_t guest);
 std::uint32_t EmitLdsBufferU64Pointer(SpirvEmitterState& state, std::uint32_t index);
 MemoryResourceAccess PrepareMemoryResourceAccess(SpirvEmitterState& state, const MemoryInfo& mem);
@@ -339,9 +341,10 @@ std::uint32_t LockedDeviceUpdate(SpirvEmitterState& state, std::uint32_t lock, s
     const auto fence = [&] {
         state.module.AddFunction(spv::OpMemoryBarrier, ConstantU32(state, spv::ScopeDevice), ConstantU32(state, spv::MemorySemanticsAcquireReleaseMask | spv::MemorySemanticsUniformMemoryMask | spv::MemorySemanticsImageMemoryMask));
     };
+    const auto skipped = EmitLockSkipsInvocation(state);
     state.module.AddFunction(spv::OpBranch, header);
     EmitLabel(state, header);
-    state.module.AddFunction(spv::OpPhi, TypeBool(state), done, ConstantBool(state, false), entry, doneNext, cont);
+    state.module.AddFunction(spv::OpPhi, TypeBool(state), done, skipped, entry, doneNext, cont);
     state.module.AddFunction(spv::OpPhi, type, result, zero, entry, resultNext, cont);
     state.module.AddFunction(spv::OpLoopMerge, merge, cont, spv::LoopControlMaskNone);
     state.module.AddFunction(spv::OpBranch, body);
