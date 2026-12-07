@@ -77,8 +77,11 @@ static constexpr std::uint64_t DeviceTypeRequest = 0x4004667a;
 static constexpr std::uint64_t CloseOnExecRequest = 0x20006601;
 static constexpr std::uint64_t KeepOnExecRequest = 0x20006602;
 static constexpr std::uint64_t MalformedRequests[] = {0, 123, 0x5401, 0x5413, 0x40007468, 0x20087468, 0x00087468};
-static constexpr std::uint64_t IntegerArgumentRequest = 0x20046601;
+static constexpr std::uint64_t IntegerArgumentRequest = 0x20047801;
 static constexpr std::uint64_t EmptyInputRequest = 0x8000667f;
+static constexpr std::uint64_t InterfaceFlagsRequest = 0xc0206911;
+static constexpr std::uint64_t SocketStateRequests[] = {0x40047307, 0x80047308, 0x40047309};
+static constexpr std::uint64_t Internet6ControlRequests[] = {0xc050756a, 0xc028756b, 0x8048756c, 0x8048756d};
 static constexpr int SceEbadf = static_cast<int>(0x80020009u);
 static constexpr int SceEinval = static_cast<int>(0x80020016u);
 static constexpr int SceEnotsup = static_cast<int>(0x8002002du);
@@ -203,7 +206,11 @@ static void SocketsKeepTheirPath() {
     Require(sceKernelFcntl(socket, DuplicateCommand, -1) == SceEinval);
     Require(sceKernelFcntl(socket, DuplicateCloseOnExec, -1) == SceEnotsup);
     Require(sceKernelFcntl(socket, Duplicate2Command, -1) == SceEbadf);
-    Require(sceKernelFcntl(socket, SetFlags, 0x8000) == SceEnotsup);
+    Require(sceKernelFcntl(socket, SetFlags, 0x8000 | AsyncFlag) == 0);
+    Require(sceKernelFcntl(socket, GetFlags) == (ReadWrite | AsyncFlag));
+    Require(sceKernelFcntl(socket, SetFlags, 0) == 0);
+    Require(sceKernelFcntl(socket, GetFlags) == ReadWrite);
+    Require(sceKernelFcntl(socket, SetFlags, 0x100 | AsyncFlag) == SceEnotsup);
     Require(sceKernelFcntl(socket, GetFlags) == ReadWrite);
     Require(sceKernelFcntl(socket, 5) == SceEinval);
     Require(sceKernelFcntl(socket + 4096, GetFlags) == SceEbadf);
@@ -225,7 +232,7 @@ static void SocketsKeepTheirPath() {
     Require(ioctl_nid_postfix(socket, KeepOnExecRequest, nullptr) == 0 && fcntl_nid_postfix(socket, GetDescriptorFlags) == 0);
     Require(ioctl_nid_postfix(socket, KeepOnExecRequest, &queued) == 0 && fcntl_nid_postfix(socket, GetDescriptorFlags) == 0);
     RequireMalformedRequestsFail(socket);
-    RequireFailure(ioctl_nid_postfix(socket, IntegerArgumentRequest, nullptr), GuestEfault);
+    RequireFailure(ioctl_nid_postfix(socket, IntegerArgumentRequest, nullptr), GuestEaddrnotavail);
     RequireFailure(ioctl_nid_postfix(socket, EmptyInputRequest, nullptr), GuestEnotty);
     char windowSize[8] = {};
     RequireFailure(ioctl_nid_postfix(socket, WindowSizeRequest, windowSize), GuestEaddrnotavail);
@@ -243,6 +250,40 @@ static void SocketsKeepTheirPath() {
     Require(sceKernelFcntl(12345, GetFlags) == SceEbadf);
     const int named = __sys_socketex_nid_postfix("probe", 2, 1, 0);
     Require(named >= 0 && sceKernelFcntl(named, GetFlags) == ReadWrite && close_nid_postfix(named) == 0);
+}
+
+template <std::size_t TCount> static void RequireRequestsFail(int descriptor, const std::uint64_t (&requests)[TCount], int error) {
+    for (const std::uint64_t request : requests) {
+        unsigned char argument[80] = {};
+        RequireFailure(ioctl_nid_postfix(descriptor, request, argument), error);
+    }
+}
+
+static void RequireProtocolRequestsUnsupported(int descriptor) {
+    char windowSize[8] = {};
+    RequireFailure(ioctl_nid_postfix(descriptor, WindowSizeRequest, windowSize), GuestEopnotsupp);
+    RequireFailure(ioctl_nid_postfix(descriptor, IntegerArgumentRequest, nullptr), GuestEopnotsupp);
+}
+
+static void LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported() {
+    int pair[2] = {-1, -1};
+    Require(socketpair_nid_postfix(1, 1, 0, pair) == 0);
+    RequireProtocolRequestsUnsupported(pair[0]);
+    RequireRequestsFail(pair[0], SocketStateRequests, GuestEnotty);
+    RequireRequestsFail(pair[0], Internet6ControlRequests, GuestEopnotsupp);
+    unsigned char attributes[44] = {};
+    RequireFailure(tcgetattr_nid_postfix(pair[0], attributes), GuestEopnotsupp);
+    int queued = -1;
+    Require(ioctl_nid_postfix(pair[0], ReadableRequest, &queued) == 0 && queued == 0);
+    char interfaceRequest[32] = {};
+    RequireFailure(ioctl_nid_postfix(pair[0], InterfaceFlagsRequest, interfaceRequest), GuestEnotty);
+    Require(close_nid_postfix(pair[0]) == 0 && close_nid_postfix(pair[1]) == 0);
+    const int socket = socket_nid_postfix(28, 2, 0);
+    Require(socket >= 0);
+    RequireProtocolRequestsUnsupported(socket);
+    RequireRequestsFail(socket, SocketStateRequests, GuestEaddrnotavail);
+    RequireRequestsFail(socket, Internet6ControlRequests, GuestEaddrnotavail);
+    Require(close_nid_postfix(socket) == 0);
 }
 
 static void FileFlagsRoundTrip() {
@@ -707,6 +748,7 @@ static void CharacterDevicesHaveNoDeviceType() {
 
 int main() {
     SocketsKeepTheirPath();
+    LocalAndInternet6SocketsLeaveProtocolRequestsUnsupported();
     FileFlagsRoundTrip();
     RecordLocksBelongToTheProcess();
     PipeFlagsRoundTrip();

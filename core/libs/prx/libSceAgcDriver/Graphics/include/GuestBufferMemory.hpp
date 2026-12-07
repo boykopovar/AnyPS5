@@ -19,6 +19,8 @@
 
 namespace AgcDriver::Graphics {
 
+std::uint64_t GuestAliasSerial();
+
 void ShutdownGuestBufferWorkers();
 
 struct GuestMemorySnapshot {
@@ -49,6 +51,7 @@ struct HostImport {
     std::uint64_t lead = 0;
     std::uint64_t memoryBase = 0;
     std::uint64_t pinnedBytes = 0;
+    std::uint64_t knownZeroBytes = 0;
     std::uint32_t memoryType = std::numeric_limits<std::uint32_t>::max();
     std::uint64_t backingSerial = 0;
     mutable std::uint64_t spaceSerial = 0;
@@ -123,6 +126,21 @@ HostImportCounts HostImportCounters();
 std::string FormatHostImportCounts(const HostImportCounts& counts);
 void ReportHostImports();
 
+struct HostImportUse {
+    bool measured = false;
+    std::uint64_t imports = 0;
+    std::uint64_t bytes = 0;
+    std::uint64_t retiredPinned = 0;
+    std::uint64_t direct = 0;
+    std::uint64_t mapped = 0;
+    std::uint64_t knownZero = 0;
+    double walkMs = 0.0;
+};
+
+HostImportUse MeasureHostImportUse();
+std::string FormatHostImportUse(const HostImportUse& use);
+void ReportHostImportUse();
+
 // The host import of the registered allocation containing [address, address + bytes), made on demand
 // (alignment and budget permitting), or null. Bytes at `address` are at `HostImportOffset(*import,
 // address)` in the import's buffer.
@@ -191,8 +209,6 @@ struct RegisteredPiece {
     bool writable;
     bool gpu;
 };
-// Whether a readable registered allocation contains [address, address + bytes) right now (one
-// registry lease): a storage image whose memory was freed or re-registered has nothing to store to.
 bool RegisteredReadableCovers(std::uint64_t address, std::size_t bytes, std::vector<RegisteredPiece>* pieces = nullptr);
 std::uint64_t RegisteredReadableEnd(std::uint64_t address);
 
@@ -333,10 +349,22 @@ struct MirrorStats {
     std::uint64_t rangeMirrors = 0;
 };
 MirrorStats MirrorCounters();
+struct AddressStoreStats {
+    std::uint64_t spanBytes = 0;
+    std::uint64_t comparedBytes = 0;
+    std::uint64_t copiedReferenceBytes = 0;
+    std::uint64_t readReferenceBytes = 0;
+    std::uint64_t gatheredBytes = 0;
+    std::uint64_t spilledBytes = 0;
+    std::uint64_t readbackBytes = 0;
+    std::uint64_t maskedBytes = 0;
+};
+AddressStoreStats AddressStoreCounters();
 std::uint64_t SnapshotMismatches();
 struct HeapMirrorHold {
     std::uint64_t mirrors = 0;
     std::uint64_t bytes = 0;
+    std::uint64_t resident = 0;
 };
 HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
@@ -414,6 +442,21 @@ public:
     bool EvictMirror(const std::shared_ptr<ImageMirror>& mirror);
     bool WasEvicted(std::uint64_t address) const;
     void RecordEvicted(std::uint64_t address);
+    void AllowAddressStores() { addressStores = true; }
+    void NoteAddressStores(std::vector<std::pair<std::uint64_t, std::uint64_t>> pages);
+    struct StoreSpan {
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        VkDeviceAddress device = 0;
+        bool resident = false;
+    };
+    struct StorePage {
+        std::uint64_t address = 0;
+        std::vector<std::byte> data;
+        std::array<std::uint32_t, ShaderRecompiler::BdaAbi::StoreMaskWords> mask{};
+    };
+    std::vector<StoreSpan> AddressStoreSpans() const;
+    void NoteStorePages(std::vector<StorePage> pages);
     // Records the copy-in of every staged region anew for another use of this upload (a resource
     // cache hit, from ShaderResources::Revalidate, under GuestMemory::GpuMutex, once the imports
     // were confirmed unchanged): the previous use's copy-back left the shadow behind, and the next
@@ -467,7 +510,7 @@ public:
     // never calls it (a synchronous draw) stores the staging bytes from the CPU in WriteBack.
     void RecordCopyBacks(Recorder& recorder);
     void DeferCopyBacks(Recorder& recorder);
-    void NotePassShadows(const Recorder& recorder);
+    void NotePassShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {});
     struct PassStagingCounts {
         std::uint64_t joined = 0;
         std::uint64_t deferred = 0;
@@ -489,7 +532,7 @@ public:
         return false;
     }
     void MarkStagedWrites() const;
-    void NoteCarriedShadows(const Recorder& recorder) const;
+    void NoteCarriedShadows(const Recorder& recorder, std::span<const std::pair<std::uint64_t, std::uint64_t>> reach = {}) const;
     static std::uint64_t CarriedShadowCopies();
     // Whether registered allocations are pinned until write-back (address-based shaders): by this
     // build's own lease, or by the cached address space it holds.
@@ -576,6 +619,7 @@ private:
         VkBuffer copySource = VK_NULL_HANDLE;
         std::uint64_t copySourceBase = 0;
         VkDeviceAddress copySourceAddress = 0;
+        std::optional<std::uint64_t> carriedAliasGeneration;
         bool copiedBack = false;
         std::shared_ptr<Buffer> shadowCopy;
         std::weak_ptr<Buffer> releasedShadowCopy;
@@ -648,9 +692,12 @@ private:
     // Records the import-to-buffer copies of the given gpuCopy regions into the open batch, with
     // the barriers that order them after earlier recorded writes and before the shaders reading them.
     void recordGpuCopies(std::span<Region* const> copies, bool addressable);
+    void addAddressStoreSpans();
     bool joinPassShadows(Recorder& recorder, std::span<Region* const> copies);
     std::shared_ptr<Buffer> regionShadow(Region& region, bool addressable) const;
     void takeHeapReferences();
+    void recordHeapReferences();
+    std::span<const std::byte> heapReference(std::uint64_t begin);
     void releaseHeapReferences() noexcept;
     void publishIntoMirrors();
     std::vector<MirrorPublishEntry> mirrorPublishes;
@@ -659,6 +706,10 @@ private:
     bool passStaging = false;
     bool addressStaging = true;
     bool adjustedRegions = false;
+    bool addressStores = false;
+    std::size_t declaredWrites = 0;
+    std::optional<std::vector<std::pair<std::uint64_t, std::uint64_t>>> storedPages;
+    std::vector<StorePage> storePageEntries;
     GuestAllocations::Lease lease;
     // The cached address space this build maps through (its lease pins the ranges); `regions` then
     // holds only the regions outside it (V#s, snapshots, ranges copied per build).
@@ -684,6 +735,8 @@ private:
     std::vector<std::pair<std::uint64_t, std::uint64_t>> readsOverBase;
     std::vector<std::pair<std::uint64_t, std::uint64_t>> servedInsideBase;
     std::vector<std::pair<std::uint64_t, std::vector<std::byte>>> heapReferences;
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> pendingReferenceCopies;
+    std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReferenceCopies;
     std::vector<std::pair<std::uint64_t, std::shared_ptr<Buffer>>> heapReadbacks;
     std::vector<std::uint64_t> evictedRanges;
     // UploadPrepare ran (regions are frozen); `uploaded` once UploadFinish ran.
@@ -691,6 +744,7 @@ private:
     bool uploaded = false;
     bool committed = false;
     mutable std::uint64_t directWritesGeneration = 0;
+    mutable std::uint64_t directWritesOrder = 0;
 };
 
 }

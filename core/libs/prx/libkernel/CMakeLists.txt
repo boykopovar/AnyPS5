@@ -71,6 +71,7 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${LIBS_INCLUDE_DIR}/nid/src/NidCompute.cpp
         ${LIBS_INCLUDE_DIR}/nid/src/Sha1.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/Aio/src/Aio.cpp
+        ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Backtrace.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Coredump.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Exception.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/System/src/Sanitizer.cpp
@@ -102,6 +103,9 @@ add_library(libkernel SHARED EXCLUDE_FROM_ALL
         ${CMAKE_CURRENT_SOURCE_DIR}/AppMetadata/src/ParamJsonParser.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/AppMetadata/src/ParamSfoParser.cpp
 )
+if(BUILD_TESTING)
+    target_compile_definitions(libkernel PRIVATE APS5_MQUEUE_TESTING)
+endif()
 if(APPLE)
     target_link_libraries(libkernel PRIVATE "-framework CoreFoundation")
     target_sources(libkernel PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/System/src/MacActivity.cpp)
@@ -189,7 +193,7 @@ if(BUILD_TESTING)
     target_include_directories(guest_apr_read_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_apr_read_tests PRIVATE libkernel libc)
     configure_windows_unwind(guest_apr_read_tests)
-    set(aprReadCases host direct eof errors streams resolve priorities order)
+    set(aprReadCases host direct eof errors streams resolve priorities order completion_store)
     if(WIN32)
         list(APPEND aprReadCases fault stack longeof)
     endif()
@@ -272,6 +276,7 @@ if(BUILD_TESTING)
         if(downloadDataName STREQUAL "blocked")
             file(WRITE ${downloadDataRun}/download0 "")
             file(WRITE ${downloadDataRun}/data "")
+            file(WRITE ${downloadDataRun}/devlog "")
         endif()
         add_test(NAME download_data_mount_${downloadDataName} COMMAND download_data_mount_tests ${downloadDataName}
             WORKING_DIRECTORY ${downloadDataRun})
@@ -704,6 +709,12 @@ if(BUILD_TESTING)
     target_link_libraries(guest_aio_tests PRIVATE libkernel libc)
     configure_windows_unwind(guest_aio_tests)
     add_test(NAME guest_aio COMMAND guest_aio_tests)
+    add_test(NAME guest_aio_completion_writes COMMAND guest_aio_tests completion-writes)
+    set_tests_properties(guest_aio_completion_writes PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_aio_completion_writes PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_aio_registry_tests
             ${LIBS_INCLUDE_DIR}/tests/GuestAioRegistry.cpp
             ${CMAKE_CURRENT_SOURCE_DIR}/Aio/src/Aio.cpp)
@@ -1075,6 +1086,16 @@ if(BUILD_TESTING)
         set_tests_properties(guest_pthread_released_handle PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test_executable(guest_pthread_cancelled_join_release_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadCancelledJoinRelease.cpp)
+    target_include_directories(guest_pthread_cancelled_join_release_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_pthread_cancelled_join_release_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_pthread_cancelled_join_release_tests)
+    add_test(NAME guest_pthread_cancelled_join_release COMMAND guest_pthread_cancelled_join_release_tests)
+    set_tests_properties(guest_pthread_cancelled_join_release PROPERTIES TIMEOUT 60)
+    if(WIN32)
+        set_tests_properties(guest_pthread_cancelled_join_release PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_pthread_final_release_race_tests ${LIBS_INCLUDE_DIR}/tests/GuestPthreadFinalReleaseRace.cpp)
     target_include_directories(guest_pthread_final_release_race_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_pthread_final_release_race_tests PRIVATE libkernel libc)
@@ -1323,6 +1344,17 @@ if(BUILD_TESTING)
         set_tests_properties(guest_sleep_wake_coarse PROPERTIES TIMEOUT 20 ENVIRONMENT "APS5_COARSE_TIMED_WAITS=1")
         set_tests_properties(guest_sleep_wake guest_sleep_wake_coarse PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+        add_test_executable(windows_nested_wakeable_sleep_tests
+            ${LIBS_INCLUDE_DIR}/tests/WindowsNestedWakeableSleep.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Time/SleepWake.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/Time/TimedWait.cpp)
+        target_include_directories(windows_nested_wakeable_sleep_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        if(MINGW)
+            target_compile_options(windows_nested_wakeable_sleep_tests PRIVATE -fasynchronous-unwind-tables)
+        endif()
+        add_test(NAME windows_nested_wakeable_sleep COMMAND windows_nested_wakeable_sleep_tests)
+        set_tests_properties(windows_nested_wakeable_sleep PROPERTIES TIMEOUT 10 ENVIRONMENT_MODIFICATION
+            "APS5_COARSE_TIMED_WAITS=unset:;APS5_NO_SLEEP_WAKE=unset:")
     endif()
     add_test_executable(guest_clock_pause_tests ${LIBS_INCLUDE_DIR}/tests/GuestClockPause.cpp)
     target_include_directories(guest_clock_pause_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -1466,7 +1498,7 @@ if(BUILD_TESTING)
     target_link_libraries(guest_pthread_mutex_contention_tests PRIVATE libkernel libc)
     configure_windows_unwind(guest_pthread_mutex_contention_tests)
     add_test(NAME guest_pthread_mutex_contention COMMAND guest_pthread_mutex_contention_tests)
-    set_tests_properties(guest_pthread_mutex_contention PROPERTIES TIMEOUT 60)
+    set_tests_properties(guest_pthread_mutex_contention PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_pthread_mutex_contention PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
@@ -1633,6 +1665,15 @@ if(BUILD_TESTING)
         target_link_libraries(guest_broken_pipe_tests PRIVATE libkernel libc)
         add_test(NAME guest_broken_pipe COMMAND guest_broken_pipe_tests)
         set_tests_properties(guest_broken_pipe PROPERTIES TIMEOUT 20)
+    endif()
+    if(WIN32)
+        add_test_executable(guest_broken_pipe_tests ${LIBS_INCLUDE_DIR}/tests/GuestBrokenPipe.cpp)
+        target_include_directories(guest_broken_pipe_tests PRIVATE ${LIBS_INCLUDE_DIR})
+        target_link_libraries(guest_broken_pipe_tests PRIVATE libkernel libc)
+        configure_windows_unwind(guest_broken_pipe_tests)
+        add_test(NAME guest_broken_pipe COMMAND guest_broken_pipe_tests)
+        set_tests_properties(guest_broken_pipe PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_signal_handler_mask_tests ${LIBS_INCLUDE_DIR}/tests/GuestSignalHandlerMask.cpp)
     target_include_directories(guest_signal_handler_mask_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -2152,6 +2193,16 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
     set_tests_properties(guest_kernel_sigpending_mask PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_kernel_sigpending_mask PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+    add_test_executable(guest_kernel_sigprocmask_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSigprocmaskBounds.cpp)
+    target_include_directories(guest_kernel_sigprocmask_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_kernel_sigprocmask_bounds_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_kernel_sigprocmask_bounds_tests)
+    add_test(NAME guest_kernel_sigprocmask_bounds COMMAND guest_kernel_sigprocmask_bounds_tests)
+    set_tests_properties(guest_kernel_sigprocmask_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_kernel_sigprocmask_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
     add_test_executable(guest_kernel_socket_creation_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSocketCreationBounds.cpp)
@@ -2973,6 +3024,16 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         set_tests_properties(guest_directory_removed_entries PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+    add_test_executable(guest_append_positioned_write_tests ${LIBS_INCLUDE_DIR}/tests/GuestAppendPositionedWrite.cpp)
+    target_include_directories(guest_append_positioned_write_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_append_positioned_write_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_append_positioned_write_tests)
+    add_test(NAME guest_append_positioned_write COMMAND guest_append_positioned_write_tests)
+    set_tests_properties(guest_append_positioned_write PROPERTIES TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(guest_append_positioned_write PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
     add_test_executable(guest_directory_entry_tests ${LIBS_INCLUDE_DIR}/tests/GuestDirectoryEntries.cpp)
     target_include_directories(guest_directory_entry_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_directory_entry_tests PRIVATE libkernel libc)
@@ -3247,7 +3308,7 @@ add_test_executable(guest_thermal_sensors_tests ${LIBS_INCLUDE_DIR}/tests/GuestT
         target_include_directories(guest_file_lock_tests PRIVATE ${LIBS_INCLUDE_DIR})
         target_link_libraries(guest_file_lock_tests PRIVATE libkernel libc)
         configure_windows_unwind(guest_file_lock_tests)
-        foreach(fileLockCase IN ITEMS duplicate lifetime conversion threads streams process directory)
+        foreach(fileLockCase IN ITEMS bounds duplicate lifetime conversion threads streams process directory)
             add_test(NAME guest_file_lock_${fileLockCase} COMMAND guest_file_lock_tests ${fileLockCase})
             set_tests_properties(guest_file_lock_${fileLockCase} PROPERTIES TIMEOUT 20 ENVIRONMENT_MODIFICATION
                 "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
@@ -3590,13 +3651,6 @@ if(BUILD_TESTING)
         set_tests_properties(guest_kernel_mutexattr_protocol_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
-endif()
-
-file(GLOB libkernelTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
-list(SORT libkernelTestFragments)
-foreach(libkernelTestFragment IN LISTS libkernelTestFragments)
-    include(${libkernelTestFragment})
-endforeach()
 
     add_test_executable(guest_kernel_socket_type_error_readonly_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSocketTypeErrorReadonlyBounds.cpp)
     target_include_directories(guest_kernel_socket_type_error_readonly_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -3606,6 +3660,17 @@ endforeach()
     set_tests_properties(guest_kernel_socket_type_error_readonly_bounds PROPERTIES TIMEOUT 20)
     if(WIN32)
         set_tests_properties(guest_kernel_socket_type_error_readonly_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
+    endif()
+
+    add_test_executable(guest_kernel_socket_listen_backlog_state_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestKernelSocketListenBacklogStateBounds.cpp)
+    target_include_directories(guest_kernel_socket_listen_backlog_state_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_kernel_socket_listen_backlog_state_bounds_tests PRIVATE libkernel libc)
+    configure_windows_unwind(guest_kernel_socket_listen_backlog_state_bounds_tests)
+    add_test(NAME guest_kernel_socket_listen_backlog_state_bounds COMMAND guest_kernel_socket_listen_backlog_state_bounds_tests)
+    set_tests_properties(guest_kernel_socket_listen_backlog_state_bounds PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_kernel_socket_listen_backlog_state_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
 
@@ -3632,3 +3697,12 @@ endif()
         set_tests_properties(guest_kernel_sockname_truncation_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libkernel>")
     endif()
+endif()
+
+if(BUILD_TESTING)
+    file(GLOB libkernelTestFragments CONFIGURE_DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/cmake/*.cmake)
+    list(SORT libkernelTestFragments)
+    foreach(libkernelTestFragment IN LISTS libkernelTestFragments)
+        include(${libkernelTestFragment})
+    endforeach()
+endif()
