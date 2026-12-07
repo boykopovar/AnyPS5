@@ -101,10 +101,12 @@ private:
         std::array<std::uint64_t, imageBlockUnits / 64> occupied{};
         std::uint32_t freeUnits = imageBlockUnits;
         std::uint32_t allocations = 0;
+        std::uint32_t held = 0;
         std::uint32_t hint = 0;
         ImageBlock* previous = nullptr;
         ImageBlock* next = nullptr;
         bool retained = false;
+        bool drained = false;
     };
     ImageAllocation takeImageRange(const std::shared_ptr<BufferPool>& owner, std::uint32_t memoryType, VkDeviceSize bytes, VkDeviceSize alignment);
     static std::optional<std::uint32_t> imageRange(const ImageBlock& block, std::uint32_t units, std::uint32_t alignment);
@@ -118,10 +120,12 @@ private:
         std::uint32_t units = 0;
         std::uint64_t serial = 0;
     };
-    ImageBlock* releaseImageRange(const QuarantinedRange& range) noexcept;
+    ImageBlock* releaseImageRange(const QuarantinedRange& range, bool held) noexcept;
+    static void noteDrained(ImageBlock& block) noexcept;
     void collectImageQuarantine(std::uint64_t finished, ImageBlock*& freed) noexcept;
-    void collectImageQuarantine() noexcept;
-    void freeImageBlocks(ImageBlock* freed) noexcept;
+    VkDeviceSize collectImageQuarantine() noexcept;
+    bool releaseHeldImageRanges() noexcept;
+    VkDeviceSize freeImageBlocks(ImageBlock* freed) noexcept;
     VkDeviceSize trimImageBlocks();
     struct SlabBlock {
         VkDeviceMemory memory = VK_NULL_HANDLE;

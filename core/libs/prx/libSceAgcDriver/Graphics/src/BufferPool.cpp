@@ -19,6 +19,7 @@ namespace {
 
 thread_local std::uint64_t imageMemoryReleasedBytes = 0;
 std::atomic<std::uint64_t> imageQuarantineOverflows{0};
+std::atomic<std::uint64_t> imageQuarantineReleases{0};
 
 class MemoryAllocationError : public std::runtime_error {
 public:
@@ -99,7 +100,9 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     if (exhausted(result)) {
         if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
-        if (released != 0) {
+        const bool held = releaseHeldImageRanges();
+        if (held && reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
+        if (released != 0 || held) {
             reclaimed += trim();
             memory = VK_NULL_HANDLE;
             result = allocateMemory(device, &allocation, nullptr, &memory);
@@ -802,6 +805,7 @@ ImageAllocation BufferPool::takeImageRange(const std::shared_ptr<BufferPool>& po
         markImageRange(*block, *first, units, true);
         block->freeUnits -= units;
         ++block->allocations;
+        block->drained = false;
         block->hint = *first + units;
         MemoryAccounting::RetainPart(device, block->memory, static_cast<VkDeviceSize>(units) * imageUnitBytes, false);
         if (block->freeUnits == 0) unlinkImageBlock(*block);
@@ -941,17 +945,21 @@ void BufferPool::releaseImageAllocation(const ImageAllocation& allocation) noexc
         }
         if (quarantined) {
             quarantinedImageBytes += static_cast<VkDeviceSize>(range.units) * imageUnitBytes;
+            if (const auto found = imageBlocks.find(range.memory); found != imageBlocks.end()) {
+                ++found->second->held;
+                noteDrained(*found->second);
+            }
             while (quarantinedImageBytes > ImageQuarantineBytes) {
                 const auto oldest = imageQuarantine.front();
                 imageQuarantine.pop_front();
                 quarantinedImageBytes -= static_cast<VkDeviceSize>(oldest.units) * imageUnitBytes;
-                if (auto* block = releaseImageRange(oldest)) {
+                if (auto* block = releaseImageRange(oldest, true)) {
                     block->next = freed;
                     freed = block;
                 }
                 if (imageQuarantineOverflows.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[bufferpool] released image slab ranges are held until the GPU work submitted before their release completed; %llu MiB are held, so the oldest are reused before that\n", static_cast<unsigned long long>(ImageQuarantineBytes >> 20u));
             }
-        } else if (auto* block = releaseImageRange(range)) {
+        } else if (auto* block = releaseImageRange(range, false)) {
             block->next = freed;
             freed = block;
         }
@@ -960,17 +968,19 @@ void BufferPool::releaseImageAllocation(const ImageAllocation& allocation) noexc
     freeImageBlocks(freed);
 }
 
-BufferPool::ImageBlock* BufferPool::releaseImageRange(const QuarantinedRange& range) noexcept {
+BufferPool::ImageBlock* BufferPool::releaseImageRange(const QuarantinedRange& range, bool held) noexcept {
     const auto found = imageBlocks.find(range.memory);
     if (found == imageBlocks.end()) std::terminate();
     auto& block = *found->second;
+    if (held) --block.held;
     if (block.freeUnits == 0) linkImageBlock(block);
     markImageRange(block, range.first, range.units, false);
     block.freeUnits += range.units;
     block.hint = std::min(block.hint, range.first);
     MemoryAccounting::RetainPart(device, block.memory, static_cast<VkDeviceSize>(range.units) * imageUnitBytes, true);
-    if (--block.allocations != 0) return nullptr;
-    imageMemoryReleasedBytes += imageBlockBytes;
+    --block.allocations;
+    noteDrained(block);
+    if (block.allocations != 0) return nullptr;
     if (retainedImageSlabBytes.load(std::memory_order_relaxed) == 0 && imageBudget >= imageBlockBytes && imageBytes <= imageBudget - imageBlockBytes && !heapOverBudget(block.memoryType)) {
         block.retained = true;
         retainedImageSlabBytes.store(imageBlockBytes, std::memory_order_relaxed);
@@ -982,12 +992,18 @@ BufferPool::ImageBlock* BufferPool::releaseImageRange(const QuarantinedRange& ra
     return released;
 }
 
+void BufferPool::noteDrained(ImageBlock& block) noexcept {
+    if (block.drained || block.held != block.allocations) return;
+    block.drained = true;
+    imageMemoryReleasedBytes += imageBlockBytes;
+}
+
 void BufferPool::collectImageQuarantine(std::uint64_t finished, ImageBlock*& freed) noexcept {
     while (!imageQuarantine.empty() && imageQuarantine.front().serial <= finished) {
         const auto range = imageQuarantine.front();
         imageQuarantine.pop_front();
         quarantinedImageBytes -= static_cast<VkDeviceSize>(range.units) * imageUnitBytes;
-        if (auto* block = releaseImageRange(range)) {
+        if (auto* block = releaseImageRange(range, true)) {
             block->next = freed;
             freed = block;
         }
@@ -995,8 +1011,8 @@ void BufferPool::collectImageQuarantine(std::uint64_t finished, ImageBlock*& fre
     quarantinedImageRanges.store(imageQuarantine.size(), std::memory_order_relaxed);
 }
 
-void BufferPool::collectImageQuarantine() noexcept {
-    if (quarantinedImageRanges.load(std::memory_order_relaxed) == 0) return;
+VkDeviceSize BufferPool::collectImageQuarantine() noexcept {
+    if (quarantinedImageRanges.load(std::memory_order_relaxed) == 0) return 0;
     ImageBlock* freed = nullptr;
     {
         std::lock_guard budgetLock(mutex);
@@ -1004,15 +1020,33 @@ void BufferPool::collectImageQuarantine() noexcept {
         const auto finished = attachedRecorder.load(std::memory_order_acquire) != 0 ? finishedSerial.load(std::memory_order_acquire) : std::numeric_limits<std::uint64_t>::max();
         collectImageQuarantine(finished, freed);
     }
-    freeImageBlocks(freed);
+    return freeImageBlocks(freed);
 }
 
-void BufferPool::freeImageBlocks(ImageBlock* freed) noexcept {
+bool BufferPool::releaseHeldImageRanges() noexcept {
+    if (quarantinedImageRanges.load(std::memory_order_relaxed) == 0) return false;
+    ImageBlock* freed = nullptr;
+    bool released = false;
+    {
+        std::lock_guard budgetLock(mutex);
+        std::lock_guard lock(imageMutex);
+        released = !imageQuarantine.empty();
+        collectImageQuarantine(std::numeric_limits<std::uint64_t>::max(), freed);
+    }
+    if (released && imageQuarantineReleases.fetch_add(1, std::memory_order_relaxed) == 0) std::fprintf(stderr, "[bufferpool] device memory is exhausted, so released image slab ranges held until the GPU work submitted before their release completed are reused before that\n");
+    freeImageBlocks(freed);
+    return released;
+}
+
+VkDeviceSize BufferPool::freeImageBlocks(ImageBlock* freed) noexcept {
+    VkDeviceSize bytes = 0;
     while (freed != nullptr) {
         std::unique_ptr<ImageBlock> block(freed);
         freed = block->next;
         MemoryAccounting::Free(freeMemory, device, block->memory);
+        bytes += imageBlockBytes;
     }
+    return bytes;
 }
 
 void BufferPool::AttachRecorder(std::uint64_t recorder) noexcept {
@@ -1060,8 +1094,7 @@ std::uint64_t BufferPool::ImageQuarantineOverflows() noexcept {
 }
 
 VkDeviceSize BufferPool::trimImageBlocks() {
-    collectImageQuarantine();
-    VkDeviceSize bytes = 0;
+    VkDeviceSize bytes = collectImageQuarantine();
     for (;;) {
         std::unique_ptr<ImageBlock> released;
         {

@@ -919,6 +919,85 @@ void QuarantineBound() {
     Clean();
 }
 
+void QuarantinePressure() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        context.physical = Handle<VkPhysicalDevice>(1);
+        context.memoryProperties2 = MemoryProperties2;
+        const auto pool = GetBufferPool(context);
+        constexpr std::uint64_t recorder = 11;
+        pool->AttachRecorder(recorder);
+        pool->NoteSubmitted(recorder, 4);
+        std::array<ImageSpec, 8> images{};
+        std::array<ImageAllocation, 8> allocations{};
+        for (std::size_t index = 0; index < images.size(); ++index) {
+            images[index] = NewImage(MiB, MiB);
+            allocations[index] = Take(context, images[index]);
+            Bind(images[index], allocations[index]);
+        }
+        Expect(mock.allocations == 2, "eight aligned 1 MiB images did not fill two 4 MiB blocks");
+        mock.reportedUsage = mock.reportedBudget + MiB;
+        const auto releasedBefore = ImageMemoryReleasedBytes();
+        for (std::size_t index = 0; index < 3; ++index) Drop(images[index], allocations[index]);
+        Expect(ImageMemoryReleasedBytes() == releasedBefore, "a block with live images was counted as released");
+        Drop(images[3], allocations[3]);
+        Expect(ImageMemoryReleasedBytes() - releasedBefore == 4 * MiB, "a block whose ranges are all held was not counted as released for the texture cache eviction");
+        for (std::size_t index = 4; index < images.size(); ++index) Drop(images[index], allocations[index]);
+        Expect(ImageMemoryReleasedBytes() - releasedBefore == 8 * MiB && pool->QuarantinedImageRanges() == 8 && mock.frees == 0, "the held ranges of two blocks were not counted once each while they were held");
+        pool->NoteFinished(recorder, 5);
+        VkMemoryAllocateInfo request{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        request.allocationSize = 3 * MiB;
+        request.memoryTypeIndex = 0;
+        mock.results[0] = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        mock.resultCount = 1;
+        mock.resultCursor = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        try {
+            memory = context.bufferPool->AllocateMemory(request, "test quarantine trim");
+        } catch (const std::runtime_error&) {
+        }
+        Expect(memory != VK_NULL_HANDLE, "the blocks the trim freed from held ranges were not counted, so the allocation was not retried");
+        Expect(pool->QuarantinedImageRanges() == 0 && pool->ImageSlabBlocks() == 0 && mock.frees == 2, "the trim did not free the blocks of the completed held ranges");
+        Expect(ImageMemoryReleasedBytes() - releasedBefore == 8 * MiB, "blocks counted while their ranges were held were counted again when they were freed");
+        FreeMemory(VK_NULL_HANDLE, memory, nullptr);
+        pool->DetachRecorder(recorder);
+    }
+    Clean();
+    ResetMock();
+    {
+        auto context = NewContext();
+        const auto pool = GetBufferPool(context);
+        constexpr std::uint64_t recorder = 12;
+        pool->AttachRecorder(recorder);
+        pool->NoteSubmitted(recorder, 4);
+        std::array<ImageSpec, 4> images{};
+        std::array<ImageAllocation, 4> allocations{};
+        for (std::size_t index = 0; index < images.size(); ++index) {
+            images[index] = NewImage(MiB, MiB);
+            allocations[index] = Take(context, images[index]);
+            Bind(images[index], allocations[index]);
+        }
+        Expect(mock.allocations == 1, "four aligned 1 MiB images did not fill one 4 MiB block");
+        const auto block = MemoryOf(allocations[0]);
+        for (std::size_t index = 0; index < images.size(); ++index) Drop(images[index], allocations[index]);
+        Expect(pool->QuarantinedImageRanges() == 4, "ranges released while batch 4 was in flight were not held");
+        mock.deviceLimit = mock.liveBytes;
+        const auto next = NewImage(MiB, MiB);
+        ImageAllocation allocation;
+        try {
+            allocation = Take(context, next);
+        } catch (const std::runtime_error&) {
+        }
+        Expect(allocation.Size() != 0, "an image allocation failed while released ranges were still held");
+        Bind(next, allocation);
+        Expect(MemoryOf(allocation) == block && mock.allocations == 1 && pool->QuarantinedImageRanges() == 0, "device memory exhaustion did not reuse the held ranges before failing");
+        Drop(next, allocation);
+        pool->DetachRecorder(recorder);
+    }
+    Clean();
+}
+
 void EmptyBlockReclamation() {
     ResetMock();
     {
@@ -1258,6 +1337,7 @@ int main(int argc, char** argv) {
         std::puts("image allocation: released ranges held until their batches completed");
         QuarantineUntilFinished();
         QuarantineBound();
+        QuarantinePressure();
         StandaloneHeapPressure();
         std::puts("image allocation: Vulkan failures and reclamation");
         VulkanFailures();
