@@ -264,7 +264,7 @@ int main(int argc, char** argv) {
                      "agc_journal_compute_bench JOURNAL --identity HEX [--identity HEX]... [--salt N] [--spirv FILE] [--write-capture DIR] [--output FILE]\n"
                      "Reads finished compute pipelines from a copy of a pipeline journal written by this build. --list decodes the modules of at least N bytes and prints their SPIR-V size.\n"
                      "With --identity, describes each module's pipeline the way the title builds it and compiles all of them at once, one thread each, on a compile-only device with a fresh application cache and no dispatch.\n"
-                     "Journal modules bypass SPIRV-Tools validation. --spirv FILE validates and compiles a replacement over the selected module's layout and specialization.\n"
+                     "Journal modules bypass SPIRV-Tools validation. --spirv FILE validates and compiles a replacement over the selected module's layout and specialization; it needs a build with ANYPS5_ENABLE_SPIRV_TOOLS=ON, which journal modules do not.\n"
                      "--salt N adds the unused constant N+i to build i, so each build compiles different module bytes; whether a driver cache keys on those bytes is the driver's choice, so check it by repeating a salt.\n"
                      "All selected builds start together and run unthrottled, unlike the title, which admits background builds by memory. Peak memory figures are the process's lifetime peaks, read before and after the builds.\n";
         return 0;

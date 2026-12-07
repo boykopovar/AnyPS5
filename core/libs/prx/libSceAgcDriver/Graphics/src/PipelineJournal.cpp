@@ -866,7 +866,7 @@ public:
     }
 
     bool Run(std::function<void()> work, std::size_t bytes) {
-        if (!Enabled()) return false;
+        if (!work || !Enabled()) return false;
         {
             std::lock_guard lock(mutex);
             constexpr std::size_t MaxInputBytes = std::size_t{64} << 20u;
@@ -1767,6 +1767,17 @@ void RecordGraphicsPipeline(const GraphicsPipelineRecipe& recipe, std::span<cons
     Journal::Instance().RecordGraphics(recipe, shaders);
 }
 
+static std::filesystem::path NativeJournalPath(const std::filesystem::path& path) {
+#ifdef _WIN32
+    std::error_code error;
+    auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
+    if (error) throw std::filesystem::filesystem_error("cannot resolve the pipeline journal path", path, error);
+    return native;
+#else
+    return path;
+#endif
+}
+
 namespace {
 
 struct JournalRecipeScan {
@@ -1793,6 +1804,8 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
     auto cursor = padded(sizeof(FileHeader));
     bool validRecords = true;
     std::set<std::vector<std::byte>> graphics;
+    std::set<std::pair<ShaderRecompiler::PipelineIdentity, ShaderRecompiler::ShaderStage>> moduleStages;
+    std::vector<std::pair<ShaderRecompiler::PipelineIdentity, ShaderRecompiler::ShaderStage>> graphicsStages;
     for (; cursor <= size && size - cursor >= sizeof(RecordHeader);) {
         RecordHeader record{};
         file.seekg(static_cast<std::streamoff>(cursor), std::ios::beg);
@@ -1811,6 +1824,7 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
             const ShaderRecompiler::PipelineIdentity identity{reader.U64(), reader.U64()};
             const auto stage = static_cast<ShaderRecompiler::ShaderStage>(reader.Raw<std::uint32_t>());
             const auto bytes = reader.Raw<std::uint32_t>();
+            moduleStages.emplace(identity, stage);
             if (stage == ShaderRecompiler::ShaderStage::Compute) {
                 const auto frame = payload.subspan(ModuleHeaderBytes);
                 if (frame.empty() || bytes == 0 || ZSTD_getFrameContentSize(frame.data(), frame.size()) != bytes) break;
@@ -1827,11 +1841,15 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
         } else if (!sameSourceVersion) {
             GraphicsPipelineRecipe recipe;
             if (graphicsPayload.empty() || !DecodeGraphicsPipelineRecipe(graphicsPayload, recipe)) validRecords = false;
-            else graphics.insert(std::move(graphicsPayload));
+            else {
+                for (const auto& stage : recipe.stages) graphicsStages.emplace_back(stage.identity, stage.stage);
+                graphics.insert(std::move(graphicsPayload));
+            }
         }
         cursor = padded(payloadOffset + record.payloadBytes);
     }
     JournalRecipeScan result{header.sourceVersion, validRecords && cursor == size, {}, std::move(graphics)};
+    if (std::ranges::any_of(graphicsStages, [&](const auto& stage) { return !moduleStages.contains(stage); })) result.complete = false;
     for (const auto& [identity, pushConstants] : finished) {
         const auto module = modules.find(identity);
         if (module == modules.end()) {
@@ -1847,7 +1865,7 @@ JournalRecipeScan readJournalRecipes(const std::filesystem::path& path, bool sam
 }
 
 std::vector<JournalComputePipeline> ReadJournalComputePipelines(const std::filesystem::path& path) {
-    auto scan = readJournalRecipes(path, true);
+    auto scan = readJournalRecipes(NativeJournalPath(path), true);
     Require(scan.complete, "the pipeline journal scan was incomplete");
     return std::move(scan.pipelines);
 }
@@ -1872,7 +1890,8 @@ std::optional<JournalPipelineRecipes> ReadJournalPipelineRecipes(const std::file
     }
 }
 
-std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& path, const JournalComputePipeline& pipeline) {
+std::shared_ptr<const ShaderRecompiler::RecompileResult> ReadJournalComputeModule(const std::filesystem::path& requested, const JournalComputePipeline& pipeline) {
+    const auto path = NativeJournalPath(requested);
     Require(std::filesystem::is_regular_file(path), "the pipeline journal is not a regular file");
     std::ifstream file(path, std::ios::binary);
     Require(file.good(), "cannot open the pipeline journal");
@@ -1900,7 +1919,7 @@ bool BindPipelineJournal(std::uint64_t deviceFingerprint) {
 
 void FlushPipelineJournal() {
     auto* journal = Journal::Existing();
-    if (journal != nullptr && journal->Enabled()) journal->Flush();
+    if (journal != nullptr) journal->Flush();
 }
 
 void ReportPipelineJournal() {
