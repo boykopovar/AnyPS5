@@ -319,6 +319,21 @@ RelinkResult RelinkerPipeline::Relink() {
             dynSymTabBound = sceSymTabSize;
     }
     if (!dynSymTabBound && (hasTag(DT_HASH) || hasTag(DT_GNU_HASH))) {
+        const auto fileOffsetForRange = [&](const VirtualAddress address, const ByteCount size) -> FileByteOffset {
+            for (const auto& ph : programHeaders) {
+                if (ph.Type != PT_LOAD || address < ph.MappedAddress || address - ph.MappedAddress > ph.FileSize
+                    || size > ph.FileSize - (address - ph.MappedAddress))
+                    continue;
+                const auto relative = address - ph.MappedAddress;
+                if (relative > std::numeric_limits<FileByteOffset>::max() - ph.Offset)
+                    throw RelinkerException("Dynamic symbol table: unmapped address", address);
+                const auto offset = ph.Offset + relative;
+                if (offset > raw.size() || size > raw.size() - offset)
+                    throw RelinkerException("Dynamic symbol table: unmapped address", offset);
+                return offset;
+            }
+            throw RelinkerException("Dynamic symbol table: unmapped address", address);
+        };
         const auto readHashWord = [&](const FileByteOffset offset) {
             if (offset > raw.size() || raw.size() - offset < 4)
                 throw RelinkerException("Dynamic symbol table: unmapped address", offset);
@@ -328,35 +343,72 @@ RelinkResult RelinkerPipeline::Relink() {
         };
         std::uint64_t symbolCount = 0;
         if (hasTag(DT_HASH)) {
-            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_HASH));
+            const VirtualAddress hashAddress = getTagValue(DT_HASH);
+            const FileByteOffset table = fileOffsetForRange(hashAddress, 8);
             const auto bucketCount = readHashWord(table);
-            symbolCount = readHashWord(table + 4);
-            if (bucketCount == 0 || symbolCount == 0)
-                throw RelinkerException("Dynamic symbol table: invalid SysV hash header", table);
+            const auto chainCount = readHashWord(table + 4);
+            if (bucketCount == 0 || chainCount == 0)
+                throw RelinkerException("Dynamic symbol table: invalid SysV hash header", hashAddress);
+            const std::uint64_t hashSize = 8 + static_cast<std::uint64_t>(bucketCount) * 4 + static_cast<std::uint64_t>(chainCount) * 4;
+            if (hashSize > std::numeric_limits<VirtualAddress>::max() - hashAddress)
+                throw RelinkerException("Dynamic symbol table: invalid SysV hash header", hashAddress);
+            const FileByteOffset start = fileOffsetForRange(hashAddress, hashSize);
+            for (std::uint64_t index = 0; index < bucketCount; ++index) {
+                const auto bucket = readHashWord(start + 8 + index * 4);
+                if (bucket >= chainCount)
+                    throw RelinkerException("Dynamic symbol table: invalid SysV hash bucket index", hashAddress);
+            }
+            for (std::uint64_t index = 0; index < chainCount; ++index) {
+                const auto chain = readHashWord(start + 8 + static_cast<std::uint64_t>(bucketCount) * 4 + index * 4);
+                if (chain >= chainCount)
+                    throw RelinkerException("Dynamic symbol table: invalid SysV hash chain index", hashAddress);
+            }
+            symbolCount = chainCount;
         } else {
-            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_GNU_HASH));
+            const VirtualAddress hashAddress = getTagValue(DT_GNU_HASH);
+            const FileByteOffset table = fileOffsetForRange(hashAddress, 16);
             const auto bucketCount = readHashWord(table);
             const auto firstSymbol = readHashWord(table + 4);
             const auto bloomCount = readHashWord(table + 8);
             if (bucketCount == 0 || bloomCount == 0 || firstSymbol == 0)
-                throw RelinkerException("Dynamic symbol table: invalid GNU hash header", table);
-            const std::uint64_t buckets = table + 16 + static_cast<std::uint64_t>(bloomCount) * 8;
+                throw RelinkerException("Dynamic symbol table: invalid GNU hash header", hashAddress);
+            const std::uint64_t bucketOffset = 16 + static_cast<std::uint64_t>(bloomCount) * 8;
+            const std::uint64_t chainOffset = bucketOffset + static_cast<std::uint64_t>(bucketCount) * 4;
+            if (chainOffset > std::numeric_limits<VirtualAddress>::max() - hashAddress)
+                throw RelinkerException("Dynamic symbol table: invalid GNU hash header", hashAddress);
+            const FileByteOffset start = fileOffsetForRange(hashAddress, chainOffset);
             std::uint64_t lastBucket = 0;
             for (std::uint64_t index = 0; index < bucketCount; ++index) {
-                const auto bucket = readHashWord(buckets + index * 4);
+                const auto bucket = readHashWord(start + bucketOffset + index * 4);
                 if (bucket != 0 && bucket < firstSymbol)
-                    throw RelinkerException("Dynamic symbol table: invalid GNU hash bucket", table);
+                    throw RelinkerException("Dynamic symbol table: invalid GNU hash bucket", hashAddress);
                 lastBucket = std::max<std::uint64_t>(lastBucket, bucket);
             }
-            symbolCount = firstSymbol;
             if (lastBucket != 0) {
-                const std::uint64_t chains = buckets + static_cast<std::uint64_t>(bucketCount) * 4;
                 symbolCount = lastBucket;
-                while ((readHashWord(chains + (symbolCount - firstSymbol) * 4) & 1) == 0)
+                for (;;) {
+                    if (symbolCount - firstSymbol > (std::numeric_limits<std::uint64_t>::max() - chainOffset) / 4)
+                        throw RelinkerException("Dynamic symbol table: invalid GNU hash chain", hashAddress);
+                    const std::uint64_t offset = chainOffset + (symbolCount - firstSymbol) * 4;
+                    if (offset > std::numeric_limits<VirtualAddress>::max() - hashAddress)
+                        throw RelinkerException("Dynamic symbol table: invalid GNU hash chain", hashAddress);
+                    const auto chain = readHashWord(fileOffsetForRange(hashAddress + offset, 4));
                     ++symbolCount;
-                ++symbolCount;
+                    if (symbolCount > std::numeric_limits<std::uint32_t>::max() || symbolCount > raw.size() / symEntSize)
+                        throw RelinkerException("Dynamic symbol table: invalid GNU hash chain", hashAddress);
+                    if ((chain & 1) != 0)
+                        break;
+                }
+            } else {
+                symbolCount = elfReader->ReadDynamicSymbolCount(dynSymTabOffset, firstSymbol);
             }
         }
+        if (symbolCount > std::numeric_limits<std::uint32_t>::max() || symbolCount > raw.size() / symEntSize)
+            throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
+        if (hasTag(DT_SYMTAB))
+            fileOffsetForRange(getTagValue(DT_SYMTAB), symbolCount * symEntSize);
+        else if (dynSymTabOffset > raw.size() || symbolCount * symEntSize > raw.size() - dynSymTabOffset)
+            throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
         dynSymTabBound = symbolCount * symEntSize;
     }
     validateSceTableRange(DT_OS_SYMTAB, dynSymTabOffset, dynSymTabSize.value_or(0), "Dynamic symbol table");
