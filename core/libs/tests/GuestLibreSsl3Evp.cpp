@@ -1,6 +1,10 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -280,6 +284,15 @@ private:
     std::size_t size = 0;
 };
 
+static std::uintptr_t g_evpHostWriteAddr = 0;
+static std::size_t g_evpHostWriteBytes = 0;
+static std::size_t g_evpHostWriteHits = 0;
+
+static void EvpHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_evpHostWriteAddr && bytes == g_evpHostWriteBytes) ++g_evpHostWriteHits;
+    errno = EIO;
+}
+
 static void GuestPointers() {
     auto* unmappedContext = reinterpret_cast<DigestContext*>(std::uintptr_t{0x10});
     auto* unmappedMethod = reinterpret_cast<const DigestMethod*>(std::uintptr_t{0x10});
@@ -293,26 +306,70 @@ static void GuestPointers() {
     Require(std::memcmp(&stack, &zero, sizeof(stack)) == 0);
 
     ReadOnlyContext empty(zero);
+    g_evpHostWriteAddr = reinterpret_cast<std::uintptr_t>(empty.Get());
+    g_evpHostWriteBytes = sizeof(DigestContext);
+    g_evpHostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&EvpHostWriteHook);
+    errno = 71;
     Throws([&] { EVP_DigestInit_nid_postfix(empty.Get(), EVP_sha1_nid_postfix()); });
+    Require(errno == 71 && g_evpHostWriteHits == 1);
     Require(callocCount == callsBefore && std::memcmp(empty.Get(), &zero, sizeof(zero)) == 0);
-    Require(errno == 71);
 
     auto* context = EVP_MD_CTX_new_nid_postfix();
     Require(context != nullptr);
+    g_evpHostWriteAddr = reinterpret_cast<std::uintptr_t>(context);
+    g_evpHostWriteBytes = sizeof(DigestContext);
+    g_evpHostWriteHits = 0;
+    errno = 71;
     Require(EVP_DigestInit_nid_postfix(context, EVP_sha1_nid_postfix()) == 1);
+    Require(errno == 71 && g_evpHostWriteHits == 2);
     std::array<unsigned char, 104> state;
     std::memcpy(state.data(), context->data, state.size());
     const DigestContext initialized = *context;
     ReadOnlyContext readOnly(initialized);
+    g_evpHostWriteAddr = reinterpret_cast<std::uintptr_t>(readOnly.Get());
+    g_evpHostWriteBytes = sizeof(DigestContext);
+    g_evpHostWriteHits = 0;
+    errno = 71;
     Throws([&] { EVP_MD_CTX_free_nid_postfix(readOnly.Get()); });
+    Require(errno == 71 && g_evpHostWriteHits == 1);
     Require(std::memcmp(readOnly.Get(), &initialized, sizeof(initialized)) == 0);
     Require(std::memcmp(context->data, state.data(), state.size()) == 0);
-    Require(errno == 71);
+
+    g_evpHostWriteAddr = reinterpret_cast<std::uintptr_t>(context);
+    g_evpHostWriteBytes = sizeof(DigestContext);
+    g_evpHostWriteHits = 0;
+    errno = 71;
     EVP_MD_CTX_free_nid_postfix(context);
+    Require(errno == 71 && g_evpHostWriteHits == 2);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        const long configuredPageSize = sysconf(_SC_PAGESIZE);
+        const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+        void* rwPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(rwPage != MAP_FAILED);
+        std::memset(rwPage, 0, sizeof(DigestContext));
+        auto* trackedContext = static_cast<DigestContext*>(rwPage);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            Require(EVP_DigestInit_nid_postfix(trackedContext, EVP_sha1_nid_postfix()) == 1);
+            Require(trackedContext->digest == EVP_sha1_nid_postfix() && trackedContext->data != nullptr);
+            free_nid_postfix(trackedContext->data);
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage, pageSize);
+        munmap(rwPage, pageSize);
+    }
+#endif
 
     context = EVP_MD_CTX_new_nid_postfix();
     Require(context != nullptr);
     context->keyContext = unmappedContext;
+    errno = 71;
     Throws([&] { EVP_MD_CTX_free_nid_postfix(context); });
     Require(errno == 71);
     context->keyContext = nullptr;

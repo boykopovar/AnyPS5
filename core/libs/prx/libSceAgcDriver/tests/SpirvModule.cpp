@@ -640,6 +640,82 @@ void testFoldedBitcastsAndNanTests() {
     }
 }
 
+std::vector<std::uint32_t> foldedBitNanTests(bool separateBlocks, bool differentInput, std::uint32_t mask = 0x7fffffffu, std::uint32_t limit = 0x7f800000u, std::uint32_t fallback = 0xffc00000u) {
+    SpirvModule module;
+    module.EmitCapability(spv::CapabilityShader);
+    module.AddMemoryModel(spv::AddressingModelLogical, spv::MemoryModelGLSL450);
+    const auto voidType = module.Type(spv::OpTypeVoid);
+    const auto boolType = module.Type(spv::OpTypeBool);
+    const auto wordType = module.Type(spv::OpTypeInt, 32u, 0u);
+    const auto vectorType = module.Type(spv::OpTypeVector, wordType, 3u);
+    const auto input = module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassInput, vectorType), spv::StorageClassInput);
+    module.AddAnnotation(spv::OpDecorate, input, spv::DecorationBuiltIn, spv::BuiltInGlobalInvocationId);
+    const std::array outputs{
+        module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassPrivate, wordType), spv::StorageClassPrivate),
+        module.DefineGlobalVariable(module.Type(spv::OpTypePointer, spv::StorageClassPrivate, wordType), spv::StorageClassPrivate)};
+    const auto mainId = module.AllocateId();
+    const auto functionType = module.Type(spv::OpTypeFunction, voidType);
+    const auto zero = module.Constant(spv::OpConstant, wordType, 0u);
+    const auto fallbackValue = module.Constant(spv::OpConstant, wordType, fallback);
+    const auto maskValue = module.Constant(spv::OpConstant, wordType, mask);
+    const auto limitValue = module.Constant(spv::OpConstant, wordType, limit);
+    module.EmitEntryPoint(spv::ExecutionModelGLCompute, mainId, "main", {input});
+    module.AddExecutionMode(mainId, spv::ExecutionModeLocalSize, 1u, 1u, 1u);
+    module.AddFunction(spv::OpFunction, voidType, mainId, spv::FunctionControlMaskNone, functionType);
+    module.AddFunction(spv::OpLabel, module.AllocateId());
+    const auto loaded = module.AllocateId();
+    const auto first = module.AllocateId();
+    const auto second = module.AllocateId();
+    module.AddFunction(spv::OpLoad, vectorType, loaded, input);
+    module.AddFunction(spv::OpCompositeExtract, wordType, first, loaded, 0u);
+    module.AddFunction(spv::OpCompositeExtract, wordType, second, loaded, 1u);
+    const auto emit = [&](bool other) {
+        const auto source = other && differentInput ? second : first;
+        const auto magnitude = module.AllocateId();
+        const auto nan = module.AllocateId();
+        const auto result = module.AllocateId();
+        module.AddFunction(spv::OpBitwiseAnd, wordType, magnitude, source, maskValue);
+        module.AddFunction(spv::OpUGreaterThan, boolType, nan, magnitude, limitValue);
+        module.AddFunction(spv::OpSelect, wordType, result, nan, source, fallbackValue);
+        module.AddFunction(spv::OpStore, outputs[other ? 1u : 0u], result);
+    };
+    if (separateBlocks) {
+        const auto condition = module.AllocateId();
+        const auto left = module.AllocateId();
+        const auto right = module.AllocateId();
+        const auto merge = module.AllocateId();
+        module.AddFunction(spv::OpINotEqual, boolType, condition, first, zero);
+        module.AddFunction(spv::OpSelectionMerge, merge, spv::SelectionControlMaskNone);
+        module.AddFunction(spv::OpBranchConditional, condition, left, right);
+        module.AddFunction(spv::OpLabel, left);
+        emit(false);
+        module.AddFunction(spv::OpBranch, merge);
+        module.AddFunction(spv::OpLabel, right);
+        emit(true);
+        module.AddFunction(spv::OpBranch, merge);
+        module.AddFunction(spv::OpLabel, merge);
+    } else {
+        emit(false);
+        emit(true);
+    }
+    module.AddFunction(spv::OpReturn);
+    module.AddFunction(spv::OpFunctionEnd);
+    return SpecializeSpirv(module.Finalize());
+}
+
+void testFoldedBitNanTests() {
+    using Counts = std::array<std::size_t, 3>;
+    const auto tests = [](const std::vector<std::uint32_t>& words) {
+        auto counts = opcodeCounts(words);
+        return Counts{counts[spv::OpBitwiseAnd], counts[spv::OpUGreaterThan], counts[spv::OpSelect]};
+    };
+    check(tests(foldedBitNanTests(false, false)) == Counts{1u, 1u, 1u}, "folding left a repeated NaN bit test or NaN source select of one value in a block");
+    check(tests(foldedBitNanTests(false, true)) == Counts{2u, 2u, 2u}, "folding merged NaN bit tests of different input values");
+    check(tests(foldedBitNanTests(true, false)) == Counts{2u, 2u, 2u}, "folding reused a NaN bit test from a sibling branch");
+    check(tests(foldedBitNanTests(false, false, 0x7ffffffeu, 0x7f800001u)) == Counts{2u, 2u, 2u}, "folding merged a mask and compare that are not the NaN bit test");
+    check(tests(foldedBitNanTests(false, false, 0x7fffffffu, 0x7f800000u, 0u)) == Counts{1u, 1u, 2u}, "folding merged selects whose other value is not the default NaN");
+}
+
 void testInstructionLengthBounds() {
     SpirvModule module;
     std::vector<std::uint32_t> large(65536, 0u);
@@ -748,6 +824,27 @@ void testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder() {
 
 constexpr std::uint32_t spirvOp(std::uint32_t count, spv::Op code) {
     return (count << 16u) | static_cast<std::uint32_t>(code);
+}
+
+void testNormalizedConstantsDeclineTruncatedMemoryOperands() {
+    auto words = constantUseModule(7u, 4u, 9u);
+    words[3] = 15u;
+    words.insert(words.end() - 2, {spirvOp(5, spv::OpLoad), 2u, 14u, 9u, spv::MemoryAccessAlignedMask});
+    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with a truncated memory operand");
+    words[words.size() - 7u] = spirvOp(6, spv::OpLoad);
+    words.insert(words.end() - 2, 4u);
+    check(NormalizeSpirvConstants(words) != words, "normalization declined a complete aligned load");
+}
+
+void testNormalizedConstantsDeclineIncompleteSwitchCases() {
+    auto words = constantUseModule(7u, 4u, 9u);
+    words[3] = 15u;
+    words.insert(words.end() - 2, {spirvOp(3, spv::OpSelectionMerge), 14u, spv::SelectionControlMaskNone,
+                                  spirvOp(3, spv::OpSwitch), 7u, 14u, spirvOp(2, spv::OpLabel), 14u});
+    check(NormalizeSpirvConstants(words) != words, "normalization declined a switch with no cases");
+    words[words.size() - 7u] = spirvOp(4, spv::OpSwitch);
+    words.insert(words.end() - 4, 0u);
+    check(NormalizeSpirvConstants(words) == words, "normalization rewrote a module with an incomplete switch case");
 }
 
 void testSpecializedIdentitiesFold() {
@@ -1239,6 +1336,8 @@ void testUntypedResultsAtTheBoundAreRejected() {
 
 int main() {
     testNormalizedConstantsIgnoreDeadValuesAndDeclarationOrder();
+    testNormalizedConstantsDeclineIncompleteSwitchCases();
+    testNormalizedConstantsDeclineTruncatedMemoryOperands();
     testNormalizedIdsStayBelowTheInputBound();
     testNormalizedWordsIgnoreTheInputBoundAndAreIdempotent();
     testNormalizationKeepsDecoratedConstants();
@@ -1256,6 +1355,7 @@ int main() {
     testTruncatedNamesAreRejected();
     testUntypedResultsAtTheBoundAreRejected();
     testFoldedBitcastsAndNanTests();
+    testFoldedBitNanTests();
     testFoldingLeavesNoDeadBlocksOrConstants();
     testIdsBeyondTheBoundAreRejected();
     testStructExtractsAreNotShuffled();
