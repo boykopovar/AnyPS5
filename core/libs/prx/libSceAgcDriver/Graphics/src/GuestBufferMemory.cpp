@@ -390,6 +390,11 @@ struct RefreshedRange {
     std::weak_ptr<const GuestAllocations::Range> range;
 };
 
+struct TrapRefusal {
+    std::uint64_t frame = 0;
+    std::uint64_t order = 0;
+};
+
 enum class GrowthBlock : std::uint8_t { Untried, Held, Budget, Failed };
 
 struct GrowthRun {
@@ -397,11 +402,6 @@ struct GrowthRun {
     GrowthBlock blocked = GrowthBlock::Untried;
     std::uint64_t budget = 0;
     std::uint64_t pinnedBytes = 0;
-};
-
-struct TrapRefusal {
-    std::uint64_t frame = 0;
-    std::uint64_t order = 0;
 };
 
 struct HostImports {
