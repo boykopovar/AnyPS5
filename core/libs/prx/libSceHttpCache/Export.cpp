@@ -650,7 +650,7 @@ Decision Validate(const Headers& requestHeaders, Entry& entry) {
 
 int ConvertHeaders(std::size_t count, const HttpCacheHeader* source, Headers& headers) {
     if (source == nullptr) return count != 0 ? ErrorInvalidValue : 0;
-    headers.reserve(headers.size() + count);
+    headers.reserve(headers.size() + std::min<std::size_t>(count, 256));
     for (std::size_t i = 0; i < count; ++i) {
         if (source[i].name == nullptr || source[i].value == nullptr) return ErrorInvalidValue;
         Append(headers, source[i].name, source[i].value);
