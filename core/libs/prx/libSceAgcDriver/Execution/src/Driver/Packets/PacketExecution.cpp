@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Packets/StatePacketCount.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -74,7 +75,7 @@ bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t head
     if (header == FlipPacketHeader || header == RenderingWaitPacketHeader) return false;
     if (Pm4::DrawOpcode(opcode)) return true;
     switch (opcode) {
-        case 0x11: case 0x12: case 0x13: case 0x20: case 0x26: case 0x2a: case 0x2f: case 0x3f: case 0x42: case 0x58: case 0x59: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: return true;
+        case 0x11: case 0x12: case 0x13: case 0x20: case 0x26: case 0x2a: case 0x2f: case 0x3f: case 0x42: case 0x58: case 0x59: case 0x69: case 0x76: case 0x79: case 0x7a: case 0x81: case 0x8e: return true;
         case 0x46: return packet.size() >= 2 && (packet[1] & 0x3fu) != 0x39u;
         case 0x15: return orderedFills();
         case 0x40:
@@ -110,6 +111,15 @@ bool keepsDrawPipeline(std::span<const std::uint32_t> packet, std::uint32_t head
     }
 }
 
+bool statePacketOpcode(std::uint32_t opcode) {
+    switch (opcode) {
+        case 0x13: case 0x26: case 0x2a: case 0x2f: case 0x69: case 0x76: case 0x79: return true;
+        default: return false;
+    }
+}
+
+std::atomic<std::uint64_t> statePacketTotal{0};
+
 bool sealsWriteOnly(std::span<const std::uint32_t> packet, std::uint32_t opcode) {
     if (opcode == 0x58) return true;
     if (opcode != 0x46 || packet.size() < 2) return false;
@@ -119,8 +129,12 @@ bool sealsWriteOnly(std::span<const std::uint32_t> packet, std::uint32_t opcode)
     }
 }
 
-bool& drawnSinceSeal() {
-    static thread_local bool drawn = false;
+struct DrawnSinceSealTag {};
+using DrawnSinceSeal = HostThreadSlot<bool, DrawnSinceSealTag>;
+
+bool TakeDrawnSinceSeal() {
+    const bool drawn = DrawnSinceSeal::Get();
+    DrawnSinceSeal::Set(false);
     return drawn;
 }
 
@@ -136,6 +150,14 @@ const char* packetDrainSite(std::span<const std::uint32_t> packet, std::uint32_t
     return DrawPipeline::Queue0().Overlaps(awaited, bytes) ? "label_queued_unknown" : "label_not_queued";
 }
 
+}
+
+void AddStatePackets(std::uint64_t count) {
+    statePacketTotal.fetch_add(count, std::memory_order_relaxed);
+}
+
+std::uint64_t StatePackets() {
+    return statePacketTotal.load(std::memory_order_relaxed);
 }
 
 void Driver::deliverGuestEopInterrupt(std::uint32_t queue, std::uint32_t context) {
@@ -187,7 +209,7 @@ void Driver::execute(Submission& submission) {
         }
         void Finish() {
             if (!working) return;
-            const auto workSerial = driver.submitFlipWork(queue);
+            const auto workSerial = driver.submitFlipWork(queue, SubmitCause::EndOfSubmission);
             working = false;
             driver.finishFlipWork(work, workSerial);
         }
@@ -271,8 +293,22 @@ void Driver::execute(Submission& submission) {
         }
     }
     PacketHistory recent{submission.commands};
+    struct WorkerPosition {
+        std::uint32_t queue;
+        ~WorkerPosition() { NoteWorkerIdle(queue); }
+    } workerPosition{submission.queue};
 
     static const bool profilePackets = std::getenv("APS5_PROFILE_DRAW") != nullptr;
+    static const bool stateFastPath = !APS5_ENABLE_TIMING_LOG && std::getenv("APS5_NO_STATE_FAST_PATH") == nullptr && std::getenv("APS5_DRAIN_ALL") == nullptr && !traceGpu && dumpQueue < 0 && !packetEpoch() && !CaptureTrace::Enabled();
+    struct StateCount {
+        std::uint64_t packets = 0;
+        void Flush() {
+            if (packets != 0) AddStatePackets(std::exchange(packets, 0));
+        }
+        ~StateCount() {
+            Flush();
+        }
+    } stateCount;
 
     thread_local PacketProfile* packetProfileSlot = nullptr;
     auto& packetProfile = ShaderRecompiler::ThreadOwned(packetProfileSlot);
@@ -320,6 +356,13 @@ void Driver::execute(Submission& submission) {
         if (executingPacket != nullptr) executingPacket->store((static_cast<std::uint64_t>(cursor + 1) << 8u) | opcode, std::memory_order_relaxed);
         auto nextCursor = cursor + count;
         const bool predicated = Pm4::Predicated(header) && queue.predication.operation != 0;
+        if (stateFastPath && !predicated && statePacketOpcode(opcode) && (submission.queue == 0 || opcode == 0x76)) {
+            recent.Record(cursor);
+            Pm4::Execute(packet, queue);
+            ++stateCount.packets;
+            cursor = nextCursor;
+            continue;
+        }
         if (submission.queue == 0 && DrawFinisher::Busy() && !keepsDrawFinisher(header, opcode)) {
             const bool queuesLabel = pipelined && !predicated && header != FlipPacketHeader && header != RenderingWaitPacketHeader && !submission.flips.contains(cursor) && labelPacketQueues(packet, opcode);
             const bool heldLabelWait = pipelined && !predicated && orderedWaits && (opcode == 0x3c || opcode == 0x93) && header != RenderingWaitPacketHeader && waitTakesPendingLabel(packet);
@@ -447,6 +490,7 @@ void Driver::execute(Submission& submission) {
         } progress{*this, !waitPacket};
         if (!waitPacket) ++packetsInFlight;
         recent.Record(cursor);
+        NoteWorkerPacket(submission.queue, submission.serial, cursor);
         if (header == RenderingWaitPacketHeader) {
             timed(&WorkerProfile::waitMs, [&] { submission.renderingWaits.at(cursor)->Wait(); });
         } else if (submission.flips.contains(cursor)) {
@@ -549,7 +593,7 @@ void Driver::execute(Submission& submission) {
         } else if (drawPacket) {
             landPendingWaits(submission.queue);
             packetCounters.CountDraw();
-            drawnSinceSeal() = true;
+            DrawnSinceSeal::Set(true);
             bool drawn = false;
             timed(&WorkerProfile::drawMs, [&] {
                 static const bool traceDraws = std::getenv("APS5_TRACE_DRAWS") != nullptr;
@@ -562,12 +606,15 @@ void Driver::execute(Submission& submission) {
 
                 try {
                     std::string rejected;
-                    const auto verdict = draw(queue, packet, submission, cursor, rejected);
+                    DrawSplit split;
+                    auto verdict = draw(queue, packet, submission, cursor, rejected, split);
+                    if (verdict == DrawVerdict::Split) verdict = drawLateTestMergeSplit(queue, packet, submission, cursor, split, rejected);
                     drawn = verdict == DrawVerdict::Drawn;
                     CaptureTrace::Log("draw submission=%llu queue=%x offset=%zu target=%llx mask=%x verdict=%d reason=%.256s", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, static_cast<unsigned long long>(color), readRegister(queue.context, 0x8e), static_cast<int>(verdict), rejected.c_str());
                     if (verdict == DrawVerdict::Rejected) {
                         countSkip(Graphics::DrawSkip::Prechecked);
-                        throw std::runtime_error(rejected);
+                        if (!SkipRefusedDraws()) throw std::runtime_error(rejected);
+                        ReportRejectedDraw(rejected);
                     } else if (verdict == DrawVerdict::Nothing) {
                         countSkip(Graphics::DrawSkip::Nothing);
                     } else if (traceDraws) {
@@ -599,14 +646,25 @@ void Driver::execute(Submission& submission) {
         } else if (sampleDump && !wroteOnGpu) {
             dumpSampleCounters(Pm4::SampleDumpAddress(packet), queue.sampleDumpBlocks);
         } else if (submission.queue == 0 && sealsWriteOnly(packet, opcode)) {
-            if (std::exchange(drawnSinceSeal(), false)) {
+            if (TakeDrawnSinceSeal()) {
                 const auto seal = [this] {
+                    if (!Graphics::Recorder::HasWriteOnlyHazards()) return;
                     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
                     std::lock_guard gpuLock(GuestMemory::GpuMutex());
                     if (const auto localDevice = device.Load()) localDevice->SealPassWriteOnly();
                 };
-                if (pipelined && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Seal, seal, {});
-                else seal();
+                if (pipelined && DrawPipeline::Queue0().Busy()) {
+                    auto enqueue = [seal] { DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Seal, seal, {}); };
+                    if (DrawFinisher::Overlap() && DrawFinisher::Busy()) {
+                        DrawFinisher::Pending held;
+                        held.unknown = false;
+                        DrawFinisher::Get().Enqueue(std::move(enqueue), std::move(held));
+                    } else {
+                        enqueue();
+                    }
+                } else {
+                    seal();
+                }
             }
         } else if (opcode != 0x42 && (opcode != 0x46 || Pm4::SampleControl(packet)) && opcode != 0x58) {
             if (!wroteOnGpu) {
@@ -648,6 +706,7 @@ void Driver::execute(Submission& submission) {
         cursor = nextCursor;
     }
 
+    stateCount.Flush();
     if (submission.queue == 0) {
         PerformanceTimer finisherWait("Driver.FinisherDrain");
         DrawFinisher::Get().Drain();
@@ -664,8 +723,8 @@ void Driver::execute(Submission& submission) {
         if ((std::atomic_ref<std::uint32_t>(*const_cast<std::uint32_t*>(submission.rewindTail - 1)).load(std::memory_order_acquire) & 0x80000000u) != 0) {
             const bool holdsFlip = std::exchange(flipHold.working, false);
             DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::SubmitEnd, [this, holdsFlip, flipWork = submission.flipWork, progress = submission.progress] {
-                if (holdsFlip) finishFlipWork(flipWork, submitFlipWork(0));
-                else submitOpenWork(progress);
+                if (holdsFlip) finishFlipWork(flipWork, submitFlipWork(0, SubmitCause::OpenWork));
+                else submitOpenWork(progress, SubmitCause::OpenWork);
                 wakeQueueZeroForCompletions();
             }, {});
             endTiming.Finish();
@@ -687,12 +746,13 @@ void Driver::execute(Submission& submission) {
         const auto localDevice = device.Load();
 
         recordDeferredLabels(localDevice.get(), submission.queue);
+        const PerformanceTrace::SubmitCauseScope cause(SubmitCause::EndOfSubmission);
         if (localDevice != nullptr) localDevice->SubmitRecorded(submission.queue == 0);
     }
     flipHold.Finish();
     endTiming.Finish();
     if (submission.rewindTail != nullptr) {
-        if (submission.progress) submitOpenWork(submission.progress);
+        if (submission.progress) submitOpenWork(submission.progress, SubmitCause::OpenWork);
         executeRewindTail(submission);
     }
 }
