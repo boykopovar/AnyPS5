@@ -43,6 +43,10 @@ class MockElement extends EventTarget {
         document.activeElement = this;
     }
     click() { this.dispatchEvent(new Event('click')); }
+    remove() {
+        if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this);
+        this.parentElement = undefined;
+    }
     closest(selector) {
         for (let node = this; node; node = node.parentElement) {
             if (matches(node, selector)) return node;
@@ -76,7 +80,7 @@ function matches(node, selector) {
     return node.tagName === selector.toUpperCase();
 }
 
-async function setup(t, name) {
+async function setup(t, name, storage) {
     const html = readFileSync(new URL('../index.html', import.meta.url), 'utf8');
     const elements = new Map([...html.matchAll(/<(\w+)[^>]+\bid="([^"]+)"[^>]*>/gu)].map(match => [
         match[2], new MockElement(match[1], /\shidden(?:\s|>)/u.test(match[0]))
@@ -97,8 +101,12 @@ async function setup(t, name) {
     };
     get('capture-dialog').close = () => {};
     get('picker-dialog').close = () => {};
+    const draftDialog = get('draft-dialog');
+    draftDialog.showModal = () => { draftDialog.open = true; };
+    draftDialog.close = () => { draftDialog.open = false; };
     const globals = {
         document: {
+            body: root,
             documentElement: {lang: '', dir: 'ltr'},
             activeElement: null,
             getElementById: get,
@@ -111,6 +119,7 @@ async function setup(t, name) {
         location: {hash: ''},
         history: {pushState() {}},
         localStorage: {getItem() { return null; }, setItem() {}},
+        sessionStorage: storage ?? {getItem() { return null; }, setItem() {}, removeItem() {}},
         setInterval: () => 0
     };
     for (const [key, value] of Object.entries(globals)) {
@@ -645,4 +654,174 @@ test('invalid imports and canceled resets preserve edited settings', async t => 
     await setImmediate();
     assert.equal(inputSetting(app, 'MouseDecayMs').value, '');
     assert.equal(app.get('preview').value, '');
+});
+
+const draftKey = 'anyps5-controls-draft';
+
+function draftStorage(initial) {
+    const data = new Map(initial === undefined ? [] : [[draftKey, initial]]);
+    return {
+        getItem(name) { return data.get(name) ?? null; },
+        setItem(name, value) { data.set(name, value); },
+        removeItem(name) { data.delete(name); }
+    };
+}
+
+function changeValue(control, value, event = 'change') {
+    control.value = value;
+    control.dispatchEvent(new Event(event));
+}
+
+function mouseSensitivity(app) {
+    return app.get('input-setting-values').querySelectorAll('input').find(input =>
+        input.getAttribute('aria-labelledby') === 'setting-MouseSensitivity-label');
+}
+
+function storedConfiguration(titleId = 'PPSA01234') {
+    return JSON.stringify({
+        version: 1, titleId, entries: [{action: 'Cross', type: 'KEY', value: 'V'}],
+        settings: [{name: 'MouseSensitivity', value: '2'}],
+        controllerRemaps: [{button: 'a', destination: 'Circle'}], mappingDirty: true, titleDirty: true
+    });
+}
+
+test('reloading restores the draft without changing its bindings, settings, remaps or title ID', async t => {
+    const storage = draftStorage();
+    await t.test('edit all four parts', async sub => {
+        const app = await setup(sub, 'draft-edit', storage);
+        await app.importFile('anyps5-input.PPSA00001.ini', 'Cross = KEY:J\n');
+        assert.equal(storage.getItem(draftKey), null);
+        const binding = app.get('mappings').querySelector('[data-action="Cross"]').querySelectorAll('select')[1];
+        changeValue(binding, 'V');
+        changeValue(mouseSensitivity(app), '2', 'input');
+        changeValue(app.get('controller-remaps').querySelectorAll('select')[0], 'Circle');
+        changeValue(app.get('profile-title-id'), 'PPSA01234', 'input');
+        assert.deepEqual(JSON.parse(storage.getItem(draftKey)), JSON.parse(storedConfiguration()));
+    });
+    await t.test('recover and download', async sub => {
+        const before = storage.getItem(draftKey);
+        const app = await setup(sub, 'draft-restore', storage);
+        assert.equal(app.get('draft-dialog').open, true);
+        assert.equal(app.get('draft-dialog').dispatchEvent(new Event('cancel', {cancelable: true})), false);
+        assert.equal(storage.getItem(draftKey), before);
+        assert.equal(app.get('preview').value, '');
+        app.get('restore-draft').click();
+        assert.equal(app.get('draft-dialog').open, false);
+        assert.equal(app.get('profile-title-id').value, 'PPSA01234');
+        assert.equal(app.get('preview-name').textContent, 'anyps5-input.PPSA01234.ini');
+        assert.equal(app.get('preview').value, 'Cross = KEY:V\nMouseSensitivity = 2\nSDLButton:a = Circle\n');
+        assert.equal(document.activeElement, app.get('content'));
+        assert.equal(app.get('status').textContent, 'Unsaved draft restored.');
+        assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+        app.get('download').click();
+        assert.equal(storage.getItem(draftKey), null);
+        assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+    });
+    await t.test('downloaded draft is not offered again', async sub => {
+        const app = await setup(sub, 'draft-downloaded-reload', storage);
+        assert.equal(app.get('draft-dialog').open, undefined);
+    });
+});
+
+test('discarding the startup draft removes it and keeps a clean editor', async t => {
+    const storage = draftStorage(storedConfiguration());
+    const app = await setup(t, 'draft-discard', storage);
+    assert.equal(app.get('draft-dialog').open, true);
+    app.get('discard-draft').click();
+    assert.equal(app.get('draft-dialog').open, false);
+    assert.equal(app.get('preview').value, '');
+    assert.equal(app.get('profile-title-id').value, '');
+    assert.equal(storage.getItem(draftKey), null);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), true);
+});
+
+test('restoring unfinished edits retains invalid fields and does not enable export', async t => {
+    const data = JSON.parse(storedConfiguration('invalid title id'));
+    data.entries[0].value = '';
+    data.settings[0].value = '-';
+    const app = await setup(t, 'draft-invalid-fields', draftStorage(JSON.stringify(data)));
+    app.get('restore-draft').click();
+    assert.equal(app.get('download').disabled, true);
+    assert.equal(app.get('copy').disabled, true);
+    assert.equal(app.get('profile-title-id').value, 'invalid title id');
+    assert.equal(mouseSensitivity(app).value, '-');
+    const binding = app.get('mappings').querySelector('[data-action="Cross"]').querySelectorAll('select')[1];
+    assert.equal(binding.value, '');
+});
+
+test('copy keeps an unsaved title ID recoverable without marking the copied bindings dirty again', async t => {
+    const storage = draftStorage(storedConfiguration());
+    const app = await setup(t, 'draft-copy-title', storage);
+    app.get('restore-draft').click();
+    navigator.clipboard.writeText = async () => {};
+    app.get('copy').click();
+    await setImmediate();
+    const saved = JSON.parse(storage.getItem(draftKey));
+    assert.equal(saved.mappingDirty, false);
+    assert.equal(saved.titleDirty, true);
+    assert.equal(saved.titleId, 'PPSA01234');
+    await app.importFile('custom.ini', 'Cross = KEY:J\n');
+    assert.equal(app.dialogOpens(), 0);
+    assert.equal(JSON.parse(storage.getItem(draftKey)).titleDirty, true);
+    assert.equal(JSON.parse(storage.getItem(draftKey)).entries[0].value, 'J');
+});
+
+for (const replacement of ['import', 'reset']) {
+    test(`cancelled ${replacement} keeps the draft; confirmed ${replacement} clears it`, async t => {
+        const raw = storedConfiguration();
+        const storage = draftStorage(raw);
+        const app = await setup(t, `draft-replacement-${replacement}`, storage);
+        app.get('restore-draft').click();
+        const replace = async () => {
+            if (replacement === 'import') await app.importFile('anyps5-input.ini', 'Cross = KEY:J\n');
+            else {
+                app.get('reset').click();
+                await setImmediate();
+            }
+        };
+        await replace();
+        assert.equal(storage.getItem(draftKey), raw);
+        app.setDialogDecision('discard');
+        await replace();
+        assert.equal(storage.getItem(draftKey), null);
+        assert.equal(app.get('profile-title-id').value, '');
+    });
+}
+
+for (const [name, raw] of [
+    ['non-JSON', '{'],
+    ['unknown version', storedConfiguration().replace('"version":1', '"version":99')],
+    ['unknown controller binding', storedConfiguration().replace('"destination":"Circle"', '"destination":"Invalid"')],
+    ['duplicate setting', storedConfiguration().replace('[{"name":"MouseSensitivity","value":"2"}]', '[{"name":"MouseSensitivity","value":"2"},{"name":"MouseSensitivity","value":"3"}]')],
+    ['oversized', 'x'.repeat(4 * 1024 * 1024 + 1)]
+]) {
+    test(`ignores the ${name} draft without breaking editing`, async t => {
+        const storage = draftStorage(raw);
+        const app = await setup(t, `draft-corrupt-${name}`, storage);
+        assert.equal(app.get('draft-dialog').open, undefined);
+        changeValue(app.get('profile-title-id'), 'PPSA00042', 'input');
+        assert.equal(JSON.parse(storage.getItem(draftKey)).titleId, 'PPSA00042');
+    });
+}
+
+test('blocked storage keeps input edits and the unsaved-changes warning intact', async t => {
+    const denied = () => { throw new Error('Storage disabled'); };
+    const app = await setup(t, 'draft-storage-disabled', {getItem: denied, setItem: denied, removeItem: denied});
+    await app.importFile('anyps5-input.ini', 'Cross = KEY:V\n');
+    changeValue(app.get('profile-title-id'), 'PPSA01234', 'input');
+    assert.equal(app.get('draft-dialog').open, undefined);
+    assert.equal(app.get('preview').value, 'Cross = KEY:V\n');
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
+});
+
+test('a failed storage write leaves the last recoverable version intact', async t => {
+    const raw = storedConfiguration();
+    const storage = draftStorage(raw);
+    storage.setItem = () => { throw new Error('Quota exceeded'); };
+    const app = await setup(t, 'draft-storage-quota', storage);
+    app.get('restore-draft').click();
+    changeValue(app.get('profile-title-id'), 'PPSA00042', 'input');
+    assert.equal(app.get('preview-name').textContent, 'anyps5-input.PPSA00042.ini');
+    assert.equal(storage.getItem(draftKey), raw);
+    assert.equal(window.dispatchEvent(new Event('beforeunload', {cancelable: true})), false);
 });
