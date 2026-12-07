@@ -33,6 +33,8 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -45,6 +47,9 @@ constexpr std::uint32_t Side = 32;
 constexpr std::size_t TexelBytes = Side * Side * 4;
 constexpr std::uint8_t Untouched = 0x55;
 constexpr unsigned FramesRemembered = 8;
+constexpr unsigned RunsRemembered = 16;
+constexpr std::size_t RunsOffset = BlockBytes + Unit;
+constexpr std::size_t MappedBytes = RunsOffset + 2 * (RunsRemembered + 1) * Unit;
 
 std::string Text(const char* what) {
     return std::string("import after label trap: ") + what;
@@ -56,11 +61,11 @@ public:
     SharedFixtureBacking() {
         descriptor = memfd_create("anyps5-import-after-label-trap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
         Require(descriptor >= 0, Text("cannot allocate the shared backing"));
-        if (ftruncate(descriptor, BlockBytes + Unit) != 0 || fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+        if (ftruncate(descriptor, MappedBytes + Unit) != 0 || fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
             close(descriptor);
             Require(false, Text("cannot size and seal the shared backing"));
         }
-        void* mapped = mmap(nullptr, BlockBytes + Unit, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+        void* mapped = mmap(nullptr, MappedBytes + Unit, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
         if (mapped == MAP_FAILED) {
             close(descriptor);
             Require(false, Text("cannot map the shared backing"));
@@ -69,17 +74,17 @@ public:
         const auto aligned = (begin + Unit - 1) & ~std::uintptr_t{Unit - 1};
         offset = aligned - begin;
         if (offset != 0) munmap(mapped, offset);
-        munmap(reinterpret_cast<void*>(aligned + BlockBytes), Unit - offset);
+        munmap(reinterpret_cast<void*>(aligned + MappedBytes), Unit - offset);
         block = reinterpret_cast<std::uint8_t*>(aligned);
-        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, MappedBytes);
         current = this;
         GuestArena::GuestArenaSetSharedBacking_nid_postfix(resolve);
     }
 
     ~SharedFixtureBacking() {
         GuestArena::GuestArenaSetSharedBacking_nid_postfix(nullptr);
-        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
-        munmap(block, BlockBytes);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, MappedBytes);
+        munmap(block, MappedBytes);
         close(descriptor);
     }
     SharedFixtureBacking(const SharedFixtureBacking&) = delete;
@@ -89,7 +94,7 @@ public:
 private:
     static bool resolve(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* fileOffset) {
         const auto begin = reinterpret_cast<std::uintptr_t>(current->block);
-        if (address < begin || address - begin >= BlockBytes || bytes > BlockBytes - (address - begin)) return false;
+        if (address < begin || address - begin >= MappedBytes || bytes > MappedBytes - (address - begin)) return false;
         *file = fcntl(current->descriptor, F_DUPFD_CLOEXEC, 0);
         if (*file < 0) return false;
         *fileOffset = current->offset + (address - begin);
@@ -106,35 +111,36 @@ class GuestBlock {
 public:
     GuestBlock() {
 #ifdef _WIN32
-        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, Unit));
-        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
+        block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(MappedBytes, Unit));
+        if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, MappedBytes, PAGE_READWRITE, MappedBytes);
 #elif defined(__linux__)
         block = backing.Data();
 #else
-        void* mapped = mmap(nullptr, BlockBytes + Unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        void* mapped = mmap(nullptr, MappedBytes + Unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
             const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
             const auto aligned = (begin + Unit - 1) & ~std::uintptr_t{Unit - 1};
             if (aligned != begin) munmap(mapped, aligned - begin);
-            if (aligned != begin + Unit) munmap(reinterpret_cast<void*>(aligned + BlockBytes), begin + Unit - aligned);
+            if (aligned != begin + Unit) munmap(reinterpret_cast<void*>(aligned + MappedBytes), begin + Unit - aligned);
             block = reinterpret_cast<std::uint8_t*>(aligned);
-            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, MappedBytes);
         }
 #endif
         Require(block != nullptr, Text("cannot allocate the guest block"));
-        std::memset(block, Untouched, BlockBytes);
+        std::memset(block, Untouched, MappedBytes);
         GuestAllocations::Mutation().Add(block, HalfBytes, true, true, true);
     }
 
     ~GuestBlock() {
         GuestAllocations::Mutation().Remove(block);
         RemoveUpper();
+        for (const auto offset : runs) GuestAllocations::Mutation().Remove(block + offset);
 #ifdef _WIN32
-        GuestArena::GuestArenaReset_nid_postfix(block, BlockBytes);
-        GuestArena::GuestArenaRelease_nid_postfix(block, BlockBytes);
+        GuestArena::GuestArenaReset_nid_postfix(block, MappedBytes);
+        GuestArena::GuestArenaRelease_nid_postfix(block, MappedBytes);
 #elif !defined(__linux__)
-        munmap(block, BlockBytes);
-        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
+        munmap(block, MappedBytes);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, MappedBytes);
 #endif
     }
 
@@ -151,12 +157,18 @@ public:
         upper = false;
     }
 
+    void AddRun(std::size_t offset) {
+        GuestAllocations::Mutation().Add(block + offset, Unit, true, true, true);
+        runs.push_back(offset);
+    }
+
     std::uint8_t* Data() const { return block; }
     std::uint64_t Address() const { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
 
 private:
     std::uint8_t* block = nullptr;
     bool upper = false;
+    std::vector<std::size_t> runs;
 #ifdef __linux__
     SharedFixtureBacking backing;
 #endif
@@ -274,6 +286,23 @@ bool Run(AgcDriver::VulkanDevice& device) {
     Require(StorageTexture::FlushPending(resource.baseAddress, bytes, nullptr, "memory access", PublishScope::None), Text("storing the trapped image stored nothing"));
     recorder.Sync();
     Require(!trapped() && holds(0x65), Text("storing the trapped image did not publish it"));
+
+    const auto runAt = [&](unsigned run) { return address + RunsOffset + 2 * run * Unit; };
+    struct RunTraps {
+        decltype(runAt)& at;
+        unsigned held = 0;
+        ~RunTraps() {
+            for (unsigned run = 0; run < held; ++run) GuestWriteWatch::GuestWriteWatchReleaseReads_nid_postfix(static_cast<std::uintptr_t>(at(run)), TexelBytes);
+        }
+    } runTraps{runAt};
+    for (; runTraps.held <= RunsRemembered; ++runTraps.held) Require(GuestWriteWatch::GuestWriteWatchTrapReads_nid_postfix(static_cast<std::uintptr_t>(runAt(runTraps.held)), TexelBytes), Text("cannot trap the reads of a run"));
+    for (unsigned run = 0; run <= RunsRemembered; ++run) block.AddRun(runAt(run) - address);
+    for (unsigned run = RunsRemembered + 1; run-- > 0;) Require(HostImportFor(context, runAt(run), Unit) == nullptr, Text("an import over a trapped run was made"));
+    const auto refused = HostImportsRefusedOverReadTraps();
+    const auto remembered = [&](unsigned run) { return std::find(refused.begin(), refused.end(), std::pair<std::uint64_t, std::uint64_t>{runAt(run), Unit}) != refused.end(); };
+    Require(refused.size() == RunsRemembered, Text("the refused runs over read traps were not all remembered"));
+    Require(remembered(0), Text("the newest refused run was forgotten when the runs were refused in one frame"));
+    Require(!remembered(RunsRemembered), Text("the oldest refused run was kept over the newest one"));
     return true;
 }
 
