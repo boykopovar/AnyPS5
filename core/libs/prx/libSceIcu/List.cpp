@@ -226,8 +226,13 @@ void APS5_VABI ulist_addItemEndList_nid_postfix(UList* list, const void* data, s
         listWrite.CopyOut(&listCopy, __func__);
     } catch (...) {
         if (oldTail) {
-            const ErrnoGuard savedErrno;
-            if (!GuestCopyOut_nid_no_patch(oldTail, &originalTail, sizeof(UListNode))) {
+            try {
+                const ErrnoGuard savedErrno;
+                if (!GuestCopyOut_nid_no_patch(oldTail, &originalTail, sizeof(UListNode))) {
+                    nodeGuard.Release();
+                    dataGuard.Release();
+                }
+            } catch (...) {
                 nodeGuard.Release();
                 dataGuard.Release();
             }
@@ -295,8 +300,13 @@ void APS5_VABI ulist_addItemBeginList_nid_postfix(UList* list, const void* data,
         listWrite.CopyOut(&listCopy, __func__);
     } catch (...) {
         if (oldHead) {
-            const ErrnoGuard savedErrno;
-            if (!GuestCopyOut_nid_no_patch(oldHead, &originalHead, sizeof(UListNode))) {
+            try {
+                const ErrnoGuard savedErrno;
+                if (!GuestCopyOut_nid_no_patch(oldHead, &originalHead, sizeof(UListNode))) {
+                    nodeGuard.Release();
+                    dataGuard.Release();
+                }
+            } catch (...) {
                 nodeGuard.Release();
                 dataGuard.Release();
             }
