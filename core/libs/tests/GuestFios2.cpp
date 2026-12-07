@@ -1145,6 +1145,57 @@ static void CheckOverlayUpdates(const std::string& directory) {
     }
 }
 
+static void CheckOverlayPathOperations(const std::string& directory) {
+    const std::string source = directory + "/ovlio";
+    std::filesystem::create_directories(source);
+    std::ofstream(source + "/real.bin", std::ios::binary) << "overlay data";
+    const std::string virtualRoot = "/app0/ovlio";
+    const std::string virtualFile = virtualRoot + "/real.bin";
+    const std::int32_t id = AddOverlay(0, 3, virtualRoot, source);
+
+    REQUIRE(sceFiosFileExistsSync(nullptr, virtualFile.c_str()));
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, virtualRoot.c_str()));
+    REQUIRE(sceFiosFileGetSizeSync(nullptr, virtualFile.c_str()) == 12);
+    SceFiosStat stat{};
+    REQUIRE(sceFiosStatSync(nullptr, virtualFile.c_str(), &stat) == SCE_FIOS_OK && stat.fileSize == 12);
+    char read[16]{};
+    REQUIRE(sceFiosFileReadSync(nullptr, virtualFile.c_str(), read, sizeof(read), 0) == 12 && std::string(read) == "overlay data");
+
+    SceFiosFH fh = 0;
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, virtualFile.c_str(), nullptr) == SCE_FIOS_OK);
+    REQUIRE(virtualFile == sceFiosFHGetPath(fh));
+    char handleRead[16]{};
+    REQUIRE(sceFiosFHReadSync(nullptr, fh, handleRead, 7) == 7 && std::string(handleRead) == "overlay");
+    REQUIRE(sceFiosFHCloseSync(nullptr, fh) == SCE_FIOS_OK);
+
+    alignas(8) std::uint8_t storage[0x1000]{};
+    SceFiosDH dh = 0;
+    REQUIRE(sceFiosDHOpenSync(nullptr, &dh, virtualRoot.c_str(), SceFiosBuffer{storage, sizeof(storage)}) == SCE_FIOS_OK);
+    SceFiosDirEntry entry{};
+    bool listed = false;
+    while (sceFiosDHReadSync(nullptr, dh, &entry) == SCE_FIOS_OK) {
+        if (std::string(entry.fullPath) == virtualFile) listed = entry.fileSize == 12 && (entry.statFlags & SCE_FIOS_STAT_DIRECTORY) == 0;
+    }
+    REQUIRE(listed);
+    REQUIRE(sceFiosDHCloseSync(nullptr, dh) == SCE_FIOS_OK);
+
+    const std::string written = virtualRoot + "/written.bin";
+    REQUIRE(sceFiosFileWriteSync(nullptr, written.c_str(), "abc", 3, 0) == 3);
+    REQUIRE(std::filesystem::file_size(source + "/written.bin") == 3);
+    REQUIRE(sceFiosRenameSync(nullptr, written.c_str(), (virtualRoot + "/renamed.bin").c_str()) == SCE_FIOS_OK);
+    REQUIRE(std::filesystem::exists(source + "/renamed.bin") && !std::filesystem::exists(source + "/written.bin"));
+    REQUIRE(sceFiosFileDeleteSync(nullptr, (virtualRoot + "/renamed.bin").c_str()) == SCE_FIOS_OK);
+    REQUIRE(!std::filesystem::exists(source + "/renamed.bin"));
+    REQUIRE(sceFiosDirectoryCreateSync(nullptr, (virtualRoot + "/sub").c_str()) == SCE_FIOS_OK);
+    REQUIRE(std::filesystem::is_directory(source + "/sub"));
+    REQUIRE(sceFiosDirectoryDeleteSync(nullptr, (virtualRoot + "/sub").c_str()) == SCE_FIOS_OK);
+    REQUIRE(!std::filesystem::exists(source + "/sub"));
+
+    REQUIRE(sceFiosOverlayRemove(id) == SCE_FIOS_OK);
+    REQUIRE(!sceFiosFileExistsSync(nullptr, virtualFile.c_str()));
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, virtualFile.c_str(), nullptr) == SCE_FIOS_ERROR_BAD_PATH);
+}
+
 static void CheckDirectories(const std::string& directory) {
     const std::string root = directory + "/listing";
     REQUIRE(sceFiosDirectoryCreateSync(nullptr, root.c_str()) == SCE_FIOS_OK);
@@ -1320,6 +1371,7 @@ int main() {
     CheckDirectories(directory.generic_string());
     CheckOverlayResolve(directory.generic_string());
     CheckOverlayUpdates(directory.generic_string());
+    CheckOverlayPathOperations(directory.generic_string());
     REQUIRE(sceFiosIOFilterGetInfo(0, nullptr, nullptr) == SCE_FIOS_ERROR_BAD_INDEX);
     CheckDates();
     CheckBadPointers(file);
