@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureSwizzleEquations.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
@@ -23,6 +24,7 @@
 #include <array>
 #include <sstream>
 #include <string_view>
+#include <spirv/unified1/spirv.hpp>
 
 namespace AgcDriver::Graphics {
 
@@ -511,7 +513,7 @@ DepthTarget decodeDepthPlane(const Registers& cx) {
     depth.lastSlice = (view >> 13u) & 0x7ffu;
     depth.address = zFormat != 0 ? base(0x012, 0x01a) : 0;
     depth.stencilAddress = stencil ? base(0x013, 0x01b) : 0;
-    if (depth.samples != 1u) {
+    if (depth.samples != 1u && !gcn) {
         depth.pipeBankXor = static_cast<std::uint32_t>(depth.address & 65535u);
         depth.address &= ~std::uint64_t{65535u};
         depth.stencilAddress &= ~std::uint64_t{65535u};
@@ -523,6 +525,12 @@ DepthTarget decodeDepthPlane(const Registers& cx) {
     if (gcn) {
         const auto size = read(cx, 0x016);
         depth.extent = {((size & 0x7ffu) + 1u) * 8u, (((size >> 11u) & 0x7ffu) + 1u) * 8u};
+        const auto slice = find(cx, 0x017);
+        depth.gcnSliceTiles = slice != cx.end() ? (slice->second & 0x3fffffu) + 1u : depth.extent.width / 8u * (depth.extent.height / 8u);
+        depth.gcnDepthTileIndex = (read(cx, 0x010) >> 20u) & 7u;
+        depth.gcnStencilTileIndex = (stencilInfo >> 20u) & 7u;
+        depth.gcnDepthTileSplit = (read(cx, 0x010) >> 13u) & 7u;
+        depth.gcnStencilTileSplit = (stencilInfo >> 13u) & 7u;
     } else {
         const auto size = read(cx, 0x007);
         depth.extent = {(size & 0x3fffu) + 1u, ((size >> 16u) & 0x3fffu) + 1u};
@@ -1212,8 +1220,8 @@ DecodedColorFormat DecodeColorFormatRaw(std::uint32_t format, std::uint32_t numb
             if ((swap != 0 && swap != 2) || number != unorm) return fail();
             return {VK_FORMAT_R5G6B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(swap == 2 ? 0xe4u : 0xc6u)};
         case 17:
-            if (swap != 0 || number != unorm) return fail();
-            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, 0xc6u};
+            if (swap > 1 || number != unorm) return fail();
+            return {VK_FORMAT_A1R5G5B5_UNORM_PACK16, 2, static_cast<std::uint8_t>(alternate ? 0xe4u : 0xc6u)};
         case 19:
             if (swap != 2 || number != unorm) return fail();
             return {VK_FORMAT_R16_UINT, 2, 0x1bu, ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4};
@@ -1438,7 +1446,7 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         validate(outputType == 2 || (outputType == 1 && (!vertexWorkgroup || inputPrimitive == 2)) || (outputType == 0 && !vertexWorkgroup), "VGT_GS_OUT_PRIM_TYPE other than a triangle strip, a line strip from a geometry program or a line list, or a point list from a geometry program, is unsupported");
         const auto outputSize = outputType == 0 ? 1u : outputType == 1 ? 2u : 3u;
         const auto verticesPerPrimitive = vertexWorkgroup ? outputSize : read(queue.context, 0x2ce);
-        validate((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6) && verticesPerPrimitive >= outputSize, "unsupported geometry input or output assembly");
+        validate((inputPrimitive == 1 || inputPrimitive == 2 || inputPrimitive == 4 || inputPrimitive == 5 || inputPrimitive == 6 || inputPrimitive == 7) && verticesPerPrimitive >= outputSize, "unsupported geometry input or output assembly");
         const auto inputSize = inputPrimitive == 1 ? 1u : inputPrimitive == 2 ? 2u : 3u;
         validate(vertices >= inputSize && maxVertices != 0 && (!vertexWorkgroup || maxVertices >= inputSize) && maxVertices <= 256 && verticesPerPrimitive <= 256, "invalid geometry subgroup output");
         const auto inputStep = inputPrimitive == 5 || inputPrimitive == 6 ? 1u : inputSize;
@@ -1454,7 +1462,7 @@ ShaderStages DecodeShaderStages(const QueueState& queue, bool vertexWorkgroup) {
         const auto threads = std::max({(groupPrimitives - 1u) * inputStep + inputSize, primitives, maxVertices, maxPrimitives});
         const auto raster = find(queue.context, 0x205);
         const auto provokingVertex = raster != queue.context.end() && (raster->second & (1u << 19u)) != 0 ? outputSize - 1u : 0u;
-        return ShaderRecompiler::MeshConfiguration{inputPrimitive, groupPrimitives, (groupPrimitives - 1u) * inputStep + inputSize, maxVertices, maxPrimitives, ((threads + result.vertexWaveSize - 1u) / result.vertexWaveSize) * result.vertexWaveSize, ((resources >> 19u) & 0xffu) * 128u, provokingVertex, esgsItemSize, outputSize};
+        return ShaderRecompiler::MeshConfiguration{inputPrimitive, groupPrimitives, (groupPrimitives - 1u) * inputStep + inputSize, maxVertices, maxPrimitives, ((threads + result.vertexWaveSize - 1u) / result.vertexWaveSize) * result.vertexWaveSize, ((resources >> 19u) & 0xffu) * 128u, provokingVertex, esgsItemSize, outputSize, verticesPerPrimitive};
     };
     if (path == ShaderPath::Vertex && ShaderRecompiler::GcnGuestShaders() && (value & 0x2000u) == 0) {
         validate(value == 0, "GCN vertex routing other than a plain VS is unsupported");
@@ -1575,7 +1583,7 @@ ReversedBlend translateReversedBlendWith(std::uint32_t blendControl, std::uint8_
     const auto alphaOperation = blendOp((alphaControl >> 5u) & 7u);
     const auto any = [&](auto predicate) { return predicate(color[0]) || predicate(color[1]) || predicate(alpha[0]) || predicate(alpha[1]); };
     const auto constant = [](VkBlendFactor factor) { return factor == VK_BLEND_FACTOR_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_COLOR || factor == VK_BLEND_FACTOR_CONSTANT_ALPHA || factor == VK_BLEND_FACTOR_ONE_MINUS_CONSTANT_ALPHA; };
-    if (any(secondSource)) refuse("with a second-source factor is not implemented, as dual-source blending into a component-swapped color target is unsupported");
+    if (any(secondSource)) refuse("with a second-source factor is not implemented");
     if (operation != alphaOperation) refuse("with different color and alpha operations is not implemented");
     if (forceDestinationAlphaOne) {
         for (auto& factor : color) factor = colorFactorWithOpaqueDestination(factor);
@@ -1798,6 +1806,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         case 3: result.topology = VK_PRIMITIVE_TOPOLOGY_LINE_STRIP; break;
         case 7:
         case 17:
+            if (result.stages.mesh.has_value()) {
+                result.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+                break;
+            }
             Require(result.stages.path == ShaderPath::Vertex, "rect-list requires vertex routing");
             result.rectList = true;
             result.topology = VK_PRIMITIVE_TOPOLOGY_PATCH_LIST;
@@ -1981,9 +1993,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         color.uintExport = slotExport == 7;
         if (color.uintExport && color.packing == ShaderRecompiler::ColorExportPacking::Uint) color.packing = ShaderRecompiler::ColorExportPacking::None;
         if (color.samples == 1 && result.samples > 1 && result.colors.empty() && !result.depth && (read(cx, 0x292) & 1u) == 0) {
-            const auto sampleIndex = (read(cx, 0x293) & PixelShaderIteratesSamples) != 0u ? ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::Ancillary) : 0u;
-            const auto sampleInputs = read(cx, 0x1b3) & read(cx, 0x1b4) & (sampleIndex | ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage));
-            Require(sampleInputs == 0 && (read(cx, 0x203) & 0x100u) == 0, "a one-sample color target under a multisampled rasterizer without MSAA_ENABLE is unsupported with a sample index input under PS_ITER_SAMPLE, a coverage input, or a sample-mask export");
+            const auto coverageInput = read(cx, 0x1b3) & read(cx, 0x1b4) & ShaderRecompiler::PixelInputBit(ShaderRecompiler::PixelInput::SampleCoverage);
+            Require(coverageInput == 0 && (read(cx, 0x203) & 0x100u) == 0, "a one-sample color target under a multisampled rasterizer without MSAA_ENABLE is unsupported with a coverage input or a sample-mask export");
             result.samples = 1;
             result.customSampleLocations = false;
             result.perSampleShading = false;
@@ -2034,6 +2045,10 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
         APS5_LOG_OUT_DEBUG("No color target, screen BR register=0x%x", screenBottomRight);
         result.renderExtent = {std::max(screenBottomRight & 0xffffu, 1u), std::max(screenBottomRight >> 16u, 1u)};
         APS5_LOG_OUT_DEBUG("Render extent from screen=%ux%u", result.renderExtent.width, result.renderExtent.height);
+    }
+    if (const auto& split = queue.splitRenderExtent) {
+        Require((result.hasColorTarget || result.depth) && (*split)[0] <= result.renderExtent.width && (*split)[1] <= result.renderExtent.height, "a pass of a late-test merge split whose targets do not cover the unsplit draw's render extent");
+        result.renderExtent = {(*split)[0], (*split)[1]};
     }
     result.quadSampleMask = decodeQuadSampleMask(cx, result.samples);
     result.pixelEarlyZ = !PixelProgramSkipped(queue) && PixelEarlyZ(read(cx, 0x203));
@@ -2210,15 +2225,15 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
             const auto slotExport = (exportFormat >> (4u * color.exportIndex)) & 0xfu;
             if (slotExport == 5 || slotExport == 6) throw std::runtime_error("AGC graphics: color export format " + std::to_string(slotExport) + " into " + packed + " target is unsupported");
             if (state.srcColorBlendFactor == VK_BLEND_FACTOR_ONE && state.dstColorBlendFactor == VK_BLEND_FACTOR_ZERO && state.colorBlendOp == VK_BLEND_OP_ADD) state.blendEnable = VK_FALSE;
-            const bool floating = color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10;
-            if (floating && state.blendEnable) {
-                color.mergeBlend = PackedBlendControl(blend);
+            const bool wide = color.packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || color.packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11;
+            if (wide && state.blendEnable) {
+                Require(color.packing != ShaderRecompiler::ColorExportPacking::Unorm10_11_11 || (read(cx, 0x31c + slot * 0xfu) & 0x8000u) != 0, "blending unclamped normalized color into a 10_11_11 unorm color target is not implemented");
+                color.mergeBlend = PackedBlendControl(color.packing, blend);
                 state.blendEnable = VK_FALSE;
             }
             Require(!state.blendEnable, "blending into " + packed + " color target is unsupported");
             const bool nibbles = color.packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4;
             const std::uint32_t packedMask = nibbles ? 0xfu : 7u;
-            Require(nibbles || floating || (exportedMask & packedMask) == packedMask, "partial writes of " + packed + " color target are unsupported");
             if ((exportedMask & packedMask) != packedMask || color.mergeBlend != 0u) {
                 const std::string merged = color.mergeBlend != 0u ? "blending into " : "partial writes of ";
                 if (color.depth != 1u || (color.samples > 1u && (color.mipCount != 1u || color.layers != 1u || color.arrayLastSlice != 0u))) {
@@ -2229,7 +2244,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 Require(std::ranges::none_of(result.colors, [](const ColorTarget& other) { return other.partialWriteMask != 0 || other.staged; }), std::string(color.mergeBlend != 0u ? "blending into a packed color target merges into its target alone" : "partial writes of a packed color target merge into their target alone") + " and cannot join another merged color target of the draw");
                 const auto written = PackedWriteMask(color.packing, mapping, exportedMask & packedMask);
                 Require(written != 0u, merged + packed + " color target that writes none of its channels is not implemented");
-                Require(!floating || color.samples == 1u, merged + "a multisampled 11_11_10 float color target are not implemented");
+                Require(!wide || color.samples == 1u, merged + "a multisampled " + std::string(PackedColorTargetName(color.packing)) + " color target are not implemented");
                 if (color.samples > 1u) {
                     Require(LogicOpFromRop(result.colorRop) == VK_LOGIC_OP_COPY, "a partial write of a multisampled 4_4_4_4 unorm color target under a color logic operation is not implemented");
                     color.staged = true;
@@ -2283,7 +2298,7 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
     Require(result.reversedBlend == 0 || (exportSlots.size() == 1 && exportCount == 1), "blending into a color target with a reversed component order through a second source color needs that target to be the shader's only color export");
     if (result.dualSourceBlend) {
         Require(exportSlots.size() == 2 && exportSlots[0] == 0 && exportSlots[1] == 1 && exportCount == 1, "dual-source blending needs pixel exports to MRT slots 0 and 1 and color writes to slot 0 alone");
-        Require(result.colors.front().componentMapping == 0xe4u, "dual-source blending into a component-swapped color target is unsupported");
+        Require(result.colors.front().componentMapping == 0xe4u || result.colors.front().componentMapping == 0xc6u, "dual-source blending into a component-swapped color target is unsupported unless the swap only exchanges red and blue");
         Require(((exportFormat >> 4u) & 0xfu) == (exportFormat & 0xfu), "dual-source blending needs the MRT1 export in the MRT0 export format");
         Require(((shaderMask >> 4u) & 0xfu) == (shaderMask & 0xfu), "dual-source blending needs the MRT1 export with the MRT0 shader mask");
     }
@@ -2313,8 +2328,9 @@ std::uint32_t PackedWriteMask(std::uint8_t componentMapping, std::uint32_t expor
 std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std::uint8_t componentMapping, std::uint32_t exportedMask) {
     constexpr std::array<std::uint32_t, 4> nibbles{0x000fu, 0x00f0u, 0x0f00u, 0xf000u};
     constexpr std::array<std::uint32_t, 4> floats{0x000003ffu, 0x001ffc00u, 0xffe00000u, 0u};
-    Require(packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10, "a write mask of a packed color target that is neither 4_4_4_4 unorm nor 11_11_10 float");
-    const auto& fields = packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 ? nibbles : floats;
+    constexpr std::array<std::uint32_t, 4> unorms{0x000007ffu, 0x003ff800u, 0xffc00000u, 0u};
+    Require(packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 || packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 || packing == ShaderRecompiler::ColorExportPacking::Unorm10_11_11, "a write mask of a packed color target that is not 4_4_4_4 unorm, 11_11_10 float or 10_11_11 unorm");
+    const auto& fields = packing == ShaderRecompiler::ColorExportPacking::Unorm4_4_4_4 ? nibbles : packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? floats : unorms;
     std::uint32_t mask = 0;
     for (std::uint32_t component = 0; component < 4; ++component) {
         if (((exportedMask >> ((componentMapping >> (2u * component)) & 3u)) & 1u) != 0) mask |= fields[component];
@@ -2323,16 +2339,21 @@ std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std:
 }
 
 std::uint32_t PackedBlendControl(std::uint32_t blendControl) {
+    return PackedBlendControl(ShaderRecompiler::ColorExportPacking::Float11_11_10, blendControl);
+}
+
+std::uint32_t PackedBlendControl(ShaderRecompiler::ColorExportPacking packing, std::uint32_t blendControl) {
+    const std::string target = std::string(packing == ShaderRecompiler::ColorExportPacking::Float11_11_10 ? "an " : "a ") + PackedColorTargetName(packing) + " color target";
     const auto source = blendControl & 0x1fu;
     const auto combine = (blendControl >> 5u) & 7u;
     const auto destination = (blendControl >> 8u) & 0x1fu;
     char detail[96];
     std::snprintf(detail, sizeof(detail), " (CB_BLEND_CONTROL 0x%08x)", blendControl);
-    Require(combine <= 4u, std::string("blending into an 11_11_10 float color target with an unknown combine function is not implemented") + detail);
+    Require(combine <= 4u, "blending into " + target + " with an unknown combine function is not implemented" + detail);
     const auto factor = [&](std::uint32_t value) {
-        if (value >= 15u && value <= 18u) Require(false, std::string("dual-source blending into an 11_11_10 float color target is not implemented") + detail);
-        if (value == 13u || value == 14u || value == 19u || value == 20u) Require(false, std::string("blending into an 11_11_10 float color target with a constant color factor is not implemented") + detail);
-        Require(value <= 10u, std::string("blending into an 11_11_10 float color target with an unknown blend factor is not implemented") + detail);
+        if (value >= 15u && value <= 18u) Require(false, "dual-source blending into " + target + " is not implemented" + detail);
+        if (value == 13u || value == 14u || value == 19u || value == 20u) Require(false, "blending into " + target + " with a constant color factor is not implemented" + detail);
+        Require(value <= 10u, "blending into " + target + " with an unknown blend factor is not implemented" + detail);
     };
     factor(source);
     factor(destination);
@@ -2362,10 +2383,33 @@ GuestTextureResource TargetMergeSurface(const ColorTarget& color) {
     return surface;
 }
 
+namespace {
+
+bool stencilWrites(const State& state) {
+    const auto writes = [](const VkStencilOpState& face) { return (face.writeMask & 0xffu) != 0 && (face.failOp != VK_STENCIL_OP_KEEP || face.passOp != VK_STENCIL_OP_KEEP || face.depthFailOp != VK_STENCIL_OP_KEEP); };
+    return state.stencilTest && (writes(state.stencilFront) || writes(state.stencilBack));
+}
+
+}
+
 bool DepthStencilWrites(const State& state) {
     if (!state.depth) return false;
-    const auto writes = [](const VkStencilOpState& face) { return (face.writeMask & 0xffu) != 0 && (face.failOp != VK_STENCIL_OP_KEEP || face.passOp != VK_STENCIL_OP_KEEP || face.depthFailOp != VK_STENCIL_OP_KEEP); };
-    return state.depthWrite || (state.stencilTest && (writes(state.stencilFront) || writes(state.stencilBack)));
+    return state.depthWrite || stencilWrites(state);
+}
+
+std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities) {
+    if (std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityFragmentShaderPixelInterlockEXT)) == capabilities.end() || std::ranges::find(capabilities, static_cast<std::uint32_t>(spv::CapabilityStorageImageReadWithoutFormat)) == capabilities.end()) return 0;
+    if (const auto renderControl = find(context, 0x000); renderControl != context.end() && (renderControl->second & 1u) != 0) return 0;
+    if (!state.pixelKill || state.pixelEarlyZ || !state.depth || !state.depthWrite || stencilWrites(state) || (state.depthCompare != VK_COMPARE_OP_EQUAL && state.depthCompare != VK_COMPARE_OP_LESS_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_GREATER_OR_EQUAL && state.depthCompare != VK_COMPARE_OP_ALWAYS) || state.depthBoundsTest || state.alphaToCoverage) return 0;
+    if (pixel.depthExportEnable || pixel.stencilRefExportEnable || pixel.sampleMaskExportEnable || pixel.quadPixelMask != 0xfu || std::ranges::any_of(pixel.quadSampleMask, [](std::uint16_t mask) { return mask != 0xffffu; })) return 0;
+    std::uint32_t targets = 0;
+    for (const auto& color : state.colors) {
+        if (color.partialWriteMask == 0) continue;
+        if (targets != 0 || color.samples != 1u || color.slot >= 8u) return 0;
+        targets = 0xfu << (color.slot * 4u);
+    }
+    const auto* recorder = Recorder::Active();
+    return recorder != nullptr && recorder->CountingSamples() ? 0u : targets;
 }
 
 bool DepthStencilTests(const State& state) {
@@ -2465,6 +2509,7 @@ std::array<std::uint8_t, 8> ExportMappings(const State& state) {
     for (const auto& color : state.colors) {
         if (color.exportIndex < mappings.size()) mappings[color.exportIndex] = color.componentMapping;
     }
+    if (state.dualSourceBlend) mappings[1] = mappings[0];
     return mappings;
 }
 
@@ -2970,7 +3015,6 @@ std::optional<DepthExpandPass> DecodeDepthExpandPass(const QueueState& queue) {
     if (((zInfo >> 4u) & 0x1fu) != 24u) reject("of a depth surface in a swizzle mode other than SW_64KB_Z_X");
     if ((zInfo & 0x000f1000u) != 0) reject("of a partially resident or mipmapped depth surface");
     if ((view & 0x3c000000u) != 0) reject("of a depth view with a mip level");
-    if ((value(0x207) & LayerExports) != 0) reject("with layer exports");
     if (((source | destination | (planes.stencil ? base(0x013, 0x01b) | base(0x015, 0x01d) : 0u)) & 0xffffu) != 0) reject("between bases that are not 64 KiB aligned");
     zero(cx, 0x80, ~0u, "window offset");
     if (const auto viewportControl = read(cx, 0x206); viewportControl != 0x43fu) throw std::runtime_error(vteMessage(viewportControl));
