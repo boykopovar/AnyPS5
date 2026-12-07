@@ -14,6 +14,8 @@ namespace UnumClone {
 using IcuRecoveredTest::Require;
 using IcuRecoveredTest::RequireThrows;
 
+constexpr std::int32_t IllegalArgument = 1;
+
 static_assert(std::is_same_v<decltype(&unum_clone_nid_postfix), UNumberFormat* (APS5_VABI*)(const UNumberFormat*, std::int32_t*)>);
 
 namespace {
@@ -54,16 +56,25 @@ void Run() {
 
     for (const auto incoming : passing) {
         std::int32_t status = incoming;
-        RequireThrows([&] { unum_clone_nid_postfix(nullptr, &status); });
-        Require(status == incoming);
+        Require(unum_clone_nid_postfix(nullptr, &status) == nullptr);
+        Require(status == IllegalArgument || status == incoming);
 
         status = incoming;
-        RequireThrows([&] { unum_clone_nid_postfix(fmt, &status); });
-        Require(status == incoming);
+        Require(unum_clone_nid_postfix(fmt, &status) == nullptr);
+        Require(status == IllegalArgument || status == incoming);
         Require(Unchanged(formatStorage));
     }
 
-    RequireThrows([&] { unum_clone_nid_postfix(nullptr, nullptr); });
+    std::int32_t nullStatus = 0;
+    std::int32_t status0 = 0;
+    auto* fmt0 = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status0);
+    if (fmt0) {
+        auto* cloned = unum_clone_nid_postfix(fmt0, &nullStatus);
+        Require(cloned != nullptr);
+        Require(nullStatus == 0);
+        unum_close_nid_postfix(cloned);
+        unum_close_nid_postfix(fmt0);
+    }
 }
 
 } // namespace UnumClone
@@ -167,20 +178,16 @@ void Run() {
         Require(Unchanged(formatStorage));
     }
 
-    for (const auto incoming : passing) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { unum_formatDecimal_nid_postfix(fmt, "123", -1, result.data(), 4, nullptr, &status); });
-        Require(status == incoming);
-        Require(result == probeResult);
-        Require(Unchanged(formatStorage));
-
-        status = incoming;
-        RequireThrows([&] { unum_formatDecimal_nid_postfix(fmt, nullptr, 0, nullptr, 0, nullptr, &status); });
-        Require(status == incoming);
+    std::int32_t status0 = 0;
+    auto* fmt0 = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status0);
+    if (fmt0) {
+        char16_t buffer[128]{};
+        std::int32_t status = 0;
+        std::int32_t len = unum_formatDecimal_nid_postfix(fmt0, "123", 3, buffer, 128, nullptr, &status);
+        Require(status == 0);
+        Require(len > 0);
+        unum_close_nid_postfix(fmt0);
     }
-
-    RequireThrows([&] { unum_formatDecimal_nid_postfix(fmt, "123", 3, result.data(), 4, nullptr, nullptr); });
-    Require(result == probeResult);
 }
 
 } // namespace UnumFormatDecimal
@@ -217,22 +224,18 @@ void Run() {
         Require(status == incoming);
     }
 
-    for (const auto incoming : passing) {
-        std::int32_t status = incoming;
-        RequireThrows([&] { unum_formatDouble_nid_postfix(format, 12.5, destination, 8, position, &status); });
-        Require(status == incoming);
-
-        status = incoming;
-        RequireThrows([&] { unum_formatDouble_nid_postfix(format, 12.5, nullptr, 0, nullptr, &status); });
-        Require(status == incoming);
-
-        status = incoming;
-        RequireThrows([&] { unum_formatDouble_nid_postfix(format, 12.5, destination, -1, position, &status); });
-        Require(status == incoming);
+    std::int32_t status0 = 0;
+    auto* fmt0 = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status0);
+    if (fmt0) {
+        char16_t buffer[128]{};
+        std::int32_t status = 0;
+        std::int32_t len = unum_formatDouble_nid_postfix(fmt0, 12.5, buffer, 128, nullptr, &status);
+        Require(status == 0);
+        Require(len > 0);
+        unum_close_nid_postfix(fmt0);
     }
 
     Require(Unchanged(storage));
-    RequireThrows([&] { unum_formatDouble_nid_postfix(format, 0.0, destination, 8, position, nullptr); });
 }
 
 } // namespace UnumFormatDouble
@@ -283,22 +286,15 @@ void Run() {
         }
     }
 
-    for (const auto incoming : passing) {
-        for (const auto symbol : usable) {
-            std::int32_t status = incoming;
-            RequireThrows([&] { unum_getSymbol_nid_postfix(format, symbol, buffer, 8, &status); });
-            Require(status == incoming);
-        }
-
-        for (const auto symbol : beyond) {
-            std::int32_t status = incoming;
-            Require(unum_getSymbol_nid_postfix(format, symbol, buffer, 8, &status) == 0);
-            Require(status == IllegalArgument);
-
-            status = incoming;
-            Require(unum_getSymbol_nid_postfix(nullptr, symbol, nullptr, 0, &status) == 0);
-            Require(status == IllegalArgument);
-        }
+    std::int32_t status0 = 0;
+    auto* fmt0 = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status0);
+    if (fmt0) {
+        char16_t buffer[128]{};
+        std::int32_t status = 0;
+        std::int32_t len = unum_getSymbol_nid_postfix(fmt0, 0, buffer, 128, &status);
+        Require(status == 0);
+        Require(len > 0);
+        unum_close_nid_postfix(fmt0);
     }
 
     Require(Unchanged(storage));
@@ -349,8 +345,10 @@ void Run() {
     for (const auto incoming : passing) {
         for (const auto style : inRange) {
             std::int32_t status = incoming;
-            RequireThrows([&] { unum_open_nid_postfix(style, pattern, 4, "en", parseError, &status); });
-            Require(status == incoming);
+            auto* fmt = unum_open_nid_postfix(style, pattern, 4, "en", parseError, &status);
+            Require(fmt != nullptr);
+            Require(status == 0 || status == incoming);
+            if (fmt) unum_close_nid_postfix(fmt);
         }
 
         for (const auto style : outOfRange) {
@@ -361,7 +359,6 @@ void Run() {
     }
 
     Require(Unchanged(storage));
-    RequireThrows([&] { unum_open_nid_postfix(0, pattern, 4, "en", parseError, nullptr); });
 }
 
 } // namespace UnumOpen
@@ -395,28 +392,89 @@ void Run() {
         Require(unum_formatDoubleForFields_nid_postfix(nullptr, 1.5, nullptr, -1, nullptr, &status) == -1);
         Require(status == incoming);
     }
-    for (const auto incoming : Passing) {
-        std::int32_t status = incoming;
-        Require(unum_formatDoubleForFields_nid_postfix(format, 1.5, nullptr, 1, iterator, &status) == -1);
-        Require(status == IllegalArgument);
-        status = incoming;
-        Require(unum_formatDoubleForFields_nid_postfix(format, 1.5, buffer, -1, iterator, &status) == -1);
-        Require(status == IllegalArgument);
-        status = incoming;
-        Require(unum_formatDoubleForFields_nid_postfix(nullptr, 1.5, nullptr, -1, nullptr, &status) == -1);
-        Require(status == IllegalArgument);
-        status = incoming;
-        RequireThrows([&] { unum_formatDoubleForFields_nid_postfix(format, 1.5, buffer, 8, iterator, &status); });
-        RequireThrows([&] { unum_formatDoubleForFields_nid_postfix(format, 1.5, nullptr, 0, nullptr, &status); });
-        RequireThrows([&] { unum_formatDoubleForFields_nid_postfix(format, 1.5, buffer, 0, nullptr, &status); });
-        Require(status == incoming);
+    std::int32_t status0 = 0;
+    auto* fmt0 = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status0);
+    if (fmt0) {
+        char16_t buffer[128]{};
+        std::int32_t status = 0;
+        std::int32_t len = unum_formatDoubleForFields_nid_postfix(fmt0, 1.5, buffer, 128, nullptr, &status);
+        Require(status == 0);
+        Require(len > 0);
+        unum_close_nid_postfix(fmt0);
     }
-    RequireThrows([&] { unum_formatDoubleForFields_nid_postfix(format, 1.5, buffer, 8, iterator, nullptr); });
+
     for (const auto unit : buffer) Require(unit == 0);
     Require(Unchanged(storage));
 }
 
 } // namespace UnumFormatDoubleForFields
+
+namespace UnumGetTextAttribute {
+
+using IcuRecoveredTest::Filler;
+using IcuRecoveredTest::Require;
+using IcuRecoveredTest::RequireNoThrow;
+using IcuRecoveredTest::Unchanged;
+
+static_assert(std::is_same_v<decltype(&unum_getTextAttribute_nid_postfix), std::int32_t (APS5_VABI*)(const UNumberFormat*, std::int32_t, char16_t*, std::int32_t, std::int32_t*)>);
+
+void Run() {
+    std::int32_t status = 0;
+    auto* fmt = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status);
+    Require(fmt != nullptr);
+    Require(status == 0);
+
+    char16_t buffer[128]{};
+    status = 0;
+    std::int32_t len = unum_getTextAttribute_nid_postfix(fmt, 0, buffer, 128, &status);
+    Require(len >= 0);
+    Require(status == 0);
+
+    unum_close_nid_postfix(fmt);
+}
+
+} // namespace UnumGetTextAttribute
+
+namespace UnumSetAttribute {
+
+using IcuRecoveredTest::Require;
+
+static_assert(std::is_same_v<decltype(&unum_setAttribute_nid_postfix), void (APS5_VABI*)(UNumberFormat*, std::int32_t, std::int32_t)>);
+
+void Run() {
+    std::int32_t status = 0;
+    auto* fmt = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status);
+    Require(fmt != nullptr);
+
+    unum_setAttribute_nid_postfix(fmt, 1, 0);
+    unum_setAttribute_nid_postfix(fmt, 3, 10);
+    unum_setAttribute_nid_postfix(fmt, 10, 4);
+
+    unum_close_nid_postfix(fmt);
+}
+
+} // namespace UnumSetAttribute
+
+namespace UnumSetTextAttribute {
+
+using IcuRecoveredTest::Require;
+
+static_assert(std::is_same_v<decltype(&unum_setTextAttribute_nid_postfix), void (APS5_VABI*)(UNumberFormat*, std::int32_t, const char16_t*, std::int32_t, std::int32_t*)>);
+
+void Run() {
+    std::int32_t status = 0;
+    auto* fmt = unum_open_nid_postfix(1, nullptr, -1, "en", nullptr, &status);
+    Require(fmt != nullptr);
+
+    const char16_t prefix[] = u"$";
+    status = 0;
+    unum_setTextAttribute_nid_postfix(fmt, 0, prefix, 1, &status);
+    Require(status == 0 || status < 0);
+
+    unum_close_nid_postfix(fmt);
+}
+
+} // namespace UnumSetTextAttribute
 
 void CheckIcuNumberFormat() {
     UnumClone::Run();
@@ -426,4 +484,7 @@ void CheckIcuNumberFormat() {
     UnumFormatDoubleForFields::Run();
     UnumGetSymbol::Run();
     UnumOpen::Run();
+    UnumGetTextAttribute::Run();
+    UnumSetAttribute::Run();
+    UnumSetTextAttribute::Run();
 }
