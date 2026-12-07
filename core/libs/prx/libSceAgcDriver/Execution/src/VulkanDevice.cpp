@@ -5736,6 +5736,16 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     return built;
 }
 
+bool VulkanDevice::RequestDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
+    static const bool disabled = std::getenv("APS5_NO_HANDOVER_PIPELINES") != nullptr;
+    if (disabled) return false;
+    if (!state->contextReady) {
+        Graphics::NoteHandoverRefusal(Graphics::HandoverRefusal::Unready);
+        return false;
+    }
+    return Graphics::RequestDrawPipeline(graphicsContext(), graphics, shaders, &DriverDetail::SubmitPipelinePrebuild);
+}
+
 std::shared_ptr<Graphics::Pipeline> VulkanDevice::PrebuildDrawPipeline(const Graphics::State& graphics, std::span<const Graphics::CompiledShader> shaders) {
     if (!state->contextReady) return {};
     return Graphics::PrebuildDrawPipeline(graphicsContext(), graphics, shaders);
