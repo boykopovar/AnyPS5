@@ -30,6 +30,7 @@ static void Require(bool value, const std::source_location& location = std::sour
     std::abort();
 }
 extern "C" int APS5_VABI GuestDefaultScopeOnly(int a, int b) { return a * b; }
+extern "C" int GetModuleInfoExByHandle_nid_no_patch(KernelModule handle, ModuleInfoEx* info);
 template<typename TFunction>
 static bool ThrowsRuntimeError(TFunction function) {
     try {
@@ -306,12 +307,16 @@ int main(int argc, char** argv) {
         const int system = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, &started);
         Require(system > 0 && started == 0);
         const int reloaded = sceKernelLoadStartModule(path, 0, nullptr, 0, nullptr, nullptr);
-        Require(reloaded > 0);
+        Require(reloaded > 0 && reloaded != system);
         for (const int handle : {system, reloaded}) {
             ModuleInfo info{};
             info.st_size = sizeof(ModuleInfo);
             Require(sceKernelGetModuleInfo(handle, &info) == 0);
             Require(std::strstr(info.name, "anyps5-system-module-for-test") != nullptr);
+            ModuleInfoEx extended{};
+            extended.st_size = sizeof(ModuleInfoEx);
+            Require(GetModuleInfoExByHandle_nid_no_patch(handle, &extended) == 0 && extended.id == handle);
+            Require(std::strstr(extended.name, "anyps5-system-module-for-test") != nullptr);
         }
         Require(sceKernelStopUnloadModule(reloaded, 0, nullptr, 0, nullptr, nullptr) == 0);
         KernelUnloadModuleOpt unloadOpt{};
