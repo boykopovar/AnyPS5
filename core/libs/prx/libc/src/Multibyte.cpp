@@ -432,6 +432,10 @@ std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const ch
         const std::uint16_t zero = 0;
         if (!GuestCopyOut_nid_no_patch(destination, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
     }
+    if (!cursor) {
+        std::memset(conversionState, 0, StateSize);
+        return 0;
+    }
     const char* position = cursor;
     int error = 0;
     const auto converted = LocaleStringToWide(destination, cursor, capacity, conversionState, position, error);

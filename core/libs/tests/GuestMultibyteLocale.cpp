@@ -294,6 +294,13 @@ static void CheckCheckedRanges() {
         "mbsrtowcs faults on a read-only source slot");
     Require(wide[0] == 'a' && wide[1] == 'b', "mbsrtowcs converted before the slot write failed");
 
+    const char* finished = "ab";
+    std::memset(state, 0, sizeof(state));
+    Require(mbsrtowcs_nid_postfix(wide, &finished, 4, state) == 2 && finished == nullptr,
+        "mbsrtowcs publishes a null source slot at the terminator");
+    Require(mbsrtowcs_nid_postfix(wide, &finished, 4, state) == 0 && finished == nullptr && mbsinit_nid_postfix(state),
+        "mbsrtowcs treats a finished source slot as terminal");
+
     const char* lengthCursor = text;
     std::memset(state, 0, sizeof(state));
     Require(mbsrtowcs_nid_postfix(nullptr, &lengthCursor, 8, state) == 2 && lengthCursor == text,
