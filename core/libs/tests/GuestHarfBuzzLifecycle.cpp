@@ -174,8 +174,10 @@ static void CheckData(hb_blob_t* blob, const char* expected, unsigned expectedLe
     Require(!length || std::memcmp(data, expected, length) == 0);
 }
 
+static constexpr std::array<std::uint32_t, 6> BlobModes{0, 1, 2, 3, 4, std::numeric_limits<std::uint32_t>::max()};
+
 static void CheckBlobModes(const Api& api) {
-    for (std::uint32_t mode = 0; mode != 4; ++mode) {
+    for (const auto mode : BlobModes) {
         std::array<char, 5> data{'a', '\0', 'c', '\xff', 'e'};
         const auto original = data;
         Owner owner{0, &api, true};
@@ -199,7 +201,7 @@ static void CheckBlobModes(const Api& api) {
         auto changed = original;
         changed[2] = 'z';
         CheckData(retained, changed.data(), changed.size());
-        if (mode == HB_MEMORY_MODE_DUPLICATE || mode == HB_MEMORY_MODE_READONLY) Require(data == original);
+        if (mode != HB_MEMORY_MODE_WRITABLE && mode != HB_MEMORY_MODE_READONLY_MAY_MAKE_WRITABLE) Require(data == original);
         if (mode == HB_MEMORY_MODE_WRITABLE) Require(data[2] == 'z');
         hb_blob_make_immutable(retained);
         Require(hb_blob_get_data_writable(retained, &length) == nullptr && length == 0);
@@ -211,7 +213,7 @@ static void CheckBlobModes(const Api& api) {
 static void CheckBlobBoundaries(const Api& api) {
     char byte = 'x';
     for (const auto length : {0u, 1u << 31, std::numeric_limits<unsigned>::max()}) {
-        for (std::uint32_t mode = 0; mode != 4; ++mode) {
+        for (const auto mode : BlobModes) {
             for (const auto* data : std::array<const char*, 2>{&byte, nullptr}) {
                 Owner owner;
                 auto* blob = api.blob(data, length, mode, &owner, Destroy);
@@ -221,17 +223,15 @@ static void CheckBlobBoundaries(const Api& api) {
             }
         }
     }
-    for (std::uint32_t mode = 0; mode != 4; ++mode) {
+    for (const auto mode : BlobModes) {
         auto* blob = api.blob(&byte, 1, mode, nullptr, nullptr);
         CheckData(blob, &byte, 1);
         hb_blob_destroy(blob);
     }
     Owner owner;
-    for (const auto mode : {4u, std::numeric_limits<std::uint32_t>::max()}) {
-        Require(NotImplemented(Rejection([&] { api.blob(&byte, 1, mode, &owner, Destroy); })) && owner.destroyed == 0);
-    }
     Require(Faults(Rejection([&] { api.blob(nullptr, 1, HB_MEMORY_MODE_DUPLICATE, &owner, Destroy); })) && owner.destroyed == 0);
-    for (std::uint32_t mode = HB_MEMORY_MODE_READONLY; mode != 4; ++mode) {
+    for (const auto mode : BlobModes) {
+        if (mode == HB_MEMORY_MODE_DUPLICATE) continue;
         Owner stored;
         auto* blob = api.blob(nullptr, 4, mode, &stored, Destroy);
         unsigned length = 0;
