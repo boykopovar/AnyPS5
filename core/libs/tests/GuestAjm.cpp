@@ -1473,7 +1473,6 @@ void TestControlAt9(std::uint32_t context) {
     Require(ControlRefused(context, instance, CONTROL_INITIALIZE, &start, sizeof(start)));
     Require(ControlRefused(context, instance, CONTROL_RESET | SIDEBAND_GAPLESS_DECODE, &start, sizeof(start)));
     Require(ControlThrows(instance, CONTROL_INITIALIZE | SIDEBAND_GAPLESS_DECODE, &start, sizeof(start), 8));
-    Require(ControlThrows(instance, CONTROL_START | (1ull << 15), &start, sizeof(start), 8));
     Require(ControlThrows(instance, CONTROL_START | (1ull << 46), &start, sizeof(start), 8));
     Require(ControlThrows(instance, CONTROL_START | (1ull << 12), &start, sizeof(start), 8));
     Require(ControlThrows(instance, 0, nullptr, 0, 8));
@@ -2925,6 +2924,77 @@ void TestConsoleSingleFrameRun(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestControlResample(std::uint32_t context) {
+    constexpr std::uint64_t controlResample = 1ull << 15;
+    constexpr std::uint64_t version = 1;
+    struct ResampleControl {
+        float ratio;
+        std::uint32_t flags;
+    };
+    struct OpusResampleControl {
+        GaplessDecode gapless;
+        ResampleControl resample;
+        std::uint32_t channels;
+        std::uint32_t sampleRate;
+        std::uint32_t family;
+    };
+    static_assert(sizeof(ResampleControl) == 8 && sizeof(OpusResampleControl) == 28);
+
+    std::uint32_t builder = 0;
+    std::uint32_t control = 0;
+    Require(sceAjmInstanceCreate(context, 0, 0, &builder) == 0 && sceAjmInstanceCreate(context, 0, 0, &control) == 0);
+    std::vector<std::int16_t> expected(512);
+    std::vector<std::int16_t> pcm(512);
+    {
+        std::vector<std::uint8_t> batch(4096);
+        AjmBatchInfo info{};
+        std::int64_t setResult[2] = {-1, -1};
+        DecodeSideband sideband{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobSetResampleParameters(&info, builder, 2.0f, 0, setResult) == 0);
+        Require(sceAjmBatchJobDecode(&info, builder, MP3_MONO, sizeof(MP3_MONO), expected.data(), expected.size() * sizeof(std::int16_t), &sideband) == 0);
+        Submit(context, info);
+        Require(setResult[0] == 0 && sideband.result == 0);
+    }
+    const ResampleControl faster{2.0f, 0};
+    std::int32_t result[2] = {-1, -1};
+    RunControl(context, control, controlResample, &faster, sizeof(faster), result);
+    Require(result[0] == 0 && result[1] == 0);
+    Require(GetResampleInfo(context, control).ratio == 2.0f);
+    DecodeSideband decoded{};
+    RunDecode(context, control, MP3_MONO, sizeof(MP3_MONO), pcm.data(), pcm.size() * sizeof(std::int16_t), decoded);
+    Require(decoded.result == 0 && pcm == expected);
+    Require(GetResampleInfo(context, control).samples == GetResampleInfo(context, builder).samples);
+
+    for (const float bad : {0.0f, -1.0f, std::nanf(""), INFINITY}) {
+        const ResampleControl refused{bad, 0};
+        result[0] = -1;
+        RunControl(context, control, controlResample, &refused, sizeof(refused), result);
+        Require(result[0] == 4 && GetResampleInfo(context, control).ratio == 2.0f);
+    }
+
+    std::uint32_t opus = 0;
+    Require(sceAjmInstanceCreate(context, 24, 0, &opus) == 0);
+    const OpusResampleControl start{{0, 0, 0}, {0.5f, 0}, 2, 48000, 0};
+    result[0] = -1;
+    RunControl(context, opus, CONTROL_START | controlResample, &start, sizeof(start), result);
+    Require(result[0] == 0);
+    const auto opusInfo = GetResampleInfo(context, opus);
+    Require(opusInfo.result == 0 && opusInfo.ratio == 0.5f && opusInfo.samples == 0);
+    std::vector<std::int16_t> stereo(512 * 2);
+    RunDecode(context, opus, OPUS_STEREO, sizeof(OPUS_STEREO), stereo.data(), stereo.size() * sizeof(std::int16_t), decoded);
+    Require(decoded.outputWritten == 512 * 2 * 2 && GetResampleInfo(context, opus).samples == 960 - 256);
+
+    const ResampleControl slower{0.25f, 0};
+    std::int32_t consoleResult[2] = {-1, -1};
+    std::vector<std::uint8_t> batch(4096, 0xCD);
+    void* at = sceAjmBatchJobControlBufferRa(batch.data(), builder, version | controlResample, &slower, sizeof(slower), consoleResult, sizeof(consoleResult), nullptr);
+    Require(StartBuffer(context, batch.data(), static_cast<std::uint8_t*>(at) - batch.data()) == 0);
+    Require(consoleResult[0] == 0 && consoleResult[1] == 0 && GetResampleInfo(context, builder).ratio == 0.25f);
+
+    for (const std::uint32_t instance : {builder, control, opus}) Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestConsoleStaleHeaderBits(std::uint32_t context) {
     std::vector<std::uint8_t> stream(1024, 0);
     std::memcpy(stream.data(), AT9_MONO_SILENT_SUPERFRAME, sizeof(AT9_MONO_SILENT_SUPERFRAME));
@@ -3352,6 +3422,7 @@ int main(int argc, char** argv) {
     TestConsoleBufferEdges(context);
     TestConsoleEmptyBatch(context);
     TestConsoleSingleFrameRun(context);
+    TestControlResample(context);
     TestConsoleStaleHeaderBits(context);
     TestRunSidebandStopsAtOversizedField(context);
     TestInlineBufferNullAddress(argv[1]);
