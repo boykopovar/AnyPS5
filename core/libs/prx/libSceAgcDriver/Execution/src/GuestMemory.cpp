@@ -3347,6 +3347,8 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
     const auto stampStored = [complete](WriteTracker& tracker, std::pair<std::uint64_t, std::uint64_t> stored) -> std::uint64_t {
         if (stored.second <= stored.first) return 0;
         ++tracker.generation;
+        for (auto block = tracker.blockOf(stored.first); block <= tracker.blockOf(stored.second - 1); ++block)
+            tracker.noteDriverStore(block, stored.first, stored.second, tracker.generation, complete);
         if (!tracker.watched || !tracker.covers(stored.first, static_cast<std::size_t>(stored.second - stored.first))) {
             tracker.noteUnstampedStore(stored.first, stored.second);
             if (tracker.watched) tracker.stampWatchedPart(stored.first, stored.second, tracker.generation, complete);
@@ -3354,7 +3356,6 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
         }
         for (auto block = tracker.blockOf(stored.first); block <= tracker.blockOf(stored.second - 1); ++block) {
             tracker.stamp(block, tracker.generation, StampKind::Driver);
-            tracker.noteDriverStore(block, stored.first, stored.second, tracker.generation, complete);
         }
         return tracker.generation;
     };
@@ -3513,6 +3514,24 @@ bool StoredAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::
     for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1u); ++block) {
         const auto found = tracker.driverPieces.find(block);
         if (found == tracker.driverPieces.end()) return false;
+        const auto start = tracker.blockBegin(block);
+        const auto from = static_cast<std::uint32_t>(std::max(address, start) - start);
+        const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, start + WriteBlockBytes) - start);
+        if (!found->second.covers(from, to, generation)) return false;
+    }
+    return true;
+}
+
+bool OverwrittenAllSince_nid_no_patch(std::uint64_t address, std::size_t bytes, std::uint64_t generation) {
+    if (generation == 0 || bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return false;
+    auto& tracker = Tracker();
+    const auto lock = lockTracker(tracker);
+    tracker.initialize();
+    const auto end = address + bytes;
+    for (auto block = tracker.blockOf(address); block <= tracker.blockOf(end - 1u); ++block) {
+        const auto found = tracker.driverPieces.find(block);
+        if (found == tracker.driverPieces.end()) return false;
+        if (found->second.whole > generation) continue;
         const auto start = tracker.blockBegin(block);
         const auto from = static_cast<std::uint32_t>(std::max(address, start) - start);
         const auto to = static_cast<std::uint32_t>(std::min<std::uint64_t>(end, start + WriteBlockBytes) - start);
