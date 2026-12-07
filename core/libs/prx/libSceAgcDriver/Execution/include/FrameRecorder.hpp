@@ -67,6 +67,7 @@ private:
         bool readable = false;
         bool trapped = false;
         std::uint64_t since = 0;
+        std::streamoff recordOffset = -1;
     };
 
     FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames);
@@ -79,15 +80,16 @@ private:
     FrameCall make(FrameCallKind kind);
     void record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders = {}, const std::function<void()>& accept = {});
     void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders);
-    void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt);
-    static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages);
-    void emitShaderDelta(std::span<const Shader* const> shaders);
+    void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt, std::span<const Shader* const> shaders = {});
+    bool settle(std::optional<std::uint32_t> releasing);
+    void writeRange(Range& range);
+    static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages, const std::function<bool(const void*, void*, std::size_t)>& read);
     void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const std::size_t> added = {}, std::optional<std::uint32_t> releasing = std::nullopt);
     void frameBoundaryLocked();
     bool triggered();
     void start();
     void finish();
-    void snapshot(const Range& range);
+    void snapshot(Range& range);
     void seedComparedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     void updateCapturedBytes(std::uint64_t address, std::span<const std::byte> bytes);
     static void settleTrapped(Range& range);
