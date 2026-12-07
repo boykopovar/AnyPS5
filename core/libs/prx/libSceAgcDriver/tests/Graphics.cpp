@@ -17085,7 +17085,7 @@ int main(int argc, char** argv) {
         RunTextureFormatTests();
         RunTextureTilingTests();
         RunGuestTextureResourceTests();
-        ShaderRecompiler::SpirvTarget heapTarget;
+        ShaderRecompiler::SpirvTarget heapTarget{};
         heapTarget.bindlessImages = true;
         heapTarget.meshWindowBuffer = true;
         AgcDriver::Graphics::ShaderStages meshStages;
