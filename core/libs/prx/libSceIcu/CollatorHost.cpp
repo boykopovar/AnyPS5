@@ -57,6 +57,10 @@ void SetAttribute(void* collator, std::int32_t attribute, std::int32_t value, st
     status = code;
 }
 
+const char16_t* GetRules(const void* collator, std::int32_t& length) {
+    return ucol_getRules(static_cast<const UCollator*>(collator), &length);
+}
+
 std::int32_t Compare(const void* collator, const char16_t* source, std::int32_t sourceLength, const char16_t* target,
                      std::int32_t targetLength) {
     return ucol_strcoll(static_cast<const UCollator*>(collator), source, sourceLength, target, targetLength);

@@ -11,6 +11,7 @@
 #include <source_location>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -464,6 +465,38 @@ void GuestDefault() {
     Require(status <= 0);
 }
 
+void Rules(const UCollator* root) {
+    std::int32_t length = -1;
+    const char16_t* rootRules = ucol_getRules_nid_postfix(root, &length);
+    Require(rootRules != nullptr && length == 0 && rootRules[0] == 0);
+
+    UCollator* collator = Open("sv");
+    const char16_t* rules = ucol_getRules_nid_postfix(collator, &length);
+    Require(rules != nullptr && length > 0);
+    const std::u16string_view text(rules, static_cast<std::size_t>(length));
+    Require(text.starts_with(u"&D<<\u0111<<<\u0110"));
+    Require(rules[length] == 0);
+
+    std::int32_t repeatedLength = -1;
+    Require(ucol_getRules_nid_postfix(collator, &repeatedLength) == rules);
+    Require(repeatedLength == length);
+    RequireThrows([&] { ucol_getRules_nid_postfix(collator, nullptr); });
+
+    std::int32_t status = 0;
+    auto* search = usearch_open_nid_postfix(u"a", -1, u"abc", -1, "sv", nullptr, &status);
+    Require(search != nullptr && status <= 0);
+    auto* borrowed = usearch_getCollator_nid_postfix(search);
+    Require(borrowed != nullptr);
+    repeatedLength = -1;
+    const char16_t* borrowedRules = ucol_getRules_nid_postfix(borrowed, &repeatedLength);
+    Require(borrowedRules != nullptr && repeatedLength == length);
+    Require(std::u16string_view(borrowedRules, static_cast<std::size_t>(repeatedLength)) == text);
+
+    ucol_close_nid_postfix(collator);
+    RequireThrows([&] { ucol_getRules_nid_postfix(collator, &repeatedLength); });
+    Require(repeatedLength == length);
+}
+
 void Handles() {
     UCollator* collator = Open("und");
     ucol_close_nid_postfix(collator);
@@ -483,6 +516,7 @@ void Run() {
     Strength(root);
     Attributes(root);
     Utf8(root);
+    Rules(root);
     ucol_close_nid_postfix(root);
     Locales();
     GuestDefault();
@@ -524,6 +558,7 @@ void Run() {
     rejectsRuntime([&] { ucol_strcollUTF8_nid_postfix(collator, badBytes, -1, "a", -1, &status); });
     rejectsRuntime([&] { ucol_strcollUTF8_nid_postfix(collator, "a", -1, "b", -1, badStatus); });
     rejectsRuntime([&] { ucol_getAttribute_nid_postfix(collator, UCOL_STRENGTH, badStatus); });
+    rejectsRuntime([&] { ucol_getRules_nid_postfix(collator, badStatus); });
     ucol_close_nid_postfix(collator);
 }
 
