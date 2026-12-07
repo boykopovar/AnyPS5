@@ -15902,7 +15902,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
                 const auto discarded = PipelineJournalTotals();
                 Require(discarded.loadedRecipes == 0 && discarded.loadedModules == 0, "a journal written under another final-step version was loaded");
             }
-            for (const std::uint32_t previousFormat : {19u, 14u, 13u, 12u, 10u, 2u}) {
+            for (const std::uint32_t previousFormat : {20u, 19u, 14u, 13u, 12u, 10u, 2u}) {
                 std::fstream file(journalFile, std::ios::in | std::ios::out | std::ios::binary | std::ios::trunc);
                 file.write(reinterpret_cast<const char*>(currentJournal.data()), static_cast<std::streamsize>(currentJournal.size()));
                 file.seekp(4);
