@@ -1,3 +1,5 @@
+#include <algorithm>
+#include <array>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -65,9 +67,15 @@ bool CreatingFromStreamFaults(const void* stream) {
         !GuestCopyInPreservingErrno(size, record + offsetof(FreeType::GuestStreamRec, size))) {
         return true;
     }
-    std::uint32_t tag = 0;
+    std::array<std::uint8_t, 4> tag{};
     const auto length = static_cast<std::uint32_t>(size);
-    return base && length >= sizeof(tag) && length < (1u << 31) && !GuestCopyInPreservingErrno(tag, base);
+    if (!base || length < tag.size() || length >= (1u << 31)) return false;
+    if (!GuestCopyInPreservingErrno(tag, base)) return true;
+    constexpr std::array<std::array<std::uint8_t, 4>, 4> SingleFontTags{{{0, 1, 0, 0}, {'O', 'T', 'T', 'O'}, {'t', 'r', 'u', 'e'}, {'t', 'y', 'p', '1'}}};
+    constexpr std::uint32_t OffsetTableBytes = 12;
+    std::uint16_t tableCount = 0;
+    return length >= OffsetTableBytes && std::ranges::find(SingleFontTags, tag) != SingleFontTags.end() &&
+           !GuestCopyInPreservingErrno(tableCount, base + tag.size());
 }
 
 void APS5_VABI FinalizeCachedFace(void* object) {

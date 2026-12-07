@@ -17,6 +17,7 @@
 #include <filesystem>
 #include <limits>
 #include <source_location>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -128,6 +129,42 @@ struct ReadOnlyFace {
 
     ReadOnlyFace(const ReadOnlyFace&) = delete;
     ReadOnlyFace& operator=(const ReadOnlyFace&) = delete;
+};
+
+struct GuardedBytes {
+    static constexpr std::size_t size = 65536;
+    std::uint8_t* memory = nullptr;
+
+    GuardedBytes() {
+#ifdef _WIN32
+        memory = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, 2 * size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Require(memory != nullptr);
+        DWORD previous;
+        Require(VirtualProtect(memory + size, size, PAGE_NOACCESS, &previous) != 0);
+#else
+        void* mapping = mmap(nullptr, 2 * size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(mapping != MAP_FAILED);
+        memory = static_cast<std::uint8_t*>(mapping);
+        Require(mprotect(memory + size, size, PROT_NONE) == 0);
+#endif
+    }
+
+    ~GuardedBytes() {
+#ifdef _WIN32
+        Require(VirtualFree(memory, 0, MEM_RELEASE) != 0);
+#else
+        Require(munmap(memory, 2 * size) == 0);
+#endif
+    }
+
+    std::uint8_t* Before(std::span<const std::uint8_t> bytes) const {
+        auto* start = memory + size - bytes.size();
+        std::memcpy(start, bytes.data(), bytes.size());
+        return start;
+    }
+
+    GuardedBytes(const GuardedBytes&) = delete;
+    GuardedBytes& operator=(const GuardedBytes&) = delete;
 };
 
 static void CheckData(hb_blob_t* blob, const char* expected, unsigned expectedLength) {
@@ -444,6 +481,21 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
     std::array<std::uint8_t, 4> data{};
     stream.base = data.data();
+    Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    const GuardedBytes guarded;
+    constexpr std::array<std::array<std::uint8_t, 4>, 4> singleFontTags{{{0, 1, 0, 0}, {'O', 'T', 'T', 'O'}, {'t', 'r', 'u', 'e'}, {'t', 'y', 'p', '1'}}};
+    for (const auto& sfnt : singleFontTags) {
+        stream.base = guarded.Before(sfnt);
+        stream.size = 12;
+        Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
+        stream.size = 11;
+        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+        const std::array<std::uint8_t, 6> counted{sfnt[0], sfnt[1], sfnt[2], sfnt[3], 0, 0};
+        stream.base = guarded.Before(counted);
+        stream.size = 12;
+        Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
+    }
+    stream.base = guarded.Before(std::array<std::uint8_t, 4>{'T', 'E', 'S', 'T'});
     Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
     stream.base = unreadable;
     stream.read = ReadNothing;
