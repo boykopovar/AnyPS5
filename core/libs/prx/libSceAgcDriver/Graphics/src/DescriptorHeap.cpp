@@ -31,15 +31,14 @@ struct HeapLayout {
     VkDescriptorSetLayoutCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, &bindingFlags};
 
     HeapLayout(const DescriptorHeap::Capacities& capacities, VkShaderStageFlags stages) {
-        bindings = {{{Abi::SamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, capacities.samplers, stages, nullptr},
-                     {Abi::SampledImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, capacities.sampledImages, stages, nullptr},
-                     {Abi::StorageImageBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, capacities.storageImages, stages, nullptr},
-                     {Abi::HeaderBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1u, stages, nullptr}}};
-        flags.fill(VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT);
-        flags.back() = 0u;
+        const auto described = DescriptorHeap::Bindings(capacities, stages);
+        for (std::size_t index = 0; index < BindingCount; ++index) {
+            bindings[index] = described[index].binding;
+            flags[index] = described[index].flags;
+        }
         bindingFlags.bindingCount = static_cast<std::uint32_t>(flags.size());
         bindingFlags.pBindingFlags = flags.data();
-        info.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT;
+        info.flags = DescriptorHeap::LayoutFlags;
         info.bindingCount = static_cast<std::uint32_t>(bindings.size());
         info.pBindings = bindings.data();
     }
@@ -85,6 +84,14 @@ DescriptorHeap::Capacities DescriptorHeap::DeviceCapacities(const Context& conte
 std::optional<std::string> DescriptorHeap::Unfit(const Capacities& capacities) {
     if (capacities.samplers > 1u && capacities.sampledImages > 1u && capacities.storageImages > 1u) return std::nullopt;
     return "room in the update-after-bind descriptor limits beside the per-draw arrays (" + std::to_string(capacities.samplers) + " samplers, " + std::to_string(capacities.sampledImages) + " sampled images, " + std::to_string(capacities.storageImages) + " storage images left for the heap)";
+}
+
+DescriptorHeap::LayoutBindings DescriptorHeap::Bindings(const Capacities& capacities, VkShaderStageFlags stages) {
+    constexpr VkDescriptorBindingFlags arrayFlags = VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT | VK_DESCRIPTOR_BINDING_UPDATE_UNUSED_WHILE_PENDING_BIT | VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
+    return {{{{Abi::SamplerBinding, VK_DESCRIPTOR_TYPE_SAMPLER, capacities.samplers, stages, nullptr}, arrayFlags},
+             {{Abi::SampledImageBinding, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, capacities.sampledImages, stages, nullptr}, arrayFlags},
+             {{Abi::StorageImageBinding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, capacities.storageImages, stages, nullptr}, arrayFlags},
+             {{Abi::HeaderBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, stages, nullptr}, 0}}};
 }
 
 bool DescriptorHeap::SupportsLayout(const Context& context, const Capacities& capacities, VkShaderStageFlags stages) {
