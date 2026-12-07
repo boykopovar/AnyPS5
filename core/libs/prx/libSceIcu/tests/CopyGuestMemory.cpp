@@ -254,6 +254,37 @@ void UnreadableStrings(Mapping& mapping) {
 
 } // namespace
 
+void LongStrings(Mapping& mapping) {
+    for (const std::size_t length : {std::size_t{0x7ff}, std::size_t{0x800}, std::size_t{0x801}, std::size_t{0x1801}}) {
+        for (int mode = 0; mode < 5; ++mode) {
+            mapping.Fill();
+            char16_t* source = mapping.data;
+            for (std::size_t index = 0; index < length; ++index) source[index] = static_cast<char16_t>(u'A' + index % 26);
+            source[length] = 0;
+            char16_t* destination = mapping.At(Page);
+            const bool append = mode >= 2;
+            if (append) { destination[0] = u'P'; destination[1] = 0; }
+            const auto count = static_cast<std::int32_t>(length);
+            std::size_t copied = length;
+            switch (mode) {
+            case 0: Require(u_strcpy_nid_postfix(destination, source) == destination); break;
+            case 1: Require(u_strncpy_nid_postfix(destination, source, count + 5) == destination); break;
+            case 2: Require(u_strcat_nid_postfix(destination, source) == destination); break;
+            case 3: Require(u_strncat_nid_postfix(destination, source, count) == destination); break;
+            case 4:
+                copied = length - 1;
+                Require(u_strncat_nid_postfix(destination, source, count - 1) == destination);
+                break;
+            }
+            char16_t* output = destination + (append ? 1 : 0);
+            if (append) Require(destination[0] == u'P');
+            for (std::size_t index = 0; index < copied; ++index) Require(output[index] == source[index]);
+            Require(output[copied] == 0);
+            Require(output[copied + 1] == 0xa55a);
+        }
+    }
+}
+
 int main() {
     Mapping mapping;
     Watch watch(mapping);
@@ -262,5 +293,6 @@ int main() {
     ReadOnly(mapping, watch);
     InaccessibleRanges(mapping);
     UnreadableStrings(mapping);
+    LongStrings(mapping);
     std::printf("guest-mapped copy and readonly no-op checks passed; write-watch %s\n", watch.enabled ? "verified" : "unavailable on this host");
 }
