@@ -77,6 +77,29 @@ private:
     void* _closing;
 };
 
+class NativeStreamLock {
+public:
+    explicit NativeStreamLock(std::FILE* stream) : _stream(stream) {
+#ifdef _WIN32
+        ::_lock_file(_stream);
+#else
+        ::flockfile(_stream);
+#endif
+    }
+    ~NativeStreamLock() {
+#ifdef _WIN32
+        ::_unlock_file(_stream);
+#else
+        ::funlockfile(_stream);
+#endif
+    }
+    NativeStreamLock(const NativeStreamLock&) = delete;
+    NativeStreamLock& operator=(const NativeStreamLock&) = delete;
+
+private:
+    std::FILE* _stream;
+};
+
 struct GuestFilePrefix {
     unsigned char* position = nullptr;
     std::int32_t readRemaining = 0;
@@ -626,17 +649,8 @@ public:
     }
 
     bool SwitchToReading() {
-#ifdef _WIN32
-        ::_lock_file(GetHandle());
-        const bool switched = SwitchToReadingUnlocked();
-        ::_unlock_file(GetHandle());
-        return switched;
-#else
-        ::flockfile(GetHandle());
-        const bool switched = SwitchToReadingUnlocked();
-        ::funlockfile(GetHandle());
-        return switched;
-#endif
+        const NativeStreamLock lock(GetHandle());
+        return SwitchToReadingUnlocked();
     }
 
     bool OpenForReading() {
@@ -713,17 +727,8 @@ public:
     }
 
     bool SwitchToWriting() {
-#ifdef _WIN32
-        ::_lock_file(GetHandle());
-        const bool switched = SwitchToWritingUnlocked();
-        ::_unlock_file(GetHandle());
-        return switched;
-#else
-        ::flockfile(GetHandle());
-        const bool switched = SwitchToWritingUnlocked();
-        ::funlockfile(GetHandle());
-        return switched;
-#endif
+        const NativeStreamLock lock(GetHandle());
+        return SwitchToWritingUnlocked();
     }
 
     bool SwitchToWritingUnlocked() {

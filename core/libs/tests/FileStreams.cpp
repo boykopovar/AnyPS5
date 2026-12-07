@@ -1577,6 +1577,66 @@ static int FreopenAliasesChild([[maybe_unused]] const std::string& base) {
     return !unexpectedlyOpened && bothClosed ? 0 : 112;
 }
 
+static int SwitchModeAfterDetachChild() {
+    std::promise<void> finished;
+    std::thread watchdog([done = finished.get_future()] {
+        if (done.wait_for(std::chrono::seconds(5)) == std::future_status::ready) return;
+#ifdef _WIN32
+        ::TerminateProcess(::GetCurrentProcess(), 136);
+#else
+        ::_exit(136);
+#endif
+    });
+    watchdog.detach();
+    std::FILE* const native = std::tmpfile();
+    if (!native) return 130;
+    FileStream stream(native);
+#ifdef _WIN32
+    ::_lock_file(native);
+#else
+    ::flockfile(native);
+#endif
+    std::promise<void> entered;
+    auto switching = std::async(std::launch::async, [&] {
+        entered.set_value();
+        try {
+            return stream.SwitchToWriting() ? 1 : 0;
+        } catch (const std::runtime_error&) {
+            return 2;
+        }
+    });
+    entered.get_future().wait();
+    if (switching.wait_for(std::chrono::milliseconds(100)) != std::future_status::timeout) return 131;
+    stream.Detach();
+#ifdef _WIN32
+    ::_unlock_file(native);
+#else
+    ::funlockfile(native);
+#endif
+    if (switching.wait_for(std::chrono::seconds(2)) != std::future_status::ready) return 132;
+    if (switching.get() != 2) return 133;
+    auto relocking = std::async(std::launch::async, [native] {
+#ifdef _WIN32
+        ::_lock_file(native);
+        ::_unlock_file(native);
+#else
+        ::flockfile(native);
+        ::funlockfile(native);
+#endif
+    });
+    if (relocking.wait_for(std::chrono::seconds(2)) != std::future_status::ready) {
+#ifdef _WIN32
+        ::TerminateProcess(::GetCurrentProcess(), 134);
+#else
+        ::_exit(134);
+#endif
+    }
+    relocking.get();
+    std::fclose(native);
+    finished.set_value();
+    return 0;
+}
+
 static int FreopenStandardOwnerChild(const std::string& base) {
     const std::string target = base + ".freopen.standard-owner";
     std::promise<void> finished;
@@ -2691,6 +2751,7 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-fclose-race-child") == 0) return FcloseallFcloseRaceChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-read-in-progress-child") == 0) return FcloseallReadInProgressChild();
     if (argc == 3 && std::strcmp(argv[2], "--freopen-lock-child") == 0) return FreopenLockChild(argv[1]);
+    if (argc == 3 && std::strcmp(argv[2], "--switch-mode-after-detach-child") == 0) return SwitchModeAfterDetachChild();
     if (argc == 3 && std::strcmp(argv[2], "--libcxx-filebuf-open") == 0) {
         CheckLibcxxFilebufOpen(argv[1]);
         return 0;
@@ -2864,6 +2925,9 @@ int main(int argc, char** argv) {
     Require(freopenLock == 0, "freopen locked-stream child failed");
     const int freopenAliases = RunFcloseallChild(argv[0], argv[1], "--freopen-aliases-child");
     Require(freopenAliases == 0, "freopen alias-state child failed");
+    const int switchAfterDetach = RunFcloseallChild(argv[0], argv[1], "--switch-mode-after-detach-child");
+    if (switchAfterDetach != 0) std::cerr << "mode switch after detach child exit " << switchAfterDetach << '\n';
+    Require(switchAfterDetach == 0, "a mode switch that waited for the stream lock while the stream was detached left the lock held");
     const int freopenException = RunFcloseallChild(argv[0], argv[1], "--freopen-exception-child");
     if (freopenException != 0) std::cerr << "freopen exception cleanup child exit " << freopenException << '\n';
     Require(freopenException == 0, "freopen exception cleanup child failed");
