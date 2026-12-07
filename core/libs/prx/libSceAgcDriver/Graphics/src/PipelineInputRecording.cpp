@@ -202,7 +202,7 @@ bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& transl
         input.stage = request.shader.stage;
         input.switches = translationSwitches();
         for (const auto& flag : targetFlags) input.target.emplace_back(flag.name, request.target.*flag.member ? 1u : 0u);
-        input.target.emplace_back("bindlessImages", 0u);
+        input.target.emplace_back("bindlessImages", request.target.bindlessImages ? 1u : 0u);
         for (std::size_t index = 0; index < storageReadFormatNames.size(); ++index) input.target.emplace_back(storageReadFormatNames[index], request.target.storageReadFormats[index]);
         input.target.emplace_back(GcnGuestShadersName, ShaderRecompiler::GcnGuestShaders() ? 1u : 0u);
         input.context = {{ConvertedSamplesName, request.context.convertedSamples ? 1u : 0u}, {LayerRowSamplesName, request.context.layerRowSamples ? 1u : 0u}};
