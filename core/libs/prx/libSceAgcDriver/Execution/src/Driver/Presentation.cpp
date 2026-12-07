@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -34,7 +35,11 @@ std::uint32_t Driver::reserveEopFlip(const FlipInfo& info, std::uint32_t token) 
         throw EopFlipAlreadyReserved{};
     }
     auto request = output->second->TryReserve(info);
-    if (!request) return 0;
+    if (!request) {
+        if (LabelLedgerEnabled()) LedgerFlip("eop flip refused by the video output (no room) handle %u index %d", info.handle, info.index);
+        return 0;
+    }
+    if (LabelLedgerEnabled()) LedgerFlip("eop flip reserved token 0x%x handle %u index %d mode %u", token, info.handle, info.index, info.mode);
     eopFlips.emplace(token, EopFlip{info, std::move(request)});
     nextEopToken = std::max(nextEopToken, token + 1);
     return token;
@@ -110,6 +115,10 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     std::shared_ptr<VulkanDevice> presenting;
     timing.Mark("validate");
     try {
+        if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
+            bindless->BindlessPresentWait();
+            timing.Mark("bindless_wait");
+        }
         bool submitted = false;
         bool presentable = false;
         bool trailing = false;
