@@ -288,7 +288,7 @@ constexpr std::int64_t PublicVirtualBase =
 extern "C" {
 
 extern constinit const FundamentalTypeRecord _ZTINSt3__18ios_baseE_nid_postfix {
-    &_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy, "NSt3__18ios_baseE",
+    static_cast<const void*>(&_ZTVN10__cxxabiv117__class_type_infoE_nid_postfix.destroy), "NSt3__18ios_baseE",
 };
 
 extern const LibcException::TypeRecord _ZTINSt3__19basic_iosIcNS_11char_traitsIcEEEE_nid_postfix {
