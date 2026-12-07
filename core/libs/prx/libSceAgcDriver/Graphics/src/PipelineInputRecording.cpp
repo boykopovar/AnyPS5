@@ -5,6 +5,7 @@
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
 #include "RdnaDecoder/RdnaInstructionDecoder.hpp"
+#include "ShaderCacheDirectory.hpp"
 #include "ShaderCacheSourceVersion.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
