@@ -285,6 +285,7 @@ void GuestPointers() {
     elements[0] = nullptr;
     lookups->data = elements;
     lookups->num = 0;
+    RequireRejected([&] { X509_STORE_add_lookup_nid_postfix(store, reinterpret_cast<LibreSslX509LookupMethod*>(0x10)); }, "an unmapped lookup method");
 
     Require(X509_VERIFY_PARAM_set1_host_nid_postfix(param, "kept.example", 0) == 1, "a name before rejected identities");
     auto* id = param->id;

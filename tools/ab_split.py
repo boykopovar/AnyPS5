@@ -11,8 +11,8 @@ DESCRIPTION = """Per-phase means of an in-run A/B (APS5_AB) log. The driver prin
 <n> (t <s> s)" when a phase starts and "[ab] phase <arm> <k> settled at present <n> (t <s> s)" APS5_AB_SETTLE seconds
 later; <arm> is A or B in the two-arm form and the arm's name in the multi-arm form. Each periodic report covers the time since the previous report of its kind, so a report counts for phase k
 only when the previous report of its kind came after phase k's settled line and the report came before phase k+1
-began. Presents per 10 s and frame time come from the [ab] lines (settled line to the next phase's begin), GPU busy
-and idle gaps per frame from [present], GPU time per present from [gputime] (APS5_PROFILE_GPU), the committer and
+began. Presents per 10 s and frame time require both the settled line and the begin line of phase k+1. GPU busy
+and idle gaps per frame come from [present], GPU time per present from [gputime] (APS5_PROFILE_GPU), the committer and
 drains from [draw] pipelined, unlocked hook waits from [syncwait] (APS5_PROFILE_DRAW). The noise column compares
 each B phase with the mean of its neighbouring A phases, which cancels a linear drift: mean difference, standard
 error, standard deviation and count. With more than two arms, or with APS5_AB_ROTATE, it compares each phase of an
@@ -121,7 +121,8 @@ def read_log(lines):
                     previous_point = current["settled"] or current["begin"]
                     if point[0] < previous_point[0] or point[1] < previous_point[1]:
                         raise ValueError("phase began before the previous phase boundary")
-                    current["end"] = point
+                    if index == current["index"] + 1:
+                        current["end"] = point
 
                 current = {"kind": kind, "index": index, "begin": point, "settled": None, "end": None,
                            "reports": {name: [] for name, _ in KINDS}}
