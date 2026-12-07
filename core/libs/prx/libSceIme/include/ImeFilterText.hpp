@@ -9,6 +9,7 @@
 
 #include "ImeFilterCodepages.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 namespace ime_filter {
 
@@ -212,15 +213,27 @@ inline std::uint32_t FilterText(char16_t* dst, std::int32_t* out_length, std::ui
     buffered.push_back(0);
 
     const std::size_t byte_count = buffered.size() * sizeof(char16_t);
-    if (!GuestWritable_nid_no_patch(out_length, sizeof(*out_length)) ||
-        !GuestWritable_nid_no_patch(dst, byte_count)) {
-        return kErrorInvalidAddress;
+    {
+        const int savedErrno = errno;
+        bool writable = false;
+        {
+            const GuestArena::HostWrite lengthWrite(out_length, sizeof(*out_length));
+            if (lengthWrite.Open() && GuestWritable_nid_no_patch(out_length, sizeof(*out_length))) {
+                const GuestArena::HostWrite dstWrite(dst, byte_count);
+                writable = dstWrite.Open() && GuestWritable_nid_no_patch(dst, byte_count);
+            }
+        }
+        errno = savedErrno;
+        if (!writable) return kErrorInvalidAddress;
     }
 
     const std::int32_t final_length = static_cast<std::int32_t>(buffered.size() - 1);
-    if (!GuestCopyOut_nid_no_patch(dst, buffered.data(), byte_count) ||
-        !GuestCopyOut_nid_no_patch(out_length, &final_length, sizeof(final_length))) {
-        return kErrorInvalidAddress;
+    {
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(dst, buffered.data(), byte_count) &&
+                            GuestCopyOut_nid_no_patch(out_length, &final_length, sizeof(final_length));
+        errno = savedErrno;
+        if (!copied) return kErrorInvalidAddress;
     }
     return 0;
 }
