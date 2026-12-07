@@ -111,6 +111,37 @@ Key Combined(const Key& part, const Key& context) {
 
 }
 
+std::string_view PipelineLibraryPathName(PipelineLibraryPath path) {
+    constexpr std::array<std::string_view, static_cast<std::size_t>(PipelineLibraryPath::Count)> names{
+        "library",
+        "unsupported",
+        "rasterizer-discard",
+        "executable-info",
+        "bindless-heap",
+        "tessellation-without-cache",
+        "depth-bias-per-face",
+        "rect-list",
+        "barycentric-patches",
+        "alternate-alpha",
+        "function-lds-buffer",
+        "mesh-window",
+        "interlock-epilog",
+        "geometry-stage",
+        "empty-identity",
+    };
+    const auto index = static_cast<std::size_t>(path);
+    Require(index < names.size(), "unknown pipeline library path");
+    return names[index];
+}
+
+void CountPipelineLibraryPath(VkDevice device, PipelineLibraryPath path) {
+    const auto index = static_cast<std::size_t>(path);
+    Require(index < static_cast<std::size_t>(PipelineLibraryPath::Count), "unknown pipeline library path");
+    auto& store = Libraries();
+    std::lock_guard lock(store.mutex);
+    ++store.devices[device].counters.paths[index];
+}
+
 std::span<const VkDynamicState> PipelineLibraryDynamicStates() {
     return dynamicStates;
 }
