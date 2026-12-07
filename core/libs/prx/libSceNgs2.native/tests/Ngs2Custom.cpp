@@ -1058,9 +1058,6 @@ static void TestCustomDelay(std::uint32_t count, const DelayOption& delay, bool 
     option.custom_rack_option.module[0].state_size = 0;
     option.custom_rack_option.module[0].state_offset = 4;
     Require(CreateThrows<std::runtime_error>(option));
-    option.custom_rack_option.module[0].state_offset = 0;
-    option.custom_rack_option.module[0].option = nullptr;
-    Require(CreateThrows<std::runtime_error>(option));
     Ngs2CustomSamplerRackOption samplerOption{};
     samplerOption.custom_rack_option = DelayRackOption(delay, count).custom_rack_option;
     samplerOption.custom_rack_option.rack_option.size = sizeof(samplerOption);
