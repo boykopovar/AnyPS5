@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <stdexcept>
 #include <thread>
 #ifdef _WIN32
@@ -130,7 +131,12 @@ static void CheckReentrantCallbackReplacement() {
 
 static void CheckFallbackWaitsForTheStandardOutputGate() {
     std::fflush(stdout);
-    auto operation = std::make_unique<FileStreamOperation_nid_no_patch>(&_Stdout_nid_postfix);
+    const auto lease = AcquireFileStreamLease_nid_no_patch(&_Stdout_nid_postfix, true);
+    Require(lease.Valid());
+    const auto& gate = lease.Gate();
+    std::unique_lock<std::recursive_mutex> held(*gate);
+    const long holders = gate.use_count();
+    std::atomic<bool> finished{false};
     int result = 0;
     int error = 0;
     bool threw = false;
@@ -141,11 +147,14 @@ static void CheckFallbackWaitsForTheStandardOutputGate() {
             threw = true;
         }
         error = errno;
+        finished.store(true, std::memory_order_release);
     });
+    while (gate.use_count() == holders && !finished.load(std::memory_order_acquire)) std::this_thread::yield();
+    const bool waiting = !finished.load(std::memory_order_acquire);
     const bool closed = _Stdout_nid_postfix.Close() == 0;
-    operation.reset();
+    held.unlock();
     logger.join();
-    if (!closed || threw || result != -1 || error != 9) {
+    if (!waiting || !closed || threw || result != -1 || error != 9) {
         std::fputs("a fallback log that started while the guest standard output was closing did not wait for its gate\n", stderr);
         std::abort();
     }
