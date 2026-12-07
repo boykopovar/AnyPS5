@@ -2266,6 +2266,14 @@ void Recorder::recordKeyStores(bool forWriter) {
     if (forWriter) keyStoreRunsForWriter.fetch_add(1, std::memory_order_relaxed);
 }
 
+namespace {
+
+std::atomic<std::uint64_t> traceBatchIds{0};
+AgcDriver::Mutex presentMarkMutex;
+std::uint64_t presentMarkBatch = 0;
+
+}
+
 void Recorder::ensureOpen() {
     GuestMemory::AssertGpuLockHeld("Recorder::Commands");
     if (open == nullptr) {
@@ -2320,11 +2328,13 @@ void Recorder::ensureOpen() {
         } catch (...) {
         }
         if (PerformanceTrace::Recording()) {
-            static std::atomic<std::uint64_t> traceIds{0};
-            open->traceId = traceIds.fetch_add(1, std::memory_order_relaxed) + 1;
+            std::lock_guard lock(presentMarkMutex);
+            open->traceId = traceBatchIds.fetch_add(1, std::memory_order_relaxed) + 1;
+            open->classTimed = ClassTimingSampled();
+        } else {
+            open->classTimed = ClassTimingSampled();
         }
         TraceBatchTag = open->traceId;
-        open->classTimed = ClassTimingSampled();
         // The whole-batch range: its start stamp waits for the previous batches like any
         // bottom-of-pipe stamp, so it marks when this batch's execution began.
         if (BatchStampsEnabled()) open->batchTiming = beginTiming(BatchTimingKey);
@@ -2746,8 +2756,12 @@ void Recorder::NoteAccess(CommandClass which, const Access& access) {
 }
 
 void Recorder::CountPresent() {
-    const auto frame = presentSerial.fetch_add(1, std::memory_order_relaxed);
-    (frame % ClassTimingPeriod() == 0 ? timingPresents : unsampledPresents).fetch_add(1, std::memory_order_relaxed);
+    {
+        std::lock_guard lock(presentMarkMutex);
+        const auto frame = presentSerial.fetch_add(1, std::memory_order_relaxed);
+        (frame % ClassTimingPeriod() == 0 ? timingPresents : unsampledPresents).fetch_add(1, std::memory_order_relaxed);
+        presentMarkBatch = traceBatchIds.load(std::memory_order_relaxed) + 1;
+    }
     submissionsAtPresent.store(submissionSerial.load(std::memory_order_relaxed), std::memory_order_relaxed);
     ReferenceStorage::Shared().ReleaseIdle();
 }
@@ -2768,6 +2782,11 @@ std::uint64_t Recorder::BatchesSincePresent() {
 
 std::uint64_t Recorder::TimedPresents() {
     return timingPresents.load(std::memory_order_relaxed);
+}
+
+std::pair<std::uint64_t, std::uint64_t> Recorder::PresentBatchMark() {
+    std::lock_guard lock(presentMarkMutex);
+    return {presentSerial.load(std::memory_order_relaxed), presentMarkBatch};
 }
 
 void Recorder::NoteFrameGpuBusy(double milliseconds) {

@@ -705,6 +705,7 @@ public:
     static std::uint64_t ClassTimingPeriod();
     static bool ClassTimingSampled();
     static std::uint64_t TimedPresents();
+    static std::pair<std::uint64_t, std::uint64_t> PresentBatchMark();
     std::uint32_t BeginGpuTiming(std::uint64_t key);
     std::uint32_t BeginInPassGpuTiming(std::uint64_t key);
     // `bytes`: what the range moved (a fill's, a copy's), summed per key on the [gputime] line.
