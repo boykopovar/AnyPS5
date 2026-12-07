@@ -3132,7 +3132,7 @@ private:
         auto* recorder = RecorderFor(context);
         std::unique_ptr<CommandBatch> batch;
         if (recorder == nullptr) batch = std::make_unique<CommandBatch>(context);
-        const auto commands = recorder != nullptr ? recorder->Commands(PassBreak::Upload) : batch->Handle();
+        const auto commands = recorder != nullptr ? recorder->Commands(uploads.empty() ? PassBreak::Copy : PassBreak::Upload) : batch->Handle();
         const auto registerValidation = [&](std::function<void()> validation) {
             if (recorder != nullptr) recorder->OnValidated(std::move(validation));
             else batch->OnValidated(std::move(validation));
