@@ -194,8 +194,6 @@ LibreSslCtxInternal* GuestInternal(const LibreSslCtx* ctx, const char* function)
     return internal;
 }
 
-// ssl3_ctx_ctrl (s3_lib.c L2237-2239 and L2305-2307) stores the argument, truncated to int, in ctx->internal->cert
-// and returns 1.
 std::int64_t SetCertificateAuto(LibreSslCtxInternal* internal, int LibreSslCert::* field, std::int64_t larg, const char* caller) {
     auto* const certificate = static_cast<LibreSslCert*>(ReadField(internal, &LibreSslCtxInternal::cert, caller));
     const int value = static_cast<int>(larg);

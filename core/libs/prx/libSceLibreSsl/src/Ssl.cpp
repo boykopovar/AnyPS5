@@ -216,8 +216,6 @@ Ssl3StateInternal& RequiredSsl3Internal(const LibreSslSsl& connection, const cha
 
 static_assert(offsetof(LibreSslCert, dhTemporaryAuto) == 48 && offsetof(LibreSslCert, ecdhTemporaryAuto) == 72);
 
-// ssl3_ctrl (s3_lib.c L2038-2040 and L2136-2139) stores the argument, truncated to int, in s->cert and returns 1,
-// after SSL_ctrl has dispatched through s->method.
 std::int64_t SetCertificateAuto(LibreSslSsl* ssl, int LibreSslCert::* field, std::int64_t argument, const char* function) {
     const LibreSslSsl& connection = Connection(ssl, function);
     Method(connection, function);
