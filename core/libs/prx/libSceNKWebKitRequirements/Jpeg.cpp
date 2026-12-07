@@ -340,6 +340,11 @@ static void SyncScanlineHostToGuest(JpegBinding* b) {
     g->input_iMCU_row = h->input_iMCU_row;
     g->output_scan_number = h->output_scan_number;
     g->output_iMCU_row = h->output_iMCU_row;
+    g->restart_interval = h->restart_interval;
+    g->comps_in_scan = h->comps_in_scan;
+    g->MCUs_per_row = h->MCUs_per_row;
+    g->MCU_rows_in_scan = h->MCU_rows_in_scan;
+    g->blocks_in_MCU = h->blocks_in_MCU;
     g->unread_marker = h->unread_marker;
     g->global_state = h->global_state;
     SyncMarkersToGuest(b);
