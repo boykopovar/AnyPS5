@@ -51,6 +51,7 @@ using ShaderRecompiler::ShaderStage;
 VkPhysicalDevice RealPhysical = VK_NULL_HANDLE;
 PFN_vkGetPhysicalDeviceFormatProperties RealFormatProperties = nullptr;
 PFN_vkGetPhysicalDeviceImageFormatProperties RealImageFormatProperties = nullptr;
+PFN_vkGetPhysicalDeviceImageFormatProperties2 RealImageFormatProperties2 = nullptr;
 PFN_vkGetPhysicalDeviceSparseImageFormatProperties RealSparseImageFormatProperties = nullptr;
 
 constexpr VkFormatFeatureFlags HostDepthFeatures = VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
@@ -1016,6 +1017,10 @@ VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormatProperties(VkPhysicalDevice, Vk
     return RealImageFormatProperties(RealPhysical, format, type, tiling, usage, flags, properties);
 }
 
+VKAPI_ATTR VkResult VKAPI_CALL ForwardImageFormatProperties2(VkPhysicalDevice, const VkPhysicalDeviceImageFormatInfo2* requested, VkImageFormatProperties2* properties) {
+    return RealImageFormatProperties2(RealPhysical, requested, properties);
+}
+
 VKAPI_ATTR void VKAPI_CALL ForwardSparseImageFormatProperties(VkPhysicalDevice, VkFormat format, VkImageType type, VkSampleCountFlagBits samples, VkImageUsageFlags usage, VkImageTiling tiling, std::uint32_t* count, VkSparseImageFormatProperties* properties) {
     RealSparseImageFormatProperties(RealPhysical, format, type, samples, usage, tiling, count, properties);
 }
@@ -1102,6 +1107,7 @@ int main() {
         RealPhysical = baseContext.physical;
         RealFormatProperties = baseContext.formatProperties;
         RealImageFormatProperties = baseContext.imageFormatProperties;
+        RealImageFormatProperties2 = baseContext.imageFormatProperties2;
         RealSparseImageFormatProperties = baseContext.sparseImageFormatProperties;
         Require(RealFormatProperties != nullptr, "the test device exposes no format properties query");
 
@@ -1130,6 +1136,7 @@ int main() {
             d24Context.memoryProperties2 = nullptr;
             d24Context.formatProperties = FormatPropertiesWithoutD16S8;
             d24Context.imageFormatProperties = ForwardImageFormatProperties;
+            d24Context.imageFormatProperties2 = ForwardImageFormatProperties2;
             d24Context.sparseImageFormatProperties = ForwardSparseImageFormatProperties;
             const auto d24Summary = RunMode(*device, d24Context, "ForcedD24S8Fallback", VK_FORMAT_D24_UNORM_S8_UINT, baseShaders, fragShaders, cases);
             totalFailed += d24Summary.failed;
@@ -1144,6 +1151,7 @@ int main() {
             d32Context.memoryProperties2 = nullptr;
             d32Context.formatProperties = FormatPropertiesOnlyD32S8;
             d32Context.imageFormatProperties = ForwardImageFormatProperties;
+            d32Context.imageFormatProperties2 = ForwardImageFormatProperties2;
             d32Context.sparseImageFormatProperties = ForwardSparseImageFormatProperties;
             static_cast<void>(HostDepthFormat(d32Context, VK_FORMAT_D16_UNORM_S8_UINT));
             d32Context.formatProperties = FormatPropertiesWithoutD16S8;

@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <opus.h>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -151,6 +152,26 @@ void RunDecode(std::uint32_t context, std::uint32_t instance, const std::uint8_t
     Require(sceAjmBatchStart(context, &info, SCE_AJM_PRIORITY_MIN, &error, &id) == 0 && sceAjmBatchWait(context, id, 0, &error) == 0);
 }
 
+void TestMp3PartialHeader(std::uint32_t context) {
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 0, 0, &instance) == 0);
+    std::vector<std::int16_t> pcm(1152);
+    const std::size_t pcmBytes = pcm.size() * sizeof(std::int16_t);
+    for (std::size_t bytes = 1; bytes < 4; ++bytes) {
+        DecodeSideband decoded{};
+        RunDecode(context, instance, MP3_MONO, bytes, pcm.data(), pcmBytes, decoded);
+        Require(decoded.result == 8 && decoded.inputConsumed == 0 && decoded.outputWritten == 0);
+    }
+    DecodeSideband decoded{};
+    RunDecode(context, instance, MP3_MONO, 96 + 3, pcm.data(), pcmBytes, decoded);
+    Require(decoded.result == 0 && decoded.inputConsumed == 96 && decoded.outputWritten == 1152 * 2);
+    RunDecode(context, instance, MP3_MONO + 96, 3, pcm.data(), pcmBytes, decoded);
+    Require(decoded.result == 8 && decoded.inputConsumed == 0 && decoded.outputWritten == 0);
+    RunDecode(context, instance, MP3_MONO + 96, 96, pcm.data(), pcmBytes, decoded);
+    Require(decoded.result == 0 && decoded.inputConsumed == 96 && decoded.totalDecodedSamples == 2 * 1152);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestOpus(std::uint32_t context, std::uint32_t mappingFamily = 0) {
     std::uint32_t instance = 0;
     Require(sceAjmInstanceCreate(context, 24, 0, &instance) == 0);
@@ -188,6 +209,31 @@ void TestOpus(std::uint32_t context, std::uint32_t mappingFamily = 0) {
     DecodeSideband rest{};
     RunDecode(context, instance, OPUS_STEREO + sizeof(OPUS_STEREO), 0, small.data(), small.size() * sizeof(std::int16_t), rest);
     Require(rest.result == 0 && rest.inputConsumed == 0 && rest.outputWritten == (960 - 512) * 2 * 2);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
+void TestOpusWholeInput(std::uint32_t context) {
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 24, 0, &instance) == 0);
+    const std::uint32_t parameters[3] = {2, 48000, 0};
+    std::vector<std::uint8_t> batch(4096);
+    AjmBatchInfo info{};
+    std::int64_t initResult[2] = {-1, -1};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobInitialize(&info, instance, parameters, sizeof(parameters), initResult) == 0);
+    std::uint32_t id = 0;
+    AjmBatchError error{};
+    Require(sceAjmBatchStart(context, &info, SCE_AJM_PRIORITY_MIN, &error, &id) == 0 && sceAjmBatchWait(context, id, 0, &error) == 0);
+    Require(initResult[0] == 0);
+
+    std::size_t packets = 0;
+    for (std::size_t offset = 0; offset < sizeof(OPUS_STEREO); ++packets) offset += 2 + (OPUS_STEREO[offset] | (std::size_t{OPUS_STEREO[offset + 1]} << 8u));
+    Require(packets > 1);
+    std::vector<std::int16_t> pcm((packets + 1) * 960 * 2);
+    DecodeSideband sideband{};
+    RunDecode(context, instance, OPUS_STEREO, sizeof(OPUS_STEREO), pcm.data(), pcm.size() * sizeof(std::int16_t), sideband);
+    Require(sideband.result == 0 && static_cast<std::size_t>(sideband.inputConsumed) == sizeof(OPUS_STEREO));
+    Require(static_cast<std::size_t>(sideband.outputWritten) == packets * 960 * 2 * 2 && sideband.totalDecodedSamples == packets * 960);
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
@@ -1427,7 +1473,6 @@ void TestControlAt9(std::uint32_t context) {
     Require(ControlRefused(context, instance, CONTROL_INITIALIZE, &start, sizeof(start)));
     Require(ControlRefused(context, instance, CONTROL_RESET | SIDEBAND_GAPLESS_DECODE, &start, sizeof(start)));
     Require(ControlThrows(instance, CONTROL_INITIALIZE | SIDEBAND_GAPLESS_DECODE, &start, sizeof(start), 8));
-    Require(ControlThrows(instance, CONTROL_START | (1ull << 15), &start, sizeof(start), 8));
     Require(ControlThrows(instance, CONTROL_START | (1ull << 46), &start, sizeof(start), 8));
     Require(ControlThrows(instance, CONTROL_START | (1ull << 12), &start, sizeof(start), 8));
     Require(ControlThrows(instance, 0, nullptr, 0, 8));
@@ -1765,9 +1810,9 @@ struct ResampleInfo {
 };
 static_assert(sizeof(ResampleInfo) == 48);
 
-std::uint32_t CreateOpus(std::uint32_t context) {
+std::uint32_t CreateOpus(std::uint32_t context, std::uint64_t encoding = 0) {
     std::uint32_t instance = 0;
-    Require(sceAjmInstanceCreate(context, 24, 0, &instance) == 0);
+    Require(sceAjmInstanceCreate(context, 24, encoding << 7, &instance) == 0);
     const std::uint32_t parameters[3] = {2, 48000, 0};
     std::vector<std::uint8_t> batch(4096);
     AjmBatchInfo info{};
@@ -1777,6 +1822,57 @@ std::uint32_t CreateOpus(std::uint32_t context) {
     Submit(context, info);
     Require(result[0] == 0);
     return instance;
+}
+
+void TestOpusIntegerOutput(std::uint32_t context) {
+    const auto s16 = CreateOpus(context, 0);
+    const auto s32 = CreateOpus(context, 1);
+    const auto floating = CreateOpus(context, 2);
+    constexpr int frames = 960;
+    constexpr int channels = 2;
+    int error = OPUS_OK;
+    auto* encoder = opus_encoder_create(48000, channels, OPUS_APPLICATION_RESTRICTED_LOWDELAY, &error);
+    Require(encoder && error == OPUS_OK);
+    float memory[channels]{};
+    bool exceedsFullScale = false;
+    for (int block = 0; block < 4; ++block) {
+        float samples[frames * channels];
+        for (int frame = 0; frame < frames; ++frame) {
+            const int at = block * frames + frame;
+            samples[frame * channels] = 1.4f * std::sin(at * 0.031f);
+            samples[frame * channels + 1] = 0.25f * std::cos(at * 0.073f);
+        }
+        std::uint8_t packet[1277];
+        const int bytes = opus_encode_float(encoder, samples, frames, packet + 2, sizeof(packet) - 2);
+        Require(bytes > 0);
+        packet[0] = static_cast<std::uint8_t>(bytes);
+        packet[1] = static_cast<std::uint8_t>(bytes >> 8);
+        const auto decode = [&](std::uint32_t instance, auto& pcm) {
+            DecodeSideband sideband{};
+            RunDecode(context, instance, packet, bytes + 2, pcm, sizeof(pcm), sideband);
+            Require(sideband.result == 0 && sideband.inputConsumed == bytes + 2 && sideband.outputWritten == sizeof(pcm));
+        };
+        decode(floating, samples);
+        std::int16_t narrow[frames * channels];
+        std::int32_t wide[frames * channels];
+        decode(s32, wide);
+        for (int i = 0; i < frames * channels; ++i) {
+            if (std::abs(samples[i]) > 1.0f) exceedsFullScale = true;
+            const auto expected32 = std::clamp(std::llrint(samples[i] * 2147483648.0), -2147483648LL, 2147483647LL);
+            Require(wide[i] == expected32);
+        }
+        opus_pcm_soft_clip(samples, frames, channels, memory);
+        decode(s16, narrow);
+        for (int i = 0; i < frames * channels; ++i) {
+            const auto expected = std::clamp(std::lrint(samples[i] * 32768.0), -32768L, 32767L);
+            if (narrow[i] != expected)
+                throw std::runtime_error("AJM Opus s16 block " + std::to_string(block) + ", sample " + std::to_string(i) +
+                                         ": expected " + std::to_string(expected) + ", got " + std::to_string(narrow[i]));
+        }
+    }
+    Require(exceedsFullScale);
+    opus_encoder_destroy(encoder);
+    for (const auto instance : {s16, s32, floating}) Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
 void TestInstanceHandleLifetime(std::uint32_t context) {
@@ -2828,6 +2924,77 @@ void TestConsoleSingleFrameRun(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestControlResample(std::uint32_t context) {
+    constexpr std::uint64_t controlResample = 1ull << 15;
+    constexpr std::uint64_t version = 1;
+    struct ResampleControl {
+        float ratio;
+        std::uint32_t flags;
+    };
+    struct OpusResampleControl {
+        GaplessDecode gapless;
+        ResampleControl resample;
+        std::uint32_t channels;
+        std::uint32_t sampleRate;
+        std::uint32_t family;
+    };
+    static_assert(sizeof(ResampleControl) == 8 && sizeof(OpusResampleControl) == 28);
+
+    std::uint32_t builder = 0;
+    std::uint32_t control = 0;
+    Require(sceAjmInstanceCreate(context, 0, 0, &builder) == 0 && sceAjmInstanceCreate(context, 0, 0, &control) == 0);
+    std::vector<std::int16_t> expected(512);
+    std::vector<std::int16_t> pcm(512);
+    {
+        std::vector<std::uint8_t> batch(4096);
+        AjmBatchInfo info{};
+        std::int64_t setResult[2] = {-1, -1};
+        DecodeSideband sideband{};
+        Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+        Require(sceAjmBatchJobSetResampleParameters(&info, builder, 2.0f, 0, setResult) == 0);
+        Require(sceAjmBatchJobDecode(&info, builder, MP3_MONO, sizeof(MP3_MONO), expected.data(), expected.size() * sizeof(std::int16_t), &sideband) == 0);
+        Submit(context, info);
+        Require(setResult[0] == 0 && sideband.result == 0);
+    }
+    const ResampleControl faster{2.0f, 0};
+    std::int32_t result[2] = {-1, -1};
+    RunControl(context, control, controlResample, &faster, sizeof(faster), result);
+    Require(result[0] == 0 && result[1] == 0);
+    Require(GetResampleInfo(context, control).ratio == 2.0f);
+    DecodeSideband decoded{};
+    RunDecode(context, control, MP3_MONO, sizeof(MP3_MONO), pcm.data(), pcm.size() * sizeof(std::int16_t), decoded);
+    Require(decoded.result == 0 && pcm == expected);
+    Require(GetResampleInfo(context, control).samples == GetResampleInfo(context, builder).samples);
+
+    for (const float bad : {0.0f, -1.0f, std::nanf(""), INFINITY}) {
+        const ResampleControl refused{bad, 0};
+        result[0] = -1;
+        RunControl(context, control, controlResample, &refused, sizeof(refused), result);
+        Require(result[0] == 4 && GetResampleInfo(context, control).ratio == 2.0f);
+    }
+
+    std::uint32_t opus = 0;
+    Require(sceAjmInstanceCreate(context, 24, 0, &opus) == 0);
+    const OpusResampleControl start{{0, 0, 0}, {0.5f, 0}, 2, 48000, 0};
+    result[0] = -1;
+    RunControl(context, opus, CONTROL_START | controlResample, &start, sizeof(start), result);
+    Require(result[0] == 0);
+    const auto opusInfo = GetResampleInfo(context, opus);
+    Require(opusInfo.result == 0 && opusInfo.ratio == 0.5f && opusInfo.samples == 0);
+    std::vector<std::int16_t> stereo(512 * 2);
+    RunDecode(context, opus, OPUS_STEREO, sizeof(OPUS_STEREO), stereo.data(), stereo.size() * sizeof(std::int16_t), decoded);
+    Require(decoded.outputWritten == 512 * 2 * 2 && GetResampleInfo(context, opus).samples == 960 - 256);
+
+    const ResampleControl slower{0.25f, 0};
+    std::int32_t consoleResult[2] = {-1, -1};
+    std::vector<std::uint8_t> batch(4096, 0xCD);
+    void* at = sceAjmBatchJobControlBufferRa(batch.data(), builder, version | controlResample, &slower, sizeof(slower), consoleResult, sizeof(consoleResult), nullptr);
+    Require(StartBuffer(context, batch.data(), static_cast<std::uint8_t*>(at) - batch.data()) == 0);
+    Require(consoleResult[0] == 0 && consoleResult[1] == 0 && GetResampleInfo(context, builder).ratio == 0.25f);
+
+    for (const std::uint32_t instance : {builder, control, opus}) Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestConsoleStaleHeaderBits(std::uint32_t context) {
     std::vector<std::uint8_t> stream(1024, 0);
     std::memcpy(stream.data(), AT9_MONO_SILENT_SUPERFRAME, sizeof(AT9_MONO_SILENT_SUPERFRAME));
@@ -3187,8 +3354,10 @@ int main(int argc, char** argv) {
     TestMp3ParseOfl();
     TestMp3MetadataBounds();
     TestMp3(context);
+    TestMp3PartialHeader(context);
     TestOpus(context);
     TestOpus(context, 1);
+    TestOpusWholeInput(context);
     TestOpusMonoFamily255(context);
     TestOpusMultistreamFamily255(context);
     TestOpusFamilyZeroChannels(context);
@@ -3205,6 +3374,7 @@ int main(int argc, char** argv) {
     TestOpusInputBeyondStatedData(context, false);
     TestOpusInputBeyondStatedData(context, true);
     TestOpusPacketPastReadableInput(context);
+    TestOpusIntegerOutput(context);
     TestDecodeSingle(context);
     TestDecodeSplit(context);
     TestGaplessDecode(context);
@@ -3252,6 +3422,7 @@ int main(int argc, char** argv) {
     TestConsoleBufferEdges(context);
     TestConsoleEmptyBatch(context);
     TestConsoleSingleFrameRun(context);
+    TestControlResample(context);
     TestConsoleStaleHeaderBits(context);
     TestRunSidebandStopsAtOversizedField(context);
     TestInlineBufferNullAddress(argv[1]);
