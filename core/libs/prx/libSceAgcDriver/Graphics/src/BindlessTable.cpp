@@ -46,11 +46,12 @@ std::uint32_t BindlessRingRecords() {
 }
 
 std::optional<std::string> BindlessUnsupported(const BindlessFeatureSupport& support) {
-    const std::array<std::pair<bool, const char*>, 9> required{{
+    const std::array<std::pair<bool, const char*>, 10> required{{
         {support.bufferDeviceAddress, "bufferDeviceAddress"},
         {support.nullDescriptor, "robustness2 nullDescriptor"},
         {support.runtimeDescriptorArray, "runtimeDescriptorArray"},
         {support.partiallyBound, "descriptorBindingPartiallyBound"},
+        {support.sampledDynamicIndexing, "shaderSampledImageArrayDynamicIndexing"},
         {support.sampledNonUniform, "shaderSampledImageArrayNonUniformIndexing"},
         {support.storageNonUniform, "shaderStorageImageArrayNonUniformIndexing"},
         {support.sampledUpdateAfterBind, "descriptorBindingSampledImageUpdateAfterBind"},
