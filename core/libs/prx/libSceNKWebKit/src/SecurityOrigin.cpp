@@ -607,8 +607,10 @@ String APS5_VABI _ZNK7WebCore14SecurityOrigin23domainForCachePartitionEv(const S
 
 bool APS5_VABI _ZNK7WebCore14SecurityOrigin33isMatchingRegistrableDomainSuffixERKN3WTF6StringEb(const SecurityOrigin* self, const String* domainSuffix, bool treatIPAddressAsDomain) {
     const auto& origin = Checked(self);
-    String suffix;
-    if (!domainSuffix || !GuestCopyIn_nid_no_patch(&suffix, domainSuffix, sizeof(suffix))) throw std::invalid_argument("null WTF::String");
+    NKWebKit::WtfAbi::StringImpl* impl = nullptr;
+    if (!domainSuffix || !GuestCopyIn_nid_no_patch(&impl, domainSuffix, sizeof(impl))) throw std::invalid_argument("null WTF::String");
+    if (impl) impl->refCount += 2;
+    const String suffix(impl);
     if (IsEmpty(suffix)) return false;
     if (!MatchesOriginAccessEntry(origin, suffix, treatIPAddressAsDomain)) return false;
     if (suffix.impl->length == ViewOf(Host(origin.data)).length) return true;
