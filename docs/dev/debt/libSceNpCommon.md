@@ -39,7 +39,7 @@ Pending import declarations are matched to names in the local libSceNpCommon.spr
 
 - The [revision-pinned identity inventory](https://gist.github.com/kyon-eth/c5c2b80f9df9b48496fbf773b2aa307a/7143affa622c9b33588346e8c08f3ff49b65e808#file-npcommon-callable-identities-768-json) records a 768-entry superset of the module, library, symbol type and NIDs for the declarations in [InventoryExports.cpp](../../../core/libs/prx/libSceNpCommon/InventoryExports.cpp); it is a metadata summary rather than independent verification. For the 415 declarations absent from the public catalogue, the 420-entry superset of [per-image ELF records](https://gist.github.com/kyon-eth/c5c2b80f9df9b48496fbf773b2aa307a/7143affa622c9b33588346e8c08f3ff49b65e808#file-npcommon-catalogue-absent-420-json) include the raw qualified names, module and library identities, symbol type, values and sizes; the record file SHA-256 is `516d3c70069d1cc3aeed837cf5907fdb6a5834c33b34d60e3f43e0d0356e6e7b`. Image labels are not authenticated.
 
-- [Additional callable exports](../../../core/libs/prx/libSceNpCommon/InventoryExports.cpp) - 707 declarations throw through `NotImplemented_nid_no_patch`; signatures and behavior are unverified. The later 13.60-labelled image contains all 707; 292 match the public 3.20 catalogue, while 415 are absent and their presence in retail 3.20 is unverified. Per-image records show the latter in a separate 3.20-labelled image, but neither image label is authenticated. Identified names match NIDs in the [public symbol database](https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/aerolib.csv) or [supplemental catalog](https://github.com/claimore22/ps5rs/blob/2304be5131221bae0dac24b9767cabffda33f747/data/nids.csv). Data exports need separate analysis.
+- [Additional callable exports](../../../core/libs/prx/libSceNpCommon/InventoryExports.cpp) - 691 declarations throw through `NotImplemented_nid_no_patch`; signatures and behavior are unverified. The later 13.60-labelled image contains all of them. The inventory first listed 707 names, 16 of which are now implemented and no longer declared here; of the 707, 292 match the public 3.20 catalogue, while 415 are absent and their presence in retail 3.20 is unverified. Per-image records show the latter in a separate 3.20-labelled image, but neither image label is authenticated. Identified names match NIDs in the [public symbol database](https://github.com/zecoxao/sce_symbols/blob/2883963a0a514ba6e77407a08ef4730a65e88254/aerolib.csv) or [supplemental catalog](https://github.com/claimore22/ps5rs/blob/2304be5131221bae0dac24b9767cabffda33f747/data/nids.csv). Data exports need separate analysis.
 
 | Name | NID |
 | --- | --- |
@@ -715,32 +715,16 @@ Pending import declarations are matched to names in the local libSceNpCommon.spr
 | `_ZThn8_N3sce2np9HttpTransD1Ev` | `PUqCtFwnNvA` |
 | `_ZThn8_N3sce2np9LocalFile4ReadEPNS0_6HandleEPvmPm` | `NtsHoOq2ao4` |
 | `_ZThn8_N3sce2np9LocalFileD0Ev` | `Gh35wbyg4U8` |
-| `_sceNpAllocatorFree` | `BztTl7QeYqE` |
-| `_sceNpAllocatorRealloc` | `VWcTu8wKwlQ` |
-| `_sceNpAllocatorStrdup` | `c8-4aC9opYE` |
-| `_sceNpAllocatorStrndup` | `vqA9bl6WsF0` |
-| `_sceNpFree` | `z5kwfM5InpI` |
-| `_sceNpHeapFree` | `p1vvpKGRXe4` |
-| `_sceNpHeapRealloc` | `wsfyvM+VbUk` |
-| `_sceNpHeapStrdup` | `atWcfgasESY` |
-| `_sceNpHeapStrndup` | `RzLv+HR5E2A` |
-| `_sceNpMalloc` | `w2+qV1RJgcI` |
-| `_sceNpMsgPackStrUtilIsValidUtf8StringWithSize` | `YSFA6O6aaT4` |
-| `_sceNpMsgPackStrUtilIsValidUtf8String` | `ysX96PgNe2U` |
-| `_sceNpRealloc` | `UmzxltBpiiY` |
 | `sceNpJsonParse2ForNpExt` | `I4shXv-fPTA` |
 | `sceNpJsonParse2ForNpExtInit` | `IFacEHxssIw` |
 | `sceNpJwsHs256Decode` | `Ohe4hbpISbY` |
 | `sceNpJwsHs256Encode` | `V4km6-iqbL8` |
 | `sceNpJwsHs256GetDecodeSize` | `Cuw8NCrme3w` |
-| `sceNpJwsHs256GetEncodeSize` | `t8TnW+lPMfM` |
 | `sceNpUtilNpIdToJid` | `KyB1IAY2BiU` |
-| `sceNpUtilNumChars` | `c+ssxRf1Si0` |
 | `sceNpUtilSerializeJid` | `okX7IjW0QsI` |
 | `sceNpUtilWebApiCheckResponseHeaderAndShowNotification` | `gHF5cBwI8Gk` |
 | `sceNpUtilWebApiEnableNpDebug` | `NBVRUlE8k64` |
 | `sceNpUtilXmlGetOneChar` | `Ls4eWDrbNmg` |
-| `sceNpXmlParseInit` | `MCLGkfBmw4c` |
 | `Unknown` | `5FuxkbSbLtk` |
 | `Unknown` | `IMWAoxm9nAw` |
 | `Unknown` | `NOTv-472yf4` |
