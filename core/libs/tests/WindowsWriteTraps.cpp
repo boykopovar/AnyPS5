@@ -1,3 +1,4 @@
+#include "prx/libc/include/General.hpp"
 #include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestWriteWatch.hpp"
 #include <algorithm>
@@ -214,6 +215,10 @@ void CheckProtection() {
     Require(!GuestArena::GuestArenaProtection_nid_postfix(region.Address(1), &untouched) && untouched == PAGE_READWRITE, "an unarmed read-write page changed its logical protection");
     std::uint32_t genuine = PAGE_READONLY;
     Require(!GuestArena::GuestArenaProtection_nid_postfix(readOnly.Address(), &genuine) && genuine == PAGE_READONLY, "a read-only page that is not armed read as writable");
+    Require(GuestWritable_nid_no_patch(region.base + 8, 16), "an armed page reads as not writable to the guest writability check");
+    Require(GuestWritable_nid_no_patch(region.base + Page - 8, 16), "a range over an armed page and a read-write page reads as not writable");
+    Require(!GuestWritable_nid_no_patch(readOnly.base, 16), "a read-only page that is not armed reads as writable to the guest writability check");
+    Require(notices.load() == 0u && GuestWriteWatchWritesArmed_nid_postfix(region.Address(), Page), "the writability check fired or lifted an armed page");
     region.base[9] = 0x33;
     std::uint32_t fired = PAGE_READWRITE;
     Require(!GuestArena::GuestArenaProtection_nid_postfix(region.Address(), &fired) && fired == PAGE_READWRITE, "a fired page changed its logical protection");
