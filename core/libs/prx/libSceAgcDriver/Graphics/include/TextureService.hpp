@@ -267,6 +267,7 @@ private:
     BindlessResolution take(const DeviceImageKeys::Key& key);
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
     void scanProducers(std::span<const DeviceImageKeys::Key> keys);
+    bool pendingNow(const DeviceImageKeys::Key& key, bool pending, std::optional<std::uint64_t> scanned);
     BindlessResolution settle(const BindlessPrepared& prepared);
     std::uint32_t refuse(const DeviceImageKeys::Key& key, const std::string& reason, bool permanent);
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder);
