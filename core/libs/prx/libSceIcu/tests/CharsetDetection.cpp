@@ -1,4 +1,5 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -224,11 +225,76 @@ void TestGuestPointers() {
     ucsdet_close_nid_postfix(detector);
 }
 
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == sizeof(std::int32_t)) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
+void TestHostWriteGuards() {
+    const ScopedHostWriteHook hostWriteHook;
+    std::int32_t error = Success;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&error);
+    g_expectedHostWriteHits = 0;
+    errno = EBUSY;
+    auto* detector = ucsdet_open_nid_postfix(&error);
+    Expect(detector != nullptr && error == Success, "ucsdet_open under HostWrite hook");
+    ExpectInt(static_cast<std::int64_t>(g_expectedHostWriteHits), 1, "ucsdet_open opens HostWrite for error");
+    ExpectInt(errno, EBUSY, "ucsdet_open preserves errno");
+
+    {
+        ReadOnlyPage page;
+        auto* roSuccess = page.Set<std::int32_t>(Success);
+        page.Protect();
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roSuccess);
+        g_expectedHostWriteHits = 0;
+        RejectsFaulted([&] { ucsdet_open_nid_postfix(roSuccess); }, "ucsdet_open ro error under HostWrite hook");
+        ExpectInt(static_cast<std::int64_t>(g_expectedHostWriteHits), 1, "ucsdet_open ro error opens HostWrite");
+    }
+
+    ucsdet_setText_nid_postfix(detector, "Hello UTF-8 World", -1, &error);
+    ExpectInt(error, Success, "ucsdet_setText under HostWrite hook");
+
+    {
+        ReadOnlyPage page;
+        auto* roFound = page.Set<std::int32_t>(123);
+        page.Protect();
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roFound);
+        g_expectedHostWriteHits = 0;
+        RejectsFaulted([&] { ucsdet_detectAll_nid_postfix(detector, roFound, &error); },
+                       "ucsdet_detectAll ro found under HostWrite hook");
+        ExpectInt(static_cast<std::int64_t>(g_expectedHostWriteHits), 1, "ucsdet_detectAll ro found opens HostWrite");
+    }
+
+    std::int32_t found = 0;
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(&found);
+    g_expectedHostWriteHits = 0;
+    errno = EBUSY;
+    const auto** matches = ucsdet_detectAll_nid_postfix(detector, &found, &error);
+    Expect(matches != nullptr && found > 0 && error == Success, "ucsdet_detectAll under HostWrite hook");
+    Expect(g_expectedHostWriteHits >= 1, "ucsdet_detectAll opens HostWrite for found");
+    ExpectInt(errno, EBUSY, "ucsdet_detectAll preserves errno");
+
+    ucsdet_close_nid_postfix(detector);
+}
+
 }
 
 int main() {
     TestDetection();
     TestFilterAndStatus();
     TestGuestPointers();
+    TestHostWriteGuards();
     return 0;
 }

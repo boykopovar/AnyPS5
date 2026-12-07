@@ -186,11 +186,13 @@ struct PreparedShaders : PreparedShaderState {
     std::vector<DeferredAbi> deferredAbis;
     std::size_t resolving = 0;
     bool deferredPreparing = false;
+    bool deferredWaited = false;
     std::mutex mutex;
     std::condition_variable settled;
     std::exception_ptr failure;
     std::atomic<bool> demanded{false};
     bool pending = false;
+    bool pendingWaited = false;
     std::vector<std::size_t> convertedSamples;
     std::vector<std::size_t> layerRowSamples;
 };
@@ -363,6 +365,8 @@ struct SplitTableCallPart {
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
 };
+constexpr std::uint64_t SplitTableCallMaxCalleeBytes = 64u << 20u;
+constexpr std::size_t SplitTableCallMaxTargets = 2048u;
 std::shared_ptr<SplitTableCallParts> SplitTableCallPartsFor(const ShaderRecompiler::RecompileRequest& request, std::uint32_t vectorCount);
 std::size_t SplitTableCallPartCount(const SplitTableCallParts& parts);
 std::uint32_t SplitTableCallStateSlots(const SplitTableCallParts& parts);
