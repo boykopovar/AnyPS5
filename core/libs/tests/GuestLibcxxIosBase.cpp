@@ -214,6 +214,104 @@ void TestCallbacks() {
     Require(events.empty());
 }
 
+void CheckTransferredState(const Ios& actual, const Ios& before) {
+    Require(actual.flags == before.flags && actual.precision == before.precision && actual.width == before.width);
+    Require(actual.state == before.state && actual.exceptions == before.exceptions && actual.locale.imp == before.locale.imp);
+    Require(actual.callbacks == before.callbacks && actual.callbackIndexes == before.callbackIndexes);
+    Require(actual.callbackCount == before.callbackCount && actual.callbackCapacity == before.callbackCapacity);
+    Require(actual.integers == before.integers && actual.integerCount == before.integerCount && actual.integerCapacity == before.integerCapacity);
+    Require(actual.pointers == before.pointers && actual.pointerCount == before.pointerCount && actual.pointerCapacity == before.pointerCapacity);
+}
+
+void TestSwap() {
+    released = 0;
+    CustomLocale custom;
+    int leftToken = 0;
+    int rightToken = 0;
+    auto left = WithCallbacks();
+    auto right = Initialized(&rightToken);
+    left.vtable = &leftToken;
+    left.buffer = left.tie = &leftToken;
+    left.fill = 17;
+    left.flags = 0x1008;
+    left.precision = 31;
+    left.width = -2;
+    left.state = 4;
+    left.exceptions = 1;
+    left.integerCount = left.integerCapacity = 1;
+    left.pointerCount = left.pointerCapacity = 1;
+    right.vtable = &rightToken;
+    right.tie = &rightToken;
+    right.fill = 42;
+    auto previous = Imbue(left, custom.locale);
+    _ZNSt3__16localeD1Ev_nid_postfix(&previous);
+    custom.Destroy();
+    const auto leftBefore = left;
+    const auto rightBefore = right;
+    events.clear();
+
+    _ZNSt3__18ios_base4swapERS0__nid_postfix(&left, &right);
+    CheckTransferredState(left, rightBefore);
+    CheckTransferredState(right, leftBefore);
+    Require(left.vtable == &leftToken && left.buffer == &leftToken && left.tie == &leftToken && left.fill == 17);
+    Require(right.vtable == &rightToken && right.buffer == &rightToken && right.tie == &rightToken && right.fill == 42);
+    _ZNSt3__18ios_base4swapERS0__nid_postfix(&right, &right);
+    CheckTransferredState(right, leftBefore);
+    Require(events.empty() && released == 0);
+
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(&left);
+    Require(events.empty() && released == 0);
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(&right);
+    Require(events == "b0:80 a0:70 " && released == 1);
+}
+
+void TestMove() {
+    released = 0;
+    CustomLocale custom;
+    int sourceToken = 0;
+    int destinationToken = 0;
+    auto source = WithCallbacks();
+    source.vtable = &sourceToken;
+    source.buffer = source.tie = &sourceToken;
+    source.fill = 16;
+    source.flags = 0x1008;
+    source.precision = 31;
+    source.width = -2;
+    source.state = 4;
+    source.exceptions = 1;
+    source.integerCount = source.integerCapacity = 1;
+    source.pointerCount = source.pointerCapacity = 1;
+    auto previous = Imbue(source, custom.locale);
+    _ZNSt3__16localeD1Ev_nid_postfix(&previous);
+    custom.Destroy();
+    auto remaining = source;
+    const auto transferred = source;
+    remaining.callbacks = nullptr;
+    remaining.callbackIndexes = nullptr;
+    remaining.callbackCount = remaining.callbackCapacity = 0;
+    remaining.integers = remaining.pointers = nullptr;
+    remaining.integerCount = remaining.integerCapacity = 0;
+    remaining.pointerCount = remaining.pointerCapacity = 0;
+
+    Ios destination{};
+    destination.vtable = &destinationToken;
+    destination.buffer = destination.tie = &destinationToken;
+    destination.fill = 23;
+    events.clear();
+    _ZNSt3__18ios_base4moveERS0__nid_postfix(&destination, &source);
+    CheckTransferredState(destination, transferred);
+    CheckTransferredState(source, remaining);
+    Require(source.vtable == &sourceToken && source.buffer == &sourceToken && source.tie == &sourceToken && source.fill == 16);
+    Require(destination.vtable == &destinationToken && destination.buffer == nullptr && destination.tie == &destinationToken && destination.fill == 23);
+    Require(events.empty() && released == 0);
+
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(&destination);
+    Require(events == "b0:80 a0:70 " && released == 0);
+    events.clear();
+    _ZNSt3__19basic_iosIcNS_11char_traitsIcEEED2Ev_nid_postfix(&source);
+    Require(events.empty() && released == 1);
+}
+
 void TestInvalid() {
     GuardedBuffer guarded;
     auto* const beforeGuard = guarded.At(0x38);
@@ -252,6 +350,8 @@ int main() {
     TestInit();
     TestLocale();
     TestCallbacks();
+    TestSwap();
+    TestMove();
     TestInvalid();
     std::puts("libc++ ios_base tests passed");
     return 0;

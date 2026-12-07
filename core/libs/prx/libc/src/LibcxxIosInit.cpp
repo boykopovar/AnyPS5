@@ -2,9 +2,11 @@
 #include "prx/libc/include/LibcxxStreamVtables.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <utility>
 
@@ -73,6 +75,19 @@ const T* Element(const T* array, std::uint64_t index) {
     return reinterpret_cast<const T*>(reinterpret_cast<std::uintptr_t>(array) + index * sizeof(T));
 }
 
+constexpr auto StateBytes = sizeof(IosBase) - offsetof(IosBase, flags);
+constexpr auto ResourceBytes = sizeof(IosBase) - offsetof(IosBase, callbacks);
+
+void StoreState(IosBase* destination, const IosBase& source) {
+    constexpr auto Format = offsetof(IosBase, precision);
+    constexpr auto Locale = offsetof(IosBase, locale);
+    auto* const target = reinterpret_cast<std::byte*>(destination);
+    const auto* const bytes = reinterpret_cast<const std::byte*>(&source);
+    destination->flags = source.flags;
+    std::memcpy(target + Format, bytes + Format, offsetof(IosBase, buffer) - Format);
+    std::memcpy(target + Locale, bytes + Locale, sizeof(IosBase) - Locale);
+}
+
 void Notify(void* ios, int event) {
     for (auto index = Read(Member(ios, &IosBase::callbackCount)); index != 0;) {
         --index;
@@ -101,6 +116,47 @@ void APS5_VABI _ZNSt3__18ios_base4initEPv_nid_postfix(void* self, void* buffer) 
     constexpr auto First = offsetof(IosBase, flags);
     if (!GuestBytes(reinterpret_cast<std::byte*>(ios) + First).CopyOut(reinterpret_cast<const std::byte*>(&base) + First, sizeof(base) - First)) Inaccessible();
     classic.Release();
+}
+
+void APS5_VABI _ZNSt3__18ios_base4swapERS0__nid_postfix(void* self, void* other) {
+    auto* const left = static_cast<IosBase*>(self);
+    auto* const right = static_cast<IosBase*>(other);
+    auto* const leftState = Member(self, &IosBase::flags);
+    auto* const rightState = Member(other, &IosBase::flags);
+    const GuestArena::HostWrite leftWrite(leftState, StateBytes);
+    const GuestArena::HostWrite rightWrite(rightState, StateBytes);
+    if (!leftWrite.Open() || !rightWrite.Open() ||
+        !GuestWritable_nid_no_patch(leftState, StateBytes) || !GuestWritable_nid_no_patch(rightState, StateBytes))
+        Inaccessible();
+
+    const auto leftBefore = Read(left);
+    const auto rightBefore = Read(right);
+    StoreState(left, rightBefore);
+    StoreState(right, leftBefore);
+}
+
+void APS5_VABI _ZNSt3__18ios_base4moveERS0__nid_postfix(void* self, void* other) {
+    if (self == other)
+        throw std::invalid_argument("libc++ ios_base: move requires a distinct construction destination");
+    auto* const target = static_cast<IosBase*>(self);
+    auto* const targetState = Member(self, &IosBase::flags);
+    auto* const sourceResources = Member(other, &IosBase::callbacks);
+    const GuestArena::HostWrite targetWrite(targetState, StateBytes);
+    const GuestArena::HostWrite sourceWrite(sourceResources, ResourceBytes);
+    if (!targetWrite.Open() || !sourceWrite.Open() ||
+        !GuestWritable_nid_no_patch(targetState, StateBytes) || !GuestWritable_nid_no_patch(sourceResources, ResourceBytes))
+        Inaccessible();
+
+    auto moved = Read(static_cast<const IosBase*>(other));
+    OwnedLocale locale(moved.locale);
+    moved.locale = locale.Get();
+    StoreState(target, moved);
+    target->buffer = nullptr;
+    locale.Release();
+
+    const IosBase empty{};
+    const auto* const emptyResources = reinterpret_cast<const std::byte*>(&empty) + offsetof(IosBase, callbacks);
+    std::memcpy(sourceResources, emptyResources, ResourceBytes);
 }
 
 void* APS5_VABI _ZNKSt3__18ios_base6getlocEv_nid_postfix(void* result, const void* self) {
