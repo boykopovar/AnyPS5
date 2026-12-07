@@ -49,7 +49,9 @@ int main() {
     Require(host != nullptr);
     Require(VirtualProtect(host + page, page, PAGE_READONLY, &previous));
     Require(GuestCopyOut_nid_no_patch(host, source.data(), page) && std::memcmp(host, source.data(), page) == 0);
+    std::memset(host + page - 16, 0, 16);
     Require(!GuestCopyOut_nid_no_patch(host + page - 8, source.data(), 16));
+    Require(std::memcmp(host + page - 8, source.data(), 8) == 0);
     Require(!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(0x10), source.data(), 8));
     Require(errno == 71);
     std::puts("guest copy-out arena tests passed");

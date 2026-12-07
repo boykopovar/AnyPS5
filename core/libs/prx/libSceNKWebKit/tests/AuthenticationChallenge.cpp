@@ -1,3 +1,4 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
 #include <cerrno>
@@ -103,9 +104,29 @@ public:
     }
 };
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 static void TestNullify() {
-    alignas(16) unsigned char storage[0x200] = {};
-    auto* challenge = reinterpret_cast<AuthenticationChallenge*>(storage);
+    GuardedMapping writableMapping;
+    std::memset(writableMapping.ReadOnlyPage(), 0, sizeof(AuthenticationChallenge));
+    auto* challenge = reinterpret_cast<AuthenticationChallenge*>(writableMapping.ReadOnlyPage());
 
     challenge->isNull = 0;
     _ZN7WebCore27AuthenticationChallengeBase7nullifyEv(challenge);
@@ -145,12 +166,20 @@ static void TestNullify() {
         mapping.MakeReadOnly();
 
         bool caught = false;
-        try {
-            _ZN7WebCore27AuthenticationChallengeBase7nullifyEv(readOnly);
-        } catch (const std::invalid_argument&) {
-            caught = true;
+        {
+            const ScopedHostWriteHook hook;
+            g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly);
+            g_expectedHostWriteSize = sizeof(AuthenticationChallenge);
+            g_expectedHostWriteHits = 0;
+            errno = 0x43;
+            try {
+                _ZN7WebCore27AuthenticationChallengeBase7nullifyEv(readOnly);
+            } catch (const std::invalid_argument&) {
+                caught = true;
+            }
+            Require(caught);
+            Require(g_expectedHostWriteHits == 1 && errno == 0x43);
         }
-        Require(caught);
         for (std::size_t i = 0; i < sizeof(AuthenticationChallenge); ++i) Require(page[i] == 0x5A);
     }
 }

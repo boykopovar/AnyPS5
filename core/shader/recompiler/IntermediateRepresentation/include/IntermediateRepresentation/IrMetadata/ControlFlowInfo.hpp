@@ -53,6 +53,7 @@ struct PointerChase {
     std::uint32_t readImmediate = 0;
     std::uint32_t readHighImmediate = 0;
     std::array<DescriptorWordEdit, 4> edits {};
+    bool direct = false;
 
     bool operator==(const PointerChase& other) const = default;
 };
@@ -80,9 +81,10 @@ struct TableColumn {
     bool selected = false;
     std::uint32_t selection = 0;
     bool pointerKeyed = false;
+    bool dynamic = false;
 
     bool operator==(const TableColumn& other) const {
-        return heapSource == other.heapSource && stride == other.stride && addend == other.addend && offset == other.offset && dwordCount == other.dwordCount && sampler == other.sampler && address == other.address && buffer == other.buffer && indirect == other.indirect && indirectOffset == other.indirectOffset && indirectImmediate == other.indirectImmediate && pointerHops == other.pointerHops && pointerChases == other.pointerChases && pointerChaseDepth == other.pointerChaseDepth && foldedAddend == other.foldedAddend && foldedCarry == other.foldedCarry && selected == other.selected && selection == other.selection && pointerKeyed == other.pointerKeyed;
+        return dynamic == other.dynamic && heapSource == other.heapSource && stride == other.stride && addend == other.addend && offset == other.offset && dwordCount == other.dwordCount && sampler == other.sampler && address == other.address && buffer == other.buffer && indirect == other.indirect && indirectOffset == other.indirectOffset && indirectImmediate == other.indirectImmediate && pointerHops == other.pointerHops && pointerChases == other.pointerChases && pointerChaseDepth == other.pointerChaseDepth && foldedAddend == other.foldedAddend && foldedCarry == other.foldedCarry && selected == other.selected && selection == other.selection && pointerKeyed == other.pointerKeyed;
     }
 };
 
