@@ -29,7 +29,7 @@ using PipelineInputSpecialization = std::vector<std::pair<std::uint32_t, std::ui
 using PipelineInputTarget = std::vector<std::pair<std::string, std::uint64_t>>;
 
 inline constexpr std::uint32_t PipelineInputsMagic = 0x4e495041u;
-inline constexpr std::uint32_t PipelineInputsFormat = 3u;
+inline constexpr std::uint32_t PipelineInputsFormat = 4u;
 inline constexpr std::uint32_t PipelineInputsRecordVersion = 1u;
 inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
 

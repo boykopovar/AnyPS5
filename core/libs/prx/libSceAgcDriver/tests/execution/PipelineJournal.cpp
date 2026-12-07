@@ -280,11 +280,11 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
         auto entered = std::make_shared<std::promise<void>>();
         auto started = entered->get_future();
         std::promise<void> release;
-        Require(RunOnPipelineJournalWriter([entered, released = release.get_future().share()] {
+        Require(RunOnPipelineJournalWriter([entered = std::move(entered), released = release.get_future().share()] {
             entered->set_value();
             released.wait();
         }, 0), "could not pause the journal writer");
-        started.wait();
+        started.get();
         constexpr std::size_t queueBytes = std::size_t{64} << 20u;
         constexpr std::size_t reserve = std::size_t{1} << 20u;
         Require(RunOnPipelineJournalWriter([] {}, queueBytes - reserve), "could not reserve the input queue");
@@ -1190,6 +1190,25 @@ int main(int argc, char** argv) {
                     Require(request != contents.requests.end() && request->stage == stage.stage && request->output == stage.output && stage.output == recipe.stages[index].identity,
                             "the graphics recipe lost its recorded stage input identity");
                 }
+                {
+                    auto contradictory = graphics;
+                    auto flagged = recipe;
+                    flagged.stages.front().generated = true;
+                    contradictory.recipe = EncodeGraphicsPipelineRecipe(flagged);
+                    for (auto& stage : flagged.stages) stage.identity = {};
+                    contradictory.id = GraphicsPipelineInputId(contradictory.stages, EncodeGraphicsPipelineRecipe(flagged));
+                    const auto path = PipelineInputsPath().parent_path() / "contradictory.inputs";
+                    std::ofstream store(path, std::ios::binary);
+                    const auto write = [&](const std::vector<std::byte>& bytes) { store.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())); };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(contradictory));
+                    store.close();
+                    Require(store.good(), "could not write the contradictory graphics record");
+                    const auto read = ReadPipelineInputs(path);
+                    Require(read.headerValid && read.requests.size() == contents.requests.size() && read.graphics.empty(),
+                            "a graphics record whose stage disagrees with its recipe on being generated was accepted");
+                }
                 return 0;
             }
             if (computeInput) {
@@ -1230,6 +1249,27 @@ int main(int argc, char** argv) {
                 Require(recovered.headerValid && recovered.bytes == contents.bytes && recovered.bytes == recovered.validBytes &&
                         recovered.requests.size() == 1 && recovered.compute.size() == 1,
                         "an identical compute input did not repair the incomplete tail");
+                Require(!RunOnPipelineJournalWriter({}, 0), "the journal writer accepted an empty input callback");
+                std::ifstream journal(PipelineJournalPath(), std::ios::binary);
+                std::array<std::uint64_t, 4> journalHeader{};
+                journal.read(reinterpret_cast<char*>(journalHeader.data()), sizeof(journalHeader));
+                Require(static_cast<bool>(journal), "could not read the device that wrote the journal");
+                std::promise<void> release;
+                auto active = std::make_shared<std::promise<void>>();
+                auto started = active->get_future();
+                auto finished = std::make_shared<std::atomic<bool>>(false);
+                Require(RunOnPipelineJournalWriter([active = std::move(active), wait = release.get_future().share(), finished] {
+                    active->set_value();
+                    wait.wait();
+                    finished->store(true);
+                }, 1u), "could not pause the journal writer before mismatching the device");
+                started.get();
+                const bool mismatched = StartPipelineJournalReplay({}, journalHeader[3] ^ 1u, {}) == nullptr;
+                auto flush = std::async(std::launch::async, [] { FlushPipelineInputs(); });
+                const bool early = flush.wait_for(std::chrono::milliseconds(100)) == std::future_status::ready;
+                release.set_value();
+                flush.get();
+                Require(mismatched && !early && finished->load(), "flushing the inputs skipped an accepted callback after a device mismatch");
                 return 0;
             }
         }
