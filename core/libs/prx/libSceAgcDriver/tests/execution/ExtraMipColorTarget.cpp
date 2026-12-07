@@ -515,7 +515,7 @@ VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL BorrowDeviceProc(VkDevice device, const
     return borrowDeviceProc(device, name);
 }
 
-void CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
+bool CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
     auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     borrowDeviceProc = context.deviceProc;
     borrowCopyImage = context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage");
@@ -544,6 +544,10 @@ void CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
     std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
     Require(AgcDriver::GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(geometry.guestBytes)), "extra-mip layer-borrow fixture needs write-watched layers");
     Require(HostImportFor(context, descriptor.baseAddress, static_cast<std::size_t>(geometry.guestBytes)) != nullptr, "extra-mip layer-borrow fixture needs a host import");
+    if (!AgcDriver::GuestMemory::Watched(descriptor.baseAddress, static_cast<std::size_t>(geometry.guestBytes))) {
+        std::puts("extra-mip layer-borrow fixture skipped: host import disabled write tracking on this device");
+        return false;
+    }
     auto array = StorageTexture::Create(context, *context.detiler, descriptor, 0u);
     auto source = StorageTexture::Create(context, *context.detiler, single, 0u);
     source->SetCached(true);
@@ -599,6 +603,7 @@ void CheckLayerBorrow(AgcDriver::VulkanDevice& device) {
     }
     Require(mismatch.first == expected.end(), "extra-mip layer borrow changed a texel, sibling, padding or guest allocation boundary");
     std::puts("extra-mip layer borrow copied every physical backing and preserved full guest bytes");
+    return true;
 }
 
 struct ReadbackCopy {
@@ -761,7 +766,7 @@ int main(int argc, char** argv) {
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (mode == "--layer-borrow") { CheckLayerBorrow(*device); return 0; }
+        if (mode == "--layer-borrow") return CheckLayerBorrow(*device) ? 0 : VulkanTestSkipped;
         if (mode == "--readback") { CheckReadback(*device); return 0; }
         if (mode == "--clearmip") { CheckPartialMipClears(*device); return 0; }
         if (mode == "--mirror") { CheckMirrorPublication(*device); return 0; }

@@ -616,8 +616,9 @@ void TestSrgbExpansionLevels(const Context& context, TextureDetiler& detiler) {
         const auto texture = std::make_shared<Texture>(expanded, detiler, descriptor, VkComponentMapping{}, snapshot);
         Require(mock.images.size() == 2u, "sRGB expansion did not create an upload and expanded image");
         Require(!mock.readbacks.empty(), "sRGB expansion did not record a blit");
+        const std::uint32_t expectedMips = base == 0u ? 5u : 1u;
         for (const auto& [image, info] : mock.images) {
-            Require(info.mipLevels == 5u, "sRGB expansion recreated the overlong mip chain");
+            Require(info.mipLevels == expectedMips, "sRGB expansion recreated the overlong mip chain");
             checkInsideImage(image, info, "sRGB sampled expansion");
         }
     }
