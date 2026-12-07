@@ -13,7 +13,7 @@
 namespace AgcDriver::Graphics {
 
 inline constexpr std::uint32_t ShaderRequestJournalMagic = 0x4a525341u;
-inline constexpr std::uint32_t ShaderRequestJournalFormat = 1u;
+inline constexpr std::uint32_t ShaderRequestJournalFormat = 2u;
 
 struct JournaledGraphicsContext {
     std::uint32_t firstUserSgpr = 0u;
