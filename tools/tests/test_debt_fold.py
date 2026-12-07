@@ -30,6 +30,21 @@ class FoldTests(unittest.TestCase):
         self.root = Path(directory.name)
         self.write(DEBT, BASE)
 
+    def test_unreadable_fragment_is_reported_cleanly_in_check_mode(self):
+        name = "docs/dev/debt/changes/invalid-encoding.md"
+        self.write(name, "")
+        fragment = self.root / name
+        fragment.write_bytes(b"\xff")
+        original = (self.root / DEBT).read_bytes()
+        errors = io.StringIO()
+        with contextlib.redirect_stderr(errors):
+            status = debt_fold.main(["--root", str(self.root), "--check"])
+        self.assertEqual(status, 1)
+        self.assertIn(str(fragment), errors.getvalue())
+        self.assertIn("utf-8", errors.getvalue())
+        self.assertEqual((self.root / DEBT).read_bytes(), original)
+        self.assertTrue(fragment.is_file())
+
     def write(self, name, text):
         path = self.root / name
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -91,6 +106,15 @@ class FoldTests(unittest.TestCase):
         self.fragment("a", f"# libSceExample\n\n## add Pending exports\n\n- [sceExampleF]({LINK}) (libSceExample) - throws\n")
         self.run_fold()
         self.assertTrue(self.debt().endswith(f"### Pending exports\n\n- [sceExampleF]({LINK}) (libSceExample) - throws\n"))
+
+    def test_a_fragment_saved_with_a_byte_order_mark_folds_without_it(self):
+        path = self.root / "docs/dev/debt/changes/a.md"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(f"﻿# libSceExample\r\n\r\n## add Silent stubs\r\n\r\n- [sceExampleD]({LINK}) (libSceExample) - returns 0\r\n".encode("utf-8"))
+        self.assertEqual(self.run_fold("--check")[0], 0)
+        self.assertEqual(self.run_fold()[0], 0)
+        self.assertIn(f"- [sceExampleD]({LINK}) (libSceExample) - returns 0\n", self.debt())
+        self.assertNotIn("﻿", self.debt())
 
     def test_change_and_remove_by_a_unique_piece_of_text(self):
         self.fragment("a", f"# libSceExample\n\n## change [sceExampleA]\n\n- [sceExampleA]({LINK}) (libSceExample) - clears the pool, as the 4.03 module does\n\n"
@@ -361,6 +385,30 @@ class FoldTests(unittest.TestCase):
         self.assertEqual((self.root / "README.md").read_text(encoding="utf-8"), readme)
         self.assertEqual((self.root / "docs/dev/TechnicalDebt.md").read_text(encoding="utf-8"), index)
         self.assertEqual((self.root / "docs/dev/debt/changes/mixed.md").read_text(encoding="utf-8"), mixed_frag)
+
+
+class OutputTests(unittest.TestCase):
+    def test_show_into_a_closed_pipe_exits_cleanly_without_traceback(self):
+        import os
+        import subprocess
+        read_fd, write_fd = os.pipe()
+        os.close(read_fd)
+        try:
+            process = subprocess.Popen(
+                [sys.executable, str(Path(debt_fold.__file__).resolve()), "--show", "libc"],
+                stdout=write_fd,
+                stderr=subprocess.PIPE,
+            )
+        finally:
+            os.close(write_fd)
+        try:
+            _, stderr_bytes = process.communicate(timeout=60)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            _, stderr_bytes = process.communicate()
+            raise
+        self.assertEqual(process.returncode, 0)
+        self.assertEqual(stderr_bytes.decode("utf-8", errors="replace"), "")
 
 
 class SpaceTests(unittest.TestCase):
