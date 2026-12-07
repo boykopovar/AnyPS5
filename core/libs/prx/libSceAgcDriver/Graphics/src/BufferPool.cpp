@@ -100,14 +100,19 @@ VkDeviceMemory BufferPool::allocateMemoryWithReuse(const VkMemoryAllocateInfo& a
     if (exhausted(result)) {
         if (cacheReclaim != nullptr) released = cacheReclaim(ReclaimTarget(allocation.allocationSize), newImage);
         if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
-        const bool held = releaseHeldImageRanges();
-        if (held && reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
-        if (released != 0 || held) {
+        if (released != 0) {
             reclaimed += trim();
             memory = VK_NULL_HANDLE;
             result = allocateMemory(device, &allocation, nullptr, &memory);
             ++attempts;
         }
+    }
+    if (exhausted(result) && releaseHeldImageRanges()) {
+        if (reuse && reuse(allocation.memoryTypeIndex)) return VK_NULL_HANDLE;
+        reclaimed += trim();
+        memory = VK_NULL_HANDLE;
+        result = allocateMemory(device, &allocation, nullptr, &memory);
+        ++attempts;
     }
     if (result == VK_ERROR_OUT_OF_DEVICE_MEMORY && hostType.has_value() && *hostType != allocation.memoryTypeIndex) {
         if (reuse && reuse(*hostType)) return VK_NULL_HANDLE;

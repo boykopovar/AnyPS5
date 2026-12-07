@@ -998,6 +998,48 @@ void QuarantinePressure() {
     Clean();
 }
 
+std::uint64_t ReclaimOneMiB(std::uint64_t, bool) {
+    return MiB;
+}
+
+void QuarantineKeptWhenReclaimSuffices() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        const auto pool = GetBufferPool(context);
+        constexpr std::uint64_t recorder = 13;
+        pool->AttachRecorder(recorder);
+        pool->NoteSubmitted(recorder, 4);
+        std::array<ImageSpec, 4> images{};
+        std::array<ImageAllocation, 4> allocations{};
+        for (std::size_t index = 0; index < images.size(); ++index) {
+            images[index] = NewImage(MiB, MiB);
+            allocations[index] = Take(context, images[index]);
+            Bind(images[index], allocations[index]);
+        }
+        Drop(images[0], allocations[0]);
+        Expect(pool->QuarantinedImageRanges() == 1, "a range released while batch 4 was in flight was not held");
+        reclaimAction = ReclaimOneMiB;
+        VkMemoryAllocateInfo request{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        request.allocationSize = MiB;
+        request.memoryTypeIndex = 0;
+        mock.results[0] = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        mock.resultCount = 1;
+        mock.resultCursor = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        try {
+            memory = context.bufferPool->AllocateMemory(request, "test reclaim before held ranges");
+        } catch (const std::runtime_error&) {
+        }
+        Expect(memory != VK_NULL_HANDLE && reclaimCalls == 1, "the allocation was not retried after the cache reclaimed memory");
+        Expect(pool->QuarantinedImageRanges() == 1, "a held range of an unfinished batch was released although the memory the cache reclaimed was enough");
+        FreeMemory(VK_NULL_HANDLE, memory, nullptr);
+        for (std::size_t index = 1; index < images.size(); ++index) Drop(images[index], allocations[index]);
+        pool->DetachRecorder(recorder);
+    }
+    Clean();
+}
+
 void EmptyBlockReclamation() {
     ResetMock();
     {
@@ -1338,6 +1380,7 @@ int main(int argc, char** argv) {
         QuarantineUntilFinished();
         QuarantineBound();
         QuarantinePressure();
+        QuarantineKeptWhenReclaimSuffices();
         StandaloneHeapPressure();
         std::puts("image allocation: Vulkan failures and reclamation");
         VulkanFailures();
