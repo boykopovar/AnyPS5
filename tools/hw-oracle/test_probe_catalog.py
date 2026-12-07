@@ -110,11 +110,17 @@ class CatalogLoadingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             path = Path(temporary) / "catalog"
             sequence = copy.deepcopy(self.catalog)
-            sequence["probes"][0]["body"] = "v_mov_b32 v9, v4\nv_add_f32 v10, v4, v5\ns_waitcnt vmcnt(0)"
+            sequence["probes"][0]["body"] = (
+                "v_mov_b32 v9, v4\n.Lprobe_loop:\nv_add_f32 v10, v4, v5\n"
+                "s_waitcnt vmcnt(0)\ns_cbranch_scc1 .Lprobe_loop"
+            )
             path.write_text(json.dumps(sequence), encoding="utf-8")
             loaded, _ = probe_catalog.read_catalog(path)
             self.assertEqual(loaded["probes"][0]["body"], sequence["probes"][0]["body"])
-            for suffix in ("\ns_endpgm", "\nv_add_f32 v11, v4, v5", "\n# comment"):
+            for suffix in (
+                "\ns_endpgm", "\n.Lsecond:\nv_add_f32 v11, v4, v5", "\n# comment",
+                "\n.Lbad: v_add_f32 v11, v4, v5", "\nprobe:", "\n.long 0",
+            ):
                 with self.subTest(suffix=suffix):
                     malformed = copy.deepcopy(self.catalog)
                     malformed["probes"][0]["body"] += suffix
