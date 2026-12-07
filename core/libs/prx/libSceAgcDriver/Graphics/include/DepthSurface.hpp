@@ -45,6 +45,7 @@ std::uint64_t DepthSurfacesSerial();
 std::uint64_t DepthSurfaceStorageScans();
 std::uint64_t DepthSurfacesReleased();
 std::uint64_t DepthSliceBytes(VkExtent2D extent, std::uint32_t bytesPerTexel);
+std::uint64_t DepthPlaneBytes(const DepthTarget& target, std::uint32_t bytesPerTexel);
 bool DirectDepthCopy(const Context& context, VkFormat depthFormat, VkImageAspectFlagBits aspect, VkFormat colorFormat);
 void SetDirectDepthCopy(bool enabled);
 bool DepthUploadImage(const Context& context);
@@ -138,7 +139,7 @@ VkDeviceSize DepthPlaneCopyBytes();
 VkFormat HostDepthFormat(const Context& context, VkFormat format);
 float HostDepthBiasConstant(const Context& context, VkFormat format, float constant);
 std::shared_ptr<StorageTexture> DepthSurfaceStorage(const Context& context, std::span<const std::uint32_t> words, const GuestTextureResource& resource, std::uint32_t mip);
-bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage);
+bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage, bool wholePlaneWritten = false);
 void RunDepthExpandPass(const Context& context, const DepthExpandPass& pass);
 void StoreDepthExpandWrites(const Context& context);
 struct DepthExpandStatistics {
