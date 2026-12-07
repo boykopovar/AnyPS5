@@ -252,6 +252,34 @@ void UnreadableStrings(Mapping& mapping) {
     Require(sceKernelMprotect(mapping.At(Page), Page, 3) == 0);
 }
 
+// ICU reads a unit and stores it before reading the next, so when the destination turns read-only before the source
+// turns unreadable, the store faults first and the units before it are already written.
+void FaultOrder(Mapping& mapping) {
+    constexpr std::size_t Writable = 4;
+    constexpr std::size_t Readable = 8;
+    for (int mode = 0; mode < 4; ++mode) {
+        mapping.Fill();
+        const bool append = mode >= 2;
+        char16_t* destination = mapping.At(Page - (Writable + (append ? 1 : 0)) * sizeof(char16_t));
+        if (append) { destination[0] = u'P'; destination[1] = 0; }
+        char16_t* source = mapping.At(Page * 2 - Readable * sizeof(char16_t));
+        for (std::size_t index = 0; index < Readable; ++index) source[index] = static_cast<char16_t>(u'a' + index);
+        Require(sceKernelMprotect(mapping.At(Page), Page, 1) == 0);
+        Require(sceKernelMprotect(mapping.At(Page * 2), Page, 0) == 0);
+        switch (mode) {
+        case 0: Require(Faults([&] { u_strcpy_nid_postfix(destination, source); })); break;
+        case 1: Require(Faults([&] { u_strncpy_nid_postfix(destination, source, 100); })); break;
+        case 2: Require(Faults([&] { u_strcat_nid_postfix(destination, source); })); break;
+        case 3: Require(Faults([&] { u_strncat_nid_postfix(destination, source, 100); })); break;
+        }
+        Require(sceKernelMprotect(mapping.At(Page), Page * 2, 3) == 0);
+        char16_t* output = destination + (append ? 1 : 0);
+        if (append) Require(destination[0] == u'P');
+        for (std::size_t index = 0; index < Writable; ++index) Require(output[index] == source[index]);
+        Require(output[Writable] == 0xa55a);
+    }
+}
+
 } // namespace
 
 void LongStrings(Mapping& mapping) {
@@ -294,5 +322,6 @@ int main() {
     InaccessibleRanges(mapping);
     UnreadableStrings(mapping);
     LongStrings(mapping);
+    FaultOrder(mapping);
     std::printf("guest-mapped copy and readonly no-op checks passed; write-watch %s\n", watch.enabled ? "verified" : "unavailable on this host");
 }
