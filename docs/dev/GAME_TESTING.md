@@ -13,6 +13,10 @@ onto a different target. Exit status 1 lists differences to review. Status 2 mea
 
 - Build `main` or the PR head in a clean worktree. With `BUILD_TESTING=OFF`, build the `libs` target explicitly. With `BUILD_TESTING=ON`, the default build includes it. If a new test breaks the build, `cmake --build build --target libs relinker` is enough to convert and run a title.
 - In the worktree, run `python3 tools/check_main_sync.py --fetch` on Linux or `py -3 tools/check_main_sync.py --fetch` on Windows. The command reports whether the branch is in step with upstream `main`.
+  With `--fetch`, the tool fetches from `upstream` if it exists, then falls back to `origin` if there is no
+  `upstream` remote. With neither remote configured, it fetches nothing and can use a stale local `main`.
+  If `origin` is your fork or the project remote has another name, pass `--base <project-remote>/main`
+  with `--fetch` to update and check that remote's main branch.
   Add `--strict` to reject a branch that is behind the base even when the test merge is clean.
   A conflict or a strict-mode rejection exits with status 1. Use `--json` to inspect the counts in scripts.
 - Convert the title from plain ELF files (`tools/unwrap_self.py` unwraps a dump's `eboot.bin` and `.prx`):
@@ -100,9 +104,11 @@ Keep screenshot requests outside a timed comparison window: readback and PNG enc
 - **Slowdown:** presents per 10 s far below earlier runs of the same scene. Record the scene (save file or level), since it changes the numbers, and check power and caches first.
 - **Crash on Linux:** take the `ip` from `dmesg` and its offset in the image. Repeat the run under `gdb` (launched by gdb, not attached) for registers, the faulting instructions and all thread stacks.
 - **Crash on Windows:** the `FATAL: unhandled exception ...` report in the log lists the faulting `rip` (for example `app.exe+0x...`), the registers and a stack scan. `APS5_CRASH_INDIRECT_MEMORY=1` adds up to 64 bytes from each pointer in the register dump. `APS5_HANG_DUMP_SECS=<n>` (Windows and Linux) prints the crash report with every thread n seconds after start-up and then aborts the title, so set it to a time after the title has stopped. On Linux a thread that blocks the dump signal is listed with its kernel state and wait channel instead of a stack. `APS5_TRACE_EXIT=1` reports the process exit point.
-- **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with nested slice bars on each thread's track and a track for presents. Use `--from-ms` and `--to-ms` to narrow the time window, `--thread` to select threads and `--max-slices` to cap slice bars. Present markers remain visible when filtering threads. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
+- **Traces (heavy):** `APS5_TRACE_FRAMES=<n>:<m>` or `APS5_TRACE_SECONDS=<s>:<len>` writes a capture for `tools/trace_digest.py`. `python tools/trace_timeline.py capture.json.gz -o timeline.html` writes one HTML page with nested slice bars on each thread's track and a track for presents. Without `-o`, `capture.json.gz` writes `capture.json.html` beside the input. Choose separate output paths to retain both timelines. An existing output at the chosen path is replaced. Use `--from-ms` and `--to-ms` to narrow the time window, `--thread` to select threads and `--max-slices` to cap slice bars. The cap keeps the longest visible slices, measured after clipping to the window. Present markers remain visible when filtering threads. Event-loss warnings cover the selected threads over the whole capture, including losses outside the window. `python tools/trace_diff.py A.json.gz B.json.gz` compares two captures per frame: the busy and wait time of each thread, and the largest slices, with B minus A as the delta. Traces slow the title and can move the crash, so mention the trace when reporting.
   Use `--a-frames START:COUNT` and `--b-frames START:COUNT` to select the same scene in each capture.
   The zero-based start indexes complete frames in that capture, so `0:1` needs at least two present markers.
+  A comparison without frame selectors also needs at least one complete frame in each capture. If it reports that
+  none were recorded, collect a longer window with at least two presents before retrying.
   `python tools/trace_digest.py capture.json.gz --stacks worker.collapsed.txt` adds the hottest functions of the `APS5_SAMPLE_WORKER` collapsed-stack file of the same run. `--thread NAME` keeps the tracks with that exact thread name (repeat for several); a name no track has is an error. `--frames` and `--top` set how many slowest frames and list entries are printed (5 and 10 by default). `--stacks` and `--thread` are rejected when the input is a `.jsonl` summary file.
 
 ## Measuring performance
@@ -147,7 +153,8 @@ Keep AI-generated analysis separate from measured data, and say which is which.
 
 ## Comparing saved smoke runs
 
-Compare two smoke-run summaries without a build or extracted titles:
+Compare two saved smoke-run summaries without a build or extracted titles. For a performance-profile run, compare the
+original native artifacts described under [Clean window captures](#clean-window-captures).
 
 ```sh
 python tools/title_run.py compare baseline/summary.json candidate/summary.json
