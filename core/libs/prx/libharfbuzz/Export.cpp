@@ -1,15 +1,103 @@
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
+#include "prx/libSceFreeType/include/GuestObjects.hpp"
 #include "prx/libharfbuzz/include/InventoryExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "IcuScriptNames.hpp"
+
+#include <hb-ft.h>
+
+namespace {
+
+template <typename T>
+bool GuestCopyInPreservingErrno(T& out, const void* source) {
+    const int savedErrno = errno;
+    GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, sizeof(T));
+    const bool ok = GuestReadable_nid_no_patch(source, sizeof(T)) && GuestCopyIn_nid_no_patch(&out, source, sizeof(T));
+    errno = savedErrno;
+    return ok;
+}
+
+template <typename T>
+bool GuestCopyOutPreservingErrno(void* destination, const T& value) {
+    const int savedErrno = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+    errno = savedErrno;
+    return ok;
+}
+
+struct HostWriteGuard {
+    void* pointer{nullptr};
+    std::size_t bytes{0};
+    bool open{false};
+    bool writable{false};
+
+    HostWriteGuard(void* destination, std::size_t size) : pointer(destination), bytes(size) {
+        const int savedErrno = errno;
+        open = GuestArena::GuestArenaBeginHostWrite_nid_postfix(pointer, bytes);
+        writable = open && GuestWritable_nid_no_patch(pointer, bytes);
+        errno = savedErrno;
+    }
+
+    ~HostWriteGuard() {
+        if (!open) return;
+        const int savedErrno = errno;
+        GuestArena::GuestArenaEndHostWrite_nid_postfix(pointer, bytes);
+        errno = savedErrno;
+    }
+
+    HostWriteGuard(const HostWriteGuard&) = delete;
+    HostWriteGuard& operator=(const HostWriteGuard&) = delete;
+};
+
+void APS5_VABI FinalizeCachedFace(void* object) {
+    if (!object) return;
+    std::remove_reference_t<decltype(FreeType::GuestFaceRec::generic)> generic{};
+    const auto* genericAddress = reinterpret_cast<const unsigned char*>(object) + offsetof(FreeType::GuestFaceRec, generic);
+    if (!GuestCopyInPreservingErrno(generic, genericAddress)) return;
+    hb_face_destroy(static_cast<hb_face_t*>(generic.data));
+}
+
+}
 
 extern "C" {
 
-int APS5_VABI hb_ft_face_create_cached_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+hb_face_t* APS5_VABI hb_ft_face_create_cached_nid_postfix(FreeType::GuestFaceRec* face) {
+    if (!face) GuestFault_nid_no_patch(__func__);
+    FreeType::GuestFaceRec guestFace{};
+    if (!GuestCopyInPreservingErrno(guestFace, face)) GuestFault_nid_no_patch(__func__);
+    const auto* owner = static_cast<const FreeType::GuestFace*>(guestFace.internal);
+    if (!owner || &owner->rec != face) GuestFault_nid_no_patch(__func__);
+    FT_Face host = nullptr;
+    bool finalized = true;
+    if (!GuestCopyInPreservingErrno(host, &owner->host) ||
+        !GuestCopyInPreservingErrno(finalized, &owner->finalized) ||
+        !host || finalized) {
+        GuestFault_nid_no_patch(__func__);
+    }
+
+    auto generic = guestFace.generic;
+    if (!generic.data || generic.finalizer != FinalizeCachedFace) {
+        auto* const genericAddress = reinterpret_cast<unsigned char*>(face) + offsetof(FreeType::GuestFaceRec, generic);
+        const HostWriteGuard writeGuard(genericAddress, sizeof(generic));
+        if (!writeGuard.writable) GuestFault_nid_no_patch(__func__);
+        if (generic.finalizer) generic.finalizer(face);
+        generic = {hb_ft_face_create(host, nullptr), FinalizeCachedFace};
+        if (!GuestCopyOutPreservingErrno(genericAddress, generic)) {
+            hb_face_destroy(static_cast<hb_face_t*>(generic.data));
+            GuestFault_nid_no_patch(__func__);
+        }
+    }
+    return hb_face_reference(static_cast<hb_face_t*>(generic.data));
 }
 
-int APS5_VABI hb_icu_script_to_script_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
+std::uint32_t APS5_VABI hb_icu_script_to_script_nid_postfix(std::int32_t scriptCode) {
+    if (scriptCode < 0 || static_cast<std::size_t>(scriptCode) >= HarfBuzz::IcuScriptNames.size()) return HB_SCRIPT_INVALID;
+    const auto name = HarfBuzz::IcuScriptNames[static_cast<std::size_t>(scriptCode)];
+    return hb_script_from_string(name.data(), static_cast<int>(name.size()));
 }
 
 std::uint32_t APS5_VABI hb_ot_tag_to_script_nid_postfix(std::uint32_t tag) {
@@ -56,10 +144,6 @@ std::uint32_t APS5_VABI hb_ot_tag_to_script_nid_postfix(std::uint32_t tag) {
     }
 
     return tag & ~0x20000000u;
-}
-
-int APS5_VABI hb_shape_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
 }
 
 }

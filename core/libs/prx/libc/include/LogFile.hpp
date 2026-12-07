@@ -4,6 +4,7 @@
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <memory>
 #include <string>
 #include <thread>
@@ -29,6 +30,7 @@ void RestoreStandard(int standard, Handle original);
 bool IsInteractive(Handle handle);
 void PauseMicroseconds(long microseconds);
 void WriteStandardDirect(int standard, const char* text, std::size_t length);
+extern "C" bool LogFileWriteStreamWhole_nid_no_patch(std::FILE* stream, const char* text, std::size_t length);
 bool ReadVariable(std::string& value);
 [[noreturn]] void FailStartup(const std::string& message);
 bool WaitReadable(Handle read, int milliseconds);
@@ -51,6 +53,7 @@ public:
     void Stop();
     bool Flush(bool ending);
     void CrashWrite(int standard, const char* text, std::size_t length);
+    void SignalWrite(int standard, const char* text, std::size_t length);
     void Note(const char* text, std::size_t length);
     bool FileFailed() const;
 
@@ -102,6 +105,7 @@ bool Active();
 void Flush();
 void Release();
 void CrashWrite(int standard, const char* text, std::size_t length);
+void SignalWrite_nid_no_patch(int standard, const char* text, std::size_t length);
 
 }
 

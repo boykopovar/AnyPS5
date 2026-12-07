@@ -1,5 +1,7 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 
+#include <libxml/parser.h>
+
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -123,6 +125,7 @@ void TestPushParserChunks() {
 
     ParserEvents events;
     NKWebKit::GuestSAXHandler sax{};
+    sax.initialized = XML_SAX2_MAGIC;
     sax.startDocument = SaxStartDoc;
     sax.endDocument = SaxEndDoc;
     sax.startElementNs = SaxStartElementNs;
@@ -169,11 +172,81 @@ void TestPushParserChunks() {
     xmlFreeParserCtxt_nid_postfix(ctxt);
 }
 
+using DeclarationLog = std::vector<std::string>;
+
+void APS5_VABI RecordStartDocument(void* ctx) {
+    static_cast<DeclarationLog*>(ctx)->emplace_back("startDocument");
+}
+
+void APS5_VABI RecordElement(void* ctx, const uint8_t* name, int32_t type, void* content) {
+    auto& log = *static_cast<DeclarationLog*>(ctx);
+    log.emplace_back(reinterpret_cast<const char*>(name));
+    if (type == XML_ELEMENT_TYPE_ELEMENT) {
+        const auto* node = static_cast<const xmlElementContent*>(content);
+        AssertTrue(node && node->type == XML_ELEMENT_CONTENT_ELEMENT, "expected a child element");
+        log.emplace_back(reinterpret_cast<const char*>(node->name));
+    } else {
+        AssertTrue(type == XML_ELEMENT_TYPE_EMPTY && !content, "expected an empty element");
+    }
+}
+
+void APS5_VABI RecordAttribute(void* ctx, const uint8_t* element, const uint8_t* name, int32_t type,
+                               int32_t def, const uint8_t* value, void* tree) {
+    AssertTrue(type == XML_ATTRIBUTE_ENUMERATION && def == XML_ATTRIBUTE_NONE, "wrong attribute type or default");
+    auto& log = *static_cast<DeclarationLog*>(ctx);
+    for (const auto* text : {element, name, value}) log.emplace_back(reinterpret_cast<const char*>(text));
+    auto* choices = static_cast<xmlEnumerationPtr>(tree);
+    for (auto* option = choices; option; option = option->next) log.emplace_back(reinterpret_cast<const char*>(option->name));
+    xmlFreeEnumeration(choices);
+}
+
+void APS5_VABI RecordNotation(void* ctx, const uint8_t* name, const uint8_t* publicId, const uint8_t* systemId) {
+    AssertTrue(publicId && !systemId, "wrong notation identifiers");
+    auto& log = *static_cast<DeclarationLog*>(ctx);
+    log.emplace_back(reinterpret_cast<const char*>(name));
+    log.emplace_back(reinterpret_cast<const char*>(publicId));
+}
+
+void APS5_VABI RecordUnparsedEntity(void* ctx, const uint8_t* name, const uint8_t* publicId,
+                                    const uint8_t* systemId, const uint8_t* notation) {
+    AssertTrue(!publicId && systemId, "wrong entity identifiers");
+    auto& log = *static_cast<DeclarationLog*>(ctx);
+    for (const auto* text : {name, systemId, notation}) log.emplace_back(reinterpret_cast<const char*>(text));
+}
+
+void TestSaxDeclarations() {
+    constexpr char doc[] = "<!DOCTYPE root [<!ELEMENT root (child)><!ELEMENT child EMPTY>"
+                           "<!ATTLIST child color (blue|red) 'red'><!NOTATION img PUBLIC 'picture'>"
+                           "<!ENTITY logo SYSTEM 'logo.bmp' NDATA img>]><root><child/></root>";
+    const DeclarationLog expected{"startDocument", "root", "child", "child", "child", "color", "red", "blue", "red",
+                                  "img", "picture", "logo", "logo.bmp", "img"};
+    for (const auto version : {0u, static_cast<unsigned>(XML_SAX2_MAGIC)}) {
+        DeclarationLog events;
+        NKWebKit::GuestSAXHandler sax{};
+        sax.initialized = version;
+        sax.startDocument = RecordStartDocument;
+        sax.elementDecl = RecordElement;
+        sax.attributeDecl = RecordAttribute;
+        sax.notationDecl = RecordNotation;
+        sax.unparsedEntityDecl = RecordUnparsedEntity;
+        auto* ctxt = xmlCreatePushParserCtxt_nid_postfix(&sax, &events, nullptr, 0, nullptr);
+        AssertTrue(ctxt != nullptr, "could not create DTD parser");
+        sax = {};
+        for (size_t pos = 0; pos < sizeof(doc) - 1; ++pos) {
+            const int result = xmlParseChunk_nid_postfix(ctxt, doc + pos, 1, pos == sizeof(doc) - 2);
+            AssertTrue(result == 0, "could not parse DTD");
+        }
+        AssertTrue(events == expected, "declaration callbacks must retain the supplied handler and deliver DTD fields in order");
+        xmlFreeParserCtxt_nid_postfix(ctxt);
+    }
+}
+
 void TestErrorHandling() {
     const char badXml[] = "<root><unclosed></root>";
 
     ParserEvents events;
     NKWebKit::GuestSAXHandler sax{};
+    sax.initialized = XML_SAX2_MAGIC;
     sax.serror = SaxSerror;
     sax.error = SaxError;
 
@@ -518,11 +591,162 @@ void TestUnknownContexts() {
     rejects([&] { xmlSAX2EntityDecl_nid_postfix(&stray, reinterpret_cast<const uint8_t*>("e"), 1, nullptr, nullptr, reinterpret_cast<const uint8_t*>("v")); }, "xmlSAX2EntityDecl should reject a context it did not create");
 }
 
+enum class RouteChoice { Keep, Clear, Second };
+
+struct RouteCase {
+    const char* name;
+    bool initialNull = false;
+    RouteChoice before = RouteChoice::Keep;
+    RouteChoice during = RouteChoice::Keep;
+    bool split = false;
+    bool callbacks = true;
+};
+
+struct RouteResult {
+    std::vector<int> events;
+    int created = -1;
+    int final = -1;
+    int status = -1;
+    bool valid = true;
+    bool operator==(const RouteResult&) const = default;
+};
+
+struct RouteRun {
+    int first = 1;
+    int second = 2;
+    void* parser = nullptr;
+    void** slot = nullptr;
+    RouteChoice during = RouteChoice::Keep;
+    RouteResult result;
+
+    int Label(void* value) const {
+        if (!value) return 0;
+        if (value == &first) return 1;
+        if (value == &second) return 2;
+        if (value == parser) return 3;
+        return -1;
+    }
+
+    void Select(RouteChoice choice) {
+        if (choice == RouteChoice::Clear) *slot = nullptr;
+        else if (choice == RouteChoice::Second) *slot = &second;
+    }
+};
+
+RouteRun* activeRoute = nullptr;
+
+void RouteEvent(void* context, int event) {
+    const int label = activeRoute->Label(context);
+    if (label < 0) activeRoute->result.valid = false;
+    activeRoute->result.events.push_back(event * 10 + label);
+    if (event == 2) activeRoute->Select(activeRoute->during);
+}
+
+void NativeRouteStartDoc(void* context) { RouteEvent(context, 1); }
+void NativeRouteEndDoc(void* context) { RouteEvent(context, 5); }
+void NativeRouteCharacters(void* context, const xmlChar*, int) { RouteEvent(context, 3); }
+void NativeRouteStart(void* context, const xmlChar*, const xmlChar*, const xmlChar*, int, const xmlChar**, int, int, const xmlChar**) { RouteEvent(context, 2); }
+void NativeRouteEnd(void* context, const xmlChar*, const xmlChar*, const xmlChar*) { RouteEvent(context, 4); }
+void APS5_VABI GuestRouteStartDoc(void* context) { RouteEvent(context, 1); }
+void APS5_VABI GuestRouteEndDoc(void* context) { RouteEvent(context, 5); }
+void APS5_VABI GuestRouteCharacters(void* context, const uint8_t*, int32_t) { RouteEvent(context, 3); }
+void APS5_VABI GuestRouteStart(void* context, const uint8_t*, const uint8_t*, const uint8_t*, int32_t, const uint8_t**, int32_t, int32_t, const uint8_t**) { RouteEvent(context, 2); }
+void APS5_VABI GuestRouteEnd(void* context, const uint8_t*, const uint8_t*, const uint8_t*) { RouteEvent(context, 4); }
+
+RouteResult ParseRoutes(const RouteCase& scenario, bool guest) {
+    RouteRun run;
+    run.during = scenario.during;
+    activeRoute = &run;
+    xmlSAXHandler nativeSax{};
+    nativeSax.initialized = XML_SAX2_MAGIC;
+    nativeSax.startDocument = NativeRouteStartDoc;
+    nativeSax.endDocument = NativeRouteEndDoc;
+    nativeSax.characters = NativeRouteCharacters;
+    nativeSax.startElementNs = NativeRouteStart;
+    nativeSax.endElementNs = NativeRouteEnd;
+    NKWebKit::GuestSAXHandler guestSax{};
+    guestSax.initialized = XML_SAX2_MAGIC;
+    guestSax.startDocument = GuestRouteStartDoc;
+    guestSax.endDocument = GuestRouteEndDoc;
+    guestSax.characters = GuestRouteCharacters;
+    guestSax.startElementNs = GuestRouteStart;
+    guestSax.endElementNs = GuestRouteEnd;
+    void* initial = scenario.initialNull ? nullptr : &run.first;
+    xmlParserCtxtPtr native = nullptr;
+    NKWebKit::GuestParserCtxt* adapted = nullptr;
+    if (guest) {
+        adapted = xmlCreatePushParserCtxt_nid_postfix(scenario.callbacks ? &guestSax : nullptr, initial, nullptr, 0, "context.xml");
+        if (adapted) {
+            run.parser = adapted;
+            run.slot = &adapted->userData;
+        }
+    } else {
+        native = xmlCreatePushParserCtxt(scenario.callbacks ? &nativeSax : nullptr, initial, nullptr, 0, "context.xml");
+        if (native) {
+            run.parser = native;
+            run.slot = &native->userData;
+        }
+    }
+    if (!run.slot) {
+        run.result.valid = false;
+        activeRoute = nullptr;
+        return run.result;
+    }
+    run.result.created = run.Label(*run.slot);
+    run.Select(scenario.before);
+    const auto parse = [&](const char* text, int terminate) {
+        const int size = static_cast<int>(std::strlen(text));
+        return guest ? xmlParseChunk_nid_postfix(adapted, text, size, terminate) : xmlParseChunk(native, text, size, terminate);
+    };
+    run.result.status = 0;
+    if (scenario.callbacks) {
+        if (scenario.split) {
+            run.result.status = parse("<root>", 0);
+            run.Select(RouteChoice::Second);
+            if (run.result.status == 0) run.result.status = parse("text</root>", 1);
+        } else run.result.status = parse("<root>text</root>", 1);
+    }
+    run.result.final = run.Label(*run.slot);
+    if (guest) xmlFreeParserCtxt_nid_postfix(adapted);
+    else xmlFreeParserCtxt(native);
+    activeRoute = nullptr;
+    return run.result;
+}
+
+bool TestCallbackContext() {
+    const RouteCase scenarios[]{
+        {"default context", true},
+        {"provided context"},
+        {"replace before parse", false, RouteChoice::Second},
+        {"clear before parse", false, RouteChoice::Clear},
+        {"replace default", true, RouteChoice::Second},
+        {"replace during callback", false, RouteChoice::Keep, RouteChoice::Second},
+        {"clear during callback", false, RouteChoice::Keep, RouteChoice::Clear},
+        {"replace between chunks", false, RouteChoice::Keep, RouteChoice::Keep, true},
+        {"default SAX ignores data", false, RouteChoice::Keep, RouteChoice::Keep, false, false},
+        {"default SAX context", true, RouteChoice::Keep, RouteChoice::Keep, false, false},
+    };
+    int matched = 0;
+    for (const auto& scenario : scenarios) {
+        const auto expected = ParseRoutes(scenario, false);
+        const auto observed = ParseRoutes(scenario, true);
+        const bool passed = expected.valid && observed.valid && expected.status == 0
+            && (!scenario.callbacks || !expected.events.empty()) && expected == observed;
+        if (passed) ++matched;
+        else std::fprintf(stderr, "XML context %s: expected created=%d final=%d, observed created=%d final=%d; callback routes equal=%d\n",
+            scenario.name, expected.created, expected.final, observed.created, observed.final, expected.events == observed.events);
+    }
+    std::printf("XML callback context: %d/10 cases match bundled libxml2\n", matched);
+    return matched == 10;
+}
+
 } // namespace
 
 int main() {
+    if (!TestCallbackContext()) return 1;
     TestBasicStringsAndDict();
     TestPushParserChunks();
+    TestSaxDeclarations();
     TestErrorHandling();
     TestMemoryParserAndEntities();
     TestDocumentOutlivesContext();

@@ -1,8 +1,15 @@
 #include "prx/libSceAgcDriver/Execution/include/HostReport.hpp"
 #include <algorithm>
+#include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <stdexcept>
 #include <string>
+#include <system_error>
+#ifdef _WIN32
+#include <windows.h>
+#endif
 
 namespace {
 
@@ -69,6 +76,7 @@ constexpr const char* Golden =
     "vulkan_api: 1.3.280\n"
     "driver: test-driver\n"
     "driver_info: Test 1.2.3\n"
+    "driver_version: unknown\n"
     "driver_version_raw: 0x12345678\n"
     "subgroup_size: 32\n"
     "device_local_mib: 12288\n"
@@ -115,6 +123,30 @@ void MissingFactsAreNamed() {
     Check(failed.find("state: disabled\n") != std::string::npos, "a disabled shader cache is not reported");
     facts.shaderCache = AgcDriver::HostShaderCacheFacts{true, false, 0};
     Check(AgcDriver::FormatHostReport(facts).find("state: absent\n") != std::string::npos, "an absent shader cache directory is not reported");
+}
+
+std::string DecodedDriverVersion(AgcDriver::HostDriverVersionScheme scheme, std::uint32_t version) {
+    auto facts = SampleFacts();
+    facts.gpu->driverVersionScheme = scheme;
+    facts.gpu->driverVersion = version;
+    const auto text = AgcDriver::FormatHostReport(facts);
+    const auto start = text.find("driver_version: ");
+    if (start == std::string::npos) return {};
+    const auto value = start + std::char_traits<char>::length("driver_version: ");
+    return text.substr(value, text.find('\n', value) - value);
+}
+
+void DriverVersionsAreDecoded() {
+    using Scheme = AgcDriver::HostDriverVersionScheme;
+    Check(DecodedDriverVersion(Scheme::Nvidia, 0x9b438000u) == "621.14.0.0", "NVIDIA 621.14 was not decoded");
+    Check(DecodedDriverVersion(Scheme::Nvidia, (580u << 22) | (95u << 14) | (5u << 6) | 1u) == "580.95.5.1", "the lower NVIDIA fields were not decoded");
+    Check(DecodedDriverVersion(Scheme::IntelWindows, 0x0019485cu) == "101.2140", "Intel 101.2140 on Windows was not decoded");
+    Check(DecodedDriverVersion(Scheme::Vulkan, (25u << 22) | (2u << 12) | 8u) == "25.2.8", "a Vulkan-encoded version was not decoded");
+    Check(DecodedDriverVersion(Scheme::MoltenVk, 10402u) == "1.4.2", "MoltenVK 1.4.2 was not decoded");
+    Check(DecodedDriverVersion(Scheme::MoltenVk, 11210u) == "1.12.10", "a MoltenVK version with two-digit fields was not decoded");
+    Check(DecodedDriverVersion(Scheme::Unknown, 0x9b438000u) == "unknown", "a version without a known encoding was decoded");
+    const auto text = AgcDriver::FormatHostReport(SampleFacts());
+    Check(text.find("driver_version: ") < text.find("driver_version_raw: "), "the decoded version does not precede the raw value");
 }
 
 void PathsAndAddressesAreRedacted() {
@@ -263,6 +295,22 @@ void NamedValuesAreRedacted() {
     Check(AgcDriver::RedactHostText("alicia palice", names) == "alicia palice", "a name inside another word was replaced");
     Check(AgcDriver::RedactHostText("alice-pc", names) == "<redacted>-pc", "a name before a dash was kept");
     Check(AgcDriver::RedactHostText("no names here", {}) == "no names here", "text without names changed");
+#ifdef _WIN32
+    Check(AgcDriver::RedactHostText("user AlIcE on WORKSTATION-7", names) == "user <redacted> on <redacted>", "a Windows name in another case was kept");
+    Check(AgcDriver::RedactHostText("Users/ALICE/cache", names) == "Users/<redacted>/cache", "a Windows name in a forward-slash path was kept");
+    Check(AgcDriver::RedactHostText("ALICIA PALICE", names) == "ALICIA PALICE", "a name inside another word was replaced in another case");
+    Check(AgcDriver::RedactHostText("user \xc3\xa9lise", {"\xc3\x89LISE"}) == "user <redacted>", "a UTF-8 name in another case was kept");
+    Check(AgcDriver::RedactHostText("user \xd0\xb8\xd1\x80\xd0\xb8\xd0\xbd\xd0\xb0", {"\xd0\x98\xd0\xa0\xd0\x98\xd0\x9d\xd0\x90"}) == "user <redacted>", "a UTF-8 Cyrillic name in another case was kept");
+    Check(AgcDriver::RedactHostText("user \xd0\xb8\xd1\x80\xd0\xb8\xd0\xbd\xd0\xb0\xd0\xb1", {"\xd0\x98\xd0\xa0\xd0\x98\xd0\x9d\xd0\x90"}) == "user \xd0\xb8\xd1\x80\xd0\xb8\xd0\xbd\xd0\xb0\xd0\xb1", "a name inside a longer word in another script was replaced");
+    Check(AgcDriver::RedactHostText("path Users/\xc3\x89lise/cache", {"\xc3\x89LISE"}) == "path Users/<redacted>/cache", "a UTF-8 name in another case in a path was kept");
+    Check(AgcDriver::RedactHostText("user \xd0\xb8 \x80", {"\xd0\xb8"}).find("\xd0\xb8") == std::string::npos, "a case-exact name in native ANSI text was kept");
+    Check(AgcDriver::RedactHostText("user \xd0\xb8 \x80 \xd0\xb8", {"\xd0\xb8"}).find("\xd0\xb8") == std::string::npos, "a case-exact name in native ANSI contextual text was kept");
+    Check(AgcDriver::RedactHostText("a\x80\x84" "b", {}).find("\x80\x84") != std::string::npos, "a byte the code page cannot represent was changed");
+    Check(AgcDriver::RedactHostText("user \x80 alice", {"alice"}).find("alice") == std::string::npos, "a name in a text the code page cannot represent was kept");
+    Check(AgcDriver::RedactHostText("user \x80 ALICE", {"alice"}).find("ALICE") == std::string::npos, "a name in another case in a text the code page cannot represent was kept");
+#else
+    Check(AgcDriver::RedactHostText("user AlIcE on WORKSTATION-7", names) == "user AlIcE on WORKSTATION-7", "a POSIX name in another case was replaced");
+#endif
     auto facts = SampleFacts();
     facts.redactions = {"alice", "workstation-7"};
     facts.os = "Linux workstation-7 6.1";
@@ -272,6 +320,25 @@ void NamedValuesAreRedacted() {
     Check(text.find("alice") == std::string::npos && text.find("workstation-7") == std::string::npos, "a listed name reached the report");
     Check(text.find("os: Linux <redacted> 6.1\n") != std::string::npos, "the host name was not replaced in the OS line");
     Check(text.find("device: GPU of <redacted>\n") != std::string::npos, "the user name was not replaced in the GPU name");
+#ifdef _WIN32
+    auto mixed = SampleFacts();
+    mixed.redactions = {"alice", "workstation-7"};
+    mixed.environment.push_back({"APS5_NOTE", "user ALICE on Workstation-7 at Users/ALICE/cache"});
+    const auto mixedText = AgcDriver::FormatHostReport(mixed);
+    Check(mixedText.find("ALICE") == std::string::npos && mixedText.find("Workstation-7") == std::string::npos, "a mixed-case name reached the Windows report");
+    Check(mixedText.find("APS5_NOTE: user <redacted> on <redacted> at Users/<redacted>/cache\n") != std::string::npos, "a mixed-case name was not replaced in the Windows report");
+    auto unicode = SampleFacts();
+    unicode.redactions = {"\xc3\x89LISE"};
+    unicode.environment.push_back({"APS5_NOTE", "user \xc3\xa9lise"});
+    const auto unicodeText = AgcDriver::FormatHostReport(unicode);
+    Check(unicodeText.find("\xc3\xa9lise") == std::string::npos, "a UTF-8 name reached the Windows report");
+    Check(unicodeText.find("APS5_NOTE: user <redacted>\n") != std::string::npos, "a UTF-8 name was not replaced in the Windows report");
+    auto ansi = SampleFacts();
+    ansi.redactions = {"\xd0\xb8"};
+    ansi.environment.push_back({"APS5_NOTE", "user \xd0\xb8 \x80 \xd0\xb8"});
+    const auto ansiText = AgcDriver::FormatHostReport(ansi);
+    Check(ansiText.find("\xd0\xb8") == std::string::npos, "a case-exact name reached the Windows report in native ANSI text");
+#endif
 }
 
 void FormattedReportHasNoSensitiveText() {
@@ -291,12 +358,51 @@ void FormattedReportHasNoSensitiveText() {
     Check(text.find("APS5_NOTE: line INJECTED: yes\n") != std::string::npos, "a newline in a value was not flattened");
 }
 
+void WriteBytes(const std::filesystem::path& path, std::size_t bytes) {
+    std::ofstream file(path, std::ios::binary);
+    const std::string block(bytes, 'x');
+    file.write(block.data(), static_cast<std::streamsize>(block.size()));
+    Check(file.good(), "a shader cache fixture file was not written");
+}
+
+void ShaderCacheIsMeasured() {
+    Check(!AgcDriver::MeasureShaderCache({}).enabled, "an unset shader cache directory was reported as enabled");
+    const auto root = std::filesystem::temp_directory_path() / ("aps5-host-report-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+    const auto missing = AgcDriver::MeasureShaderCache(root);
+    Check(missing.enabled && !missing.present, "a missing shader cache directory was reported as present");
+    std::filesystem::create_directories(root / "version");
+    WriteBytes(root / "first.bin", 1u << 20u);
+    WriteBytes(root / "version" / "second.bin", 2u << 20u);
+    const auto measured = AgcDriver::MeasureShaderCache(root);
+    Check(measured.enabled && measured.present, "an existing shader cache directory was not reported as present");
+    Check(measured.sizeMiB == 3, "the shader cache size does not count every file");
+#ifdef _WIN32
+    const auto pendingPath = std::filesystem::absolute(root) / "version" / "pending.bin";
+    WriteBytes(pendingPath, 4u << 20u);
+    const HANDLE pending = ::CreateFileW(pendingPath.c_str(), DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    Check(pending != INVALID_HANDLE_VALUE, "the delete-pending shader cache fixture file was not opened");
+    if (pending != INVALID_HANDLE_VALUE) {
+        FILE_DISPOSITION_INFO disposition{TRUE};
+        Check(::SetFileInformationByHandle(pending, FileDispositionInfo, &disposition, sizeof(disposition)) != 0, "the shader cache fixture file was not marked for deletion");
+        const HANDLE probe = ::CreateFileW(pendingPath.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        Check(probe == INVALID_HANDLE_VALUE, "a delete-pending fixture file could still be opened, so it cannot show that no file is opened");
+        if (probe != INVALID_HANDLE_VALUE) ::CloseHandle(probe);
+        const auto withPending = AgcDriver::MeasureShaderCache(root);
+        Check(withPending.sizeMiB == 7, "the shader cache size opened each file instead of reading the directory listing: a listed file that cannot be opened was not counted");
+        ::CloseHandle(pending);
+    }
+#endif
+    std::error_code error;
+    std::filesystem::remove_all(root, error);
+}
+
 }
 
 int main() {
     GoldenOutput();
     OrderIsStable();
     MissingFactsAreNamed();
+    DriverVersionsAreDecoded();
     PathsAndAddressesAreRedacted();
     NamedValuesAreRedacted();
     SettingIsParsed();
@@ -305,5 +411,6 @@ int main() {
     FailingSourcesAreRecorded();
     RedactionNamesAreDerived();
     FormattedReportHasNoSensitiveText();
+    ShaderCacheIsMeasured();
     return failures == 0 ? 0 : 1;
 }
