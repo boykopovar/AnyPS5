@@ -835,7 +835,6 @@ int APS5_VABI sceVideodec2Reset_nid_postfix(std::uint64_t handle) {
     decoder.hevc.afterEnd = true;
     decoder.ready.clear();
     decoder.inputs.clear();
-    decoder.parameterSets.clear();
     decoder.flushing = false;
     return 0;
 }

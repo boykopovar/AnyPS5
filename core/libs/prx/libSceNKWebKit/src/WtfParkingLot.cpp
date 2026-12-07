@@ -236,6 +236,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/include/WtfExports.hpp"
 #include "prx/libSceNKWebKit/include/WtfParkingLotExports.hpp"
+#include "prx/libkernel/Time/include/TimedWait.hpp"
 
 #include <array>
 #include <atomic>
@@ -284,7 +285,7 @@ const Lambda& CheckedLambda(const Lambda* lambda, const char* caller) {
 
 struct ThreadData : std::enable_shared_from_this<ThreadData> {
     std::mutex parkingLock;
-    std::condition_variable parkingCondition;
+    TimedWait::Condition parkingCondition;
     const void* address{nullptr};
     ThreadData* nextInQueue{nullptr};
     std::intptr_t token{0};
@@ -426,7 +427,7 @@ bool DequeueThreads(const void* address, const DequeueFunctor& dequeueFunctor, c
 void Wake(ThreadData& threadData) {
     std::lock_guard<std::mutex> locker(threadData.parkingLock);
     threadData.address = nullptr;
-    threadData.parkingCondition.notify_one();
+    threadData.parkingCondition.NotifyOne();
 }
 
 bool IsInfinite(const TimeWithDynamicClockType& time) {
@@ -454,12 +455,13 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
         std::unique_lock<std::mutex> locker(me.parkingLock);
         while (me.address) {
             if (IsInfinite(timeout)) {
-                me.parkingCondition.wait(locker);
+                me.parkingCondition.Wait(locker);
                 continue;
             }
             const double remaining = SecondsUntil(timeout);
             if (!(remaining > 0)) break;
-            me.parkingCondition.wait_for(locker, std::chrono::duration<double>(remaining < MaximumWaitSeconds ? remaining : MaximumWaitSeconds));
+            const auto micros = std::chrono::ceil<std::chrono::microseconds>(std::chrono::duration<double>(remaining < MaximumWaitSeconds ? remaining : MaximumWaitSeconds));
+            me.parkingCondition.WaitUntil(locker, TimedWait::DeadlineNanos(static_cast<std::uint64_t>(micros.count())));
         }
         didGetDequeued = !me.address;
     }
@@ -476,7 +478,7 @@ ParkResult ParkConditionally(const void* address, const Validation& validation, 
     {
         std::unique_lock<std::mutex> locker(me.parkingLock);
         if (!didDequeue) {
-            while (me.address) me.parkingCondition.wait(locker);
+            while (me.address) me.parkingCondition.Wait(locker);
         }
         me.address = nullptr;
     }
