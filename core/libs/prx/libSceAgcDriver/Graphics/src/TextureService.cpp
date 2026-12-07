@@ -201,6 +201,7 @@ std::uint64_t TextureService::Register(const BindlessTableRegistration& registra
     ++totals.registered;
     if (options.lazy) {
         tracked.state = TableState::Done;
+        tracked.primedSerial = std::max<std::uint64_t>(seenSerial, 1u);
         return id;
     }
     queue.push_back(id);
@@ -1276,6 +1277,7 @@ void TextureService::Serve(std::span<const std::uint64_t> served, Recorder& reco
         Lock lock(mutex);
         checkRefusalMapping(recorder);
         const auto serial = recorder.OpenSerial();
+        seenSerial = std::max(seenSerial, serial);
         serving.assign(served.begin(), served.end());
         try {
             for (const auto id : served) {
@@ -1435,6 +1437,7 @@ void TextureService::Revalidate(Recorder& recorder) {
     }
     totals.earlyDropped += prepared.size();
     const auto open = recorder.OpenSerial();
+    seenSerial = std::max(seenSerial, open);
     const auto idleBefore = open > options.idleSubmits ? open - options.idleSubmits : 0u;
     const auto budget = currentBudget();
     if (budget != 0 && pinnedBytes > budget) {
