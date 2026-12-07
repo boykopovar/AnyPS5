@@ -3476,6 +3476,7 @@ std::uint32_t BindlessPhysicalPointer(SpirvEmitterState& state, std::uint32_t ba
 }
 
 std::uint32_t BindlessPhysicalLoad(SpirvEmitterState& state, std::uint32_t base, std::uint32_t word) {
+    base = BdaReadAddress(state, base, Binary(state, spv::OpINotEqual, TypeBool(state), base, BdaConstant(state, 0u)));
     const auto value = state.module.AllocateId();
     state.module.AddFunction(spv::OpLoad, TypeU32(state), value, BindlessPhysicalPointer(state, base, word), spv::MemoryAccessAlignedMask, 4u);
     return value;
