@@ -8,6 +8,7 @@
 #include <array>
 #include <cctype>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <set>
 #include <string_view>
@@ -21,9 +22,10 @@ constexpr std::uint32_t PsarcMagic = 0x50534152u;
 constexpr std::uint32_t PsarcCompressionZlib = 0x7a6c6962u;
 constexpr std::uint32_t PsarcHeaderBytes = 32u;
 constexpr std::uint32_t PsarcMinEntryBytes = 30u;
-constexpr std::uint32_t PsarcFlagIgnoreCase = 2u;
+constexpr std::uint32_t PsarcFlagIgnoreCase = 1u;
 constexpr std::uint32_t MaxMountOrder = 0x7fu;
 constexpr std::uint32_t MaxTocBytes = 64u * 1024u * 1024u;
+constexpr std::uint64_t MaxManifestBytes = 64ull * 1024ull * 1024ull;
 constexpr std::uint32_t MaxBlockSize = 16u * 1024u * 1024u;
 
 struct PsarcEntry {
@@ -174,11 +176,11 @@ struct MountedArchive {
             out.clear();
             return true;
         }
+        const std::uint64_t totalBlocks = (entry.uncompressedSize - 1) / blockSize + 1;
+        if (entry.blockListStart > blockSizes.size() || totalBlocks > blockSizes.size() - entry.blockListStart) return false;
         const std::uint64_t toRead = std::min(length, entry.uncompressedSize - offset);
+        if (toRead > std::numeric_limits<std::size_t>::max()) return false;
         out.resize(static_cast<std::size_t>(toRead));
-
-        const std::uint64_t totalBlocks = (entry.uncompressedSize + blockSize - 1) / blockSize;
-        if (entry.blockListStart + totalBlocks > blockSizes.size()) return false;
 
         const std::uint64_t firstBlock = offset / blockSize;
         const std::uint64_t lastBlock = (offset + toRead - 1) / blockSize;
@@ -353,6 +355,20 @@ std::int32_t ArchiveMount(const std::string& archivePath, const std::string& mou
         else if (blockWidth == 2) archive->blockSizes[i] = ReadBe16(p);
         else if (blockWidth == 3) archive->blockSizes[i] = ReadBe24(p);
         else archive->blockSizes[i] = ReadBe32(p);
+    }
+
+    for (const PsarcEntry& entry : archive->entries) {
+        if (entry.uncompressedSize == 0) continue;
+        const std::uint64_t totalBlocks = (entry.uncompressedSize - 1) / header.blockSize + 1;
+        if (entry.blockListStart > archive->blockSizes.size() || totalBlocks > archive->blockSizes.size() - entry.blockListStart) {
+            return SCE_FIOS_ERROR_BAD_ARCHIVE;
+        }
+        if (entry.uncompressedSize > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
+            return SCE_FIOS_ERROR_BAD_ARCHIVE;
+        }
+    }
+    if (archive->entries[0].uncompressedSize > MaxManifestBytes) {
+        return SCE_FIOS_ERROR_BAD_ARCHIVE;
     }
 
     std::vector<std::uint8_t> manifestBytes;

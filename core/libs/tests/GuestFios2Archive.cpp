@@ -9,6 +9,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <string>
 #include <utility>
 #include <vector>
@@ -140,13 +141,25 @@ int main() {
     WriteFile(psarc1Path, BuildPsarc({
         {"hello.txt", std::vector<std::uint8_t>(textPayload.begin(), textPayload.end()), false},
         {"assets/mesh.bin", bigPayload, true},
-    }, 4096u, 2u));
+    }, 4096u, 1u));
 
     const std::string overrideText = "override from higher priority archive";
     const auto psarc2Path = tempRoot / "patch.psarc";
     WriteFile(psarc2Path, BuildPsarc({
         {"hello.txt", std::vector<std::uint8_t>(overrideText.begin(), overrideText.end()), true},
+    }, 4096u, 1u));
+
+    const auto psarcAbsPath = tempRoot / "abs.psarc";
+    WriteFile(psarcAbsPath, BuildPsarc({
+        {"/CaseFile.txt", std::vector<std::uint8_t>(textPayload.begin(), textPayload.end()), false},
     }, 4096u, 2u));
+
+    const auto corruptPath = tempRoot / "corrupt.psarc";
+    auto corruptBytes = BuildPsarc({
+        {"hello.txt", std::vector<std::uint8_t>(textPayload.begin(), textPayload.end()), false},
+    }, 4096u, 0u);
+    corruptBytes[32 + 20] = 0x10u;
+    WriteFile(corruptPath, corruptBytes);
 
     const std::string psarc1 = psarc1Path.string();
     const std::string psarc2 = psarc2Path.string();
@@ -184,6 +197,7 @@ int main() {
     REQUIRE(sceFiosFHOpenSync(nullptr, &fh, "/pak/assets/mesh.bin", nullptr) == SCE_FIOS_OK);
     REQUIRE(sceFiosFHGetSize(fh) == static_cast<SceFiosSize>(bigPayload.size()));
     REQUIRE(sceFiosFHSeek(fh, 5000, SCE_FIOS_SEEK_SET) == 5000);
+    REQUIRE(sceFiosFHSeek(fh, std::numeric_limits<SceFiosOffset>::max(), SCE_FIOS_SEEK_CUR) == SCE_FIOS_ERROR_BAD_OFFSET);
     REQUIRE(sceFiosFHTell(fh) == 5000);
     std::array<std::uint8_t, 512> slice{};
     REQUIRE(sceFiosFHReadSync(nullptr, fh, slice.data(), static_cast<SceFiosSize>(slice.size())) == static_cast<SceFiosSize>(slice.size()));
@@ -226,6 +240,23 @@ int main() {
 
     REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive1) == SCE_FIOS_OK);
     REQUIRE(!sceFiosExistsSync(nullptr, "/pak/hello.txt"));
+
+    const std::string psarcAbs = psarcAbsPath.string();
+    const SceFiosSize absSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, psarcAbs.c_str(), nullptr);
+    REQUIRE(absSize > 32);
+    std::vector<std::uint8_t> absBuf(static_cast<std::size_t>(absSize));
+    SceFiosFH absArchive = 0;
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &absArchive, psarcAbs.c_str(), "/abs", absBuf.data(), absBuf.size(), nullptr, 0) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFileExistsSync(nullptr, "/abs/CaseFile.txt"));
+    REQUIRE(!sceFiosFileExistsSync(nullptr, "/abs/casefile.txt"));
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, absArchive) == SCE_FIOS_OK);
+
+    const std::string corrupt = corruptPath.string();
+    const SceFiosSize corruptSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, corrupt.c_str(), nullptr);
+    REQUIRE(corruptSize > 32);
+    std::vector<std::uint8_t> corruptBuf(static_cast<std::size_t>(corruptSize));
+    SceFiosFH corruptArchive = 0;
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &corruptArchive, corrupt.c_str(), "/bad", corruptBuf.data(), corruptBuf.size(), nullptr, 0) == SCE_FIOS_ERROR_BAD_ARCHIVE);
 
     std::filesystem::remove_all(tempRoot);
     return 0;

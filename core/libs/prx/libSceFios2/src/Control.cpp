@@ -238,7 +238,8 @@ SceFiosSize APS5_VABI sceFiosArchiveGetMountBufferSizeSync(const SceFiosOpAttr* 
     return Fios::SyncCount(sceFiosArchiveGetMountBufferSize(attr, path, outSize));
 }
 
-SceFiosOp APS5_VABI sceFiosArchiveMountWithOrder(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void*, std::uint32_t order) {
+SceFiosOp APS5_VABI sceFiosArchiveMountWithOrder(const SceFiosOpAttr* attr, SceFiosFH* outArchive, const char* archivePath, const char* mountPath, const void* buffer, std::uint64_t bufferSize, const void* mountParams, std::uint32_t order) {
+    if (mountParams != nullptr) NotImplemented_nid_no_patch(__func__);
     Fios::OpInfo info;
     info.buffer = const_cast<void*>(buffer);
     info.request = static_cast<std::int64_t>(bufferSize);

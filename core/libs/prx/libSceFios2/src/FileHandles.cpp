@@ -8,6 +8,7 @@
 #include "prx/libkernel/File/include/FileFlags.hpp"
 #include <array>
 #include <cstring>
+#include <limits>
 #include <mutex>
 #include <vector>
 
@@ -435,6 +436,10 @@ SceFiosOffset APS5_VABI sceFiosFHSeek(SceFiosFH fh, SceFiosOffset offset, std::i
         std::int64_t base = 0;
         if (whence == SCE_FIOS_SEEK_CUR) base = file->archiveOffset;
         else if (whence == SCE_FIOS_SEEK_END) base = static_cast<std::int64_t>(file->archiveFile->uncompressedSize);
+        if ((offset > 0 && base > std::numeric_limits<std::int64_t>::max() - offset) ||
+            (offset < 0 && base < std::numeric_limits<std::int64_t>::min() - offset)) {
+            return SCE_FIOS_ERROR_BAD_OFFSET;
+        }
         const std::int64_t next = base + offset;
         if (next < 0) return SCE_FIOS_ERROR_BAD_OFFSET;
         file->archiveOffset = next;
