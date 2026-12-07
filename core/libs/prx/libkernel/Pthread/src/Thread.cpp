@@ -1528,7 +1528,10 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
     if (thread->_joined.load(std::memory_order_acquire)) return SCE_KERNEL_ERROR_ESRCH;
     registered.unlock();
     if (const auto hook = joinWindowTestHook.exchange(nullptr, std::memory_order_relaxed)) hook(thread);
-    ThreadCancel::Check();
+    if (ThreadCancel::Requested()) {
+        reference.Reset();
+        ThreadCancel::Check();
+    }
     registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     {
@@ -1558,6 +1561,7 @@ int APS5_VABI JoinThread_nid_no_patch(Pthread thread, void** retval, const Kerne
             if (ThreadCancel::Requested()) {
                 thread->_joining = false;
                 lock.unlock();
+                reference.Reset();
                 ThreadCancel::Check();
                 lock.lock();
                 thread->_joining = true;
