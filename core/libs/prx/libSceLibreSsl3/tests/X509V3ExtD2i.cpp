@@ -487,6 +487,16 @@ void TestAuthorityKeyIssuer() {
         RequireQueue({});
     }
 
+    Fixture constructedSiblingDns(90, {0x30, 0x0a, 0xa1, 0x08, 0xa2, 0x03, 0x04, 0x01, 'a', 0x82, 0x01, 'b'});
+    id = static_cast<AuthorityKeyId*>(X509V3_EXT_d2i_nid_postfix(&constructedSiblingDns.extension));
+    Require(id != nullptr && id->issuer != nullptr && sk_num_nid_postfix(id->issuer) == 1);
+    const auto* combinedDns = static_cast<const Asn1String*>(issuerName(0, 2));
+    Require(combinedDns->type == 22 && combinedDns->length == 2 &&
+        std::memcmp(combinedDns->data, "ab", 2) == 0 && combinedDns->data[2] == 0);
+    FreeAuthorityKeyId(id);
+    Require(allocations.empty());
+    RequireQueue({});
+
     const auto checkMalformedConstructed = [](const Bytes& bytes, const std::vector<int>& queue) {
         Fixture malformedConstructed(90, bytes);
         Require(X509V3_EXT_d2i_nid_postfix(&malformedConstructed.extension) == nullptr);
