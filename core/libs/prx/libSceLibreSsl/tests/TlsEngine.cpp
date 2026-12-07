@@ -1224,7 +1224,7 @@ void SelectNextProto() {
             SSL_select_next_proto_nid_postfix(&rollbackTarget, readOnlyLengthPage.Byte(), peer, sizeof(peer), supported, sizeof(supported));
         },
         "unwritable outputLength throws");
-    Require(rollbackTarget == &sentinel, "unwritable outputLength rolls back *output");
+    Require(rollbackTarget == peer + 4, "*output is stored before the unwritable outputLength, as in LibreSSL");
     Require(*readOnlyLengthPage.Byte() == 0x5a, "unwritable outputLength stays unchanged");
     Require(errno == 71, "unwritable outputLength rollback preserves errno");
 }

@@ -35,11 +35,38 @@ constexpr int Asn1TooLong = 155;
 constexpr int Asn1WrongTag = 168;
 constexpr int ErrorAsn1Library = 13;
 
+void CopyGuestIn(void* destination, const void* source, std::size_t size, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+void CopyGuestOut(void* destination, const void* source, std::size_t size, const char* function) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, size);
+    errno = savedErrno;
+    if (!copied) NotImplementedAt_nid_no_patch(function, __FILE__, __LINE__);
+}
+
+template <typename T>
+T ReadExtensionField(const void* extension, std::size_t offset, const char* function) {
+    T value {};
+    CopyGuestIn(&value, static_cast<const unsigned char*>(extension) + offset, sizeof(value), function);
+    return value;
+}
+
 void PutAsn1Error(int reason) {
     LibreSslPutError_nid_no_patch(Asn1Library, ErrorFunctionUnknown, reason, __FILE__, __LINE__);
 }
 
-bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
+unsigned char ReadGuestByte(const unsigned char* data, std::size_t offset, const char* function) {
+    unsigned char byte = 0;
+    CopyGuestIn(&byte, data + offset, sizeof(byte), function);
+    return byte;
+}
+
+bool ParseX509OuterSequenceHeader(const unsigned char* data, int length, const char* function) {
     if (length == 0) {
         PutAsn1Error(Asn1HeaderTooLong);
         PutAsn1Error(Asn1BadObjectHeader);
@@ -49,7 +76,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
 
     std::size_t cursor = 0;
     const std::size_t available = static_cast<std::size_t>(length);
-    const unsigned char first = data[cursor++];
+    const unsigned char first = ReadGuestByte(data, cursor++, function);
     const bool constructed = (first & 0x20) != 0;
     const int objectClass = first & 0xc0;
     int tag = first & 0x1f;
@@ -61,7 +88,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
             return false;
         }
         std::uint64_t highTag = 0;
-        unsigned char byte = data[cursor++];
+        unsigned char byte = ReadGuestByte(data, cursor++, function);
         while ((byte & 0x80) != 0) {
             highTag = (highTag << 7) | (byte & 0x7f);
             if (cursor == available || highTag > (static_cast<std::uint64_t>(INT_MAX) >> 7)) {
@@ -70,7 +97,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
                 PutAsn1Error(Asn1NestedError);
                 return false;
             }
-            byte = data[cursor++];
+            byte = ReadGuestByte(data, cursor++, function);
         }
         highTag = (highTag << 7) | (byte & 0x7f);
         if (highTag > static_cast<std::uint64_t>(INT_MAX)) {
@@ -89,7 +116,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
         return false;
     }
 
-    const unsigned char firstLength = data[cursor++];
+    const unsigned char firstLength = ReadGuestByte(data, cursor++, function);
     bool indefinite = false;
     std::uint64_t contentLength = 0;
     if (firstLength == 0x80) {
@@ -110,7 +137,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
             PutAsn1Error(Asn1NestedError);
             return false;
         }
-        while (lengthBytes != 0 && data[cursor] == 0) {
+        while (lengthBytes != 0 && ReadGuestByte(data, cursor, function) == 0) {
             ++cursor;
             --lengthBytes;
         }
@@ -121,7 +148,7 @@ bool ParseX509OuterSequenceHeader(const unsigned char* data, int length) {
             return false;
         }
         for (std::size_t index = 0; index < lengthBytes; ++index)
-            contentLength = (contentLength << 8) | data[cursor++];
+            contentLength = (contentLength << 8) | ReadGuestByte(data, cursor++, function);
         if (contentLength > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max())) {
             PutAsn1Error(Asn1HeaderTooLong);
             PutAsn1Error(Asn1BadObjectHeader);
@@ -206,26 +233,34 @@ void APS5_VABI CRYPTO_set_locking_callback_nid_postfix(void* callback) {
 
 void APS5_VABI DES_ecb_encrypt_nid_postfix(const unsigned char* input, unsigned char* output, const unsigned char* schedule, int enc) {
     if (input == nullptr || output == nullptr || schedule == nullptr) APS5_INVALID_ARG_EX;
+    unsigned char block[MBEDTLS_DES_KEY_SIZE];
+    unsigned char key[MBEDTLS_DES_KEY_SIZE];
+    CopyGuestIn(block, input, sizeof(block), __func__);
+    CopyGuestIn(key, schedule, sizeof(key), __func__);
     mbedtls_des_context context;
     mbedtls_des_init(&context);
-    unsigned char block[MBEDTLS_DES_KEY_SIZE];
-    std::memcpy(block, input, sizeof(block));
-    int status = enc ? mbedtls_des_setkey_enc(&context, schedule) : mbedtls_des_setkey_dec(&context, schedule);
-    if (status == 0) status = mbedtls_des_crypt_ecb(&context, block, output);
+    unsigned char result[MBEDTLS_DES_KEY_SIZE];
+    int status = enc ? mbedtls_des_setkey_enc(&context, key) : mbedtls_des_setkey_dec(&context, key);
+    if (status == 0) status = mbedtls_des_crypt_ecb(&context, block, result);
     mbedtls_des_free(&context);
     if (status != 0) throw std::runtime_error("DES_ecb_encrypt: mbedtls failed");
+    CopyGuestOut(output, result, sizeof(result), __func__);
 }
 
 int APS5_VABI DES_set_key_nid_postfix(const unsigned char* key, unsigned char* schedule) {
     if (key == nullptr || schedule == nullptr) APS5_INVALID_ARG_EX;
-    std::memset(schedule, 0, DesScheduleBytes);
-    std::memcpy(schedule, key, MBEDTLS_DES_KEY_SIZE);
+    unsigned char copy[DesScheduleBytes] {};
+    CopyGuestIn(copy, key, MBEDTLS_DES_KEY_SIZE, __func__);
+    CopyGuestOut(schedule, copy, sizeof(copy), __func__);
     return 0;
 }
 
 void APS5_VABI DES_set_odd_parity_nid_postfix(unsigned char* key) {
     if (key == nullptr) APS5_INVALID_ARG_EX;
-    mbedtls_des_key_set_parity(key);
+    unsigned char copy[MBEDTLS_DES_KEY_SIZE];
+    CopyGuestIn(copy, key, sizeof(copy), __func__);
+    mbedtls_des_key_set_parity(copy);
+    CopyGuestOut(key, copy, sizeof(copy), __func__);
 }
 
 int APS5_VABI EC_KEY_get0_private_key_nid_postfix(void) {
@@ -369,7 +404,8 @@ int APS5_VABI SSL_CTX_use_PrivateKey_file_nid_postfix(LibreSslCtx* ctx, const ch
 int APS5_VABI SSL_CTX_use_certificate_ASN1_nid_postfix(LibreSslCtx* context, int length, const unsigned char* data) {
     static_cast<void>(context);
     if (length < 0) {
-        if (length == INT_MIN || data == nullptr || (data[0] & 0x1f) == 0x1f) NotImplemented_nid_no_patch(__func__);
+        if (length == INT_MIN || data == nullptr) NotImplemented_nid_no_patch(__func__);
+        if ((ReadGuestByte(data, 0, __func__) & 0x1f) == 0x1f) NotImplemented_nid_no_patch(__func__);
         PutAsn1Error(Asn1HeaderTooLong);
         PutAsn1Error(Asn1BadObjectHeader);
         PutAsn1Error(Asn1NestedError);
@@ -377,7 +413,7 @@ int APS5_VABI SSL_CTX_use_certificate_ASN1_nid_postfix(LibreSslCtx* context, int
         return 0;
     }
     if (length > 0 && data == nullptr) NotImplemented_nid_no_patch(__func__);
-    if (!ParseX509OuterSequenceHeader(data, length)) {
+    if (!ParseX509OuterSequenceHeader(data, length, __func__)) {
         LibreSslPutError_nid_no_patch(SslLibrary, ErrorFunctionUnknown, ErrorAsn1Library, __FILE__, __LINE__);
         return 0;
     }
@@ -485,11 +521,6 @@ int APS5_VABI SSL_library_init_nid_postfix(void) {
 
 void APS5_VABI SSL_load_error_strings_nid_postfix(void) {}
 
-int APS5_VABI SSL_set_bio_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI SSL_set_session_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -511,23 +542,17 @@ std::uint64_t APS5_VABI SSLeay_nid_postfix(void) {
 
 int APS5_VABI X509_EXTENSION_get_critical_nid_postfix(const void* extension) {
     if (!extension) return 0;
-    std::int32_t critical;
-    std::memcpy(&critical, static_cast<const unsigned char*>(extension) + offsetof(X509Extension, critical), sizeof(critical));
-    return critical > 0;
+    return ReadExtensionField<std::int32_t>(extension, offsetof(X509Extension, critical), __func__) > 0;
 }
 
 void* APS5_VABI X509_EXTENSION_get_data_nid_postfix(const void* extension) {
     if (!extension) return nullptr;
-    void* value;
-    std::memcpy(&value, static_cast<const unsigned char*>(extension) + offsetof(X509Extension, value), sizeof(value));
-    return value;
+    return ReadExtensionField<void*>(extension, offsetof(X509Extension, value), __func__);
 }
 
 void* APS5_VABI X509_EXTENSION_get_object_nid_postfix(const void* extension) {
     if (!extension) return nullptr;
-    void* object;
-    std::memcpy(&object, static_cast<const unsigned char*>(extension) + offsetof(X509Extension, object), sizeof(object));
-    return object;
+    return ReadExtensionField<void*>(extension, offsetof(X509Extension, object), __func__);
 }
 
 int APS5_VABI X509_INFO_free_nid_postfix(void) {
@@ -562,11 +587,6 @@ int APS5_VABI X509_get_pubkey_nid_postfix(void) {
 }
 
 int APS5_VABI X509_load_crl_file_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI X509_print_ex_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
