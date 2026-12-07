@@ -2,6 +2,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
+#include "X509V3ExtD2iTypes.hpp"
 
 #include <cstddef>
 #include <cstdint>
@@ -16,6 +17,10 @@
 #include <vector>
 
 namespace {
+
+using LibreSsl3::Private::AccessDescription;
+using LibreSsl3::Private::DistPoint;
+using LibreSsl3::Private::DistPointName;
 
 constexpr int Asn1Library = 13;
 constexpr int AnyFunction = 0xfff;
@@ -333,10 +338,15 @@ void AppendLength(std::vector<unsigned char>& encoded, std::size_t length) {
 
 Asn1String* NewImplicitInteger(std::span<const unsigned char> content) {
     std::vector<unsigned char> encoded;
-    encoded.reserve(content.size() + 5);
-    encoded.push_back(static_cast<unsigned char>(IntegerTag));
-    AppendLength(encoded, content.size());
-    encoded.insert(encoded.end(), content.begin(), content.end());
+    try {
+        encoded.reserve(content.size() + 5);
+        encoded.push_back(static_cast<unsigned char>(IntegerTag));
+        AppendLength(encoded, content.size());
+        encoded.insert(encoded.end(), content.begin(), content.end());
+    } catch (const std::bad_alloc&) {
+        PutError(MallocFailure);
+        return nullptr;
+    }
     const unsigned char* cursor = encoded.data();
     return static_cast<Asn1String*>(
         d2i_ASN1_INTEGER_nid_postfix(nullptr, &cursor, static_cast<std::int64_t>(encoded.size())));
@@ -917,13 +927,6 @@ void* NewExtendedKeyUsage(std::span<const unsigned char> value) {
     return usages.release();
 }
 
-struct AccessDescription {
-    Asn1Object_nid_no_patch* method;
-    LibreSslGeneralName* location;
-};
-
-static_assert(sizeof(AccessDescription) == 16 && offsetof(AccessDescription, location) == 8);
-
 void FreeAccessDescription(AccessDescription* description) {
     if (!description) return;
     GENERAL_NAME_free_nid_postfix(description->location);
@@ -1012,27 +1015,6 @@ constexpr int BmpStringWrongLength = 214;
 constexpr int UniversalStringWrongLength = 215;
 constexpr int BmpStringType = 30;
 constexpr int UniversalStringType = 28;
-
-struct DistPointName {
-    int type;
-    union {
-        LibreSslStack* fullname;
-        LibreSslStack* relativename;
-    } name;
-    LibreSslX509Name* dpname;
-};
-
-static_assert(sizeof(DistPointName) == 24 && offsetof(DistPointName, name) == 8 && offsetof(DistPointName, dpname) == 16);
-
-struct DistPoint {
-    DistPointName* distpoint;
-    Asn1String* reasons;
-    LibreSslStack* crlIssuer;
-    int dpReasons;
-};
-
-static_assert(sizeof(DistPoint) == 32 && offsetof(DistPoint, reasons) == 8 && offsetof(DistPoint, crlIssuer) == 16 &&
-    offsetof(DistPoint, dpReasons) == 24);
 
 void FreeNameEntry(LibreSslX509NameEntry* entry) {
     if (!entry) return;

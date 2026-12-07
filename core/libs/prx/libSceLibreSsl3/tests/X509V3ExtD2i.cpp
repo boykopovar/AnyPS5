@@ -3,6 +3,7 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "../src/X509V3ExtD2iTypes.hpp"
 
 #include <algorithm>
 #include <array>
@@ -22,6 +23,10 @@
 #include <vector>
 
 namespace {
+
+using LibreSsl3::Private::AccessDescription;
+using LibreSsl3::Private::DistPoint;
+using LibreSsl3::Private::DistPointName;
 
 std::unordered_map<void*, std::size_t> allocations;
 int allocationsUntilFailure = -1;
@@ -1215,11 +1220,6 @@ void TestGeneralNames() {
     for (const std::vector<int>& queue : directoryFailures) Require(!queue.empty());
 }
 
-struct AccessDescription {
-    Asn1Object_nid_no_patch* method;
-    LibreSslGeneralName* location;
-};
-
 void FreeAuthorityInfoAccess(void* value) {
     sk_pop_free_nid_postfix(static_cast<LibreSslStack*>(value), +[](void* pointer) APS5_VABI {
         auto* description = static_cast<AccessDescription*>(pointer);
@@ -1453,22 +1453,6 @@ void TestAuthorityInfoAccess() {
     Require(!directoryFailures.empty());
     for (const std::vector<int>& queue : directoryFailures) Require(!queue.empty());
 }
-
-struct DistPointName {
-    int type;
-    union {
-        LibreSslStack* fullname;
-        LibreSslStack* relativename;
-    } name;
-    LibreSslX509Name* dpname;
-};
-
-struct DistPoint {
-    DistPointName* distpoint;
-    Asn1String* reasons;
-    LibreSslStack* crlIssuer;
-    int dpReasons;
-};
 
 void FreeNameEntry(LibreSslX509NameEntry* entry) {
     if (!entry) return;
