@@ -211,8 +211,8 @@ public:
         const auto it = entries_.find(key);
         if (it != entries_.end() && it->second.present) {
             it->second.present = false;
-            it->second.strVal.clear();
-            it->second.binVal.clear();
+            std::string().swap(it->second.strVal);
+            std::vector<uint8_t>().swap(it->second.binVal);
             it->second.changedMask = 0xff;
         }
         return 0;
