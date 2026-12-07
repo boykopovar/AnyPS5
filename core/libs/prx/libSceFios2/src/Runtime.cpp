@@ -317,6 +317,7 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
     std::shared_ptr<Op> found;
     Work queuedWork;
     bool runQueued = false;
+    bool queuedCancelled = false;
     bool erased = false;
     {
         std::unique_lock lock(Global().mutex);
@@ -326,6 +327,7 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
             auto& pending = Global().pending;
             pending.erase(std::remove(pending.begin(), pending.end(), found->id), pending.end());
             found->queued = false;
+            queuedCancelled = found->cancelled;
             queuedWork = std::move(found->work);
             runQueued = true;
         } else {
@@ -336,7 +338,7 @@ bool SyncWait(SceFiosOp op, Completion& completion) {
         }
     }
     if (runQueued) {
-        RunWork(found, std::move(queuedWork), false);
+        RunWork(found, std::move(queuedWork), queuedCancelled);
         {
             std::unique_lock lock(Global().mutex);
             Global().finished.Wait(lock, [&] { return found->done; });
