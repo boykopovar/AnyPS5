@@ -2794,7 +2794,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly, C
             state->probeCompiles = true;
         }
     }
-    if (!compileOnly && Graphics::BindlessImagesRequested()) {
+    if (Graphics::BindlessImagesRequested()) {
         const Graphics::BindlessFeatureSupport support{true, robustness2.nullDescriptor == VK_TRUE, state->runtimeDescriptorArray, state->descriptorBindingPartiallyBound, state->descriptorIndexing, state->descriptorIndexing, state->sampledImageUpdateAfterBind, state->storageImageUpdateAfterBind, state->updateUnusedWhilePending, state->properties.limits.maxBoundDescriptorSets};
         Graphics::Context limits{};
         limits.limits = state->properties.limits;
@@ -3228,7 +3228,7 @@ VulkanDevice::PipelineWarmTotals VulkanDevice::WarmPipelineJournal() {
         require(!state->warmStarted, "a device warms the journal once");
         state->warmStarted = true;
         if (!state->warmCancelled.load(std::memory_order_acquire)) {
-            Graphics::PipelineJournalHooks hooks{[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return warmComputePipeline(shader, pushConstants); }, true};
+            Graphics::PipelineJournalHooks hooks{[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants, auto&&...) { return warmComputePipeline(shader, pushConstants); }, true};
             state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), std::move(hooks));
         }
         replay = state->journalReplay;
