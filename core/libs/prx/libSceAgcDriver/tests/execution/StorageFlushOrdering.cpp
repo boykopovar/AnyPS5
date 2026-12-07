@@ -464,11 +464,10 @@ void RunPartialKeptRanges(AgcDriver::VulkanDevice& device, const GuestBlock& gue
     Require(copiedBytes == 2u * expectedBytes && copiedBytes < 2u * ImageBytes, what + "expected " + std::to_string(2u * expectedBytes) + " copied bytes across the kept ranges, got " + std::to_string(copiedBytes));
     device.WaitIdle();
     Require(std::all_of(words, words + keptWords, [](std::uint32_t word) { return word == Overwritten; }), what + "the CPU-kept range was changed by write-back");
-    std::size_t outsideIndex = 0;
-    Require(std::all_of(outside.begin(), outside.end(), [&](std::uint32_t word) {
-        const auto actual = words[keptWords + outsideIndex++];
-        return actual == word || actual == Restored;
-    }), what + "the range outside the CPU-kept blocks was changed by write-back");
+    for (std::size_t index = 0; index < outside.size(); ++index) {
+        const auto expected = keptWords + index == FarDword ? Restored : outside[index];
+        Require(words[keptWords + index] == expected, what + "dword " + std::to_string(keptWords + index) + " outside the CPU-kept blocks holds " + std::to_string(words[keptWords + index]) + " after write-back, expected " + std::to_string(expected));
+    }
 }
 
 }
