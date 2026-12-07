@@ -1,8 +1,13 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PresentationPass.hpp"
+#include "prx/libSceAgcDriver/Execution/include/ToneMapLuminance.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GpuColorTransfer.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
@@ -74,6 +79,12 @@ void check(bool condition, const std::string& what) {
 
 std::uint64_t at(const TransferBytes& bytes, TransferReason reason) {
     return bytes[static_cast<std::size_t>(reason)];
+}
+
+std::uint64_t total(const TransferBytes& bytes) {
+    std::uint64_t sum = 0;
+    for (const auto value : bytes) sum += value;
+    return sum;
 }
 
 std::string describe(const TransferBytes& bytes) {
@@ -153,6 +164,38 @@ void StorageImage(AgcDriver::VulkanDevice& device) {
     const auto stored = AgcDriver::TransferBytesSince(PerformanceTrace::TransferredBytes(), beforeStore);
     check(at(stored, TransferReason::StorageImageWriteBack) == geometry.guestBytes, "writing back a storage image of " + std::to_string(geometry.guestBytes) + " bytes counted" + describe(stored));
     std::printf("transfer bytes summary: storage image upload and write-back of %llu bytes counted\n", static_cast<unsigned long long>(geometry.guestBytes));
+}
+
+void PresentUploads(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    constexpr std::uint32_t Width = 64;
+    constexpr std::uint32_t Height = 48;
+    constexpr std::uint64_t Bgra8 = 0x8000000000000000ull;
+    const auto context = device.graphicsContext();
+
+    const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget);
+    check(layout.Bytes() == BlockBytes && layout.Alignment() <= BlockBytes, "the display buffer fixture is not one 64 KiB block");
+    static GuestBlock display(BlockBytes);
+    GpuColorTransfer transfer(context);
+    const auto beforeDisplay = PerformanceTrace::TransferredBytes();
+    transfer.Upload(static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(display.Data())), Width, Height, ColorTileMode::RenderTarget);
+    const auto displayed = AgcDriver::TransferBytesSince(PerformanceTrace::TransferredBytes(), beforeDisplay);
+    check(at(displayed, TransferReason::PresentUpload) == BlockBytes && total(displayed) == BlockBytes, "uploading a display buffer of " + std::to_string(BlockBytes) + " bytes counted" + describe(displayed));
+
+    AgcDriver::PresentationPass planes(context, 1);
+    const std::vector<std::byte> texels(static_cast<std::size_t>(Width) * Height * 4u, std::byte{0x40});
+    for (int present = 0; present < 2; ++present) {
+        const auto beforePlane = PerformanceTrace::TransferredBytes();
+        {
+            CommandBatch batch(context);
+            planes.BindTexels(0, batch.Handle(), texels, Width, Height, Bgra8, AgcDriver::SdrToneMapLuminanceNits);
+            batch.SubmitAndWait();
+        }
+        const auto plane = AgcDriver::TransferBytesSince(PerformanceTrace::TransferredBytes(), beforePlane);
+        check(at(plane, TransferReason::PresentUpload) == texels.size() && total(plane) == texels.size(), "present " + std::to_string(present + 1) + " of an overlay plane of " + std::to_string(texels.size()) + " bytes counted" + describe(plane));
+        planes.Release(0);
+    }
+    std::printf("transfer bytes summary: a display buffer of %llu bytes and an overlay plane of %llu bytes per present counted as present_upload\n", static_cast<unsigned long long>(BlockBytes), static_cast<unsigned long long>(texels.size()));
 }
 
 std::uint32_t* NewBuffer() {
@@ -354,6 +397,7 @@ int main(int argc, char** argv) {
             if (!device) return VulkanTestSkipped;
             PerformanceTrace::SetOverlayTotals(true);
             StorageImage(*device);
+            PresentUploads(*device);
             PerformanceTrace::SetOverlayTotals(false);
             if (device->graphicsContext().hostImportAlignment == 0) {
                 std::puts("transfer bytes summary: skipped, the device has no host memory import, so written buffers are not staged");
