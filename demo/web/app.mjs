@@ -495,8 +495,15 @@ async function createZipSink(name, current) {
 $("convert").onclick = async () => {
   if ($("convert").disabled) return;
   const currentWorker = worker;
+  const count = selectedInputs.length;
   let preparingOutput = true;
   working = true;
+  progressState = count > 1
+    ? { phaseKey: "phasePreparingConversion", fileKey: "batchArchiveName", fileValues: { count } }
+    : { phaseKey: "phasePreparingConversion" };
+  $("current-file").textContent = count === 1 ? selectedInputs[0].name : "";
+  $("percent").textContent = "";
+  $("progress").removeAttribute("value");
   $("error").hidden = true;
   lock(true);
   update();
@@ -535,6 +542,7 @@ $("convert").onclick = async () => {
     }
     if (currentWorker !== worker) return;
     if (error.name === "AbortError") {
+      progressState = null;
       $("cancel").hidden = true;
       working = false;
       lock(false);

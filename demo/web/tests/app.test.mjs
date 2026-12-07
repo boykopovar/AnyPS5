@@ -1082,6 +1082,35 @@ test("failure to start conversion still aborts the prepared output", async t => 
   assert.equal(get("selection").hidden, true);
   assert.equal(get("cancel").hidden, true);
   assert.match(get("error").children[0].textContent, /Could not start conversion/);
+  const report = get("error").children[1].children[1].textContent;
+  assert.ok(report.includes(translate("en", "reportPhase", { phase: translate("en", "phasePreparingConversion") })));
+  assert.ok(report.includes(translate("en", "reportInput", { input: "first.zip" })));
+});
+
+test("batch conversion replaces inspection progress before the worker replies", async t => {
+  const { get, workers } = await setup(t, "conversion-initial-progress");
+  get("file").files = [{ name: "first.zip" }, { name: "second.zip" }];
+  get("file").onchange();
+  const worker = workers.at(-1);
+  await worker.onmessage({ data: { type: "progress", phaseKey: "inspectingFiles", appName: "second.zip", completed: 1, total: 1 } });
+  await inspect(worker, 2);
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+
+  await get("convert").onclick();
+
+  assert.equal(get("status").hidden, false);
+  assert.equal(get("phase").textContent, translate("en", "phasePreparingConversion"));
+  assert.equal(get("current-file").textContent, translate("en", "batchArchiveName", { count: 2 }));
+  assert.equal(get("progress").value, undefined);
+  assert.equal(get("percent").textContent, "");
+  get("locale").onclick();
+  assert.equal(get("phase").textContent, translate("de", "phasePreparingConversion"));
+  assert.equal(get("current-file").textContent, translate("de", "batchArchiveName", { count: 2 }));
+
+  await worker.onmessage({ data: { type: "progress", phaseKey: "phaseDownloadingLibraries", completed: 1, total: 2 } });
+  assert.equal(get("phase").textContent, translate("de", "phaseDownloadingLibraries"));
+  assert.equal(get("percent").textContent, "50%");
 });
 
 for (const supported of [false, true]) {
