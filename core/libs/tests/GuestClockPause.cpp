@@ -310,7 +310,7 @@ static void SleepSpanningTwoPausesRetriesAnEarlyWake() {
             break;
         default:
             Require(calls == 3 && nanos <= second);
-            std::this_thread::sleep_for(std::chrono::nanoseconds(nanos));
+            SpinGuest(nanos);
             break;
         }
     });
