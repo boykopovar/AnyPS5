@@ -19,6 +19,7 @@
 #include <deque>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 static constexpr int ERROR_INVALID_ID = static_cast<int>(0x817B1100);
 static constexpr int ERROR_NULL_POINTER = static_cast<int>(0x817B1225);
@@ -48,6 +49,8 @@ struct Http2Handle {
     std::shared_ptr<Http2::Request> transport;
     std::shared_ptr<Http2::Capacity> capacity;
     bool webSocket = false;
+    bool hasCompletion = false;
+    std::vector<int> children;
 };
 
 static std::atomic<int> g_nextHandle{1};
@@ -64,18 +67,34 @@ static Http2Handle* FindAnyHandle(int id) {
     return entry != g_handles.end() ? &entry->second : nullptr;
 }
 
-static void ReleaseOwnedHandles(int owner, bool terminated) {
-    for (;;) {
-        auto child = g_handles.end();
-        for (auto entry = g_handles.begin(); entry != g_handles.end(); ++entry) {
-            if (entry->second.owner == owner) { child = entry; break; }
+static void AttachChild(int owner, int childId) {
+    if (auto* parent = FindAnyHandle(owner)) parent->children.push_back(childId);
+}
+
+static void DetachChild(int owner, int childId) {
+    auto* parent = FindAnyHandle(owner);
+    if (!parent) return;
+    for (std::size_t i = 0; i < parent->children.size(); ++i) {
+        if (parent->children[i] == childId) {
+            parent->children[i] = parent->children.back();
+            parent->children.pop_back();
+            return;
         }
-        if (child == g_handles.end()) return;
-        const int id = child->first;
+    }
+}
+
+static void ReleaseOwnedHandles(int owner, bool terminated) {
+    auto* ownerHandle = FindAnyHandle(owner);
+    if (!ownerHandle || ownerHandle->children.empty()) return;
+    std::vector<int> children = std::move(ownerHandle->children);
+    ownerHandle->children.clear();
+    for (const int id : children) {
+        if (FindAnyHandle(id) == nullptr) continue;
         ReleaseOwnedHandles(id, terminated);
-        auto& handle = g_handles.at(id);
-        if (handle.transport) handle.transport->Stop(terminated);
-        {
+        auto* current = FindAnyHandle(id);
+        if (current == nullptr) continue;
+        if (current->transport) current->transport->Stop(terminated);
+        if (current->hasCompletion) {
             std::lock_guard lock(g_completionsMutex);
             g_completions.erase(id);
         }
@@ -113,6 +132,7 @@ static int CompleteAsync(const char* function, int req_id, const void* postData,
     Http2AsyncResult completion{};
     completion.req_id = req_id;
     completion.result = result;
+    handle->hasCompletion = true;
     g_completions[req_id].push_back(completion);
     return 0;
 }
@@ -181,6 +201,20 @@ static std::shared_ptr<Http2::Request> Transport(int id, bool create) {
     return handle->transport;
 }
 
+static std::shared_ptr<Http2::Request> ReadyTransport(int req_id, int& status) {
+    std::lock_guard lock(g_handlesMutex);
+    const auto* handle = FindHandle(req_id, Http2Kind::Request);
+    if (!handle) {
+        status = ERROR_INVALID_ID;
+        return nullptr;
+    }
+    if (!handle->transport) {
+        status = ERROR_NOT_CONNECTED;
+        return nullptr;
+    }
+    return handle->transport;
+}
+
 
 extern "C" {
 
@@ -205,6 +239,7 @@ int APS5_VABI sceHttp2CreateRequestWithURL(int tmpl_id, const char* method, cons
     handle.url = url;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
+    AttachChild(tmpl_id, id);
     return id;
 }
 
@@ -222,6 +257,7 @@ int APS5_VABI sceHttp2CreateTemplate(int lib_http2_ctx_id, const char* user_agen
     handle.settings.userAgent = user_agent;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
+    AttachChild(lib_http2_ctx_id, id);
     return id;
 }
 
@@ -229,32 +265,32 @@ int APS5_VABI sceHttp2DeleteRequest(int req_id) {
     std::lock_guard lock(g_handlesMutex);
     auto* handle = FindHandle(req_id, Http2Kind::Request);
     if (!handle) return ERROR_INVALID_ID;
+    const int owner = handle->owner;
     if (handle->transport) handle->transport->Stop(false);
-    {
+    if (handle->hasCompletion) {
         std::lock_guard completionsLock(g_completionsMutex);
         g_completions.erase(req_id);
     }
     g_handles.erase(req_id);
+    DetachChild(owner, req_id);
     return 0;
 }
 
 int APS5_VABI sceHttp2DeleteTemplate(int tmpl_id) {
     std::lock_guard lock(g_handlesMutex);
-    if (!FindHandle(tmpl_id, Http2Kind::Template)) return ERROR_INVALID_ID;
+    const auto* tmpl = FindHandle(tmpl_id, Http2Kind::Template);
+    if (!tmpl) return ERROR_INVALID_ID;
+    const int owner = tmpl->owner;
     ReleaseOwnedHandles(tmpl_id, false);
     g_handles.erase(tmpl_id);
+    DetachChild(owner, tmpl_id);
     return 0;
 }
 
 int APS5_VABI sceHttp2GetAllResponseHeaders(int req_id, char** header, size_t* header_size) {
-    {
-        std::lock_guard lock(g_handlesMutex);
-        const auto* handle = FindHandle(req_id, Http2Kind::Request);
-        if (!handle) return ERROR_INVALID_ID;
-        if (!handle->transport) return ERROR_NOT_CONNECTED;
-    }
-    const auto request = Transport(req_id, false);
-    return request ? request->Headers(header, header_size) : ERROR_INVALID_ID;
+    int status = 0;
+    const auto request = ReadyTransport(req_id, status);
+    return request ? request->Headers(header, header_size) : status;
 }
 
 int APS5_VABI sceHttp2GetAllTrailingHeaders(int req_id, char** header, size_t* header_size) {
@@ -263,14 +299,9 @@ int APS5_VABI sceHttp2GetAllTrailingHeaders(int req_id, char** header, size_t* h
 }
 
 int APS5_VABI sceHttp2GetResponseContentLength(int req_id, int* result, uint64_t* content_length) {
-    {
-        std::lock_guard lock(g_handlesMutex);
-        const auto* handle = FindHandle(req_id, Http2Kind::Request);
-        if (!handle) return ERROR_INVALID_ID;
-        if (!handle->transport) return ERROR_NOT_CONNECTED;
-    }
-    const auto request = Transport(req_id, false);
-    return request ? request->ContentLength(result, content_length) : ERROR_INVALID_ID;
+    int status = 0;
+    const auto request = ReadyTransport(req_id, status);
+    return request ? request->ContentLength(result, content_length) : status;
 }
 
 int APS5_VABI sceHttp2GetStatusCode(int req_id, int* status_code) {
@@ -552,6 +583,7 @@ int APS5_VABI sceHttp2WebSocketCreateRequest(std::int32_t templateId, const char
     handle.webSocket = true;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
+    AttachChild(templateId, id);
     return id;
 }
 
