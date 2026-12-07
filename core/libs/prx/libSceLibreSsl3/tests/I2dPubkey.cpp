@@ -450,7 +450,10 @@ void TestUnsupportedKeyTypes() {
     EcKey* secp521 = EC_KEY_new_by_curve_name_nid_postfix(Secp521r1);
     Require(secp521 != nullptr);
     Require(EVP_PKEY_assign_nid_postfix(ecKey, EcType, secp521) == 1);
-    RequireNotImplemented(ecKey);
+    ERR_clear_error_nid_postfix();
+    Require(i2d_PUBKEY_nid_postfix(ecKey, nullptr) == -1);
+    ExpectError(ErrLibEc, ErrRPassedNullParameter);
+    ExpectError(ErrLibX509, X509RPublicKeyEncodeError);
     EVP_PKEY_free_nid_disambig1_nid_postfix(ecKey);
 }
 
