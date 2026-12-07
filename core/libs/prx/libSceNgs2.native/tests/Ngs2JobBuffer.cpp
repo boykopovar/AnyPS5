@@ -722,6 +722,51 @@ static void TestEmptySetupPort() {
     ResetBuffers(firstBuffer);
 }
 
+static std::uint32_t MatrixLevelCount(std::uintptr_t voice) {
+    Ngs2VoiceMatrixInfo info{};
+    Require(sceNgs2VoiceGetMatrixInfo(voice, 0, &info, sizeof(info)) == SCE_NGS2_OK);
+    return info.num_levels;
+}
+
+static void TestBufferedEmptyMatrixLevels() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto controlled = Sampler(setup.system, false);
+    const auto commanded = Sampler(setup.system, false);
+    const float level = 0.5f;
+    for (const auto voice : {controlled, commanded}) {
+        Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 1, &level});
+        Require(MatrixLevelCount(voice) == 1);
+    }
+    unsigned accepted = 0;
+    peer.action = [&](unsigned tick) {
+        if (tick != 0) return;
+        try {
+            Control(controlled, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 0, &level});
+            ++accepted;
+        } catch (const std::invalid_argument&) {
+        }
+        Ngs2VoiceCommand command{};
+        command.id = 5;
+        command.type = 0x11;
+        command.count = 0;
+        command.value.levels = &level;
+        try {
+            Require(sceNgs2VoiceRunCommands(commanded, &command, 1) == SCE_NGS2_OK);
+            ++accepted;
+        } catch (const std::invalid_argument&) {
+        }
+    };
+    RenderGrain(setup.system);
+    Require(accepted == 2);
+    for (const auto voice : {controlled, commanded}) Require(MatrixLevelCount(voice) == 0);
+    RenderGrain(setup.system);
+    for (const auto voice : {controlled, commanded}) Require(MatrixLevelCount(voice) == 0);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static void TestPendingPatchDestroyedDest() {
     const auto firstBuffer = usedBuffers;
     PeerAction peer;
@@ -899,7 +944,8 @@ int main(int argc, char** argv) {
     TestEmptySetupPort();
     TestPendingPatchDestroyedDest();
     TestBlockQueueRace();
-    cases += 7;
+    TestBufferedEmptyMatrixLevels();
+    cases += 8;
     std::printf("NGS2 worker buffering: %u scenarios passed\n", cases + 1);
     return 0;
 }

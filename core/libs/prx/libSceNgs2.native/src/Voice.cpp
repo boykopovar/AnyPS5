@@ -567,6 +567,7 @@ static bool SetupPending(const Ngs2Voice& voice) {
 }
 
 static Ngs2MatrixControl CaptureMatrixControl(const Ngs2Voice& voice, std::uint32_t index, const float* levels, std::uint32_t count) {
+    if (count == 0 && index < voice.matrices.size() && PendingChannels(voice) == 0) return {index, {}};
     if (index >= voice.matrices.size() || count == 0 || count > NGS2_MAX_RACK_CHANNELS * NGS2_MAX_RACK_CHANNELS || levels == nullptr) APS5_INVALID_ARG_EX;
     Ngs2MatrixControl result{index, std::vector<float>(count)};
     if (!ReadGuestBytes(result.levels.data(), levels, result.levels.size() * sizeof(float))) {
