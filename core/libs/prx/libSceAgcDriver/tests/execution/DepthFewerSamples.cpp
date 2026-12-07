@@ -631,6 +631,11 @@ int main(int argc, char** argv) {
                 if ((context.sampleLocationSampleCounts & samples) != 0u && AgcDriver::Graphics::SampleLocationsCompatibleDepth(context, AgcDriver::Graphics::HostDepthFormat(context, VK_FORMAT_D32_SFLOAT_S8_UINT), samples)) LocatedSampleCounts |= samples;
             }
         }
+        const bool aliased = argc == 2 && std::string_view(argv[1]) == "--aliased-target-locations";
+        if (aliased && (!SampleRateShading || !Placed(0xa66au, 2u))) {
+            std::puts("skipped, the aliased target case needs sampleRateShading and VK_EXT_sample_locations for two samples");
+            return VulkanTestSkipped;
+        }
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Registered(PixelHeader, WhitePixelCode.data(), sizeof(WhitePixelCode), 1);
         const std::array<ShaderRegister, 3> pixelContext{{{0x203, 0x800}, {0x1c4, 9}, {0x1b6, 0}}};
@@ -651,11 +656,7 @@ int main(int argc, char** argv) {
             std::puts("a color draw that replaces the stencil of a two-sample target under a four-sample rasterizer was refused by name");
             return 0;
         }
-        if (argc == 2 && std::string_view(argv[1]) == "--aliased-target-locations") {
-            if (!SampleRateShading || !Placed(0xa66au, 2u)) {
-                std::puts("skipped, the aliased target case needs sampleRateShading and VK_EXT_sample_locations for two samples");
-                return VulkanTestSkipped;
-            }
+        if (aliased) {
             AliasedTallerTargetRefusedThenShutdown();
             std::puts("a color draw over a two-sample target whose same-address alias was drawn after it was refused for its unrecorded sample locations");
             return 0;
