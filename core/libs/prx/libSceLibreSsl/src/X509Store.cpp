@@ -3,6 +3,7 @@
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
@@ -289,6 +290,21 @@ bool ReadHostName(const char* name, std::size_t length, std::string& host) {
     return true;
 }
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+void AdjustCertReferences(LibreSslX509* certificate, std::int32_t delta, const char* function) {
+    auto* const references = reinterpret_cast<std::int32_t*>(
+        reinterpret_cast<unsigned char*>(certificate) + offsetof(LibreSslX509, references));
+    const ErrnoGuard savedErrno;
+    const GuestArena::HostWrite write(references, sizeof(*references));
+    if (!write.Open() || !GuestWritable_nid_no_patch(references, sizeof(*references)))
+        throw std::invalid_argument(std::string(function) + ": unwritable guest memory");
+    std::atomic_ref<std::int32_t>(*references).fetch_add(delta, std::memory_order_relaxed);
+}
+
 } // namespace
 
 extern "C" {
@@ -358,6 +374,7 @@ LibreSslX509Lookup* APS5_VABI X509_STORE_add_lookup_nid_postfix(LibreSslX509Stor
     auto* lookupMethods = static_cast<Stack*>(CopyGuestRecord(store, __func__).lookupMethods);
     if (auto* existing = FindLookup(lookupMethods, method, __func__)) return existing;
     if (!method) throw std::invalid_argument(std::string(__func__) + ": null method");
+    const auto guestMethod = CopyGuestRecord(method, __func__);
     auto* lookup = static_cast<LibreSslX509Lookup*>(malloc_nid_postfix(sizeof(LibreSslX509Lookup)));
     if (!lookup) return nullptr;
     lookup->init = 0;
@@ -365,7 +382,7 @@ LibreSslX509Lookup* APS5_VABI X509_STORE_add_lookup_nid_postfix(LibreSslX509Stor
     lookup->method = method;
     lookup->methodData = nullptr;
     lookup->storeContext = nullptr;
-    if (method->newItem && !reinterpret_cast<LookupCallback>(method->newItem)(lookup)) {
+    if (guestMethod.newItem && !reinterpret_cast<LookupCallback>(guestMethod.newItem)(lookup)) {
         free_nid_postfix(lookup);
         return nullptr;
     }
@@ -414,8 +431,9 @@ int APS5_VABI X509_VERIFY_PARAM_set1_host_nid_postfix(LibreSslX509VerifyParam* p
 int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSslX509* certificate) {
     if (!certificate) return 0;
     if (!store) throw std::invalid_argument("X509_STORE_add_cert: null store");
-    auto* objects = static_cast<Stack*>(store->objects);
+    auto* objects = static_cast<Stack*>(CopyGuestRecord(store, __func__).objects);
     if (!objects) throw std::invalid_argument("X509_STORE_add_cert: null store objects");
+    CopyGuestRecord(certificate, __func__);
     auto* object = static_cast<LibreSslX509Object*>(malloc_nid_postfix(sizeof(LibreSslX509Object)));
     if (!object) {
         LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
@@ -424,7 +442,12 @@ int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSsl
     object->type = LibreSslX509LookupX509;
     object->padding = 0;
     object->data = certificate;
-    std::atomic_ref<std::int32_t>(certificate->references).fetch_add(1, std::memory_order_relaxed);
+    try {
+        AdjustCertReferences(certificate, 1, __func__);
+    } catch (...) {
+        free_nid_postfix(object);
+        throw;
+    }
     bool stored = false;
     try {
         if (FindObject(objects, object)) {
@@ -435,12 +458,12 @@ int APS5_VABI X509_STORE_add_cert_nid_postfix(LibreSslX509Store* store, LibreSsl
             LibreSslPutError_nid_no_patch(X509Library, AnyFunction, MallocFailure);
         }
     } catch (...) {
-        std::atomic_ref<std::int32_t>(certificate->references).fetch_sub(1, std::memory_order_relaxed);
+        AdjustCertReferences(certificate, -1, __func__);
         free_nid_postfix(object);
         throw;
     }
     if (!stored) {
-        std::atomic_ref<std::int32_t>(certificate->references).fetch_sub(1, std::memory_order_relaxed);
+        AdjustCertReferences(certificate, -1, __func__);
         free_nid_postfix(object);
         return 0;
     }
