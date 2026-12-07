@@ -1,3 +1,4 @@
+#include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
@@ -26,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <memory>
 #include <span>
 #include <string>
 #include <vector>
@@ -34,6 +36,16 @@ namespace AgcDriver {
 
 struct VulkanDeviceTestAccess {
     static Graphics::Context ContextOf(const VulkanDevice& device) { return device.graphicsContext(); }
+};
+
+}
+
+namespace AgcDriver::DriverDetail {
+
+struct DriverTestAccess {
+    static void StoreFill(const std::shared_ptr<VulkanDevice>& device, std::uint64_t address, std::size_t bytes, const std::array<std::uint32_t, 4>& pattern) {
+        Driver::Get().storeBufferFill(0, address, bytes, pattern, device, false, true);
+    }
 };
 
 }
@@ -357,13 +369,50 @@ bool ExpectWholeRows(AgcDriver::VulkanDevice& device) {
     return true;
 }
 
+bool ExpectFillClear(AgcDriver::VulkanDevice& device) {
+    Block block(RegionBytes);
+    std::fill(block.data, block.data + block.bytes, Initial);
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    if (AgcDriver::Graphics::HostImportFor(context, block.Address(), block.bytes) == nullptr) return false;
+    const auto tall = DecodeTarget(block, Tall);
+    const auto targetBytes = Tall.Bytes();
+    constexpr std::array<std::uint32_t, 4> fill{0x3c3c3c3cu, 0x3c3c3c3cu, 0x3c3c3c3cu, 0x3c3c3c3cu};
+    constexpr VkRect2D band{{8, 16}, {16, 16}};
+    Draw(device, tall, Tall, Program(0, false), Seed);
+    device.WaitIdle();
+    const auto target = AgcDriver::Graphics::StorageTexture::FindLive(block.Address(), targetBytes);
+    Require(target != nullptr, "the seed draw left no live linear target");
+    Require(target->SetReadTrappedForTest(true), "the read trap flag was not set");
+    const std::shared_ptr<AgcDriver::VulkanDevice> shared(&device, [](AgcDriver::VulkanDevice*) {});
+    AgcDriver::DriverDetail::DriverTestAccess::StoreFill(shared, block.Address(), targetBytes, fill);
+    Require(!target->ReadTrappedForTest(), "a whole-image fill left the read trap set");
+    AgcDriver::Graphics::StorageTexture::TakeDrawnStoreCounts();
+    Draw(device, tall, Tall, Program(1, true), band);
+    device.WaitIdle();
+    const auto stored = AgcDriver::Graphics::StorageTexture::TakeDrawnStoreCounts();
+    std::vector<std::uint8_t> bytes(targetBytes);
+    AgcDriver::GuestMemory::Read(block.Address(), std::as_writable_bytes(std::span(bytes)), 1);
+    std::size_t wrongDrawn = 0, wrongFill = 0;
+    for (std::uint32_t y = 0; y < Tall.height; ++y) {
+        for (std::uint32_t x = 0; x < Tall.width; ++x) {
+            const auto* pixel = bytes.data() + (static_cast<std::size_t>(y) * Tall.width + x) * 16u;
+            if (Inside(band, x, y)) wrongDrawn += HoldsOutput(pixel, x, y, 1.0f) ? 0u : 1u;
+            else wrongFill += Holds(pixel, 0x3c) ? 0u : 1u;
+        }
+    }
+    std::printf("linear target rectangle bound, whole-image fill clear: %llu drawn stores, wrong drawn pixels %zu, wrong fill pixels %zu\n", static_cast<unsigned long long>(stored.stores), wrongDrawn, wrongFill);
+    Require(stored.stores == 1, "a draw after a whole-image fill clear was not stored over its drawn rectangle");
+    Require(wrongDrawn == 0 && wrongFill == 0, "the fill clear and the draw did not reach guest memory");
+    return true;
+}
+
 }
 
 int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
-        if (!Expect(*device) || !ExpectManyRows(*device) || !ExpectWholeRows(*device)) {
+        if (!Expect(*device) || !ExpectManyRows(*device) || !ExpectWholeRows(*device) || !ExpectFillClear(*device)) {
             std::puts("linear target rectangle bound test skipped: no host import on this device");
             return VulkanTestSkipped;
         }
