@@ -496,7 +496,8 @@ void Amd64OnlyConverter::_convertSegment(
 
     std::set<std::size_t> pendingIndices;
     for (const auto& item : pending)
-        pendingIndices.insert(item.Index);
+        if (!item.Substitution.Optional)
+            pendingIndices.insert(item.Index);
     std::set<std::size_t> claimed;
     std::set<std::size_t> consumed;
 
