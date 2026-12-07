@@ -3,6 +3,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "VulkanTestDevice.hpp"
@@ -108,6 +109,20 @@ constexpr std::uint32_t TwoSamples = 0x00100001u;
 constexpr std::uint32_t FourSamples = 0x0020c002u;
 constexpr std::uint32_t StandardTwoSampleLocations = 0xcc44u;
 constexpr std::uint32_t EqaaAnchors = 0x00052202u;
+constexpr std::uint32_t StandardFourSampleLocations = 0x622ae6aeu;
+
+bool SampleRateShading = false;
+VkSampleCountFlags LocatedSampleCounts = 0;
+
+bool Placed(std::uint32_t locations, std::uint32_t samples) {
+    const bool standard = samples == 2u ? (locations & 0xffffu) == StandardTwoSampleLocations : locations == StandardFourSampleLocations;
+    return standard || (LocatedSampleCounts & samples) != 0u;
+}
+
+bool Runs(bool supported, const char* skipped) {
+    if (!supported) std::puts(skipped);
+    return supported;
+}
 
 struct DrawOptions {
     std::uintptr_t color = 0;
@@ -560,6 +575,11 @@ int main(int argc, char** argv) {
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
+            const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(*device);
+            SampleRateShading = context.sampleRateShading;
+            for (const std::uint32_t samples : {2u, 4u}) {
+                if ((context.sampleLocationSampleCounts & samples) != 0u && AgcDriver::Graphics::SampleLocationsCompatibleDepth(context, AgcDriver::Graphics::HostDepthFormat(context, VK_FORMAT_D32_SFLOAT_S8_UINT), samples)) LocatedSampleCounts |= samples;
+            }
         }
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Registered(PixelHeader, WhitePixelCode.data(), sizeof(WhitePixelCode), 1);
@@ -570,12 +590,7 @@ int main(int argc, char** argv) {
         Registered(StorePixelHeader, StorePixelCode.data(), sizeof(StorePixelCode), 1);
         AgcDriverResolveShaderAbi_nid_postfix(&StorePixelHeader.shader, pixelContext, {});
         StoredSamplesFollowLeadingCoverage(0xa66acc44u, "four coverage samples whose first two sit at the standard two-sample locations");
-        try {
-            StoredSamplesFollowLeadingCoverage(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2)");
-        } catch (const std::exception& error) {
-            if (std::string_view(error.what()).find("custom sample locations require VK_EXT_sample_locations support") == std::string_view::npos) throw;
-            std::puts("the custom two-sample locations case is skipped, the device lacks VK_EXT_sample_locations for two samples");
-        }
+        if (Runs(Placed(0x22eea66au, 2u), "the custom two-sample locations case is skipped, the device lacks VK_EXT_sample_locations for two samples")) StoredSamplesFollowLeadingCoverage(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2)");
         RegisterConstantPrograms();
         {
             GuestAllocations::Mutation mutation;
@@ -587,19 +602,16 @@ int main(int argc, char** argv) {
             return 0;
         }
         std::fill(EqaaCmask, EqaaCmask + ColorBlockBytes, std::byte{0xff});
-        CoverFollowsAnchoredStencil(0x622ae6aeu, "the standard four-sample locations");
-        CoverFollowsAnchoredStencil(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
-        CoverFollowsAnchoredStencil(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317), whose samples 2 and 3 are assumed to take the lower stored sample of a tie");
-        ReusedTwinFollowsEachSource(0x622ae6aeu, "two color draws in one submission reusing one expanded depth target after different stencil fills");
-        try {
-            SourceCopyNamesItsRenderedLocations(0xa66au, true, 0x622ae6aeu, "a target stored at two samples at (-6,6) and (6,-6), read by a color draw at the standard four-sample locations");
-        } catch (const std::exception& error) {
-            if (std::string_view(error.what()).find("custom sample locations require VK_EXT_sample_locations support") == std::string_view::npos) throw;
-            std::puts("the custom two-sample source locations case is skipped, the device lacks VK_EXT_sample_locations for two samples");
+        if (Runs(SampleRateShading, "the color-writing draws over the two-sample target are skipped, the device lacks sampleRateShading")) {
+            if (Runs(Placed(StandardFourSampleLocations, 2u), "the standard four-sample locations case of the stencil-testing color draws is skipped, the device lacks VK_EXT_sample_locations for its leading two samples")) CoverFollowsAnchoredStencil(StandardFourSampleLocations, "the standard four-sample locations");
+            if (Runs(Placed(0x4cc4a66au, 2u) && Placed(0x4cc4a66au, 4u), "the custom (-6,6), (6,-6), (4,-4), (-4,4) locations case of the stencil-testing color draws is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) CoverFollowsAnchoredStencil(0x4cc4a66au, "four coverage samples at (-6,6), (6,-6), (4,-4) and (-4,4), each nearer one stored sample");
+            if (Runs(Placed(0x22eea66au, 2u) && Placed(0x22eea66au, 4u), "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stencil-testing color draws is skipped, the device lacks VK_EXT_sample_locations for its sample counts")) CoverFollowsAnchoredStencil(0x22eea66au, "four coverage samples at (-6,6), (6,-6), (-2,-2) and (2,2) (PPSA01317), whose samples 2 and 3 are assumed to take the lower stored sample of a tie");
+            ReusedTwinFollowsEachSource(StandardFourSampleLocations, "two color draws in one submission reusing one expanded depth target after different stencil fills");
+            if (Runs(Placed(0xa66au, 2u), "the custom two-sample source locations case is skipped, the device lacks VK_EXT_sample_locations for two samples")) SourceCopyNamesItsRenderedLocations(0xa66au, true, StandardFourSampleLocations, "a target stored at two samples at (-6,6) and (6,-6), read by a color draw at the standard four-sample locations");
+            if (Runs(Placed(0x22eea66au, 4u), "the custom (-6,6), (6,-6), (-2,-2), (2,2) locations case of the stored-sample copy is skipped, the device lacks VK_EXT_sample_locations for four samples")) SourceCopyNamesItsRenderedLocations(StandardTwoSampleLocations, false, 0x22eea66au, "a target stored at the standard two-sample locations, read by a color draw at (-6,6), (6,-6), (-2,-2) and (2,2)");
         }
-        SourceCopyNamesItsRenderedLocations(StandardTwoSampleLocations, false, 0x22eea66au, "a target stored at the standard two-sample locations, read by a color draw at (-6,6), (6,-6), (-2,-2) and (2,2)");
         MemoryWritingPixelShaderRefusedThenShutdown();
-        std::puts("a two-sample stencil target under a four-sample rasterizer kept the coverage of the first two samples for draws that write no color, gave color-writing draws each coverage sample's nearest stored sample, and refused a pixel shader that stores to memory");
+        std::puts(SampleRateShading ? "a two-sample stencil target under a four-sample rasterizer kept the coverage of the first two samples for draws that write no color, gave color-writing draws each coverage sample's nearest stored sample, and refused a pixel shader that stores to memory" : "a two-sample stencil target under a four-sample rasterizer kept the coverage of the first two samples for draws that write no color and refused a pixel shader that stores to memory");
         return 0;
     } catch (const std::exception& error) {
         try { AgcDriverShutdown_nid_postfix(); } catch (...) {}
