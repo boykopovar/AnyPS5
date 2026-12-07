@@ -98,7 +98,6 @@ constexpr int AnyFunction = 0xfff;
 
 constexpr int ErrRMallocFailure = 65;
 constexpr int ErrREcLib = 16;
-constexpr int ErrRPassedNullParameter = 67;
 constexpr int Asn1RTooLong = 155;
 constexpr int EcRInvalidForm = 104;
 constexpr int EcRMissingParameters = 124;
@@ -218,10 +217,7 @@ bool EncodeEc(const EcKey* ec, std::vector<unsigned char>& output) {
     const LibreSslAsn1Object* curveObject = LibreSsl3::IsNamedCurve(curve) ? LibreSsl3::ObjectByNid(curve) : nullptr;
     if (!curveObject || curveObject->length <= 0 || !curveObject->data)
         NotImplemented_nid_no_patch("i2d_PUBKEY of an EC group without a LibreSSL curve name");
-    if (!publicKey) {
-        PutError(ErrLibEc, ErrRPassedNullParameter);
-        return false;
-    }
+    if (!publicKey) GuestFault_nid_no_patch("i2d_PUBKEY");
     const std::size_t length = EC_POINT_point2oct_nid_postfix(
         group, publicKey, conversionForm, nullptr, 0, nullptr);
     if (length == 0) {

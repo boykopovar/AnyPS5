@@ -234,7 +234,6 @@ constexpr std::uint32_t ObjectTag = 6;
 constexpr std::uint32_t SequenceTag = 16;
 constexpr std::int32_t NamedCurveFlag = 1;
 
-
 void PutError(int reason) {
     LibreSslPutError_nid_no_patch(EcLibrary, AnyFunction, reason);
 }
