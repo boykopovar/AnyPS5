@@ -159,6 +159,25 @@ static void CheckTiltCorrection(int handle) {
     PadPublishInput_nid_postfix(PadInputState{});
 }
 
+static void CheckResetOrientationStartsFromReset(int handle) {
+    Require(scePadSetTiltCorrectionState(handle, false) == PAD_OK);
+    Require(scePadSetAngularVelocityBiasCorrectionState(handle, false) == PAD_OK);
+    PadInputState turning;
+    turning.hasMotion = true;
+    turning.accel = {0.0f, 9.80665f, 0.0f};
+    turning.gyro = {0.0f, 0.0f, 2.0f};
+    PadPublishInput_nid_postfix(turning);
+    PadData data{};
+    Require(scePadReadState(handle, &data) == PAD_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    Require(scePadReadState(handle, &data) == PAD_OK);
+    Require(std::fabs(data.orientation_z) < 0.025f && data.orientation_w > 0.999f);
+    PadPublishInput_nid_postfix(PadInputState{});
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    Require(scePadSetTiltCorrectionState(handle, true) == PAD_OK);
+}
+
 static void CheckAngularVelocityDeadband(int handle) {
     PadInputState moving;
     moving.hasMotion = true;
@@ -1705,16 +1724,33 @@ static void CheckQueuedMotionSampleTimes(int handle) {
     Require(scePadSetMotionSensorState(handle, false) == PAD_OK);
 }
 
+static void RequireReadCountMatchesInformation(int handle) {
+    PadControllerInformation info{};
+    Require(scePadGetControllerInformation(handle, &info) == PAD_OK);
+    PadData data{};
+    Require(scePadReadState(handle, &data) == PAD_OK);
+    Require(data.connected == info.connected && data.connected_count == info.connectedCount);
+}
+
 static void CheckSecondPortConnection(int user) {
     PadControllerInformation info{};
+    constexpr int noHandle = static_cast<int>(0x80920008);
+    const bool firstWasOpen = scePadGetHandle(user, 0, 0) != noHandle;
+    const int first = firstWasOpen ? scePadGetHandle(user, 0, 0) : scePadOpen_nid_postfix(user, PAD_PORT_TYPE_STANDARD, 0, nullptr);
+    Require(first > 0);
     const int second = scePadOpen_nid_postfix(user + 1, PAD_PORT_TYPE_STANDARD, 0, nullptr);
     Require(second > 0);
     PadSetPortConnected_nid_postfix(1, false);
     Require(scePadGetControllerInformation(second, &info) == PAD_OK && !info.connected && info.connectedCount == 0);
+    RequireReadCountMatchesInformation(first);
+    RequireReadCountMatchesInformation(second);
     PadSetPortConnected_nid_postfix(1, true);
     Require(scePadGetControllerInformation(second, &info) == PAD_OK && info.connected && info.connectedCount == 1);
+    RequireReadCountMatchesInformation(first);
+    RequireReadCountMatchesInformation(second);
     PadSetPortConnected_nid_postfix(1, false);
     Require(scePadClose_nid_postfix(second) == PAD_OK);
+    if (!firstWasOpen) Require(scePadClose_nid_postfix(first) == PAD_OK);
 }
 
 int main() {
@@ -1847,6 +1883,7 @@ int main() {
     CheckSpecialPort(user, handle);
     CheckTiltCorrection(handle);
     CheckAngularVelocityDeadband(handle);
+    CheckResetOrientationStartsFromReset(handle);
     CheckTouchContact(handle);
     CheckTouchpadBoundsAndGyroClampingAudit(handle);
     CheckHandleQueries(user, handle);
