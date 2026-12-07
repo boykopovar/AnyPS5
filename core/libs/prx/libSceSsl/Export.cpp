@@ -88,6 +88,7 @@ constexpr int ErrorFatalAlert = static_cast<int>(0x8095f010);
 constexpr int ErrorWantPollIn = static_cast<int>(0x8095f013);
 constexpr int ErrorWantPollOut = static_cast<int>(0x8095f014);
 constexpr int ErrorSocketClosed = static_cast<int>(0x8095170d);
+constexpr int ErrorOutOfMemory = static_cast<int>(0x809517d5);
 constexpr int ErrorCallbackCheck = static_cast<int>(0x8095f0fd);
 constexpr int ErrorInvalidValue = static_cast<int>(0x8095f007);
 constexpr int ErrorBadLength = static_cast<int>(0x80951773);
@@ -617,12 +618,14 @@ void RegisterPeer(Session& session) {
     for (const auto* entry = certificate; entry && entry->raw.p; entry = entry->next)
         CheckBackend(mbedtls_x509_crt_parse_der(&chain->root, entry->raw.p, entry->raw.len), "SSL peer certificate copy failed");
     std::lock_guard lock(State().mutex);
+    std::vector<void*> peerHandles;
     for (const auto* entry = &chain->root; entry && entry->raw.p; entry = entry->next) {
         auto handle = std::make_unique<CertificateHandle>(CertificateHandle{chain, entry});
-        session.peerHandles.push_back(handle.get());
+        peerHandles.push_back(handle.get());
         chain->handles.push_back(handle.get());
         session.context->certificateHandles.push_back(std::move(handle));
     }
+    session.peerHandles = std::move(peerHandles);
     session.peer = std::move(chain);
 }
 
@@ -756,13 +759,18 @@ int APS5_VABI sceSslGetMemoryPoolStats(int sslCtxId, SceSsl::MemoryPoolStats* st
     std::lock_guard lock(state.mutex);
     const auto found = state.contexts.find(sslCtxId);
     if (found == state.contexts.end()) {
-        const SceSsl::MemoryPoolStats zeroStats{};
+        SceSsl::MemoryPoolStats zeroStats{};
+        std::memset(&zeroStats, 0, sizeof(zeroStats));
         if (!CopyGuestOut(stats, zeroStats)) return ErrorInvalidValue;
         return ErrorInvalidId;
     }
     auto& pool = found->second->pool;
     std::lock_guard poolLock(pool.mutex);
-    const SceSsl::MemoryPoolStats localStats = {pool.size, pool.peak, pool.current, 0};
+    SceSsl::MemoryPoolStats localStats{};
+    std::memset(&localStats, 0, sizeof(localStats));
+    localStats.poolSize = pool.size;
+    localStats.maxInuseSize = pool.peak;
+    localStats.currentInuseSize = pool.current;
     if (!CopyGuestOut(stats, localStats)) return ErrorInvalidValue;
     return 0;
 }
@@ -820,10 +828,7 @@ int APS5_VABI sceSslUnloadCert(int sslCtxId) {
     std::lock_guard lock(state.mutex);
     const auto found = state.contexts.find(sslCtxId);
     if (found == state.contexts.end()) {
-        const auto* parameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
-        std::uint32_t sdkVersion;
-        std::memcpy(&sdkVersion, parameters + 16, sizeof(sdkVersion));
-        return sdkVersion < 0x07500000 ? 0 : ErrorInvalidId;
+        return ApplicationCompiledSdkVersion() < 0x07500000 ? 0 : ErrorInvalidId;
     }
     auto& context = *found->second;
     context.authorities.clear();
@@ -841,7 +846,8 @@ int APS5_VABI sceSslGetCaList(int sslCtxId, SceSsl::CaList* output) {
     PoolScope scope(context.pool);
     const auto count = CertificateCount(context);
     if (!count) {
-        const SceSsl::CaList empty{};
+        SceSsl::CaList empty{};
+        std::memset(&empty, 0, sizeof(empty));
         if (!CopyGuestOut(output, empty)) return ErrorInvalidValue;
         return ErrorNotFound;
     }
@@ -851,7 +857,10 @@ int APS5_VABI sceSslGetCaList(int sslCtxId, SceSsl::CaList* output) {
     std::size_t index = 0;
     for (const auto& chain : snapshot.certificates) for (auto* handle : chain->handles) pointers[index++] = handle;
     context.caLists.emplace(pointers, std::move(snapshot));
-    const SceSsl::CaList result{pointers, static_cast<int>(count)};
+    SceSsl::CaList result{};
+    std::memset(&result, 0, sizeof(result));
+    result.certs = pointers;
+    result.num = static_cast<int>(count);
     if (!CopyGuestOut(output, result)) {
         context.caLists.erase(pointers);
         return ErrorInvalidValue;
@@ -871,7 +880,8 @@ int APS5_VABI sceSslFreeCaList(int sslCtxId, SceSsl::CaList* list) {
     if (found == context.caLists.end() || local.num < 0 || static_cast<std::size_t>(local.num) != found->second.count)
         throw std::invalid_argument("Invalid SSL CA list allocation");
     context.caLists.erase(found);
-    const SceSsl::CaList empty{};
+    SceSsl::CaList empty{};
+    std::memset(&empty, 0, sizeof(empty));
     if (!CopyGuestOut(list, empty)) return ErrorInvalidArg;
     return 0;
 }
@@ -983,8 +993,15 @@ namespace {
 int RunCallback(Session& session, std::unique_lock<std::mutex>& sessionLock, SslVerifyCallback callback, void* argument) {
     session.verifying = true;
     sessionLock.unlock();
-    const int decision = callback(session.contextHandle, session.failedOptions, session.peerHandles.data(),
-        static_cast<int>(session.peerHandles.size()), argument);
+    int decision;
+    try {
+        decision = callback(session.contextHandle, session.failedOptions, session.peerHandles.data(),
+            static_cast<int>(session.peerHandles.size()), argument);
+    } catch (const std::bad_alloc&) {
+        sessionLock.lock();
+        session.verifying = false;
+        throw;
+    }
     sessionLock.lock();
     session.verifying = false;
     return decision < 0 ? ErrorCallbackCheck : 0;
@@ -1063,7 +1080,11 @@ extern "C" {
 
 int APS5_VABI sceSslConnect(int sslConnectionId) {
     std::shared_ptr<Session> session;
-    return Establish(__func__, sslConnectionId, session);
+    try {
+        return Establish(__func__, sslConnectionId, session);
+    } catch (const std::bad_alloc&) {
+        return ErrorOutOfMemory;
+    }
 }
 
 int APS5_VABI sceSslRead(int sslConnectionId, void* buf, size_t len, int flags) {

@@ -139,6 +139,32 @@ static void SocketClosedDuringAWait() {
     Require(noticed[noticed.size() / 2] < std::chrono::milliseconds(35));
 }
 
+#ifdef _WIN32
+extern "C" void GuestSocketClosingForTests_nid_no_patch(void (*hook)(int descriptor));
+
+static int closingSelectResult = 0;
+static int closingSelectError = 0;
+
+static void SelectWhileClosing(int descriptor) {
+    GuestDescriptorSet read{};
+    read.Add(descriptor);
+    const GuestTimeval zero{0, 0};
+    *__error_nid_postfix() = 0;
+    closingSelectResult = select_nid_postfix(descriptor + 1, read.words.data(), nullptr, nullptr, &zero);
+    closingSelectError = *__error_nid_postfix();
+}
+
+static void SelectInsideASocketCloseFailsWithEbadf() {
+    const int socket = socket_nid_postfix(2, 2, 0);
+    Require(socket >= 0);
+    GuestSocketClosingForTests_nid_no_patch(SelectWhileClosing);
+    const int closed = close_nid_postfix(socket);
+    GuestSocketClosingForTests_nid_no_patch(nullptr);
+    Require(closed == 0);
+    Require(closingSelectResult == -1 && closingSelectError == GuestEbadf);
+}
+#endif
+
 static void Kqueues() {
     const int kq = kqueue_nid_postfix();
     Require(kq >= 0 && kq < GuestDescriptorLimit);
@@ -184,8 +210,8 @@ static void ReusedDescriptorNumberIsSelectedFresh() {
     Require(send_nid_postfix(reused, "r", 1, 0) == 1);
     GuestDescriptorSet read{};
     read.Add(reused);
-    const GuestTimeval none{0, 0};
-    Require(select_nid_postfix(reused + 1, read.words.data(), nullptr, nullptr, &none) == 1 && read.Has(reused));
+    const GuestTimeval second{1, 0};
+    Require(select_nid_postfix(reused + 1, read.words.data(), nullptr, nullptr, &second) == 1 && read.Has(reused));
     char byte{};
     Require(recv_nid_postfix(reused, &byte, sizeof(byte), 0) == 1 && byte == 'r');
     Require(close_nid_postfix(reused) == 0 && close_nid_postfix(held) == 0);
@@ -493,5 +519,8 @@ int main() {
         Require(*__error_nid_postfix() == GuestEbadf);
     }
     SocketClosedDuringAWait();
+#ifdef _WIN32
+    SelectInsideASocketCloseFailsWithEbadf();
+#endif
     ReusedDescriptorNumberIsSelectedFresh();
 }

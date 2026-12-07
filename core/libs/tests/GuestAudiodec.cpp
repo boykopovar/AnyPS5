@@ -22,6 +22,7 @@
 #endif
 
 #if defined(__linux__)
+#include <fcntl.h>
 #include <sys/resource.h>
 #include <sys/wait.h>
 #endif
@@ -475,6 +476,39 @@ void TestOversizedPcmCapacity(std::uint32_t type, Param& param, Info& info,
     Require(sceAudiodecDeleteDecoder(handle) == 0);
 }
 
+template <typename Param, typename Info>
+void TestRetryAfterSmallPcm(std::uint32_t type, Param& param, Info& info, const std::uint8_t* data, std::size_t size, std::uint32_t frameBytes) {
+    AudiodecCtrl ctrl{&param, &info, nullptr, nullptr};
+    const std::int32_t reference = sceAudiodecCreateDecoder(&ctrl, type);
+    const std::int32_t retried = sceAudiodecCreateDecoder(&ctrl, type);
+    Require(reference > 0 && retried > 0);
+    Streams streams;
+    Require(Decode(reference, ctrl, streams, data, size) == 0);
+    const std::uint32_t first = streams.au.ui_au_size;
+    Require(first > 0 && first < size);
+    Require(Decode(reference, ctrl, streams, data + first, size - first) == 0 && streams.pcm.ui_pcm_size == frameBytes);
+    const std::uint32_t second = streams.au.ui_au_size;
+    const std::vector<std::uint8_t> expected(streams.output.begin(), streams.output.begin() + frameBytes);
+    Require(Decode(retried, ctrl, streams, data, size) == 0 && streams.au.ui_au_size == first);
+    Require(Decode(retried, ctrl, streams, data + first, size - first, frameBytes - 1) == errorInvalidPcmSize);
+    Require(streams.au.ui_au_size == size - first && streams.pcm.ui_pcm_size == frameBytes - 1);
+    std::fill(streams.output.begin(), streams.output.end(), 0);
+    Require(Decode(retried, ctrl, streams, data + first, size - first) == 0);
+    Require(streams.au.ui_au_size == second && streams.pcm.ui_pcm_size == frameBytes);
+    Require(std::equal(expected.begin(), expected.end(), streams.output.begin()));
+    Require(sceAudiodecDeleteDecoder(reference) == 0 && sceAudiodecDeleteDecoder(retried) == 0);
+}
+
+void TestRetriesAfterSmallPcm() {
+    AudiodecParamMp3 mp3{sizeof(mp3), 1};
+    AudiodecMp3Info mp3Info{};
+    mp3Info.ui_size = sizeof(mp3Info);
+    TestRetryAfterSmallPcm(2, mp3, mp3Info, MP3_MONO, sizeof(MP3_MONO), 1152 * 2);
+    AudiodecParamM4aac aacAdts{sizeof(aacAdts), 1, 1, 3, 2, 0};
+    AudiodecM4aacInfo adtsInfo{sizeof(adtsInfo), 0, 0, 0, 0};
+    TestRetryAfterSmallPcm(3, aacAdts, adtsInfo, AAC_ADTS, sizeof(AAC_ADTS), 1024 * 2 * 2);
+}
+
 void TestLargePcmCapacity() {
     AudiodecParamMp3 mp3{sizeof(mp3), 1};
     AudiodecMp3Info mp3Info{};
@@ -611,7 +645,11 @@ int TestPcmCapacityAddressLimit() {
     const pid_t child = fork();
     if (child < 0) return 1;
     if (child == 0) {
-        constexpr rlim_t capacity = 256ull * 1024 * 1024;
+        char statm[64]{};
+        const int file = open("/proc/self/statm", O_RDONLY);
+        if (file < 0 || read(file, statm, sizeof(statm) - 1) <= 0) _exit(6);
+        close(file);
+        const rlim_t capacity = std::strtoull(statm, nullptr, 10) * static_cast<rlim_t>(sysconf(_SC_PAGESIZE)) + 256ull * 1024 * 1024;
         const rlimit limit{capacity, capacity};
         if (setrlimit(RLIMIT_AS, &limit) != 0) _exit(1);
         if (sceAudiodecInitLibrary(2) != 0) _exit(2);
@@ -781,6 +819,7 @@ int main(int argc, char** argv) {
         Require(sceAudiodecDeleteDecoder(copyHandle) == 0);
     }
     TestLargePcmCapacity();
+    TestRetriesAfterSmallPcm();
     TestAuEndsAtUnreadablePage();
     for (std::uint32_t type = 1; type <= 3; ++type) Require(sceAudiodecTermLibrary(type) == 0);
 }

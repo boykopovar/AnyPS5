@@ -34,11 +34,11 @@ static std::shared_ptr<KernelSemaPrivate> FindSema(KernelSema handle) {
  return found == liveSemas.end() ? nullptr : found->second;
 }
 
-extern "C" {
-
-KernelSemaPrivate* KernelSemaObjectForTests_nid_no_patch(KernelSema handle) {
- return FindSema(handle).get();
+std::shared_ptr<KernelSemaPrivate> KernelSemaObjectForTests_nid_no_patch(KernelSema handle) {
+ return FindSema(handle);
 }
+
+extern "C" {
 
 int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t attr, int init, int max, void* opt) {
  (void)opt;
@@ -104,18 +104,16 @@ int APS5_VABI sceKernelSignalSema(KernelSema handle, int count) {
  }
 
  std::lock_guard<std::mutex> lock(sem->mutex);
+ const void* caller = __builtin_return_address(0);
  if (count > sem->maxCount - sem->tokenCount) {
   return SCE_KERNEL_ERROR_EINVAL;
  }
  const auto before = sem->tokenCount;
  sem->tokenCount += count;
- if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d\n", static_cast<void*>(handle), sem->name.c_str(), count, before, sem->tokenCount);
+ if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), count, before, sem->tokenCount, caller);
  for (auto it = sem->queue.begin(); it != sem->queue.end();) {
   KernelSemaWaiter* waiter = *it;
-  if (waiter->need > sem->tokenCount) {
-   ++it;
-   continue;
-  }
+  if (waiter->need > sem->tokenCount) break;
   sem->tokenCount -= waiter->need;
   waiter->released = true;
   it = sem->queue.erase(it);

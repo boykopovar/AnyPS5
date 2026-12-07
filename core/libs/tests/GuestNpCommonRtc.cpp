@@ -7,6 +7,11 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 static void Require(bool value, int line) {
     if (value) return;
@@ -14,6 +19,15 @@ static void Require(bool value, int line) {
     std::abort();
 }
 #define CHECK(value) Require((value), __LINE__)
+
+template <typename Function> static bool Throws(Function function) {
+    try {
+        function();
+    } catch (...) {
+        return true;
+    }
+    return false;
+}
 
 int main() {
     constexpr int invalidArgument = static_cast<int>(0x80558009u);
@@ -41,6 +55,25 @@ int main() {
     CHECK(sceNpRtcFormatRFC3339(text, sizeof(text), &epoch, 0) == 0 && std::strcmp(text, "1970-01-01T00:00:00.00Z") == 0);
     CHECK(sceNpRtcFormatRFC3339(text, sizeof(text), &epoch, 90) == 0 && std::strcmp(text, "1970-01-01T01:30:00.00+01:30") == 0);
     CHECK(sceNpRtcFormatRFC3339(text, sizeof(text), &epoch, -300) == 0 && std::strcmp(text, "1969-12-31T19:00:00.00-05:00") == 0);
+    {
+        constexpr std::size_t page = 0x10000;
+#ifdef _WIN32
+        auto* pages = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+        DWORD previous = 0;
+        CHECK(pages != nullptr && VirtualProtect(pages + page, page, PAGE_READONLY, &previous) != 0);
+#else
+        auto* pages = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+        CHECK(pages != MAP_FAILED && mprotect(pages + page, page, PROT_READ) == 0);
+#endif
+        constexpr int invalidPointer = static_cast<int>(0x80B50002u);
+        errno = 71;
+        CHECK(sceNpRtcFormatRFC3339(pages, page + 0x80, &epoch, 0) == invalidPointer && errno == 71 && std::strcmp(pages, "1970-01-01T00:00:00.00Z") == 0);
+#ifdef _WIN32
+        VirtualFree(pages, 0, MEM_RELEASE);
+#else
+        munmap(pages, 2 * page);
+#endif
+    }
 
     NpTime now{0};
     CHECK(_ZN3sce2np4Time12GetUserClockEPS1_(&now) == 0 && now.tick > unixEpochTick);
@@ -51,6 +84,9 @@ int main() {
     CHECK(_ZN3sce2np4Time11GetDateTimeEPNS0_8DateTimeE(&time, &dateTime) == 0 && std::memcmp(&dateTime, &secondDay, sizeof(dateTime)) == 0);
     errno = 71;
     CHECK(_ZN3sce2np4Time11GetDateTimeEPNS0_8DateTimeE(&time, reinterpret_cast<RtcDateTime*>(0x10)) == invalidArgument && errno == 71);
+    NpTime kept{12345};
+    CHECK(_ZN3sce2np4Time11SetDateTimeERKNS0_8DateTimeE(&kept, reinterpret_cast<const RtcDateTime*>(0x10)) == invalidArgument && errno == 71
+        && kept.tick == 12345);
     CHECK(_ZNK3sce2np4Time18ConvertToPosixTimeEPl(&time, &seconds) == 0 && seconds == 97445);
     CHECK(_ZNK3sce2np4Time18ConvertToPosixTimeEPl(&zero, &seconds) == invalidArgument);
 
@@ -146,6 +182,16 @@ int main() {
             for (int op = 0; op < 6; ++op) CHECK(forms[op](pair.lhs, pair.rhs) == pair.expected[op]);
         }
     }
+    const auto* const unmapped = reinterpret_cast<const NpTime*>(std::uintptr_t{0x10});
+    for (const Compare* forms : formSets) {
+        for (int op = 0; op < 6; ++op) {
+            CHECK(Throws([&] { forms[op](unmapped, &low); }));
+            CHECK(Throws([&] { forms[op](&low, unmapped); }));
+        }
+    }
+    NpTime sum{low.tick};
+    CHECK(Throws([&] { _ZN3sce2np4TimeplERKS1_(&sum, unmapped); }) && sum.tick == low.tick);
+    CHECK(Throws([&] { _ZN3sce2np4TimeplERK10SceRtcTick(&sum, unmapped); }) && sum.tick == low.tick);
     RtcTick parsed{1};
     CHECK(sceNpRtcParseRFC3339(&parsed, "1970-01-01T00:00:00.00Z") == 0 && parsed.tick == unixEpochTick);
     parsed.tick = 1;
