@@ -473,7 +473,7 @@ struct HostImports {
     // dma-buf imports are assumed CPU-coherent until the probe measures otherwise, so the
     // fallback keeps main's pre-probe behaviour and only an incoherent measurement skips it.
     bool dmaBufImportsCoherent = true;
-    bool sparseDmaBufImportsCoherent = true;
+    bool sparseDmaBufImportsCoherent = false;
     bool watchPrivateImports = false;
     std::map<VkDevice, ImportSettle> settles;
 #ifdef _WIN32
@@ -1697,6 +1697,7 @@ void decideSparseDmaBufCoherence(const Context& context, HostImports& state) {
 
 void decideImportWatch(const Context& context, HostImports& state) {
     if (state.watchDevice == context.device) return;
+    state.sparseDmaBufImportsCoherent = false;
 #ifdef _WIN32
     state.watchDevice = context.device;
     state.unwatchImports = true;
@@ -1740,10 +1741,12 @@ void decideImportWatch(const Context& context, HostImports& state) {
         return;
     }
     if (request == ImportWatchRequest::Watch) {
+        decideSparseDmaBufCoherence(context, state);
         std::fprintf(stderr, "[write-watch] host imports stay watched (APS5_WRITE_WATCH_IMPORTS=watch)\n");
         return;
     }
     if (request == ImportWatchRequest::Unwatch) {
+        decideSparseDmaBufCoherence(context, state);
         state.unwatchImports = true;
         state.unwatchDmaBufImports = true;
         std::fprintf(stderr, "[write-watch] host imports are compared, not watched (APS5_WRITE_WATCH_IMPORTS=unwatch)\n");
@@ -5290,7 +5293,10 @@ ImportProbe ProbeDmaBufImportWriteProtection(const Context& context, bool sparse
             std::unique_lock<std::mutex> queueLock;
             if (ownQueue) queueLock = std::unique_lock(*context.sparseQueueMutex);
             result = context.Function<PFN_vkQueueBindSparse>("vkQueueBindSparse")(ownQueue ? context.sparseQueue : context.queue, 1, &bind, fence);
-            if (result == VK_SUCCESS) result = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, UINT64_MAX);
+            if (result == VK_SUCCESS) {
+                result = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, 10'000'000'000ull);
+                if (result != VK_SUCCESS) context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(ownQueue ? context.sparseQueue : context.queue);
+            }
         }
         context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
         return result == VK_SUCCESS ? nullptr : "sparse probe binding";
@@ -5326,7 +5332,7 @@ bool SparseDmaBufImportSelected(const Context& context) {
 void SetImportWatch(const Context& context, ImportWatch watch) {
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
-    if (state.watchDevice != context.device) state.sparseDmaBufImportsCoherent = true;
+    if (state.watchDevice != context.device) state.sparseDmaBufImportsCoherent = false;
     state.watchDevice = context.device;
     state.unwatchImports = watch == ImportWatch::Unwatch;
     state.unwatchDmaBufImports = state.unwatchImports;
