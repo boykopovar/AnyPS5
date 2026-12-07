@@ -349,8 +349,8 @@ void RawPadding() {
     Require(std::memcmp(signature.data(), SingleFillSignature, KeyBytes) == 0);
     recovered.fill(0);
     Require(RSA_public_decrypt_nid_disambig1_nid_postfix(KeyBytes, signature.data(), recovered.data(), rsa,
-        LibreSsl3RsaPaddingX931) == static_cast<int>(singleFill.size()));
-    Require(std::memcmp(recovered.data(), singleFill.data(), singleFill.size()) == 0);
+        LibreSsl3RsaPaddingX931) == -1);
+    ExpectErrors({RsaCode(138), RsaCode(114)});
 
     std::array<unsigned char, KeyBytes - 1> tooLong {};
     Require(RSA_private_encrypt_nid_disambig1_nid_postfix(tooLong.size(), tooLong.data(), signature.data(), rsa,
@@ -386,9 +386,14 @@ void RawPadding() {
         ExpectErrors({RsaCode(failure.reason), RsaCode(114)});
     }
     const Block zero {};
-    Require(RSA_public_decrypt_nid_disambig1_nid_postfix(KeyBytes, zero.data(), recovered.data(), rsa,
-        LibreSsl3RsaPaddingX931) == -1);
-    ExpectErrors({RsaCode(137), RsaCode(114)});
+    GuestFaults([&] {
+        RSA_public_decrypt_nid_disambig1_nid_postfix(KeyBytes, zero.data(), recovered.data(), rsa,
+            LibreSsl3RsaPaddingX931);
+    });
+    GuestFaults([&] {
+        RSA_public_decrypt_nid_disambig1_nid_postfix(0, zero.data(), recovered.data(), rsa, LibreSsl3RsaPaddingX931);
+    });
+    ExpectErrors({});
     Require(RSA_public_decrypt_nid_disambig1_nid_postfix(-1, Sha1SignatureDirect, recovered.data(), rsa,
         LibreSsl3RsaPaddingX931) == -1);
     ExpectErrors({});

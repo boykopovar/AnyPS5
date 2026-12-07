@@ -1372,6 +1372,8 @@ int RsaPublicDecrypt_nid_no_patch(int length, const unsigned char* from, unsigne
     }
     Number result;
     if (!PublicPower(*rsa, value, result, function)) return -1;
+    if (padding == LibreSsl3RsaPaddingX931 && mbedtls_mpi_cmp_int(&result.value, 0) == 0)
+        GuestFault_nid_no_patch(function);
     if (padding == LibreSsl3RsaPaddingX931 && LowNibble(result) != X931Trailer) {
         Number complement;
         if (!Subtract(complement, modulusNumber, result, function)) return -1;
