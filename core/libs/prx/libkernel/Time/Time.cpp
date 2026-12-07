@@ -50,6 +50,8 @@
 #include <mach/mach.h>
 #include <mach/mach_vm.h>
 #include <pthread.h>
+#include <sys/sysctl.h>
+#include <system_error>
 #endif
 #endif
 
@@ -532,14 +534,84 @@ static bool ProcessCpuTimeNanos(bool countKernel, std::uint64_t* nanos) {
 
 #else
 #ifdef __APPLE__
-static std::uint64_t CurrentThreadCpuNanos() {
+enum class HostThreadClockUnit : int { Unknown, Nanoseconds, TimebaseTicks };
+
+static constexpr std::uint64_t HOST_THREAD_CLOCK_UNIT_MIN_NANOS = 10000000ULL;
+static std::atomic<HostThreadClockUnit> hostThreadClockUnit{HostThreadClockUnit::Unknown};
+
+static bool MachThreadInfoNanos(mach_port_t thread, std::uint64_t* nanos) {
     thread_basic_info_data_t info{};
     mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    if (thread_info(pthread_mach_thread_np(pthread_self()), THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS)
-        throw std::runtime_error("clock_gettime: thread_info failed");
+    if (thread_info(thread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS) return false;
     const auto microseconds = (static_cast<std::uint64_t>(info.user_time.seconds) + static_cast<std::uint64_t>(info.system_time.seconds)) * 1000000ULL +
         static_cast<std::uint64_t>(info.user_time.microseconds) + static_cast<std::uint64_t>(info.system_time.microseconds);
-    return microseconds * 1000ULL;
+    *nanos = microseconds * 1000ULL;
+    return true;
+}
+
+static std::uint64_t HostTimebaseFrequency() {
+    static const std::uint64_t frequency = [] {
+        std::int64_t value = 0;
+        std::size_t size = sizeof(value);
+        if (sysctlbyname("hw.tbfrequency", &value, &size, nullptr, 0) != 0)
+            throw std::system_error(errno, std::generic_category(), "clock_gettime: reading hw.tbfrequency");
+        if (value <= 0 || value > 1000000000LL) throw std::runtime_error("clock_gettime: hw.tbfrequency out of range");
+        return static_cast<std::uint64_t>(value);
+    }();
+    return frequency;
+}
+
+static std::uint64_t TimebaseTicksToNanos(std::uint64_t ticks) {
+    const std::uint64_t frequency = HostTimebaseFrequency();
+    return ticks / frequency * 1000000000ULL + ticks % frequency * 1000000000ULL / frequency;
+}
+
+static std::uint64_t HostThreadClockValue() {
+    struct timespec time{};
+    if (clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time) != 0)
+        throw std::system_error(errno, std::generic_category(), "clock_gettime: reading the host thread CPU clock");
+    return static_cast<std::uint64_t>(time.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(time.tv_nsec);
+}
+
+static bool WithinOnePercent(std::uint64_t value, std::uint64_t reference) {
+    const std::uint64_t difference = value > reference ? value - reference : reference - value;
+    return difference <= reference / 100;
+}
+
+static std::uint64_t HostThreadClockNanos(HostThreadClockUnit unit, std::uint64_t value) {
+    return unit == HostThreadClockUnit::TimebaseTicks ? TimebaseTicksToNanos(value) : value;
+}
+
+bool HostMachThreadCpuNanos_nid_no_patch(unsigned int thread, std::uint64_t* nanos) {
+    if (thread != pthread_mach_thread_np(pthread_self())) return MachThreadInfoNanos(thread, nanos);
+    HostThreadClockUnit unit = hostThreadClockUnit.load(std::memory_order_acquire);
+    if (unit != HostThreadClockUnit::Unknown) {
+        *nanos = HostThreadClockNanos(unit, HostThreadClockValue());
+        return true;
+    }
+    std::uint64_t reference = 0;
+    if (!MachThreadInfoNanos(thread, &reference)) return false;
+    const std::uint64_t value = HostThreadClockValue();
+    if (reference < HOST_THREAD_CLOCK_UNIT_MIN_NANOS) {
+        *nanos = reference;
+        return true;
+    }
+    if (WithinOnePercent(value, reference))
+        unit = HostThreadClockUnit::Nanoseconds;
+    else if (WithinOnePercent(TimebaseTicksToNanos(value), reference))
+        unit = HostThreadClockUnit::TimebaseTicks;
+    else
+        throw std::runtime_error("clock_gettime: the host thread CPU clock counts neither nanoseconds nor timebase ticks");
+    hostThreadClockUnit.store(unit, std::memory_order_release);
+    *nanos = HostThreadClockNanos(unit, value);
+    return true;
+}
+
+static std::uint64_t CurrentThreadCpuNanos() {
+    std::uint64_t nanos = 0;
+    if (!HostMachThreadCpuNanos_nid_no_patch(pthread_mach_thread_np(pthread_self()), &nanos))
+        throw std::runtime_error("clock_gettime: thread_info failed");
+    return nanos;
 }
 #endif
 

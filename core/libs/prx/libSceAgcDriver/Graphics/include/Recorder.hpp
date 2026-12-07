@@ -288,6 +288,7 @@ public:
     static constexpr std::size_t KeptIndexRangeIndices = 4096;
     bool KnownHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::optional<std::uint32_t>& highest, std::uint32_t* lowest = nullptr);
     void KeepHighestIndex(std::uint64_t address, std::size_t bytes, SnapshotUse use, std::uint64_t generation, std::uint64_t registryGeneration, std::optional<std::uint32_t> highest, std::uint32_t lowest = 0);
+    void OweHostRead();
     void OnComplete(std::function<void()> action);
     using Validation = std::function<void()>;
     void OnValidated(Validation validation);
@@ -409,7 +410,17 @@ public:
     std::uint64_t SubmitAndEpoch();
     std::uint64_t OpenBatchSerial();
     bool HasTimeline() const { return timeline != VK_NULL_HANDLE; }
-    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr);
+    struct IndirectSite {
+        std::uint64_t program = 0;
+        std::uint64_t variant = 0;
+        std::uint64_t arguments = 0;
+        std::uint32_t queue = 0;
+    };
+    static bool CheckGpuIndirect();
+    static std::string IndirectFault();
+    static std::string TakeIndirectFault();
+    bool DispatchArgumentsReady();
+    bool RecordDispatchArguments(VkCommandBuffer commands, VkDeviceAddress source, VkDeviceAddress arguments, const std::array<std::uint32_t, 3>* threadGroup = nullptr, const IndirectSite* site = nullptr);
     struct StorePageGather {
         VkDeviceAddress fault = 0;
         VkDeviceAddress pages = 0;
@@ -863,6 +874,8 @@ private:
         std::uint64_t predictedSerial = 0;
         AgcDriver::FaultToken firstToken = 0;
         AgcDriver::FaultToken lastToken = 0;
+        std::shared_ptr<Buffer> indirectFault;
+        std::vector<IndirectSite> indirectSites;
         std::uint64_t traceId = 0;
         bool submitted = false;
         bool guestWork = false;
@@ -1096,6 +1109,7 @@ private:
     // `source` is the CountSync source the wait is attributed to.
     void finish(std::unique_ptr<Batch> batch, bool wait, int source, bool releaseNow = false, bool publishActions = true);
     void DrainValidationFailure();
+    void latchIndirectFault(const Batch& batch);
     void discard(std::unique_ptr<Batch> batch) noexcept;
     void removeLabels(Batch& batch);
     void release(Batch& batch) noexcept;

@@ -35,6 +35,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -269,9 +270,9 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
 RecompileResult sampleResult() {
     RecompileResult result;
     result.meshWindowBuffer = true;
-    std::vector<std::uint32_t> words(1000);
-    for (std::size_t i = 0; i < words.size(); ++i) words[i] = static_cast<std::uint32_t>(i * 2654435761u);
-    words[0] = 0x07230203u;
+    constexpr std::array<std::uint32_t, 5> header{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u};
+    std::vector<std::uint32_t> words(1000, (1u << 16u) | spv::OpNop);
+    std::ranges::copy(header, words.begin());
     result.spirv = std::move(words);
     result.bindings = {sampleBinding(1), sampleBinding(2)};
     result.bindings[1].kind = DescriptorKind::StorageBuffer;
@@ -541,6 +542,13 @@ void verifyEntryRoundTrip() {
     require(ShaderDiskCache::DecodeEntry(file, key, decoded) == ShaderDiskCache::LoadStatus::Loaded, "an encoded entry does not decode");
     requireSameVariant(variant, decoded, "entry round trip");
     require(decoded.artifact.variantId == 0, "the artifact stored a per-process id");
+
+    for (const auto count : {0u, 2u}) {
+        auto malformed = variant;
+        malformed.artifact.spirv = std::vector<std::uint32_t>{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u, (count << 16u) | spv::OpNop};
+        const auto malformedFile = ShaderDiskCache::EncodeEntry(key, malformed);
+        require(ShaderDiskCache::DecodeEntry(malformedFile, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an invalid SPIR-V instruction word count loads");
+    }
 
     for (std::size_t size = 0; size < file.size(); size += size < 512 ? 1 : 131) {
         CompiledVariant partial;
@@ -1567,6 +1575,43 @@ void verifyFailureMemoSwitch(const std::filesystem::path& self) {
     require(RunSelf(self, "--no-failure-memo") == 0, "the process with APS5_NO_FAILURE_MEMO=1 failed");
 }
 
+std::string computeEntryName() {
+    ComputeRequest request(false);
+    std::vector<std::byte> key;
+    ShaderDiskCache::BuildKey(request.request, 32u, key);
+    return ShaderDiskCache::EntryName(key);
+}
+
+void verifyTraceSwitchKeepsKey(const std::filesystem::path& self) {
+    clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
+    const auto expected = computeEntryName();
+    setEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS", "1");
+    const auto command = "--entry-name " + expected;
+    const auto status = RunSelf(self, command.c_str());
+    clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
+    require(status == 0, "APS5_TRACE_SPECIALIZATION_VARIANTS=1 changed the shader disk-cache key");
+}
+
+void verifySpecializationConstantNames() {
+    using namespace PipelineSpecialization;
+    require(SpecializationConstantName(MeshLayerCount) == "mesh-layer-count", "the mesh layer count constant was not named");
+    require(SpecializationConstantName(StorePages) == "store-pages", "the store-pages constant was traced as " + SpecializationConstantName(StorePages));
+    require(SpecializationConstantName(GatherImageShapeBase + 1u) == "gather-image-shape[1]", "a gather image shape constant was not named");
+    require(SpecializationConstantName(StorageReadBase + 1u) == "storage-read[1]", "a storage read constant was traced as " + SpecializationConstantName(StorageReadBase + 1u));
+    require(SpecializationConstantName(NormalizedImageBase) == "normalized-image[0]", "a normalized image constant was not named");
+    require(SpecializationConstantName(D16TowardZeroBase + 2u) == "d16-toward-zero[2]", "a D16 toward-zero constant was traced as " + SpecializationConstantName(D16TowardZeroBase + 2u));
+}
+
+void verifyPartialDwordTail() {
+    ComputeRequest request(true);
+    const auto original = request.userData;
+    request.userData[2] = (original[2] & ~3u) | 1u;
+    const auto oneTailByte = Recompile(request.request);
+    request.userData[2] = (original[2] & ~3u) | 2u;
+    const auto twoTailBytes = Recompile(request.request);
+    require(oneTailByte.spirv.data() == twoTailBytes.spirv.data() && oneTailByte.PipelineVariantId() == twoTailBytes.PipelineVariantId(), "byte buffers whose partial last dword holds a different number of bytes made different specialized modules");
+}
+
 void verifyInvocationIsolation() {
     ComputeRequest request(true);
     const auto first = Recompile(request.request);
@@ -1599,10 +1644,6 @@ void verifyInvocationIsolation() {
         require(changed.cacheHit && first.variantId == changed.variantId, "buffer metadata changed the compiled variant");
         if ((descriptor[0] & 3u) == (original[0] & 3u) && (descriptor[1] & 0xffff0000u) == (original[1] & 0xffff0000u) && descriptor[3] == original[3] && (descriptor[0] != 0u || (descriptor[1] & 0xffffu) != 0u)) {
             require(first.spirv.data() == changed.spirv.data() && first.PipelineVariantId() == changed.PipelineVariantId(), "buffer address or size rebuilt the specialized module");
-        }
-        if (descriptor[2] == 0u) {
-            require(first.spirv.data() == changed.spirv.data() && first.PipelineVariantId() == changed.PipelineVariantId(), "a null V# did not specialize with the bound slot's substitute");
-            continue;
         }
         ComputeRequest fresh(false);
         fresh.userData = descriptor;
@@ -3171,6 +3212,9 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--no-failure-memo") return runWithoutFailureMemo();
         if (argc == 2 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized();
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
+        if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
+        verifyTraceSwitchKeepsKey(ArgumentPath(argv, 0));
+        verifySpecializationConstantNames();
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-disk-cache-test-" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(directory);
         verifyDefaultDirectory(ArgumentPath(argv, 0));
@@ -3202,6 +3246,7 @@ int main(int argc, char** argv) {
         verifyPlanAcrossProcesses(ArgumentPath(argv, 0));
         verifyEmissionFailureMemo();
         verifyFailureMemoSwitch(ArgumentPath(argv, 0));
+        verifyPartialDwordTail();
         verifyInvocationIsolation();
         verifyBufferAlignmentSpecialization();
         verifyBindingPlanSelection();
