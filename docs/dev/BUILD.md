@@ -98,6 +98,8 @@ Run this command from a Git checkout that contains the commit recorded in the re
 
 The input is the JSON response with the generated notes in its `body` string. If you specify `--marker`, it goes
 only in the short body and counts toward its limit. Supply the same marker in `--check` to verify those outputs.
+If the body exceeds its budget, the tool removes the generated `What's Changed` section when present.
+The original notes go to `--full`. If the body still exceeds the limit, the command fails before replacing either output.
 
 ## Commands
 
@@ -259,6 +261,11 @@ Without file arguments the tool checks the `.c`, `.cpp`, `.cc` and `.cxx` files 
 For a header change, add `--headers` and use a Ninja build that has already compiled its consumers.
 The tool uses recorded dependencies to select translation units. Rebuild first if the dependency records are stale.
 Add `--dry-run` to inspect the planned commands as JSON without running the compiler.
+The checker expands supported `@response` files before printing or running the syntax command. Relative response
+paths resolve from the compile command's working directory, including nested response files. Keep those files
+available when using a saved compilation database. Use a build configured with a GCC-style driver such as
+GCC or Clang. Expanding a response file from a CL-mode compiler does not make its arguments compatible
+with this syntax checker.
 
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
@@ -666,7 +673,9 @@ The report lists observed per-case outcomes, added and missing names, diagnostic
 In JSON, inspect `cases[NAME]` to separate outcome, diagnostic and content changes. `case_equal` compares the
 retained testcase element, including attributes such as duration. `diagnostics_equal` compares the recorded status,
 outcome details and captured output. `output_equal` compares only the captured stdout and stderr. The three
-fingerprint comparisons are null when the case was observed on only one side.
+fingerprint comparisons are null when the case was observed on only one side. The text report shows up to 50
+noteworthy cases and up to 20 entries each for context differences, unknown fields and evidence gaps. Use
+`--json` for the full lists, including unchanged passing cases.
 
 ## Checker scripts
 
@@ -681,6 +690,8 @@ fingerprint comparisons are null when the case was observed on only one side.
 - `tools/compare_configure_checks.py <baseline> <candidate>` compares the recognized configure checks in two CMake caches without writing anything. It prints a JSON object with `added`, `removed` and `changed` lists. Exit status 0 means the recognized checks match, 1 means they differ, and 2 means the command could not read or compare the inputs.
   Each record includes the check value and its CMake help text. A help-text-only difference also appears in `changed`,
   with both the `before` and `after` records.
+  The comparison includes recognized architecture-dependent type-size and TRY_COMPILE records even when seed
+  generation omits those records from the same cache.
 - `tools/sanitizer_report.py <junit> --json` writes structured sanitizer triage to stdout. If you also pass
   `--summary FILE`, it appends Markdown to that file. Exit status 0 means there were no unexpected failures,
   1 means at least one unexpected failure, and 2 means the input or output could not be processed.
