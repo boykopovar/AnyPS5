@@ -534,6 +534,10 @@ static std::uint32_t PendingChannels(const Ngs2Voice& voice) {
     return channels;
 }
 
+std::uint32_t Ngs2PendingChannels(const Ngs2Voice& voice) {
+    return PendingChannels(voice);
+}
+
 static Ngs2Voice* FindPatchDest(Ngs2Handle handle) {
     if (auto* dest = Ngs2FindVoice(handle)) return dest;
     auto* rack = Ngs2FindRack(handle);
