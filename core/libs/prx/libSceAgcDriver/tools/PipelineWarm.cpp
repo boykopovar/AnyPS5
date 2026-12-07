@@ -33,7 +33,7 @@ namespace {
 using AgcDriver::PipelineWarm::MiB;
 using AgcDriver::PipelineWarm::Options;
 
-enum ExitCode { Done = 0, Failed = 1, NothingToWarm = 2, Memory = 3, InUse = 4 };
+enum ExitCode { Done = 0, Failed = 1, NothingToWarm = 2, Memory = 3, InUse = 4, Uncovered = 5 };
 
 void SetEnvironment(const char* name, const std::string& value, bool keepExisting) {
     if (keepExisting && std::getenv(name) != nullptr) return;
@@ -312,10 +312,15 @@ int Run(const Options& options) {
     }
     const auto cap = options.dryRun ? 0 : AgcDriver::PipelineWarm::MemoryCapBytes(available, options);
     const ProcessBounds bounds(options, cap);
-    const auto use = AgcDriver::Graphics::PipelineJournalUse::TryAcquire(directory, AgcDriver::Graphics::PipelineJournalUse::Mode::Exclusive);
+    auto useFailure = AgcDriver::Graphics::PipelineJournalUse::Failure::Io;
+    const auto use = AgcDriver::Graphics::PipelineJournalUse::TryAcquire(directory, AgcDriver::Graphics::PipelineJournalUse::Mode::Exclusive, &useFailure);
     if (use == nullptr) {
-        std::fprintf(stderr, "pipeline warm: another process (a title or a warm) uses %s; not starting\n", directory.string().c_str());
-        return InUse;
+        if (useFailure == AgcDriver::Graphics::PipelineJournalUse::Failure::Contended) {
+            std::fprintf(stderr, "pipeline warm: another process (a title or a warm) uses %s; not starting\n", directory.string().c_str());
+            return InUse;
+        }
+        std::fprintf(stderr, "pipeline warm: cannot open the cache-use lock in %s; every mode, --dry-run and --probe included, needs a writable cache directory to hold its claim\n", directory.string().c_str());
+        return Failed;
     }
     Watchdog watchdog(options, bounds);
     std::fprintf(stdout, "[pipeline-warm] key %s root %s mode %s workers %u free %llu MiB memory cap %llu MiB\n", Hex(key).c_str(), options.cacheRoot.string().c_str(), options.probe ? "probe" : options.dryRun ? "dry-run" : "build", options.workers, static_cast<unsigned long long>(available / MiB), static_cast<unsigned long long>(cap / MiB));
@@ -353,11 +358,15 @@ int Run(const Options& options) {
     std::fflush(stdout);
     if (samplingFailed) return Failed;
     if (stopped || journal.replayMemoryRefused != 0) return Memory;
-    if (!journal.loadedHeaderValid) {
-        std::fputs("pipeline warm: the pipeline journal is unreadable or incompatible with this device\n", stderr);
-        return Failed;
+    switch (AgcDriver::PipelineWarm::JudgeJournal(journal.loadedHeaderValid, journal.replayFailed, journal.replayRejected)) {
+        case AgcDriver::PipelineWarm::JournalOutcome::Done: return Done;
+        case AgcDriver::PipelineWarm::JournalOutcome::Uncovered:
+            std::fprintf(stderr, "pipeline warm: %llu journal records were rejected (a missing or unreadable module, or a record this device cannot build); their pipelines stay unbuilt\n", static_cast<unsigned long long>(journal.replayRejected));
+            return Uncovered;
+        case AgcDriver::PipelineWarm::JournalOutcome::Failed: break;
     }
-    return journal.replayFailed != 0 ? Failed : Done;
+    if (!journal.loadedHeaderValid) std::fputs("pipeline warm: the pipeline journal is unreadable or incompatible with this device\n", stderr);
+    return Failed;
 }
 
 }
@@ -370,7 +379,7 @@ int main(int argc, char** argv) {
             std::cout << "agc_pipeline_warm --cache-root DIRECTORY [--key HEX] [--workers N] [--dry-run] [--probe] [--stop-free-mib M] [--kill-free-mib M] [--reserve-mib M] [--memory-cap-mib M] [--cpu-percent P] [--no-job]\n"
                          "Creates the compute pipelines recorded in DIRECTORY/<key>/pipelines.journal on a compile-only device and merges them into the pipeline cache the title loads.\n"
                          "Run it with the title's environment switches and never while the title runs. --dry-run lists the records; --probe also asks the driver whether each would compile.\n"
-                         "Exit codes: 0 done, 1 failed, 2 no journal, 3 stopped or refused for memory, 4 the cache is in use.\n";
+                         "Exit codes: 0 done, 1 failed, 2 no journal, 3 stopped or refused for memory, 4 the cache is in use, 5 journal records rejected and left unbuilt.\n";
             return Done;
         }
         SetEnvironment("ANYPS5_SHADER_CACHE_DIR", options.cacheRoot.string(), false);
