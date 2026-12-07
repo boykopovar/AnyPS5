@@ -205,4 +205,9 @@ std::int32_t APS5_VABI udict_swap_nid_postfix(const UDataSwapper* swapper, const
     return Run<udict_swap>(swapper, inData, length, outData, status);
 }
 
+std::int32_t APS5_VABI utrie2_swap_nid_postfix(const UDataSwapper* swapper, const void* inData, std::int32_t length,
+    void* outData, std::int32_t* status) {
+    return Run<utrie2_swap>(swapper, inData, length, outData, status);
+}
+
 }
