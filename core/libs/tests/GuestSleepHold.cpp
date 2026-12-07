@@ -1,3 +1,4 @@
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "SceTypes.hpp"
 #include <atomic>
@@ -143,6 +144,45 @@ static Outcome SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds() {
     return sleeper.ended >= end ? Outcome::Held : Outcome::Released;
 }
 
+static void* const CANCELED = reinterpret_cast<void*>(std::uintptr_t{1});
+static std::atomic<bool> cancelSleepStarted{false};
+static std::atomic<bool> cancelSleepReturned{false};
+
+static void* APS5_VABI HeldSleepWorker(void*) {
+    cancelSleepStarted.store(true);
+    const KernelTimespec request{0, 600000000};
+    nanosleep_nid_postfix(&request, nullptr);
+    cancelSleepReturned.store(true);
+    return nullptr;
+}
+
+static void CancelEndsAHeldSleep() {
+    cancelSleepStarted.store(false);
+    cancelSleepReturned.store(false);
+    const auto stall = KernelBeginHostStall_nid_no_patch();
+    std::atomic<bool> joined{false};
+    std::atomic<bool> stallEnded{false};
+    const auto endStall = [&] { if (!stallEnded.exchange(true)) KernelEndHostStall_nid_no_patch(stall); };
+    std::thread backstop([&] {
+        WaitFor(joined, milliseconds(10000));
+        endStall();
+    });
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, HeldSleepWorker, nullptr, "sleep_hold_cancel") == 0);
+    Require(WaitFor(cancelSleepStarted, milliseconds(5000)));
+    std::this_thread::sleep_for(milliseconds(1000));
+    const bool heldPastDeadline = !cancelSleepReturned.load();
+    const auto cancelled = Clock::now();
+    Require(scePthreadCancel(thread) == 0);
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == 0);
+    const auto took = Since(cancelled);
+    joined.store(true);
+    backstop.join();
+    endStall();
+    Require(heldPastDeadline && result == CANCELED && took < milliseconds(2000));
+}
+
 static void ShortSleepIsNotHeld() {
     const auto stall = KernelBeginHostStall_nid_no_patch();
     const auto start = Clock::now();
@@ -178,6 +218,7 @@ int main() {
     RequireHeld(SleepEndsWithTheStallOpenAtItsDeadline);
     RequireHeld(SleepWaitsForTheStallOpenAtItsDeadlineWhenALaterOneEnds);
     RequireHeld([] { return LongSleepWaitsForTheStall(Nanosleep600, milliseconds(600)); });
+    CancelEndsAHeldSleep();
     ShortSleepIsNotHeld();
     LongSleepWithoutAStallReturnsOnTime();
     return 0;
