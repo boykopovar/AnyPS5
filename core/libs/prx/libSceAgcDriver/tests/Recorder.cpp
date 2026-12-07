@@ -15367,8 +15367,13 @@ void passCloseReasonTests(const Device& device) {
         before = passCloses();
         segmentClosed = !cover.Draw(recorder);
     }
-    if (segmentClosed) expectClosedBy(before, PassBreak::Segment, "the close of a pass by a draw with no free occlusion segment");
-    else std::cout << "occlusion samples are not counted in segments: the segment close is not tested\n";
+    if (recorder.CountsSamplesInSegments()) {
+        Require(segmentClosed, "occlusion samples are counted in segments, but 1024 counted draws never closed the pass for want of a free segment");
+        expectClosedBy(before, PassBreak::Segment, "the close of a pass by a draw with no free occlusion segment");
+    } else {
+        Require(!segmentClosed, "a counted draw closed the pass for want of a free segment although occlusion samples are not counted in segments");
+        std::cout << "occlusion samples are not counted in segments: the segment close is not tested\n";
+    }
     recorder.EndPassSamples();
     recorder.Submit();
     recorder.Sync();

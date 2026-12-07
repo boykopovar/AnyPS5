@@ -663,6 +663,8 @@ if(BUILD_TESTING)
         set_tests_properties(agc_pending_key_stores agc_shadowed_key_stores agc_sample_dumps agc_snapshot_read_into_staging agc_uncounted_passes agc_graphics_state_recorder agc_graphics_state_recorder_unsuppressed agc_pass_contents agc_pass_close_reasons agc_draw_descriptors PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+    set_property(TEST agc_pass_close_reasons APPEND PROPERTY ENVIRONMENT_MODIFICATION
+            "APS5_TRACE_FRAMES=unset:" "APS5_TRACE_SECONDS=unset:" "APS5_TRACE_TRIGGER_FILE=unset:" "APS5_TRACE_SUMMARY_EVERY=unset:" "APS5_TRACE_BENCH=unset:")
     set_property(TEST agc_snapshot_read_into_staging APPEND PROPERTY ENVIRONMENT_MODIFICATION
         "APS5_SYNC_TEXTURE_UPLOAD=unset:" "APS5_DUMP_TEXTURE=unset:" "APS5_NO_TEXTURE_CACHE=unset:"
         "APS5_BUFFER_POOL_SLOTS=unset:" "APS5_BUFFER_POOL_SHARED=unset:" "APS5_NO_BUFFER_CLASSES=unset:" "APS5_STAGING_POOL_MIB=unset:")
