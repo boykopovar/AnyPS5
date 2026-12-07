@@ -79,6 +79,14 @@
             <button type="submit" value="discard" data-i18n="discard">Discard changes</button>
         </form>
     </dialog>
+    <dialog id="draft-dialog" aria-labelledby="draft-title" aria-describedby="draft-help">
+        <h2 id="draft-title" data-i18n="draftTitle">Restore unsaved changes?</h2>
+        <p id="draft-help" data-i18n="draftHelp">This tab has a draft from before the reload. Restore it to keep editing, or discard it to start fresh.</p>
+        <div class="export-actions">
+            <button id="restore-draft" class="primary" type="button" data-i18n="restoreDraft" autofocus>Restore draft</button>
+            <button id="discard-draft" type="button" data-i18n="discard">Discard changes</button>
+        </div>
+    </dialog>
     <div id="language-control" hidden></div>
     <dialog id="picker-dialog" aria-labelledby="picker-title">
         <div class="picker-heading"><h2 id="picker-title"></h2><button id="picker-close" type="button">Close</button></div>
