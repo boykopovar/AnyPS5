@@ -23,7 +23,7 @@ VkFormat unsampledFormats[2]{};
 
 void unsampledFormatProperties(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
     *properties = {};
-    if (format != unsampledFormats[0] && format != unsampledFormats[1]) properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+    if (format != unsampledFormats[0] && format != unsampledFormats[1]) properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
 }
 
 std::uint32_t decodedWithout(VkFormat first = VK_FORMAT_UNDEFINED, VkFormat second = VK_FORMAT_UNDEFINED) {
@@ -81,14 +81,67 @@ int channelLowBit(VkFormat format, VkComponentSwizzle channel) {
     const auto index = static_cast<std::size_t>(channel - VK_COMPONENT_SWIZZLE_R);
     switch (format) {
         case VK_FORMAT_R5G6B5_UNORM_PACK16: return std::array{11, 5, 0, -1}[index];
+        case VK_FORMAT_R5G5B5A1_UNORM_PACK16: return std::array{11, 6, 1, 0}[index];
         case VK_FORMAT_A1R5G5B5_UNORM_PACK16: return std::array{10, 5, 0, 15}[index];
         case VK_FORMAT_B4G4R4A4_UNORM_PACK16: return std::array{4, 8, 12, 0}[index];
+        case VK_FORMAT_R4G4_UNORM_PACK8: return std::array{4, 0, -1, -1}[index];
         default: throw std::runtime_error("no channel layout for packed format " + std::to_string(format));
     }
 }
 
+void sampledFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+    *properties = {};
+    properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+}
+
+void transferSampledFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+    *properties = {};
+    properties->optimalTilingFeatures = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+}
+
+void noSampledFormatProperties(VkPhysicalDevice, VkFormat, VkFormatProperties* properties) {
+    *properties = {};
+}
+
+void scaledFormatTests() {
+    constexpr std::array<std::uint32_t, 14> formats{3u, 4u, 9u, 10u, 16u, 17u, 25u, 26u, 52u, 53u, 58u, 59u, 67u, 68u};
+    Context context{};
+    context.scaledSampledFormats = ScaledSampledFormats(sampledFormatProperties, VK_NULL_HANDLE);
+    for (const auto format : formats) {
+        Require(SampledTextureFormat(context, format) == ResolveTextureFormat(format), "scaled format " + std::to_string(format) + " must sample natively where the host supports it");
+    }
+    context.scaledSampledFormats = ScaledSampledFormats(noSampledFormatProperties, VK_NULL_HANDLE);
+    for (const auto format : formats) {
+        reject([&] { SampledTextureFormat(context, format); }, "unsupported guest texture format");
+    }
+    unsampledFormats[0] = VK_FORMAT_R8_USCALED;
+    unsampledFormats[1] = VK_FORMAT_R16_SSCALED;
+    context.scaledSampledFormats = ScaledSampledFormats(unsampledFormatProperties, VK_NULL_HANDLE);
+    reject([&] { SampledTextureFormat(context, 3u); }, "unsupported guest texture format");
+    reject([&] { SampledTextureFormat(context, 10u); }, "unsupported guest texture format");
+    Require(SampledTextureFormat(context, 4u) == VK_FORMAT_R8_SSCALED && SampledTextureFormat(context, 9u) == VK_FORMAT_R16_USCALED, "scaled formats the host samples must resolve");
+    Require(SampledTextureFormat(context, 128u) == VK_FORMAT_R8_SRGB, "a device without scaled-image support still samples sRGB");
+}
+
+void optionalFormatTests() {
+    Context context{};
+    context.optionalSampledFormats = OptionalSampledFormats(transferSampledFormatProperties, VK_NULL_HANDLE);
+    Require(SampledTextureFormat(context, 51u) == VK_FORMAT_A2B10G10R10_SNORM_PACK32 && SampledTextureFormat(context, 55u) == VK_FORMAT_A2B10G10R10_SINT_PACK32, "10_10_10_2 SNORM and SINT must sample natively where the host supports them");
+    Require(SampledTextureFormat(context, 137u) == VK_FORMAT_R4G4_UNORM_PACK8, "4_4 must sample natively where the host supports R4G4_UNORM_PACK8");
+    context.optionalSampledFormats = OptionalSampledFormats(sampledFormatProperties, VK_NULL_HANDLE);
+    for (const auto format : {51u, 55u, 137u}) reject([&] { SampledTextureFormat(context, format); }, "unsupported guest texture format " + std::to_string(format));
+    context.optionalSampledFormats = OptionalSampledFormats(noSampledFormatProperties, VK_NULL_HANDLE);
+    for (const auto format : {51u, 55u, 137u}) reject([&] { SampledTextureFormat(context, format); }, "unsupported guest texture format " + std::to_string(format));
+    Require(SampledTextureFormat(context, 50u) == VK_FORMAT_A2B10G10R10_UNORM_PACK32 && SampledTextureFormat(context, 54u) == VK_FORMAT_A2B10G10R10_UINT_PACK32, "10_10_10_2 UNORM and UINT do not depend on the optional formats");
+    unsampledFormats[0] = VK_FORMAT_A2B10G10R10_SINT_PACK32;
+    unsampledFormats[1] = VK_FORMAT_A2B10G10R10_SINT_PACK32;
+    context.optionalSampledFormats = OptionalSampledFormats(unsampledFormatProperties, VK_NULL_HANDLE);
+    Require(SampledTextureFormat(context, 51u) == VK_FORMAT_A2B10G10R10_SNORM_PACK32, "10_10_10_2 SNORM must sample where only SINT is missing");
+    reject([&] { SampledTextureFormat(context, 55u); }, "unsupported guest texture format 55");
+}
+
 void packedChannelTests() {
-    constexpr std::array<std::pair<std::uint32_t, std::array<int, 4>>, 3> packed{{{133u, {0, 5, 11, 0}}, {134u, {0, 5, 10, 15}}, {136u, {0, 4, 8, 12}}}};
+    constexpr std::array<std::pair<std::uint32_t, std::array<int, 4>>, 5> packed{{{133u, {0, 5, 11, 0}}, {134u, {0, 5, 10, 15}}, {135u, {0, 1, 6, 11}}, {136u, {0, 4, 8, 12}}, {137u, {0, 4, -1, -1}}}};
     constexpr std::array components{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
     for (const auto& [format, lowBits] : packed) {
         for (std::size_t component = 0; component < components.size(); ++component) {
@@ -114,7 +167,7 @@ bool sameValue(float left, float right) {
 
 void repackedFormatTests() {
     constexpr std::uint32_t guest = 43u;
-    Require(IsRepackedTextureFormat(guest) && !IsRepackedTextureFormat(36u) && !IsRepackedTextureFormat(20u), "only texture format 43 is sampled through a repacked copy");
+    Require(IsRepackedTextureFormat(guest) && TextureRepackFor(guest) == TextureRepack::Float10_11_11 && !IsRepackedTextureFormat(36u) && !IsRepackedTextureFormat(20u), "texture format 43 must be sampled through a repacked copy and formats 36 and 20 must not");
     Context context{};
     Require(SampledTextureFormat(context, guest) == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ResolveTextureFormat(guest) == VK_FORMAT_R32_UINT, "format 43 must be sampled as B10G11R11_UFLOAT and stored as R32_UINT");
     Require(SampledTextureFormat(context, 36u) == VK_FORMAT_B10G11R11_UFLOAT_PACK32 && ResolveTextureFormat(36u) == VK_FORMAT_R32_UINT, "format 36 must be sampled as B10G11R11_UFLOAT and stored as R32_UINT");
@@ -145,6 +198,45 @@ void repackedFormatTests() {
     Require(TextureComponentChannel(guest, VK_COMPONENT_SWIZZLE_A) == VK_COMPONENT_SWIZZLE_A && TextureComponentChannel(guest, VK_COMPONENT_SWIZZLE_ZERO) == VK_COMPONENT_SWIZZLE_ZERO, "format 43 keeps alpha and constant selectors");
 }
 
+VkFormat r5g5b5a1Copyable = VK_FORMAT_UNDEFINED;
+
+void packedStorageFormatProperties(VkPhysicalDevice, VkFormat format, VkFormatProperties* properties) {
+    *properties = {};
+    constexpr VkFormatFeatureFlags copyable = VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT | VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+    if (format == VK_FORMAT_R16_UINT) properties->optimalTilingFeatures = copyable | VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT;
+    if (format == VK_FORMAT_A1R5G5B5_UNORM_PACK16 || format == r5g5b5a1Copyable) properties->optimalTilingFeatures = copyable;
+}
+
+void rotatedFormatTests() {
+    constexpr std::uint32_t guest = 135u;
+    Require(IsRepackedTextureFormat(guest) && TextureRepackFor(guest) == TextureRepack::Rotate1_5_5_5 && !IsRepackedTextureFormat(134u), "texture format 135 must be sampled through a rotated copy and format 134 must not");
+    reject([] { TextureRepackFor(134u); }, "is not sampled through a repacked copy");
+    Context context{};
+    Require(SampledTextureFormat(context, guest) == VK_FORMAT_A1R5G5B5_UNORM_PACK16, "format 135 must be sampled as A1R5G5B5_UNORM, which every Vulkan device samples");
+    Require(ResolveTextureFormat(guest) == VK_FORMAT_R5G5B5A1_UNORM_PACK16 && DccClearTextureFormat(guest) == VK_FORMAT_R5G5B5A1_UNORM_PACK16, "format 135 must keep its guest bit layout for storage images and DCC clear texels");
+    constexpr std::array<int, 4> lowBits{0, 1, 6, 11};
+    constexpr std::array<std::uint32_t, 4> widths{1u, 5u, 5u, 5u};
+    constexpr std::array components{VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A};
+    for (std::uint32_t texel = 0; texel < 0x10000u; ++texel) {
+        const auto neighbour = texel ^ 0xb6d5u;
+        const auto rotated = RotateTextureWord(texel | (neighbour << 16u));
+        for (const auto& [half, original] : std::array{std::pair{rotated & 0xffffu, texel}, std::pair{rotated >> 16u, neighbour}}) {
+            for (std::size_t component = 0; component < components.size(); ++component) {
+                const auto mask = (1u << widths[component]) - 1u;
+                const auto low = channelLowBit(VK_FORMAT_A1R5G5B5_UNORM_PACK16, TextureComponentChannel(guest, components[component]));
+                Require(((half >> low) & mask) == ((original >> lowBits[component]) & mask), "the rotated texel " + std::to_string(half) + " does not read guest component " + std::to_string(component) + " of " + std::to_string(original));
+            }
+        }
+    }
+    context.formatProperties = packedStorageFormatProperties;
+    context.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0x1350});
+    Require(HostStorageFormat(context, VK_FORMAT_R5G5B5A1_UNORM_PACK16) == VK_FORMAT_R16_UINT, "a device that cannot copy R5G5B5A1_UNORM must keep 1_5_5_5 storage images in their R16_UINT form");
+    Require(HostStorageFormat(context, VK_FORMAT_A1R5G5B5_UNORM_PACK16) == VK_FORMAT_A1R5G5B5_UNORM_PACK16, "a packed format the device copies must keep its own storage image format");
+    r5g5b5a1Copyable = VK_FORMAT_R5G5B5A1_UNORM_PACK16;
+    context.physical = reinterpret_cast<VkPhysicalDevice>(std::uintptr_t{0x1351});
+    Require(HostStorageFormat(context, VK_FORMAT_R5G5B5A1_UNORM_PACK16) == VK_FORMAT_R5G5B5A1_UNORM_PACK16, "a device that copies R5G5B5A1_UNORM must keep it for 1_5_5_5 storage images");
+}
+
 void gcnBufferFormatTests() {
     using ShaderRecompiler::IrBufferFormat;
     const auto& formats = ShaderRecompiler::GcnBufferFormats();
@@ -173,6 +265,10 @@ void convertedDccClearTests() {
         resource.format = format;
         return TextureClearKeys(resource, keys.size() * 256u);
     };
+    reject([&] { read(131u, 0x40); }, "DCC clear code 0001 of converted texture format 131");
+    reject([&] { read(131u, 0x80); }, "DCC clear code 1110 of converted texture format 131");
+    reject([&] { read(131u, 0xc0); }, "DCC clear code 1111 of converted texture format 131");
+    Require(read(131u, 0x00) == DccKeys::Clear0000, "format 131 must keep its 0000 DCC clear code");
     for (const std::uint32_t format : {30u, 34u, 37u, 41u, 44u, 48u}) {
         reject([&] { read(format, 0x40); }, "DCC clear code 0001 of converted texture format " + std::to_string(format));
         reject([&] { read(format, 0x80); }, "DCC clear code 1110 of converted texture format " + std::to_string(format));
@@ -279,8 +375,11 @@ void guestFormatLookupTests() {
 void RunTextureFormatTests() {
     srgbDecodeTests();
     srgbTwinTests();
+    scaledFormatTests();
+    optionalFormatTests();
     packedChannelTests();
     repackedFormatTests();
+    rotatedFormatTests();
     Require(ResolveTextureFormat(1) == VK_FORMAT_R8_UNORM, "format 1 must resolve to R8_UNORM");
     Require(ResolveTextureFormat(2) == VK_FORMAT_R8_SNORM, "format 2 must resolve to R8_SNORM");
     Require(BytesPerElement(1) == 1u, "format 1 must be one byte wide");
@@ -298,6 +397,21 @@ void RunTextureFormatTests() {
 
     Require(ResolveTextureFormat(56) == VK_FORMAT_R8G8B8A8_UNORM, "format 56 must resolve to R8G8B8A8_UNORM");
     Require(BytesPerElement(56) == 4u, "format 56 must be four bytes wide");
+
+    const std::array<std::pair<std::uint32_t, VkFormat>, 14> scaled{{
+        {3u, VK_FORMAT_R8_USCALED}, {4u, VK_FORMAT_R8_SSCALED},
+        {9u, VK_FORMAT_R16_USCALED}, {10u, VK_FORMAT_R16_SSCALED},
+        {16u, VK_FORMAT_R8G8_USCALED}, {17u, VK_FORMAT_R8G8_SSCALED},
+        {25u, VK_FORMAT_R16G16_USCALED}, {26u, VK_FORMAT_R16G16_SSCALED},
+        {52u, VK_FORMAT_A2B10G10R10_USCALED_PACK32}, {53u, VK_FORMAT_A2B10G10R10_SSCALED_PACK32},
+        {58u, VK_FORMAT_R8G8B8A8_USCALED}, {59u, VK_FORMAT_R8G8B8A8_SSCALED},
+        {67u, VK_FORMAT_R16G16B16A16_USCALED}, {68u, VK_FORMAT_R16G16B16A16_SSCALED},
+    }};
+    for (const auto [format, vkFormat] : scaled) {
+        Require(ResolveTextureFormat(format) == vkFormat, "scaled format " + std::to_string(format) + " must resolve to its native Vulkan format");
+        Require(FindGuestTextureFormat(vkFormat, BytesPerElement(format)) == format, "scaled format " + std::to_string(format) + " must look up from its Vulkan format");
+        Require(ShaderRecompiler::SampledTextureNumericClass(static_cast<ShaderRecompiler::IrBufferFormat>(format)) == ShaderRecompiler::IrTextureNumericClass::Float, "scaled format " + std::to_string(format) + " must sample as float");
+    }
 
     Require(ResolveTextureFormat(6) == VK_FORMAT_R8_SINT, "format 6 must resolve to R8_SINT");
     Require(BytesPerElement(6) == 1u, "format 6 must be one byte wide");
@@ -325,6 +439,10 @@ void RunTextureFormatTests() {
     Require(BytesPerElement(34) == BytesPerElement(20), "remapped format 34 must share the width of format 20");
     Require(ResolveTextureFormat(30) == ResolveTextureFormat(20), "format 30 must remap to format 20");
     Require(BytesPerElement(30) == 4u, "remapped format 30 must be four bytes wide");
+    Require(ResolveTextureFormat(131) == VK_FORMAT_R32_UINT && BytesPerElement(131) == 4u && !IsBlockCompressed(131), "format 131 must be held in a four-byte R32_UINT image");
+    Require(IsConvertedTextureFormat(131) && !IsRepackedTextureFormat(131), "format 131 must be converted in the shader and have no repacked copy");
+    Require(ShaderRecompiler::SampledTextureNumericClass(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrTextureNumericClass::Uint, "format 131 must be read as unsigned integer words");
+    Require(ShaderRecompiler::RemapTextureFormat(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrBufferFormat::Format32UInt && ShaderRecompiler::RemapStorageTextureFormat(ShaderRecompiler::IrBufferFormat::Format6E4Float) == ShaderRecompiler::IrBufferFormat::Format32UInt, "format 131 must remap to a 32-bit unsigned integer format");
     for (std::uint32_t format = 0; format < 512u; ++format) {
         const auto remapped = static_cast<std::uint32_t>(ShaderRecompiler::RemapTextureFormat(static_cast<ShaderRecompiler::IrBufferFormat>(format)));
         if (remapped == format) continue;
@@ -334,12 +452,12 @@ void RunTextureFormatTests() {
     reject([] { ResolveTextureFormat(0); }, "unsupported guest texture format");
     reject([] { ResolveTextureFormat(183); }, "unsupported guest texture format");
     reject([] { ResolveTextureFormat(9999); }, "unsupported guest texture format");
-    reject([] { BytesPerElement(3); }, "unsupported guest texture format");
+    reject([] { BytesPerElement(78); }, "unsupported guest texture format");
     reject([] { IsBlockCompressed(200); }, "unsupported guest texture format");
     for (const std::uint32_t format : {128u, 129u, 130u, 170u, 172u, 174u, 182u}) Require(IsSrgbTextureFormat(format), "guest format " + std::to_string(format) + " must be an sRGB texture format");
     for (const std::uint32_t format : {1u, 14u, 56u, 71u, 169u, 171u, 173u, 181u}) Require(!IsSrgbTextureFormat(format), "guest format " + std::to_string(format) + " must not be an sRGB texture format");
-    for (const std::uint32_t format : {7u, 13u, 22u, 36u, 50u, 77u, 132u, 133u, 175u, 179u}) Require(IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must sample the same through FORCE_DEGAMMA");
-    for (const std::uint32_t format : {1u, 2u, 14u, 15u, 56u, 57u, 128u, 130u, 169u, 171u, 173u, 181u}) Require(!IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must not sample the same through FORCE_DEGAMMA");
+    for (const std::uint32_t format : {7u, 11u, 13u, 20u, 22u, 28u, 36u, 50u, 51u, 55u, 62u, 70u, 74u, 75u, 77u, 132u, 133u, 135u, 141u, 175u, 179u}) Require(IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must sample the same through FORCE_DEGAMMA");
+    for (const std::uint32_t format : {1u, 2u, 5u, 6u, 14u, 15u, 18u, 19u, 56u, 57u, 60u, 61u, 128u, 130u, 169u, 171u, 173u, 181u}) Require(!IgnoresForcedDegamma(format), "guest format " + std::to_string(format) + " must not sample the same through FORCE_DEGAMMA");
     convertedDccClearTests();
     singleDccKeysTests();
     packedFloatDccClearTests();
