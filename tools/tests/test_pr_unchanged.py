@@ -209,6 +209,31 @@ class MainTests(unittest.TestCase):
         self.run_main(api)
         self.assertFalse([call for call in api.calls if "close" in call])
 
+    def test_failed_pull_requests_are_reported_and_the_rest_are_still_checked(self):
+        api = Api([node(number=7), node(number=8), node(number=9)])
+        real = api.__call__
+
+        def flaky(*args):
+            if args[:2] == ("api", "--paginate") and args[2] == "repos/o/r/issues/7/comments":
+                raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 502\n")
+            if args[:2] == ("api", "--paginate") and args[2] == "repos/o/r/issues/8/comments":
+                return "many"
+            return real(*args)
+        code, out, err = self.run_main(flaky)
+        self.assertEqual(code, "2 pull requests not checked: #7, #8")
+        self.assertIn("cannot check #7: HTTP 502\n", err)
+        self.assertIn("cannot read #8: invalid literal for int() with base 10: 'many'\n", err)
+        self.assertIn("changed #9: +already in main", out)
+        self.assertIn("commented on #9", out)
+
+    def test_gh_failure_while_reading_pull_requests_is_a_usage_error(self):
+        def failing(*args):
+            raise pr_unchanged.subprocess.CalledProcessError(1, "gh", stderr="HTTP 401: Bad credentials\n")
+        code, out, err = self.run_main(failing)
+        self.assertEqual(code, 2)
+        self.assertEqual(out, "")
+        self.assertIn("error: HTTP 401: Bad credentials\n", err)
+
     def test_graphql_errors_are_reported(self):
         def fake(*args):
             return json.dumps({"errors": [{"message": "boom"}]})
