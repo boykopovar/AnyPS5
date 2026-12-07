@@ -1382,12 +1382,16 @@ void TestOpusCodecInfo(std::uint32_t context) {
     Require(pair.result == 0 && static_cast<std::size_t>(pair.inputConsumed) == packet.size() && pair.outputWritten == 1920 * 2 * 2);
     Require(framesPerPacket() == 2);
 
+    DecodeSideband again{};
+    RunDecode(context, instance, OPUS_STEREO, 2 + bytes, pcm.data(), pcm.size() * sizeof(std::int16_t), again);
+    Require(again.result == 0 && framesPerPacket() == 1);
+
     std::vector<std::uint8_t> rejected{static_cast<std::uint8_t>((bytes + 1) & 0xffu), static_cast<std::uint8_t>((bytes + 1) >> 8u), static_cast<std::uint8_t>(OPUS_STEREO[2] | 2u), 0xfbu};
     rejected.insert(rejected.end(), OPUS_STEREO + 3, OPUS_STEREO + 2 + bytes);
     DecodeSideband refused{};
     RunDecode(context, instance, rejected.data(), rejected.size(), pcm.data(), pcm.size() * sizeof(std::int16_t), refused);
     Require(refused.result == 2 && refused.inputConsumed == 0 && refused.outputWritten == 0);
-    Require(framesPerPacket() == 2);
+    Require(framesPerPacket() == 1);
 
     std::int32_t result[2] = {-1, -1};
     RunControl(context, instance, CONTROL_RESET, nullptr, 0, result);
