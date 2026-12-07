@@ -282,6 +282,8 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--to-rosetta conflicts with --windows");
     if (args.toRosettaReportHostFeatures && !args.toRosetta)
         throw std::runtime_error("--rosetta-report-host-features requires --to-rosetta");
+    if (args.toRosettaReportHostFeatures && args.toAvx)
+        throw std::runtime_error("--rosetta-report-host-features conflicts with --to-avx");
     if (args.toAvx && !args.toMacos)
         throw std::runtime_error("--to-avx requires --macos");
     if (args.windowsDiagnostics && !args.toWindows)
