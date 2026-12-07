@@ -19,6 +19,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -114,17 +115,17 @@ void WaitFor(const std::atomic<bool>& flag, const char* what) {
     }
 }
 
-Outcome SubmitDueOnCommitter(AgcDriver::VulkanDevice& device, bool behind) {
+Outcome SubmitDueOnCommitter(AgcDriver::VulkanDevice& device, std::optional<DrawPipeline::CommitKind> behind) {
     auto& pipeline = DrawPipeline::Queue0();
     std::atomic<bool> queued{false};
     std::atomic<bool> ran{false};
     Outcome outcome;
-    pipeline.Enqueue([&] {
+    pipeline.Enqueue(DrawPipeline::CommitKind::Draw, [&] {
         WaitFor(queued, "the commit queued behind");
         outcome = SubmitDue(device);
         ran.store(true, std::memory_order_release);
     }, {});
-    if (behind) pipeline.Enqueue([] {}, {});
+    if (behind.has_value()) pipeline.Enqueue(*behind, [] {}, {});
     queued.store(true, std::memory_order_release);
     pipeline.Drain(DrawPipeline::DrainReason::Submission);
     Require(ran.load(std::memory_order_acquire), "label hold: the committer did not run the commit");
@@ -139,7 +140,7 @@ Outcome SubmitDueOffCommitter(AgcDriver::VulkanDevice& device) {
         started.store(true, std::memory_order_release);
         WaitFor(release, "the test thread's check");
     }, {});
-    pipeline.Enqueue([] {}, {});
+    pipeline.Enqueue(DrawPipeline::CommitKind::Draw, [] {}, {});
     WaitFor(started, "the committer to start the first commit");
     Outcome outcome;
     try {
@@ -173,20 +174,23 @@ int Run(const std::string& mode) {
         OpenBatchWithPendingLabel(*device, block);
         if (mode == "expired") std::this_thread::sleep_for(std::chrono::milliseconds(20));
         else std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        if (mode == "queued") {
-            const auto outcome = SubmitDueOnCommitter(*device, true);
-            if (hold) ExpectHeld(outcome, "a draw commit with another commit queued behind it");
-            else ExpectSubmitted(outcome, "a draw commit with another commit queued behind it and the hold off");
-            if (hold) ExpectSubmitted(SubmitDueOnCommitter(*device, false), "the last queued draw commit");
+        if (mode == "queued" || mode == "label") {
+            const auto behind = mode == "queued" ? DrawPipeline::CommitKind::Draw : DrawPipeline::CommitKind::EndOfPipe;
+            const auto outcome = SubmitDueOnCommitter(*device, behind);
+            if (hold) ExpectHeld(outcome, "a draw commit with a " + mode + " commit queued behind it");
+            else ExpectSubmitted(outcome, "a draw commit with a " + mode + " commit queued behind it and the hold off");
+            if (hold) ExpectSubmitted(SubmitDueOnCommitter(*device, std::nullopt), "the last queued draw commit");
+        } else if (mode == "nondraw") {
+            ExpectSubmitted(SubmitDueOnCommitter(*device, DrawPipeline::CommitKind::DmaFill), "a draw commit with only a DMA fill queued behind it");
         } else if (mode == "last") {
-            ExpectSubmitted(SubmitDueOnCommitter(*device, false), "a draw commit with nothing queued behind it");
+            ExpectSubmitted(SubmitDueOnCommitter(*device, std::nullopt), "a draw commit with nothing queued behind it");
         } else if (mode == "expired") {
-            ExpectSubmitted(SubmitDueOnCommitter(*device, true), "a draw commit whose label is past the busy deadline");
+            ExpectSubmitted(SubmitDueOnCommitter(*device, DrawPipeline::CommitKind::Draw), "a draw commit whose label is past the busy deadline");
         } else if (mode == "capped") {
             const auto cap = DriverTestAccess::BatchCap();
             Require(cap != 0, "label hold: the capped case needs a batch cap");
             while (Recorder::RecordedWorkSinceSubmit() < cap) Recorder::CountRecordedWork();
-            ExpectSubmitted(SubmitDueOnCommitter(*device, true), "a draw commit at the batch cap");
+            ExpectSubmitted(SubmitDueOnCommitter(*device, DrawPipeline::CommitKind::Draw), "a draw commit at the batch cap");
         } else if (mode == "worker") {
             ExpectSubmitted(SubmitDueOffCommitter(*device), "a commit outside the draw committer");
         } else {
