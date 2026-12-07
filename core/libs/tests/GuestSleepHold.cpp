@@ -191,6 +191,27 @@ static void CancelEndsAHeldSleep() {
     Require(heldPastDeadline && result == CANCELED && took < milliseconds(2000));
 }
 
+static void CancelEndsASleepTheChainHolds() {
+    cancelSleepStarted.store(false);
+    cancelSleepReturned.store(false);
+    const auto first = KernelBeginHostStall_nid_no_patch();
+    Pthread thread = nullptr;
+    Require(scePthreadCreate(&thread, nullptr, HeldSleepWorker, nullptr, "sleep_chain_cancel") == 0);
+    Require(WaitFor(cancelSleepStarted, milliseconds(5000)));
+    std::this_thread::sleep_for(milliseconds(1000));
+    const auto later = KernelBeginHostStall_nid_no_patch();
+    KernelEndHostStall_nid_no_patch(first);
+    std::this_thread::sleep_for(milliseconds(300));
+    const bool heldPastDeadline = !cancelSleepReturned.load();
+    const auto cancelled = Clock::now();
+    Require(scePthreadCancel(thread) == 0);
+    void* result = nullptr;
+    Require(scePthreadJoin(thread, &result) == 0);
+    const auto took = Since(cancelled);
+    KernelEndHostStall_nid_no_patch(later);
+    Require(heldPastDeadline && result == CANCELED && took < milliseconds(2000));
+}
+
 static void ShortSleepIsNotHeld() {
     const auto stall = KernelBeginHostStall_nid_no_patch();
     const auto start = Clock::now();
@@ -228,6 +249,7 @@ int main() {
     RequireHeld([] { return LongSleepWaitsForTheStall(Nanosleep600, milliseconds(600)); });
     RequireHeld(ChainOfShortStallsHoldsTheSleep);
     CancelEndsAHeldSleep();
+    CancelEndsASleepTheChainHolds();
     ShortSleepIsNotHeld();
     LongSleepWithoutAStallReturnsOnTime();
     return 0;
