@@ -67,6 +67,7 @@ struct PrecheckMemoCounts {
 class Driver {
 public:
     static Driver& Get();
+    std::shared_ptr<VulkanDevice> AcquireH264ProbeDevice();
     static std::uint64_t GpuMapImportThreads();
     ~Driver();
     void Shutdown();

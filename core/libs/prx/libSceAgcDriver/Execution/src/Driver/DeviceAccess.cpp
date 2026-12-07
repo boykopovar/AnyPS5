@@ -1,8 +1,16 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/DeviceAccess.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
+#include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 
 namespace AgcDriver::DriverDetail {
+
+std::shared_ptr<VulkanDevice> Driver::AcquireH264ProbeDevice() {
+    std::lock_guard lock(GuestMemory::GpuMutex());
+    if (!device) device = std::make_shared<VulkanDevice>();
+    return device.Load();
+}
 
 std::shared_ptr<VulkanDevice> DevicePointer::Load() const { return pointer.load(std::memory_order_acquire); }
 
