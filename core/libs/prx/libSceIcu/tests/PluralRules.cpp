@@ -189,6 +189,18 @@ constexpr std::int32_t IllegalArgument = 1;
 constexpr std::array<std::int32_t, 7> Failing{1, 2, 7, 15, 16, 27, 0x7fffffff};
 constexpr std::array<std::int32_t, 4> Passing{0, -128, -124, -1};
 
+void* APS5_VABI Allocate_nid_no_patch(const void*, std::size_t size) {
+    return std::malloc(size);
+}
+
+void* APS5_VABI Reallocate_nid_no_patch(const void*, void* pointer, std::size_t size) {
+    return std::realloc(pointer, size);
+}
+
+void APS5_VABI Release_nid_no_patch(const void*, void* pointer) {
+    std::free(pointer);
+}
+
 } // namespace
 
 void Run() {
@@ -231,6 +243,8 @@ void Run() {
     Require(Unchanged(storage));
 
     std::int32_t status = 0;
+    u_setMemoryFunctions_nid_postfix(nullptr, Allocate_nid_no_patch, Reallocate_nid_no_patch, Release_nid_no_patch, &status);
+    Require(status == 0);
     UPluralRules* realRules = uplrules_openForType_nid_postfix("en", 0, &status);
     if (realRules != nullptr && status <= 0) {
         UEnumeration* keywords = uplrules_getKeywords_nid_postfix(realRules, &status);
