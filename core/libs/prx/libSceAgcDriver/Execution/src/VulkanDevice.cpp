@@ -95,6 +95,7 @@ extern char** environ;
 #include <condition_variable>
 #include <future>
 #include <fstream>
+#include <iterator>
 #include <cctype>
 #include <cstdio>
 #include <cstdlib>
@@ -168,7 +169,12 @@ std::optional<std::uint64_t> CgroupHeadroom() {
         return std::optional<std::string>{};
     }();
     if (!cgroup.has_value()) return std::nullopt;
-    return CgroupHeadroomUnder("/sys/fs/cgroup", *cgroup, [](const std::string& path) -> std::optional<std::string> {
+    const auto mount = [] {
+        std::ifstream file("/proc/self/mountinfo");
+        const std::string text{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
+        return Cgroup2MountIn(text).value_or(CgroupMount{"/sys/fs/cgroup", "/"});
+    }();
+    return CgroupHeadroomUnder(mount.mountPoint, CgroupPathUnderMount(*cgroup, mount.root), [](const std::string& path) -> std::optional<std::string> {
         std::ifstream file(path);
         std::string text;
         if (!(file >> text)) return std::nullopt;
@@ -193,8 +199,8 @@ std::optional<std::uint64_t> BackgroundCompileHeadroom() {
 
 }
 
-CompileBudget& BackgroundCompileBudget() {
-    static CompileBudget budget(BackgroundCompileLimitFor(std::getenv("APS5_BACKGROUND_COMPILE_KIB")), [] {
+CompileBudget& BackgroundCompileBudget(VkDriverId driver) {
+    static CompileBudget budget(BackgroundCompileLimitFor(std::getenv("APS5_BACKGROUND_COMPILE_KIB"), driver), [] {
         auto memory = BackgroundCompileMemoryFor(std::thread::hardware_concurrency(), InstalledHostMemory());
         memory.headroom = BackgroundCompileHeadroom;
         return memory;
@@ -3125,7 +3131,7 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
     }
-    const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+    const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t));
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
@@ -3208,7 +3214,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
             settle(false);
             return;
         }
-        const CompileBudget::Hold hold(BackgroundCompileBudget(), shader.spirv.size() * sizeof(std::uint32_t));
+        const CompileBudget::Hold hold(BackgroundCompileBudget(state->driverId), shader.spirv.size() * sizeof(std::uint32_t));
         if (HasComputePipeline(shader)) {
             settle(false);
             return;

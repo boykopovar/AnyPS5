@@ -16,7 +16,9 @@ namespace {
 using namespace std::chrono_literals;
 using AgcDriver::BackgroundCompileLimitFor;
 using AgcDriver::BackgroundCompileMemoryFor;
+using AgcDriver::Cgroup2MountIn;
 using AgcDriver::CgroupHeadroomUnder;
+using AgcDriver::CgroupPathUnderMount;
 using AgcDriver::CompileBudget;
 
 void Require(bool condition, const std::string& message) {
@@ -27,10 +29,16 @@ constexpr std::uint64_t MiB = std::uint64_t{1} << 20u;
 constexpr std::uint64_t GiB = std::uint64_t{1} << 30u;
 
 void CheckLimitPolicy() {
-    Require(!BackgroundCompileLimitFor(nullptr).has_value(), "an unset APS5_BACKGROUND_COMPILE_KIB set a byte limit");
-    Require(!BackgroundCompileLimitFor("").has_value(), "an empty APS5_BACKGROUND_COMPILE_KIB set a byte limit");
-    Require(BackgroundCompileLimitFor("16") == 16u * 1024u, "APS5_BACKGROUND_COMPILE_KIB=16 is not 16 KiB");
-    Require(BackgroundCompileLimitFor("0") == 0u, "APS5_BACKGROUND_COMPILE_KIB=0 leaves room");
+    Require(!BackgroundCompileLimitFor(nullptr, VK_DRIVER_ID_NVIDIA_PROPRIETARY).has_value(), "an unset APS5_BACKGROUND_COMPILE_KIB set a byte limit on NVIDIA's driver");
+    Require(!BackgroundCompileLimitFor("", VK_DRIVER_ID_NVIDIA_PROPRIETARY).has_value(), "an empty APS5_BACKGROUND_COMPILE_KIB set a byte limit on NVIDIA's driver");
+    for (const auto driver : {VK_DRIVER_ID_AMD_PROPRIETARY, VK_DRIVER_ID_AMD_OPEN_SOURCE, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_INTEL_PROPRIETARY_WINDOWS, VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, VK_DRIVER_ID_MOLTENVK, VK_DRIVER_ID_MESA_LLVMPIPE, VK_DRIVER_ID_MESA_NVK}) {
+        Require(BackgroundCompileLimitFor(nullptr, driver) == 8192u * 1024u, "an unset APS5_BACKGROUND_COMPILE_KIB is not 8 MiB on driver " + std::to_string(static_cast<int>(driver)));
+        Require(BackgroundCompileLimitFor("", driver) == 8192u * 1024u, "an empty APS5_BACKGROUND_COMPILE_KIB is not 8 MiB on driver " + std::to_string(static_cast<int>(driver)));
+    }
+    for (const auto driver : {VK_DRIVER_ID_NVIDIA_PROPRIETARY, VK_DRIVER_ID_AMD_PROPRIETARY}) {
+        Require(BackgroundCompileLimitFor("16", driver) == 16u * 1024u, "APS5_BACKGROUND_COMPILE_KIB=16 is not 16 KiB on driver " + std::to_string(static_cast<int>(driver)));
+        Require(BackgroundCompileLimitFor("0", driver) == 0u, "APS5_BACKGROUND_COMPILE_KIB=0 leaves room on driver " + std::to_string(static_cast<int>(driver)));
+    }
 }
 
 void CheckMemoryPolicy() {
@@ -56,15 +64,20 @@ CompileBudget::Memory MemoryWith(unsigned builds, std::function<std::optional<st
 std::uint64_t MostHeldAtOnce(CompileBudget& budget, const std::vector<std::uint64_t>& sizes) {
     std::atomic<std::uint64_t> held{0};
     std::atomic<std::uint64_t> most{0};
+    std::atomic<unsigned> holders{0};
     std::vector<std::thread> threads;
     for (const auto bytes : sizes) {
         threads.emplace_back([&, bytes] {
             const CompileBudget::Hold hold(budget, bytes);
+            ++holders;
             const auto now = held.fetch_add(bytes) + bytes;
             auto seen = most.load();
             while (seen < now && !most.compare_exchange_weak(seen, now)) {}
+            const auto deadline = std::chrono::steady_clock::now() + 300ms;
+            while (holders.load() < 2 && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(1ms);
             std::this_thread::sleep_for(20ms);
             held.fetch_sub(bytes);
+            --holders;
         });
     }
     for (auto& thread : threads) thread.join();
@@ -210,7 +223,73 @@ void CheckCgroupHeadroom() {
     const std::map<std::string, std::string> limitedRoot{{"/cg/memory.max", "4000"}, {"/cg/memory.current", "1000"}};
     Require(HeadroomIn(limitedRoot, "/") == 3000u, "a namespace root with a limit was not read");
     Require(HeadroomIn(limitedRoot, "/../outside/app.scope") == 3000u, "a path outside the cgroup namespace was not read from the mount root");
+    Require(HeadroomIn(limitedRoot, "/a/../b") == 3000u, "a path with a .. component was not read from the mount root");
+    const std::map<std::string, std::string> dottedName{{"/cg/..foo/app/memory.max", "500"}, {"/cg/..foo/app/memory.current", "100"}, {"/cg/memory.max", "4000"}, {"/cg/memory.current", "1000"}};
+    Require(HeadroomIn(dottedName, "/..foo/app") == 400u, "a group named ..foo was taken for a path outside the namespace");
     Require(!HeadroomIn({}, "/a/b").has_value(), "no readable limit gave a room instead of none");
+}
+
+void CheckCgroupMount() {
+    const std::string usual = "22 1 0:21 / /sys rw,nosuid shared:7 - sysfs sysfs rw\n30 22 0:26 / /sys/fs/cgroup rw,nosuid,nodev,noexec,relatime shared:4 - cgroup2 cgroup2 rw,nsdelegate,memory_recursiveprot\n";
+    const auto mount = Cgroup2MountIn(usual);
+    Require(mount.has_value() && mount->mountPoint == "/sys/fs/cgroup" && mount->root == "/", "the usual cgroup2 mount was not found");
+    const std::string unified = "33 25 0:28 / /sys/fs/cgroup/systemd rw,nosuid shared:9 - cgroup cgroup rw,xattr,name=systemd\n32 25 0:27 / /sys/fs/cgroup/unified rw,nosuid shared:10 - cgroup2 cgroup2 rw,nsdelegate\n";
+    const auto hybrid = Cgroup2MountIn(unified);
+    Require(hybrid.has_value() && hybrid->mountPoint == "/sys/fs/cgroup/unified", "a cgroup2 mount at /sys/fs/cgroup/unified was not found");
+    const std::string container = "1205 1190 0:30 /docker/abc /sys/fs/cgroup ro,nosuid master:9 - cgroup2 cgroup rw\n";
+    const auto inner = Cgroup2MountIn(container);
+    Require(inner.has_value() && inner->root == "/docker/abc", "a container's cgroup2 mount root was not read");
+    const auto escaped = Cgroup2MountIn("40 22 0:31 / /mnt/my\\040groups rw - cgroup2 none rw\n");
+    Require(escaped.has_value() && escaped->mountPoint == "/mnt/my groups", "an escaped space in the mount point was not decoded");
+    Require(!Cgroup2MountIn("22 1 0:21 / /sys rw - sysfs sysfs rw\n").has_value(), "a host without cgroup2 gave a mount");
+    Require(!Cgroup2MountIn("").has_value(), "an empty mountinfo gave a mount");
+    Require(CgroupPathUnderMount("/user.slice/app.scope", "/") == "/user.slice/app.scope", "a path under a root mount changed");
+    Require(CgroupPathUnderMount("/docker/abc", "/docker/abc") == "/", "the mount root itself was not mapped to /");
+    Require(CgroupPathUnderMount("/docker/abc/worker", "/docker/abc") == "/worker", "a path under a container mount root was not made relative");
+    Require(CgroupPathUnderMount("/docker/abcd", "/docker/abc") == "/..", "a sibling of the mount root was taken as inside it");
+    const std::map<std::string, std::string> files{{"/mnt/cg/worker/memory.max", "2000"}, {"/mnt/cg/worker/memory.current", "500"}};
+    const auto room = CgroupHeadroomUnder("/mnt/cg", CgroupPathUnderMount("/docker/abc/worker", "/docker/abc"), [&](const std::string& path) -> std::optional<std::string> {
+        const auto found = files.find(path);
+        if (found == files.end()) return std::nullopt;
+        return found->second;
+    });
+    Require(room == 1500u, "a limit under a container's own mount root was not read");
+}
+
+void CheckFailedAdmissionLeavesTheLine() {
+    std::atomic<bool> failNext{true};
+    CompileBudget budget(MemoryWith(4, [&]() -> std::optional<std::uint64_t> {
+        if (failNext.exchange(false)) throw std::runtime_error("headroom read failed");
+        return 100 * GiB;
+    }));
+    std::atomic<bool> firstHeld{false};
+    std::atomic<bool> releaseFirst{false};
+    std::thread first([&] {
+        const CompileBudget::Hold hold(budget, 1);
+        firstHeld = true;
+        while (!releaseFirst) std::this_thread::sleep_for(1ms);
+    });
+    while (!firstHeld) std::this_thread::sleep_for(1ms);
+    bool threw = false;
+    try {
+        const CompileBudget::Hold hold(budget, 1);
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    const auto waitingAfter = budget.Waiting();
+    std::atomic<bool> thirdRan{false};
+    std::thread third([&] {
+        const CompileBudget::Hold hold(budget, 1);
+        thirdRan = true;
+    });
+    for (int waited = 0; waited < 2000 && !thirdRan; ++waited) std::this_thread::sleep_for(1ms);
+    const bool ran = thirdRan;
+    releaseFirst = true;
+    first.join();
+    third.join();
+    Require(threw, "the failed headroom read did not reach the caller");
+    Require(waitingAfter == 0, "a build whose admission failed stayed in the line");
+    Require(ran, "a build after a failed admission did not start while memory had room");
 }
 
 void CheckSharedLimit() {
@@ -272,12 +351,14 @@ int main() {
         CheckLimitPolicy();
         CheckMemoryPolicy();
         CheckCgroupHeadroom();
+        CheckCgroupMount();
         CheckBuildCountLimit();
         CheckLargeModuleDoesNotRunAlone();
         CheckNoHeadroomStillProgresses();
         CheckHeadroomBoundsBuilds();
         CheckHeadroomIsReadLive();
         CheckWaitingLargeBuildIsNotOvertaken();
+        CheckFailedAdmissionLeavesTheLine();
         CheckSharedLimit();
         CheckZeroLimitRunsOneAtATime();
         CheckLargerHoldRunsAlone();

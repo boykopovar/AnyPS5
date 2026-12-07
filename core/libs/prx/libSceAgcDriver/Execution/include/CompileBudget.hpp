@@ -13,6 +13,8 @@
 #include <optional>
 #include <string>
 #include <utility>
+#include <vector>
+#include <vulkan/vulkan_core.h>
 
 namespace AgcDriver {
 
@@ -30,12 +32,20 @@ public:
     public:
         Hold(CompileBudget& budget, std::uint64_t bytes) : budget(budget), bytes(bytes), cost(budget.costOf(bytes)) {
             std::unique_lock lock(budget.mutex);
+            const auto self = budget.waiting.insert(budget.waiting.end(), Waiter{bytes, cost});
             const bool alone = budget.limit.has_value() && bytes > *budget.limit;
             if (alone) ++budget.waitingAlone;
-            const auto self = budget.waiting.insert(budget.waiting.end(), Waiter{bytes, cost});
-            while (!budget.admits(self)) {
-                if (budget.limit.has_value()) budget.released.wait(lock);
-                else budget.released.wait_for(lock, RecheckInterval);
+            try {
+                while (!budget.admits(self)) {
+                    if (budget.limit.has_value()) budget.released.wait(lock);
+                    else budget.released.wait_for(lock, RecheckInterval);
+                }
+            } catch (...) {
+                budget.waiting.erase(self);
+                if (alone) --budget.waitingAlone;
+                lock.unlock();
+                budget.released.notify_all();
+                throw;
             }
             budget.waiting.erase(self);
             if (alone) --budget.waitingAlone;
@@ -128,9 +138,12 @@ private:
     std::uint64_t waitingAlone = 0;
 };
 
-inline std::optional<std::uint64_t> BackgroundCompileLimitFor(const char* configured) {
-    if (configured == nullptr || *configured == '\0') return std::nullopt;
-    return std::strtoull(configured, nullptr, 10) * 1024u;
+inline constexpr std::uint64_t DefaultBackgroundCompileKiB = 8192;
+
+inline std::optional<std::uint64_t> BackgroundCompileLimitFor(const char* configured, VkDriverId driver) {
+    if (configured != nullptr && *configured != '\0') return std::strtoull(configured, nullptr, 10) * 1024u;
+    if (driver != VK_DRIVER_ID_NVIDIA_PROPRIETARY) return DefaultBackgroundCompileKiB * 1024u;
+    return std::nullopt;
 }
 
 inline CompileBudget::Memory BackgroundCompileMemoryFor(unsigned hardwareThreads, std::uint64_t installed) {
@@ -143,7 +156,15 @@ inline CompileBudget::Memory BackgroundCompileMemoryFor(unsigned hardwareThreads
 }
 
 inline std::optional<std::uint64_t> CgroupHeadroomUnder(const std::string& mount, std::string leaf, const std::function<std::optional<std::string>(const std::string&)>& readFirstWord) {
-    if (leaf.empty() || leaf.front() != '/' || leaf.find("/..") != std::string::npos) leaf = "/";
+    const auto outside = [&] {
+        for (std::size_t start = 0; start < leaf.size();) {
+            const auto end = std::min(leaf.find('/', start), leaf.size());
+            if (leaf.compare(start, end - start, "..") == 0) return true;
+            start = end + 1;
+        }
+        return false;
+    };
+    if (leaf.empty() || leaf.front() != '/' || outside()) leaf = "/";
     while (leaf.size() > 1 && leaf.back() == '/') leaf.pop_back();
     std::optional<std::uint64_t> lowest;
     for (;;) {
@@ -165,7 +186,49 @@ inline std::optional<std::uint64_t> CgroupHeadroomUnder(const std::string& mount
     return lowest;
 }
 
-CompileBudget& BackgroundCompileBudget();
+struct CgroupMount {
+    std::string mountPoint;
+    std::string root;
+};
+
+inline std::string UnescapeMountField(const std::string& field) {
+    std::string text;
+    for (std::size_t at = 0; at < field.size(); ++at) {
+        if (field[at] == '\\' && at + 3 < field.size() && std::isdigit(static_cast<unsigned char>(field[at + 1])) && std::isdigit(static_cast<unsigned char>(field[at + 2])) && std::isdigit(static_cast<unsigned char>(field[at + 3]))) {
+            text.push_back(static_cast<char>((field[at + 1] - '0') * 64 + (field[at + 2] - '0') * 8 + (field[at + 3] - '0')));
+            at += 3;
+        } else {
+            text.push_back(field[at]);
+        }
+    }
+    return text;
+}
+
+inline std::optional<CgroupMount> Cgroup2MountIn(const std::string& mountinfo) {
+    for (std::size_t start = 0; start < mountinfo.size();) {
+        const auto end = std::min(mountinfo.find('\n', start), mountinfo.size());
+        std::vector<std::string> fields;
+        for (std::size_t at = start; at < end;) {
+            const auto next = std::min(mountinfo.find(' ', at), end);
+            if (next > at) fields.push_back(mountinfo.substr(at, next - at));
+            at = next + 1;
+        }
+        start = end + 1;
+        const auto separator = std::find(fields.begin(), fields.end(), "-");
+        if (fields.size() < 5 || separator == fields.end() || separator + 1 == fields.end() || separator - fields.begin() < 5) continue;
+        if (*(separator + 1) == "cgroup2") return CgroupMount{UnescapeMountField(fields[4]), UnescapeMountField(fields[3])};
+    }
+    return std::nullopt;
+}
+
+inline std::string CgroupPathUnderMount(const std::string& membership, const std::string& root) {
+    if (root.empty() || root == "/") return membership;
+    if (membership == root) return "/";
+    if (membership.size() > root.size() && membership.compare(0, root.size(), root) == 0 && membership[root.size()] == '/') return membership.substr(root.size());
+    return "/..";
+}
+
+CompileBudget& BackgroundCompileBudget(VkDriverId driver);
 
 }
 
