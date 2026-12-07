@@ -35,7 +35,6 @@ enum class PipelineLibraryPath : std::uint32_t {
     Unsupported,
     RasterizerDiscard,
     ExecutableInfo,
-    BindlessHeap,
     TessellationWithoutCache,
     DepthBiasPerFace,
     RectList,

@@ -832,7 +832,6 @@ PipelineLibraryPath libraryRefusal(const Context& context, const State& state, s
     if (!context.graphicsPipelineLibrary) return Path::Unsupported;
     if (state.rasterizerDiscard) return Path::RasterizerDiscard;
     if (context.pipelineExecutableInfo) return Path::ExecutableInfo;
-    if (BindlessHeapStages(shaders) != 0u) return Path::BindlessHeap;
     if (state.stages.tessellation && !context.tessellationPipelineCache) return Path::TessellationWithoutCache;
     if (state.depthBiasPerFace) return Path::DepthBiasPerFace;
     if (state.rectList) return Path::RectList;
@@ -848,6 +847,15 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
     using Stage = ShaderRecompiler::ShaderStage;
     if (const auto refusal = libraryRefusal(context, state, shaders); refusal != PipelineLibraryPath::Library) return refusal;
     keys = {};
+    constexpr auto heapSets = ((1u << (ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u)) - 1u) & ~3u;
+    const auto heapStages = BindlessHeapStages(shaders);
+    const auto heapKey = [&](std::vector<std::byte>& key) {
+        const auto& heap = context.bindlessTable->Heap();
+        appendKey(key, heapStages);
+        appendKey(key, heap.Capacity(DescriptorHeap::Array::Samplers));
+        appendKey(key, heap.Capacity(DescriptorHeap::Array::SampledImages));
+        appendKey(key, heap.Capacity(DescriptorHeap::Array::StorageImages));
+    };
     for (const auto& shader : shaders) {
         const auto identity = shader.program->Identity();
         if (shader.stage == Stage::Geometry) return PipelineLibraryPath::GeometryStage;
@@ -871,6 +879,10 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
         const auto unused = 3u & ~(keys.preRasterizationSets | keys.fragmentSets);
         keys.preRasterizationSets |= unused & 1u;
         keys.fragmentSets |= unused & 2u;
+        if (heapStages != 0u) {
+            keys.preRasterizationSets |= heapSets;
+            keys.fragmentSets |= heapSets;
+        }
     }
     for (const auto& binding : input.bindings) {
         appendKey(keys.vertexInput, binding.binding);
@@ -946,6 +958,7 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
     if (!resources.split) {
         appendKey(keys.layout, pushStagesOf(context));
         for (const auto word : resources.mainKey) appendKey(keys.layout, word);
+        if (heapStages != 0u) heapKey(keys.layout);
         keys.preRasterizationLayout = keys.fragmentLayout = keys.layout;
         return PipelineLibraryPath::Library;
     }
@@ -961,8 +974,9 @@ PipelineLibraryPath libraryKeys(PipelineLibraryKeys& keys, const Context& contex
             appendKey(key, resources.fragmentKey.size());
             for (const auto word : resources.fragmentKey) appendKey(key, word);
         }
+        if ((sets & heapSets) != 0u) heapKey(key);
     };
-    splitKey(keys.layout, 3u);
+    splitKey(keys.layout, heapStages != 0u ? 3u | heapSets : 3u);
     splitKey(keys.preRasterizationLayout, keys.preRasterizationSets);
     splitKey(keys.fragmentLayout, keys.fragmentSets);
     return PipelineLibraryPath::Library;
@@ -1070,7 +1084,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
                 if (setLayouts[set] == VK_NULL_HANDLE || set >= layoutInfo.setLayoutCount) setLayouts[set] = heap.EmptyLayout();
             }
             setLayouts[ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet] = heap.Layout(heapStages);
-            layoutInfo.flags = 0;
             layoutInfo.setLayoutCount = ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u;
         }
         layoutInfo.pSetLayouts = setLayouts.data();
