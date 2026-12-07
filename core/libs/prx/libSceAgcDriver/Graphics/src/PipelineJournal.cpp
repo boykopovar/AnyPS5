@@ -1545,7 +1545,7 @@ private:
             }
             const Held held(module->second.moduleBytes);
             const auto result = readModule(module->first, module->second);
-            if (result == nullptr || !servesHeap(*result)) {
+            if (result == nullptr || (!hooks.computeOnly && !servesHeap(*result))) {
                 counters.rejected.fetch_add(1, std::memory_order_relaxed);
                 return;
             }

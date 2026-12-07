@@ -1328,7 +1328,24 @@ void CompileOnlyReplayTests() {
         Require(heap.BindlessUnsupportedReason() == runtime->BindlessUnsupportedReason() && heap.Target().bindlessImages == runtime->Target().bindlessImages,
                 "a compile-only device requesting the bindless heap decided differently from the runtime device: '" + heap.BindlessUnsupportedReason() + "' and '" + runtime->BindlessUnsupportedReason() + "'");
     }
-    SetEnvironment("APS5_BINDLESS_IMAGES", "");
+    SetEnvironment("APS5_BINDLESS_IMAGES", "");    {
+        const auto recorder = OpenVulkanTestDevice();
+        Require(recorder != nullptr, "the device recording a heap compute entry could not be opened");
+        recorder->WaitForPipelineJournalReplay();
+        const auto code = ComputeCode(9);
+        auto heapShader = CompileCompute(*recorder, code, AddressWords(compute), 32);
+        heapShader.bindlessHeap = true;
+        AgcDriver::Graphics::RecordComputePipeline(heapShader, false);
+        AgcDriver::Graphics::FlushPipelineJournal();
+    }
+    {
+        const auto beforeHeap = Snapshot();
+        AgcDriver::VulkanDevice warm(CompileOnly{CompileOnly::Warm::Build});
+        const auto totals = warm.WarmPipelineJournal();
+        const auto afterHeap = Snapshot();
+        Require(totals.skipped == 1 && afterHeap.journal.replayRejected == beforeHeap.journal.replayRejected,
+                "a heap compute entry the warm device cannot verify was rejected before the warm report counted it");
+    }
 }
 
 std::uint64_t PeakResidentBytes() {
