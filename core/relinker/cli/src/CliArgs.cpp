@@ -23,11 +23,16 @@ const char* Usage() {
            "  --windows-gui                  Select the Windows GUI subsystem. Requires --windows.\n"
            "  --to-intel                     Convert supported AMD-only instructions for Intel CPUs.\n"
            "  --to-rosetta                   Convert as --to-intel and lower what Rosetta lacks too. Implies --to-intel.\n"
+           "  --to-avx                       Convert as --to-intel and lower BMI1, BMI2, LZCNT, MOVBE, CLWB and RDPID for\n"
+           "                                 CPUs with AVX but without AVX2. Implies --to-intel. Requires --macos.\n"
            "  --frame-red-zone               Windows: give leaf functions a frame so an exception on a guest thread can unwind.\n"
            "  --rpath <path>                 System library search path. Default: $ORIGIN/libs.\n"
+           "  --omit-unavailable-dependencies Linux: leave out a module dependency that no module provides, no import uses\n"
+           "                                 and no run path directory holds at conversion time.\n"
            "  --registry                     Write <output-stem>.registry.json beside the output.\n"
            "  --autorun                      Run the output after conversion and print its exit code.\n"
            "  --dry-run                      Convert in memory and list planned outputs without writing them.\n"
+           "  --dry-run-json                 Like --dry-run, but print the plan as JSON.\n"
            "\n"
            "Layout:\n"
            "  --sce-module-path <path>       Parent of the module directories. Default: the input file's directory.\n"
@@ -35,7 +40,7 @@ const char* Usage() {
            "  --executable <path>            Also convert another executable of the title. Repeatable.\n"
            "  --windows-fixed-base <address> Map the lowest load page at a fixed Windows address instead of 0x400000.\n"
            "  --linux-fixed-base <address>   Load the Linux executable at a fixed address instead of 0x400000.\n"
-           "  --macos-fixed-base <address>   Map the lowest load page of the macOS executable at a fixed address.\n"
+           "  --macos-fixed-base <address>   Map the lowest load page of the macOS executable at a fixed address instead of 0x400000.\n"
            "\n"
            "Patches:\n"
            "  --patches <file>               Apply the byte patches of this file.\n"
@@ -45,6 +50,7 @@ const char* Usage() {
            "\n"
            "Imports:\n"
            "  --trace-imports                Pass each function import through the libc.prx call tracer.\n"
+           "  --executable-module <name>     Bind a needed module of this name (case-sensitive) to the executable. Repeatable.\n"
            "  unused-filter=0                Keep all imported NID references (default).\n"
            "  unused-filter=1                Filter unused non-PLT imports; preserve PLT imports.\n"
            "  unused-filter=2                Strict unused-import analysis; unsupported cases are an error.\n"
@@ -57,6 +63,7 @@ const char* Usage() {
            "  --lazy-binding                 Deprecated. Enable lazy symbol binding instead of eager binding.\n"
            "\n"
            "Other:\n"
+           "  --function-symbol-roots        Analyze function symbols as entry points instead of sized ranges.\n"
            "  --help                         Print this help and exit with code 0.\n"
            "  --version                      Print the build revision and exit with code 0.\n"
            "  --                             Treat all remaining arguments as paths.\n"
@@ -67,10 +74,10 @@ const char* Usage() {
 namespace {
 
 constexpr std::string_view kVerifyRejectedOptions[] = {
-    "--dry-run",
+    "--dry-run", "--dry-run-json",
     "--windows", "--macos", "--windows-gui", "--windows-diagnostics", "--windows-fixed-base", "--trace-imports", "--linux-fixed-base", "--macos-fixed-base",
-    "--to-intel", "--to-rosetta", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "unused-filter=",
-    "--rpath", "--registry", "--lazy-binding", "--autorun", "--patches", "--no-patches",
+    "--to-intel", "--to-rosetta", "--to-avx", "--frame-red-zone", "--skip-syscall-check", "--trap-sdk-syscall-stubs", "--function-symbol-roots", "unused-filter=",
+    "--rpath", "--registry", "--omit-unavailable-dependencies", "--executable-module", "--lazy-binding", "--autorun", "--patches", "--no-patches",
 };
 
 constexpr std::string_view kModuleDiscoveryOptions[] = {"--sce-module-path", "--module-dir", "--exclude-sce-module", "--skip-sce-module"};
@@ -143,6 +150,8 @@ Args ParseArgs(int argc, char* argv[]) {
             args.skipSyscallCheck = true;
         } else if (arg == "--trap-sdk-syscall-stubs") {
             args.trapSdkSyscallStubs = true;
+        } else if (arg == "--function-symbol-roots") {
+            args.functionSymbolRoots = true;
         } else if (arg == "--skip-sce-module") {
             args.skipSceModule = true;
         } else if (arg == "--sce-module-path") {
@@ -154,6 +163,10 @@ Args ParseArgs(int argc, char* argv[]) {
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty())
                 throw std::runtime_error("--exclude-sce-module requires a file name");
             args.excludedSceModules.insert(argv[++i]);
+        } else if (arg == "--executable-module") {
+            if (i + 1 >= argc || std::string_view(argv[i + 1]).empty() || std::string_view(argv[i + 1]).find_first_of("/\\:$\r\n") != std::string_view::npos)
+                throw std::runtime_error("--executable-module requires a module name");
+            args.executableModules.insert(argv[++i]);
         } else if (arg == "--module-dir") {
             if (i + 1 >= argc || std::string_view(argv[i + 1]).empty())
                 throw std::runtime_error("--module-dir requires a directory");
@@ -167,6 +180,9 @@ Args ParseArgs(int argc, char* argv[]) {
             args.frameRedZone = true;
         } else if (arg == "--to-rosetta") {
             args.toRosetta = true;
+            args.toIntel = true;
+        } else if (arg == "--to-avx") {
+            args.toAvx = true;
             args.toIntel = true;
         } else if (arg.rfind("unused-filter=", 0) == 0) {
             const std::string value = arg.substr(14);
@@ -200,10 +216,13 @@ Args ParseArgs(int argc, char* argv[]) {
             args.toMacos = true;
         } else if (arg == "--lazy-binding") {
             args.lazyBinding = true;
+        } else if (arg == "--omit-unavailable-dependencies") {
+            args.omitUnavailableDependencies = true;
         } else if (arg == "--autorun") {
             args.autorun = true;
-        } else if (arg == "--dry-run") {
+        } else if (arg == "--dry-run" || arg == "--dry-run-json") {
             args.dryRun = true;
+            args.dryRunJson = args.dryRunJson || arg == "--dry-run-json";
         } else if (arg == "--windows-diagnostics") {
             args.windowsDiagnostics = true;
         } else if (arg == "--windows-gui") {
@@ -218,7 +237,8 @@ Args ParseArgs(int argc, char* argv[]) {
     }
 
     const bool verifying = !args.verifyPatchesPath.empty();
-    if (args.dryRun && args.autorun) throw std::runtime_error("--dry-run conflicts with --autorun");
+    if (args.dryRun && args.autorun)
+        throw std::runtime_error(args.dryRunJson ? "--dry-run-json conflicts with --autorun" : "--dry-run conflicts with --autorun");
     if (args.verifyOutput && !verifying) throw std::runtime_error("--verify-output requires --verify-patches");
     if (!args.patchesPath.empty() && args.noPatches) throw std::runtime_error("--patches conflicts with --no-patches");
     if (verifying) {
@@ -238,6 +258,12 @@ Args ParseArgs(int argc, char* argv[]) {
     if (args.skipSceModule && !args.excludedSceModules.empty())
         throw std::runtime_error("--exclude-sce-module conflicts with --skip-sce-module");
 
+    if (args.skipSceModule && !args.executableModules.empty())
+        throw std::runtime_error("--executable-module conflicts with --skip-sce-module");
+
+    if (!args.executables.empty() && !args.executableModules.empty())
+        throw std::runtime_error("--executable-module conflicts with --executable");
+
     if (args.skipSceModule && !args.moduleDirectories.empty())
         throw std::runtime_error("--module-dir conflicts with --skip-sce-module");
 
@@ -248,6 +274,8 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--windows conflicts with --macos");
     if (args.toRosetta && args.toWindows)
         throw std::runtime_error("--to-rosetta conflicts with --windows");
+    if (args.toAvx && !args.toMacos)
+        throw std::runtime_error("--to-avx requires --macos");
     if (args.windowsDiagnostics && !args.toWindows)
         throw std::runtime_error("--windows-diagnostics requires --windows");
     if (args.frameRedZone && !args.toWindows)
@@ -264,6 +292,8 @@ Args ParseArgs(int argc, char* argv[]) {
         throw std::runtime_error("--linux-fixed-base cannot be used with --windows or --macos");
     if (args.linuxFixedBase && args.lazyBinding)
         throw std::runtime_error("--linux-fixed-base conflicts with --lazy-binding");
+    if (args.omitUnavailableDependencies && (args.toWindows || args.toMacos))
+        throw std::runtime_error("--omit-unavailable-dependencies cannot be used with --windows or --macos");
     if (args.macosFixedBase && !args.toMacos)
         throw std::runtime_error("--macos-fixed-base requires --macos");
 

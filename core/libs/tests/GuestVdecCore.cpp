@@ -1,9 +1,14 @@
 #include "prx/libSceVdecCore/include/Api.hpp"
 #include "prx/libSceVdecCore/include/Decoder.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 #include "H264Fixture.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -15,6 +20,8 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -68,6 +75,7 @@ void CheckExports() {
                              "sceVdecCoreCreateDecoder", "sceVdecCoreDeleteDecoder", "sceVdecCoreMapMemoryBlock"}) {
         Require(Resolve(name) != nullptr, name);
     }
+    Require(sceVdecCoreAnalyzeStream() == 0, "analyze stream");
 }
 
 void CheckInstanceSize() {
@@ -81,6 +89,12 @@ void CheckInstanceSize() {
     Require(sceVdecCoreQueryInstanceSize(&config, &instance, &compute, &reserved) == 0, "instance size");
     Require(instance == 0x40000 && compute == 0x10000 && reserved == 0, "instance, compute and reserved sizes");
     Require(sceVdecCoreQueryInstanceSize(&config, nullptr, nullptr, nullptr) == 0, "instance size with no outputs");
+    errno = 71;
+    Require(sceVdecCoreQueryInstanceSize(reinterpret_cast<const VdecCoreConfigInfo*>(0x10), &instance, &compute, &reserved) == InvalidArgument, "unmapped config");
+    Require(sceVdecCoreQueryInstanceSize(&config, reinterpret_cast<std::uint64_t*>(0x10), &compute, &reserved) == InvalidArgument, "unmapped instance");
+    Require(sceVdecCoreQueryInstanceSize(&config, &instance, reinterpret_cast<std::uint64_t*>(0x10), &reserved) == InvalidArgument, "unmapped compute");
+    Require(sceVdecCoreQueryInstanceSize(&config, &instance, &compute, reinterpret_cast<std::uint64_t*>(0x10)) == InvalidArgument, "unmapped reserved");
+    Require(errno == 71, "errno modified by unmapped instance size query");
 }
 
 void RequireFrameBuffer(const VdecCoreConfigInfo& config, std::uint32_t size, std::uint32_t minCount, std::uint32_t align, std::uint32_t width, std::uint32_t height, const char* message) {
@@ -94,7 +108,10 @@ void RequireFrameBuffer(const VdecCoreConfigInfo& config, std::uint32_t size, st
 }
 
 void CheckFrameBufferInfo() {
-    VdecCoreFrameBufferInfo info{};
+    VdecCoreFrameBufferInfo info;
+    std::memset(&info, 0xab, sizeof(info));
+    VdecCoreFrameBufferInfo untouched;
+    std::memset(&untouched, 0xab, sizeof(untouched));
     VdecCoreConfigInfo config = Config(0, 0, 0, 0);
     Require(sceVdecCoreQueryFrameBufferInfo(nullptr, &info) == InvalidArgument, "frame buffer info without a config");
     Require(sceVdecCoreQueryFrameBufferInfo(&config, nullptr) == InvalidArgument, "frame buffer info without an output");
@@ -105,6 +122,11 @@ void CheckFrameBufferInfo() {
     Require(sceVdecCoreQueryFrameBufferInfo(&config, &info) == InvalidArgument, "DPB count 17");
     config.maxDpbFrameCount = -2;
     Require(sceVdecCoreQueryFrameBufferInfo(&config, &info) == InvalidArgument, "DPB count -2");
+    Require(std::memcmp(&info, &untouched, sizeof(info)) == 0, "a refused frame buffer query leaves the output alone");
+    errno = 71;
+    Require(sceVdecCoreQueryFrameBufferInfo(reinterpret_cast<const VdecCoreConfigInfo*>(0x10), &info) == InvalidArgument, "frame buffer info unmapped config");
+    Require(sceVdecCoreQueryFrameBufferInfo(&config, reinterpret_cast<VdecCoreFrameBufferInfo*>(0x10)) == InvalidArgument, "frame buffer info unmapped output");
+    Require(errno == 71, "frame buffer info preserved errno");
 
     RequireFrameBuffer(Config(0, 0, 0, 0), 0x340000, 17, 256, 1920, 1080, "1920x1080 defaults");
     RequireFrameBuffer(Config(64, 40, 256, 0), 0x10000, 17, 256, 64, 40, "64x40, DPB 0");
@@ -117,6 +139,9 @@ void CheckFrameBufferInfo() {
 
 void CheckComputeResourceInfo() {
     Require(sceVdecCoreQueryComputeResourceInfo(nullptr) == InvalidArgument, "compute resource info without an output");
+    errno = 71;
+    Require(sceVdecCoreQueryComputeResourceInfo(reinterpret_cast<VdecCoreComputeResourceInfo*>(0x10)) == InvalidArgument, "compute resource info with unmapped output");
+    Require(errno == 71, "compute resource info preserved errno");
     VdecCoreComputeResourceInfo info{7, 7, 7, 7};
     Require(sceVdecCoreQueryComputeResourceInfo(&info) == 0, "compute resource info");
     Require(info.memoryType == 0 && info.size == 0x10000 && info.alignment == 0x10000 && info.reserved == 0, "compute resource sizes");
@@ -133,6 +158,9 @@ void CheckCreateAndDelete() {
     config.decoderType = DecoderVdec2;
     config.codecType = 5;
     Require(sceVdecCoreCreateDecoder(&config, &memory, nullptr, &decoder) == InvalidCodecType, "create with codec type 5");
+    config.decoderType = DecoderVdec2Special2 + 1;
+    Require(sceVdecCoreCreateDecoder(&config, &memory, nullptr, &decoder) == InvalidArgument, "the decoder type is checked before the codec type");
+    config.decoderType = DecoderVdec2;
     Require(decoder == &memory, "a refused create leaves the output alone");
 
     config.codecType = CodecAvc;
@@ -324,6 +352,14 @@ void CheckDecodeArguments() {
     Require(sceVdecCoreTrySyncDecodeWptr(nullptr, &count, &pointers[0], &pointers[1]) == InvalidArgument, "write-pointer try-sync without a decoder");
     Require(sceVdecCoreGetDecodeOutput(nullptr, &frameBuffer, 0, &output, nullptr) == InvalidArgument, "get output without a decoder");
     Require(sceVdecCoreGetDecodeOutput(decoder, &frameBuffer, 0, nullptr, nullptr) == InvalidArgument, "get output without output info");
+    auto* unmappedOutput = reinterpret_cast<VdecCoreOutputInfo*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, unmappedOutput, nullptr) == InvalidArgument && errno == 71,
+            "an unwritable output info is refused without changing errno");
+    auto* unmappedFrameBuffer = reinterpret_cast<VdecCoreFrameBuffer*>(static_cast<std::uintptr_t>(0x10));
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, unmappedFrameBuffer, 0, &output, nullptr) == InvalidArgument && errno == 71,
+            "an unreadable frame buffer description is refused without changing errno");
     Require(sceVdecCoreFlushDecodeOutput(nullptr, &count, nullptr) == InvalidArgument, "flush without a decoder");
     Require(count == 7 && pointers[0] == 7 && pointers[1] == 7, "refused calls leave their outputs alone");
 
@@ -331,6 +367,10 @@ void CheckDecodeArguments() {
     Require(sceVdecCoreFlushDecodeOutput(decoder, nullptr, nullptr) == 0, "flush without a count");
     std::uint32_t held = 7;
     Require(sceVdecCoreTrySyncDecode(decoder, nullptr) == 0 && sceVdecCoreTrySyncDecode(decoder, &held) == 0 && held == 1, "try-sync after a flush counts the held picture");
+    errno = 71;
+    Require(sceVdecCoreFlushDecodeOutput(decoder, reinterpret_cast<std::uint32_t*>(0x10), nullptr) == InvalidArgument && errno == 71, "flush with an unwritable count");
+    held = 7;
+    Require(sceVdecCoreTrySyncDecode(decoder, &held) == 0 && held == 1, "a flush with an unwritable count keeps the held picture");
     Require(sceVdecCoreResetDecoder(decoder, nullptr) == 0, "reset");
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the argument decoder");
 }
@@ -338,6 +378,12 @@ void CheckDecodeArguments() {
 void CheckEmptyQueue() {
     void* decoder = CreateAvc(100);
     std::uint32_t count = 7;
+    errno = 71;
+    Require(sceVdecCoreTrySyncDecode(decoder, reinterpret_cast<std::uint32_t*>(0x10)) == InvalidArgument && errno == 71, "try-sync with unwritable count");
+    errno = 71;
+    Require(sceVdecCoreSyncDecode(decoder, reinterpret_cast<std::uint32_t*>(0x10)) == InvalidArgument && errno == 71, "sync with unwritable count");
+    errno = 71;
+    Require(sceVdecCoreSyncDecodeWptr(decoder, reinterpret_cast<std::uint32_t*>(0x10), nullptr, nullptr) == InvalidArgument && errno == 71, "sync wptr with unwritable count");
     Require(sceVdecCoreTrySyncDecode(decoder, &count) == 0 && count == 0, "try-sync on an idle decoder");
     count = 7;
     Require(sceVdecCoreSyncDecode(decoder, &count) == 0 && count == 0, "sync on an idle decoder");
@@ -423,6 +469,11 @@ void CheckDestinations() {
     const VdecCoreOutputInfo slot = Output(decoder, &unaddressed);
     Require(slot.frameBuffer == slotMemory.data(), "a frame buffer without an address leaves the picture to the slots");
     RequirePicture(slot, 3, SlotSize, 1000 + H264Fixture::DisplayOrderUnits[3], 3000 + H264Fixture::DisplayOrderUnits[3], "a picture in a slot keeps the slot's size, not the caller's");
+    std::vector<std::uint8_t> unsized(SlotSize);
+    VdecCoreFrameBuffer zeroSize{unsized.data(), 0};
+    const VdecCoreOutputInfo sized = Output(decoder, &zeroSize);
+    Require(sized.frameBuffer == unsized.data(), "a caller frame buffer without a size still comes before the slots");
+    RequirePicture(sized, 4, SlotSize, 1000 + H264Fixture::DisplayOrderUnits[4], 3000 + H264Fixture::DisplayOrderUnits[4], "a caller frame buffer without a size takes the decoder's frame buffer size");
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the destination decoder");
 }
 
@@ -448,6 +499,19 @@ void CheckOutputStaysInItsDestination() {
     Require(caller.pictures[0].pts == 1000 + unit && caller.pictures[0].userData == 3000 + unit, "the picture in a caller frame buffer with room for the picture only");
     Require(VisibleHash(tight.data(), caller.framePitch, caller.frameHeight) == VisiblePictureHashes[1] && ExtendsLastRows(tight.data(), caller.framePitch, caller.frameHeight), "picture information too large for the room after a picture overwrote the picture");
     Require(std::all_of(tight.begin() + static_cast<std::ptrdiff_t>(pictureSize), tight.end(), [](std::uint8_t byte) { return byte == Guard; }), "picture information was written into a caller frame buffer with no room for it after the picture");
+    std::vector<std::uint8_t> oneShort(pictureSize + sizeof(VdecCoreHwPictureInfo) - 1, Guard);
+    VdecCoreFrameBuffer shortBuffer{oneShort.data(), oneShort.size()};
+    const VdecCoreOutputInfo noInfo = Output(decoder, &shortBuffer);
+    const auto second = H264Fixture::DisplayOrderUnits[2];
+    Require(noInfo.frameBuffer == oneShort.data() && noInfo.pictures[0].pts == 1000 + second && noInfo.pictures[0].userData == 3000 + second, "the picture in a caller frame buffer one byte short of room for its information");
+    Require(VisibleHash(oneShort.data(), noInfo.framePitch, noInfo.frameHeight) == VisiblePictureHashes[2], "the picture in a caller frame buffer one byte short of room for its information was not decoded into it");
+    Require(std::all_of(oneShort.begin() + static_cast<std::ptrdiff_t>(pictureSize), oneShort.end(), [](std::uint8_t byte) { return byte == Guard; }), "picture information was written into a caller frame buffer one byte short of room for it");
+    std::vector<std::uint8_t> exact(pictureSize + sizeof(VdecCoreHwPictureInfo), Guard);
+    VdecCoreFrameBuffer exactBuffer{exact.data(), exact.size()};
+    const VdecCoreOutputInfo withInfo = Output(decoder, &exactBuffer);
+    Require(withInfo.frameBuffer == exact.data(), "a caller frame buffer with exact room for the picture and its information");
+    const auto third = H264Fixture::DisplayOrderUnits[3];
+    RequirePicture(withInfo, 3, exact.size(), 1000 + third, 3000 + third, "picture information in a caller frame buffer with exact room for it");
     Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete the bounds decoder");
 }
 
@@ -503,9 +567,83 @@ void CheckDeleteWithQueuedInput() {
     Require(sceVdecCoreDeleteDecoder(held) == 0, "delete a decoder with held pictures");
 }
 
+std::uintptr_t g_vdecOutputHostWriteAddr = 0;
+std::size_t g_vdecOutputHostWriteHits = 0;
+
+void VdecOutputHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_vdecOutputHostWriteAddr && bytes == sizeof(VdecCoreOutputInfo)) ++g_vdecOutputHostWriteHits;
+    errno = EIO;
+}
+
+void CheckGetDecodeOutputHostWrite() {
+#ifdef _WIN32
+    SYSTEM_INFO info {};
+    GetSystemInfo(&info);
+    const std::size_t pageSize = info.dwPageSize ? static_cast<std::size_t>(info.dwPageSize) : 4096;
+    void* rwPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    void* roPage = VirtualAlloc(nullptr, pageSize, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+    Require(rwPage != nullptr && roPage != nullptr, "allocate vdec host-write test pages");
+    DWORD oldProtect = 0;
+    Require(VirtualProtect(roPage, pageSize, PAGE_READONLY, &oldProtect) != 0, "protect readonly vdec page");
+#else
+    const long configuredPageSize = sysconf(_SC_PAGESIZE);
+    const std::size_t pageSize = static_cast<std::size_t>(configuredPageSize > 0 ? configuredPageSize : 4096);
+    void* rwPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void* roPage = mmap(nullptr, pageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(rwPage != MAP_FAILED && roPage != MAP_FAILED, "allocate vdec host-write test pages");
+    Require(mprotect(roPage, pageSize, PROT_READ) == 0, "protect readonly vdec page");
+#endif
+    void* decoder = CreateAvc(100);
+    auto* rwOutput = static_cast<VdecCoreOutputInfo*>(rwPage);
+    auto* roOutput = static_cast<VdecCoreOutputInfo*>(roPage);
+    std::memset(rwOutput, 0xab, sizeof(*rwOutput));
+
+    g_vdecOutputHostWriteAddr = reinterpret_cast<std::uintptr_t>(roOutput);
+    g_vdecOutputHostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&VdecOutputHostWriteHook);
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, roOutput, nullptr) == InvalidArgument,
+            "readonly output info is refused");
+    Require(errno == 71, "errno preserved on rejected sceVdecCoreGetDecodeOutput");
+    Require(g_vdecOutputHostWriteHits == 1, "host-write guard runs before writable check");
+
+    g_vdecOutputHostWriteAddr = reinterpret_cast<std::uintptr_t>(rwOutput);
+    g_vdecOutputHostWriteHits = 0;
+    errno = 71;
+    Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, rwOutput, nullptr) == NoPicture,
+            "writable output info succeeds on empty queue");
+    Require(errno == 71, "errno preserved on successful sceVdecCoreGetDecodeOutput");
+    Require(g_vdecOutputHostWriteHits == 2, "host-write guard runs for writable check and copy-out");
+    Require(rwOutput->frameWidth == 100 && rwOutput->pictureCount == 0, "empty queue output written");
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(rwPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            std::memset(rwOutput, 0xcd, sizeof(*rwOutput));
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(rwPage), pageSize, ignore, nullptr);
+            Require(sceVdecCoreGetDecodeOutput(decoder, nullptr, 0, rwOutput, nullptr) == NoPicture,
+                    "tracked page output info succeeds");
+            Require(rwOutput->frameWidth == 100 && rwOutput->pictureCount == 0, "tracked page output written");
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(rwPage, pageSize);
+    }
+    munmap(rwPage, pageSize);
+    munmap(roPage, pageSize);
+#else
+    VirtualFree(rwPage, 0, MEM_RELEASE);
+    VirtualFree(roPage, 0, MEM_RELEASE);
+#endif
+    Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete host-write decoder");
+}
+
 }
 
 int main() {
+    CheckGetDecodeOutputHostWrite();
     CheckExports();
     CheckInstanceSize();
     CheckFrameBufferInfo();
@@ -521,5 +659,53 @@ int main() {
     CheckOutputStaysInItsDestination();
     CheckFlushResetAndSync();
     CheckDeleteWithQueuedInput();
+    {
+        VdecCoreConfigInfo config = Config(DecoderVdec2, CodecAvc, 64, 64);
+        VdecCoreMemoryInfo memory{};
+        void* decoder = nullptr;
+        errno = 71;
+        Require(sceVdecCoreCreateDecoder(reinterpret_cast<const VdecCoreConfigInfo*>(static_cast<std::uintptr_t>(0x10)),
+                                         &memory, nullptr, &decoder) == InvalidArgument &&
+                    decoder == nullptr && errno == 71,
+                "unreadable config must fail without changing errno");
+        errno = 71;
+        Require(sceVdecCoreCreateDecoder(&config, &memory, nullptr,
+                                         reinterpret_cast<void**>(static_cast<std::uintptr_t>(0x10))) == InvalidArgument &&
+                    errno == 71,
+                "unwritable decoder output must fail without changing errno");
+        Require(sceVdecCoreCreateDecoder(&config, &memory, nullptr, &decoder) == 0 && decoder != nullptr, "create decoder");
+        errno = 71;
+        Require(sceVdecCoreMapMemoryBlock(decoder,
+                                          reinterpret_cast<const VdecCoreMemoryBlock*>(static_cast<std::uintptr_t>(0x10)),
+                                          1) == InvalidArgument &&
+                    errno == 71,
+                "unreadable memory block must fail without changing errno");
+        VdecCoreMemoryBlock dummyBlock{};
+        errno = 71;
+        Require(sceVdecCoreMapMemoryBlock(decoder, &dummyBlock, 0xFFFFFFFFu) == InvalidArgument && errno == 71,
+                "oversized memory block count must fail without allocating");
+        errno = 71;
+        Require(sceVdecCoreSetDecodeInput(decoder,
+                                          reinterpret_cast<const VdecCoreInputData*>(static_cast<std::uintptr_t>(0x10)),
+                                          nullptr, nullptr) == InvalidArgument &&
+                    errno == 71,
+                "unreadable input must fail without changing errno");
+        VdecCoreInputData badAu{};
+        badAu.auData = reinterpret_cast<const void*>(static_cast<std::uintptr_t>(0x10));
+        badAu.auSize = 16;
+        errno = 71;
+        Require(sceVdecCoreSetDecodeInput(decoder, &badAu, nullptr, nullptr) == InvalidArgument && errno == 71,
+                "unreadable AU data must fail without changing errno");
+        std::array<std::uint8_t, 16> au{};
+        VdecCoreInputData goodAu{};
+        goodAu.auData = au.data();
+        goodAu.auSize = static_cast<std::uint32_t>(au.size());
+        errno = 71;
+        Require(sceVdecCoreSetDecodeInput(decoder, &goodAu, nullptr,
+                                          reinterpret_cast<std::uint32_t*>(static_cast<std::uintptr_t>(0x10))) == InvalidArgument &&
+                    errno == 71,
+                "unwritable status must fail without changing errno");
+        Require(sceVdecCoreDeleteDecoder(decoder) == 0, "delete decoder");
+    }
     return 0;
 }

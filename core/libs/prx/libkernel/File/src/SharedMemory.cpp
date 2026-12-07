@@ -5,6 +5,7 @@
 #include "prx/libkernel/File/include/SharedMemory.hpp"
 #include "prx/libc/include/CreationMask.hpp"
 #include "prx/libkernel/File/include/File.hpp"
+#include "prx/libkernel/File/include/DescriptorControl.hpp"
 
 #include <cerrno>
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <atomic>
 #include <mutex>
 #include <unordered_map>
+#include <memory>
 
 #ifdef _WIN32
 #include <fcntl.h>
@@ -66,12 +68,28 @@ const std::wstring& WindowsNamedRoot() {
         ::CloseHandle(handle);
         if (error != ERROR_SUCCESS)
             throw std::system_error(static_cast<int>(error), std::system_category(), "resolving the named shared-memory temporary root");
-        return (std::filesystem::path(std::wstring(pathBuffer.data(), length)) / L"AnyPS5" / L"shm").wstring();
+        return (std::filesystem::path(std::wstring(pathBuffer.data(), length)) /
+                File::WindowsSharedMemoryNamespaceDirectoryNameForCurrentProcess_nid_no_patch()).wstring();
     }();
     return root;
 }
 
 void IgnoreDescriptorParameter(const wchar_t*, const wchar_t*, const wchar_t*, unsigned int, std::uintptr_t) {}
+#endif
+
+#if defined(__linux__) || defined(__APPLE__)
+const char* NamedObjectDirectory() {
+#ifdef __APPLE__
+    static const std::string directory = [] {
+        std::error_code error;
+        auto canonical = std::filesystem::canonical(std::filesystem::temp_directory_path(error), error);
+        return error ? std::string{} : canonical.string();
+    }();
+    return directory.c_str();
+#else
+    return "/dev/shm";
+#endif
+}
 #endif
 
 bool IsHostSharedMemoryDescriptor(int descriptor) {
@@ -124,18 +142,22 @@ bool IsHostSharedMemoryDescriptor(int descriptor) {
     return decimal(suffix.substr(0, separator)) && decimal(suffix.substr(separator + 1));
 #elif defined(__APPLE__)
     struct stat status{};
-    if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_nlink != 0) return false;
+    if (::fstat(descriptor, &status) != 0 || !S_ISREG(status.st_mode) || status.st_nlink > 1) return false;
     char objectPath[MAXPATHLEN];
     if (::fcntl(descriptor, F_GETPATH, objectPath) != 0) return false;
     const std::string_view path(objectPath);
     const auto slash = path.rfind('/');
-    if (slash == std::string_view::npos || !path.substr(slash + 1).starts_with("anyps5-shm-")) return false;
-    static const std::string directory = [] {
-        std::error_code error;
-        auto canonical = std::filesystem::canonical(std::filesystem::temp_directory_path(error), error);
-        return error ? std::string{} : canonical.string();
-    }();
-    return !directory.empty() && std::string_view(objectPath, slash) == directory;
+    if (slash == std::string_view::npos) return false;
+    constexpr std::string_view prefix = "anyps5-shm-";
+    const auto name = path.substr(slash + 1);
+    if (!name.starts_with(prefix)) return false;
+    if (status.st_nlink == 1) {
+        const auto digest = name.substr(prefix.size());
+        const auto hex = [](char character) { return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f'); };
+        if (digest.size() != 40 || !std::all_of(digest.begin(), digest.end(), hex)) return false;
+    }
+    const std::string_view directory = NamedObjectDirectory();
+    return !directory.empty() && path.substr(0, slash) == directory;
 #else
     (void)descriptor;
     return false;
@@ -145,14 +167,14 @@ bool IsHostSharedMemoryDescriptor(int descriptor) {
 class HostShmLock {
 public:
     HostShmLock() {
-#ifdef __linux__
-        descriptor = ::open("/dev/shm", O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+#if defined(__linux__) || defined(__APPLE__)
+        descriptor = ::open(NamedObjectDirectory(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         if (descriptor < 0 || ::flock(descriptor, LOCK_EX) != 0) error = errno;
 #endif
     }
 
     ~HostShmLock() {
-#ifdef __linux__
+#if defined(__linux__) || defined(__APPLE__)
         const int savedError = errno;
         if (descriptor >= 0) {
             if (!error) ::flock(descriptor, LOCK_UN);
@@ -405,7 +427,6 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     std::filesystem::path objectPath;
     try {
         objectPath = WindowsNamedPath(hostName);
-        EnsurePrivateWindowsDirectory(objectPath.parent_path().parent_path());
         EnsurePrivateWindowsDirectory(objectPath.parent_path(), true);
         CleanupUnlinkedWindowsObjects(objectPath, hostName);
     } catch (const std::system_error& error) {
@@ -615,13 +636,26 @@ int ReplaceSharedMemoryDescriptorInternal(int source, int destination) {
     return result;
 }
 #else
+int OpenHostNamedObject(const std::string& hostName, int flags, int mode) {
+#ifdef __APPLE__
+    return ::open((NamedObjectDirectory() + hostName).c_str(), flags | O_NOFOLLOW, mode);
+#else
+    return ::shm_open(hostName.c_str(), flags, mode);
+#endif
+}
+
+int UnlinkHostNamedObject(const std::string& hostName) {
+#ifdef __APPLE__
+    return ::unlink((NamedObjectDirectory() + hostName).c_str());
+#else
+    return ::shm_unlink(hostName.c_str());
+#endif
+}
+
 int OpenNamedFile(const char* path, int flags, int mode) {
     int validationError = 0;
     const auto hostName = NamedHostName(path, validationError);
     if (validationError != 0) return Fail(NamedGuestError(validationError) ? NamedGuestError(validationError) : GuestInvalid);
-#ifdef __APPLE__
-    NotImplemented_nid_no_patch("shm_open");
-#endif
     HostShmLock namespaceLock;
     if (namespaceLock.Error() != 0) {
         errno = namespaceLock.Error();
@@ -636,19 +670,19 @@ int OpenNamedFile(const char* path, int flags, int mode) {
     bool created = false;
     int descriptor;
     if (flags & SCE_KERNEL_O_CREAT) {
-        descriptor = ::shm_open(hostName.c_str(), hostFlags | O_CLOEXEC | O_EXCL, permissions);
+        descriptor = OpenHostNamedObject(hostName, hostFlags | O_CLOEXEC | O_EXCL, permissions);
         created = descriptor >= 0;
         if (descriptor < 0 && errno == EEXIST && !(flags & SCE_KERNEL_O_EXCL)) {
-            descriptor = ::shm_open(hostName.c_str(), (hostFlags & ~(O_CREAT | O_EXCL)) | O_CLOEXEC, 0);
+            descriptor = OpenHostNamedObject(hostName, (hostFlags & ~(O_CREAT | O_EXCL)) | O_CLOEXEC, 0);
         }
     } else {
-        descriptor = ::shm_open(hostName.c_str(), hostFlags | O_CLOEXEC, 0);
+        descriptor = OpenHostNamedObject(hostName, hostFlags | O_CLOEXEC, 0);
     }
     if (descriptor >= 0) {
         if (!created || ::fchmod(descriptor, permissions) == 0) return descriptor;
         const int error = errno;
         ::close(descriptor);
-        ::shm_unlink(hostName.c_str());
+        UnlinkHostNamedObject(hostName);
         if (const int guest = NamedGuestError(error)) return Fail(guest);
         throw std::runtime_error("shm_open: setting guest creation permissions failed, errno=" + std::to_string(error));
     }
@@ -662,7 +696,6 @@ int CreateAnonymousFile() {
 #ifdef _WIN32
     static std::atomic<unsigned> sequence{0};
     const auto root = std::filesystem::path(WindowsNamedRoot());
-    EnsurePrivateWindowsDirectory(root.parent_path());
     EnsurePrivateWindowsDirectory(root, true);
     std::random_device random;
     for (int attempt = 0; attempt < 64; ++attempt) {
@@ -718,6 +751,45 @@ bool IsSharedMemoryDescriptor_nid_no_patch(int descriptor) {
 }
 
 #ifdef _WIN32
+std::wstring WindowsSharedMemoryNamespaceDirectoryName_nid_no_patch(std::wstring_view userSid, bool elevated) {
+    if (userSid.empty() || userSid.find_first_of(L"\\/") != std::wstring_view::npos)
+        throw std::invalid_argument("invalid Windows shared-memory user SID");
+    return L"AnyPS5-shm-" + std::wstring(userSid) + (elevated ? L"-elevated" : L"-unelevated");
+}
+
+std::wstring WindowsSharedMemoryNamespaceDirectoryNameForCurrentProcess_nid_no_patch() {
+    HANDLE rawToken = nullptr;
+    if (!::OpenProcessToken(::GetCurrentProcess(), TOKEN_QUERY, &rawToken))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "opening the current process token for shared memory");
+
+    std::unique_ptr<void, decltype(&::CloseHandle)> token(rawToken, ::CloseHandle);
+    DWORD userSize = 0;
+    const BOOL userQuery = ::GetTokenInformation(token.get(), TokenUser, nullptr, 0, &userSize);
+    const DWORD userQueryError = userQuery ? ERROR_SUCCESS : ::GetLastError();
+    if (userQuery || userQueryError != ERROR_INSUFFICIENT_BUFFER || userSize < sizeof(TOKEN_USER))
+        throw std::system_error(static_cast<int>(userQuery ? ERROR_INVALID_DATA : userQueryError), std::system_category(),
+                                "sizing the current process user SID for shared memory");
+
+    std::vector<std::uint8_t> userBuffer(userSize);
+    if (!::GetTokenInformation(token.get(), TokenUser, userBuffer.data(), userSize, &userSize))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "reading the current process user SID for shared memory");
+
+    const auto* user = reinterpret_cast<const TOKEN_USER*>(userBuffer.data());
+    LPWSTR rawSid = nullptr;
+    if (!::ConvertSidToStringSidW(user->User.Sid, &rawSid))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "formatting the current process user SID for shared memory");
+
+    std::unique_ptr<wchar_t, decltype(&::LocalFree)> sid(rawSid, ::LocalFree);
+    TOKEN_ELEVATION elevation{};
+    DWORD elevationSize = 0;
+    if (!::GetTokenInformation(token.get(), TokenElevation, &elevation, sizeof(elevation), &elevationSize))
+        throw std::system_error(static_cast<int>(::GetLastError()), std::system_category(), "reading the current process elevation for shared memory");
+    if (elevationSize < sizeof(elevation))
+        throw std::system_error(static_cast<int>(ERROR_INVALID_DATA), std::system_category(), "reading the current process elevation for shared memory");
+
+    return WindowsSharedMemoryNamespaceDirectoryName_nid_no_patch(sid.get(), elevation.TokenIsElevated != 0);
+}
+
 int SetSharedMemoryMode_nid_no_patch(int descriptor, int mode) {
     return SetSharedMemoryModeInternal(descriptor, mode);
 }
@@ -834,7 +906,11 @@ public:
         return ::fstat(descriptor, &status) == 0;
 #endif
     }
+#ifdef _WIN32
+    struct _stat64 status{};
+#else
     struct stat status{};
+#endif
 
 private:
     static int Duplicate(int value) {
@@ -1050,7 +1126,12 @@ extern "C" int APS5_VABI shm_open_nid_postfix(const char* path, int flags, int m
     }
     if (accessMode == SCE_KERNEL_O_RDONLY) return Fail(GuestInvalid);
     const int descriptor = CreateAnonymousFile();
-    if (descriptor >= 0) return descriptor;
+    if (descriptor >= 0) {
+#ifdef _WIN32
+        File::RememberDescriptor(descriptor, flags, true);
+#endif
+        return descriptor;
+    }
     const int error = errno;
     if (const int guest = GuestError(error)) return Fail(guest);
     throw std::runtime_error("shm_open: creating the host anonymous file failed, errno=" + std::to_string(error));
@@ -1066,22 +1147,19 @@ extern "C" int APS5_VABI shm_unlink_nid_postfix(const char* path) {
     int validationError = 0;
     const auto hostName = NamedHostName(path, validationError);
     if (validationError != 0) return Fail(NamedGuestError(validationError) ? NamedGuestError(validationError) : GuestInvalid);
-#ifdef __APPLE__
-    NotImplemented_nid_no_patch("shm_unlink");
-#endif
     HostShmLock namespaceLock;
     if (namespaceLock.Error() != 0) {
         errno = namespaceLock.Error();
         if (const int guest = NamedGuestError(errno)) return Fail(guest);
         throw std::runtime_error("shm_unlink: locking the host shared-memory namespace failed, errno=" + std::to_string(errno));
     }
-    const auto objectPath = "/dev/shm" + hostName;
+    const auto objectPath = NamedObjectDirectory() + hostName;
     if (::faccessat(AT_FDCWD, objectPath.c_str(), R_OK | W_OK, AT_EACCESS) != 0) {
         const int error = errno;
         if (const int guest = NamedGuestError(error)) return Fail(guest);
         throw std::runtime_error("shm_unlink: checking shared-memory permissions failed, errno=" + std::to_string(error));
     }
-    if (::shm_unlink(hostName.c_str()) == 0) return 0;
+    if (UnlinkHostNamedObject(hostName) == 0) return 0;
     const int error = errno;
     if (const int guest = NamedGuestError(error)) return Fail(guest);
     throw std::runtime_error("shm_unlink: removing the host named object failed, errno=" + std::to_string(error));

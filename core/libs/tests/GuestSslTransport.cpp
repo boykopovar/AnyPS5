@@ -21,6 +21,7 @@
 #include <mbedtls/ssl.h>
 #include <mbedtls/x509_crt.h>
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstdint>
@@ -45,10 +46,12 @@ constexpr int ErrorWantPollIn = static_cast<int>(0x8095f013);
 constexpr int ErrorWantPollOut = static_cast<int>(0x8095f014);
 constexpr int ErrorCallbackCheck = static_cast<int>(0x8095f0fd);
 constexpr int ErrorSocketClosed = static_cast<int>(0x8095170d);
+constexpr int ErrorOutOfMemory = static_cast<int>(0x809517d5);
 constexpr int ErrorNetBadDescriptor = static_cast<int>(0x80410109);
 constexpr int ErrorNetPipe = static_cast<int>(0x80410120);
 constexpr int ErrorNetReset = static_cast<int>(0x80410136);
 constexpr int ErrorBadLength = static_cast<int>(0x80951773);
+constexpr int ErrorNotTls = static_cast<int>(0x80951d78);
 constexpr std::uint32_t ServerVerify = 0x1, CnCheck = 0x4, NotAfterCheck = 0x8, NotBeforeCheck = 0x10, KnownCaCheck = 0x20;
 constexpr int VersionTls12 = 5;
 constexpr int GuestSocketLevel = 0xffff;
@@ -57,7 +60,7 @@ constexpr int GuestReceiveTimeout = 0x1006;
 constexpr int WaitRounds = 2000;
 const char* ServerProtocols[] = {"http/1.1", nullptr};
 
-enum class Serve { Close, Exchange, Drop, Reset, Alert };
+enum class Serve { Close, Exchange, Drop, Reset, Alert, HelloReset, HelloPlain };
 enum class Leaf { Valid, Expired, Future };
 
 struct GuestTimeval {
@@ -207,6 +210,8 @@ struct Server {
             failure = "server accept or setup failed";
         } else if (mode == Serve::Alert) {
             Alert(client);
+        } else if (mode == Serve::HelloReset || mode == Serve::HelloPlain) {
+            Refuse(client, mode == Serve::HelloPlain);
         } else {
             mbedtls_ssl_set_bio(&ssl, &client, mbedtls_net_send, mbedtls_net_recv, nullptr);
             const int handshake = mbedtls_ssl_handshake(&ssl);
@@ -227,6 +232,43 @@ struct Server {
         }
         const unsigned char alert[] = {0x15, 0x03, 0x03, 0x00, 0x02, 0x02, 0x28};
         if (mbedtls_net_send(&client, alert, sizeof(alert)) != sizeof(alert)) failure = "server could not send the alert";
+    }
+
+    void Refuse(mbedtls_net_context& client, bool plain) {
+        std::array<unsigned char, 5> header{};
+        std::size_t received = 0;
+        while (received < header.size()) {
+            const int count = mbedtls_net_recv(&client, header.data() + received, header.size() - received);
+            if (count <= 0) {
+                failure = "server did not receive the client hello";
+                return;
+            }
+            received += static_cast<std::size_t>(count);
+        }
+        std::size_t remaining = (static_cast<std::size_t>(header[3]) << 8) | header[4];
+        std::array<unsigned char, 512> body{};
+        while (remaining) {
+            const int count = mbedtls_net_recv(&client, body.data(), std::min(remaining, body.size()));
+            if (count <= 0) {
+                failure = "server did not receive the whole client hello";
+                return;
+            }
+            remaining -= static_cast<std::size_t>(count);
+        }
+        if (plain) {
+            static constexpr char Reply[] = "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n";
+            if (mbedtls_net_send(&client, reinterpret_cast<const unsigned char*>(Reply), sizeof(Reply) - 1) != static_cast<int>(sizeof(Reply) - 1))
+                failure = "server could not send the plain reply";
+            return;
+        }
+        linger immediate{1, 0};
+        setsockopt(client.fd, SOL_SOCKET, SO_LINGER, reinterpret_cast<const char*>(&immediate), sizeof(immediate));
+#ifdef _WIN32
+        closesocket(client.fd);
+#else
+        close(client.fd);
+#endif
+        client.fd = -1;
     }
 
     void Reset(mbedtls_ssl_context& ssl, mbedtls_net_context& client) {
@@ -271,9 +313,14 @@ struct Server {
 struct Sockets {
     bool net;
 
-    int Open(std::uint16_t port) const {
+    int Create() const {
         const int descriptor = net ? sceNetSocket("ssl", 2, 1, 6) : socket_nid_postfix(2, 1, 6);
         Require(descriptor >= 0, "create guest socket");
+        return descriptor;
+    }
+
+    int Open(std::uint16_t port) const {
+        const int descriptor = Create();
         std::array<std::uint8_t, 16> address{16, 2, static_cast<std::uint8_t>(port >> 8), static_cast<std::uint8_t>(port), 127, 0, 0, 1};
         Require((net ? sceNetConnect(descriptor, address.data(), 16) : connect_nid_postfix(descriptor, address.data(), 16)) == 0,
             "connect guest socket");
@@ -318,12 +365,15 @@ int main(int argc, char** argv) {
         server.Serve(Serve::Drop);
         server.Serve(Serve::Reset);
         server.Serve(Serve::Alert);
+        server.Serve(Serve::HelloReset);
+        server.Serve(Serve::HelloPlain);
         server.Serve(Serve::Close, true, Leaf::Expired);
         server.Serve(Serve::Close, true, Leaf::Expired);
         server.Serve(Serve::Close, true, Leaf::Future);
         server.Serve(Serve::Close, true, Leaf::Future);
         if (sockets.net) server.Serve(Serve::Exchange);
         for (int index = 0; index < ParallelConnections; ++index) server.Serve(Serve::Exchange);
+        server.Serve(Serve::Close, false);
     });
 
     Require(sceSslInit_nid_postfix(0) == static_cast<int>(0x80020016), "an empty pool was accepted");
@@ -364,6 +414,13 @@ int main(int argc, char** argv) {
     Require(Throws([&] { sceSslGetSubjectName(empty, accepting.leaf); }), "a peer certificate handle outlived its connection");
     Require(sceSslTerm_nid_postfix(empty) == 0, "release the context without CA");
     Require(sceSslTerm_nid_postfix(empty) == ErrorInvalidId, "a second context termination did not report an invalid id");
+
+    const int small = sceSslInit_nid_postfix(16 * 1024);
+    const int smallSocket = sockets.Create();
+    const int smallConnection = sceSslCreateConnection(small, smallSocket, "localhost");
+    Require(sceSslConnect(smallConnection) == ErrorOutOfMemory, "an exhausted pool did not report out of memory from connect");
+    Require(sceSslDeleteConnection(smallConnection) == 0 && sockets.Close(smallSocket) == 0, "release the connection whose pool was exhausted");
+    Require(sceSslTerm_nid_postfix(small) == 0, "release the context whose pool was exhausted");
 
     const int context = sceSslInit_nid_postfix(1024 * 1024);
     std::string root = RootPem;
@@ -494,6 +551,16 @@ int main(int argc, char** argv) {
     Require(sceSslClose(alerted) == 0 && sceSslClose(alerted) == 0, "close after the fatal alert");
     Require(sceSslDeleteConnection(alerted) == 0 && sockets.Close(alertedSocket) == 0, "release the alerted connection");
 
+    const int helloResetSocket = sockets.Open(server.port);
+    const int helloReset = sceSslCreateConnection(context, helloResetSocket, "localhost");
+    Require(sceSslConnect(helloReset) == ErrorNetReset, "a reset during the handshake did not report the libSceNet reset code");
+    Require(sceSslDeleteConnection(helloReset) == 0 && sockets.Close(helloResetSocket) == 0, "release the connection reset during the handshake");
+
+    const int plainSocket = sockets.Open(server.port);
+    const int plain = sceSslCreateConnection(context, plainSocket, "localhost");
+    Require(sceSslConnect(plain) == ErrorNotTls, "a reply that is not TLS did not report it");
+    Require(sceSslDeleteConnection(plain) == 0 && sockets.Close(plainSocket) == 0, "release the connection answered in plain text");
+
     const int expiredSocket = sockets.Open(server.port);
     const int expired = sceSslCreateConnection(context, expiredSocket, "localhost");
     Require(sceSslConnect(expired) == 0, "an expired server certificate failed with the initial verify options");
@@ -544,6 +611,17 @@ int main(int argc, char** argv) {
     }
     for (auto& client : clients) client.join();
     Require(InUse(context) == loaded, "parallel connections did not return their pool memory");
+
+    const int bounded = sceSslInit_nid_postfix(256 * 1024);
+    std::string boundedRoot = RootPem;
+    SceSsl::Data boundedAuthority{reinterpret_cast<std::uint8_t*>(boundedRoot.data()), boundedRoot.size()};
+    auto* boundedAuthorities = &boundedAuthority;
+    Require(sceSslLoadCert(bounded, 1, &boundedAuthorities, nullptr, nullptr) == 0, "load the fixture root into a 256 KiB pool");
+    const int boundedSocket = sockets.Open(server.port);
+    const int boundedConnection = sceSslCreateConnection(bounded, boundedSocket, "localhost");
+    Require(sceSslConnect(boundedConnection) == 0, "a 256 KiB pool did not hold the connection");
+    Require(sceSslDeleteConnection(boundedConnection) == 0 && sockets.Close(boundedSocket) == 0, "release the 256 KiB connection");
+    Require(sceSslTerm_nid_postfix(bounded) == 0, "release the 256 KiB context");
 
     serving.join();
     Require(server.failure.empty(), server.failure.c_str());
