@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -4239,10 +4240,10 @@ int APS5_VABI sceNetSyncSignal(NetSyncObject* sync, std::uint32_t signals) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (!sync) return fail(NET_EINVAL);
     const int savedErrno = errno;
-    if (!GuestWritable_nid_no_patch(sync, sizeof(*sync))) {
-        return fail(NET_EFAULT);
-    }
+    const GuestArena::HostWrite syncWrite(sync, sizeof(*sync));
+    const bool writable = syncWrite.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
     errno = savedErrno;
+    if (!writable) return fail(NET_EFAULT);
     int result = scePthreadMutexLock(&sync->mutex);
     if (result >= 0) {
         sync->signals |= signals;
@@ -4254,18 +4255,16 @@ int APS5_VABI sceNetSyncSignal(NetSyncObject* sync, std::uint32_t signals) {
 
 int APS5_VABI sceNetSyncWait(NetSyncObject* sync, std::uint32_t* timeout) {
     if (!sync) return fail(NET_EINVAL);
-    const int savedErrno = errno;
-    if (!GuestWritable_nid_no_patch(sync, sizeof(*sync))) {
-        return fail(NET_EFAULT);
-    }
     std::uint32_t localTimeout = 0;
-    if (timeout != nullptr) {
-        if (!GuestCopyIn_nid_no_patch(&localTimeout, timeout, sizeof(localTimeout)) ||
-            !GuestWritable_nid_no_patch(timeout, sizeof(*timeout))) {
-            return fail(NET_EFAULT);
-        }
-    }
+    const int savedErrno = errno;
+    const GuestArena::HostWrite syncWrite(sync, sizeof(*sync));
+    const GuestArena::HostWrite timeoutWrite(timeout, timeout ? sizeof(*timeout) : 0);
+    const bool syncWritable = syncWrite.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
+    const bool timeoutValid = timeout == nullptr || (timeoutWrite.Open() &&
+                                                     GuestCopyIn_nid_no_patch(&localTimeout, timeout, sizeof(localTimeout)) &&
+                                                     GuestWritable_nid_no_patch(timeout, sizeof(*timeout)));
     errno = savedErrno;
+    if (!syncWritable || !timeoutValid) return fail(NET_EFAULT);
     if (scePthreadMutexLock(&sync->mutex) < 0) return 0;
     while (sync->signals == 0) {
         const int waited = timeout == nullptr ? scePthreadCondWait(&sync->condition, &sync->mutex)
