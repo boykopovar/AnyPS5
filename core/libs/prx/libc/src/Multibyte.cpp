@@ -427,26 +427,22 @@ std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const ch
     unsigned char entryState[StateSize];
     std::memcpy(entryState, conversionState, StateSize);
     const char* cursor = nullptr;
-    if (!GuestCopyIn_nid_no_patch(&cursor, source, sizeof(cursor))) {
-        errno = 14;
-        return Invalid;
-    }
+    if (!GuestCopyIn_nid_no_patch(&cursor, source, sizeof(cursor))) GuestFault_nid_no_patch(__func__);
     if (destination) {
         const std::uint16_t zero = 0;
-        if (!GuestCopyOut_nid_no_patch(destination, &zero, sizeof(zero))) {
-            errno = 14;
-            return Invalid;
-        }
+        if (!GuestCopyOut_nid_no_patch(destination, &zero, sizeof(zero))) GuestFault_nid_no_patch(__func__);
     }
     const char* position = cursor;
     int error = 0;
     const auto converted = LocaleStringToWide(destination, cursor, capacity, conversionState, position, error);
     if (destination && !GuestCopyOut_nid_no_patch(source, &position, sizeof(position))) {
         std::memcpy(conversionState, entryState, StateSize);
-        errno = 14;
-        return Invalid;
+        GuestFault_nid_no_patch(__func__);
     }
-    if (converted == Invalid) errno = error;
+    if (converted == Invalid) {
+        if (error == 14) GuestFault_nid_no_patch(__func__);
+        errno = error;
+    }
     return converted;
 }
 
@@ -456,7 +452,10 @@ std::size_t APS5_VABI mbstowcs_nid_postfix(std::uint16_t* dest, const char* src,
     const char* position = src;
     int error = 0;
     const auto converted = LocaleStringToWide(dest, src, size, state, position, error);
-    if (converted == Invalid) errno = error;
+    if (converted == Invalid) {
+        if (error == 14) GuestFault_nid_no_patch(__func__);
+        errno = error;
+    }
     return converted;
 }
 

@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -261,34 +262,36 @@ static void CheckCheckedRanges() {
     const char* text = "ab";
     unsigned char state[16]{};
 
-    std::memset(wide, 0xcc, sizeof(wide));
+    const auto faults = [](auto call) {
+        try {
+            call();
+        } catch (const std::runtime_error& error) {
+            return std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        return false;
+    };
+
     void* inaccessible = MapInaccessible();
     const char* unreadable = static_cast<const char*>(inaccessible);
-    *__error_nid_postfix() = 0;
-    Require(mbstowcs_nid_postfix(wide, unreadable, 4) == Invalid && *__error_nid_postfix() == 14,
-        "mbstowcs rejects an unreadable source");
+    Require(faults([&] { mbstowcs_nid_postfix(wide, unreadable, 4); }),
+        "mbstowcs faults on an unreadable source");
 
     auto* unreadableSlot = reinterpret_cast<const char**>(inaccessible);
-    *__error_nid_postfix() = 0;
-    Require(mbsrtowcs_nid_postfix(wide, unreadableSlot, 4, state) == Invalid && *__error_nid_postfix() == 14,
-        "mbsrtowcs rejects an unreadable source slot");
+    Require(faults([&] { mbsrtowcs_nid_postfix(wide, unreadableSlot, 4, state); }),
+        "mbsrtowcs faults on an unreadable source slot");
 
     auto* readOnlyWide = static_cast<std::uint16_t*>(MapReadOnly(nullptr, 0));
-    *__error_nid_postfix() = 0;
-    Require(mbstowcs_nid_postfix(readOnlyWide, text, 4) == Invalid && *__error_nid_postfix() == 14,
-        "mbstowcs rejects a read-only destination");
-
-    *__error_nid_postfix() = 0;
-    Require(mbsrtowcs_nid_postfix(readOnlyWide, &text, 4, state) == Invalid && *__error_nid_postfix() == 14,
-        "mbsrtowcs rejects a read-only destination");
+    Require(faults([&] { mbstowcs_nid_postfix(readOnlyWide, text, 4); }),
+        "mbstowcs faults on a read-only destination");
+    Require(faults([&] { mbsrtowcs_nid_postfix(readOnlyWide, &text, 4, state); }),
+        "mbsrtowcs faults on a read-only destination");
 
     void* slotPage = MapReadOnly(&text, sizeof(text));
     auto* readOnlySlot = static_cast<const char**>(slotPage);
     std::memset(wide, 0xcc, sizeof(wide));
     std::memset(state, 0, sizeof(state));
-    *__error_nid_postfix() = 0;
-    Require(mbsrtowcs_nid_postfix(wide, readOnlySlot, 4, state) == Invalid && *__error_nid_postfix() == 14,
-        "mbsrtowcs rejects a read-only source slot");
+    Require(faults([&] { mbsrtowcs_nid_postfix(wide, readOnlySlot, 4, state); }),
+        "mbsrtowcs faults on a read-only source slot");
     Require(wide[0] == 'a' && wide[1] == 'b', "mbsrtowcs converted before the slot write failed");
 
     const char* lengthCursor = text;
