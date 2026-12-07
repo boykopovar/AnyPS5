@@ -248,10 +248,11 @@ private:
     std::uint32_t acquireImage(VkImageView view, VkImageLayout layout, Recorder& recorder, Lock& lock);
     std::uint32_t acquireSampler(VkSampler sampler, Recorder& recorder, Lock& lock);
     void ensureSlot(DescriptorHeap::Array array, Recorder& recorder, Lock& lock);
+    void holdOwner(const BindlessResolution& resolution);
     void releaseResolution(const BindlessResolution& resolution, Recorder& recorder);
     static void discard(const BindlessResolution& resolution, Recorder& recorder);
     void insertValue(const DeviceImageKeys::Key& key, const DeviceImageValue& value, Recorder& recorder);
-    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::optional<DescriptorHeap::Array> needSlot = std::nullopt);
+    bool evictIdle(Recorder& recorder, std::size_t wanted, std::uint64_t idleBefore, std::uint64_t targetBytes, std::optional<DescriptorHeap::Array> needSlot = std::nullopt, bool reachable = false);
     std::uint64_t currentBudget();
     void redecode(Tracked& table, Recorder& recorder, Lock& lock);
     void reverify(Tracked& table, Recorder& recorder, Lock& lock);
