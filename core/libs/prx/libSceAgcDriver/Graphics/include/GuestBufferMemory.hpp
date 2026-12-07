@@ -360,6 +360,8 @@ struct AddressStoreStats {
     std::uint64_t maskedBytes = 0;
 };
 AddressStoreStats AddressStoreCounters();
+// Bytes of writable GPU copies written back through a GPU readback since the process started.
+std::uint64_t CopyReadbackBytes();
 std::uint64_t SnapshotMismatches();
 struct HeapMirrorHold {
     std::uint64_t mirrors = 0;

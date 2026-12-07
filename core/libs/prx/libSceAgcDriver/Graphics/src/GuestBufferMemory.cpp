@@ -8380,6 +8380,11 @@ struct AddressStoreTally {
     std::atomic<std::uint64_t> maskedBytes{0};
 };
 
+std::atomic<std::uint64_t>& CopyReadbackBytesRecorded() {
+    static std::atomic<std::uint64_t> bytes{0};
+    return bytes;
+}
+
 AddressStoreTally& AddressStoreTallies() {
     static AddressStoreTally tally;
     return tally;
@@ -8388,26 +8393,7 @@ AddressStoreTally& AddressStoreTallies() {
 }
 
 void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
-    static const bool traceBacks = std::getenv("APS5_TRACE_COPY_BACKS") != nullptr;
-    static std::mutex traceMutex;
-    static std::set<std::tuple<std::uint64_t, std::uint64_t, int>> traced;
-    const auto trace = [&](std::uint64_t begin, std::uint64_t end, int code, const Region* region, std::uint64_t aux) {
-        if (!traceBacks || end - begin < (1u << 20u)) return;
-        std::lock_guard lock(traceMutex);
-        if (!traced.emplace(begin, end, code).second) return;
-        if (region == nullptr) {
-            std::fprintf(stderr, "[copybacks] 0x%llx+0x%llx code=%d aux=0x%llx no owner\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), code, static_cast<unsigned long long>(aux));
-            return;
-        }
-        std::fprintf(stderr, "[copybacks] 0x%llx+0x%llx code=%d aux=0x%llx region 0x%llx+0x%llx direct=%d mirror=%d gpuCopy=%d buffer=%d writable=%d\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), code, static_cast<unsigned long long>(aux), static_cast<unsigned long long>(region->begin), static_cast<unsigned long long>(region->end - region->begin), region->direct != nullptr ? 1 : 0, region->mirror != nullptr ? 1 : 0, region->gpuCopy ? 1 : 0, region->buffer != nullptr ? 1 : 0, region->writable ? 1 : 0);
-    };
-    if (!uploaded || committed) {
-        if (traceBacks) {
-            std::lock_guard lock(traceMutex);
-            if (traced.emplace(0, 0, committed ? 101 : 100).second) std::fprintf(stderr, "[copybacks] early return uploaded=%d committed=%d\n", uploaded ? 1 : 0, committed ? 1 : 0);
-        }
-        return;
-    }
+    if (!uploaded || committed) return;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     // The written ranges, merged: a V# bound twice would otherwise copy the same bytes twice.
     std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
@@ -8427,31 +8413,28 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
     for (const auto& [begin, end] : addressStores ? declaredReadbacks : merged) {
         const auto* found = owner(begin, end);
         if (found == nullptr) {
-            trace(begin, end, 0, nullptr, 0);
             continue;
         }
         const auto& region = *found;
         const bool heapMirror = region.mirror != nullptr && region.mirror->heap && region.mirror->writable && region.mirror->resident != nullptr;
         const bool writableCopy = region.direct == nullptr && region.mirror == nullptr && !region.gpuCopy && region.buffer != nullptr && region.writable;
         if (!heapMirror && !writableCopy) {
-            trace(begin, end, 1, &region, 0);
             continue;
         }
         const auto from = begin;
         const auto to = heapMirror ? std::min(end, servedEnd(region)) : std::min(end, region.bufferEnd != 0 ? region.bufferEnd : region.end);
         if (from >= to || (writableCopy && to - from < copyReadbackMinBytes())) {
-            trace(begin, end, from >= to ? 2 : 3, &region, to);
             continue;
         }
         auto& readbacks = heapMirror ? heapReadbacks : copyReadbacks;
         if (std::any_of(readbacks.begin(), readbacks.end(), [&](const auto& entry) { return entry.first == from; })) {
-            trace(begin, end, 4, &region, 0);
             continue;
         }
         if (!recording) {
             commands = recorder.Commands();
             timing = recorder.BeginGpuTiming(StagingCopyBackKey);
-            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            // Also covers the changed-copy dispatches below, which skip their own barrier once recording is set.
+            RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT);
             Recorder::CountBarriers(Recorder::CommandClass::StagingOut);
             recording = true;
         }
@@ -8461,8 +8444,8 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
             auto staging = std::make_shared<Buffer>(context, static_cast<std::size_t>(to - from), VK_BUFFER_USAGE_TRANSFER_DST_BIT);
             CopyBuffer(context, commands, region.buffer->Handle(), from - region.begin, staging->Handle(), 0, to - from);
             readbacks.emplace_back(from, std::move(staging));
+            CopyReadbackBytesRecorded().fetch_add(to - from, std::memory_order_relaxed);
         }
-        trace(begin, end, heapMirror ? 5 : 6, &region, to - from);
         recorder.Keep(readbacks.back().second);
         copiedBytes += to - from;
         if (heapMirror && addressStores) AddressStoreTallies().readbackBytes.fetch_add(to - from, std::memory_order_relaxed);
@@ -8904,6 +8887,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> mergeWrites(std::vector<std
 
 }
 
+std::uint64_t CopyReadbackBytes() {
+    return CopyReadbackBytesRecorded().load(std::memory_order_relaxed);
+}
+
 AddressStoreStats AddressStoreCounters() {
     const auto& tally = AddressStoreTallies();
     return {tally.spanBytes.load(std::memory_order_relaxed), tally.comparedBytes.load(std::memory_order_relaxed), tally.copiedReferenceBytes.load(std::memory_order_relaxed), tally.readReferenceBytes.load(std::memory_order_relaxed), tally.gatheredBytes.load(std::memory_order_relaxed), tally.spilledBytes.load(std::memory_order_relaxed), tally.readbackBytes.load(std::memory_order_relaxed), tally.maskedBytes.load(std::memory_order_relaxed)};
@@ -9266,8 +9253,9 @@ void GuestBufferMemory::WriteBack() {
         if (traceBig && end - begin >= (1u << 20u)) std::fprintf(stderr, "[bigbuf] writeback 0x%llx+0x%llx sparse=%d readback=%d\n", static_cast<unsigned long long>(begin), static_cast<unsigned long long>(end - begin), region.sparse ? 1 : 0, readback != copyReadbacks.end() ? 1 : 0);
         if (!region.sparse) {
             const auto first = static_cast<std::size_t>(begin - region.begin);
-            const auto length = static_cast<std::size_t>(end - begin);
-            const auto current = readback != copyReadbacks.end() ? readback->second->Bytes() : region.buffer->Bytes().subspan(first, length);
+            // The readback stops at the buffer end, so it can be shorter than the written range: store what was read back.
+            const auto length = readback != copyReadbacks.end() ? std::min(static_cast<std::size_t>(end - begin), readback->second->Bytes().size()) : static_cast<std::size_t>(end - begin);
+            const auto current = readback != copyReadbacks.end() ? readback->second->Bytes().first(length) : region.buffer->Bytes().subspan(first, length);
             Require(current.size() == length, "copy readback does not match its write-back");
             storeChanged(begin, current, std::span<const std::byte>(region.uploaded).subspan(first, length), GuestMemory::WriteChangedKeepingGuest);
             continue;
@@ -9275,7 +9263,7 @@ void GuestBufferMemory::WriteBack() {
         std::size_t packed = 0;
         for (const auto& [first, last] : region.backed) {
             const auto from = std::max(first, begin);
-            const auto to = std::min(last, end);
+            const auto to = std::min({last, end, readback != copyReadbacks.end() ? begin + readback->second->Bytes().size() : end});
             if (from < to) {
                 const auto length = static_cast<std::size_t>(to - from);
                 const auto current = readback != copyReadbacks.end() ? readback->second->Bytes().subspan(static_cast<std::size_t>(from - begin), length) : region.buffer->Bytes().subspan(static_cast<std::size_t>(from - region.begin), length);
