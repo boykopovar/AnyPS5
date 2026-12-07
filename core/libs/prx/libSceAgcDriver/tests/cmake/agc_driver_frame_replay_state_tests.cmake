@@ -57,6 +57,11 @@ if(BUILD_TESTING)
             set_tests_properties(agc_driver_frame_replay_${mode} PROPERTIES ENVIRONMENT_MODIFICATION
                     "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
         endif()
+        if(mode STREQUAL "pass_work")
+            set_property(TEST agc_driver_frame_replay_${mode} APPEND PROPERTY ENVIRONMENT_MODIFICATION
+                    "APS5_PROFILE_DRAW=unset:" "APS5_PROFILE_GPU=unset:" "APS5_TRACE_FRAMES=unset:" "APS5_TRACE_SECONDS=unset:"
+                    "APS5_TRACE_TRIGGER_FILE=unset:" "APS5_TRACE_SUMMARY_EVERY=unset:" "APS5_TRACE_BENCH=unset:")
+        endif()
         if(mode STREQUAL "trace_window")
             set_tests_properties(agc_driver_frame_replay_${mode} PROPERTIES ENVIRONMENT "APS5_TRACE_DIR=${capture}-trace;APS5_TRACE_FRAMES=0:2")
             set_property(TEST agc_driver_frame_replay_${mode} APPEND PROPERTY ENVIRONMENT_MODIFICATION
