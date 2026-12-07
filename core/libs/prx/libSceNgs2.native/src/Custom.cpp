@@ -923,6 +923,10 @@ void Ngs2ProcessUserFx(Ngs2Voice& voice, std::uint32_t grain, std::uint32_t samp
             ProcessChannelMixer(voice, m, grain);
             continue;
         }
+        if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_PEAK_METER) {
+            Ngs2UpdatePeakMeter(voice, grain);
+            continue;
+        }
         if (voice.rack->customModuleIds[m] == SCE_NGS2_CUSTOM_MODULE_ID_FILTER && voice.rack->rackId == SCE_NGS2_RACK_ID_CUSTOM_SUBMIXER) {
             ProcessFilter(voice, m, grain, sampleRate);
             continue;

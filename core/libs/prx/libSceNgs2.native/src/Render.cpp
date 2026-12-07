@@ -540,7 +540,7 @@ static void RenderVoice(Ngs2Voice& voice, const std::vector<Ngs2Voice*>& voices,
         Ngs2ProcessLegacyUserFx(voice, grain, systemRate);
         Ngs2ProcessUserFx(voice, grain, systemRate);
         Ngs2ApplyVoiceGain(voice, grain);
-        Ngs2UpdatePeakMeter(voice, grain);
+        if (voice.rack->rackId != SCE_NGS2_RACK_ID_CUSTOM_MASTERING) Ngs2UpdatePeakMeter(voice, grain);
     }
     if (voice.samples.size() != static_cast<std::size_t>(grain) * voice.channels) voice.samples.assign(static_cast<std::size_t>(grain) * voice.channels, 0.0f);
     voice.rendered = true;
