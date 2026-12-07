@@ -3,7 +3,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
-#include "Optimization/ResourceMaterializer.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
@@ -1474,14 +1473,7 @@ private:
     }
 
     bool servesHeap(const ShaderRecompiler::RecompileResult& result) const {
-        if (!result.bindlessHeap) return true;
-        if (context.bindlessTable == nullptr) return false;
-        for (const auto& table : result.bindlessTables) {
-            for (const auto& use : table.uses) {
-                if (ShaderRecompiler::ResourceMaterializer::FindBindlessInterface(use.interfaceId) == nullptr) return false;
-            }
-        }
-        return true;
+        return !result.bindlessHeap || context.bindlessTable != nullptr;
     }
 
     struct Held {

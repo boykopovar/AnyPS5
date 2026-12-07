@@ -223,18 +223,29 @@ void BindlessTable::Publish(Recorder& recorder) {
 void BindlessTable::drain(const std::shared_ptr<Rings>& rings, const std::shared_ptr<Buffer>& drained) {
     std::lock_guard lock(rings->mutex);
     if (rings->holds.contains(drained.get())) {
-        rings->deferred.push_back(drained);
+        try {
+            rings->deferred.push_back(drained);
+        } catch (...) {
+            rings->clearSeen = true;
+            throw;
+        }
         return;
     }
     appendMisses(*rings, drained);
 }
 
 void BindlessTable::appendMisses(Rings& rings, const std::shared_ptr<Buffer>& drained) {
-    drained->Invalidate();
-    const auto bytes = drained->Bytes();
-    const auto decoded = DecodeDeviceImageRing(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(bytes.data()), RingWords(rings.capacity)), rings.capacity);
-    if (rings.free.size() == rings.free.capacity()) rings.free.reserve(std::max<std::size_t>(1u, rings.free.capacity() * 2u));
-    rings.misses.insert(rings.misses.end(), decoded.misses.begin(), decoded.misses.end());
+    DeviceImageRing decoded;
+    try {
+        drained->Invalidate();
+        const auto bytes = drained->Bytes();
+        decoded = DecodeDeviceImageRing(std::span<const std::uint32_t>(reinterpret_cast<const std::uint32_t*>(bytes.data()), RingWords(rings.capacity)), rings.capacity);
+        if (rings.free.size() == rings.free.capacity()) rings.free.reserve(std::max<std::size_t>(1u, rings.free.capacity() * 2u));
+        rings.misses.insert(rings.misses.end(), decoded.misses.begin(), decoded.misses.end());
+    } catch (...) {
+        rings.clearSeen = true;
+        throw;
+    }
     rings.free.push_back(drained);
     ++rings.drained;
     if (decoded.dropped != 0u) rings.clearSeen = true;
@@ -271,8 +282,9 @@ std::vector<DeviceImageMiss> BindlessTable::TakeMisses() {
             ++item;
             continue;
         }
-        appendMisses(*rings, *item);
+        const auto held = std::move(*item);
         item = rings->deferred.erase(item);
+        appendMisses(*rings, held);
     }
     auto result = DistinctDeviceImageMisses(rings->misses);
     rings->misses.clear();
