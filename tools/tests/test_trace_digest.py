@@ -2150,8 +2150,24 @@ class CpuTimeDigestTests(unittest.TestCase):
         self.assertIn("| 3 | 60.000-90.000 | 1800 | 16.6 | 18.0 | 20.0 | 25.0 | 5.0 | - | 50 % | Driver.Packet 7.0 |", lines)
         table = lines.index("**Thread CPU** (ms per present)")
         self.assertEqual(lines[table + 2:table + 7], ["| # | presenter | queue worker 0x0 | shader prepare |", "|---|---|---|---|",
-                                                      "| 1 | 0.5 | 3.0 | 3.0 |", "| 2 | 1.0 | 0.0 | 0.0 |", "| 3 | - | - | - |"])
+                                                      "| 1 | 0.5 | 3.0 | 3.0 |", "| 2 | 1.0 | - | - |", "| 3 | - | - | - |"])
         self.assertIn("cpu ms  +@?  0-24.5", lines)
+
+    def test_interval_thread_table_shows_a_missing_thread_reading_as_unavailable(self):
+        first = interval_line(0.0, 30.0, 20.0, 5.0, process_cpu_ms_per_present=4.0, thread_cpu_ms_per_present={"presenter": 0.0, "queue worker 0x0": 2.0})
+        second = interval_line(30.0, 60.0, 20.0, 5.0, process_cpu_ms_per_present=4.0, thread_cpu_ms_per_present={"queue worker 0x0": 2.5})
+        lines = trace_digest.markdown_intervals(trace_digest.digest_intervals([first, second])).splitlines()
+        table = lines.index("**Thread CPU** (ms per present)")
+        self.assertEqual(lines[table + 2:table + 6], ["| # | presenter | queue worker 0x0 |", "|---|---|---|", "| 1 | 0.0 | 2.0 |", "| 2 | - | 2.5 |"])
+
+    def test_interval_thread_table_is_printed_without_process_cpu(self):
+        line = interval_line(0.0, 30.0, 20.0, 5.0, thread_cpu_ms_per_present={"presenter": 1.5})
+        trace_digest.validate_interval(line)
+        lines = trace_digest.markdown_intervals(trace_digest.digest_intervals([line])).splitlines()
+        self.assertIn("| # | seconds | presents | p50 | p90 | p99 | max | GPU busy | busiest worker | largest phase |", lines)
+        table = lines.index("**Thread CPU** (ms per present)")
+        self.assertEqual(lines[table + 2:table + 5], ["| # | presenter |", "|---|---|", "| 1 | 1.5 |"])
+        self.assertFalse(any(line.startswith("cpu ms") for line in lines))
 
     def test_interval_table_without_cpu_fields_is_unchanged(self):
         text = trace_digest.markdown_intervals(trace_digest.digest_intervals([interval_line(0.0, 30.0, 20.0, 5.0)]))
