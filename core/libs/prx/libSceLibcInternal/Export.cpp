@@ -685,14 +685,7 @@ int APS5_VABI _Fail_s_nid_postfix() {
 }
 
 std::int64_t APS5_VABI _Fgpos_nid_postfix(FileStream* stream, std::int64_t* position) {
-    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
-    const FileStreamOperation_nid_no_patch operation(stream);
-    if (!operation.Open()) return -1;
-    if (position != nullptr && stream->HasLowSurrogate()) NotImplemented_nid_no_patch("_Fgpos with a pending low surrogate");
-    const std::int64_t result = ftello_nid_postfix(stream);
-    if (position == nullptr || result == -1) return result;
-    if (!GuestCopyOut_nid_no_patch(position, &result, sizeof(result))) GuestFault_nid_no_patch(__func__);
-    return 0;
+    return LibcFilePosition_nid_no_patch(stream, position);
 }
 
 int APS5_VABI _Fofind_nid_postfix() {
@@ -721,18 +714,7 @@ int APS5_VABI _Frprep_nid_postfix() {
 }
 
 int APS5_VABI _Fspos_nid_postfix(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way) {
-    if (stream == nullptr) GuestFault_nid_no_patch(__func__);
-    const FileStreamOperation_nid_no_patch operation(stream);
-    if (!operation.Open() || fflush_nid_postfix(stream) != 0) return -1;
-    if (way < SEEK_SET || way > SEEK_END) {
-        errno = EINVAL;
-        return -1;
-    }
-    std::int64_t base = 0;
-    if (position != nullptr && !GuestCopyIn_nid_no_patch(&base, position, sizeof(base))) GuestFault_nid_no_patch(__func__);
-    const auto target = static_cast<std::int64_t>(static_cast<std::uint64_t>(base) + static_cast<std::uint64_t>(offset));
-    if (way == SEEK_SET && target == -1) return -1;
-    return fseeko_nid_postfix(stream, target, way);
+    return LibcSetFilePosition_nid_no_patch(stream, position, offset, way);
 }
 
 int APS5_VABI _Fwprep_nid_postfix() {

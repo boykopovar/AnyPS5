@@ -902,6 +902,9 @@ public:
     }
 };
 
+extern "C" std::int64_t LibcFilePosition_nid_no_patch(FileStream* stream, std::int64_t* position);
+extern "C" int LibcSetFilePosition_nid_no_patch(FileStream* stream, const std::int64_t* position, std::int64_t offset, int way);
+
 extern "C" {
 extern FileStream* __stdinp_nid_postfix;
 extern FileStream _Stdout_nid_postfix;
