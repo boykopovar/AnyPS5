@@ -38,8 +38,17 @@ int main() {
         }
     }
 
-    constexpr int network = static_cast<int>(0x80431063);
-    Require(sceHttpSendRequest(1, nullptr, 0) == network);
+    constexpr int httpBeforeInit = static_cast<int>(0x80431001);
+    Require(sceHttpSendRequest(1, nullptr, 0) == httpBeforeInit);
+    const int httpContext = sceHttpInit_nid_postfix(0, 0, 0x10000);
+    Require(httpContext > 0);
+    const int httpTemplate = sceHttpCreateTemplate(httpContext, "offline", 2, 0);
+    const int httpConnection = sceHttpCreateConnectionWithURL(httpTemplate, "http://example.com/", 0);
+    const int httpRequest = sceHttpCreateRequestWithURL(httpConnection, 0, "http://example.com/", 0);
+    constexpr int httpNetwork = static_cast<int>(0x80431063);
+    Require(sceHttpSendRequest(httpRequest, nullptr, 0) == httpNetwork);
+    Require(sceHttpDeleteRequest(httpRequest) == 0 && sceHttpDeleteConnection(httpConnection) == 0 && sceHttpDeleteTemplate(httpTemplate) == 0);
+    Require(sceHttpTerm_nid_postfix(httpContext) == 0);
 
     constexpr int parameter = static_cast<int>(0x817D0002);
     constexpr int noEntitlement = static_cast<int>(0x817D0007);
