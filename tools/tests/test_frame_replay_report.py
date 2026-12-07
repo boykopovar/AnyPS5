@@ -1,5 +1,7 @@
+import contextlib
 import copy
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -61,6 +63,86 @@ size_mib: 1
 [environment]
 ANYPS5_HOST_REPORT: 1
 """
+
+
+def warm_native():
+    native = copy.deepcopy(NATIVE)
+    native["passes"] = [
+        {"replay_s": 1.0, "frames": 4, "p50": 250.0, "pace_timeouts": 0, "synthesized": 0, "draws": 400,
+         "dispatches": 80, "gpu_busy_ms": 100.0, "timed_batches": 8, "draw_packet_ms": 400.0, "dispatch_packet_ms": 40.0},
+        {"replay_s": 0.08, "frames": 4, "p50": 20.0, "pace_timeouts": 0, "synthesized": 0, "draws": 400,
+         "dispatches": 80, "gpu_busy_ms": 40.0, "timed_batches": 8, "draw_packet_ms": 20.0, "dispatch_packet_ms": 4.0},
+        {"replay_s": 0.06, "frames": 4, "p50": 15.0, "pace_timeouts": 0, "synthesized": 0, "draws": 400,
+         "dispatches": 80, "gpu_busy_ms": 36.0, "timed_batches": 8, "draw_packet_ms": 12.0, "dispatch_packet_ms": 2.0},
+        {"replay_s": 0.1, "frames": 4, "p50": 25.0, "pace_timeouts": 0, "synthesized": 0, "draws": 400,
+         "dispatches": 80, "gpu_busy_ms": 44.0, "timed_batches": 8, "draw_packet_ms": 16.0, "dispatch_packet_ms": 3.2},
+    ]
+    return native
+
+
+class WarmPassSummaryTests(unittest.TestCase):
+    def test_summary_is_the_median_of_the_passes_after_the_first(self):
+        summary = report.warm_pass_summary(warm_native())
+        self.assertEqual(summary["passes"], 4)
+        self.assertEqual(summary["warm_passes"], 3)
+        self.assertTrue(summary["first_pass_excluded"])
+        self.assertAlmostEqual(summary["ms_per_frame"], 20.0)
+        self.assertAlmostEqual(summary["gpu_ms_per_frame"], 10.0)
+        self.assertAlmostEqual(summary["us_per_draw"], 40.0)
+        self.assertAlmostEqual(summary["us_per_dispatch"], 40.0)
+        self.assertEqual(summary["draws_per_frame"], 100.0)
+        self.assertEqual(summary["dispatches_per_frame"], 20.0)
+        self.assertEqual(report.warm_pass_summary_line(warm_native()),
+                         "passes 2-4 median: 20.000 ms per frame, GPU 10.000 ms per frame, "
+                         "40.00 us per draw (100.0 per frame), 40.00 us per dispatch (20.0 per frame)")
+
+    def test_missing_gpu_time_and_draw_profile_are_unavailable(self):
+        native = warm_native()
+        for entry in native["passes"]:
+            entry["gpu_busy_ms"] = None
+            del entry["draw_packet_ms"]
+        native["passes"][2]["dispatches"] = 0
+        summary = report.warm_pass_summary(native)
+        self.assertAlmostEqual(summary["ms_per_frame"], 20.0)
+        for key in ("gpu_ms_per_frame", "us_per_draw", "us_per_dispatch"):
+            self.assertIsNone(summary[key], key)
+        self.assertEqual(report.warm_pass_summary_line(native),
+                         "passes 2-4 median: 20.000 ms per frame, GPU unavailable ms per frame, "
+                         "unavailable us per draw (100.0 per frame), unavailable us per dispatch (20.0 per frame)")
+
+    def test_a_single_pass_is_summarized_whole(self):
+        summary = report.warm_pass_summary(NATIVE)
+        self.assertEqual((summary["warm_passes"], summary["first_pass_excluded"]), (1, False))
+        self.assertAlmostEqual(summary["ms_per_frame"], 100.0 / 3)
+        self.assertTrue(report.warm_pass_summary_line(NATIVE).startswith("passes 1-1 median: 33.333 ms per frame"))
+        self.assertIsNone(report.comparison_metric(NATIVE, "warm_ms_per_frame"))
+        self.assertAlmostEqual(report.comparison_metric(warm_native(), "warm_ms_per_frame"), 20.0)
+
+    def test_repeat_sets_the_expected_pass_count(self):
+        stdout = json.dumps(warm_native())
+        self.assertIn("native replay used multiple passes instead of a fresh process with repeat 1",
+                      report.parse_replay_result(stdout, HOST)["issues"])
+        self.assertEqual(report.parse_replay_result(stdout, HOST, repeat=4)["issues"], [])
+        self.assertIn("native replay completed 4 of 5 requested passes",
+                      report.parse_replay_result(stdout, HOST, repeat=5)["issues"])
+
+    def test_command_line_prints_the_summary_of_a_saved_result(self):
+        with tempfile.TemporaryDirectory() as directory:
+            result = Path(directory) / "replay.json"
+            result.write_text("[frame-replay] log line\n" + json.dumps(warm_native()) + "\n", encoding="utf-8")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(report.main([str(result)]), 0)
+            self.assertEqual(output.getvalue(), report.warm_pass_summary_line(warm_native()) + "\n")
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(report.main([str(result), "--json"]), 0)
+            self.assertEqual(json.loads(output.getvalue())["us_per_draw"], 40.0)
+            result.write_text("{}", encoding="utf-8")
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(report.main([str(result)]), 2)
+            self.assertIn("native replay result has no passes", errors.getvalue())
 
 
 class FrameReplayReportTests(unittest.TestCase):

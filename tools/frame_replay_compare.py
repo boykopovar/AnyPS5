@@ -20,14 +20,22 @@ import vulkan_validation_gate as processes
 ARMS = ("baseline", "candidate")
 FORCED = {"ANYPS5_REQUIRE_VULKAN": "1", "ANYPS5_HOST_REPORT": "1"}
 LIMITS = {"trials": (1, 20, 3), "warmups": (0, 5, 1), "timeout": (0.1, 3600, 120),
-          "log_mib": (1, evidence.MAX_LOG_BYTES // (1024 * 1024), 16)}
+          "log_mib": (1, evidence.MAX_LOG_BYTES // (1024 * 1024), 16), "repeat": (1, 100, 1)}
 NOTES = [
     "These are observations of captured driver work, not live-title FPS or proof of capture fidelity.",
-    "Each trial is a fresh process with --strict --no-synthesize --repeat 1; in-process caches start fresh.",
     "Application cache seeds are private to each arm. Identical cache bytes do not establish equal warmness across builds.",
     "Driver caches, GPU clocks, scheduling and physical-device identity are not controlled or verified.",
     "Runtime file hashes identify staged bytes, not a clean source build or all libraries actually loaded by the OS.",
 ]
+
+
+def _trial_notes(repeat):
+    if repeat == 1:
+        trial = "Each trial is a fresh process with --strict --no-synthesize --repeat 1; in-process caches start fresh."
+    else:
+        trial = (f"Each trial is a fresh process with --strict --no-synthesize --repeat {repeat}; the warm metrics are the median "
+                 f"of passes 2 to {repeat}, whose in-process caches the earlier passes of the same frames filled.")
+    return [NOTES[0], trial, *NOTES[1:]]
 
 
 def _relative_file(root, value):
@@ -257,10 +265,10 @@ def _read_log(path):
         return stream.read(evidence.MAX_LOG_BYTES + 1).decode("utf-8", errors="replace")
 
 
-def _assess_replay(directory, commit, requires_validation):
+def _assess_replay(directory, commit, requires_validation, repeat=1):
     stdout = _read_log(directory / "stdout.txt")
     stderr = _read_log(directory / "stderr.txt")
-    assessment = evidence.parse_replay_result(stdout, stderr, commit)
+    assessment = evidence.parse_replay_result(stdout, stderr, commit, repeat)
     if requires_validation:
         logs = (stdout, stderr)
         if any(processes.MISSING_LAYER in log for log in logs):
@@ -341,10 +349,10 @@ def _run_one(recipe, report, output, arm_name, phase, iteration, runtime, captur
     seed_manifest = evidence.replay_tree_manifest(seed)
     _copy_tree(seed, cache, seed_manifest)
     arm = recipe["arms"][arm_name]
-    command = [str(runtime / arm["replay"]), str(capture), "--strict", "--no-synthesize", "--repeat", "1"]
+    command = [str(runtime / arm["replay"]), str(capture), "--strict", "--no-synthesize", "--repeat", str(recipe["repeat"])]
     result = execute_replay_trial(command, root, _trial_environment(recipe, arm, runtime, cache),
                                   recipe["timeout"], recipe["log_mib"] * 1024 * 1024)
-    assessment = _assess_replay(root, arm["commit"], _requires_validation(recipe["environment"]))
+    assessment = _assess_replay(root, arm["commit"], _requires_validation(recipe["environment"]), recipe["repeat"])
     for key in ("timed_out", "log_limit"):
         if result[key]:
             assessment["issues"].append(key)
@@ -403,7 +411,7 @@ def run_replay_comparison(recipe, output):
     manifests = {name: evidence.replay_tree_manifest(path) for name, path in paths.items()}
     output.mkdir(parents=True, exist_ok=False)
     report = {"format": "aps5-frame-replay-comparison/1", "recipe": recipe, "input_paths": {name: str(path) for name, path in paths.items()},
-              "inputs": manifests, "runs": [], "issues": [], "unknowns": list(NOTES), "complete": False}
+              "inputs": manifests, "runs": [], "issues": [], "unknowns": _trial_notes(recipe["repeat"]), "complete": False}
     _write_json(output / "report.json", report)
     try:
         capture = output / "capture"
@@ -467,6 +475,10 @@ def _offline_report(directory):
         raise ValueError("invalid original comparison state")
     environment = _environment(original["recipe"].get("environment", {}), shared=True)
     requires_validation = _requires_validation(environment)
+    low, high, default = LIMITS["repeat"]
+    repeat = original["recipe"].get("repeat", default)
+    if type(repeat) is not int or not low <= repeat <= high:
+        raise ValueError("invalid saved recipe repeat")
     original["artifacts"] = report["artifacts"]
     seen_run_paths = set()
     for run in original["runs"]:
@@ -497,7 +509,7 @@ def _offline_report(directory):
         commit = arms[run["arm"]].get("commit")
         if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
             raise ValueError("invalid expected runtime commit")
-        native = _assess_replay(root, commit, requires_validation)
+        native = _assess_replay(root, commit, requires_validation, repeat)
         for key in ("timed_out", "log_limit"):
             if run[key]:
                 native["issues"].append(key)

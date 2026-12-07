@@ -303,6 +303,8 @@ class RunnerTests(ReplayFixture):
         self.bad_inspection = False
         self.interrupt_trial = False
         self.loader_logs = {}
+        self.passes = 1
+        self.warm_s = {"baseline": 0.03, "candidate": 0.024}
 
     def execute(self, command, directory, environment, timeout, log_bytes):
         self.commands.append(command)
@@ -324,6 +326,10 @@ class RunnerTests(ReplayFixture):
                                "cache": cache, "before": before, "environment": dict(environment)})
             memo.write_bytes(directory.name.encode())
             native = native_result()
+            if self.passes > 1:
+                native["passes"] = [{"replay_s": 0.3 if index == 0 else self.warm_s[arm], "frames": 3, "p50": 10.0,
+                                     "pace_timeouts": 0, "synthesized": 0, "draws": 30, "dispatches": 6,
+                                     "gpu_busy_ms": 12.0, "timed_batches": 3} for index in range(self.passes)]
             if self.workload_mismatch and arm == "candidate":
                 native["submits"] = 2
             if self.failure == (arm, directory.name.split("-", 1)[0]):
@@ -374,6 +380,44 @@ class RunnerTests(ReplayFixture):
             self.assertEqual(runner.evidence.replay_tree_manifest(self.root / name), manifest)
         offline = runner._offline_report(self.root / "evidence")
         self.assertEqual(offline["observations"]["baseline"]["healthy_trials"], 2)
+
+    def test_warm_trials_repeat_in_one_process_and_compare_the_later_passes(self):
+        self.recipe["warmups"] = 0
+        self.recipe["repeat"] = self.passes = 4
+        report = self.run_comparison()
+        self.assertTrue(report["complete"], report["issues"])
+        self.assertEqual([run["assessment"]["issues"] for run in report["runs"]], [[]] * 4)
+        for call in self.calls:
+            self.assertEqual(call["command"][-4:], ["--strict", "--no-synthesize", "--repeat", "4"])
+        self.assertTrue(any("median of passes 2 to 4" in note for note in report["unknowns"]))
+        self.assertFalse(any("--repeat 1" in note for note in report["unknowns"]))
+        for result in (report, runner._offline_report(self.root / "evidence")):
+            observations = result["observations"]
+            self.assertEqual(observations["baseline"]["metrics"]["warm_ms_per_frame"],
+                             {"n": 2, "median": 10.0, "min": 10.0, "max": 10.0})
+            self.assertAlmostEqual(observations["candidate"]["metrics"]["warm_ms_per_frame"]["median"], 8.0)
+            self.assertEqual(observations["candidate"]["metrics"]["warm_gpu_ms_per_frame"]["median"], 4.0)
+            self.assertAlmostEqual(result["pairs"][0]["metrics"]["warm_ms_per_frame"]["change_pct"], -20.0)
+            self.assertAlmostEqual(result["paired_observations"]["warm_ms_per_frame"]["median_change_pct"], -20.0)
+        markdown = runner.evidence.replay_comparison_report(report, markdown=True)
+        self.assertIn("Warm ms per frame median [min, max]", markdown)
+        self.assertIn("| 1 | +0% | +0% | +0% | -20% | +0% |", markdown)
+
+    def test_warm_trial_with_missing_passes_is_not_healthy(self):
+        self.recipe["warmups"] = 0
+        self.recipe["repeat"] = 4
+        self.passes = 3
+        report = self.run_comparison()
+        self.assertIn("native replay completed 3 of 4 requested passes", report["runs"][0]["assessment"]["issues"])
+        self.assertEqual(report["observations"]["baseline"]["healthy_trials"], 0)
+
+    def test_repeat_must_stay_within_its_bounds(self):
+        for value in (0, 101, 2.0, "4"):
+            with self.subTest(value=value):
+                recipe = copy.deepcopy(self.recipe)
+                recipe["repeat"] = value
+                with self.assertRaisesRegex(ValueError, "repeat must be between 1 and 100"):
+                    self.validate(recipe)
 
     def test_failed_and_build_mismatched_trials_remain_in_report(self):
         self.recipe["warmups"] = 0
