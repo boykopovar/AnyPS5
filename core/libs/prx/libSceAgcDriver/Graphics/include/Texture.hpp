@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURE_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -45,6 +46,30 @@ private:
 
 class StorageTexture;
 struct HostImportCopy;
+
+class StorageImageFormatCache {
+public:
+    bool ColorAttachment(const Context& context, VkFormat format);
+    std::optional<VkImageFormatProperties> Properties(const Context& context, const VkImageCreateInfo& image);
+
+private:
+    struct Key {
+        std::uintptr_t physical;
+        std::uintptr_t query;
+        VkFormat format;
+        VkImageType type;
+        VkImageTiling tiling;
+        VkImageUsageFlags usage;
+        VkImageCreateFlags flags;
+        std::vector<VkFormat> viewFormats;
+
+        auto operator<=>(const Key&) const = default;
+    };
+
+    AgcDriver::Mutex mutex;
+    std::map<std::tuple<std::uintptr_t, std::uintptr_t, VkFormat>, bool> colorAttachments;
+    std::map<Key, std::optional<VkImageFormatProperties>> formats;
+};
 
 bool LabelTrapBypassed();
 bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes);
