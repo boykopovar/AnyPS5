@@ -4068,8 +4068,9 @@ void EmitBindlessQuadSamples(SpirvValueEmitContext& ctx, const IrValue& inst, co
     for (std::uint32_t lane = 0; lane < quad.size(); ++lane) {
         const auto index = ConstantU32(state, lane);
         const auto source = Binary(state, spv::OpBitwiseOr, u32, quadBase, index);
-        const auto active = state.module.AllocateId();
-        state.module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, active, scope, ballot, source);
+        const auto balloted = state.module.AllocateId();
+        state.module.AddFunction(spv::OpGroupNonUniformBallotBitExtract, boolean, balloted, scope, ballot, source);
+        const auto active = Binary(state, spv::OpLogicalOr, boolean, balloted, Binary(state, spv::OpIEqual, boolean, source, hostLane));
         const auto broadcast = [&](std::uint32_t type, std::uint32_t value, std::uint32_t fallback) {
             const auto result = state.module.AllocateId();
             state.module.AddFunction(spv::OpGroupNonUniformQuadBroadcast, type, result, scope, value, index);

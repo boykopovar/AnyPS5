@@ -172,6 +172,7 @@ public:
             enabled12.timelineSemaphore = supported12.timelineSemaphore == VK_TRUE && hasExtension(VK_KHR_TIMELINE_SEMAPHORE_EXTENSION_NAME);
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
+            enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
             timestampBits = selectedTimestampBits;
             const float priority = 1;
             VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
