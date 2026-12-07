@@ -167,6 +167,21 @@ void SmrdLiteralOffset() {
     Check(Throws(truncated), "an SMRD literal offset past the end of the code was accepted");
 }
 
+void RefusalsKeepAReportName() {
+    const std::array<std::uint32_t, 1> logClamp{(0x3fu << 25u) | (1u << 17u) | (0x26u << 9u) | (256u + 5u)};
+    Check(RefusedAs(logClamp, "VOP3_PROMOTED", 0x1a6), "VOP1 v_log_clamp_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
+    const std::array<std::uint32_t, 1> minLegacy{(0x0du << 25u) | (1u << 17u) | (2u << 9u) | (256u + 5u)};
+    Check(RefusedAs(minLegacy, "VOP3_PROMOTED", 0x10d), "VOP2 v_min_legacy_f32, which has no VOP3 form to promote to, was not refused as VOP3_PROMOTED");
+    const std::array<std::uint32_t, 2> mubufAddr64{(0x38u << 26u) | (0x0cu << 18u) | (1u << 15u), MtbufOperands};
+    Check(RefusedAs(mubufAddr64, "MUBUF_ADDR64", 0x0c), "an ADDR64 buffer_load_dword was not refused as MUBUF_ADDR64");
+    const std::array<std::uint32_t, 2> mtbufAddr64{Mtbuf(7u, 14u, 7u, true), MtbufOperands};
+    Check(RefusedAs(mtbufAddr64, "MTBUF_ADDR64", 7), "an ADDR64 tbuffer_store_format_xyzw was not refused as MTBUF_ADDR64");
+    const std::array<std::uint32_t, 2> mtbufInvalid{Mtbuf(7u, 0u, 7u, false), MtbufOperands};
+    Check(RefusedAs(mtbufInvalid, "MTBUF_FORMAT", 7), "an MTBUF with DFMT INVALID was not refused as MTBUF_FORMAT");
+    const std::array<std::uint32_t, 2> smrdBeyond{Smrd(10u, false, 0xffu), 0x40000u};
+    Check(RefusedAs(smrdBeyond, "SMRD_LITERAL_OFFSET", 10), "an SMRD literal offset past the RDNA offset range was not refused as SMRD_LITERAL_OFFSET");
+}
+
 void Vop3FormsOfMappedVop2AndVopcDecode() {
     const std::array<std::uint32_t, 3> subb{0xd2520401u, 0x001a0702u, 0xbf810000u};
     const auto borrow = Decode(subb);
@@ -341,6 +356,7 @@ int main() {
         RsqClampIsTagged();
         SopkComparesAndAdd();
         SmrdLiteralOffset();
+        RefusalsKeepAReportName();
         Vop3FormsOfMappedVop2AndVopcDecode();
         SdwaKeepsItsModifierWord();
         Vop3OpcodeTakesBit16();

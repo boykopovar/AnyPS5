@@ -259,10 +259,10 @@ export class Archive {
     this.windowsSelectedBytes = this.selectedBytes + (this.icon?.entry.uncompressedSize ?? 0);
     if (this.selectedBytes > CONVERSION_LIMIT) throw new Error(translate(locale, "conversionTooLargeStatic"));
     const warnings = [];
-    if (!this.files.some(item => item.name.startsWith("sce_sys/"))) warnings.push(translate(locale, "warnSceSysMissing"));
-    else if (!this.icon) warnings.push(translate(locale, "warnIconMissing"));
-    if (!this.modules.length && !moduleDirs.some(present)) warnings.push(translate(locale, "warnModulesMissing"));
-    if (selfModules.length > 0) warnings.push(translate(locale, "warnSelfModuleSkipped", { names: selfModules.join(", ") }));
+    if (!this.files.some(item => item.name.startsWith("sce_sys/"))) warnings.push({ key: "warnSceSysMissing" });
+    else if (!this.icon) warnings.push({ key: "warnIconMissing" });
+    if (!this.modules.length && !moduleDirs.some(present)) warnings.push({ key: "warnModulesMissing" });
+    if (selfModules.length > 0) warnings.push({ key: "warnSelfModuleSkipped", values: { names: selfModules.join(", ") } });
     this.totalBytes = total;
     return { name: this.executable.name, files: files.length, modules: this.modules.length, totalBytes: total, selectedBytes: this.selectedBytes, windowsSelectedBytes: this.windowsSelectedBytes, windowsIconTooLarge: (this.icon?.entry.uncompressedSize ?? 0) > ICON_LIMIT, root: prefix, warnings };
   }
