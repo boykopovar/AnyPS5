@@ -154,3 +154,6 @@ Each selector must match exactly one row. For example:
 ```sh
 python3 tools/performance_csv.py before.jsonl after.jsonl --baseline-trace aps5-trace-before.json.gz --candidate-trace aps5-trace-after.json.gz
 ```
+
+A zero baseline can yield an absolute `change` with an empty `change_pct`. If either metric value is unavailable,
+both change fields are empty. Keep missing cells distinct from numeric zero when importing the report.
