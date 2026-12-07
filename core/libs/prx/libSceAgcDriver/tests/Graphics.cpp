@@ -15359,8 +15359,10 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             split.splitStateLanes = 64;
             auto roled = base;
             roled.bindings[0].role = Role::GuestImages;
-            for (const auto* changed : {&scratch, &split, &roled}) {
-                Require(!(changed->Identity() == base.Identity()) && !(DescribedPipelineIdentity(*changed) == DescribedPipelineIdentity(base)), "a scratch pool, split state or binding role that changes the pipeline layout left the pipeline identity unchanged");
+            auto heap = base;
+            heap.bindlessHeap = true;
+            for (const auto* changed : {&scratch, &split, &roled, &heap}) {
+                Require(!(changed->Identity() == base.Identity()) && !(DescribedPipelineIdentity(*changed) == DescribedPipelineIdentity(base)), "a scratch pool, split state, binding role or bindless heap that changes the pipeline layout left the pipeline identity unchanged");
             }
         }
         Require(ShaderRecompiler::RecompileResult{}.Identity().Empty(), "a result without a module has an identity");
@@ -15494,6 +15496,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
             everything.pushConstants.resize(16, std::byte{0x5a});
             everything.readsDepthRemapPush = true;
             everything.bdaWrites = true;
+            everything.bindlessHeap = true;
             for (const auto role : {Role::GuestBuffers, Role::ShaderData, Role::GuestImages, Role::GuestSamplers}) everything.bindings.push_back(makeBinding(role, static_cast<std::uint32_t>(everything.bindings.size()), 2, std::vector<std::uint32_t>(8)));
             everything.bindings[0].bufferWritten = {false, true};
             everything.bindings[2].imageWritten = {true, false};
@@ -15532,7 +15535,7 @@ void pipelineJournalTests(bool longPath = false, bool extended = false) {
                     Require(!DecodePipelineJournalStage(std::span(bytes).first(length), truncated), "a truncated journal stage decoded");
                 }
                 Require(stored.Identity() == full.Identity() && DescribedPipelineIdentity(stored) == DescribedPipelineIdentity(full), "a journal stage changed the pipeline identity");
-                Require(stored.spirv == full.spirv && stored.specialization == full.specialization && stored.pushConstants.size() == full.pushConstants.size() && stored.readsDepthRemapPush == full.readsDepthRemapPush && stored.stencilReferences == full.stencilReferences && stored.bdaWrites == full.bdaWrites && stored.scratchPoolSlotDwords == full.scratchPoolSlotDwords && stored.splitStateLanes == full.splitStateLanes && stored.workgroupMemoryDwords == full.workgroupMemoryDwords && stored.functionLdsBuffer == full.functionLdsBuffer && stored.meshWindowBuffer == full.meshWindowBuffer && stored.hostSubgroupSize == full.hostSubgroupSize && stored.fullSubgroups == full.fullSubgroups, "a journal stage lost a field pipeline creation reads");
+                Require(stored.spirv == full.spirv && stored.specialization == full.specialization && stored.pushConstants.size() == full.pushConstants.size() && stored.readsDepthRemapPush == full.readsDepthRemapPush && stored.stencilReferences == full.stencilReferences && stored.bdaWrites == full.bdaWrites && stored.scratchPoolSlotDwords == full.scratchPoolSlotDwords && stored.splitStateLanes == full.splitStateLanes && stored.workgroupMemoryDwords == full.workgroupMemoryDwords && stored.bindlessHeap == full.bindlessHeap && stored.functionLdsBuffer == full.functionLdsBuffer && stored.meshWindowBuffer == full.meshWindowBuffer && stored.hostSubgroupSize == full.hostSubgroupSize && stored.fullSubgroups == full.fullSubgroups, "a journal stage lost a field pipeline creation reads");
                 Require(stored.fragmentParameters.size() == full.fragmentParameters.size() && stored.bindings.size() == full.bindings.size(), "a journal stage lost parameters or bindings");
                 for (std::size_t index = 0; index < full.fragmentParameters.size(); ++index) {
                     const auto& left = stored.fragmentParameters[index];

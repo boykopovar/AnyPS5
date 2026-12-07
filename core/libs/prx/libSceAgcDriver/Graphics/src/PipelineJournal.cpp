@@ -51,8 +51,8 @@ static_assert(sizeof(State) == 1008, "State changed: update CanonicalPipelineSta
 static_assert(sizeof(ShaderStages) == 164, "ShaderStages changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 40, "MeshConfiguration changed: update the recipe codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update the recipe codec");
-static_assert(sizeof(ShaderRecompiler::CompiledShaderArtifact) == 296, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
-static_assert(sizeof(ShaderRecompiler::ShaderInvocation) == 216, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(sizeof(ShaderRecompiler::CompiledShaderArtifact) == 304, "CompiledShaderArtifact changed: update encodeStage and decodeStage if pipeline creation reads the new field");
+static_assert(sizeof(ShaderRecompiler::ShaderInvocation) == 240, "ShaderInvocation changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 static_assert(sizeof(ShaderRecompiler::DescriptorBinding) == 944, "DescriptorBinding changed: update encodeStage and decodeStage if pipeline creation reads the new field");
 #endif
 
@@ -407,6 +407,7 @@ void encodeStage(Writer& writer, const ShaderRecompiler::RecompileResult& result
     writer.U32(result.splitStateLanes);
     writer.U32(result.scratchPoolSlotDwords);
     writer.U32(result.workgroupMemoryDwords);
+    writer.Bool(result.bindlessHeap);
     writer.U64(result.pushConstants.size());
     writer.Bool(result.readsDepthRemapPush);
     writer.Raws(std::span<const std::uint32_t>(result.stencilReferences));
@@ -448,6 +449,7 @@ bool decodeStage(std::span<const std::byte> bytes, ShaderRecompiler::RecompileRe
     result.splitStateLanes = reader.U32();
     result.scratchPoolSlotDwords = reader.U32();
     result.workgroupMemoryDwords = reader.U32();
+    result.bindlessHeap = reader.Bool();
     const auto pushBytes = reader.U64();
     if (!reader.Ok() || pushBytes > 65536u) return false;
     result.pushConstants.resize(static_cast<std::size_t>(pushBytes));
