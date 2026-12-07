@@ -3461,6 +3461,10 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     }
     const auto recipe = Graphics::MakeGraphicsPipelineRecipe(masked, vertexInput, layouts.View(), shaders, attachmentLayout);
     auto encoded = Graphics::EncodeGraphicsPipelineRecipe(recipe);
+    if (auto refusal = Graphics::AttachmentSetLayoutRefusal(context, shaders, static_cast<std::uint32_t>(masked.colors.size())); !refusal.empty()) {
+        Graphics::RecordGraphicsPipeline(recipe, shaders);
+        return {Outcome::FirstDraw, std::move(refusal), 0, std::move(encoded)};
+    }
     if (!heapDeferral.empty()) {
         Graphics::RecordGraphicsPipeline(recipe, shaders);
         return {Outcome::Journaled, std::move(heapDeferral), 0, std::move(encoded)};
@@ -3468,10 +3472,6 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     if (std::ranges::any_of(shaders, [](const auto& shader) { return NeedsLivePipelineAddress(*shader.program); })) {
         Graphics::RecordGraphicsPipeline(recipe, shaders);
         return {Outcome::Journaled, "an atomic lock table or shader sample counter address is provided by the live device", 0, std::move(encoded)};
-    }
-    if (auto refusal = Graphics::AttachmentSetLayoutRefusal(context, shaders, static_cast<std::uint32_t>(masked.colors.size())); !refusal.empty()) {
-        Graphics::RecordGraphicsPipeline(recipe, shaders);
-        return {Outcome::FirstDraw, std::move(refusal), 0, std::move(encoded)};
     }
     const CompileBudget::Hold hold(BackgroundCompileBudget(), spirvBytes);
     const CompileMemory::Background admission(PipelineCompileMemory(), spirvBytes);
