@@ -4,6 +4,7 @@
 #undef main
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/GuestArena.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libSceAgcDriver/Execution/include/FrameRecorder.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
@@ -1426,6 +1427,42 @@ void testTraceWindow(const std::filesystem::path& directory) {
     AgcDriverUnregisterVideoOutput_nid_postfix(7, output);
 }
 
+bool testPassWork() {
+    const auto idle = workCounters();
+    check(!idle.batchStamps, "batch stamps were on before the replay requested them");
+    check(workJson(workSince(idle)) == ",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":null,\"timed_batches\":0", "a pass without batch stamps reported work or a GPU time");
+    std::unique_ptr<AgcDriver::VulkanDevice> device;
+    try {
+        device = std::make_unique<AgcDriver::VulkanDevice>();
+    } catch (const AgcDriver::VulkanUnavailable& error) {
+        if (std::getenv("ANYPS5_REQUIRE_VULKAN") != nullptr) throw;
+        std::printf("skipped, no usable Vulkan device: %s\n", error.what());
+        return false;
+    }
+    AgcDriverRequestBatchStamps_nid_postfix();
+    const auto start = workCounters();
+    check(start.batchStamps, "the replay's request did not turn batch stamps on");
+    std::thread([] {
+        auto& counters = AgcDriver::PacketCounters::ThisThread();
+        counters.CountDraw();
+        counters.CountDraw();
+        counters.CountDispatch();
+    }).join();
+    auto* const block = allocate(65536);
+    constexpr std::array<std::uint32_t, 4> pattern{1, 2, 3, 4};
+    {
+        std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
+        check(device->FillBuffer(address(block), 4096, pattern), "the device did not fill guest memory on the GPU");
+    }
+    device->WaitIdle();
+    const auto work = workSince(start);
+    check(work.draws == 2 && work.dispatches == 1, "the pass did not count the draws and the dispatch its workers executed");
+    check(work.batchStamps && work.stampedBatches != 0, "the batch of the fill was not timed");
+    const auto json = workJson(work);
+    check(json.starts_with(",\"draws\":2,\"dispatches\":1,\"gpu_busy_ms\":") && json.find("null") == std::string::npos && json.ends_with(",\"timed_batches\":" + std::to_string(work.stampedBatches)), "the pass did not report the GPU time of its timed batches");
+    return true;
+}
+
 void testBlockingSubmission(const std::filesystem::path& directory) {
     auto* bytes = allocate(FrameCaptureWriter::BlockBytes);
     auto* label = reinterpret_cast<std::uint32_t*>(bytes);
@@ -1879,6 +1916,9 @@ int main(int argc, char** argv) {
         else if (mode == "calls_v1") testVersionOneRefused(directory);
         else if (mode == "trace_window") testTraceWindow(directory);
         else if (mode == "tokens") testEopTokens();
+        else if (mode == "pass_work") {
+            if (!testPassWork()) return 77;
+        }
         else if (mode == "reservations" || mode == "reservation_failure") testRepeatedReservations(directory, mode == "reservation_failure");
         else if (mode == "blocking") testBlockingSubmission(directory);
         else if (mode == "read_trapped" || mode == "read_trapped_deferred") {
