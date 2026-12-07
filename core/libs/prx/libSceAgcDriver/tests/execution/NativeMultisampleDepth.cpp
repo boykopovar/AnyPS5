@@ -870,7 +870,9 @@ public:
                 for (std::uint32_t x = 0u; x < extent.width; ++x) {
                     const float value = depth(x, y, sample);
                     context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, shared->layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0u, 4u, &value);
-                    state.SetScissor(context, VkRect2D{{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {1u, 1u}});
+                    const VkViewport viewport{static_cast<float>(x), static_cast<float>(y), 1.0f, 1.0f, 0.0f, 1.0f};
+                    state.SetViewport(context, viewport);
+                    state.SetScissor(context, VkRect2D{{0, 0}, extent});
                     state.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, reference(x, y, sample));
                     context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3u, 1u, 0u, 0u);
                 }
@@ -896,8 +898,9 @@ public:
             for (std::uint32_t row = extent.height; row-- > 0u;) {
                 for (std::uint32_t column = extent.width; column-- > 0u;) {
                     const auto x = column, y = row;
-                    const VkRect2D scissor{{static_cast<std::int32_t>(x), static_cast<std::int32_t>(y)}, {1u, 1u}};
-                    state.SetScissor(context, scissor);
+                    const VkViewport viewport{static_cast<float>(column), static_cast<float>(row), 1.0f, 1.0f, 0.0f, 1.0f};
+                    state.SetViewport(context, viewport);
+                    state.SetScissor(context, VkRect2D{{0, 0}, extent});
                     state.SetStencilReference(context, VK_STENCIL_FACE_FRONT_AND_BACK, reference(x, y, sample));
                     context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3u, 1u, 0u, 0u);
                 }
@@ -965,9 +968,9 @@ private:
                 depth.front = depth.back = {VK_STENCIL_OP_KEEP, stencil->pass, VK_STENCIL_OP_KEEP, stencil->compare, 0xffu, 0xffu, 0u};
             }
             VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
-            constexpr std::array<VkDynamicState, 2> dynamicStates{VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_SCISSOR};
+            constexpr std::array<VkDynamicState, 3> dynamicStates{VK_DYNAMIC_STATE_STENCIL_REFERENCE, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_VIEWPORT};
             VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
-            dynamic.dynamicStateCount = perPixel ? 2u : 1u;
+            dynamic.dynamicStateCount = perPixel ? 3u : 1u;
             dynamic.pDynamicStates = dynamicStates.data();
             VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
             info.pDynamicState = &dynamic;
