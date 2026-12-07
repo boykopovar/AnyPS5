@@ -518,9 +518,12 @@ void Run(AgcDriver::VulkanDevice& device, bool f64, std::uint32_t floatMode, std
     device.WaitIdle();
 }
 
-void Check(bool f64, std::uint32_t mode, std::uint32_t omod) {
+std::uint32_t Check(bool f64, std::uint32_t mode, std::uint32_t omod, bool flushed) {
     const std::uint32_t variant = mode * OmodCount + omod;
+    std::uint32_t skipped = 0;
     for (std::uint32_t tid = 0; tid < RowCount; ++tid) {
+        const auto pack = [](const std::uint32_t* words) { return words[0] | (static_cast<std::uint64_t>(words[1]) << 32u); };
+        const bool denormal = f64 && (IsF64Denormal(pack(&F64Rows[tid][0])) || IsF64Denormal(pack(&F64Rows[tid][2])) || IsF64Denormal(pack(ExpectedF64[variant][tid])));
         for (std::uint32_t word = 0; word < (f64 ? 2u : 1u); ++word) {
             const std::uint32_t actual = Output[tid * Results + word];
             const std::uint32_t expected = f64 ? ExpectedF64[variant][tid][word] : ExpectedF16[variant][tid][word];
@@ -530,9 +533,13 @@ void Check(bool f64, std::uint32_t mode, std::uint32_t omod) {
                 Require((actual & 0xffff0000u) == (expected & 0xffff0000u) && (actual & 0x7fffu) > 0x7c00u, where + ", expected a NaN in the low half and a high half of " + Hex(expected >> 16u));
                 continue;
             }
-            Require(actual == expected, where + ", expected " + Hex(expected));
+            if (actual == expected) continue;
+            Require(flushed && denormal && !IsF64Nan(pack(ExpectedF64[variant][tid])), where + ", expected " + Hex(expected));
+            std::printf("skipped %s, expected %s, the device flushes f64 denormals without DenormPreserve support\n", where.c_str(), Hex(expected).c_str());
+            ++skipped;
         }
     }
+    return skipped;
 }
 
 }
@@ -541,13 +548,19 @@ int main() {
     try {
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        const bool flushed = F64DenormalsFlushed(*device);
+        std::uint32_t skipped = 0;
         for (const bool f64 : {false, true}) {
             for (std::uint32_t mode = 0; mode < ModeCount; ++mode) {
                 for (std::uint32_t omod = 0; omod < OmodCount; ++omod) {
                     Run(*device, f64, FloatModes[mode], Omods[omod]);
-                    Check(f64, mode, omod);
+                    skipped += Check(f64, mode, omod, flushed);
                 }
             }
+        }
+        if (skipped != 0u) {
+            std::printf("skipped, the device flushes f64 denormals without DenormPreserve support, %u results not checked\n", skipped);
+            return VulkanTestSkipped;
         }
         std::puts("f16 and f64 output modifier zero tests passed");
         return 0;

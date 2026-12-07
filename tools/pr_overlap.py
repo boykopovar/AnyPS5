@@ -268,7 +268,7 @@ def open_pr_pages(url):
     head, first = read_pr_pages(url, 1)
     last_link = LAST_PAGE.search(head)
     if not last_link and not NEXT_LINK.search(head):
-        return first
+        return first, 1
     if len(first) != 1:
         raise ValueError("gh api returned multiple JSON arrays for pull request page 1")
     observed = {1: first[0]}
@@ -309,7 +309,16 @@ def open_pr_pages(url):
         if number in observed and [pr["number"] for pr in rows] != [pr["number"] for pr in observed[number]]:
             raise PaginationChanged(f"pull request IDs changed on page {number}")
         descending.append(rows)
-    return reversed(descending)
+    return reversed(descending), last
+
+
+def verify_open_prs(url, rows, last):
+    newest = max(rows, default=0)
+    for number in range(2, last + 1):
+        _, found = numbered_pr_page(url, number)
+        for pr in found:
+            if pr["number"] not in rows and pr["number"] < newest:
+                raise PaginationChanged(f"pull request #{pr['number']} on page {number} was missing from the scan")
 
 
 def open_prs(base):
@@ -318,12 +327,14 @@ def open_prs(base):
     for attempt in range(2):
         try:
             rows = {}
-            for found in open_pr_pages(url):
+            pages, last = open_pr_pages(url)
+            for found in pages:
                 for pr in found:
                     number = pr["number"]
                     if number in rows:
                         raise PaginationChanged(f"duplicate pull request #{number} in paginated results")
                     rows[number] = pr
+            verify_open_prs(url, rows, last)
             break
         except PaginationChanged as error:
             if attempt:
@@ -366,17 +377,41 @@ def missing_commits(commits):
     return [commit for commit in commits if commit not in present]
 
 
+def partial_clone_filter():
+    try:
+        remote = git("config", "--get", "extensions.partialClone").strip()
+        return git("config", "--get", f"remote.{remote}.partialCloneFilter").strip()
+    except subprocess.CalledProcessError:
+        pass
+
+    try:
+        keys = git("config", "--name-only", "--get-regexp", r"^remote\..+\.promisor$").splitlines()
+    except subprocess.CalledProcessError:
+        return ""
+    for key in dict.fromkeys(keys):
+        try:
+            if git("config", "--type=bool", "--get", key).strip() == "true":
+                selected = git("config", "--get", key.removesuffix(".promisor") + ".partialCloneFilter").strip()
+                if selected:
+                    return selected
+        except subprocess.CalledProcessError:
+            continue
+    return ""
+
+
 def fetch_heads(base_sha, prs, check_existing=False):
     remote = f"https://github.com/{REPO}.git"
     commits = [base_sha] + [pr["sha"] for pr in prs.values()]
     if check_existing:
         commits = missing_commits(commits)
+    selected = partial_clone_filter() if commits else ""
+    options = [f"--filter={selected}"] if selected else []
     for start in range(0, len(commits), FETCH_REFS):
         batch = commits[start:start + FETCH_REFS]
         try:
-            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", remote, *batch)
+            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", *options, remote, *batch)
         except subprocess.CalledProcessError:
-            fetch_each(remote, batch, base_sha, prs)
+            fetch_each(remote, batch, base_sha, prs, options)
         progress(f"fetched {min(start + FETCH_REFS, len(commits))}/{len(commits)} missing commits" if check_existing
                  else f"fetched {min(start + FETCH_REFS, len(commits)) - 1}/{len(prs)} pull request heads")
     for pr in prs.values():
@@ -384,13 +419,13 @@ def fetch_heads(base_sha, prs, check_existing=False):
     return base_sha
 
 
-def fetch_each(remote, batch, base_sha, prs):
+def fetch_each(remote, batch, base_sha, prs, options=()):
     owners = {}
     for number, pr in prs.items():
         owners.setdefault(pr["sha"], []).append(number)
     for sha in batch:
         try:
-            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", remote, sha)
+            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", *options, remote, sha)
             continue
         except subprocess.CalledProcessError:
             if sha == base_sha or sha not in owners:
@@ -399,7 +434,7 @@ def fetch_each(remote, batch, base_sha, prs):
             moved = git("ls-remote", "--exit-code", remote, f"refs/pull/{number}/head").split()[0]
             if moved == sha:
                 raise ValueError(f"cannot fetch the head {sha} of pull request #{number}")
-            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", remote, moved)
+            git("fetch", "--no-write-fetch-head", "--no-tags", "-q", *options, remote, moved)
             progress(f"pull request #{number} moved from {sha[:10]} to {moved[:10]} during this run; comparing {moved[:10]}")
             prs[number]["sha"] = moved
 
