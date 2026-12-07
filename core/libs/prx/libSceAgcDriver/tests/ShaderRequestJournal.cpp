@@ -329,7 +329,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
     meshReq.layout = {0u, 0u, 0u, 104u};
     GraphicsCompileContext meshGraphics{};
     meshGraphics.firstUserSgpr = 0u;
-    meshGraphics.mesh = MeshConfiguration{4u, 64u, 128u, 128u, 64u, 64u, 2048u, 1u, 16u, 3u};
+    meshGraphics.mesh = MeshConfiguration{4u, 64u, 128u, 128u, 64u, 64u, 2048u, 1u, 16u, 3u, 5u};
     meshGraphics.meshBarycentrics = MeshBarycentricLayout{
         BarycentricEmulation{true, true, false, true},
         {
@@ -393,7 +393,7 @@ void TestAllStageRoundtrip(const std::filesystem::path& dir) {
 
     const auto& mesh = loaded[3];
     Require(mesh.stage == ShaderStage::Mesh && *mesh.code == meshCode, "mesh code mismatch");
-    Require(mesh.graphics.has_value() && mesh.graphics->mesh.has_value() && mesh.graphics->mesh->esgsItemSize == 16u && mesh.graphics->mesh->outputPrimitiveSize == 3u, "mesh config mismatch");
+    Require(mesh.graphics.has_value() && mesh.graphics->mesh.has_value() && mesh.graphics->mesh->esgsItemSize == 16u && mesh.graphics->mesh->outputPrimitiveSize == 3u && mesh.graphics->mesh->verticesPerPrimitive == 5u, "mesh config mismatch");
     Require(mesh.graphics->meshBarycentrics.has_value() && *mesh.graphics->meshBarycentrics == *meshGraphics.meshBarycentrics, "mesh barycentrics mismatch");
 
     const auto& tess = loaded[4];

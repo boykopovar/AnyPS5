@@ -376,7 +376,11 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             if (!affordable(window != 0 && window < size / 4 ? 4 * static_cast<std::uint64_t>(window) : size)) return;
             std::error_code error;
             const auto native = ShaderRecompiler::NativeCachePath_nid_no_patch(path, error);
-            if (!error) mapped = MappedCacheFile::Create(native, sizeof(FileHeader) + size, window, [](std::function<void()> body) { return Libc::StartHostThread(std::move(body)); });
+            if (!error) {
+                const auto sweep = MappedCacheFile::RemoveOrphans(native);
+                if (sweep.removed != 0) std::fprintf(stderr, "[pipeline-cache] removed %zu abandoned mapped saves beside %s\n", sweep.removed, path.string().c_str());
+                mapped = MappedCacheFile::Create(native, sizeof(FileHeader) + size, window, [](std::function<void()> body) { return Libc::StartHostThread(std::move(body)); });
+            }
             if (mapped != nullptr) contents = mapped->Data();
             else std::fprintf(stderr, "[pipeline-cache] cannot map a new file beside %s; saving from a buffer\n", path.string().c_str());
         }
