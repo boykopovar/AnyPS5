@@ -117,6 +117,11 @@ const AddedObject* FindByNid(int nid) {
     return index < byNid.size() ? byNid[index] : nullptr;
 }
 
+template <typename Vec>
+void EnsureCapacity(Vec& vec) {
+    if (vec.size() == vec.capacity()) vec.reserve(vec.empty() ? 8 : vec.capacity() * 2);
+}
+
 auto LowerBoundData(const unsigned char* data, std::size_t length) {
     return std::lower_bound(byData.begin(), byData.end(), std::pair{data, length},
         [](const AddedObject* entry, const auto& key) {
@@ -286,10 +291,10 @@ int APS5_VABI OBJ_create_nid_postfix(const char* oid, const char* shortName, con
     if (shortName) added->shortName = shortName;
     if (longName) added->longName = longName;
     std::lock_guard lock(mutex);
-    objects.reserve(objects.size() + 1);
-    byNid.reserve(byNid.size() + 1);
-    byData.reserve(byData.size() + 1);
-    if (added->shortName) byShortName.reserve(byShortName.size() + 1);
+    EnsureCapacity(objects);
+    EnsureCapacity(byNid);
+    EnsureCapacity(byData);
+    if (added->shortName) EnsureCapacity(byShortName);
     tableExists = true;
     const int nid = nextNid++;
     added->object = {added->shortName ? added->shortName->c_str() : nullptr, added->longName ? added->longName->c_str() : nullptr, nid,
