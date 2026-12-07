@@ -15,10 +15,13 @@ struct ConversionOptions {
     std::uint32_t UnusedFilterLevel = 0;
     bool ToIntel = false;
     bool ToRosetta = false;
+    bool ToAvx = false;
     bool FrameRedZone = false;
     bool SkipSyscallCheck = false;
     bool TrapSdkSyscallStubs = false;
+    bool FunctionSymbolRoots = false;
     bool LazyBinding = false;
+    bool OmitUnavailableDependencies = false;
     bool WindowsGui = false;
     bool TraceImports = false;
     std::optional<std::uint64_t> WindowsFixedBase;
@@ -27,6 +30,7 @@ struct ConversionOptions {
     std::optional<std::uint64_t> MacosFixedBase;
     std::string RunPath = "$ORIGIN/libs";
     std::set<std::string> ExcludedModules;
+    std::set<std::string> ExecutableModules;
     std::vector<GamePatch::PatchEntry> Patches;
     std::string TargetName;
 };

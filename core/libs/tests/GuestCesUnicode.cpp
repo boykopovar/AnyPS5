@@ -44,11 +44,41 @@ void TestByteOrder() {
     Require(sceCesUtf8ToUtf16(bom, 3, nullptr, units, 1, nullptr) == 0 && units[0] == 0xFEFF);
 }
 
-void TestScalars() {
+struct ScalarShard {
+    uint32_t first;
+    uint32_t end;
+    uint32_t count;
+    uint64_t utf8Hash;
+    uint64_t utf16Hash;
+};
+
+constexpr std::array<ScalarShard, 4> SCALAR_SHARDS{{
+    {0x000000, 0x044000, 276480, 0x1BA902AAB467B4E5ull, 0x4FC1682883A4EB25ull},
+    {0x044000, 0x088000, 278528, 0x38F507E13926D025ull, 0x5CA45DDCE2414B25ull},
+    {0x088000, 0x0CC000, 278528, 0x4A6E391E08D17325ull, 0x7154ECC9711F1525ull},
+    {0x0CC000, 0x110000, 278528, 0xDC07A3DA00EC1125ull, 0x09BA490026DFE125ull},
+}};
+
+constexpr bool ShardsCoverEveryScalar() {
+    uint32_t next = 0;
+    uint32_t count = 0;
+    for (const ScalarShard& shard : SCALAR_SHARDS) {
+        if (shard.first != next || shard.end <= shard.first) return false;
+        next = shard.end;
+        count += shard.count;
+    }
+    return next == 0x110000 && count == 1112064;
+}
+
+static_assert(ShardsCoverEveryScalar());
+
+void TestScalars(const ScalarShard& shard) {
     uint64_t utf8Hash = 14695981039346656037ull;
     uint64_t utf16Hash = utf8Hash;
-    for (uint32_t code = 0; code <= 0x10FFFF; ++code) {
+    uint32_t count = 0;
+    for (uint32_t code = shard.first; code < shard.end; ++code) {
         if (code >= 0xD800 && code <= 0xDFFF) continue;
+        ++count;
         std::array<uint8_t, 8> bytes;
         bytes.fill(0xA5);
         uint32_t produced = SENTINEL;
@@ -102,9 +132,11 @@ void TestScalars() {
             Require(size == produced && std::memcmp(back.data(), bytes.data(), size) == 0);
         }
     }
-    Require(utf8Hash == 0x957CC0987E6013E5ull);
-    Require(utf16Hash == 0x6A25A430597EC325ull);
-    std::puts("1112064 Unicode scalars match Python UTF-8 and UTF-16LE reference hashes");
+    Require(count == shard.count);
+    Require(utf8Hash == shard.utf8Hash);
+    Require(utf16Hash == shard.utf16Hash);
+    std::printf("%u Unicode scalars in [0x%06X, 0x%06X) match Python UTF-8 and UTF-16LE reference hashes\n",
+        static_cast<unsigned>(count), static_cast<unsigned>(shard.first), static_cast<unsigned>(shard.end));
 }
 
 void TestErrors() {
@@ -145,16 +177,31 @@ void TestErrors() {
     Require(consumed == SENTINEL && produced == SENTINEL && bytes[0] == 0xA5);
     Require(sceCesUtf8ToUtf32(nullptr, 4, &consumed, &scalar) == INVALID_SRC_BUFFER);
     Require(sceCesUtf8ToUtf32(emoji, 4, &consumed, nullptr) == INVALID_DST_BUFFER);
+    Require(sceCesUtf8ToUtf32be(nullptr, 4, &consumed, &scalar) == INVALID_SRC_BUFFER);
+    Require(sceCesUtf8ToUtf32be(emoji, 4, &consumed, nullptr) == INVALID_DST_BUFFER);
+    Require(sceCesUtf8ToUtf32le(nullptr, 4, &consumed, &scalar) == INVALID_SRC_BUFFER);
+    Require(sceCesUtf8ToUtf32le(emoji, 4, &consumed, nullptr) == INVALID_DST_BUFFER);
     Require(sceCesUtf8ToUcs2(emoji, 4, &consumed, nullptr) == INVALID_DST_BUFFER);
     Require(sceCesUtf8ToUtf16(nullptr, 4, &consumed, units, 2, &produced) == INVALID_SRC_BUFFER);
     Require(sceCesUtf8ToUtf16be(nullptr, 4, &consumed, units, 2, &produced) == INVALID_SRC_BUFFER);
     Require(sceCesUtf8ToUtf16le(nullptr, 4, &consumed, units, 2, &produced) == INVALID_SRC_BUFFER);
     Require(sceCesUtf8ToUtf16(emoji, 4, &consumed, nullptr, 2, &produced) == INVALID_DST_BUFFER);
+    Require(sceCesUtf8ToUtf16be(emoji, 4, &consumed, nullptr, 2, &produced) == INVALID_DST_BUFFER);
+    Require(sceCesUtf8ToUtf16le(emoji, 4, &consumed, nullptr, 2, &produced) == INVALID_DST_BUFFER);
     Require(sceCesUtf16ToUtf8(nullptr, 1, &consumed, bytes, 4, &produced) == INVALID_SRC_BUFFER);
+    Require(sceCesUtf16beToUtf8(nullptr, 1, &consumed, bytes, 4, &produced) == INVALID_SRC_BUFFER);
+    Require(sceCesUtf16leToUtf8(nullptr, 1, &consumed, bytes, 4, &produced) == INVALID_SRC_BUFFER);
     Require(sceCesUtf16ToUtf8(high, 0, &consumed, bytes, 4, &produced) == SRC_BUFFER_END);
+    Require(sceCesUtf16ToUtf8(units, 2, &consumed, nullptr, 4, &produced) == INVALID_DST_BUFFER);
+    Require(sceCesUtf16beToUtf8(units, 2, &consumed, nullptr, 4, &produced) == INVALID_DST_BUFFER);
+    Require(sceCesUtf16leToUtf8(units, 2, &consumed, nullptr, 4, &produced) == INVALID_DST_BUFFER);
     Require(sceCesUtf32beToUtf8(nullptr, bytes, 4, &produced) == INVALID_SRC_BUFFER);
     Require(sceCesUtf32leToUtf8(nullptr, bytes, 4, &produced) == INVALID_SRC_BUFFER);
+    const uint32_t zeroScalar = 0;
+    Require(sceCesUtf32beToUtf8(&zeroScalar, nullptr, 4, &produced) == INVALID_DST_BUFFER);
+    Require(sceCesUtf32leToUtf8(&zeroScalar, nullptr, 4, &produced) == INVALID_DST_BUFFER);
     Require(sceCesUtf32ToUtf8(0, nullptr, 4, &produced) == INVALID_DST_BUFFER);
+    Require(sceCesUcs2ToUtf8(0, nullptr, 4, &produced) == INVALID_DST_BUFFER);
     Require(sceCesUtf8ToUtf32(emoji, 5, nullptr, &scalar) == 0 && scalar == 0x1F600);
     Require(sceCesUtf8ToUtf16(emoji, 5, nullptr, units, 2, nullptr) == 0 && units[0] == 0xD83D && units[1] == 0xDE00);
     Require(sceCesUtf16ToUtf8(units, 2, nullptr, bytes, 4, nullptr) == 0 && std::memcmp(bytes, emoji, 4) == 0);
@@ -233,9 +280,15 @@ void TestEucJp() {
 
 }
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc == 3 && std::strcmp(argv[1], "--scalars") == 0) {
+        const char* shard = argv[2];
+        Require(shard[0] >= '0' && static_cast<std::size_t>(shard[0] - '0') < SCALAR_SHARDS.size() && shard[1] == '\0');
+        TestScalars(SCALAR_SHARDS[static_cast<std::size_t>(shard[0] - '0')]);
+        return 0;
+    }
+    Require(argc == 1);
     TestByteOrder();
     TestErrors();
-    TestScalars();
     TestEucJp();
 }
