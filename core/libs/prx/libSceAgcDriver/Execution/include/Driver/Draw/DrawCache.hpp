@@ -170,7 +170,7 @@ struct DrawAliasKeys {
     std::uint64_t structure = 0;
     std::array<std::uint64_t, Stages> content{};
     static std::size_t Stage(std::uint32_t reg) { return reg >= 0x10cu ? 2 : reg >= 0x08cu ? 1 : 0; }
-    std::uint64_t Key(std::uint64_t stageKey, std::uint32_t userDataBase) const { return (stageKey ^ (content[Stage(userDataBase)] + 0x9e3779b97f4a7c15ull)) * 0x100000001b3ull + userDataBase; }
+    std::uint64_t Key(std::uint64_t stageKey, std::uint32_t userDataBase) const { return (((stageKey ^ structure) * 0x100000001b3ull) ^ (content[Stage(userDataBase)] + 0x9e3779b97f4a7c15ull)) * 0x100000001b3ull + userDataBase; }
 };
 
 struct DrawStageDonor {
