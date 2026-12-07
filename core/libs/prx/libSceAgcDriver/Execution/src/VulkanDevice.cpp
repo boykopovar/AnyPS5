@@ -1315,6 +1315,7 @@ struct VulkanDevice::State {
             heapLayouts.reset();
             descriptorCache.reset();
             atomicLockTable.reset();
+            context.bufferPool.reset();
             bufferPool.reset();
             pipelineCache.reset();
             reinterpret_cast<PFN_vkDestroyDevice>(deviceProc(device, "vkDestroyDevice"))(device, nullptr);
@@ -3266,7 +3267,7 @@ VulkanDevice::PipelineWarmTotals VulkanDevice::WarmPipelineJournal() {
         require(!state->warmStarted, "a device warms the journal once");
         state->warmStarted = true;
         if (!state->warmCancelled.load(std::memory_order_acquire)) {
-            Graphics::PipelineJournalHooks hooks{[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return warmComputePipeline(shader, pushConstants); }, true};
+            Graphics::PipelineJournalHooks hooks{[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants, auto&&...) { return warmComputePipeline(shader, pushConstants); }, true};
             state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), std::move(hooks));
         }
         replay = state->journalReplay;
@@ -5971,12 +5972,12 @@ bool VulkanDevice::PrebuildGraphicsLibrariesOnFirstVisit(const Graphics::ShaderS
     return built;
 }
 
-std::vector<std::uint32_t> VulkanDevice::DrawContentKey(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders) const {
-    if (!state->contextReady) return {};
-    return Graphics::DrawResourceContentKey(state->context, graphics, draw, shaders);
+Graphics::PreparedDrawPtr VulkanDevice::PrepareDraw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, bool plan) const {
+    if (!state->contextReady) return nullptr;
+    return Graphics::PrepareDraw(state->context, graphics, draw, shaders, plan);
 }
 
-Graphics::DrawResult VulkanDevice::Draw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipe, const DrawTraceContext* trace, std::uint64_t shape, const std::vector<std::uint32_t>* contentKey, std::optional<std::uint64_t> borderColorTable) {
+Graphics::DrawResult VulkanDevice::Draw(const Graphics::State& graphics, const Pm4::DrawParameters& draw, std::span<const Graphics::CompiledShader> shaders, std::span<const Graphics::GuestMemorySnapshot> snapshots, std::shared_ptr<const DrawRecipe>* recipe, const DrawTraceContext* trace, std::uint64_t shape, const Graphics::PreparedDraw* prepared, std::optional<std::uint64_t> borderColorTable) {
     startJournalReplay();
     for (const auto& shader : shaders) {
         require(shader.program != nullptr, "missing compiled shader");
@@ -5987,7 +5988,7 @@ Graphics::DrawResult VulkanDevice::Draw(const Graphics::State& graphics, const P
     static const bool traceDraws = std::getenv("APS5_TRACE_DRAWS") != nullptr;
     if (traceDraws) APS5_LOG_OUT("VulkanDevice::Draw indices=%u instances=%u indexSize=%u address=0x%llx shaders=%zu colorTarget=%u", draw.indexCount, draw.instanceCount, draw.indexSize, static_cast<unsigned long long>(draw.indexAddress), shaders.size(), static_cast<unsigned>(graphics.hasColorTarget));
     const auto context = Graphics::WithBorderColorTable(graphicsContext(), borderColorTable);
-    const auto result = Graphics::Draw(context, graphics, draw, shaders, snapshots, recipe, trace, shape, contentKey);
+    const auto result = Graphics::Draw(context, graphics, draw, shaders, snapshots, recipe, trace, shape, prepared);
     if (traceDraws) APS5_LOG_CHARS_OUT("VulkanDevice::Draw complete");
     return result;
 }
@@ -7247,7 +7248,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
     }
     {
         const Graphics::Recorder::WriterProgramScope writer(record.programAddress, record.indirect);
-        resources.MarkGpuWrites(recorder);
+        resources.MarkGpuWrites(recorder, nullptr, split ? nullptr : record.shader);
     }
     if (record.htileClear.has_value()) {
         Graphics::QueueHtileDepthClear(*htileDispatch, record.htileClear->first, record.htileClear->second);

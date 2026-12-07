@@ -44,7 +44,7 @@ namespace ShaderRecompiler {
         RecompileRequest request{};
     };
 
-    inline constexpr std::uint32_t ReplayOptionsRequestVersion = 66u;
+    inline constexpr std::uint32_t ReplayOptionsRequestVersion = 67u;
     inline constexpr std::uint32_t DescriptorLimitsRequestVersion = 70u;
     inline constexpr std::uint32_t BindlessImagesRequestVersion = 71u;
 

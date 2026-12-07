@@ -90,7 +90,7 @@ public:
         if (SetInformationJobObject(job, JobObjectCpuRateControlInformation, &rate, sizeof(rate)) == 0) throw std::runtime_error("SetInformationJobObject CPU rate failed with error " + std::to_string(GetLastError()));
         if (AssignProcessToJobObject(job, GetCurrentProcess()) == 0) throw std::runtime_error("AssignProcessToJobObject failed with error " + std::to_string(GetLastError()));
 #else
-        if (setpriority(PRIO_PROCESS, 0, 10) != 0) throw std::runtime_error("setpriority failed");
+        AgcDriver::PipelineWarm::LowerProcessPriority(10);
         static_cast<void>(options);
 #ifdef __APPLE__
         memoryCap = capBytes;
