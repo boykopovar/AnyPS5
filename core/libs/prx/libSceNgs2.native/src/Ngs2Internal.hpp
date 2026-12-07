@@ -460,6 +460,7 @@ void Ngs2PublishBlockCount(Ngs2Voice& voice);
 void Ngs2PublishBlockQueue(Ngs2Voice& voice);
 bool Ngs2DecodePending(const Ngs2Voice& voice);
 void Ngs2DetachPendingPatches(Ngs2Voice& voice, const Ngs2Rack& rack);
+std::uint32_t Ngs2PendingChannels(const Ngs2Voice& voice);
 void Ngs2RestartAtrac9(Ngs2Voice& voice);
 std::size_t Ngs2VagBlockBytes(std::uint32_t channels, const Ngs2WaveformBlock& block);
 void Ngs2CheckVag(std::uint32_t channels, const std::uint8_t* data, const Ngs2WaveformBlock& block);

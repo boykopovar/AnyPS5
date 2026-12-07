@@ -534,6 +534,10 @@ static std::uint32_t PendingChannels(const Ngs2Voice& voice) {
     return channels;
 }
 
+std::uint32_t Ngs2PendingChannels(const Ngs2Voice& voice) {
+    return PendingChannels(voice);
+}
+
 static Ngs2Voice* FindPatchDest(Ngs2Handle handle) {
     if (auto* dest = Ngs2FindVoice(handle)) return dest;
     auto* rack = Ngs2FindRack(handle);
@@ -567,6 +571,7 @@ static bool SetupPending(const Ngs2Voice& voice) {
 }
 
 static Ngs2MatrixControl CaptureMatrixControl(const Ngs2Voice& voice, std::uint32_t index, const float* levels, std::uint32_t count) {
+    if (count == 0 && index < voice.matrices.size() && PendingChannels(voice) == 0) return {index, {}};
     if (index >= voice.matrices.size() || count == 0 || count > NGS2_MAX_RACK_CHANNELS * NGS2_MAX_RACK_CHANNELS || levels == nullptr) APS5_INVALID_ARG_EX;
     Ngs2MatrixControl result{index, std::vector<float>(count)};
     if (!ReadGuestBytes(result.levels.data(), levels, result.levels.size() * sizeof(float))) {
@@ -1334,11 +1339,19 @@ int APS5_VABI sceNgs2VoiceRunCommands(uintptr_t voice_handle, const Ngs2VoiceCom
             if (num_commands > voice.pendingControls.max_size() - voice.pendingControls.size()) throw std::length_error("NGS2: too many buffered voice commands");
             std::vector<Ngs2PendingControl> captured;
             captured.reserve(num_commands);
-            for (const auto& command : localCommands) captured.push_back(CaptureCommandControl(voice, command));
+            int result = SCE_NGS2_OK;
+            for (const auto& command : localCommands) {
+                try {
+                    captured.push_back(CaptureCommandControl(voice, command));
+                } catch (const Ngs2ReturnCode& code) {
+                    result = code.code;
+                    break;
+                }
+            }
             voice.pendingControls.reserve(voice.pendingControls.size() + captured.size());
             static_assert(std::is_nothrow_move_constructible_v<Ngs2PendingControl>);
             for (auto& control : captured) EnqueueControl(voice, std::move(control));
-            return SCE_NGS2_OK;
+            return result;
         }
         for (const auto& command : localCommands) {
             const std::uint32_t index = command.id >> 24;
@@ -1505,7 +1518,7 @@ int APS5_VABI sceNgs2VoiceQueryInfo(uintptr_t voice_handle, uint32_t info_id, vo
     switch (info_id) {
         case SCE_NGS2_VOICE_INFO_CHANNELS: {
             if (info_size != sizeof(Ngs2VoiceChannelsInfo)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
-            if (!WriteGuest(static_cast<Ngs2VoiceChannelsInfo*>(info), Ngs2VoiceChannelsInfo{voice.channels, 0})) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
+            if (!WriteGuest(static_cast<Ngs2VoiceChannelsInfo*>(info), Ngs2VoiceChannelsInfo{PendingChannels(voice), 0})) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
         default: throw std::runtime_error("NGS2: voice info " + Ngs2Hex(info_id) + " is not implemented");
@@ -1546,9 +1559,13 @@ int APS5_VABI sceNgs2VoiceGetMatrixInfo(uintptr_t voice_handle, uint32_t matrix_
     const auto* found = access.voice;
     if (found == nullptr) return SCE_NGS2_ERROR_INVALID_VOICE_HANDLE;
     if (matrix_id >= found->matrices.size()) APS5_INVALID_ARG_EX;
+    static const std::vector<float> noLevels;
     const auto* levels = &found->matrices[matrix_id];
-    for (const auto& control : found->pendingControls)
+    auto channels = found->channels;
+    for (const auto& control : found->pendingControls) {
         if (const auto* value = std::get_if<Ngs2MatrixControl>(&control); value && value->index == matrix_id) levels = &value->levels;
+        if (const auto* value = std::get_if<Ngs2ParamControl>(&control); value && AdvanceSetup(*found, PendingParam(*value), channels)) levels = &noLevels;
+    }
     if (levels->empty()) {
         if (!WriteGuest(info, Ngs2VoiceMatrixInfo{})) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
         return SCE_NGS2_OK;
