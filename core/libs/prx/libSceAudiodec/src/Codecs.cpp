@@ -11,6 +11,7 @@ extern "C" {
 #include <cmath>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <stdexcept>
 #include <string>
@@ -386,4 +387,29 @@ bool ValidAt9Config(const std::uint8_t (&config)[4]) {
     return valid;
 }
 
+DecodeResult CapacityRetry::Decode(Decoder& decoder, const std::uint8_t* au, std::size_t auSize, std::vector<std::uint8_t>& pcm, std::size_t pcmSize) {
+    if (!pendingAu.empty()) {
+        if (auSize < pendingAu.size()) return {DecodeStatus::PartialInput};
+        if (!std::equal(pendingAu.begin(), pendingAu.end(), au)) return {DecodeStatus::InvalidData};
+        if (pendingPcm.size() > pcmSize) return {DecodeStatus::NotEnoughRoom};
+        pcm = std::move(pendingPcm);
+        pendingAu.clear();
+        return pendingResult;
+    }
+    auto result = decoder.Decode(au, auSize, pcm, std::numeric_limits<std::size_t>::max());
+    if (result.status != DecodeStatus::Ok || result.produced <= pcmSize) return result;
+    pendingAu.assign(au, au + result.consumed);
+    pendingPcm = std::move(pcm);
+    pendingResult = result;
+    return {DecodeStatus::NotEnoughRoom};
+}
+
+void CapacityRetry::Clear() {
+    pendingAu.clear();
+    pendingPcm.clear();
+}
+
+void CapacityRetry::ClearUnlessRetried(const std::uint8_t* au, std::size_t auSize) {
+    if (auSize < pendingAu.size() || !std::equal(pendingAu.begin(), pendingAu.end(), au)) Clear();
+}
 }
