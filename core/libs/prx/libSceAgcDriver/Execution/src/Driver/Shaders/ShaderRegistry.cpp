@@ -1028,6 +1028,7 @@ std::vector<std::uint32_t> ReadUserDataCallee(std::uint64_t address, std::uint32
         std::lock_guard lock(knownMutex);
         if (const auto found = known.find(key); found != known.end()) cached = found->second;
     }
+    if (cached != nullptr) DrainShaderWrites(address, cached->size() * 4u);
     if (cached != nullptr && GuestMemory::Accessible(reinterpret_cast<const void*>(static_cast<std::uintptr_t>(address)), cached->size() * 4u)) {
         std::vector<std::uint32_t> current(cached->size());
         GuestMemory::Read(address, std::as_writable_bytes(std::span(current)));
@@ -1193,6 +1194,7 @@ std::shared_ptr<const PreparedShaderState::UserDataLink> LinkUserDataCallees(con
             const auto address = addressOf(link.sites->calls[index]);
             if (address != link.callees[index]) return false;
             const auto bytes = std::as_bytes(std::span(link.code[index]));
+            DrainShaderWrites(address, bytes.size());
             GuestMemory::GuardRead(address, bytes.size());
             GuestMemory::FlushGpuWrites(address, bytes.size());
             if (GuestMemory::CompareMapped(address, bytes) != GuestMemory::Compare::Equal) return false;
