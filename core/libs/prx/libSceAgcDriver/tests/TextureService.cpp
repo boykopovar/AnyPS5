@@ -616,6 +616,7 @@ public:
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
     void ShareBacking(std::uint32_t image, std::uint32_t source) { owners[image]->backing = owners[source]->backing; }
+    std::weak_ptr<void> FixtureBacking(std::uint32_t image) const { return owners.at(image)->backing; }
 
     bool failCommit = false;
 #ifdef APS5_AGC_ALLOCATION_COUNT
@@ -626,6 +627,10 @@ public:
     std::atomic<std::uint64_t> refreshes{0};
     std::set<std::uint32_t> reused;
     std::set<std::uint32_t> dcc;
+    std::weak_ptr<void> ReleaseFixtureOwner(std::uint32_t image) {
+        auto owner = std::move(owners.at(image));
+        return owner;
+    }
 
 private:
     const Images& images;
@@ -1025,16 +1030,37 @@ void backingTests(const Device& device) {
     const auto first = service.Owner(fixture.Key(0u)).get();
     const auto second = service.Owner(fixture.Key(1u)).get();
     Require(first != nullptr && second != nullptr && first != second, "the test did not create two distinct sampled owners");
+    const auto released = [](const std::weak_ptr<void>& object) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!object.expired() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return object.expired();
+    };
+    const std::weak_ptr<void> backing = fixture.resolver->FixtureBacking(0u);
+    const auto firstOwner = fixture.resolver->ReleaseFixtureOwner(0u);
+    const auto secondOwner = fixture.resolver->ReleaseFixtureOwner(1u);
+    Require(!backing.expired() && !firstOwner.expired() && !secondOwner.expired(), "the live entries did not hold their owners and backing");
     const auto live = service.Totals().pinnedBytes;
-    fixture.memory->Unmap(fixture.resolver->Surface(0u), 2u * TextureService::PageBytes);
+    Require(live == TextureService::PageBytes, "live entries did not deduplicate their shared backing");
+    fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
     service.Revalidate(recorder);
-    Require(live == TextureService::PageBytes && service.Totals().pinnedBytes == 0u, "live entries did not deduplicate their shared backing or release its charge");
-    Require(recorder.OpenKeptBytes() == TextureService::PageBytes, "retired wrappers did not charge one shared backing to the open batch");
+    Require(service.Totals().pinnedBytes == TextureService::PageBytes && recorder.OpenKeptBytes() == 0u, "retiring one owner moved the shared backing charge while the other owner still holds the backing");
     recorder.Submit();
-    Require(recorder.InFlightKeptBytes() == TextureService::PageBytes, "the retired backing charge did not follow submission");
+    Require(recorder.InFlightKeptBytes() == 0u, "the batch that retired one owner charged the backing the other owner still holds");
     recorder.Sync();
+    recorder.FlushDeferredReleases();
+    Require(released(firstOwner), "the retired owner outlived the batch that retired it");
+    Require(!secondOwner.expired() && !backing.expired(), "the shared backing did not survive with the remaining owner");
+    fixture.memory->Unmap(fixture.resolver->Surface(1u), TextureService::PageBytes);
+    service.Revalidate(recorder);
+    Require(service.Totals().pinnedBytes == 0u, "retiring the last owner did not release the live backing charge");
+    Require(recorder.OpenKeptBytes() == TextureService::PageBytes, "retiring the last owner did not charge the shared backing once to the open batch");
+    recorder.Submit();
+    Require(recorder.InFlightKeptBytes() == TextureService::PageBytes && !backing.expired(), "the retired backing charge or the backing did not survive submission");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
     Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == 0u, "the retired backing charge survived recorder completion");
-    std::cout << "one backing charge across two live owners, one retired charge, then zero after completion\n";
+    Require(released(secondOwner) && released(backing), "the shared backing outlived the completion of the batch that retired its last owner");
+    std::cout << "one backing charge across two live owners, held while one owner retires, one retired charge for the last owner, then released after completion\n";
 }
 
 void fullTests(const Device& device) {
