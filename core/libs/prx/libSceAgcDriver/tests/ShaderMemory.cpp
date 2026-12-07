@@ -544,16 +544,17 @@ void verifySpecializedModuleDisk() {
         key.push_back(static_cast<std::byte>(round));
         return std::pair{key, std::vector<std::uint32_t>{0x07230203u, 0x00010600u, round, 16u, 0u, 0x00020011u, 1u}};
     };
-    bool answeredFromQueue = false;
+    ShaderDiskCache::HoldWrites(true);
+    bool answeredFromQueue = true;
     for (std::uint32_t round = 0; round < 64u; ++round) {
         const auto [key, queuedWords] = queued(round);
         ShaderDiskCache::StoreSpecialized(key, queuedWords);
         std::vector<std::uint32_t> loaded;
         bool pending = false;
-        require(ShaderDiskCache::LoadSpecialized(key, loaded, &pending) && loaded == queuedWords, "specialized module disk: words stored for the disk were found neither in the write queue nor on disk");
-        answeredFromQueue |= pending;
+        answeredFromQueue = answeredFromQueue && ShaderDiskCache::LoadSpecialized(key, loaded, &pending) && pending && loaded == queuedWords;
     }
-    require(answeredFromQueue, "specialized module disk: no load right after its store was answered by the write queue");
+    ShaderDiskCache::HoldWrites(false);
+    require(answeredFromQueue, "specialized module disk: words stored for the disk and not yet written were not answered by the write queue");
     ShaderDiskCache::Flush();
     for (std::uint32_t round = 0; round < 64u; ++round) {
         const auto [key, queuedWords] = queued(round);

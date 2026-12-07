@@ -1676,6 +1676,14 @@ public:
         idle.wait(lock, [&] { return jobs.empty() && !writing; });
     }
 
+    void HoldWrites(bool held) {
+        {
+            std::lock_guard lock(mutex);
+            holding = held;
+        }
+        wake.notify_all();
+    }
+
     void Shutdown() {
         std::thread stopped;
         {
@@ -1877,8 +1885,8 @@ private:
         housekeeping();
         std::unique_lock lock(mutex);
         while (true) {
-            wake.wait_for(lock, std::chrono::seconds(10), [&] { return !jobs.empty() || stopping; });
-            while (!jobs.empty()) {
+            wake.wait_for(lock, std::chrono::seconds(10), [&] { return (!jobs.empty() && !holding) || stopping; });
+            while (!jobs.empty() && (!holding || stopping)) {
                 auto job = std::move(jobs.front());
                 jobs.pop_front();
                 writing = true;
@@ -2030,6 +2038,7 @@ private:
     std::map<std::vector<std::byte>, std::shared_ptr<const std::vector<std::uint32_t>>, KeyLess> pendingWords;
     bool writing = false;
     bool stopping = false;
+    bool holding = false;
     std::thread writer;
     std::atomic<std::uint64_t> hits{0}, misses{0}, writes{0}, loadFailures{0}, writeFailures{0}, bytesRead{0}, bytesWritten{0}, loadNanoseconds{0};
     std::atomic<std::uint64_t> planHits{0}, planMisses{0}, planWrites{0}, planLoadFailures{0};
@@ -2265,6 +2274,11 @@ std::shared_ptr<const CompiledVariant> Persist(std::span<const std::byte> key, c
 void Flush() {
     auto& instance = store();
     if (instance.Enabled()) instance.Flush();
+}
+
+void HoldWrites(bool held) {
+    auto& instance = store();
+    if (instance.Enabled()) instance.HoldWrites(held);
 }
 
 void ReleaseMapped(const SharedSpirv& spirv) noexcept {
