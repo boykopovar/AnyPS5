@@ -1523,6 +1523,14 @@ void* APS5_VABI reallocarray_nid_postfix(void* ptr, size_t nmemb, size_t size) {
     return realloc_nid_postfix(ptr, nmemb * size);
 }
 
+static bool CopyGuestRange(void* destination, const void* source, std::size_t bytes) {
+    try {
+        return GuestCopyIn_nid_no_patch(destination, source, bytes);
+    } catch (...) {
+        return false;
+    }
+}
+
 static bool ZeroGuestBuffer(void* pointer, std::size_t bytes) {
     if (bytes == 0) return true;
     const auto start = reinterpret_cast<std::uintptr_t>(pointer);
@@ -1530,7 +1538,11 @@ static bool ZeroGuestBuffer(void* pointer, std::size_t bytes) {
     unsigned char zeros[4096] = {};
     for (std::size_t offset = 0; offset < bytes;) {
         const std::size_t step = std::min<std::size_t>(sizeof(zeros), bytes - offset);
-        if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(start + offset), zeros, step)) return false;
+        try {
+            if (!GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(start + offset), zeros, step)) return false;
+        } catch (...) {
+            return false;
+        }
         offset += step;
     }
     return true;
@@ -1600,13 +1612,13 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
         }
     } allocation{newptr};
     if (newsize > oldsize) {
-        if (oldsize != 0 && !GuestCopyIn_nid_no_patch(newptr, ptr, oldsize)) {
+        if (oldsize != 0 && !CopyGuestRange(newptr, ptr, oldsize)) {
             errno = 14;
             return nullptr;
         }
         std::memset(static_cast<char*>(newptr) + oldsize, 0, newsize - oldsize);
     } else {
-        if (newsize != 0 && !GuestCopyIn_nid_no_patch(newptr, ptr, newsize)) {
+        if (newsize != 0 && !CopyGuestRange(newptr, ptr, newsize)) {
             errno = 14;
             return nullptr;
         }
