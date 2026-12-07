@@ -175,6 +175,20 @@ int main(int argc, char** argv) {
                 Require(sceAudioOutOutput(virtualPort, samples.data()) == 256, "output while another port closed");
             }), "another port's host device close stalled this port");
             Require(closeResult == 0 && closed == 1, "close the port with a host device");
+            openHeld = false;
+            holdOpen = true;
+            std::atomic<int> cancelledPort = 0;
+            std::thread canceller([&] { cancelledPort = sceAudioOutOpen(0x10000000, 2, 0, 256, 48000, 1); });
+            while (!openHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(sceAudioOutClose(voicePort) == 0, "close a port while its host device opens");
+            closeHeld = false;
+            holdClose = true;
+            holdOpen = false;
+            while (!closeHeld) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            Require(FinishesWhileHeld(canceller, holdClose, [&] {
+                Require(sceAudioOutOutput(virtualPort, samples.data()) == 256, "output while a cancelled open closed its host device");
+            }), "the host device close of a port closed while it opened stalled this port");
+            Require(cancelledPort == voicePort && opened == 3 && closed == 2, "close the host device of a port closed while it opened");
             Require(sceAudioOutClose(virtualPort) == 0, "close the port without a host device");
             return 0;
         }

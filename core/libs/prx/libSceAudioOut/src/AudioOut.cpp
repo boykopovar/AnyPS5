@@ -158,7 +158,7 @@ static PortState& Ports() {
 }
 
 static std::array<std::mutex, PORTS_MAX> g_outputMutexes;
-static bool g_sdlInitialized = false;
+static std::atomic<bool> g_sdlInitialized = false;
 static std::uint64_t g_portGenerations = 0;
 
 static bool traceEnabled() {
@@ -575,7 +575,9 @@ static void openPortDevice(int index, std::unique_lock<std::mutex>& lock) {
     }
     lock.lock();
     if (!port.used || port.generation != generation) {
+        lock.unlock();
         closeHostDevice(device);
+        lock.lock();
         return;
     }
     port.opening = false;
