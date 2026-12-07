@@ -1,4 +1,5 @@
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
@@ -7,8 +8,6 @@
 #include <cstdlib>
 #include <initializer_list>
 #include <source_location>
-
-extern "C" int APS5_VABI sigqueue_nid_postfix(int pid, int guest, void* value);
 
 namespace {
 
