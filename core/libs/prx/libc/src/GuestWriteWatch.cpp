@@ -726,8 +726,8 @@ private:
 
     bool publicationPageWritable(std::uintptr_t address) const noexcept {
         try {
-            const auto mapping = HostMapping::Find(static_cast<std::uint64_t>(address), "write watch publication verify");
-            return mapping && mapping->writable;
+            const auto protection = HostMapping::FindProtection(static_cast<std::uint64_t>(address), "write watch publication verify");
+            return protection && protection->writable;
         } catch (...) {
             return false;
         }
