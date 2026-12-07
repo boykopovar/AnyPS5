@@ -8,6 +8,11 @@ from pathlib import Path
 
 SYMBOL = "__emutls_get_address"
 LIBGCC = re.compile(r"^libgcc_s_.*\.dll$", re.IGNORECASE)
+IMPORT_TABLE_START = re.compile(r"^\s*(?:The Import Tables\b|There is an import table\b)", re.IGNORECASE)
+EXPORT_TABLE_START = re.compile(
+    r"^\s*(?:The Export Tables\b|There is an export table\b|Export Address Table\b|\[Ordinal/Name Pointer\] Table\b)",
+    re.IGNORECASE,
+)
 DLL_NAME = re.compile(r"^\s*DLL Name:\s*(\S+)\s*$", re.IGNORECASE)
 SYMBOL_NAME = re.compile(rf"\b{SYMBOL}\b")
 
@@ -57,10 +62,25 @@ ALLOWED = {
 
 
 def imported_from(text):
+    in_imports = False
     dll = None
     for line in text.splitlines():
-        if not line.strip() or not line[0].isspace():
+        if IMPORT_TABLE_START.match(line):
+            in_imports = True
             dll = None
+            continue
+        if EXPORT_TABLE_START.match(line):
+            in_imports = False
+            dll = None
+            continue
+        if not line.strip():
+            dll = None
+            continue
+        if not line[0].isspace():
+            in_imports = False
+            dll = None
+            continue
+        if not in_imports:
             continue
         match = DLL_NAME.match(line)
         if match:
