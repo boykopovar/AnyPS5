@@ -231,11 +231,13 @@ public:
         }
         std::vector<const IrValue*> referenced;
         std::unordered_map<const IrValue*, IrValue*> mirrors;
+        std::vector<IrValue*> replacedPhis;
         for (const auto& plan : m_tableColumns) {
             const auto& column = *m_sources[plan.source].tableColumn;
             IrValue* offset = column.selected ? &m_builder.Constant(column.addend) : plan.carried != nullptr ? CarriedOffset(*plan.carried, mirrors) : plan.offset;
             for (std::uint32_t argument = 0; argument < plan.handle->ArgumentCount(); argument++) {
                 const auto value = plan.parentPointer != nullptr && (argument == 1u || argument == 2u) ? plan.parentPointer->Argument(argument - 1u) : offset;
+                if (IrValue* previous = plan.handle->Argument(argument)->Resolve(); previous->IsPhi()) replacedPhis.push_back(previous);
                 plan.handle->ReplaceArgument(argument, value);
             }
             KeepSourceAlive(*plan.handle, m_sources[column.heapSource], referenced);
@@ -248,6 +250,7 @@ public:
             }
         }
         for (const auto& [handle, words] : m_directSamplerWords) KeepBindlessWords(*handle, words);
+        RemoveDeadPhiWebs(replacedPhis);
         for (const auto index : m_tablePlanningMemory) {
             m_program.Resources().memoryInfo[index].planningOnly = true;
         }
@@ -614,7 +617,7 @@ private:
         if (value->Opcode() == IrOpcode::ReadFirstLane && value->ArgumentCount() == 2u) {
             const auto* activeMask = value->Argument(1)->Resolve();
             value = value->Argument(0)->Resolve();
-            while (value->Opcode() == IrOpcode::SelectU32 && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), activeMask, value->Argument(0))) {
+            while (value->Opcode() == IrOpcode::SelectU32 && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), activeMask, value->Argument(0), RuntimeReadComparison::SameInstruction)) {
                 value = value->Argument(1)->Resolve();
             }
         }
@@ -649,7 +652,7 @@ private:
 
     IrValue* ActiveLaneValue(IrValue* value, const IrValue* mask) const {
         value = value->Resolve();
-        while (mask != nullptr && Detail::IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), mask, value->Argument(0))) {
+        while (mask != nullptr && Detail::IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), mask, value->Argument(0), RuntimeReadComparison::SameInstruction)) {
             value = value->Argument(1)->Resolve();
         }
         return value;
@@ -826,7 +829,7 @@ private:
     bool ParseFirstLaneOffset(IrValue* value, const IrValue* mask, FirstLaneOffset& form, std::uint32_t depth) const {
         std::uint32_t addend = 0;
         value = SplitImmediateAddend(value, addend);
-        while (mask != nullptr && Detail::IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), mask, value->Argument(0))) {
+        while (mask != nullptr && Detail::IsRuntimeSelect(value->Opcode()) && value->ArgumentCount() == 3u && Detail::ActiveMaskImplies(m_program.Resources(), mask, value->Argument(0), RuntimeReadComparison::SameInstruction)) {
             std::uint32_t inner = 0;
             value = SplitImmediateAddend(value->Argument(1), inner);
             addend += inner;
@@ -953,9 +956,26 @@ private:
                 return false;
             }
         }
+        const auto atSharedOffset = [&](IrValue& leaf, std::uint32_t dword) {
+            const MemoryInfo* leafMemory = LeafMemory(leaf);
+            std::uint32_t leafAddend = 0;
+            IrValue* leafBase = SplitImmediateAddend(leaf.Argument(1), leafAddend);
+            if (!EquivalentValue(m_program.Resources(), base, leafBase, RuntimeReadComparison::SameInstruction)) {
+                FirstLaneOffset lane;
+                if (!laneBase || !ParseFirstLaneOffset(leaf.Argument(1)->Resolve(), nullptr, lane, phiSearchDepth) || !SameFirstLaneOffset(baseLane, lane, RuntimeReadComparison::SameInstruction)) return false;
+                leafAddend = lane.addend;
+            }
+            return leafMemory != nullptr && static_cast<std::uint64_t>(leafMemory->offset) + leafAddend == static_cast<std::uint64_t>(first) + baseAddend + dword * sizeof(std::uint32_t);
+        };
         for (std::uint32_t dword = 1; dword < words; dword++) {
             std::vector<std::pair<const IrValue*, const IrValue*>> pairs;
             if (carried ? !CongruentDword(*descriptor, *handle.Argument(dword), dword, pairs) : !ReadAtHandle(*handle.Argument(dword))) {
+                return false;
+            }
+            std::vector<IrValue*> leaves;
+            std::vector<IrValue*> phis;
+            DwordLeaves(*handle.Argument(dword), leaves, phis);
+            if (!carried && !std::ranges::all_of(leaves, [&](IrValue* leaf) { return atSharedOffset(*leaf, dword); })) {
                 return false;
             }
         }
@@ -2649,6 +2669,49 @@ private:
         }
         m_memoryUsersIndexed = false;
         m_memoryUsers.clear();
+    }
+
+    void RemoveDeadPhiWebs(const std::vector<IrValue*>& roots) {
+        std::vector<IrValue*> web;
+        std::vector<IrValue*> pending = roots;
+        while (!pending.empty()) {
+            IrValue* phi = pending.back()->Resolve();
+            pending.pop_back();
+            if (!phi->IsPhi() || phi->Parent() == nullptr || std::ranges::find(web, phi) != web.end()) continue;
+            web.push_back(phi);
+            for (IrValue* argument : phi->Arguments()) {
+                if (argument != nullptr) pending.push_back(argument);
+            }
+        }
+        std::unordered_set<const IrValue*> controls;
+        for (const auto& info : m_program.Metadata().blockInfo) {
+            if (info.condition != nullptr) controls.insert(info.condition->Resolve());
+            if (info.indirectTarget != nullptr) controls.insert(info.indirectTarget->Resolve());
+        }
+        std::vector<IrValue*> observed;
+        for (IrValue* phi : web) {
+            if (controls.contains(phi) || std::ranges::any_of(phi->Uses(), [&](const IrValue* user) { return std::ranges::find(web, user) == web.end(); })) observed.push_back(phi);
+        }
+        std::unordered_set<const IrValue*> live(observed.begin(), observed.end());
+        while (!observed.empty()) {
+            IrValue* phi = observed.back();
+            observed.pop_back();
+            for (IrValue* argument : phi->Arguments()) {
+                IrValue* resolved = argument != nullptr ? argument->Resolve() : nullptr;
+                if (resolved != nullptr && std::ranges::find(web, resolved) != web.end() && live.insert(resolved).second) observed.push_back(resolved);
+            }
+        }
+        std::vector<IrValue*> dead;
+        for (IrValue* phi : web) {
+            if (!live.contains(phi)) dead.push_back(phi);
+        }
+        for (IrValue* phi : dead) {
+            for (std::size_t index = 0; index < phi->ArgumentCount(); ++index) phi->ReplaceArgument(index, nullptr);
+        }
+        for (IrValue* phi : dead) {
+            phi->Parent()->RemoveInstruction(phi);
+            phi->Invalidate();
+        }
     }
 
     bool FeedsOnlyTables(const IrValue& value, std::vector<const IrValue*>& visited) const {

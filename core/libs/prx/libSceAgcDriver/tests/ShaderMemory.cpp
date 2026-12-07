@@ -5463,16 +5463,20 @@ void verifyGuardedTableOffset() {
         const IrValue* carried = sampledOffset(loopProgram);
         check(!scaled(carried), "guarded table offset: the loop looks up the table at this iteration's offset, not at the offset its T# was read with");
         check(carried->IsPhi() && carried->ArgumentCount() == 2u, "guarded table offset: the loop's table offset is not carried by a Phi beside the descriptor Phi");
-        std::uint32_t undefinedArms = 0;
-        for (std::size_t index = 0; index < 2u; index++) {
+        const auto& order = loopProgram.BlockOrder();
+        const auto position = [&](const IrBlock* block) { return std::find(order.begin(), order.end(), block) - order.begin(); };
+        for (std::size_t index = 0; index < carried->ArgumentCount(); index++) {
             const IrValue* arm = carried->Argument(index)->Resolve();
-            if (!arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32) {
-                ++undefinedArms;
-            } else {
-                check(scaled(arm), "guarded table offset: the loop's back edge does not carry the offset the T# was read with");
+            if (position(carried->PhiBlock(index)) < position(carried->Parent())) {
+                check(!arm->HasImmediate() && arm->Opcode() == IrOpcode::UndefU32, "guarded table offset: the loop entry arm, where no T# was read, is not undefined");
+                continue;
             }
+            const auto stride = [](const IrValue* value) { return value->HasImmediate() && value->Type() == IrType::U32 && value->ImmediateU32() == 32u; };
+            const IrValue* counter = nullptr;
+            if (scaled(arm) && stride(arm->Argument(1)->Resolve())) counter = arm->Argument(0)->Resolve();
+            else if (scaled(arm) && stride(arm->Argument(0)->Resolve())) counter = arm->Argument(1)->Resolve();
+            check(counter != nullptr && counter->IsPhi() && counter->Parent() == carried->Parent(), "guarded table offset: the loop's back edge does not carry the offset the T# was read with on the previous iteration, 32 bytes times the counter at the loop header");
         }
-        check(undefinedArms == 1u, "guarded table offset: the loop entry arm, where no T# was read, is not undefined");
     });
     attempt("the loop compile", [&] { compiles(loopRequest, "guarded table offset: the guarded loop table did not compile"); });
 
@@ -5480,7 +5484,7 @@ void verifyGuardedTableOffset() {
         bool staleKept = false;
         try {
             const auto runtimePlan = GetResourcePlan(TableRequest(loop(0xbf06800cu), userData));
-            staleKept = runtimePlan->info.images.size() != 1u || !runtimePlan->descriptorSources.at(runtimePlan->info.images[0].source).tableColumn.has_value();
+            staleKept = runtimePlan->info.images.size() == 1u && !runtimePlan->descriptorSources.at(runtimePlan->info.images[0].source).tableColumn.has_value();
         } catch (const std::runtime_error& error) {
             staleKept = std::string_view(error.what()).find("GetImageResource dword 0 is not a valid runtime value") != std::string_view::npos;
         }
@@ -5509,7 +5513,7 @@ void verifyGuardedTableOffset() {
         bool refused = false;
         try {
             const auto reloadedPlan = GetResourcePlan(TableRequest(reloadedSiblings(0x22000000u), userData));
-            refused = reloadedPlan->info.images.size() != 1u || !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
+            refused = reloadedPlan->info.images.size() == 1u && !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
         } catch (const std::runtime_error& error) {
             refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
             check(refused, std::string("guarded table offset: the sibling heap reads at a runtime offset failed with an unexpected error: ") + error.what());
@@ -5524,7 +5528,7 @@ void verifyGuardedTableOffset() {
         bool refused = false;
         try {
             const auto pipelinedPlan = GetResourcePlan(TableRequest(pipelined, userData));
-            refused = pipelinedPlan->info.images.size() != 1u || !pipelinedPlan->descriptorSources.at(pipelinedPlan->info.images[0].source).tableColumn.has_value();
+            refused = pipelinedPlan->info.images.size() == 1u && !pipelinedPlan->descriptorSources.at(pipelinedPlan->info.images[0].source).tableColumn.has_value();
         } catch (const std::runtime_error& error) {
             refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
             check(refused, std::string("guarded table offset: the pipelined record failed with an unexpected error: ") + error.what());
@@ -5537,7 +5541,7 @@ void verifyGuardedTableOffset() {
         bool refused = false;
         try {
             const auto reloadedPlan = GetResourcePlan(TableRequest(reloaded, userData));
-            refused = reloadedPlan->info.images.size() != 1u || !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
+            refused = reloadedPlan->info.images.size() == 1u && !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
         } catch (const std::runtime_error& error) {
             refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
             check(refused, std::string("guarded table offset: the reloaded key failed with an unexpected error: ") + error.what());
