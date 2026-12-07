@@ -2240,8 +2240,8 @@ State DecodeState(const QueueState& queue, bool vertexWorkgroup) {
                 const auto written = PackedWriteMask(color.packing, mapping, exportedMask & packedMask);
                 Require(written != 0u, merged + packed + " color target that writes none of its channels is not implemented");
                 Require(!wide || color.samples == 1u, merged + "a multisampled " + std::string(PackedColorTargetName(color.packing)) + " color target are not implemented");
+                Require(!nibbles || LogicOpFromRop(result.colorRop) == VK_LOGIC_OP_COPY, "a partial write of a 4_4_4_4 unorm color target under a color logic operation is not implemented");
                 if (color.samples > 1u) {
-                    Require(LogicOpFromRop(result.colorRop) == VK_LOGIC_OP_COPY, "a partial write of a multisampled 4_4_4_4 unorm color target under a color logic operation is not implemented");
                     color.staged = true;
                     color.stagedMask = static_cast<std::uint16_t>(written);
                     color.stagedFormat = color.format;

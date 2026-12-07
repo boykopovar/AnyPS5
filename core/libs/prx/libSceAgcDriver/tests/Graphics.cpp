@@ -13586,6 +13586,12 @@ void unorm4_4_4_4TargetTests() {
         changed.context[0x8e] = 1u;
         const auto partial = AgcDriver::Graphics::DecodeState(changed);
         Require(partial.color.partialWriteMask == redMask, "a red-only 4_4_4_4 write selected the wrong nibble for component swap " + std::to_string(swap));
+
+        changed.context[0x202] = 0x10u;
+        expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "a partial write of a 4_4_4_4 unorm color target under a color logic operation");
+        changed.context[0x8e] = 0xfu;
+        const auto fullClear = AgcDriver::Graphics::DecodeState(changed);
+        Require(fullClear.color.partialWriteMask == 0u && AgcDriver::Graphics::LogicOpFromRop(fullClear.colorRop) == VK_LOGIC_OP_CLEAR, "a full 4_4_4_4 write with the CLEAR logic operation left the attachment path");
     }
     for (const auto number : {1u, 4u}) {
         changed = queue;
