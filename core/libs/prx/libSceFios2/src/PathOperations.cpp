@@ -13,14 +13,17 @@ constexpr std::uint16_t DefaultDirectoryMode = 0777;
 
 using PathWork = std::function<void(const std::string&, Fios::Completion&)>;
 
-SceFiosOp SubmitPath(const SceFiosOpAttr* attr, const char* path, std::int64_t request, std::int64_t offset, void* buffer, PathWork work) {
+constexpr std::int32_t ReadIntent = 0;
+constexpr std::int32_t WriteIntent = 1;
+
+SceFiosOp SubmitPath(const SceFiosOpAttr* attr, const char* path, std::int32_t intent, std::int64_t request, std::int64_t offset, void* buffer, PathWork work) {
     Fios::OpInfo info;
     info.request = request;
     info.offset = offset;
     info.buffer = buffer;
     if (const std::int32_t error = Fios::CopyPath(path, info.path)) return Fios::SubmitFailed(attr, std::move(info), error);
     const std::string target = info.path;
-    return Fios::Submit(attr, std::move(info), [target, work = std::move(work)](Fios::Completion& completion) { work(target, completion); });
+    return Fios::Submit(attr, std::move(info), [target, intent, work = std::move(work)](Fios::Completion& completion) { work(Fios::ResolveOverlay(target, intent), completion); });
 }
 
 int StatusSync(SceFiosOp op) {
@@ -51,7 +54,7 @@ void RemoveDirectoryAt(const std::string& path, Fios::Completion& completion) {
 }
 
 SceFiosOp StartDelete(const SceFiosOpAttr* attr, const char* path) {
-    return SubmitPath(attr, path, 0, 0, nullptr, [](const std::string& target, Fios::Completion& completion) {
+    return SubmitPath(attr, path, WriteIntent, 0, 0, nullptr, [](const std::string& target, Fios::Completion& completion) {
         std::int32_t error = SCE_FIOS_OK;
         if (IsDirectory(target, error)) RemoveDirectoryAt(target, completion);
         else if (error != SCE_FIOS_OK) completion.error = error;
@@ -60,26 +63,26 @@ SceFiosOp StartDelete(const SceFiosOpAttr* attr, const char* path) {
 }
 
 SceFiosOp StartFileDelete(const SceFiosOpAttr* attr, const char* path) {
-    return SubmitPath(attr, path, 0, 0, nullptr, RemoveFile);
+    return SubmitPath(attr, path, WriteIntent, 0, 0, nullptr, RemoveFile);
 }
 
 SceFiosOp StartDirectoryCreate(const SceFiosOpAttr* attr, const char* path, std::uint16_t mode = DefaultDirectoryMode) {
-    return SubmitPath(attr, path, 0, 0, nullptr, [mode](const std::string& target, Fios::Completion& completion) {
+    return SubmitPath(attr, path, WriteIntent, 0, 0, nullptr, [mode](const std::string& target, Fios::Completion& completion) {
         completion.error = Fios::FromKernelError(sceKernelMkdir(target.c_str(), mode));
     });
 }
 
 SceFiosOp StartDirectoryDelete(const SceFiosOpAttr* attr, const char* path) {
-    return SubmitPath(attr, path, 0, 0, nullptr, RemoveDirectoryAt);
+    return SubmitPath(attr, path, WriteIntent, 0, 0, nullptr, RemoveDirectoryAt);
 }
 
 SceFiosOp StartRename(const SceFiosOpAttr* attr, const char* oldPath, const char* newPath) {
     std::string destination;
     if (const std::int32_t error = Fios::CopyPath(newPath, destination)) {
-        return SubmitPath(attr, oldPath, 0, 0, nullptr, [error](const std::string&, Fios::Completion& completion) { completion.error = error; });
+        return SubmitPath(attr, oldPath, WriteIntent, 0, 0, nullptr, [error](const std::string&, Fios::Completion& completion) { completion.error = error; });
     }
-    return SubmitPath(attr, oldPath, 0, 0, nullptr, [destination](const std::string& source, Fios::Completion& completion) {
-        completion.error = Fios::FromKernelError(sceKernelRename(source.c_str(), destination.c_str()));
+    return SubmitPath(attr, oldPath, WriteIntent, 0, 0, nullptr, [destination](const std::string& source, Fios::Completion& completion) {
+        completion.error = Fios::FromKernelError(sceKernelRename(source.c_str(), Fios::ResolveOverlay(destination, WriteIntent).c_str()));
     });
 }
 
@@ -88,7 +91,7 @@ SceFiosOp StartFileRead(const SceFiosOpAttr* attr, const char* path, void* buffe
     if (length < 0) invalid = SCE_FIOS_ERROR_BAD_SIZE;
     else if (offset < 0) invalid = SCE_FIOS_ERROR_BAD_OFFSET;
     else if (buffer == nullptr && length != 0) invalid = SCE_FIOS_ERROR_BAD_PTR;
-    return SubmitPath(attr, path, length, offset, buffer, [=](const std::string& target, Fios::Completion& completion) {
+    return SubmitPath(attr, path, ReadIntent, length, offset, buffer, [=](const std::string& target, Fios::Completion& completion) {
         if (invalid != SCE_FIOS_OK) {
             completion.error = invalid;
             return;
@@ -110,7 +113,7 @@ SceFiosOp StartFileWrite(const SceFiosOpAttr* attr, const char* path, const void
     if (length < 0) invalid = SCE_FIOS_ERROR_BAD_SIZE;
     else if (offset < 0) invalid = SCE_FIOS_ERROR_BAD_OFFSET;
     else if (buffer == nullptr && length != 0) invalid = SCE_FIOS_ERROR_BAD_PTR;
-    return SubmitPath(attr, path, length, offset, const_cast<void*>(buffer), [=](const std::string& target, Fios::Completion& completion) {
+    return SubmitPath(attr, path, WriteIntent, length, offset, const_cast<void*>(buffer), [=](const std::string& target, Fios::Completion& completion) {
         if (invalid != SCE_FIOS_OK) {
             completion.error = invalid;
             return;
@@ -128,7 +131,7 @@ SceFiosOp StartFileWrite(const SceFiosOpAttr* attr, const char* path, const void
 }
 
 SceFiosOp StartFileTruncate(const SceFiosOpAttr* attr, const char* path, SceFiosSize length) {
-    return SubmitPath(attr, path, length, 0, nullptr, [length](const std::string& target, Fios::Completion& completion) {
+    return SubmitPath(attr, path, WriteIntent, length, 0, nullptr, [length](const std::string& target, Fios::Completion& completion) {
         if (length < 0) {
             completion.error = SCE_FIOS_ERROR_BAD_SIZE;
             return;

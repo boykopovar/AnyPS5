@@ -277,10 +277,12 @@ std::array<ShaderRecompiler::ColorExportPacking, 8> ExportPackings(const State& 
 std::uint32_t PackedWriteMask(std::uint8_t componentMapping, std::uint32_t exportedMask);
 std::uint32_t PackedWriteMask(ShaderRecompiler::ColorExportPacking packing, std::uint8_t componentMapping, std::uint32_t exportedMask);
 std::uint32_t PackedBlendControl(std::uint32_t blendControl);
+std::uint32_t PackedBlendControl(ShaderRecompiler::ColorExportPacking packing, std::uint32_t blendControl);
 GuestTextureResource TargetMergeSurface(const ColorTarget& color);
 ColorTarget StagedMergeTarget(const ColorTarget& staged);
 bool DepthStencilWrites(const State& state);
 bool DepthStencilTests(const State& state);
+std::uint32_t LateTestMergeSplitTargets(const Registers& context, const State& state, const ShaderRecompiler::ShaderPixelStageInfo& pixel, std::span<const std::uint32_t> capabilities);
 std::vector<ShaderRecompiler::TargetMerge> ExportTargetMerges(const State& state);
 ShaderRecompiler::RasterPrimitive RasterPrimitiveOf(const State& state);
 bool PartialSampleMask(const State& state);
