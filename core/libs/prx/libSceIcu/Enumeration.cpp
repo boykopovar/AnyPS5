@@ -5,6 +5,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 
 namespace {
 
@@ -49,7 +50,7 @@ bool CopyEnumIn(const UEnumeration* enumeration, UEnumeration& local) {
 }
 
 void* GetEnumBuffer(UEnumeration* enumeration, std::int32_t capacity) {
-    if (capacity < 0) return nullptr;
+    if (capacity < 0 || capacity > std::numeric_limits<std::int32_t>::max() - BufferPad) return nullptr;
     if (enumeration->baseContext != nullptr) {
         auto* existing = static_cast<EnumBuffer*>(enumeration->baseContext);
         if (existing->len >= capacity) {
@@ -71,6 +72,32 @@ void* GetEnumBuffer(UEnumeration* enumeration, std::int32_t capacity) {
     return created->data;
 }
 
+std::int32_t CheckedStrLen(const char* value) {
+    if (!value) return 0;
+    const RestoreErrno restore;
+    std::int32_t len = 0;
+    while (len < std::numeric_limits<std::int32_t>::max()) {
+        char ch = 0;
+        if (!GuestCopyIn_nid_no_patch(&ch, value + len, sizeof(ch))) APS5_INVALID_ARG_EX;
+        if (ch == '\0') return len;
+        ++len;
+    }
+    APS5_INVALID_ARG_EX;
+}
+
+std::int32_t CheckedU16StrLen(const char16_t* value) {
+    if (!value) return 0;
+    const RestoreErrno restore;
+    std::int32_t len = 0;
+    while (len < std::numeric_limits<std::int32_t>::max()) {
+        char16_t ch = 0;
+        if (!GuestCopyIn_nid_no_patch(&ch, value + len, sizeof(ch))) APS5_INVALID_ARG_EX;
+        if (ch == 0) return len;
+        ++len;
+    }
+    APS5_INVALID_ARG_EX;
+}
+
 void APS5_VABI CharStringsClose(UEnumeration* enumeration) {
     free_nid_postfix(enumeration);
 }
@@ -85,10 +112,17 @@ const char* APS5_VABI CharStringsNext(UEnumeration* enumeration, std::int32_t* r
     auto* state = reinterpret_cast<CharStringsEnumeration*>(enumeration);
     if (state->index >= state->count) return nullptr;
     const auto* const* strings = static_cast<const char* const*>(enumeration->context);
-    const char* value = strings[state->index++];
-    if (resultLength) {
-        *resultLength = value ? static_cast<std::int32_t>(std::strlen(value)) : 0;
+    const char* value = nullptr;
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(&value, strings + state->index, sizeof(value))) APS5_INVALID_ARG_EX;
     }
+    if (resultLength) {
+        const std::int32_t len = CheckedStrLen(value);
+        const RestoreErrno restore;
+        if (!GuestCopyOut_nid_no_patch(resultLength, &len, sizeof(len))) APS5_INVALID_ARG_EX;
+    }
+    ++state->index;
     return value;
 }
 
@@ -97,14 +131,17 @@ const char16_t* APS5_VABI UCharStringsUNext(UEnumeration* enumeration, std::int3
     auto* state = reinterpret_cast<CharStringsEnumeration*>(enumeration);
     if (state->index >= state->count) return nullptr;
     const auto* const* strings = static_cast<const char16_t* const*>(enumeration->context);
-    const char16_t* value = strings[state->index++];
-    if (resultLength) {
-        std::int32_t len = 0;
-        if (value) {
-            while (value[len] != 0) ++len;
-        }
-        *resultLength = len;
+    const char16_t* value = nullptr;
+    {
+        const RestoreErrno restore;
+        if (!GuestCopyIn_nid_no_patch(&value, strings + state->index, sizeof(value))) APS5_INVALID_ARG_EX;
     }
+    if (resultLength) {
+        const std::int32_t len = CheckedU16StrLen(value);
+        const RestoreErrno restore;
+        if (!GuestCopyOut_nid_no_patch(resultLength, &len, sizeof(len))) APS5_INVALID_ARG_EX;
+    }
+    ++state->index;
     return value;
 }
 
@@ -200,14 +237,18 @@ const char16_t* APS5_VABI uenum_unextDefault_nid_postfix(UEnumeration* enumerati
     if (local.next) {
         const char* cstr = local.next(enumeration, &len, &localStatus);
         if (cstr != nullptr) {
-            ustr = static_cast<char16_t*>(GetEnumBuffer(enumeration, (len + 1) * static_cast<std::int32_t>(sizeof(char16_t))));
-            if (!ustr) {
+            constexpr std::int32_t maxUCharLen =
+                (std::numeric_limits<std::int32_t>::max() - BufferPad) / static_cast<std::int32_t>(sizeof(char16_t)) - 1;
+            if (len < 0 || len > maxUCharLen) {
                 localStatus = MemoryAllocationError;
             } else {
-                for (std::int32_t i = 0; i < len; ++i) {
-                    ustr[i] = static_cast<char16_t>(static_cast<unsigned char>(cstr[i]));
+                ustr = static_cast<char16_t*>(GetEnumBuffer(enumeration, (len + 1) * static_cast<std::int32_t>(sizeof(char16_t))));
+                if (!ustr) {
+                    localStatus = MemoryAllocationError;
+                } else {
+                    u_charsToUChars_nid_postfix(cstr, ustr, len);
+                    ustr[len] = 0;
                 }
-                ustr[len] = 0;
             }
         }
     } else {
@@ -241,14 +282,17 @@ const char* APS5_VABI uenum_nextDefault_nid_postfix(UEnumeration* enumeration, s
         WriteStatusOut(status, localStatus);
         return nullptr;
     }
+    constexpr std::int32_t maxCharLen = std::numeric_limits<std::int32_t>::max() - BufferPad - 1;
+    if (len < 0 || len > maxCharLen) {
+        WriteStatusOut(status, MemoryAllocationError);
+        return nullptr;
+    }
     char* cstr = static_cast<char*>(GetEnumBuffer(enumeration, len + 1));
     if (!cstr) {
         WriteStatusOut(status, MemoryAllocationError);
         return nullptr;
     }
-    for (std::int32_t i = 0; i < len; ++i) {
-        cstr[i] = static_cast<char>(ustr[i] & 0xffu);
-    }
+    u_UCharsToChars_nid_postfix(ustr, cstr, len);
     cstr[len] = '\0';
     WriteStatusOut(status, localStatus);
     return cstr;
