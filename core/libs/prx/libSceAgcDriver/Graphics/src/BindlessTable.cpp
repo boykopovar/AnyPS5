@@ -116,7 +116,7 @@ void BindlessTable::Publish(Recorder& recorder) {
     std::lock_guard lock(mutex);
     heap.Collect(recorder.CompletedThrough());
     if (recorder.HasQueuedKeyStores()) recorder.FlushKeyStores();
-    VkCommandBuffer commands = recorder.Commands();
+    VkCommandBuffer commands = recorder.Commands(PassBreak::Upload);
     const auto batch = recorder.OpenSerial();
     const bool discarded = std::exchange(republish, false);
     const bool assign = discarded || ring == nullptr || ringBatch != batch;
