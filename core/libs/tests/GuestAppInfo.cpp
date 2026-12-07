@@ -1,7 +1,10 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include "prx/libc/include/General.hpp"
 #include "SceTypes.hpp"
 #include <cerrno>
+#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -122,11 +125,31 @@ int main(int argc, char** argv) {
 
     Require(sceKernelUuidCreate(nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelUuidCreate(reinterpret_cast<std::uint32_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    const auto hostTime = [] {
+        return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch()).count() / 100) + 12219292800ull * 10000000ull;
+    };
     std::uint32_t first[4]{};
     std::uint32_t second[4]{};
+    const std::uint64_t timeBefore = hostTime();
     Require(sceKernelUuidCreate(first) == 0 && sceKernelUuidCreate(second) == 0);
-    for (const std::uint32_t* uuid : {first, second}) Require((uuid[1] >> 28) == 4u && (uuid[2] & 0xc0u) == 0x80u);
+    const std::uint64_t timeAfter = hostTime();
+    for (const std::uint32_t* uuid : {first, second}) Require((uuid[1] >> 28) == 1u && (uuid[2] & 0xc0u) == 0x80u);
     Require(std::memcmp(first, second, sizeof(first)) != 0);
+    const auto uuidTime = [](const std::uint32_t* uuid) {
+        return (static_cast<std::uint64_t>((uuid[1] >> 16) & 0x0fffu) << 48) | (static_cast<std::uint64_t>(uuid[1] & 0xffffu) << 32) | uuid[0];
+    };
+    Require(uuidTime(first) + 10000000ull >= timeBefore && uuidTime(first) <= timeAfter + 10000000ull);
+    std::uint32_t lastUuid[4]{};
+    Require(sceKernelUuidCreate(lastUuid) == 0);
+    for (int i = 0; i < 1000; ++i) {
+        std::uint32_t nextUuid[4]{};
+        Require(sceKernelUuidCreate(nextUuid) == 0);
+        Require(uuidTime(nextUuid) > uuidTime(lastUuid));
+        Require((nextUuid[1] >> 28) == 1u && (nextUuid[2] & 0xc0u) == 0x80u);
+        Require(((nextUuid[2] >> 16) & 1u) == 1u);
+        Require((nextUuid[2] & 0xffffff3fu) == (lastUuid[2] & 0xffffff3fu) && nextUuid[3] == lastUuid[3]);
+        std::memcpy(lastUuid, nextUuid, sizeof(lastUuid));
+    }
 
     Require(sceKernelCreateUuidV4(nullptr) == SCE_KERNEL_ERROR_EINVAL);
     Require(sceKernelCreateUuidV4(reinterpret_cast<std::uint8_t*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
@@ -135,4 +158,20 @@ int main(int argc, char** argv) {
     Require(sceKernelCreateUuidV4(third) == 0 && sceKernelCreateUuidV4(fourth) == 0);
     for (const std::uint8_t* uuid : {third, fourth}) Require((uuid[6] >> 4) == 4u && (uuid[8] & 0xc0u) == 0x80u);
     Require(std::memcmp(third, fourth, sizeof(third)) != 0);
+
+    int jitFd = -1;
+    Require(sceKernelJitCreateSharedMemory("", 16384, 0x7, &jitFd) == 0);
+    Require(jitFd >= 0);
+    Require(IsJitSharedMemory(jitFd));
+    DuplicateJitSharedMemory(jitFd, jitFd);
+    Require(IsJitSharedMemory(jitFd));
+    void* mapped = nullptr;
+    Require(sceKernelJitMapSharedMemory(jitFd, 0x3, &mapped) == 0);
+    Require(mapped != nullptr);
+    sceKernelMunmap(reinterpret_cast<std::uint64_t>(mapped), 16384);
+    Require(dup2_nid_postfix(jitFd, jitFd) == jitFd);
+    Require(IsJitSharedMemory(jitFd));
+    DuplicateJitSharedMemory(-1, jitFd);
+    Require(!IsJitSharedMemory(jitFd));
+    Require(close_nid_postfix(jitFd) == 0);
 }
