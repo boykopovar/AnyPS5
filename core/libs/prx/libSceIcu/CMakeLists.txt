@@ -62,6 +62,7 @@ target_sources(libSceIcu PRIVATE Availability.cpp StringHash.cpp InvariantChars.
 target_sources(libSceIcu PRIVATE CollatorAvailability.cpp)
 target_sources(libSceIcu PRIVATE UnicodeStringHash.cpp)
 target_sources(libSceIcu PRIVATE DataSwap.cpp)
+target_sources(libSceIcu PRIVATE ResourceTracer.cpp UprvFree.cpp)
 target_sources(libSceIcu PRIVATE Locale.cpp LocaleMap.cpp DefaultLocale.cpp)
 target_sources(libSceIcu PRIVATE LocaleDisplay.cpp)
 target_sources(libSceIcu PRIVATE UtcTime.cpp)
@@ -111,7 +112,7 @@ if(BUILD_TESTING)
     endforeach()
 endif()
 target_sources(libSceIcu PRIVATE TerminateBuffer.cpp)
-target_sources(libSceIcu PRIVATE CodePointTrie.cpp)
+target_sources(libSceIcu PRIVATE CodePointTrie.cpp UTrie2.cpp)
 target_sources(libSceIcu PRIVATE LanguageTag.cpp)
 target_sources(libSceIcu PRIVATE Script.cpp ScriptCode.cpp SupplementalRegion.cpp)
 
@@ -623,6 +624,19 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_icu_utrie2_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/UTrie2.cpp)
+    target_include_directories(guest_icu_utrie2_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_utrie2_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_utrie2_tests)
+    add_test(NAME guest_icu_utrie2 COMMAND guest_icu_utrie2_tests)
+    set_tests_properties(guest_icu_utrie2 PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_utrie2 PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_icu_null_locale_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/NullLocale.cpp)
     target_include_directories(guest_icu_null_locale_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_icu_null_locale_tests PRIVATE libSceIcu libc)
@@ -895,6 +909,7 @@ set(ICU_RECOVERED_SOURCES
     NumberFormatter.cpp
     NumberingSystem.cpp
     PluralRules.cpp
+    PluralRulesBackend.cpp
     RelativeDateTimeFormatter.cpp
     ResourceBundle.cpp
     ResourceUtf8.cpp
@@ -1120,6 +1135,18 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_icu_resource_tracer_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/ResourceTracer.cpp)
+    target_include_directories(guest_icu_resource_tracer_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_resource_tracer_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_resource_tracer_tests)
+    add_test(NAME guest_icu_resource_tracer COMMAND guest_icu_resource_tracer_tests)
+    if(WIN32)
+        set_tests_properties(guest_icu_resource_tracer PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
     add_test_executable(guest_icu_data_swap_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/DataSwap.cpp)
     target_include_directories(guest_icu_data_swap_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_compile_definitions(guest_icu_data_swap_tests PRIVATE ANYPS5_ICU_SOURCE_DIR="${ICU_SOURCE_DIR}"
@@ -1259,6 +1286,19 @@ if(BUILD_TESTING)
     set_tests_properties(guest_icu_normalizer_combine PROPERTIES TIMEOUT 30)
     if(WIN32)
         set_tests_properties(guest_icu_normalizer_combine PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
+    endif()
+endif()
+
+if(BUILD_TESTING)
+    add_test_executable(guest_icu_dynamic_loading_tests ${CMAKE_CURRENT_SOURCE_DIR}/tests/DynamicLoading.cpp)
+    target_include_directories(guest_icu_dynamic_loading_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_icu_dynamic_loading_tests PRIVATE libSceIcu libc)
+    configure_windows_unwind(guest_icu_dynamic_loading_tests)
+    add_test(NAME guest_icu_dynamic_loading COMMAND guest_icu_dynamic_loading_tests)
+    set_tests_properties(guest_icu_dynamic_loading PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(guest_icu_dynamic_loading PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceIcu>")
     endif()
 endif()
