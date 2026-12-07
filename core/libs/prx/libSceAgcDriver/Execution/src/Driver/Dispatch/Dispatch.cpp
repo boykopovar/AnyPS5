@@ -777,7 +777,8 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
             timing.Mark("capture_resources");
             compiledResult = MaterializeInBackground(invocation, capture, request.context.memory, address);
             if (compiledResult->windowSelects && !localDevice->ComputePipelineReady(*compiledResult)) {
-                if (localDevice->CanPersistPipelineJournal()) {
+                const auto stagedLimit = MaxComputeSpirvWords();
+                if (localDevice->CanPersistPipelineJournal() && (stagedLimit == 0 || compiledResult->spirv.size() <= stagedLimit)) {
                     Graphics::RecordComputePipelineInput(invocation.Request(), request.context.memory, *compiledResult, capture.get());
                 }
                 stagedPlain = StartStagedBuild(localDevice, compiledResult, address);
