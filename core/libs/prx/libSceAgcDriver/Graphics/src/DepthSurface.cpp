@@ -2201,21 +2201,31 @@ public:
         const bool changed = GuestMemory::Watched(resource.baseAddress, bytes) ?
             stencilGeneration != 0u && GuestMemory::WrittenSince(resource.baseAddress, bytes, stencilGeneration) :
             stencilBaseline.size() == bytes && !GuestMemory::EqualsCommittedUnsynced(resource.baseAddress, stencilBaseline);
+        const auto previousGeneration = stencilGeneration;
         stencilGeneration = generation;
         if (!changed || (pendingClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0) return;
-        TakeStencilBaseline();
-        StorageTexture::NoteRefreshWork();
-        stencilStale = false;
-        {
-            struct Syncing {
-                bool& flag;
-                ~Syncing() { flag = false; }
-            } guard{syncing};
-            syncing = true;
-            if (stencilMirror.storage == nullptr) stencilMirror.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
-            else static_cast<void>(stencilMirror.storage->Refresh());
+        auto previousBaseline = std::move(stencilBaseline);
+        const bool previousStale = stencilStale;
+        try {
+            TakeStencilBaseline();
+            StorageTexture::NoteRefreshWork();
+            stencilStale = false;
+            {
+                struct Syncing {
+                    bool& flag;
+                    ~Syncing() { flag = false; }
+                } guard{syncing};
+                syncing = true;
+                if (stencilMirror.storage == nullptr) stencilMirror.storage = StorageTexture::Create(context, *context.detiler, resource, 0);
+                else static_cast<void>(stencilMirror.storage->Refresh());
+            }
+            copyPlane(stencilMirror, stencilMirror.storage, true, false, true);
+        } catch (...) {
+            stencilBaseline = std::move(previousBaseline);
+            stencilGeneration = previousGeneration;
+            stencilStale = previousStale;
+            throw;
         }
-        copyPlane(stencilMirror, stencilMirror.storage, true, false, true);
         written = ++depthWrites;
     }
 
