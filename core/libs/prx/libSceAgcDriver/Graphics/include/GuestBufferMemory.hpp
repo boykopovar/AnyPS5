@@ -371,7 +371,7 @@ HeapMirrorHold HeapMirrorsWithin(std::uint64_t begin, std::uint64_t end);
 void ClearSnapshotCopies(VkDevice device);
 std::vector<std::uint64_t> AddressTableKey(std::span<const std::pair<std::uint64_t, std::uint64_t>> writes, std::span<const ShaderRecompiler::BdaAbi::Range> own);
 void ClearImageMirrors(VkDevice device);
-void ClearHostImports(VkDevice device);
+void ClearHostImports(VkDevice device, bool retiringDevice = false);
 
 struct RetainedAddressSpace {
     std::shared_ptr<const void> space;

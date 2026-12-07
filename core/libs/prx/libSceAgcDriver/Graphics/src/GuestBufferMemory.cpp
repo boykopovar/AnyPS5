@@ -5000,11 +5000,15 @@ void ClearImageMirrors(VkDevice device) {
     }
 }
 
-void ClearHostImports(VkDevice device) {
+void ClearHostImports(VkDevice device, bool retiringDevice) {
     clearCarriedShadows(device);
     clearPassShadows(device);
     auto& state = Imports();
     std::lock_guard lock(state.mutex);
+    if (retiringDevice && state.watchDevice == device) {
+        state.watchDevice = VK_NULL_HANDLE;
+        state.sparseDmaBufImportsCoherent = false;
+    }
     state.parked.erase(device);
     state.importedAtMap.clear();
 #ifdef _WIN32

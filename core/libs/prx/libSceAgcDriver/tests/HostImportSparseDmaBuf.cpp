@@ -90,6 +90,8 @@ struct MockDevice {
     std::uint64_t nextAddress = 0x500000000ull;
     VkDeviceSize sparseAlignment = Alignment;
     bool coherent = true;
+    bool sparseCoherent = true;
+    unsigned sparseFills = 0;
     bool failProbe = false;
     bool failSparseWait = false;
     unsigned idleWaits = 0;
@@ -121,8 +123,11 @@ VKAPI_ATTR VkResult VKAPI_CALL mockQueueSubmit(VkQueue, std::uint32_t count, con
     for (std::uint32_t i = 0; i < count; ++i) {
         for (std::uint32_t c = 0; c < infos[i].commandBufferCount; ++c) {
             const auto fill = mock.fills.find(infos[i].pCommandBuffers[c]);
-            if (fill == mock.fills.end() || !mock.coherent) continue;
+            if (fill == mock.fills.end()) continue;
             const auto& value = fill->second;
+            const bool sparse = mock.sparse.contains(value.buffer);
+            if (sparse) ++mock.sparseFills;
+            if (!mock.coherent || (sparse && !mock.sparseCoherent)) continue;
             const auto memory = mock.bufferMemory.find(value.buffer);
             if (memory == mock.bufferMemory.end() || !mock.mappings.contains(memory->second)) continue;
             auto* target = reinterpret_cast<std::uint32_t*>(static_cast<std::byte*>(mock.mappings.at(memory->second)) + value.offset);
@@ -379,24 +384,35 @@ std::uint64_t RangeBytes() {
 void SparseImportsRequireMeasuredCoherence() {
     SharedRange range(RangeBytes(), 0, true);
     std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-    for (int failure = 0; failure < 4; ++failure) {
+    for (int failure = 0; failure < 5; ++failure) {
         auto context = mockContext();
         context.device = reinterpret_cast<VkDevice>(mock.next++);
         mock.coherent = failure != 1;
+        mock.sparseCoherent = failure != 4;
+        const auto sparseFills = mock.sparseFills;
         mock.failProbe = failure == 2;
         mock.failSparseWait = failure == 3;
         const auto idleWaits = mock.idleWaits;
         PrepareImportWatch(context);
+        if (failure == 4) Expect(mock.sparseFills > sparseFills, "stale sparse imports were refused without measuring sparse GPU writes");
         mock.failProbe = false;
         mock.failSparseWait = false;
         const auto* imported = HostImportFor(context, range.Address(), RangeBytes());
         Expect((imported != nullptr) == (failure == 0), "sparse import was not gated by a successful coherent probe");
         if (failure == 3) Expect(mock.idleWaits > idleWaits, "timed-out probe freed a pending sparse bind without waiting for its queue");
-        ClearHostImports(context.device);
+        ClearHostImports(context.device, true);
+        if (failure == 0) {
+            mock.sparseCoherent = false;
+            const auto beforeReuse = mock.sparseFills;
+            PrepareImportWatch(context);
+            Expect(mock.sparseFills > beforeReuse, "a reused device handle skipped its sparse coherence probe");
+            Expect(!SparseDmaBufImportSelected(context) && HostImportFor(context, range.Address(), RangeBytes()) == nullptr, "a reused device handle inherited the previous device's sparse approval");
+            ClearHostImports(context.device, true);
+        }
         context.device = reinterpret_cast<VkDevice>(mock.next++);
         SetImportWatch(context, ImportWatch::Unwatch);
         Expect(HostImportFor(context, range.Address(), RangeBytes()) == nullptr, "an unmeasured replacement device inherited sparse coherence");
-        ClearHostImports(context.device);
+        ClearHostImports(context.device, true);
         Expect(mock.buffers.empty() && mock.memories.empty() && mock.fences.empty() && mock.mappings.empty(), "sparse coherence decision leaked probe resources");
     }
 }
