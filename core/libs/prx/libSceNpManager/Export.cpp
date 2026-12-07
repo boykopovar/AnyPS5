@@ -112,14 +112,15 @@ std::mutex reachabilityMutex;
 NpReachabilityStateCallback reachabilityCallback = nullptr;
 void* reachabilityUserdata = nullptr;
 bool reachabilityPending = false;
+enum class RequestKind { Sync, Async };
 std::mutex requestMutex;
-std::unordered_set<int> liveRequests;
+std::map<int, RequestKind> liveRequests;
 
-int AddRequest() {
+int AddRequest(RequestKind kind) {
     std::lock_guard lock(requestMutex);
     if (liveRequests.size() >= NP_MAX_LIVE_REQUESTS) return SCE_NP_ERROR_REQUEST_MAX;
     for (int reqId = NP_FIRST_REQUEST_ID; reqId <= NP_LAST_REQUEST_ID; ++reqId) {
-        if (liveRequests.insert(reqId).second) return reqId;
+        if (liveRequests.emplace(reqId, kind).second) return reqId;
     }
     return SCE_NP_ERROR_REQUEST_MAX;
 }
@@ -999,11 +1000,11 @@ int APS5_VABI sceNpCreateAsyncRequest(const NpCreateAsyncRequestParameter* param
     errno = savedErrno;
     if (!copied) return SCE_NP_ERROR_INVALID_ARGUMENT;
     if (size != NP_ASYNC_REQUEST_PARAMETER_SIZE) return SCE_NP_ERROR_INVALID_SIZE;
-    return AddRequest();
+    return AddRequest(RequestKind::Async);
 }
 
 int APS5_VABI sceNpCreateRequest(void) {
-    return AddRequest();
+    return AddRequest(RequestKind::Sync);
 }
 
 int APS5_VABI sceNpDeleteRequest(int req_id) {
@@ -1136,7 +1137,9 @@ int APS5_VABI sceNpHasSignedUp(int user_id, bool* has_signed_up) {
 int APS5_VABI sceNpPollAsync(int req_id, int* result) {
     if (!result || req_id <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
     std::lock_guard lock(requestMutex);
-    if (!liveRequests.count(req_id)) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    const auto it = liveRequests.find(req_id);
+    if (it == liveRequests.end()) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    if (it->second != RequestKind::Async) return SCE_NP_ERROR_INVALID_ID;
     constexpr int val = SCE_NP_ERROR_SIGNED_OUT;
     if (!CopyGuestOut(result, &val, sizeof(val))) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return NP_POLL_ASYNC_FINISHED;
@@ -1145,7 +1148,9 @@ int APS5_VABI sceNpPollAsync(int req_id, int* result) {
 int APS5_VABI sceNpWaitAsync(int req_id, int* result) {
     if (!result || req_id <= 0) return SCE_NP_ERROR_INVALID_ARGUMENT;
     std::lock_guard lock(requestMutex);
-    if (!liveRequests.count(req_id)) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    const auto it = liveRequests.find(req_id);
+    if (it == liveRequests.end()) return SCE_NP_ERROR_REQUEST_NOT_FOUND;
+    if (it->second != RequestKind::Async) return SCE_NP_ERROR_INVALID_ID;
     constexpr int val = SCE_NP_ERROR_SIGNED_OUT;
     if (!CopyGuestOut(result, &val, sizeof(val))) return SCE_NP_ERROR_INVALID_ARGUMENT;
     return 0;
@@ -1428,6 +1433,31 @@ int APS5_VABI sceNpSnsFacebookGetAccessToken() {
     return 0;
 }
 
+int APS5_VABI sceNpTpipAbortRequest() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceNpTpipCheckPlus() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceNpTpipCheckPremium() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceNpTpipCreateRequest() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
+int APS5_VABI sceNpTpipDeleteRequest() {
+    NotImplemented_nid_no_patch(__func__);
+    return 0;
+}
+
 }
 
 extern "C" {
@@ -1436,31 +1466,6 @@ int APS5_VABI npManagerLegacyUnknown_70N4VzVCpQg_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 APS5_EXPORT("70N4VzVCpQg", npManagerLegacyUnknown_70N4VzVCpQg_nid_no_patch);
-
-int APS5_VABI npManagerLegacyUnknown_SSuF3qPYjgA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("SSuF3qPYjgA", npManagerLegacyUnknown_SSuF3qPYjgA_nid_no_patch);
-
-int APS5_VABI npManagerLegacyUnknown_ZKqJVpTOtW0_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("ZKqJVpTOtW0", npManagerLegacyUnknown_ZKqJVpTOtW0_nid_no_patch);
-
-int APS5_VABI npManagerLegacyUnknown_jBLJpaqaV1A_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("jBLJpaqaV1A", npManagerLegacyUnknown_jBLJpaqaV1A_nid_no_patch);
-
-int APS5_VABI npManagerLegacyUnknown_mtowPSR0JN8_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("mtowPSR0JN8", npManagerLegacyUnknown_mtowPSR0JN8_nid_no_patch);
-
-int APS5_VABI npManagerLegacyUnknown_qp_minus_DvqvPOYM_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-APS5_EXPORT("qp-DvqvPOYM", npManagerLegacyUnknown_qp_minus_DvqvPOYM_nid_no_patch);
 
 int APS5_VABI npManagerLegacyUnknown_tmnDjDmI3AI_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);

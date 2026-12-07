@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/DeferredLabels.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/PerformanceTrace.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
 #include "prx/libSceAgcDriver/Eq/include/Event.hpp"
@@ -102,6 +103,11 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 wroteOnGpu = true;
             } else if (reason == 1 || reason == 7) {
                 wroteOnGpu = true;
+                if (reason == 7) {
+                    deliverGuestEopInterrupt(submission.queue, *interrupt);
+                    interruptDeferred = true;
+                    localDevice->ReapAfterEarlyLabel(submission.queue);
+                }
             }
         }
     }
@@ -142,6 +148,9 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                 }
                 if (wroteOnGpu) noteLabelStore(label->address, bytes, stamp, submission.queue);
                 Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
+                if (reason == 7) {
+                    localDevice->ReapAfterEarlyLabel(submission.queue);
+                }
                 countLabelOutcome(reason);
                 ++immediateLabels;
             }
@@ -199,6 +208,9 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
                     drained = false;
                 }
                 Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
+                if (reason == 7) {
+                    localDevice->ReapAfterEarlyLabel(submission.queue);
+                }
             }
         }
         if (drained && opcode == 0x50) {
@@ -493,6 +505,9 @@ void Driver::commitStore(std::uint32_t queue, std::uint64_t address, std::span<c
         else ++storesOnCpu;
     }
     Graphics::Recorder::CloseLabelGroup(GuestMemory::TrackerGeneration());
+    if (reason == 7) {
+        localDevice->ReapAfterEarlyLabel(queue);
+    }
 }
 
 bool Driver::labelPacketQueues(std::span<const std::uint32_t> packet, std::uint32_t opcode) {
@@ -582,16 +597,23 @@ void Driver::commitLabel(std::uint32_t queue, std::uint64_t address, std::span<c
         }
         if (!deferred) deliverGuestEopInterrupt(queue, context);
     }
+    if (reason == 7) {
+        localDevice->ReapAfterEarlyLabel(queue);
+    }
     submitDueAfterCommit(localDevice.get());
 }
 
 void Driver::submitDueAfterCommit(VulkanDevice* localDevice) {
-    if (localDevice == nullptr) return;
+    if (localDevice == nullptr) {
+        return;
+    }
     const auto pending = Graphics::Recorder::PendingLabelSince();
     const auto age = pending.has_value() ? std::chrono::steady_clock::now() - *pending : std::chrono::steady_clock::duration::zero();
     const bool due = pending.has_value() && age >= labelFlushDeadline() && (age >= labelFlushBusyDeadline() || !localDevice->SubmittedWorkRunning());
     const bool capped = batchCap() != 0 && Graphics::Recorder::RecordedWorkSinceSubmit() >= batchCap();
-    if (due || capped) localDevice->SubmitRecorded(true);
+    if (!due && !capped) return;
+    const PerformanceTrace::SubmitCauseScope cause(due ? SubmitCause::LabelDeadline : SubmitCause::BatchCap);
+    localDevice->SubmitRecorded(true);
 }
 
 }
