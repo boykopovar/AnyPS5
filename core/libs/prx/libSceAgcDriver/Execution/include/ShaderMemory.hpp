@@ -180,6 +180,7 @@ private:
     PendingWriteQuery pendingSpan = nullptr;
     bool queuedWritesRecorded = false;
     bool spanQuery = false;
+    const bool traceTableRepeats;
     std::size_t descriptorSpanBytes = 0;
     std::uint64_t rawInvalidations = 0;
     std::uint32_t forceSync = 0;

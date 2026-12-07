@@ -4,6 +4,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,7 @@
 #include <filesystem>
 #include <fstream>
 #include <random>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -150,6 +152,15 @@ int main() {
     Require(FT_Open_Face_nid_postfix(&library, &memory, 1, &face) == FT_Open_Face(native, &nativeMemory, 1, &expected));
     Require(face == nullptr && expected == nullptr);
     Require(FT_Open_Face_nid_postfix(&library, nullptr, 0, &face) == FT_Open_Face(native, nullptr, 0, &expected));
+    face = nullptr;
+    errno = 71;
+    bool faulted = false;
+    try {
+        FT_Open_Face_nid_postfix(&library, reinterpret_cast<const GuestOpenArgs*>(std::uintptr_t{0x10}), 0, &face);
+    } catch (const std::runtime_error& error) {
+        faulted = std::string(error.what()).starts_with("FT_Open_Face called with an input the console module faults on");
+    }
+    Require(faulted && errno == 71 && face == nullptr);
     Require(FT_Open_Face_nid_postfix(nullptr, &memory, 0, &face) == FT_Open_Face(nullptr, &nativeMemory, 0, &expected));
     const FT_Long maskedIndex = static_cast<FT_Long>(0x80000000ll);
     GuestFaceRec* masked = nullptr;
