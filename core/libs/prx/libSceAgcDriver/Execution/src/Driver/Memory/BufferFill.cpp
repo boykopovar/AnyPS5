@@ -409,7 +409,12 @@ void Driver::storeBufferFill(std::uint32_t queueId, std::uint64_t base, std::siz
         if (Graphics::StorageTexture::FlushPending(base, bytes, nullptr, "buffer fill", Graphics::PublishScope::PartialUnits)) ++flushed;
     }
     phase(FillFlush);
-    const bool stored = cleared || absorbed || localDevice->FillBuffer(base, bytes, pattern);
+    bool stored = cleared || absorbed;
+    if (!stored) {
+        stored = localDevice->FillBuffer(base, bytes, pattern);
+    } else if (cleared && coverage.layer == Graphics::StorageTexture::WholeImage && coverage.image->Descriptor().dccAddress == 0 && localDevice->FillBuffer(base, bytes, pattern)) {
+        coverage.image->NoteWholeFillInGuest();
+    }
     phase(FillDevice);
     if (stored && !cleared && !absorbed) {
         if (const auto filled = KeysFillMemo(pattern, uniformKeysFill, memoryValueFill)) Graphics::NoteKeysFillOnGpu(base, bytes, *filled);
