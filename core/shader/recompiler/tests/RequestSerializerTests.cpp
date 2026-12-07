@@ -201,17 +201,18 @@ void VerifyTessellationInstancePatches() {
 }
 
 std::vector<std::uint8_t> Version65Bytes(std::vector<std::uint8_t> bytes) {
-    Require(bytes.size() > 28u && bytes[4] == 66u);
+    Require(bytes.size() > 28u && bytes[4] == 67u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
     const auto end = bytes.end() - static_cast<std::ptrdiff_t>(barycentrics);
-    bytes.erase(end - 11, end);
+    const auto mesh = replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() ? 8 : 0;
+    bytes.erase(end - 11 - mesh, end);
     bytes[4] = 65u;
     return bytes;
 }
 
 std::vector<std::uint8_t> Version64Bytes(std::vector<std::uint8_t> bytes) {
-    if (bytes.size() > 4u && bytes[4] == 66u) bytes = Version65Bytes(std::move(bytes));
+    if (bytes.size() > 4u && bytes[4] == 67u) bytes = Version65Bytes(std::move(bytes));
     Require(bytes.size() > 17u && bytes[4] == 65u);
     const auto replay = ShaderRecompiler::RequestSerializer{}.Deserialize(EncodeBase64(bytes));
     const std::size_t barycentrics = replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics ? 1u : 0u;
@@ -233,6 +234,46 @@ std::vector<std::uint8_t> Version63Bytes(std::vector<std::uint8_t> bytes) {
     bytes.erase(at, at + 8);
     bytes[4] = 63u;
     return bytes;
+}
+
+void VerifyMeshReuseLimits() {
+    const ShaderRecompiler::RequestSerializer serializer;
+    ShaderRecompiler::RecompileRequest request{};
+    request.graphics.emplace();
+    ShaderRecompiler::MeshConfiguration mesh{};
+    mesh.inputPrimitive = 4u;
+    mesh.primitivesPerGroup = 4u;
+    mesh.verticesPerGroup = 12u;
+    mesh.reuseVertexLimit = 14u;
+    mesh.reusePrimitiveLimit = 13u;
+    request.graphics->mesh = mesh;
+    const std::array splitState{7u};
+    request.context.splitState = splitState;
+    request.target.meshInlineFunctions = true;
+    const auto encoded = serializer.Serialize(request);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value());
+    Require(replay.request.graphics->mesh->reuseVertexLimit == 14u && replay.request.graphics->mesh->reusePrimitiveLimit == 13u);
+    Require(serializer.Serialize(replay.request) == encoded);
+    Require(std::ranges::equal(replay.request.context.splitState, splitState));
+    Require(replay.request.target.meshInlineFunctions);
+    const auto bytes = DecodeBase64(encoded);
+    Require(bytes[4] == 67u);
+    auto previousReplay = bytes;
+    previousReplay.resize(previousReplay.size() - 8u);
+    previousReplay[4] = 66u;
+    const auto version66 = serializer.Deserialize(EncodeBase64(previousReplay));
+    Require(version66.request.graphics->mesh->reuseVertexLimit == 0u && version66.request.graphics->mesh->reusePrimitiveLimit == 0u);
+    Require(version66.request.graphics->mesh->verticesPerGroup == 12u && version66.request.target.meshInlineFunctions);
+    Require(std::ranges::equal(version66.request.context.splitState, splitState));
+
+    const auto version64 = serializer.Deserialize(EncodeBase64(Version64Bytes(bytes)));
+    Require(std::ranges::equal(version64.request.context.splitState, splitState));
+    Require(version64.request.graphics->mesh->reuseVertexLimit == 0u && !version64.request.target.meshInlineFunctions);
+    request.context.splitState = {};
+    const auto version63 = serializer.Deserialize(EncodeBase64(Version63Bytes(DecodeBase64(serializer.Serialize(request)))));
+    Require(version63.request.graphics->mesh->reuseVertexLimit == 0u && version63.request.graphics->mesh->reusePrimitiveLimit == 0u);
+    Require(version63.request.graphics->mesh->verticesPerGroup == 12u && !version63.request.target.meshInlineFunctions);
 }
 
 void VerifySampleContexts() {
@@ -257,7 +298,7 @@ void VerifySampleContexts() {
             Require(!legacy.request.context.convertedSamples && !legacy.request.context.layerRowSamples);
             if (graphics != 0u) Require(legacy.request.graphics->emulateBarycentrics == (graphics == 2u));
             const auto bytes = DecodeBase64(encoded);
-            Require(bytes[4] == 66u);
+            Require(bytes[4] == 67u);
             const auto tail = graphics == 2u ? 1u : 0u;
             auto trailing = bytes;
             trailing.push_back(0u);
@@ -894,7 +935,7 @@ int VerifyVersion56Compatibility() {
         version40[4] = 40u;
         const auto replay40 = serializer.Deserialize(EncodeBase64(version40));
         Require(!replay40.request.target.float32DenormPreserve && replay40.request.target.float32FlushToZero == !preserve);
-        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 67u}) {
+        for (const std::uint8_t unwritten : {58u, 59u, 60u, 61u, 68u}) {
             auto future = bytes;
             future[4] = unwritten;
             bool futureRejected = false;
@@ -1358,7 +1399,7 @@ void VerifySingleSampleVersion63() {
             Require(replay.request.target.maxImageArrayLayers == (version >= 57u ? 4097u : 0u) && replay.request.target.fixedPushSlots == (version >= 57u) && replay.request.target.spannedAnySubgroup == (version >= 62u));
         }
     }
-    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{67u, 3u}}) {
+    for (const auto [version, dither] : {std::pair{63u, 5u}, std::pair{67u, 5u}, std::pair{68u, 3u}}) {
         auto invalid = first;
         invalid[4] = version;
         invalid[ditherByte] = dither;
@@ -1380,7 +1421,7 @@ void VerifySplitState() {
     request.target.meshInlineFunctions = true;
     const auto encoded = serializer.Serialize(request);
     auto bytes = DecodeBase64(encoded);
-    Require(bytes[4] == 66u);
+    Require(bytes[4] == 67u);
     const auto replay = serializer.Deserialize(encoded);
     Require(std::ranges::equal(replay.request.context.splitState, state));
     Require(replay.request.target.meshInlineFunctions);
@@ -1406,6 +1447,7 @@ void VerifySplitState() {
 
 int main() {
     VerifySplitState();
+    VerifyMeshReuseLimits();
     VerifySampleContexts();
     VerifyReplayOptions();
     VerifySingleSampleVersion63();
