@@ -1,6 +1,8 @@
 #include "../tools/PipelineWarmPolicy.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cstdio>
 #include <filesystem>
 #include <iostream>
@@ -8,6 +10,9 @@
 #include <stdexcept>
 #include <string>
 #include <vector>
+#ifndef _WIN32
+#include <sys/resource.h>
+#endif
 
 namespace {
 
@@ -103,11 +108,32 @@ void UseLockTests() {
 
 }
 
+#ifndef _WIN32
+int Niceness() {
+    errno = 0;
+    const int niceness = getpriority(PRIO_PROCESS, 0);
+    Require(niceness != -1 || errno == 0, "the process niceness could not be read");
+    return niceness;
+}
+
+void PriorityTests() {
+    const int start = std::max(Niceness(), 15);
+    Require(setpriority(PRIO_PROCESS, 0, start) == 0, "the test could not lower its own priority");
+    AgcDriver::PipelineWarm::LowerProcessPriority(10);
+    Require(Niceness() == start, "lowering the priority of a process already below it changed its niceness");
+    AgcDriver::PipelineWarm::LowerProcessPriority(19);
+    Require(Niceness() == 19, "the process priority was not lowered to the requested niceness");
+}
+#endif
+
 int main() {
     try {
         ParseTests();
         MemoryTests();
         UseLockTests();
+#ifndef _WIN32
+        PriorityTests();
+#endif
         std::puts("pipeline warm policy passed");
         return 0;
     } catch (const std::exception& error) {
