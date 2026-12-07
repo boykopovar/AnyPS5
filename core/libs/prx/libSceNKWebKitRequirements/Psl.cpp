@@ -25,6 +25,7 @@
 #include "prx/libSceNKWebKitRequirements/include/Identified.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libkernel/include/Api.hpp"
 
 #include <libpsl.h>
@@ -160,9 +161,7 @@ NKWebKit::GuestPslCtx* APS5_VABI psl_latest_nid_postfix(const char* fname) {
 NKWebKit::GuestPslCtx* APS5_VABI psl_load_file_nid_postfix(const char* fname) {
     if (!fname) return nullptr;
     char firstChar = '\0';
-    const int savedErrno = errno;
     const bool readable = GuestCopyIn_nid_no_patch(&firstChar, fname, sizeof(firstChar));
-    errno = savedErrno;
     if (!readable || firstChar == '\0') return nullptr;
     std::unique_ptr<FileStream, decltype(&fclose_nid_postfix)> stream(fopen_nid_postfix(fname, "rb"), fclose_nid_postfix);
     return stream ? psl_load_fp_nid_postfix(stream.get()) : nullptr;
@@ -171,11 +170,18 @@ NKWebKit::GuestPslCtx* APS5_VABI psl_load_file_nid_postfix(const char* fname) {
 NKWebKit::GuestPslCtx* APS5_VABI psl_load_fp_nid_postfix(FileStream* fp) {
     if (!fp) return nullptr;
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(fp, sizeof(*fp));
-    errno = savedErrno;
-    if (!writable) return nullptr;
-    const psl_ctx_t* psl = psl_load_fp(GetNativeStream(fp));
-    SyncFileStream(fp);
+    int resultErrno = savedErrno;
+    const psl_ctx_t* psl = nullptr;
+    {
+        const GuestArena::HostWrite guard(fp, sizeof(*fp));
+        if (guard.Open() && GuestWritable_nid_no_patch(fp, sizeof(*fp))) {
+            errno = savedErrno;
+            psl = psl_load_fp(GetNativeStream(fp));
+            SyncFileStream(fp);
+            resultErrno = errno;
+        }
+    }
+    errno = resultErrno;
     return const_cast<NKWebKit::GuestPslCtx*>(reinterpret_cast<const NKWebKit::GuestPslCtx*>(psl));
 }
 

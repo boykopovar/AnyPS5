@@ -31,6 +31,8 @@ void StoreInt32(std::uint8_t* bundle, std::size_t offset, std::int32_t value) {
 int main() {
     alignas(8) std::uint8_t pool[160] = {};
     const std::uint8_t* root = pool;
+    StoreInt32(pool, 0, 1);
+    StoreUInt16(pool, 4, u'z');
     StoreInt32(pool, 8, 2);
     StoreUInt16(pool, 12, u'h');
     StoreUInt16(pool, 14, u'i');
@@ -58,6 +60,9 @@ int main() {
     StoreInt32(pool, 104, 2);
     StoreUInt16(pool, 108, 0x00ff);
     StoreUInt16(pool, 110, 0x00ff);
+    StoreUInt16(pool, 112, 1);
+    StoreUInt16(pool, 114, 96);
+    StoreUInt32(pool, 116, 0u);
 
     alignas(8) std::uint8_t stringBundle[BundleSize] = {};
     std::memcpy(stringBundle + 48, &root, sizeof(root));
@@ -95,6 +100,17 @@ int main() {
     StoreInt32(multibyteBundle, SizeOffset, 1);
     auto* multibyteResource = reinterpret_cast<UResourceBundle*>(multibyteBundle);
 
+    alignas(8) std::uint8_t zeroBundle[BundleSize] = {};
+    std::memcpy(zeroBundle + 48, &root, sizeof(root));
+    StoreInt32(zeroBundle, SizeOffset, 1);
+    auto* zeroResource = reinterpret_cast<UResourceBundle*>(zeroBundle);
+
+    alignas(8) std::uint8_t zeroTableBundle[BundleSize] = {};
+    std::memcpy(zeroTableBundle + 48, &root, sizeof(root));
+    StoreUInt32(zeroTableBundle, ResourceOffset, (2u << 28) | 28u);
+    StoreInt32(zeroTableBundle, SizeOffset, 1);
+    auto* zeroTableResource = reinterpret_cast<UResourceBundle*>(zeroTableBundle);
+
     std::int32_t status = 0;
     std::int32_t length = 8;
     char destination[8] = {};
@@ -127,8 +143,17 @@ int main() {
     length = 2;
     char tooSmall[4] = {'z', 'z', 'z', 'z'};
     result = ures_getUTF8String_nid_postfix(multibyteResource, tooSmall, &length, 1, &status);
-    Require(result == tooSmall && status == 15 && length == 4 && tooSmall[0] == 'z' && tooSmall[3] == 'z',
-        "ures_getUTF8String wrote into a buffer it could not fill");
+    Require(result == tooSmall && status == 15 && length == 4 && tooSmall[0] == '\xc3' && tooSmall[1] == '\xbf' &&
+            tooSmall[2] == 'z' && tooSmall[3] == 'z',
+        "ures_getUTF8String did not write the characters that fit");
+
+    status = 0;
+    length = 3;
+    tooSmall[0] = tooSmall[1] = tooSmall[2] = tooSmall[3] = 'z';
+    result = ures_getUTF8String_nid_postfix(multibyteResource, tooSmall, &length, 1, &status);
+    Require(result == tooSmall && status == 15 && length == 4 && tooSmall[0] == '\xc3' && tooSmall[1] == '\xbf' &&
+            tooSmall[2] == 'z' && tooSmall[3] == 'z',
+        "ures_getUTF8String wrote part of a character that did not fit");
 
     status = 0;
     length = 0;
@@ -148,6 +173,77 @@ int main() {
     result = ures_getUTF8String_nid_postfix(emptyResource, empty, &length, 0, &status);
     Require(result != nullptr && *result == 0 && status == 0 && length == 0,
         "ures_getUTF8String did not return the empty string");
+
+    status = -124;
+    length = 8;
+    char reused[8] = {};
+    result = ures_getUTF8String_nid_postfix(stringResource, reused, &length, 1, &status);
+    Require(result == reused && status == 0 && length == 2 && std::memcmp(reused, "hi", 3) == 0,
+        "ures_getUTF8String kept the not-terminated warning after terminating the string");
+
+    status = -124;
+    length = 16;
+    result = ures_getUTF8String_nid_postfix(stringResource, wide, &length, 0, &status);
+    Require(result == wide + 9 && status == 0 && length == 2,
+        "ures_getUTF8String kept the not-terminated warning after terminating the tail-placed string");
+
+    status = -124;
+    length = 4;
+    result = ures_getUTF8String_nid_postfix(emptyResource, empty, &length, 1, &status);
+    Require(result == empty && status == 0 && length == 0 && empty[0] == 0,
+        "ures_getUTF8String kept the not-terminated warning after terminating the empty string");
+
+    status = -124;
+    length = 4;
+    result = ures_getUTF8String_nid_postfix(emptyResource, empty, &length, 0, &status);
+    Require(result != nullptr && *result == 0 && status == -124 && length == 0,
+        "ures_getUTF8String changed the status for the read-only empty string");
+
+    status = -124;
+    length = 2;
+    result = ures_getUTF8String_nid_postfix(stringResource, exact, &length, 1, &status);
+    Require(result == exact && status == -124 && length == 2,
+        "ures_getUTF8String cleared the warning for an unterminated buffer");
+
+    status = -127;
+    length = 8;
+    result = ures_getUTF8String_nid_postfix(stringResource, reused, &length, 1, &status);
+    Require(result == reused && status == -127 && length == 2,
+        "ures_getUTF8String cleared a warning other than the not-terminated one");
+
+    status = -124;
+    length = 8;
+    char reusedKey[8] = {};
+    result = ures_getUTF8StringByKey_nid_postfix(tableResource, "a", reusedKey, &length, 1, &status);
+    Require(result == reusedKey && status == 0 && length == 1 && reusedKey[0] == 'a' && reusedKey[1] == 0,
+        "ures_getUTF8StringByKey kept the not-terminated warning after terminating the string");
+
+    status = 0;
+    length = 4;
+    char zero[4] = {'x', 'x', 'x', 'x'};
+    result = ures_getUTF8String_nid_postfix(zeroResource, zero, &length, 1, &status);
+    Require(result == zero && status == 0 && length == 0 && zero[0] == 0,
+        "ures_getUTF8String did not read resource 0 as the empty string");
+
+    status = 0;
+    length = 4;
+    result = ures_getUTF8String_nid_postfix(zeroResource, zero, &length, 0, &status);
+    Require(result != nullptr && *result == 0 && status == 0 && length == 0,
+        "ures_getUTF8String did not return resource 0 as the empty string");
+
+    status = 0;
+    length = 4;
+    zero[0] = 'x';
+    result = ures_getUTF8StringByIndex_nid_postfix(zeroTableResource, 0, zero, &length, 1, &status);
+    Require(result == zero && status == 0 && length == 0 && zero[0] == 0,
+        "ures_getUTF8StringByIndex did not read a resource 0 item as the empty string");
+
+    status = 0;
+    length = 4;
+    zero[0] = 'x';
+    result = ures_getUTF8StringByKey_nid_postfix(zeroTableResource, "a", zero, &length, 1, &status);
+    Require(result == zero && status == 0 && length == 0 && zero[0] == 0,
+        "ures_getUTF8StringByKey did not read a resource 0 item as the empty string");
 
     status = 0;
     length = 8;
