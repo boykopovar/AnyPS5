@@ -196,10 +196,11 @@ void testConstruction() {
 
 std::vector<DeviceImageKeys::Key> HomedAt(std::uint32_t buckets, std::uint32_t home, std::size_t count, std::uint32_t& seed) {
     std::vector<DeviceImageKeys::Key> keys;
-    for (; keys.size() < count; ++seed) {
+    for (; seed <= FixtureSeedLimit && keys.size() < count; ++seed) {
         const auto key = MakeKey(seed);
         if (Home(key, buckets) == home) keys.push_back(key);
     }
+    if (keys.size() != count) throw std::runtime_error("no fixture keys for home bucket " + std::to_string(home) + " of " + std::to_string(buckets) + " and key count " + std::to_string(count));
     return keys;
 }
 
@@ -273,12 +274,13 @@ void testDisplacement() {
     const auto loadPushed = HomedAt(64u, 11u, Abi::ProbeSteps - 1u, loadSeed);
     static_cast<void>(loaded.Insert(loadFirst[0], {1u, 0u, 0u}));
     for (const auto& key : loadPushed) static_cast<void>(loaded.Insert(key, {2u, 0u, 0u}));
-    for (std::uint32_t spread = 1; loaded.Entries() < 32u; ++spread) {
+    for (std::uint32_t spread = 1; spread <= FixtureSeedLimit && loaded.Entries() < 32u; ++spread) {
         const auto key = Spread(spread);
         const auto home = Home(key, 64u);
         if (home >= 6u && home <= 30u) continue;
         static_cast<void>(loaded.Insert(key, {3u, 0u, 0u}));
     }
+    if (loaded.Entries() != 32u) throw std::runtime_error("the half-load fixture reached " + std::to_string(loaded.Entries()) + " entries, expected 32");
     static_cast<void>(loaded.TakeChanged());
     const std::vector<std::uint32_t> half(loaded.Words().begin(), loaded.Words().end());
     const auto loadLate = HomedAt(64u, 10u, 1u, loadSeed);
@@ -299,7 +301,8 @@ void testDisplacement() {
         bool kept = true;
         for (std::uint32_t spread = 1; spread <= inserted; ++spread) {
             const auto key = Spread(spread);
-            kept = kept && full.Find(key).has_value() == ((key[0] & 1u) == 0u);
+            const auto value = full.Find(key);
+            kept = kept && ((key[0] & 1u) == 0u ? value == DeviceImageValue{spread, 0u, 0u} : !value.has_value());
         }
         Expect(dropped != 0u && kept && Reachable(full), "a rebuild of a displaced table keeps exactly the kept keys reachable");
     }

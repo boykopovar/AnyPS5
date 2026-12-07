@@ -183,6 +183,7 @@ public:
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
             enabled.shaderInt16 = supported.features.shaderInt16;
+            enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
             const float priority = 1;
             VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
             queue.queueFamilyIndex = family;
@@ -615,6 +616,7 @@ public:
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
     void ShareBacking(std::uint32_t image, std::uint32_t source) { owners[image]->backing = owners[source]->backing; }
+    std::weak_ptr<void> FixtureBacking(std::uint32_t image) const { return owners.at(image)->backing; }
 
     bool failCommit = false;
 #ifdef APS5_AGC_ALLOCATION_COUNT
@@ -962,7 +964,7 @@ void stormTests(const Device& device) {
         const auto before = fixture.table->Totals();
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x800u);
-        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         fixture.Dispatch(recorder, 0x801u);
         Present(service, recorder);
         const auto ring = fixture.table->Totals();
@@ -993,7 +995,7 @@ void stormTests(const Device& device) {
         const auto createdBefore = service.Totals().created;
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x900u + frames * 2u);
-        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         fixture.Dispatch(recorder, 0x901u + frames * 2u);
         Present(service, recorder);
         const auto after = fixture.table->Totals();
@@ -1028,16 +1030,37 @@ void backingTests(const Device& device) {
     const auto first = service.Owner(fixture.Key(0u)).get();
     const auto second = service.Owner(fixture.Key(1u)).get();
     Require(first != nullptr && second != nullptr && first != second, "the test did not create two distinct sampled owners");
+    const auto released = [](const std::weak_ptr<void>& object) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
+        while (!object.expired() && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        return object.expired();
+    };
+    const std::weak_ptr<void> backing = fixture.resolver->FixtureBacking(0u);
+    const auto firstOwner = fixture.resolver->ReleaseFixtureOwner(0u);
+    const auto secondOwner = fixture.resolver->ReleaseFixtureOwner(1u);
+    Require(!backing.expired() && !firstOwner.expired() && !secondOwner.expired(), "the live entries did not hold their owners and backing");
     const auto live = service.Totals().pinnedBytes;
-    fixture.memory->Unmap(fixture.resolver->Surface(0u), 2u * TextureService::PageBytes);
+    Require(live == TextureService::PageBytes, "live entries did not deduplicate their shared backing");
+    fixture.memory->Unmap(fixture.resolver->Surface(0u), TextureService::PageBytes);
     service.Revalidate(recorder);
-    Require(live == TextureService::PageBytes && service.Totals().pinnedBytes == 0u, "live entries did not deduplicate their shared backing or release its charge");
-    Require(recorder.OpenKeptBytes() == TextureService::PageBytes, "retired wrappers did not charge one shared backing to the open batch");
+    Require(service.Totals().pinnedBytes == TextureService::PageBytes && recorder.OpenKeptBytes() == 0u, "retiring one owner moved the shared backing charge while the other owner still holds the backing");
     recorder.Submit();
-    Require(recorder.InFlightKeptBytes() == TextureService::PageBytes, "the retired backing charge did not follow submission");
+    Require(recorder.InFlightKeptBytes() == 0u, "the batch that retired one owner charged the backing the other owner still holds");
     recorder.Sync();
+    recorder.FlushDeferredReleases();
+    Require(released(firstOwner), "the retired owner outlived the batch that retired it");
+    Require(!secondOwner.expired() && !backing.expired(), "the shared backing did not survive with the remaining owner");
+    fixture.memory->Unmap(fixture.resolver->Surface(1u), TextureService::PageBytes);
+    service.Revalidate(recorder);
+    Require(service.Totals().pinnedBytes == 0u, "retiring the last owner did not release the live backing charge");
+    Require(recorder.OpenKeptBytes() == TextureService::PageBytes, "retiring the last owner did not charge the shared backing once to the open batch");
+    recorder.Submit();
+    Require(recorder.InFlightKeptBytes() == TextureService::PageBytes && !backing.expired(), "the retired backing charge or the backing did not survive submission");
+    recorder.Sync();
+    recorder.FlushDeferredReleases();
     Require(recorder.OpenKeptBytes() == 0u && recorder.InFlightKeptBytes() == 0u, "the retired backing charge survived recorder completion");
-    std::cout << "one backing charge across two live owners, one retired charge, then zero after completion\n";
+    Require(released(secondOwner) && released(backing), "the shared backing outlived the completion of the batch that retired its last owner");
+    std::cout << "one backing charge across two live owners, held while one owner retires, one retired charge for the last owner, then released after completion\n";
 }
 
 void fullTests(const Device& device) {
@@ -1100,6 +1123,7 @@ void servingTests(const Device& device) {
         }
         for (auto record = begin; record < end; ++record) Require(pass.present.contains(record), "record " + std::to_string(record) + " of the table being served is missing from the key table");
         fixture.results = pass.results;
+        recorder.Keep(pass.results);
         fixture.Dispatch(recorder, 0xb00u + static_cast<std::uint32_t>(passes.size()));
         passes.push_back(std::move(pass));
     };
@@ -1769,17 +1793,17 @@ void r128Tests(const Device& device) {
     const std::uint64_t WideInterface = ResourceMaterializer::RegisterBindlessInterface(wide, wideModes);
     Require(Interface != WideInterface, "a 128-bit image interface shares its id with the 256-bit one");
     {
-        std::set<std::uint64_t> seen{WideInterface};
+        std::map<std::uint64_t, std::string> seen{{WideInterface, "the 256-bit image"}};
         const auto checkDistinct = [&](auto mutate, const char* label) {
             auto variant = wide;
             mutate(variant);
             const auto sameModesId = ResourceMaterializer::RegisterBindlessInterface(variant, wideModes);
-            Require(seen.insert(sameModesId).second, std::string("bindless interface id collided across ") + label + " with shared modes");
+            Require(seen.emplace(sameModesId, label).second, std::string("bindless interface id collided across ") + label + " with shared modes");
             const auto rebuiltModes = ResourceMaterializer::RuntimeImageModes(variant);
             if (!rebuiltModes.empty()) {
                 const auto rebuiltId = ResourceMaterializer::RegisterBindlessInterface(variant, rebuiltModes);
-                Require(rebuiltId != WideInterface, std::string("bindless interface id collided across ") + label + " with rebuilt modes");
-                seen.insert(rebuiltId);
+                const auto [owner, inserted] = seen.emplace(rebuiltId, label);
+                Require(inserted || owner->second == label, std::string("bindless interface id with rebuilt modes for ") + label + " collided with " + owner->second);
             }
         };
         checkDistinct([](ShaderRecompiler::ImageResource& v) { v.gathered = true; }, "gathered");
@@ -1921,7 +1945,9 @@ void stateConsistencyTests(const Device& device) {
             SetAllocationFailureCountdown_nid_no_patch(-1);
             Require(service.Find(key) == fixture.table->Find(key), "a failed bindless placement split host and shader keys");
             service.Serve(served, recorder);
-            Require(service.Find(key).has_value(), "a bindless entry could not retry failed placement");
+            const auto retried = service.Find(key);
+            Require(retried.has_value() && retried == fixture.table->Find(key), "a bindless entry could not retry failed placement");
+            Require(retried->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, retried->slot), "a retried bindless placement did not install a live sampled image");
             recorder.Sync();
         }
         Require(failed != 0u, "the fixture did not inject a bindless placement failure");
@@ -2159,6 +2185,32 @@ void stateConsistencyTests(const Device& device) {
         Advance(recorder);
         service.Revalidate(recorder);
         Require(service.Registrations().size() == options.maxIdleTables, "unserved primed tables could not be reclaimed");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = true;
+        options.worker = false;
+        options.idleSubmits = 1u;
+        options.maxIdleTables = 2u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (std::uint32_t index = 0u; index < 4u; ++index) static_cast<void>(service.Register(fixture.Registration(index, 1u)));
+        service.Revalidate(recorder);
+        Require(service.Registrations().size() == 4u, "the table limit reclaimed recent lazy registrations");
+        const auto recent = service.Register(fixture.Registration(4u, 1u));
+        Advance(recorder);
+        Advance(recorder);
+        const std::array<std::uint64_t, 1> served{recent};
+        service.Serve(served, recorder);
+        service.Revalidate(recorder);
+        const auto kept = service.Registrations();
+        Require(kept.size() == options.maxIdleTables, "unserved lazy registrations could not be reclaimed: " + std::to_string(kept.size()) + " kept");
+        Require(std::ranges::any_of(kept, [&](const AgcDriver::Graphics::BindlessTableRegistration& registration) { return registration == fixture.Registration(4u, 1u); }), "the table limit reclaimed a lazy registration served in the open batch");
+        Require(service.Register(fixture.Registration(0u, 1u)) != 0u && service.Registrations().size() == options.maxIdleTables + 1u, "a reclaimed lazy registration could not register again");
         recorder.Sync();
     }
     std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, and idle table reclamation passed\n";
