@@ -180,9 +180,13 @@ void APS5_VABI ulist_addItemEndList_nid_postfix(UList* list, const void* data, s
         if (preList.size < 0 || preList.size == std::numeric_limits<std::int32_t>::max())
             NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         const CheckedWrite preListWrite(list, sizeof(UList), __func__);
-        if (preList.size != 0) {
-            if (!preList.tail) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-            static_cast<void>(ReadObject(preList.tail, __func__));
+        if (preList.size == 0) {
+            if (preList.head || preList.tail || preList.current) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        } else {
+            if (!preList.head || !preList.tail) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            const UListNode preTail = ReadObject(preList.tail, __func__);
+            if (preTail.next || (preList.size == 1 && (preList.head != preList.tail || preTail.previous)))
+                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
             const CheckedWrite preTailWrite(preList.tail, sizeof(UListNode), __func__);
         }
     }
@@ -204,10 +208,14 @@ void APS5_VABI ulist_addItemEndList_nid_postfix(UList* list, const void* data, s
     UListNode originalTail{};
     UListNode* oldTail = nullptr;
     std::optional<CheckedWrite> tailWrite;
-    if (listCopy.size != 0) {
-        if (!listCopy.tail) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (listCopy.size == 0) {
+        if (listCopy.head || listCopy.tail || listCopy.current) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    } else {
+        if (!listCopy.head || !listCopy.tail) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         oldTail = listCopy.tail;
         tailCopy = ReadObject(oldTail, __func__);
+        if (tailCopy.next || (listCopy.size == 1 && (listCopy.head != oldTail || tailCopy.previous)))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         originalTail = tailCopy;
         tailWrite.emplace(oldTail, sizeof(UListNode), __func__);
     }
@@ -254,9 +262,13 @@ void APS5_VABI ulist_addItemBeginList_nid_postfix(UList* list, const void* data,
         if (preList.size < 0 || preList.size == std::numeric_limits<std::int32_t>::max())
             NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         const CheckedWrite preListWrite(list, sizeof(UList), __func__);
-        if (preList.size != 0) {
-            if (!preList.head) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-            static_cast<void>(ReadObject(preList.head, __func__));
+        if (preList.size == 0) {
+            if (preList.head || preList.tail || preList.current) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+        } else {
+            if (!preList.head || !preList.tail) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+            const UListNode preHead = ReadObject(preList.head, __func__);
+            if (preHead.previous || (preList.size == 1 && (preList.tail != preList.head || preHead.next)))
+                NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
             const CheckedWrite preHeadWrite(preList.head, sizeof(UListNode), __func__);
         }
     }
@@ -278,10 +290,14 @@ void APS5_VABI ulist_addItemBeginList_nid_postfix(UList* list, const void* data,
     UListNode originalHead{};
     UListNode* oldHead = nullptr;
     std::optional<CheckedWrite> headWrite;
-    if (listCopy.size != 0) {
-        if (!listCopy.head) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (listCopy.size == 0) {
+        if (listCopy.head || listCopy.tail || listCopy.current) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    } else {
+        if (!listCopy.head || !listCopy.tail) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         oldHead = listCopy.head;
         headCopy = ReadObject(oldHead, __func__);
+        if (headCopy.previous || (listCopy.size == 1 && (listCopy.tail != oldHead || headCopy.next)))
+            NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
         originalHead = headCopy;
         headWrite.emplace(oldHead, sizeof(UListNode), __func__);
     }

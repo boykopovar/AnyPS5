@@ -592,6 +592,32 @@ void GuestPointers() {
     Require(roTargetList->current == &roNode && roTargetList->size == 1, "read-only list remained unchanged");
     UnmapPages(roListPages, 2 * pageSize);
 
+    UListNode hiddenNext{const_cast<char*>("hidden"), nullptr, nullptr, 0};
+    UListNode badEndTail{const_cast<char*>("tail"), &hiddenNext, nullptr, 0};
+    UList badEndList{&badEndTail, &badEndTail, &badEndTail, 1};
+    status = Success;
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(&badEndList, "x", 0, &status); }), "non-null tail.next is refused before end insertion");
+    Require(badEndTail.next == &hiddenNext && badEndList.tail == &badEndTail && badEndList.size == 1, "bad tail list remained unchanged");
+
+    UListNode hiddenPrev{const_cast<char*>("hidden"), nullptr, nullptr, 0};
+    UListNode badBeginHead{const_cast<char*>("head"), nullptr, &hiddenPrev, 0};
+    UList badBeginList{&badBeginHead, &badBeginHead, &badBeginHead, 1};
+    status = Success;
+    Require(RejectsKeepingErrno([&] { ulist_addItemBeginList_nid_postfix(&badBeginList, "x", 0, &status); }), "non-null head.previous is refused before begin insertion");
+    Require(badBeginHead.previous == &hiddenPrev && badBeginList.head == &badBeginHead && badBeginList.size == 1, "bad head list remained unchanged");
+
+    UList corruptEmptyEnd{nullptr, &badEndTail, nullptr, 0};
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(&corruptEmptyEnd, "x", 0, &status); }), "empty list with non-null head is refused before end insertion");
+    Require(corruptEmptyEnd.head == &badEndTail && corruptEmptyEnd.tail == nullptr && corruptEmptyEnd.size == 0, "corrupt empty end list remained unchanged");
+
+    UList corruptEmptyCurrent{&badEndTail, nullptr, nullptr, 0};
+    Require(RejectsKeepingErrno([&] { ulist_addItemEndList_nid_postfix(&corruptEmptyCurrent, "x", 0, &status); }), "empty list with non-null current is refused before end insertion");
+    Require(corruptEmptyCurrent.current == &badEndTail && corruptEmptyCurrent.head == nullptr && corruptEmptyCurrent.size == 0, "corrupt empty current list remained unchanged");
+
+    UList corruptEmptyBegin{nullptr, nullptr, &badBeginHead, 0};
+    Require(RejectsKeepingErrno([&] { ulist_addItemBeginList_nid_postfix(&corruptEmptyBegin, "x", 0, &status); }), "empty list with non-null tail is refused before begin insertion");
+    Require(corruptEmptyBegin.head == nullptr && corruptEmptyBegin.tail == &badBeginHead && corruptEmptyBegin.size == 0, "corrupt empty begin list remained unchanged");
+
     Require(heap.live.empty() && heap.unknownReleases == 0, "guest pointer refusals leak nothing");
     UnmapPages(pages, 2 * pageSize);
 }
