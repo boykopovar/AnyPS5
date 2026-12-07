@@ -86,6 +86,10 @@ static void* APS5_VABI Run(void*) {
     Require(PosixSet(GUEST_SCHED_FIFO, 700) == 0);
     RequireSched(GUEST_SCHED_FIFO, 700);
     Require(scePthreadSetschedparam(scePthreadSelf(), GUEST_SCHED_FIFO, nullptr) == SCE_KERNEL_ERROR_EINVAL);
+    Require(scePthreadSetschedparam(scePthreadSelf(), GUEST_SCHED_RR, reinterpret_cast<const KernelSchedParam*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
+    RequireSched(GUEST_SCHED_FIFO, 700);
+    Require(scePthreadGetschedparam(scePthreadSelf(), reinterpret_cast<int*>(0x10), &param) == SCE_KERNEL_ERROR_EFAULT);
+    Require(scePthreadGetschedparam(scePthreadSelf(), &policy, reinterpret_cast<KernelSchedParam*>(0x10)) == SCE_KERNEL_ERROR_EFAULT);
     return nullptr;
 }
 
@@ -121,6 +125,21 @@ static int CreatedPolicy(int inheritSched, int policy) {
     Require(scePthreadGetschedparam(thread, &current, &param) == SCE_OK);
     Require(current == reported);
     RequireAttributes(thread, reported, param.sched_priority);
+    const KernelSchedParam fifo{300};
+    const KernelSchedParam rr{700};
+    Require(scePthreadSetschedparam(thread, GUEST_SCHED_FIFO, &fifo) == SCE_OK);
+    auto writer = std::async(std::launch::async, [&] {
+        for (int i = 0; i < 2000; ++i) {
+            Require(scePthreadSetschedparam(thread, GUEST_SCHED_RR, &rr) == SCE_OK);
+            Require(scePthreadSetschedparam(thread, GUEST_SCHED_FIFO, &fifo) == SCE_OK);
+        }
+    });
+    for (int i = 0; i < 2000; ++i) {
+        Require(scePthreadGetschedparam(thread, &current, &param) == SCE_OK);
+        Require((current == GUEST_SCHED_FIFO && param.sched_priority == fifo.sched_priority) ||
+            (current == GUEST_SCHED_RR && param.sched_priority == rr.sched_priority));
+    }
+    writer.get();
     for (int updated : {GUEST_SCHED_RR, GUEST_SCHED_FIFO}) {
         const KernelSchedParam requested{450};
         Require(scePthreadSetschedparam(thread, updated, &requested) == SCE_OK);
