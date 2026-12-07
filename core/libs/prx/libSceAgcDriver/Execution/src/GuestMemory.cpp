@@ -1801,7 +1801,7 @@ struct WriteTracker {
             const auto first = std::max(address, blockBegin(block));
             const auto stop = std::min<std::uint64_t>(end, blockBegin(block) + WriteBlockBytes);
             if (!blockPartWatched(first, stop)) continue;
-            stamp(block, stampGeneration, StampKind::Driver);
+            if (stampOf(block) != stampGeneration) stamp(block, stampGeneration, StampKind::Driver);
             noteDriverStore(block, address, end, stampGeneration, complete);
         }
     }
@@ -3362,7 +3362,7 @@ std::uint64_t storeOwn(std::uint64_t address, std::size_t bytes, bool imaged, co
                 continue;
             }
             for (auto block = tracker.blockOf(range.first); block <= tracker.blockOf(range.second - 1); ++block)
-                tracker.stamp(block, tracker.generation, StampKind::Driver);
+                if (tracker.stampOf(block) != tracker.generation) tracker.stamp(block, tracker.generation, StampKind::Driver);
         }
         return watched ? tracker.generation.load(std::memory_order_relaxed) : 0;
     };
