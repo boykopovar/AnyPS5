@@ -477,6 +477,15 @@ std::uint64_t journalVersion() {
     return ShaderRecompiler::ShaderDiskCache::SourceVersion();
 }
 
+FileHeader currentHeader(std::uint64_t device) {
+    return {FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, journalVersion(), device};
+}
+
+bool isCurrentHeader(const FileHeader& header, std::uint64_t device) {
+    const auto current = currentHeader(device);
+    return header.magic == current.magic && header.format == current.format && header.runtimeAbi == current.runtimeAbi && header.sourceVersion == current.sourceVersion && header.device == current.device;
+}
+
 constexpr std::size_t FrontTagBytes = sizeof(std::uint64_t);
 
 std::span<const std::byte> recipeBytes(std::span<const std::byte> payload) {
@@ -811,8 +820,7 @@ bool scanSpans(const std::filesystem::path& path, std::uint64_t device, SpanScan
     FileHeader header{};
     file.read(reinterpret_cast<char*>(&header), sizeof(header));
     if (file.gcount() != sizeof(header)) return false;
-    if (header.magic != FileMagic || header.format != FileFormat || header.runtimeAbi != ShaderRecompiler::RuntimeAbi::Version ||
-        header.sourceVersion != journalVersion() || header.device != device) return false;
+    if (!isCurrentHeader(header, device)) return false;
     scan.headerValid = true;
     auto cursor = padded(sizeof(FileHeader));
     while (cursor + sizeof(RecordHeader) <= fileSize) {
@@ -1062,7 +1070,7 @@ private:
         if (size >= sizeof(FileHeader)) {
             FileHeader fileHeader;
             if (!file.ReadValue(0, fileHeader)) return false;
-            header = fileHeader.magic == FileMagic && fileHeader.format == FileFormat && fileHeader.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && fileHeader.sourceVersion == journalVersion() && fileHeader.device == device.load(std::memory_order_relaxed);
+            header = isCurrentHeader(fileHeader, device.load(std::memory_order_relaxed));
         }
         if (header) {
             valid = padded(sizeof(FileHeader));
@@ -1381,7 +1389,7 @@ private:
         const auto ownHeader = [&] {
             const JournalFile current(path);
             FileHeader onDisk{};
-            return current.Open() && current.ReadValue(0, onDisk) && onDisk.magic == FileMagic && onDisk.format == FileFormat && onDisk.runtimeAbi == ShaderRecompiler::RuntimeAbi::Version && onDisk.sourceVersion == journalVersion() && onDisk.device == device.load(std::memory_order_relaxed);
+            return current.Open() && current.ReadValue(0, onDisk) && isCurrentHeader(onDisk, device.load(std::memory_order_relaxed));
         };
         bool fresh = false;
         bool replaced = false;
@@ -1441,7 +1449,7 @@ private:
         appendRecord(pending.kind, pending.payload);
         std::vector<std::byte> prefix;
         if (fresh) {
-            const FileHeader header{FileMagic, FileFormat, ShaderRecompiler::RuntimeAbi::Version, 0u, journalVersion(), device.load(std::memory_order_relaxed)};
+            const auto header = currentHeader(device.load(std::memory_order_relaxed));
             Writer writer(prefix);
             writer.Raw(header);
             prefix.resize(static_cast<std::size_t>(padded(prefix.size())));
