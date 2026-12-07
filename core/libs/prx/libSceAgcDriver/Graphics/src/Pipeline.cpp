@@ -956,6 +956,10 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : Pipeline(context, state, vertexInput, resources.SetLayouts(), shaders, attachmentLayout) {}
 
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : context(context), _modules(shaders.size()), attachments(state.colors.size() + (state.depth ? 1u : 0u)), colorAttachments(state.colors.size()), depthBounds(state.depth.has_value() && state.depthBoundsTest && !state.rasterizerDiscard), depthBias(state.depth.has_value() && state.depthBias), dynamicColorWriteMask(context.dynamicColorWriteMask && !AvoidsInterlockEpilog(context, shaders) && !state.rasterizerDiscard), staticDiscard(state.rasterizerDiscard), dynamicRendering(context.graphicsPipelineLibrary) {
+    const auto renderOverride = CurrentRenderOverride();
+    overrideNoCull = renderOverride.disableCull;
+    overrideNoDepthTest = renderOverride.disableDepthTest;
+    overrideDepthWrite = renderOverride.forceDepthWrite;
     PerformanceTimer timing("Vulkan.GraphicsPipeline");
     for (const auto& color : state.colors) boundAttachments.push_back(color.partialWriteMask == 0u);
     if (state.depth) boundAttachments.push_back(true);
@@ -1160,7 +1164,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
         dynamic.dynamicStateCount = static_cast<std::uint32_t>(dynamicStates.size());
         dynamic.pDynamicStates = dynamicStates.data();
-        const auto renderOverride = CurrentRenderOverride();
         VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
         Require(state.polygonMode == VK_POLYGON_MODE_FILL || context.fillModeNonSolid, "a point or line polygon mode needs the fillModeNonSolid feature");
         Require(state.polygonMode != VK_POLYGON_MODE_POINT || context.maintenance5, "a point polygon mode needs VK_KHR_maintenance5 for its one-pixel point size");
@@ -1502,13 +1505,13 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
 void Pipeline::setLibraryState(CommandState& recording, const State& state) const {
     const bool depth = state.depth.has_value();
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
-    recording.SetCullMode(context, state.cullMode);
+    recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
     recording.SetDepthBias(context, depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant) : 0.0f, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
-    recording.SetDepthTestEnable(context, depth && state.depthTest);
-    recording.SetDepthWriteEnable(context, depth && state.depthWrite);
+    recording.SetDepthTestEnable(context, depth && state.depthTest && !overrideNoDepthTest);
+    recording.SetDepthWriteEnable(context, depth && (state.depthWrite || overrideDepthWrite));
     recording.SetDepthCompareOp(context, depth ? state.depthCompare : VK_COMPARE_OP_ALWAYS);
     recording.SetDepthBoundsTestEnable(context, depthBounds);
     recording.SetStencilTestEnable(context, depth && state.stencilTest);
@@ -1540,7 +1543,7 @@ bool Pipeline::MasksStencilReplayPasses(const State& state) const {
 
 void Pipeline::SetStencilReplayMasks(CommandState& recording, const State& state, const State* masked, bool colorAndDepth, std::uint32_t stencilBits) const {
     Require(MasksStencilReplayPasses(state) && state.depth.has_value(), "stencil replay passes need dynamic depth, stencil and color write masks");
-    recording.SetDepthWriteEnable(context, colorAndDepth && state.depthWrite);
+    recording.SetDepthWriteEnable(context, colorAndDepth && (state.depthWrite || overrideDepthWrite));
     if (colorAndDepth) setColorWriteMasks(recording, state, masked, false);
     else if (dynamicColorWriteMask && !state.blends.empty()) {
         const std::vector<VkColorComponentFlags> none(state.blends.size(), 0u);

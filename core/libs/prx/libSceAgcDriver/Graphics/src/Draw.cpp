@@ -5005,7 +5005,6 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         overriddenState = baseState;
         if (renderOverride.disableCull) overriddenState->cullMode = VK_CULL_MODE_NONE;
         if (renderOverride.disableDepthTest) overriddenState->depthTest = false;
-        if (renderOverride.forceDepthWrite) overriddenState->depthWrite = true;
         if (renderOverride.disableBlend) {
             for (auto& blend : overriddenState->blends) blend.blendEnable = VK_FALSE;
         }

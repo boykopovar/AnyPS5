@@ -270,8 +270,7 @@ void Driver::checkShaderHotReload() {
 void Driver::HotReloadShaders() {
     const std::shared_ptr<VulkanDevice> currentDevice = device.Load();
     if (currentDevice != nullptr) {
-        currentDevice->WaitIdle();
-        Graphics::ClearCachedPipelines(currentDevice->Device());
+        currentDevice->DropGraphicsPipelines();
     }
     std::fprintf(stderr, "[HOT-RELOAD] Pipeline cache cleared.\n");
 }
