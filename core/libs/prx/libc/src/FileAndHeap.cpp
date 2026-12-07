@@ -1589,7 +1589,12 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
     }
     struct NewAllocation {
         void* pointer;
-        ~NewAllocation() { if (pointer) free_nid_postfix(pointer); }
+        ~NewAllocation() {
+            if (!pointer) return;
+            const int savedErrno = errno;
+            free_nid_postfix(pointer);
+            errno = savedErrno;
+        }
     } allocation{newptr};
     if (newsize > oldsize) {
         if (oldsize != 0 && !GuestCopyIn_nid_no_patch(newptr, ptr, oldsize)) {
