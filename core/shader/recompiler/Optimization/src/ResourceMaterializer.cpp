@@ -2753,6 +2753,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(image.emulatedCompare);
     mix(image.table);
     mix(static_cast<std::uint64_t>(image.tableOperation));
+    mix(image.levelUses);
     mix(image.overwrite.fullGroups);
     for (const auto& axis : image.overwrite.axes) {
         mix(axis.groupAxis);
