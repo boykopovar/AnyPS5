@@ -265,11 +265,8 @@ public:
         std::lock_guard lock(mutex);
         if (!contexts.contains(contextId)) fail("unknown context");
         if (multistreamDecoders.contains(state)) fail("state already owns a decoder");
-        unsigned char mapping[12]{};
-        const int totalStreamChannels = streams + coupledStreams;
-        for (int ch = 0; ch < channels; ++ch) {
-            mapping[ch] = ch < totalStreamChannels ? static_cast<unsigned char>(ch) : 255u;
-        }
+        if (channels > 2 || streams != 1 || coupledStreams != channels - 1) NotImplemented_nid_no_patch(__func__);
+        unsigned char mapping[2]{0u, 1u};
         auto decoder = std::make_unique<MultistreamDecoder>();
         decoder->context = contextId;
         decoder->channels = channels;
@@ -282,7 +279,7 @@ public:
         return 0;
     }
 
-    int CreateMultistream(void* state, int sampleRate, int channels, std::uint32_t mappingFamily, int streams, int coupledStreams) {
+    int CreateMultistream(void* state, int sampleRate, int channels, std::uint32_t argument4, int streams, int coupledStreams) {
         if (!state) return error(0);
         if (sampleRate != 8000 && sampleRate != 12000 && sampleRate != 16000 && sampleRate != 24000 && sampleRate != 48000) return error(2);
         if (channels < 1 || channels > 12) return error(3);
@@ -299,7 +296,7 @@ public:
             }
             contextId = moduleContext;
         }
-        return CreateMultistreamEx(&contextId, state, sampleRate, channels, mappingFamily, streams, coupledStreams);
+        return CreateMultistreamEx(&contextId, state, sampleRate, channels, argument4, streams, coupledStreams);
     }
 
     int DecodeMultistream(void* state, const void* data, std::uint32_t bytes, void* pcm, int capacity, bool asFloat) {
@@ -335,7 +332,8 @@ public:
             samples -= samples % plcFrameSamples;
             if (samples == 0) fail("PCM buffer is too small");
         } else {
-            samples = maxFrameSamples;
+            const int maxOpusFrameSamples = (decoder.sampleRate / 25) * 3;
+            samples = std::min(maxFrameSamples, maxOpusFrameSamples);
         }
         int decodedSamples = 0;
         std::vector<std::uint8_t> outputBuffer;

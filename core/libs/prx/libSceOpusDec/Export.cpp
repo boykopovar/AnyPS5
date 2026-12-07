@@ -134,16 +134,16 @@ int APS5_VABI sceOpusMultistreamDecGetSize(std::int32_t channels, std::int32_t s
     return 0x290;
 }
 
-int APS5_VABI sceOpusMultistreamDecCreate(void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t mappingFamily, std::uint32_t streams, std::uint32_t coupledStreams) {
+int APS5_VABI sceOpusMultistreamDecCreate(void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t argument4, std::uint32_t streams, std::uint32_t coupledStreams) {
     if (state == nullptr) return static_cast<int>(ErrorBase);
     if (const int result = CheckMultistreamCreate(sampleRate, channels, streams, coupledStreams)) return result;
-    return library.CreateMultistream(state, sampleRate, static_cast<int>(channels), mappingFamily, static_cast<int>(streams), static_cast<int>(coupledStreams));
+    return library.CreateMultistream(state, sampleRate, static_cast<int>(channels), argument4, static_cast<int>(streams), static_cast<int>(coupledStreams));
 }
 
-int APS5_VABI sceOpusMultistreamDecCreateEx(const void* context, void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t mappingFamily, std::uint32_t streams, std::uint32_t coupledStreams) {
+int APS5_VABI sceOpusMultistreamDecCreateEx(const void* context, void* state, std::int32_t sampleRate, std::uint32_t channels, std::uint32_t argument5, std::uint32_t streams, std::uint32_t coupledStreams) {
     if (context == nullptr || state == nullptr) return static_cast<int>(ErrorBase);
     if (const int result = CheckMultistreamCreate(sampleRate, channels, streams, coupledStreams)) return result;
-    return library.CreateMultistreamEx(static_cast<const std::uint32_t*>(context), state, sampleRate, static_cast<int>(channels), mappingFamily, static_cast<int>(streams), static_cast<int>(coupledStreams));
+    return library.CreateMultistreamEx(static_cast<const std::uint32_t*>(context), state, sampleRate, static_cast<int>(channels), argument5, static_cast<int>(streams), static_cast<int>(coupledStreams));
 }
 
 int APS5_VABI sceOpusMultistreamDecDecode(void* state, const void* data, std::uint32_t bytes, void* pcm, std::int32_t capacity) {

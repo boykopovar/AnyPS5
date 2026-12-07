@@ -22,26 +22,56 @@ void Require(bool condition, int line) {
 
 #define REQUIRE(condition) Require((condition), __LINE__)
 
-std::vector<std::uint8_t> EncodeMultistreamFrame(int sampleRate, int channels, int streams, int coupled, int frameSamples) {
-    unsigned char mapping[12]{};
-    for (int i = 0; i < channels; ++i) mapping[i] = static_cast<unsigned char>(i);
-    int error = OPUS_OK;
-    OpusMSEncoder* encoder = opus_multistream_encoder_create(sampleRate, channels, streams, coupled, mapping, OPUS_APPLICATION_AUDIO, &error);
-    REQUIRE(encoder != nullptr && error == OPUS_OK);
-    std::vector<std::int16_t> pcm(static_cast<std::size_t>(frameSamples) * static_cast<std::size_t>(channels));
-    for (int i = 0; i < frameSamples; ++i) {
-        for (int ch = 0; ch < channels; ++ch) {
-            const double freq = 220.0 * (ch + 1);
-            const double angle = 2.0 * 3.14159265358979323846 * freq * i / sampleRate;
-            pcm[static_cast<std::size_t>(i) * static_cast<std::size_t>(channels) + static_cast<std::size_t>(ch)] = static_cast<std::int16_t>(std::sin(angle) * 12000.0);
-        }
+double ChannelRms(const std::vector<float>& pcm, int channels, int channel, int skipSamples) {
+    const int frames = static_cast<int>(pcm.size()) / channels;
+    double sum = 0.0;
+    int count = 0;
+    for (int i = skipSamples; i < frames; ++i) {
+        const double sample = pcm[static_cast<std::size_t>(i) * static_cast<std::size_t>(channels) + static_cast<std::size_t>(channel)];
+        sum += sample * sample;
+        ++count;
     }
-    std::vector<std::uint8_t> packet(4096);
-    const int encoded = opus_multistream_encode(encoder, pcm.data(), frameSamples, packet.data(), static_cast<opus_int32>(packet.size()));
+    return count > 0 ? std::sqrt(sum / count) : 0.0;
+}
+
+std::vector<std::vector<std::uint8_t>> EncodeSurroundFrames(int sampleRate, int channels, int frameSamples, int frames, const std::vector<double>& amplitudes) {
+    int streams = 0;
+    int coupled = 0;
+    unsigned char mapping[2]{};
+    int error = OPUS_OK;
+    OpusMSEncoder* encoder = opus_multistream_surround_encoder_create(sampleRate, channels, 0, &streams, &coupled, mapping, OPUS_APPLICATION_AUDIO, &error);
+    REQUIRE(encoder != nullptr && error == OPUS_OK);
+    REQUIRE(streams == 1 && coupled == channels - 1);
+
+    std::vector<std::vector<std::uint8_t>> packets;
+    for (int f = 0; f < frames; ++f) {
+        std::vector<std::int16_t> pcm(static_cast<std::size_t>(frameSamples) * static_cast<std::size_t>(channels));
+        for (int i = 0; i < frameSamples; ++i) {
+            const int sampleIndex = f * frameSamples + i;
+            for (int ch = 0; ch < channels; ++ch) {
+                const double angle = 2.0 * 3.14159265358979323846 * 440.0 * sampleIndex / sampleRate;
+                pcm[static_cast<std::size_t>(i) * static_cast<std::size_t>(channels) + static_cast<std::size_t>(ch)] =
+                    static_cast<std::int16_t>(std::sin(angle) * amplitudes[static_cast<std::size_t>(ch)]);
+            }
+        }
+        std::vector<std::uint8_t> packet(4096);
+        const int encoded = opus_multistream_encode(encoder, pcm.data(), frameSamples, packet.data(), static_cast<opus_int32>(packet.size()));
+        REQUIRE(encoded > 0);
+        packet.resize(static_cast<std::size_t>(encoded));
+        packets.push_back(std::move(packet));
+    }
     opus_multistream_encoder_destroy(encoder);
-    REQUIRE(encoded > 0);
-    packet.resize(static_cast<std::size_t>(encoded));
-    return packet;
+    return packets;
+}
+
+template <typename Fn>
+bool ThrowsRuntimeError(Fn&& fn) {
+    try {
+        fn();
+    } catch (const std::runtime_error&) {
+        return true;
+    }
+    return false;
 }
 
 } // namespace
@@ -50,40 +80,48 @@ int main() {
     std::uint32_t context = 0;
     REQUIRE(sceOpusMultistreamDecInitialize(&context) == 0 && context != 0);
 
-    const int stateSize = sceOpusMultistreamDecGetSize(6, 4, 2);
+    const int stateSize = sceOpusMultistreamDecGetSize(2, 1, 1);
     REQUIRE(stateSize == 0x290);
     std::vector<std::uint8_t> state(static_cast<std::size_t>(stateSize));
 
-    REQUIRE(sceOpusMultistreamDecCreateEx(&context, state.data(), 48000, 6, 1, 4, 2) == 0);
+    REQUIRE(ThrowsRuntimeError([&] { sceOpusMultistreamDecCreateEx(&context, state.data(), 48000, 6, 1, 4, 2); }));
+    REQUIRE(ThrowsRuntimeError([&] { sceOpusMultistreamDecCreateEx(&context, state.data(), 48000, 2, 0, 2, 0); }));
 
-    const auto packet = EncodeMultistreamFrame(48000, 6, 4, 2, 960);
-    std::vector<std::int16_t> pcm16(960u * 6u, 0);
-    const int bytes16 = sceOpusMultistreamDecDecode(state.data(), packet.data(), static_cast<std::uint32_t>(packet.size()), pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)));
-    REQUIRE(bytes16 == static_cast<int>(960u * 6u * sizeof(std::int16_t)));
+    REQUIRE(sceOpusMultistreamDecCreateEx(&context, state.data(), 48000, 2, 0, 1, 1) == 0);
 
-    std::vector<float> pcmFloat(960u * 6u, 0.0f);
-    const int bytesFloat = sceOpusMultistreamDecDecodeFloatWithPriority(
-        state.data(), packet.data(), static_cast<std::uint32_t>(packet.size()), pcmFloat.data(), static_cast<std::int32_t>(pcmFloat.size() * sizeof(float)), 50);
-    REQUIRE(bytesFloat == static_cast<int>(960u * 6u * sizeof(float)));
+    const auto stereoPackets = EncodeSurroundFrames(48000, 2, 960, 4, {16000.0, 0.0});
+    std::vector<float> pcmFloat(960u * 2u, 0.0f);
+    for (const auto& packet : stereoPackets) {
+        const int bytesFloat = sceOpusMultistreamDecDecodeFloatWithPriority(
+            state.data(), packet.data(), static_cast<std::uint32_t>(packet.size()), pcmFloat.data(), static_cast<std::int32_t>(pcmFloat.size() * sizeof(float)), 50);
+        REQUIRE(bytesFloat == static_cast<int>(960u * 2u * sizeof(float)));
+    }
+    REQUIRE(ChannelRms(pcmFloat, 2, 0, 320) > 0.25);
+    REQUIRE(ChannelRms(pcmFloat, 2, 1, 320) < 0.05);
+
+    std::vector<std::int16_t> pcm16(960u * 2u, 0);
+    const int bytes16 = sceOpusMultistreamDecDecode(
+        state.data(), stereoPackets.back().data(), static_cast<std::uint32_t>(stereoPackets.back().size()), pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)));
+    REQUIRE(bytes16 == static_cast<int>(960u * 2u * sizeof(std::int16_t)));
+
+    const int bytesHugeCap = sceOpusMultistreamDecDecode(
+        state.data(), stereoPackets.back().data(), static_cast<std::uint32_t>(stereoPackets.back().size()), pcm16.data(), 1024 * 1024 * 1024);
+    REQUIRE(bytesHugeCap == static_cast<int>(960u * 2u * sizeof(std::int16_t)));
 
     const int bytesTimeout = sceOpusMultistreamDecDecodeWithPriorityAndTimeout(
-        state.data(), packet.data(), static_cast<std::uint32_t>(packet.size()), pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)), 40, 0xFFFFFFFFu, nullptr);
-    REQUIRE(bytesTimeout == static_cast<int>(960u * 6u * sizeof(std::int16_t)));
+        state.data(), stereoPackets.back().data(), static_cast<std::uint32_t>(stereoPackets.back().size()), pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)), 40, 0xFFFFFFFFu, nullptr);
+    REQUIRE(bytesTimeout == static_cast<int>(960u * 2u * sizeof(std::int16_t)));
 
-    bool finiteThrew = false;
-    try {
+    REQUIRE(ThrowsRuntimeError([&] {
         sceOpusMultistreamDecDecodeWithPriorityAndTimeout(
-            state.data(), packet.data(), static_cast<std::uint32_t>(packet.size()), pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)), 40, 1000u, nullptr);
-    } catch (const std::runtime_error&) {
-        finiteThrew = true;
-    }
-    REQUIRE(finiteThrew);
+            state.data(), stereoPackets.back().data(), static_cast<std::uint32_t>(stereoPackets.back().size()), pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)), 40, 1000u, nullptr);
+    }));
 
     std::int32_t finalRange = 0;
     REQUIRE(sceOpusMultistreamDecCtl(state.data(), OPUS_GET_FINAL_RANGE_REQUEST, &finalRange) == 0 && finalRange != 0);
 
     const int plcBytes = sceOpusMultistreamDecDecode(state.data(), nullptr, 0, pcm16.data(), static_cast<std::int32_t>(pcm16.size() * sizeof(std::int16_t)));
-    REQUIRE(plcBytes == static_cast<int>(960u * 6u * sizeof(std::int16_t)));
+    REQUIRE(plcBytes == static_cast<int>(960u * 2u * sizeof(std::int16_t)));
 
     std::int32_t rate = 0;
     REQUIRE(sceOpusMultistreamDecCtl(state.data(), OPUS_GET_SAMPLE_RATE_REQUEST, &rate) == 0 && rate == 48000);
@@ -100,10 +138,15 @@ int main() {
     REQUIRE(sceOpusMultistreamDecTerminate(&context) == 0);
 
     std::vector<std::uint8_t> defaultState(0x290);
-    REQUIRE(sceOpusMultistreamDecCreate(defaultState.data(), 48000, 4, 1, 2, 2) == 0);
-    const auto quadPacket = EncodeMultistreamFrame(48000, 4, 2, 2, 960);
-    std::vector<float> quadFloat(960u * 4u, 0.0f);
-    REQUIRE(sceOpusMultistreamDecDecodeFloat(defaultState.data(), quadPacket.data(), static_cast<std::uint32_t>(quadPacket.size()), quadFloat.data(), static_cast<std::int32_t>(quadFloat.size() * sizeof(float))) == static_cast<int>(960u * 4u * sizeof(float)));
+    REQUIRE(sceOpusMultistreamDecCreate(defaultState.data(), 48000, 1, 0, 1, 0) == 0);
+    const auto monoPackets = EncodeSurroundFrames(48000, 1, 960, 2, {14000.0});
+    std::vector<float> monoFloat(960u, 0.0f);
+    for (const auto& packet : monoPackets) {
+        REQUIRE(sceOpusMultistreamDecDecodeFloat(
+                    defaultState.data(), packet.data(), static_cast<std::uint32_t>(packet.size()), monoFloat.data(), static_cast<std::int32_t>(monoFloat.size() * sizeof(float))) ==
+                static_cast<int>(960u * sizeof(float)));
+    }
+    REQUIRE(ChannelRms(monoFloat, 1, 0, 320) > 0.2);
     REQUIRE(sceOpusMultistreamDecDestroy(defaultState.data()) == 0);
 
     return 0;

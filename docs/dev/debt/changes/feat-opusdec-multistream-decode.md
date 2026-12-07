@@ -1,0 +1,5 @@
+# libSceOpusDec
+
+## add Functional
+
+- [libSceOpusDec multistream decoders](../../../core/libs/prx/libSceOpusDec/Export.cpp) - `sceOpusMultistreamDecCreate`, `sceOpusMultistreamDecCreateEx`, `sceOpusMultistreamDecDecode`, `sceOpusMultistreamDecDecodeFloat`, `sceOpusMultistreamDecDecodeWithPriority`, `sceOpusMultistreamDecDecodeFloatWithPriority`, `sceOpusMultistreamDecDecodeWithPriorityAndTimeout`, `sceOpusMultistreamDecDecodeFloatWithPriorityAndTimeout`, `sceOpusMultistreamDecCtl`, `sceOpusMultistreamDecCancel` and `sceOpusMultistreamDecDestroy` decode single-stream mono (1 channel, 1 stream, 0 coupled) and coupled stereo (2 channels, 1 stream, 1 coupled) via bundled libopus (`opus_multistream_decoder_create`). Layouts with more than 2 channels or uncoupled stereo still throw `NotImplemented_nid_no_patch` until the channel-mapping argument is established from the module; finite decode timeouts still throw, and console PCM equivalence is unverified. Closes when: the channel-mapping argument is established and console behavior is measured on a PS5.
