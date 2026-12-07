@@ -1445,7 +1445,7 @@ int RsaPaddingCheckX931_nid_no_patch(unsigned char* to, int size, const unsigned
     int modulusLength) {
     (void) size;
     const unsigned char* cursor = from;
-    if (modulusLength != length || (*cursor != 0x6a && *cursor != 0x6b)) {
+    if (modulusLength != length || length <= 0 || (*cursor != 0x6a && *cursor != 0x6b)) {
         QueueError(ReasonInvalidHeader);
         return -1;
     }
@@ -1831,24 +1831,22 @@ int RsaPaddingAddPkcs1PssMgf1_nid_no_patch(const LibreSsl3Rsa* rsa, unsigned cha
 
     if (msbBits == 0) {
         if (!encoded) GuestFault_nid_no_patch(function);
-        if (emLen <= 0) {
-            QueueError(ReasonDataTooLargeForKeySize);
-            return 0;
-        }
         *emStart++ = 0;
         emLen--;
     }
 
-    if (emLen < digestLength + 2) {
-        QueueError(ReasonDataTooLargeForKeySize);
-        return 0;
-    }
-
     if (saltLength == LibreSsl3RsaPssSaltLengthAuto) {
         saltLength = emLen - digestLength - 2;
-    } else if (saltLength > emLen - digestLength - 2) {
-        QueueError(ReasonDataTooLargeForKeySize);
-        return 0;
+        if (saltLength < 0) GuestFault_nid_no_patch(function);
+    } else {
+        const int required = static_cast<int>(static_cast<std::uint32_t>(digestLength) +
+            static_cast<std::uint32_t>(saltLength) + 2u);
+        if (required < 0)
+            NotImplemented_nid_no_patch("RSA_padding_add_PKCS1_PSS_mgf1 with a salt length whose size check wraps");
+        if (emLen < required) {
+            QueueError(ReasonDataTooLargeForKeySize);
+            return 0;
+        }
     }
 
     std::vector<unsigned char> salt;

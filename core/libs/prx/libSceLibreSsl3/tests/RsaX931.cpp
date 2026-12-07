@@ -13,6 +13,7 @@
 #include <cstring>
 #include <exception>
 #include <initializer_list>
+#include <limits>
 #include <source_location>
 #include <stdexcept>
 #include <string_view>
@@ -133,6 +134,16 @@ constexpr unsigned char NoPaddingSignature[] {
     0x80, 0xf1, 0x6c, 0x58, 0xbb, 0xd9, 0xe7, 0x00, 0x84, 0x7a, 0x58, 0x5c, 0xf6, 0xf3, 0x1a, 0xa5,
 };
 
+constexpr unsigned char SingleFillSignature[] {
+    0x0c, 0xd8, 0xd9, 0x44, 0x71, 0x56, 0xf0, 0x79, 0x92, 0xac, 0x3e, 0xfd, 0xda, 0x46, 0xb8, 0xbd,
+    0xf3, 0x3e, 0x35, 0xd3, 0xf4, 0x53, 0x7b, 0x25, 0xf3, 0x80, 0x2b, 0x9b, 0xc9, 0xe6, 0x25, 0x23,
+    0x83, 0x73, 0x73, 0x43, 0x61, 0xb4, 0x55, 0x06, 0xa3, 0xc0, 0xba, 0xb6, 0xc4, 0xf6, 0xc2, 0x73,
+    0xba, 0x77, 0xc2, 0xd1, 0xcc, 0x94, 0x24, 0x4f, 0x18, 0x5c, 0xd8, 0xa5, 0xc2, 0xb4, 0x32, 0x59,
+    0x46, 0x3d, 0x05, 0xa0, 0xf4, 0xcc, 0xdf, 0x2c, 0xee, 0x95, 0x26, 0x8b, 0x6c, 0x4e, 0x18, 0x6c,
+    0xa4, 0x9b, 0x63, 0x18, 0x9c, 0x80, 0x32, 0x38, 0x43, 0xfe, 0x34, 0xae, 0x74, 0xbc, 0x73, 0xeb,
+    0x40, 0xda, 0x79, 0x73, 0x4c, 0x5c, 0x57, 0xd3, 0xb6, 0x7c, 0xb0, 0xd2, 0x8c, 0x89, 0xe9, 0x98,
+    0x4c, 0x89, 0x6d, 0xb7, 0x73, 0xac, 0xc6, 0x95, 0xe3, 0x2e, 0xc6, 0xfe, 0x3e, 0xec, 0x04, 0xa5,
+};
 constexpr unsigned char BadTrailerSignature[] {
     0x0e, 0xb3, 0x21, 0x64, 0xd1, 0xeb, 0xb3, 0xdc, 0x30, 0xe2, 0x38, 0xf1, 0x73, 0x5c, 0xd3, 0xe1,
     0xf0, 0x0b, 0x20, 0x70, 0x9f, 0xe1, 0xbb, 0x9d, 0xde, 0xd8, 0x95, 0x8d, 0x86, 0xdf, 0x60, 0x39,
@@ -331,6 +342,16 @@ void RawPadding() {
         LibreSsl3RsaPaddingX931) == static_cast<int>(filled.size()));
     Require(std::memcmp(recovered.data(), filled.data(), filled.size()) == 0);
 
+    std::array<unsigned char, KeyBytes - 3> singleFill {};
+    for (std::size_t i = 0; i < singleFill.size(); ++i) singleFill[i] = static_cast<unsigned char>(i * 11 + 5);
+    Require(RSA_private_encrypt_nid_disambig1_nid_postfix(singleFill.size(), singleFill.data(), signature.data(), rsa,
+        LibreSsl3RsaPaddingX931) == KeyBytes);
+    Require(std::memcmp(signature.data(), SingleFillSignature, KeyBytes) == 0);
+    recovered.fill(0);
+    Require(RSA_public_decrypt_nid_disambig1_nid_postfix(KeyBytes, signature.data(), recovered.data(), rsa,
+        LibreSsl3RsaPaddingX931) == static_cast<int>(singleFill.size()));
+    Require(std::memcmp(recovered.data(), singleFill.data(), singleFill.size()) == 0);
+
     std::array<unsigned char, KeyBytes - 1> tooLong {};
     Require(RSA_private_encrypt_nid_disambig1_nid_postfix(tooLong.size(), tooLong.data(), signature.data(), rsa,
         LibreSsl3RsaPaddingX931) == -1);
@@ -413,8 +434,7 @@ void Signatures() {
         std::memcpy(corrupted.data(), test.signature, KeyBytes);
         corrupted[KeyBytes - 1] ^= 0x40;
         Require(EVP_PKEY_verify_nid_postfix(context, corrupted.data(), KeyBytes, test.digestBytes, test.digestSize) == 0);
-        Require(ERR_get_error_nid_postfix() != 0);
-        ERR_clear_error_nid_postfix();
+        ExpectErrors({RsaCode(137), RsaCode(114)});
         EVP_PKEY_CTX_free_nid_postfix(context);
     }
 
@@ -521,6 +541,32 @@ void PssArguments() {
         RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, encoded.data(), nullptr, sha256, nullptr, -1);
     });
     ERR_clear_error_nid_postfix();
+    bool unsettled = false;
+    try {
+        RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, encoded.data(), Sha256Message0, sha256, nullptr,
+            std::numeric_limits<int>::max());
+    } catch (const std::exception& error) {
+        unsettled = std::string_view(error.what()).find("not implemented") != std::string_view::npos;
+    }
+    Require(unsettled);
+    ExpectErrors({});
+
+    auto* small = NewRsa(SmallModulus, sizeof(SmallModulus), SmallPrivateExponent, sizeof(SmallPrivateExponent));
+    const auto* sha512 = reinterpret_cast<const LibreSsl3::DigestMethod*>(EVP_sha512_nid_postfix());
+    std::array<unsigned char, 64> smallBlock {};
+    std::array<unsigned char, 64> sha512Hash {};
+    Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(small, smallBlock.data(), sha512Hash.data(), sha512, nullptr,
+        -1) == 0);
+    ExpectErrors({RsaCode(110)});
+    Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(small, smallBlock.data(), sha512Hash.data(), sha512, nullptr,
+        0) == 0);
+    ExpectErrors({RsaCode(110)});
+    GuestFaults([&] {
+        RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(small, smallBlock.data(), sha512Hash.data(), sha512, nullptr, -2);
+    });
+    ExpectErrors({});
+    RSA_free_nid_disambig1_nid_postfix(small);
+
     Require(RSA_padding_add_PKCS1_PSS_mgf1_nid_postfix(rsa, encoded.data(), Sha256Message0, sha256, nullptr, -1) == 1);
     Require(encoded[KeyBytes - 1] == 0xbc);
     Require(LibreSsl3::RsaVerifyPkcs1PssMgf1_nid_no_patch(rsa, Sha256Message0, sha256, sha256, encoded.data(), -1) == 1);
