@@ -145,8 +145,10 @@ int main() {
         check("NOTRACK preserves final narrow REX", {0x3e, 0x48, 0x40, 0x8b, 0x05, 0xf7, 0, 0, 0}, false);
         check("REP-prefixed indirect call", {0xf3, 0xff, 0x15, 0xf9, 0, 0, 0}, true);
         check("REP-prefixed indirect tail jump", {0xf3, 0xff, 0x25, 0xf9, 0, 0, 0}, true);
-        check("operand-size indirect call", {0x66, 0xff, 0x15, 0xf9, 0, 0, 0}, true);
-        check("operand-size push memory", {0x66, 0xff, 0x35, 0xf9, 0, 0, 0}, true);
+        check("operand-size indirect call", {0x66, 0xff, 0x15, 0xf9, 0, 0, 0}, false);
+        check("operand-size indirect jump", {0x66, 0xff, 0x25, 0xf9, 0, 0, 0}, false);
+        check("REX.W overrides operand size on an indirect call", {0x66, 0x48, 0xff, 0x15, 0xf8, 0, 0, 0}, true);
+        check("operand-size push memory", {0x66, 0xff, 0x35, 0xf9, 0, 0, 0}, false);
         check("REX.W overrides operand size on a pointer load", {0x66, 0x48, 0x8b, 0x05, 0xf8, 0, 0, 0}, true);
         check("operand-size load without REX.W", {0x66, 0x8b, 0x05, 0xf9, 0, 0, 0}, false);
         check("operand-size after REX.W leaves a narrow load", {0x48, 0x66, 0x8b, 0x05, 0xf8, 0, 0, 0}, false);
@@ -184,12 +186,9 @@ int main() {
             check(name + " increment", ripInstruction({segment}, 0xff, 0x05), false);
             check(name + " decrement", ripInstruction({segment}, 0xff, 0x0d), false);
             check(name + " narrow load", ripInstruction({segment}, 0x8b, 0x05), false);
-            for (const std::uint8_t flat : {0x66, 0xf3}) {
-                const auto suffix = " flat prefix " + std::to_string(flat);
-                check(name + " before" + suffix, ripInstruction({segment, flat}, 0xff, 0x15), true);
-                check(name + " after" + suffix, ripInstruction({flat, segment}, 0xff, 0x15), true);
-            }
-            for (const std::uint8_t unsupported : {0x64, 0x65, 0xf0}) {
+            check(name + " before REP", ripInstruction({segment, 0xf3}, 0xff, 0x15), true);
+            check(name + " after REP", ripInstruction({0xf3, segment}, 0xff, 0x15), true);
+            for (const std::uint8_t unsupported : {0x64, 0x65, 0x66, 0xf0}) {
                 const auto suffix = " unsupported prefix " + std::to_string(unsupported);
                 check(name + " before" + suffix, ripInstruction({segment, unsupported}, 0xff, 0x15), false);
                 check(name + " after" + suffix, ripInstruction({unsupported, segment}, 0xff, 0x15), false);
