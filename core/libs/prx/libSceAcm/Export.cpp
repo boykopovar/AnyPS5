@@ -616,15 +616,19 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput(AcmBatchInfo* batch, std::uint32_t m
     const auto blockSize = source.blockSize;
     if (blockSize != 128 && blockSize != 256 && blockSize != 512 && blockSize != 1024) return SCE_ACM_ERROR_BAD_POINTER;
     constexpr std::size_t SmallOutputs = 16;
-    SmallStorage<AcmReverbFilter, SmallOutputs> cachedFilters(outputCount);
+    constexpr std::uint32_t MaxCachedOutputs = 256;
+    const bool cacheReverb = outputCount <= MaxCachedOutputs;
+    SmallStorage<AcmReverbFilter, SmallOutputs> cachedFilters(cacheReverb ? outputCount : 0);
     for (std::uint32_t base = 0; base < outputCount; base += 16) {
         const std::uint32_t chunkCount = std::min<std::uint32_t>(16u, outputCount - base);
         std::array<const AcmReverbFilter*, 16> filterPtrs;
         if (!GuestCopyIn_nid_no_patch(filterPtrs.data(), filters + base, chunkCount * sizeof(filterPtrs[0]))) return SCE_ACM_ERROR_BAD_POINTER;
         for (std::uint32_t i = 0; i < chunkCount; ++i) {
-            if (!filterPtrs[i] || !loadGuest(cachedFilters[base + i], filterPtrs[i]) || cachedFilters[base + i].blockCount == 0) {
+            AcmReverbFilter loaded{};
+            if (!filterPtrs[i] || !loadGuest(loaded, filterPtrs[i]) || loaded.blockCount == 0) {
                 return SCE_ACM_ERROR_BAD_POINTER;
             }
+            if (cacheReverb) cachedFilters[base + i] = loaded;
         }
     }
     const auto blockCount = source.blockCount;
@@ -669,8 +673,8 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput(AcmBatchInfo* batch, std::uint32_t m
     work.offset += 8;
     const auto available = nextAvailableBlocks;
     const auto start = current >= blockCount ? current - blockCount : current;
-    SmallStorage<AcmReverbOutput, SmallOutputs> cachedOutputs(outputCount);
-    SmallStorage<float, SmallOutputs> cachedGains(outputCount);
+    SmallStorage<AcmReverbOutput, SmallOutputs> cachedOutputs(cacheReverb ? outputCount : 0);
+    SmallStorage<float, SmallOutputs> cachedGains(cacheReverb ? outputCount : 0);
     std::uint64_t flags = 0;
     std::uint32_t smallestBlockCount = blockCount;
     for (std::uint32_t channel = 0; channel < channelCount; ++channel) {
@@ -679,17 +683,27 @@ int APS5_VABI sceAcm_ConvReverb_SharedInput(AcmBatchInfo* batch, std::uint32_t m
         std::array<ReverbEntry, 8> entries{};
         std::uint32_t entryCount = 0;
         for (std::uint32_t outputIndex = 0; outputIndex < outputCount; ++outputIndex) {
-            const AcmReverbFilter& filter = cachedFilters[outputIndex];
-            if (channel == 0) {
-                const AcmReverbOutput* outputPointer = nullptr;
-                float gain = 1.0f;
-                if (!loadGuest(outputPointer, outputs + outputIndex) || !outputPointer || !loadGuest(cachedOutputs[outputIndex], outputPointer) || (gains && !loadGuest(gain, gains + outputIndex))) {
+            AcmReverbFilter uncachedFilter{};
+            if (!cacheReverb) {
+                const AcmReverbFilter* filterPointer = nullptr;
+                if (!loadGuest(filterPointer, filters + outputIndex) || !filterPointer || !loadGuest(uncachedFilter, filterPointer)) {
                     return SCE_ACM_ERROR_BAD_POINTER;
                 }
-                cachedGains[outputIndex] = gain;
             }
-            const AcmReverbOutput& output = cachedOutputs[outputIndex];
-            const float gain = cachedGains[outputIndex];
+            const AcmReverbFilter& filter = cacheReverb ? cachedFilters[outputIndex] : uncachedFilter;
+            AcmReverbOutput uncachedOutput{};
+            float uncachedGain = 1.0f;
+            if (!cacheReverb || channel == 0) {
+                const AcmReverbOutput* outputPointer = nullptr;
+                AcmReverbOutput& dstOutput = cacheReverb ? cachedOutputs[outputIndex] : uncachedOutput;
+                float& dstGain = cacheReverb ? cachedGains[outputIndex] : uncachedGain;
+                dstGain = 1.0f;
+                if (!loadGuest(outputPointer, outputs + outputIndex) || !outputPointer || !loadGuest(dstOutput, outputPointer) || (gains && !loadGuest(dstGain, gains + outputIndex))) {
+                    return SCE_ACM_ERROR_BAD_POINTER;
+                }
+            }
+            const AcmReverbOutput& output = cacheReverb ? cachedOutputs[outputIndex] : uncachedOutput;
+            const float gain = cacheReverb ? cachedGains[outputIndex] : uncachedGain;
             const auto filterChannels = filter.channelCount;
             if (!filter.channels || !output.workspace || !output.samples || filter.blockSize != blockSize || output.blockSize != blockSize || filterChannels == 0 || output.channelCount != std::max(channelCount, filterChannels)) return SCE_ACM_ERROR_BAD_POINTER;
             if (filterChannels != channelCount && channelCount != 1 && filterChannels != 1) return SCE_ACM_ERROR_BAD_POINTER;
