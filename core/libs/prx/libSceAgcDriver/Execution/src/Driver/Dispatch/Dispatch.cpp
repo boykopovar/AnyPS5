@@ -442,6 +442,7 @@ void Driver::dispatch(QueueState& queue, std::span<const std::uint32_t> packet, 
         const auto readStart = std::chrono::steady_clock::now();
         resolved = readDispatchArguments(submission.queue, indirectArguments, packet[4]);
         countIndirect(IndirectFillKernel, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - readStart).count());
+        stopOverLimit(queue, resolved, indirectArguments, submission);
         packet = resolved;
         indirectArguments = 0;
     }
