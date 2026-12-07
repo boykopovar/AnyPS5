@@ -768,10 +768,16 @@ jobs:
         run: |
           cpus=$(nproc)
           busy=$(awk '{ printf "%d", $1 + 0.5 }' /proc/loadavg)
-          tests=$(( cpus - busy ))
-          tests=$(( tests < 4 ? 4 : tests ))
+          test_load=()
+          if [ "$cpus" -eq 1 ]; then
+            tests=1
+          else
+            tests=$(( cpus - busy ))
+            tests=$(( tests < 4 ? 4 : tests ))
+            test_load=(--test-load "$cpus")
+          fi
           echo "cpus=$cpus load=$busy -> tests $tests"
-          CTEST_PARALLEL_LEVEL=$tests python3 tools/select_tests.py ctest build --test-load "$(nproc)" --output-on-failure --timeout 120 --output-log ctest.log --output-junit ctest.xml
+          CTEST_PARALLEL_LEVEL=$tests python3 tools/select_tests.py ctest build "${test_load[@]}" --output-on-failure --timeout 120 --output-log ctest.log --output-junit ctest.xml
         env:
           ANYPS5_REQUIRE_VULKAN: 1
           GALLIUM_OVERRIDE_CPU_CAPS: avx
@@ -995,7 +1001,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ needs.eligibility.outputs.sha }}
-        run: git diff --name-only -z "$BASE" HEAD -- > changed.txt
+        run: git diff --no-renames --name-only -z "$BASE" HEAD -- > changed.txt
       - name: Build and run changed core/libs tests
         if: github.event_name == 'pull_request'
         shell: cmd

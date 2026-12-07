@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTURE_HPP
 
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Mutex.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
@@ -9,6 +10,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/TextureDetiler.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <bit>
@@ -44,6 +46,30 @@ private:
 
 class StorageTexture;
 struct HostImportCopy;
+
+class StorageImageFormatCache {
+public:
+    bool ColorAttachment(const Context& context, VkFormat format);
+    std::optional<VkImageFormatProperties> Properties(const Context& context, const VkImageCreateInfo& image);
+
+private:
+    struct Key {
+        std::uintptr_t physical;
+        std::uintptr_t query;
+        VkFormat format;
+        VkImageType type;
+        VkImageTiling tiling;
+        VkImageUsageFlags usage;
+        VkImageCreateFlags flags;
+        std::vector<VkFormat> viewFormats;
+
+        auto operator<=>(const Key&) const = default;
+    };
+
+    AgcDriver::Mutex mutex;
+    std::map<std::tuple<std::uintptr_t, std::uintptr_t, VkFormat>, bool> colorAttachments;
+    std::map<Key, std::optional<VkImageFormatProperties>> formats;
+};
 
 bool LabelTrapBypassed();
 bool LabelTrapResolveWaits(std::uint64_t address, std::size_t bytes);
@@ -143,6 +169,7 @@ public:
     // Whether this texture is a view of a storage image (no snapshot of its own).
     bool ViewsStorageImage() const { return storageSource != nullptr; }
     const StorageTexture* StorageSource() const { return storageSource.get(); }
+    const OwnedImage* Owner() const { return owned.get(); }
     const std::shared_ptr<StorageTexture>& SharedStorageSource() const { return storageSource; }
     // The last key scan of the sampled surface (ProvedClearKeys), for surfaces whose keys are not
     // the source image's own (snapshots, views over other metadata); one per cache entry, so every
@@ -170,7 +197,7 @@ private:
     bool refreshSrgbExpand();
     void createFirstLayerView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
     void prepareBaseLevelView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
-    void prepareSrgbView(const GuestTextureResource& descriptor, VkImageViewCreateInfo viewInfo);
+    void prepareSrgbView(VkImageViewCreateInfo viewInfo);
 
     // Held by value: cached textures outlive the Context of the draw that created them.
     Context context;
@@ -236,7 +263,11 @@ public:
     };
 
     void assign(std::size_t size, bool flag) {
-        words.assign((size + WordBits - 1u) / WordBits, flag ? ~std::uint64_t{0} : 0u);
+        const auto wordCount = (size + WordBits - 1u) / WordBits;
+        const auto retainedWords = std::min(words.size(), wordCount);
+        const auto fillWord = flag ? ~std::uint64_t{0} : 0u;
+        words.resize(wordCount, fillWord);
+        std::fill_n(words.begin(), retainedWords, fillWord);
         if (flag && size % WordBits != 0u) words.back() &= (std::uint64_t{1} << (size % WordBits)) - 1u;
         count = size;
     }
@@ -660,6 +691,8 @@ public:
     std::uint64_t BudgetBytes() const;
     std::size_t OriginalSnapshotBytes() const { return original.capacity(); }
     VkDeviceSize AllocationBytes() const { return memoryBytes; }
+    VkDeviceSize AllocationFootprint() const { return imageAllocation.Footprint(); }
+    bool StandaloneAllocation() const { return imageAllocation && !imageAllocation.Slab(); }
     bool AnyLayerPending() const;
 
 private:
