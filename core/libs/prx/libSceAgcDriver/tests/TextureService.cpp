@@ -1061,6 +1061,7 @@ void servingTests(const Device& device) {
         }
         for (auto record = begin; record < end; ++record) Require(pass.present.contains(record), "record " + std::to_string(record) + " of the table being served is missing from the key table");
         fixture.results = pass.results;
+        recorder.Keep(pass.results);
         fixture.Dispatch(recorder, 0xb00u + static_cast<std::uint32_t>(passes.size()));
         passes.push_back(std::move(pass));
     };
@@ -1799,7 +1800,9 @@ void stateConsistencyTests(const Device& device) {
             SetAllocationFailureCountdown_nid_no_patch(-1);
             Require(service.Find(key) == fixture.table->Find(key), "a failed bindless placement split host and shader keys");
             service.Serve(served, recorder);
-            Require(service.Find(key).has_value(), "a bindless entry could not retry failed placement");
+            const auto retried = service.Find(key);
+            Require(retried.has_value() && retried == fixture.table->Find(key), "a bindless entry could not retry failed placement");
+            Require(retried->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, retried->slot), "a retried bindless placement did not install a live sampled image");
             recorder.Sync();
         }
         Require(failed != 0u, "the fixture did not inject a bindless placement failure");
