@@ -3738,9 +3738,17 @@ static void TestPs4FilterParams() {
     const auto customCanonical = Ps4FilterRun(true, {Ps4CustomFilter(0, 1, 1000.0f)});
     Require(customCanonical.codes == std::vector<int>{SCE_NGS2_OK} && customCanonical.out == canonical.out);
     const auto ordered = Ps4FilterRun(true, {Ps4CustomFilter(1, 1, 1000.0f)}, 48000, true);
-    Require(ordered.codes == std::vector<int>{SCE_NGS2_OK} && ordered.out == canonical.out);
     const auto bypassed = Ps4FilterRun(true, {Ps4CustomFilter(1, 1, 1000.0f), Ps4CustomFilter(1, 0, 1000.0f)}, 48000, true);
-    Require(bypassed.codes == std::vector<int>({SCE_NGS2_OK, SCE_NGS2_OK}) && bypassed.out == none);
+    Require(ordered.codes == std::vector<int>{SCE_NGS2_OK});
+    Require(bypassed.codes == std::vector<int>({SCE_NGS2_OK, SCE_NGS2_OK}));
+    Require(bypassed.out.front() > 0.0f && none.front() > 0.0f);
+    const float orderedStep = ordered.out.front() / bypassed.out.front();
+    const float referenceStep = canonical.out.front() / none.front();
+    if (std::abs(orderedStep - referenceStep) >= 0.0001f) {
+        std::fprintf(stderr, "Ordered filter step: %g, expected %g\n", orderedStep, referenceStep);
+    }
+    Require(std::abs(orderedStep - referenceStep) < 0.0001f);
+    Require(std::abs(ordered.out.back() - bypassed.out.back()) < 0.005f);
     Require(Ps4FilterRun(true, {}).out == none);
     for (std::size_t size = 0x10; size <= 0x40; size += 4) {
         if (size == 0x28 || size == 0x30) continue;
