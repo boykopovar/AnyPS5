@@ -219,17 +219,23 @@ void TestGuestPointers() {
     RequireRejected([&] { SSL_CTX_free_nid_postfix(unmappedContext); });
     RequireRejected([&] { SSL_new_nid_postfix(unmappedContext); });
     RequireRejected([&] { SSL_free_nid_postfix(unmappedSsl); });
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(unmappedSsl, unmappedContext); });
+    RequireRejected([&] { SSL_set_bio_nid_postfix(unmappedSsl, nullptr, nullptr); });
     RequireRejected([&] { SSL_set_fd_nid_postfix(unmappedSsl, 7); });
     RequireRejected([&] { SSL_get_fd_nid_postfix(unmappedSsl); });
 
     LibreSslCtx* ctx = SSL_CTX_new_nid_postfix(TLS_client_method_nid_postfix());
     LibreSslSsl* ssl = SSL_new_nid_postfix(ctx);
     Require(ctx != nullptr && ssl != nullptr);
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(ssl, unmappedContext); });
     LibreSslCtx* readOnlyContext = ReadOnlyCopy(*ctx);
     LibreSslSsl* readOnlySsl = ReadOnlyCopy(*ssl);
     RequireRejected([&] { SSL_CTX_free_nid_postfix(readOnlyContext); });
     RequireRejected([&] { SSL_new_nid_postfix(readOnlyContext); });
     RequireRejected([&] { SSL_free_nid_postfix(readOnlySsl); });
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(readOnlySsl, readOnlyContext); });
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(ssl, readOnlyContext); });
+    RequireRejected([&] { SSL_set_bio_nid_postfix(readOnlySsl, nullptr, nullptr); });
     RequireRejected([&] { SSL_set_fd_nid_postfix(readOnlySsl, 7); });
     Require(std::memcmp(readOnlyContext, ctx, sizeof(*ctx)) == 0 && std::memcmp(readOnlySsl, ssl, sizeof(*ssl)) == 0);
     Require(SSL_get_fd_nid_postfix(readOnlySsl) == -1);
@@ -239,6 +245,7 @@ void TestGuestPointers() {
     LibreSslCtx detached = *ctx;
     detached.internal = reinterpret_cast<LibreSslCtxInternal*>(std::uintptr_t {0x10});
     RequireRejected([&] { SSL_new_nid_postfix(&detached); });
+    RequireRejected([&] { SSL_set_SSL_CTX_nid_postfix(ssl, &detached); });
     detached.references = 1;
     RequireRejected([&] { SSL_CTX_free_nid_postfix(&detached); });
     Require(ctx->references == 3);
