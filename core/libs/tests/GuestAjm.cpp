@@ -2069,13 +2069,13 @@ void RequireInterpolated(const std::vector<std::int16_t>& reference, const std::
     }
 }
 
-void ResampledMp3Job(std::uint32_t context, std::uint32_t instance, const std::uint8_t* input, std::size_t inputSize, std::vector<std::int16_t>& pcm, DecodeSideband& sideband) {
+void ResampledMp3Job(std::uint32_t context, std::uint32_t instance, const std::uint8_t* input, std::size_t inputSize, std::vector<std::int16_t>& pcm, DecodeSideband& sideband, float ratio = 0.5f, std::size_t outputBytes = 0) {
     std::vector<std::uint8_t> batch(4096);
     AjmBatchInfo info{};
     std::int64_t setResult[2] = {-1, -1};
     Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
-    Require(sceAjmBatchJobSetResampleParameters(&info, instance, 0.5f, 1, setResult) == 0);
-    Require(sceAjmBatchJobDecode(&info, instance, input, inputSize, pcm.data(), pcm.size() * sizeof(std::int16_t), &sideband) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, instance, ratio, 1, setResult) == 0);
+    Require(sceAjmBatchJobDecode(&info, instance, input, inputSize, pcm.data(), outputBytes != 0 ? outputBytes : pcm.size() * sizeof(std::int16_t), &sideband) == 0);
     Submit(context, info);
     Require(setResult[0] == 0);
 }
@@ -2094,6 +2094,25 @@ void TestMp3ChannelChangeAfterResamplerDrain(std::uint32_t context) {
     ResampledMp3Job(context, instance, MP3_STEREO, sizeof(MP3_STEREO), pcm, stereo);
     Require(stereo.result == 0 && stereo.inputConsumed == static_cast<std::int32_t>(sizeof(MP3_STEREO)) &&
             stereo.outputWritten == static_cast<std::int32_t>(resampledFrames * 2 * sizeof(std::int16_t)));
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
+void TestMp3PassthroughAfterChannelChange(std::uint32_t context) {
+    constexpr std::size_t frameSamples = 1152;
+    std::uint32_t instance = 0;
+    Require(sceAjmInstanceCreate(context, 0, 0, &instance) == 0);
+    std::vector<std::int16_t> pcm(4 * frameSamples, -12345);
+    DecodeSideband mono{};
+    ResampledMp3Job(context, instance, MP3_MONO, 96, pcm, mono);
+    Require(mono.result == 0 && mono.inputConsumed == 96 && GetResampleInfo(context, instance).samples != 0);
+    std::fill(pcm.begin(), pcm.end(), static_cast<std::int16_t>(-12345));
+    DecodeSideband small{};
+    ResampledMp3Job(context, instance, MP3_STEREO, sizeof(MP3_STEREO), pcm, small, 1.0f, 2 * sizeof(std::int16_t));
+    Require(small.result == 0x10 && small.inputConsumed == 0 && small.outputWritten == 0 && pcm[0] == -12345);
+    DecodeSideband stereo{};
+    ResampledMp3Job(context, instance, MP3_STEREO, sizeof(MP3_STEREO), pcm, stereo, 1.0f);
+    Require(stereo.result == 0 && stereo.inputConsumed == static_cast<std::int32_t>(sizeof(MP3_STEREO)) &&
+            stereo.outputWritten == static_cast<std::int32_t>(frameSamples * 2 * sizeof(std::int16_t)) && pcm[2 * frameSamples] == -12345);
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
@@ -3365,6 +3384,7 @@ int main(int argc, char** argv) {
     TestDecodeSplit(context);
     TestMp3DecodePacketsWithinOutput(context);
     TestMp3ChannelChangeAfterResamplerDrain(context);
+    TestMp3PassthroughAfterChannelChange(context);
     TestGaplessDecode(context);
     TestCodecInfo(context);
     TestGetInfo(context);

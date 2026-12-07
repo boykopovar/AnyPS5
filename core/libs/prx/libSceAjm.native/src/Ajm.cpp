@@ -1167,6 +1167,14 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
             result |= AJM_RESULT_PARTIAL_INPUT;
             break;
         }
+        if (pcmOutputs.produced != 0 && (instance.mp3Channels != frame.channels || instance.mp3SampleRate != frame.sampleRate)) break;
+        if (!instance.resampler.frames.empty() && instance.mp3Channels != frame.channels) {
+            if (ResamplerReady(instance, instance.mp3Channels)) {
+                if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
+                break;
+            }
+            ClearResampler(instance);
+        }
         if (pcmOutputs.Room() < (Resampling(instance) ? 1 : frame.samples) * frame.channels * sampleBytes) {
             if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
             break;
@@ -1175,14 +1183,6 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         if (!input.TryCopy(consumed, frameBytes.data(), frameBytes.size())) {
             if (!progressed) throw std::runtime_error("AJM job input is unreadable");
             break;
-        }
-        if (pcmOutputs.produced != 0 && (instance.mp3Channels != frame.channels || instance.mp3SampleRate != frame.sampleRate)) break;
-        if (!instance.resampler.frames.empty() && instance.mp3Channels != frame.channels) {
-            if (ResamplerReady(instance, instance.mp3Channels)) {
-                if (frames == 0 && pcmOutputs.produced == 0) result |= AJM_RESULT_NOT_ENOUGH_ROOM;
-                break;
-            }
-            ClearResampler(instance);
         }
         packet->data = frameBytes.data();
         packet->size = static_cast<int>(frame.bytes);
