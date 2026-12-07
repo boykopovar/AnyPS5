@@ -35,6 +35,7 @@ public:
     static std::uint64_t MappedSaves();
     static std::uint64_t MappedSaveWindows();
     static std::uint64_t PostponedSaves();
+    static std::uint64_t LoadedBytes();
     static bool AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow);
     static std::optional<std::uint64_t> ParseSetting(std::string_view text, unsigned shift);
 
@@ -70,6 +71,7 @@ private:
     PipelineCacheSynchronization synchronization;
     std::filesystem::path path;
     bool holdsFile = false;
+    bool saving = true;
     std::size_t loadedBytes = 0;
     std::size_t settledBytes = 0;
     std::optional<FileHeader> settledFile;
