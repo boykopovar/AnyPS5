@@ -1039,9 +1039,9 @@ extern "C" bool GuestCopyOut_nid_no_patch(void* destination, const void* source,
         const auto chunkEnd = std::min<std::uintptr_t>(regionEnd, start + bytes);
         if (memory.State != MEM_COMMIT || (memory.Protect & PAGE_GUARD) != 0 ||
             (memory.Protect & (PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) == 0) return false;
-        std::memcpy(target + (address - start), from + (address - start), chunkEnd - address);
         address = chunkEnd;
     }
+    std::memcpy(target, from, bytes);
     return true;
 #elif defined(__linux__)
 #if defined(__x86_64__)
