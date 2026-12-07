@@ -454,8 +454,15 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
     deadCodeEliminator.Eliminate(program);
     dumpIr("srt");
 
+    if (request.target.runtimeBufferDescriptors) {
+        for (const IrBlock* block : program.BlockOrder()) {
+            for (const IrValue* value : block->Instructions()) {
+                if (value->Opcode() == IrOpcode::GetAttribute) throw std::runtime_error("run-time buffer descriptors: a vertex attribute is fetched through the host vertex input state, which reads its V# outside the shader");
+            }
+        }
+    }
     constexpr ResourceTracker resourceTracker;
-    resourceTracker.Track(program, BindlessLowering(request));
+    resourceTracker.Track(program, BindlessLowering(request), request.target.runtimeBufferDescriptors);
     deadCodeEliminator.Eliminate(program);
     dumpIr("resources");
     if (inputInfo.compute != nullptr) ProveImageOverwrites(program, {inputInfo.compute->threadsNum[0], inputInfo.compute->threadsNum[1], inputInfo.compute->threadsNum[2]});
