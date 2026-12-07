@@ -332,7 +332,7 @@ std::string Fields(std::uint32_t word1, std::uint32_t records, std::uint32_t wor
     return "stride " + std::to_string((word1 >> 16u) & 0x3fffu) + (((word1 >> 31u) & 1u) != 0u ? " swizzled" : "") + " NUM_RECORDS " + std::to_string(records) + " word3 " + Hex(word3);
 }
 
-void Dispatch(AgcDriver::VulkanDevice& device, Op op, const std::array<std::uint32_t, 4>& data, std::uint32_t soffset) {
+void Dispatch(AgcDriver::VulkanDevice& device, Op op, const std::array<std::uint32_t, 4>& data, std::uint32_t soffset, std::uint32_t invocations) {
     std::vector<std::uint32_t> userData(13, 0u);
     const auto input = Descriptor(Input.data(), 0u, sizeof(Input), 0x31016facu);
     const auto output = Descriptor(Output.data(), 0u, sizeof(Output), 0x31016facu);
@@ -342,7 +342,7 @@ void Dispatch(AgcDriver::VulkanDevice& device, Op op, const std::array<std::uint
     userData[12] = soffset;
     const auto code = Program(op);
     const std::array<ShaderRecompiler::MemoryRegion, 1> memory{{{reinterpret_cast<std::uintptr_t>(code.data()), std::as_bytes(code)}}};
-    const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
+    const ShaderRecompiler::ShaderComputeStageInfo compute{{invocations, 1, 1}, 0u, {false, false, false}, false, 1};
     ShaderRecompiler::RecompileRequest request{
         {ShaderStage::Compute, reinterpret_cast<std::uintptr_t>(code.data()), code, 0, {}},
         {Lanes, 0, userData, compute, std::nullopt, std::nullopt, memory},
@@ -376,7 +376,7 @@ void Loads(AgcDriver::VulkanDevice& device) {
             Input[lane * 2u + 1u] = rows[lane]->packed & 0xfffu;
         }
         Output.fill(0xdeadbeefu);
-        Dispatch(device, op, Descriptor(Data.data(), word1, records, word3), soffset);
+        Dispatch(device, op, Descriptor(Data.data(), word1, records, word3), soffset, Lanes);
         for (std::size_t lane = 0; lane < rows.size(); ++lane) {
             const auto& row = *rows[lane];
             for (std::uint32_t component = 0; component < (op == Op::LoadDword ? 1u : 4u); ++component) {
@@ -392,7 +392,7 @@ void Loads(AgcDriver::VulkanDevice& device) {
 void Stores(AgcDriver::VulkanDevice& device) {
     for (const auto& row : StoreRows) {
         Slot.fill(Untouched);
-        Dispatch(device, row.op, Descriptor(Slot.data(), 0u, row.records, row.word3), 0u);
+        Dispatch(device, row.op, Descriptor(Slot.data(), 0u, row.records, row.word3), 0u, 1u);
         for (std::uint32_t dword = 0; dword < Slot.size(); ++dword) {
             if (dword < 4u && ((row.pastRange >> dword) & 1u) != 0u) continue;
             const auto expected = dword < 4u && ((row.landed >> dword) & 1u) != 0u ? StoreValue + dword : Untouched;
