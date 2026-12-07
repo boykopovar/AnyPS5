@@ -7,8 +7,9 @@
 #include <algorithm>
 #include <cstring>
 #include <deque>
-#include <map>
 #include <optional>
+#include <utility>
+#include <vector>
 
 namespace Fios {
 namespace {
@@ -31,12 +32,88 @@ struct Op {
     std::int64_t result = 0;
 };
 
+template <typename T>
+class SortedHandleMap {
+public:
+    using Entry = std::pair<SceFiosHandle, T>;
+
+    bool Contains(SceFiosHandle handle) const noexcept {
+        return Find(handle) != nullptr;
+    }
+
+    T* Find(SceFiosHandle handle) noexcept {
+        if (entries.empty() || handle < entries.front().first || handle > entries.back().first) return nullptr;
+        if (entries.back().first == handle) return &entries.back().second;
+        const auto it = std::lower_bound(entries.begin(), entries.end(), handle,
+                                         [](const Entry& entry, SceFiosHandle key) { return entry.first < key; });
+        return it != entries.end() && it->first == handle ? &it->second : nullptr;
+    }
+
+    const T* Find(SceFiosHandle handle) const noexcept {
+        if (entries.empty() || handle < entries.front().first || handle > entries.back().first) return nullptr;
+        if (entries.back().first == handle) return &entries.back().second;
+        const auto it = std::lower_bound(entries.begin(), entries.end(), handle,
+                                         [](const Entry& entry, SceFiosHandle key) { return entry.first < key; });
+        return it != entries.end() && it->first == handle ? &it->second : nullptr;
+    }
+
+    void Insert(SceFiosHandle handle, T value) {
+        if (entries.empty() || handle > entries.back().first) {
+            entries.emplace_back(handle, std::move(value));
+            return;
+        }
+        const auto it = std::lower_bound(entries.begin(), entries.end(), handle,
+                                         [](const Entry& entry, SceFiosHandle key) { return entry.first < key; });
+        if (it != entries.end() && it->first == handle) {
+            it->second = std::move(value);
+        } else {
+            entries.emplace(it, handle, std::move(value));
+        }
+    }
+
+    bool Erase(SceFiosHandle handle) noexcept {
+        if (entries.empty() || handle < entries.front().first || handle > entries.back().first) return false;
+        if (entries.back().first == handle) {
+            entries.pop_back();
+            return true;
+        }
+        const auto it = std::lower_bound(entries.begin(), entries.end(), handle,
+                                         [](const Entry& entry, SceFiosHandle key) { return entry.first < key; });
+        if (it == entries.end() || it->first != handle) return false;
+        entries.erase(it);
+        return true;
+    }
+
+    std::optional<T> Take(SceFiosHandle handle) noexcept {
+        if (entries.empty() || handle < entries.front().first || handle > entries.back().first) return std::nullopt;
+        if (entries.back().first == handle) {
+            T taken = std::move(entries.back().second);
+            entries.pop_back();
+            return taken;
+        }
+        const auto it = std::lower_bound(entries.begin(), entries.end(), handle,
+                                         [](const Entry& entry, SceFiosHandle key) { return entry.first < key; });
+        if (it == entries.end() || it->first != handle) return std::nullopt;
+        T taken = std::move(it->second);
+        entries.erase(it);
+        return taken;
+    }
+
+    void Clear() noexcept { entries.clear(); }
+    void Swap(SortedHandleMap& other) noexcept { entries.swap(other.entries); }
+    std::vector<Entry>& Entries() noexcept { return entries; }
+    const std::vector<Entry>& Entries() const noexcept { return entries; }
+
+private:
+    std::vector<Entry> entries;
+};
+
 struct State {
     std::mutex mutex;
     TimedWait::Condition finished;
-    std::map<SceFiosHandle, std::shared_ptr<Op>> ops;
-    std::map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
-    std::map<SceFiosHandle, std::shared_ptr<DirectoryHandle>> directories;
+    SortedHandleMap<std::shared_ptr<Op>> ops;
+    SortedHandleMap<std::shared_ptr<FileHandle>> files;
+    SortedHandleMap<std::shared_ptr<DirectoryHandle>> directories;
     std::deque<SceFiosOp> pending;
     SceFiosHandle lastHandle = 0;
     bool initialized = false;
@@ -53,7 +130,7 @@ State& Global() {
 thread_local std::optional<SceFiosOpAttr> g_threadAttr;
 
 bool HandleInUse(const State& state, SceFiosHandle handle) {
-    return state.ops.count(handle) != 0 || state.files.count(handle) != 0 || state.directories.count(handle) != 0;
+    return state.ops.Contains(handle) || state.files.Contains(handle) || state.directories.Contains(handle);
 }
 
 SceFiosHandle NextHandle(State& state) {
@@ -81,14 +158,7 @@ void Finish(const std::shared_ptr<Op>& op, const Completion& completion) {
     if (callback != nullptr) callback(context, op->id, SCE_FIOS_OPEVENT_COMPLETE, completion.error);
 }
 
-void Run(const std::shared_ptr<Op>& op) {
-    Work work;
-    bool cancelled = false;
-    {
-        const std::lock_guard lock(Global().mutex);
-        work = std::move(op->work);
-        cancelled = op->cancelled;
-    }
+void RunWork(const std::shared_ptr<Op>& op, Work work, bool cancelled) {
     Completion completion;
     if (cancelled || !work) {
         completion.error = SCE_FIOS_ERROR_CANCELLED;
@@ -107,8 +177,8 @@ void Run(const std::shared_ptr<Op>& op) {
 }
 
 std::shared_ptr<Op> FindOp(State& state, SceFiosOp id) {
-    const auto found = state.ops.find(id);
-    return found == state.ops.end() ? nullptr : found->second;
+    const auto* found = state.ops.Find(id);
+    return found == nullptr ? nullptr : *found;
 }
 
 void FireDelete(const std::shared_ptr<Op>& op) {
@@ -127,17 +197,6 @@ bool CancelQueued(const std::shared_ptr<Op>& op) {
     completion.error = SCE_FIOS_ERROR_CANCELLED;
     Finish(op, completion);
     return true;
-}
-
-void RunIfQueued(const std::shared_ptr<Op>& op) {
-    {
-        const std::lock_guard lock(Global().mutex);
-        if (op->done || !op->queued) return;
-        auto& pending = Global().pending;
-        pending.erase(std::remove(pending.begin(), pending.end(), op->id), pending.end());
-        op->queued = false;
-    }
-    Run(op);
 }
 
 }
@@ -188,6 +247,7 @@ std::uint64_t TimespecToDate(std::int64_t seconds, std::int64_t nanoseconds) {
 SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work) {
     auto op = std::make_shared<Op>();
     bool runNow = false;
+    Work immediateWork;
     SceFiosOpAttr given{};
     if (attr != nullptr && !CopyIn(&given, attr, sizeof(given))) return SCE_FIOS_ERROR_BAD_PTR;
     {
@@ -203,16 +263,18 @@ SceFiosOp Submit(const SceFiosOpAttr* attr, OpInfo info, Work work) {
         op->offset = info.offset;
         op->request = info.request;
         op->buffer = info.buffer;
-        op->work = std::move(work);
-        state.ops[id] = op;
         if (state.suspendCount > 0) {
+            op->work = std::move(work);
             op->queued = true;
             state.pending.push_back(id);
+            state.ops.Insert(id, op);
         } else {
+            state.ops.Insert(id, op);
+            immediateWork = std::move(work);
             runNow = true;
         }
     }
-    if (runNow) Run(op);
+    if (runNow) RunWork(op, std::move(immediateWork), false);
     return op->id;
 }
 
@@ -253,19 +315,37 @@ std::int64_t SyncCount(SceFiosOp op) {
 
 bool SyncWait(SceFiosOp op, Completion& completion) {
     std::shared_ptr<Op> found;
-    {
-        const std::lock_guard lock(Global().mutex);
-        found = FindOp(Global(), op);
-    }
-    if (!found) return false;
-    RunIfQueued(found);
+    Work queuedWork;
+    bool runQueued = false;
+    bool erased = false;
     {
         std::unique_lock lock(Global().mutex);
-        Global().finished.Wait(lock, [&] { return found->done; });
-        completion.error = found->error;
-        completion.result = found->result;
+        found = FindOp(Global(), op);
+        if (!found) return false;
+        if (!found->done && found->queued) {
+            auto& pending = Global().pending;
+            pending.erase(std::remove(pending.begin(), pending.end(), found->id), pending.end());
+            found->queued = false;
+            queuedWork = std::move(found->work);
+            runQueued = true;
+        } else {
+            Global().finished.Wait(lock, [&] { return found->done; });
+            completion.error = found->error;
+            completion.result = found->result;
+            erased = Global().ops.Erase(op);
+        }
     }
-    DeleteOp(op);
+    if (runQueued) {
+        RunWork(found, std::move(queuedWork), false);
+        {
+            std::unique_lock lock(Global().mutex);
+            Global().finished.Wait(lock, [&] { return found->done; });
+            completion.error = found->error;
+            completion.result = found->result;
+            erased = Global().ops.Erase(op);
+        }
+    }
+    if (erased) FireDelete(found);
     return true;
 }
 
@@ -286,7 +366,7 @@ bool DeleteOp(SceFiosOp op) {
     {
         std::unique_lock lock(Global().mutex);
         Global().finished.Wait(lock, [&] { return found->done; });
-        if (Global().ops.erase(op) == 0) return false;
+        if (!Global().ops.Erase(op)) return false;
     }
     FireDelete(found);
     return true;
@@ -355,7 +435,7 @@ void* OpBuffer(SceFiosOp op) {
 template<typename TMap>
 std::uint32_t ListKeys(const TMap& map, SceFiosHandle* out, std::uint32_t capacity) {
     std::uint32_t index = 0;
-    for (const auto& entry : map) {
+    for (const auto& entry : map.Entries()) {
         if (out != nullptr && index < capacity) out[index] = entry.first;
         ++index;
     }
@@ -382,23 +462,20 @@ SceFiosFH AddFile(std::shared_ptr<FileHandle> file) {
     const std::lock_guard lock(Global().mutex);
     const SceFiosHandle id = NextHandle(Global());
     if (id == 0) return SCE_FIOS_ERROR_CANT_ALLOCATE_FH;
-    Global().files[id] = std::move(file);
+    Global().files.Insert(id, std::move(file));
     return id;
 }
 
 std::shared_ptr<FileHandle> FindFile(SceFiosFH handle) {
     const std::lock_guard lock(Global().mutex);
-    const auto found = Global().files.find(handle);
-    return found == Global().files.end() ? nullptr : found->second;
+    const auto* found = Global().files.Find(handle);
+    return found == nullptr ? nullptr : *found;
 }
 
 std::shared_ptr<FileHandle> RemoveFile(SceFiosFH handle) {
     const std::lock_guard lock(Global().mutex);
-    const auto found = Global().files.find(handle);
-    if (found == Global().files.end()) return nullptr;
-    auto file = std::move(found->second);
-    Global().files.erase(found);
-    return file;
+    auto taken = Global().files.Take(handle);
+    return taken ? std::move(*taken) : nullptr;
 }
 
 std::uint32_t ListFiles(SceFiosFH* out, std::uint32_t capacity) {
@@ -407,12 +484,12 @@ std::uint32_t ListFiles(SceFiosFH* out, std::uint32_t capacity) {
 }
 
 void CloseAllFiles() {
-    std::map<SceFiosHandle, std::shared_ptr<FileHandle>> files;
+    SortedHandleMap<std::shared_ptr<FileHandle>> files;
     {
         const std::lock_guard lock(Global().mutex);
-        files.swap(Global().files);
+        files.Swap(Global().files);
     }
-    for (auto& entry : files) {
+    for (auto& entry : files.Entries()) {
         const std::lock_guard lock(entry.second->mutex);
         if (entry.second->descriptor >= 0) sceKernelClose(entry.second->descriptor);
         entry.second->descriptor = -1;
@@ -423,23 +500,20 @@ SceFiosDH AddDirectory(std::shared_ptr<DirectoryHandle> directory) {
     const std::lock_guard lock(Global().mutex);
     const SceFiosHandle id = NextHandle(Global());
     if (id == 0) return SCE_FIOS_ERROR_CANT_ALLOCATE_DH;
-    Global().directories[id] = std::move(directory);
+    Global().directories.Insert(id, std::move(directory));
     return id;
 }
 
 std::shared_ptr<DirectoryHandle> FindDirectory(SceFiosDH handle) {
     const std::lock_guard lock(Global().mutex);
-    const auto found = Global().directories.find(handle);
-    return found == Global().directories.end() ? nullptr : found->second;
+    const auto* found = Global().directories.Find(handle);
+    return found == nullptr ? nullptr : *found;
 }
 
 std::shared_ptr<DirectoryHandle> RemoveDirectory(SceFiosDH handle) {
     const std::lock_guard lock(Global().mutex);
-    const auto found = Global().directories.find(handle);
-    if (found == Global().directories.end()) return nullptr;
-    auto directory = std::move(found->second);
-    Global().directories.erase(found);
-    return directory;
+    auto taken = Global().directories.Take(handle);
+    return taken ? std::move(*taken) : nullptr;
 }
 
 std::uint32_t ListDirectories(SceFiosDH* out, std::uint32_t capacity) {
@@ -483,10 +557,8 @@ void Terminate() {
     CloseAllFiles();
     const std::lock_guard lock(Global().mutex);
     State& state = Global();
-    state.directories.clear();
-    for (auto found = state.ops.begin(); found != state.ops.end();) {
-        found = found->second->done ? state.ops.erase(found) : std::next(found);
-    }
+    state.directories.Clear();
+    std::erase_if(state.ops.Entries(), [](const auto& entry) { return entry.second->done; });
     state.parameters.clear();
     state.suspendCount = 0;
     state.initialized = false;
@@ -509,21 +581,27 @@ void Suspend() {
 }
 
 void Resume() {
-    std::vector<std::shared_ptr<Op>> ready;
+    struct ReadyOp {
+        std::shared_ptr<Op> op;
+        Work work;
+        bool cancelled = false;
+    };
+    std::vector<ReadyOp> ready;
     {
         const std::lock_guard lock(Global().mutex);
         State& state = Global();
         if (state.suspendCount == 0) return;
         if (--state.suspendCount != 0) return;
+        ready.reserve(state.pending.size());
         for (const SceFiosOp id : state.pending) {
             if (const auto found = FindOp(state, id)) {
                 found->queued = false;
-                ready.push_back(found);
+                ready.push_back(ReadyOp{found, std::move(found->work), found->cancelled});
             }
         }
         state.pending.clear();
     }
-    for (const auto& op : ready) Run(op);
+    for (auto& entry : ready) RunWork(entry.op, std::move(entry.work), entry.cancelled);
 }
 
 std::uint32_t SuspendCount() {
