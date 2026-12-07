@@ -1305,6 +1305,7 @@ struct VulkanDevice::State {
             if (workgroupMemoryLayout != VK_NULL_HANDLE) DeviceFunction<PFN_vkDestroyDescriptorSetLayout>("vkDestroyDescriptorSetLayout")(device, workgroupMemoryLayout, nullptr);
             descriptorCache.reset();
             atomicLockTable.reset();
+            context.bufferPool.reset();
             bufferPool.reset();
             pipelineCache.reset();
             reinterpret_cast<PFN_vkDestroyDevice>(deviceProc(device, "vkDestroyDevice"))(device, nullptr);
