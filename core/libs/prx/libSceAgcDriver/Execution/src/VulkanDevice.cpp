@@ -3093,9 +3093,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     }
     if (std::getenv("APS5_NO_HOST_F32_EXP2") == nullptr) {
         const auto probeStart = std::chrono::steady_clock::now();
-        state->probingFloatControls = true;
         const auto probe = ProbeFloat32HostExp2(*this, Target(), true);
-        state->probingFloatControls = false;
         state->float32HostExp2 = probe.mismatches == 0u;
         std::fprintf(stderr, "[float-controls] f32 exp2: %s (%u of %u probe results not exact, %.0f ms)\n", state->float32HostExp2 ? "host" : "range-reduced", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
@@ -3110,6 +3108,15 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
 void VulkanDevice::startJournalReplay() {
     if (!state->journalReplayPending.exchange(false, std::memory_order_acq_rel)) return;
     state->journalReplay = Graphics::StartPipelineJournalReplay(graphicsContext(), Graphics::PipelineJournalDeviceFingerprint(state->properties), {[this](const ShaderRecompiler::RecompileResult& shader, bool pushConstants) { return ReplayComputePipeline(shader, pushConstants); }});
+}
+
+Graphics::Context VulkanDevice::float32Exp2ProbeContext() const {
+    auto context = graphicsContext();
+    context.deviceProc = state->InstanceFunction<PFN_vkGetDeviceProcAddr>("vkGetDeviceProcAddr");
+    context.functions = nullptr;
+    context.bufferPool.reset();
+    context.cacheReclaim = nullptr;
+    return context;
 }
 
 VulkanDevice::~VulkanDevice() = default;
