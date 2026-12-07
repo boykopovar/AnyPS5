@@ -3546,7 +3546,7 @@ struct Ps4FilterResult {
 };
 
 static int APS5_VABI WriteConstantFilterInput(Ngs2UserFxProcessContext* context) {
-    std::fill_n(context->channel_data[0], context->num_grain_samples, 0.5f);
+    std::fill_n(context->channel_data[0], context->num_grain_samples, 0.25f);
     return SCE_NGS2_OK;
 }
 
@@ -3741,12 +3741,13 @@ static void TestPs4FilterParams() {
     const auto bypassed = Ps4FilterRun(true, {Ps4CustomFilter(1, 1, 1000.0f), Ps4CustomFilter(1, 0, 1000.0f)}, 48000, true);
     Require(ordered.codes == std::vector<int>{SCE_NGS2_OK});
     Require(bypassed.codes == std::vector<int>({SCE_NGS2_OK, SCE_NGS2_OK}));
-    Require(bypassed.out.front() > 0.0f && none.front() > 0.0f);
-    const float orderedStep = ordered.out.front() / bypassed.out.front();
-    const float referenceStep = canonical.out.front() / none.front();
-    if (std::abs(orderedStep - referenceStep) >= 0.0001f) {
-        std::fprintf(stderr, "Ordered filter step: %g, expected %g\n", orderedStep, referenceStep);
-    }
+    constexpr std::size_t firstPcmFrame = 3;
+    Require(none[firstPcmFrame] > 0.0f);
+    const auto onset = std::find_if(bypassed.out.begin(), bypassed.out.end(), [](float sample) { return sample > 0.0f; });
+    Require(onset != bypassed.out.end());
+    Require(std::abs(bypassed.out.back() - 0.25f) < 0.0001f);
+    const float orderedStep = ordered.out[onset - bypassed.out.begin()] / *onset;
+    const float referenceStep = canonical.out[firstPcmFrame] / none[firstPcmFrame];
     Require(std::abs(orderedStep - referenceStep) < 0.0001f);
     Require(std::abs(ordered.out.back() - bypassed.out.back()) < 0.005f);
     Require(Ps4FilterRun(true, {}).out == none);
