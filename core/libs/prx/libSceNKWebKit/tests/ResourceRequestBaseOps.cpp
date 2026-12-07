@@ -1450,6 +1450,88 @@ static void TestGuestPointers() {
         Clear(redirectSource);
     }
 
+    {
+        auto* readOnlyImpl = reinterpret_cast<StringImpl*>(pages.ReadOnly());
+        auto okVal = Make("ok");
+        String okStr(&okVal);
+        okVal.refCount += 2;
+        auto headerReq = MakeRequest();
+        auto& existingHeaders = Headers(headerReq);
+        NKWebKit::WebCoreAbi::HTTPHeaderMap emptyIncoming{};
+
+        NKWebKit::HttpAbi::CommonHeader badCommon{HTTPHeaderName::Accept, String()};
+        badCommon.value.impl = guardImplPtr;
+        existingHeaders.common = {&badCommon, 1, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(&headerReq, &emptyIncoming);
+        }));
+        badCommon.value.impl = readOnlyImpl;
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(&headerReq, &emptyIncoming);
+        }));
+        auto emptyIsoSource = MakeRequest();
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore19ResourceRequestBase17setAsIsolatedCopyERKNS_15ResourceRequestE(&headerReq, &emptyIsoSource);
+        }));
+        badCommon.value.impl = nullptr;
+        existingHeaders.common = {};
+
+        NKWebKit::HttpAbi::UncommonHeader badUncommon{String(), String()};
+        badUncommon.key.impl = guardImplPtr;
+        badUncommon.value.impl = okStr.impl;
+        existingHeaders.uncommon = {&badUncommon, 1, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(&headerReq, &emptyIncoming);
+        }));
+        badUncommon.key.impl = readOnlyImpl;
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(&headerReq, &emptyIncoming);
+        }));
+        badUncommon.key.impl = okStr.impl;
+        badUncommon.value.impl = readOnlyImpl;
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(&headerReq, &emptyIncoming);
+        }));
+        badUncommon.key.impl = nullptr;
+        badUncommon.value.impl = nullptr;
+        existingHeaders.uncommon = {};
+
+        auto trackedCommon = Make("tracked-common");
+        String trackedCommonStr(&trackedCommon);
+        trackedCommon.refCount += 2;
+        _ZN7WebCore19ResourceRequestBase18setHTTPHeaderFieldENS_14HTTPHeaderNameERKN3WTF6StringE(&headerReq, HTTPHeaderName::Accept, &trackedCommonStr);
+        gBodyWriteWatchStart = reinterpret_cast<std::uintptr_t>(&trackedCommon);
+        gBodyWriteWatchEnd = gBodyWriteWatchStart + sizeof(StringImpl);
+        gBodyWriteWatchHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&CountBodyWriteHook);
+        _ZN7WebCore19ResourceRequestBase19setHTTPHeaderFieldsENS_13HTTPHeaderMapE(&headerReq, &emptyIncoming);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        gBodyWriteWatchStart = 0;
+        gBodyWriteWatchEnd = 0;
+        Require(gBodyWriteWatchHits >= 1);
+        Require(trackedCommon.refCount == 4);
+
+        String readOnlyStr{};
+        readOnlyStr.impl = readOnlyImpl;
+        String nullStr{};
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(&headerReq, &readOnlyStr, &nullStr, &nullStr);
+        }));
+        readOnlyStr.impl = nullptr;
+
+        String badExistingFallback{};
+        badExistingFallback.impl = readOnlyImpl;
+        headerReq.responseContentDispositionEncodingFallbackArray = {&badExistingFallback, 1, 1};
+        Require(ThrowsNotImplemented([&] {
+            _ZN7WebCore19ResourceRequestBase50setResponseContentDispositionEncodingFallbackArrayERKN3WTF6StringES4_S4_(&headerReq, &nullStr, &nullStr, &nullStr);
+        }));
+        badExistingFallback.impl = nullptr;
+        headerReq.responseContentDispositionEncodingFallbackArray = {};
+
+        ReleaseRequest(headerReq);
+        ReleaseRequest(emptyIsoSource);
+    }
+
     ReleaseRequest(req);
     Clear(legacy);
 }

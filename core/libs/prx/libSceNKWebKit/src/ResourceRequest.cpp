@@ -274,9 +274,25 @@ void ValidateVector(const TVector& vector, const char* function = "WebCore::Reso
     }
 }
 
-void ReleaseHeaderMap(NKWebKit::HttpAbi::HTTPHeaderMap& map, const char* function = "WebCore::ResourceRequestBase") {
+void OpenStringWrite(NKWebKit::WtfAbi::StringImpl* impl, std::deque<GuestWriteScope>& scopes, const char* function) {
+    if (!impl) return;
+    ValidateGuestStringImpl(impl, function);
+    scopes.emplace_back(impl, sizeof(*impl), function, "null WTF::StringImpl");
+}
+
+void OpenHeaderMapRelease(const NKWebKit::HttpAbi::HTTPHeaderMap& map, std::deque<GuestWriteScope>& scopes, const char* function) {
     ValidateVector(map.common, function);
     ValidateVector(map.uncommon, function);
+    for (unsigned i = 0; i < map.common.size; ++i) OpenStringWrite(map.common.buffer[i].value.impl, scopes, function);
+    for (unsigned i = 0; i < map.uncommon.size; ++i) {
+        OpenStringWrite(map.uncommon.buffer[i].key.impl, scopes, function);
+        OpenStringWrite(map.uncommon.buffer[i].value.impl, scopes, function);
+    }
+}
+
+void ReleaseHeaderMap(NKWebKit::HttpAbi::HTTPHeaderMap& map, const char* function = "WebCore::ResourceRequestBase") {
+    std::deque<GuestWriteScope> scopes;
+    OpenHeaderMapRelease(map, scopes, function);
     for (unsigned i = 0; i < map.common.size; ++i) NKWebKit::WtfAbi::Release(map.common.buffer[i].value.impl);
     for (unsigned i = 0; i < map.uncommon.size; ++i) {
         NKWebKit::WtfAbi::Release(map.uncommon.buffer[i].key.impl);
@@ -296,6 +312,8 @@ void AssignIsolatedHeaderMap(NKWebKit::HttpAbi::HTTPHeaderMap& target, const NKW
         ValidateGuestStringImpl(source.uncommon.buffer[i].key.impl, function);
         ValidateGuestStringImpl(source.uncommon.buffer[i].value.impl, function);
     }
+    std::deque<GuestWriteScope> targetScopes;
+    OpenHeaderMapRelease(target, targetScopes, function);
     NKWebKit::HttpAbi::HTTPHeaderMap copy{};
     copy.common.buffer = static_cast<NKWebKit::HttpAbi::CommonHeader*>(source.common.size ? _ZN3WTF10fastMallocEm(source.common.size * sizeof(NKWebKit::HttpAbi::CommonHeader)) : nullptr);
     copy.common.capacity = source.common.size;
@@ -330,6 +348,11 @@ void SetFallbackArray(ResourceRequestBase& request, const String* first, const S
     auto& vector = *reinterpret_cast<NKWebKit::WtfAbi::Vector<String>*>(&request.responseContentDispositionEncodingFallbackArray);
     if (vector.size > vector.capacity || (vector.size && !vector.buffer)) throw std::invalid_argument("invalid fallback array storage");
     if (vector.size) RequireReadableGuestBytes(vector.buffer, static_cast<std::size_t>(vector.size) * sizeof(String), function);
+    std::deque<GuestWriteScope> scopes;
+    for (unsigned i = 0; i < vector.size; ++i) OpenStringWrite(vector.buffer[i].impl, scopes, function);
+    OpenStringWrite(firstValue.impl, scopes, function);
+    OpenStringWrite(secondValue.impl, scopes, function);
+    OpenStringWrite(thirdValue.impl, scopes, function);
     UpdateResourceRequest(request);
     vector.clear();
     const unsigned count = (firstValue.impl != nullptr) + (secondValue.impl != nullptr) + (thirdValue.impl != nullptr);
@@ -511,6 +534,12 @@ void SetIsolatedCopy(ResourceRequestBase& to, const ResourceRequestBase& from, c
     String initiator = IsolatedString(from.initiatorIdentifier);
 
     UpdateResourceRequest(to);
+    std::deque<GuestWriteScope> targetScopes;
+    OpenStringWrite(to.url.impl, targetScopes, function);
+    OpenStringWrite(to.firstPartyForCookies.impl, targetScopes, function);
+    OpenStringWrite(to.httpMethod.impl, targetScopes, function);
+    OpenStringWrite(to.initiatorIdentifier.impl, targetScopes, function);
+    OpenHeaderMapRelease(HeaderFields(to), targetScopes, function);
     AssignIsolatedURL(to.url, url, from.url);
     to.platformRequestUpdated = false;
     if (to.cachePolicy != from.cachePolicy) {
