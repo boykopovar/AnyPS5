@@ -94,6 +94,7 @@ void Driver::flushBetweenPackets(std::uint32_t queue, std::uint32_t header, bool
         if (!Graphics::Recorder::PendingLabelSince().has_value() && (batchCap() == 0 || Graphics::Recorder::RecordedWorkSinceSubmit() < batchCap())) return;
         const bool nextPacket = !capped && !labelPacket && packetFlush;
         {
+            const Graphics::Recorder::SubmitCauseScope recorderCause(capped ? Graphics::Recorder::SubmitCause::BatchCap : nextPacket ? Graphics::Recorder::SubmitCause::LabelAtPacket : Graphics::Recorder::SubmitCause::LabelDeadline);
             const PerformanceTrace::SubmitCauseScope cause(capped ? SubmitCause::BatchCap : nextPacket ? SubmitCause::Other : SubmitCause::LabelDeadline);
             localDevice->SubmitRecorded(queue == 0);
         }

@@ -185,6 +185,7 @@ struct DrawTail {
     std::shared_ptr<const DrawDecode> relocatedDecode;
     std::shared_ptr<DrawEntry> dataEntry;
     std::uint64_t shapeKey = 0;
+    DrawRelocationPending relocationPending;
     ShaderRecompiler::ShaderPixelStageInfo pixel{};
     std::vector<DrawProgram> writablePrograms;
     const std::vector<DrawProgram>* programs = nullptr;
@@ -495,10 +496,8 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
         std::shared_ptr<const DrawRelocation> relocation;
         bool aliasFirst = false;
         if (drawRelocationEnabled()) {
-            if (DrawFinisher::Busy() && drawRelocationPending.key != 0) DrawFinisher::Get().Drain();
             drawIdentity = drawIdentityKey(queue, *submission.shaders);
             std::lock_guard cacheLock(drawCacheMutex);
-            learnPendingRelocation();
             const auto known = drawRelocations.find(drawIdentity);
             if (known != drawRelocations.end()) {
                 auto& trial = drawRelocationTrials[drawIdentity];
@@ -507,14 +506,15 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 aliasFirst = relocation != nullptr && trial.productive;
             }
         }
-        drawKey = drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), &shapeKey, traceDrawCache() ? &drawKeyComponents : nullptr, aliasFirst ? relocation.get() : nullptr, aliasFirst ? &drawAlias : nullptr);
+        drawKey = drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), &shapeKey, traceDrawCacheDetails() ? &drawKeyComponents : nullptr, aliasFirst ? relocation.get() : nullptr, aliasFirst ? &drawAlias : nullptr);
         DrawPipeline::NoteDrawKey(drawKey, shapeKey);
         if (DrawFinisher::Busy()) {
             bool shapeMatters = false;
             if (DrawFinisher::Overlap() && drawDataHits()) {
                 std::lock_guard peekLock(drawCacheMutex);
                 const auto shape = drawShapes.find(shapeKey);
-                shapeMatters = !drawCache.contains(drawKey) && (shape == drawShapes.end() || !drawCache.contains(shape->second));
+                const bool relocates = drawAlias != 0 && drawAliases.contains(drawAlias);
+                shapeMatters = !relocates && !drawCache.contains(drawKey) && (shape == drawShapes.end() || !drawCache.contains(shape->second));
             }
             const bool drain = !DrawFinisher::Overlap() || DrawFinisher::Get().PendingKey(drawKey, shapeMatters ? shapeKey : 0);
             if (drain) DrawFinisher::Get().Drain();
@@ -535,7 +535,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 drawRegisterKey(queue, *submission.shaders, localDevice->Serial(), nullptr, nullptr, relocation.get(), &drawAlias);
                 cacheLock.lock();
             }
-            if (drawIdentity != 0) drawRelocationPending = {drawKey, drawAlias, drawIdentity};
+            if (drawIdentity != 0) tail.relocationPending = {drawKey, drawAlias, drawIdentity};
             if (drawAlias != 0) relocateDrawEntry(queue, drawAlias, entry, decode, userPatches);
             if (relocation != nullptr) {
                 auto& trial = drawRelocationTrials[drawIdentity];
@@ -546,7 +546,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                     trial.lookups = trial.hits = 0;
                 }
             }
-            if (traceDrawCache()) {
+            if (traceDrawCacheDetails()) {
                 auto& counters = drawEntryCounters;
                 if (traceKeysEvicted.contains(drawKey)) ++counters.absentEvicted;
                 else if (traceKeysSeen.contains(drawKey)) ++counters.absentNeverInserted;
@@ -561,12 +561,12 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
                 if (dataEntry != nullptr) {
                     ++drawEntryCounters.dataHits;
                     drawCacheUseful().fetch_add(1, std::memory_order_relaxed);
-                    drawRelocationPending.donor = dataEntry;
+                    tail.relocationPending.donor = dataEntry;
                 }
             }
         }
-        if (traceDrawCache()) traceDrawKeyLookup(drawKeyComponents, found == drawCache.end());
-        if (traceDrawCache()) {
+        if (traceDrawCacheDetails()) traceDrawKeyLookup(drawKeyComponents, found == drawCache.end());
+        if (traceDrawCacheDetails()) {
             traceInsert(traceKeysSeen, drawKey);
             traceInsert(traceShapes, shapeKey);
         }
@@ -862,7 +862,7 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
             PerformanceTimer finishTiming("Driver.DrawFinish");
             bool finished = false;
             try {
-                const auto verdict = finishDraw(job, finishTiming);
+                const auto verdict = finishDrawAndLearn(job, finishTiming);
                 if (verdict == DrawVerdict::Rejected) {
                     if (!SkipRefusedDraws()) throw std::runtime_error(job.ownRejected);
                     ReportRejectedDraw(job.ownRejected);
@@ -904,7 +904,20 @@ DrawVerdict Driver::draw(QueueState& queue, std::span<const std::uint32_t> packe
     tail.rejected = &rejected;
     tail.split = &split;
     tail.gpuLock = &gpuLock;
-    return finishDraw(tail, timing);
+    return finishDrawAndLearn(tail, timing);
+}
+
+DrawVerdict Driver::finishDrawAndLearn(DrawTail& tail, PerformanceTimer& timing) {
+    struct Finishing {
+        const DrawRelocationPending* previous;
+        ~Finishing() { finishingRelocation = previous; }
+    } finishing{std::exchange(finishingRelocation, &tail.relocationPending)};
+    const auto verdict = finishDraw(tail, timing);
+    if (tail.relocationPending.key != 0) {
+        std::lock_guard cacheLock(drawCacheMutex);
+        learnPendingRelocation(tail.relocationPending);
+    }
+    return verdict;
 }
 
 DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {

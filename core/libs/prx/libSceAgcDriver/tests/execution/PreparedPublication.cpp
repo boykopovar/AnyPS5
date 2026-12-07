@@ -8,14 +8,38 @@
 #include <atomic>
 #include <barrier>
 #include <chrono>
+#include <cstdlib>
 #include <future>
 #include <cstring>
 #include <iostream>
 #include <latch>
 #include <map>
+#include <new>
 #include <optional>
+#include <random>
 #include <semaphore>
 #include <thread>
+#include <vector>
+
+namespace {
+
+thread_local std::size_t allocations = 0;
+
+}
+
+void* operator new(std::size_t size) {
+    ++allocations;
+    if (void* memory = std::malloc(size != 0 ? size : 1)) return memory;
+    throw std::bad_alloc();
+}
+
+void operator delete(void* memory) noexcept {
+    std::free(memory);
+}
+
+void operator delete(void* memory, std::size_t) noexcept {
+    std::free(memory);
+}
 
 namespace {
 
@@ -112,6 +136,117 @@ void Transactions() {
     reader.request_stop();
     reader.join();
     Require(!partial && front.prepared->entries.size() == 200 && pixel->prepared->entries.size() == 200, "concurrent group publication was partial or lost an update");
+}
+
+void RootTransactionFootprint() {
+    ShaderSnapshot shader{};
+    const auto before = allocations;
+    for (unsigned i = 0; i < 4; ++i) {
+        ShaderPreparationTransaction transaction;
+        Require(ShaderPreparationTransaction::CanReuseCommitted(), "an empty transaction was not reusable");
+        transaction.Commit();
+    }
+#ifndef _WIN32
+    Require(allocations == before, "an empty root transaction allocated");
+#endif
+    {
+        ShaderPreparationTransaction transaction;
+        transaction.Edit(shader).rectangleRequested = true;
+        Require(transaction.Tracks(shader) && !ShaderPreparationTransaction::CanReuseCommitted(), "a transaction with changes was reusable");
+    }
+    Require(ShaderPreparationTransaction::CanReuseCommitted(), "an aborted root left its state behind");
+    {
+        ShaderPreparationTransaction transaction;
+        Require(!transaction.Tracks(shader) && ShaderPreparationTransaction::CanReuseCommitted(), "a new root inherited the previous root's changes");
+        transaction.Commit();
+    }
+    Require(!shader.prepared->rectangleRequested, "an aborted root published its changes");
+    std::optional<ShaderPreparationTransaction> open(std::in_place);
+    static_cast<void>(open->Read(shader));
+    open.reset();
+    auto other = std::async(std::launch::async, [&] {
+        ShaderPreparationTransaction transaction;
+        transaction.Edit(shader).rectangleRequested = true;
+        transaction.Commit();
+    });
+    if (other.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+        std::cerr << "a released root kept the writer lock\n";
+        std::_Exit(1);
+    }
+    other.get();
+    Require(shader.prepared->rectangleRequested, "a transaction after a released root did not publish");
+}
+
+void RegistryOrdering() {
+    struct Check {
+        ShaderRegistry registry;
+        std::map<std::uint64_t, std::size_t> reference;
+    };
+    const auto verify = [](const Check& check, std::uint64_t probe, bool full) {
+        Require(check.registry.size() == check.reference.size() && check.registry.empty() == check.reference.empty(), "registry size diverged");
+        const auto found = check.registry.find(probe);
+        const auto expected = check.reference.find(probe);
+        Require((found == check.registry.end()) == (expected == check.reference.end()) && check.registry.contains(probe) == (expected != check.reference.end()), "registry find diverged");
+        if (expected != check.reference.end()) Require(found->first == expected->first && found->second.size() == expected->second, "registry find returned another entry");
+        const auto above = check.registry.upper_bound(probe);
+        const auto expectedAbove = check.reference.upper_bound(probe);
+        Require((above == check.registry.end()) == (expectedAbove == check.reference.end()), "registry upper_bound end diverged");
+        if (expectedAbove != check.reference.end()) {
+            Require(above->first == expectedAbove->first && above->second.size() == expectedAbove->second, "registry upper_bound returned another entry");
+            Require((above == check.registry.begin()) == (expectedAbove == check.reference.begin()), "registry upper_bound begin diverged");
+            if (expectedAbove != check.reference.begin()) {
+                auto before = above;
+                --before;
+                Require(before->first == std::prev(expectedAbove)->first, "registry step back diverged");
+            }
+        }
+        if (!full) return;
+        auto it = check.registry.begin();
+        for (const auto& [address, tag] : check.reference) {
+            Require(it != check.registry.end() && it->first == address && it->second.size() == tag, "registry iteration diverged");
+            ++it;
+        }
+        Require(it == check.registry.end(), "registry iteration did not end");
+    };
+    std::mt19937_64 random(12345);
+    std::vector<std::uint64_t> pool;
+    for (unsigned i = 0; i < 700; ++i) pool.push_back(i % 7 == 0 ? random() : 0x100000000ull + (random() % 400) * 0x1000ull);
+    pool.push_back(0);
+    pool.push_back(~std::uint64_t{0});
+    std::vector<Check> checks(1);
+    for (unsigned step = 0; step < 8000; ++step) {
+        if (step % 1500 == 1499) {
+            checks.push_back(checks.front());
+        }
+        auto& check = checks.front();
+        const auto address = pool[random() % pool.size()];
+        const auto action = random() % 10;
+        if (action < 6) {
+            const std::size_t tag = 1 + random() % 4;
+            if (action < 3) {
+                check.registry[address].resize(tag);
+                check.reference[address] = tag;
+            } else {
+                const auto [position, inserted] = check.registry.emplace(address, ShaderRegistry::mapped_type(tag));
+                Require(inserted == !check.reference.contains(address) && position->first == address, "registry emplace diverged");
+                check.reference.emplace(address, tag);
+            }
+        } else {
+            Require(check.registry.erase(address) == check.reference.erase(address), "registry erase diverged");
+        }
+        for (unsigned probe = 0; probe < 4; ++probe) verify(check, probe == 0 ? address : pool[random() % pool.size()] + (probe == 2 ? 1 : 0), false);
+        if (step % 100 == 0) {
+            for (const auto& other : checks) verify(other, address, true);
+        }
+    }
+    for (const auto& other : checks) {
+        for (const auto probe : pool) verify(other, probe, false);
+        verify(other, 1, true);
+    }
+    checks.front().registry.clear();
+    checks.front().reference.clear();
+    verify(checks.front(), 5, true);
+    Require(checks.back().registry.size() != 0, "clearing a registry emptied its copy");
 }
 
 void HeaderSelection() {
@@ -470,6 +605,8 @@ void PreparationPriority(bool beforeSubmit) {
 int main() {
     try {
         Transactions();
+        RootTransactionFootprint();
+        RegistryOrdering();
         HeaderSelection();
         FailedRegistrationPublication();
         RegistryVersions();

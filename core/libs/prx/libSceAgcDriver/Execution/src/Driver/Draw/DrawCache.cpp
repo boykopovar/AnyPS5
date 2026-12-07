@@ -244,8 +244,8 @@ bool Driver::admitDrawKey(std::uint64_t key, std::uint64_t shape) {
     if (drawCache.contains(key)) return true;
     if (!drawKeySightings) drawKeySightings.emplace(DrawKeySightingKeys());
     bool seen = drawKeySightings->SeenBefore(key);
-    const auto& pending = drawRelocationPending;
-    if (pending.key == key && pending.identity != 0) {
+    if (finishingRelocation != nullptr && finishingRelocation->key == key && finishingRelocation->identity != 0) {
+        const auto& pending = *finishingRelocation;
         if (pending.alias != 0) {
             const auto trial = drawRelocationTrials.find(pending.identity);
             if (drawKeySightings->SeenBefore(pending.alias ^ 0x9e3779b97f4a7c15ull) && trial != drawRelocationTrials.end()) {
@@ -350,7 +350,7 @@ void Driver::trimDrawCache() {
     while (drawCache.size() > DrawCacheEntries() || (drawCache.size() > 1 && drawCacheVariantBytes > DrawCacheBytes())) {
         const bool overBytes = drawCache.size() <= DrawCacheEntries();
         const auto last = drawCache.find(drawOrder.back());
-        if (traceDrawCache()) {
+        if (traceDrawCacheDetails()) {
             try {
                 traceInsert(traceKeysEvicted, last->first);
             } catch (const std::bad_alloc&) {

@@ -1,5 +1,6 @@
 add_test_executable(agc_driver_recorder_tests EXCLUDE_FROM_ALL
         tests/Recorder.cpp
+        tests/DrawCommitter.cpp
         tests/HostImportLifetime.cpp
         tests/ResidentPresent.cpp
         ${agcTriangleHeaders}
@@ -7,6 +8,7 @@ add_test_executable(agc_driver_recorder_tests EXCLUDE_FROM_ALL
         ${agcSampleArrayShaderHeader}
         ${agcCoverShaderHeaders}
         ${agcBufferUpdateHeader}
+        ${agcDrawCommitterHeader}
 )
 
 target_include_directories(agc_driver_recorder_tests PRIVATE
@@ -81,8 +83,10 @@ if(BUILD_TESTING)
     add_test(NAME agc_gpu_timing_incomplete COMMAND agc_driver_recorder_tests --gpu-timing-incomplete-only)
     set_tests_properties(agc_gpu_timing_complete agc_gpu_timing_incomplete PROPERTIES
         ENVIRONMENT "APS5_PROFILE_GPU=1" TIMEOUT 15 SKIP_RETURN_CODE 77)
+    add_test(NAME agc_gpu_breakdown COMMAND agc_driver_recorder_tests --gpu-breakdown-only)
+    set_tests_properties(agc_gpu_breakdown PROPERTIES ENVIRONMENT "APS5_GPU_BREAKDOWN=2" TIMEOUT 15 SKIP_RETURN_CODE 77)
     if(WIN32)
-        set_tests_properties(agc_recorder_device_selection agc_gpu_timing_key agc_gpu_draw_stage_timing_key agc_gpu_timing_complete agc_gpu_timing_incomplete PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_recorder_device_selection agc_gpu_timing_key agc_gpu_draw_stage_timing_key agc_gpu_timing_complete agc_gpu_timing_incomplete agc_gpu_breakdown PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     add_test(NAME agc_command_memory_reuse COMMAND agc_driver_recorder_tests --command-reuse-only)
@@ -188,6 +192,12 @@ if(BUILD_TESTING)
     set_tests_properties(agc_storage_rewritten_stale_units PROPERTIES SKIP_RETURN_CODE 77)
     if(WIN32)
         set_tests_properties(agc_storage_rewritten_stale_units PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_committed_read COMMAND agc_driver_recorder_tests --committed-read-only)
+    set_tests_properties(agc_committed_read PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_committed_read PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
     foreach(mode IN ITEMS map uncached)
@@ -655,6 +665,20 @@ if(BUILD_TESTING)
     set_tests_properties(agc_graphics_state_recorder_unsuppressed PROPERTIES ENVIRONMENT "APS5_NO_STATE_SUPPRESSION=1")
     add_test(NAME agc_pass_contents COMMAND agc_driver_recorder_tests --pass-contents-only)
     set_tests_properties(agc_pass_contents PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_recorder_host_barriers COMMAND agc_driver_recorder_tests --host-barriers-only)
+    set_tests_properties(agc_recorder_host_barriers PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_recorder_scoped_host_barriers COMMAND agc_driver_recorder_tests --scoped-host-barriers-only)
+    set_tests_properties(agc_recorder_scoped_host_barriers PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 30)
+    add_test(NAME agc_gpu_ordered_resource_label COMMAND agc_driver_recorder_tests --resource-label-only)
+    set_tests_properties(agc_gpu_ordered_resource_label PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_gpu_ordered_resource_label PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME agc_draw_committer COMMAND agc_driver_recorder_tests --draw-committer-only)
+    set_tests_properties(agc_draw_committer PROPERTIES ENVIRONMENT "ANYPS5_NO_SHADER_CACHE=1;APS5_NO_GPL=1;APS5_NO_DRAW_RESOURCE_CACHE=1;APS5_RELEASE_ON_UNLOCK=1" SKIP_RETURN_CODE 77 TIMEOUT 30)
+    if(WIN32)
+        set_tests_properties(agc_draw_committer PROPERTIES ENVIRONMENT_MODIFICATION "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
     add_test(NAME agc_draw_descriptors COMMAND agc_driver_recorder_tests --draw-descriptors-only)
     set_tests_properties(agc_draw_descriptors PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
     if(WIN32)

@@ -3123,17 +3123,26 @@ void keepRecordedDraw(Recorder& recorder, const std::shared_ptr<ShaderResources>
         // (one that fails must not keep indirect dispatches on the CPU), listed after the
         // registration (a throw there leaves nothing behind).
         auto writers = DrawCopiedWriters();
+        std::vector<VkBuffer> hostReads;
+        resources->HostReadBuffers(hostReads);
         recorder.OnComplete([resources, writers] {
             writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end());
             resources->WriteBackBuffers();
-        });
+        }, hostReads);
         recorder.OnDiscard([resources, writers] { writers->erase(std::remove(writers->begin(), writers->end(), resources), writers->end()); });
         writers->push_back(resources);
         GuestMemory::BreakProofs();
     } else if (completion) {
-        if (use != nullptr) recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); });
-        else if (resources->Reusable()) recorder.OnComplete([resources] { resources->CheckFaults(); });
-        else recorder.OnComplete([resources] { resources->WriteBackBuffers(); });
+        std::vector<VkBuffer> hostReads;
+        resources->HostReadBuffers(hostReads);
+        if (use != nullptr) {
+            if (use->record != nullptr && use->record->Fault().buffer != VK_NULL_HANDLE) hostReads.push_back(use->record->Fault().buffer);
+            recorder.OnComplete([resources, use] { resources->CompleteDrawUse(*use); }, hostReads);
+        } else if (resources->Reusable()) {
+            recorder.OnComplete([resources] { resources->CheckFaults(); }, hostReads);
+        } else {
+            recorder.OnComplete([resources] { resources->WriteBackBuffers(); }, hostReads);
+        }
     }
     InlineList<std::uint8_t, 8> storeFlags;
     for (std::size_t index = 0; index < residents.size(); ++index) storeFlags.EmplaceBack(0);
@@ -3434,6 +3443,35 @@ bool ParallelAtlasEnabled() {
     return enabled;
 }
 
+std::string breakdownPassSignature(const State& state, const BorrowedDraw& record) {
+    char text[160];
+    std::snprintf(text, sizeof(text), "%ux%u layers %u samples %u:", state.renderExtent.width, state.renderExtent.height, state.renderLayers, state.samples);
+    std::string signature(text);
+    for (const auto& color : state.colors) {
+        std::snprintf(text, sizeof(text), " color fmt %d %ux%u layers %u%s%s", static_cast<int>(color.format), color.extent.width, color.extent.height, color.layers, color.dccAddress != 0 ? " dcc" : "", color.cmaskFastClear ? " fast-clear" : "");
+        signature += text;
+    }
+    if (state.depth) {
+        std::snprintf(text, sizeof(text), " depth fmt %d %ux%u%s write %d test %d", static_cast<int>(state.depth->format), state.depth->extent.width, state.depth->extent.height, state.depth->htileAddress != 0 ? " htile" : "", state.depthWrite ? 1 : 0, state.depthTest ? 1 : 0);
+        signature += text;
+    }
+    if (state.colors.empty() && !state.depth) signature += " no attachments";
+    if (!record.multisampleImages.empty()) signature += " multisample-resolve " + std::to_string(record.multisampleImages.size());
+    if (!record.proxies.empty()) signature += " proxies " + std::to_string(record.proxies.size());
+    if (!record.reordered.empty()) signature += " sample-order";
+    if (record.depthLocations) signature += " depth-locations";
+    return signature;
+}
+
+std::uint64_t breakdownPassViews(std::span<const VkImageView> views) {
+    std::uint64_t hash = 14695981039346656037ull;
+    for (const auto view : views) {
+        hash ^= reinterpret_cast<std::uint64_t>(view);
+        hash *= 1099511628211ull;
+    }
+    return views.empty() ? 0 : hash;
+}
+
 bool serveBindlessTables(const Context& context, Recorder& recorder, std::span<const CompiledShader> shaders) {
     if (BindlessHeapStages(shaders) == 0u) return false;
     Require(context.bindlessTable != nullptr && context.textureService != nullptr, "a bindless image draw needs the device's descriptor heap and texture service");
@@ -3568,6 +3606,10 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
     // The draw's [gputime] class range: from its first barrier to the pass's trailing barrier (a
     // continued draw lies inside its pass's range).
     const auto drawTiming = !continued ? recorder->BeginGpuTiming(CommandClass::Draw) : Recorder::NoTiming;
+    if (Recorder::GpuBreakdownLevel() != 0) {
+        if (!continued) recorder->NoteBreakdownPass(breakdownPassSignature(state, record), breakdownPassViews(record.targetViews));
+        recorder->CountBreakdownDraw();
+    }
     if (!continued && Recorder::BarrierValidate()) {
         auto reads = resources.InPlaceReads();
         reads.insert(reads.end(), inputs.inPlaceReads.begin(), inputs.inPlaceReads.end());
@@ -5216,6 +5258,7 @@ void recordDrawWork(const Context& context, const State& state, const Pm4::DrawP
     APS5_LOG_CHARS_OUT_DEBUG("CommandBatch created");
     // The draw's [gputime] class range: from its first barrier to the download barrier.
     const auto drawTiming = recorded ? recorder->BeginGpuTiming(CommandClass::Draw) : Recorder::NoTiming;
+    if (recorded && Recorder::GpuBreakdownLevel() != 0) recorder->CountBreakdownDraw();
     if (recorded && Recorder::BarrierValidate()) {
         auto reads = resources->InPlaceReads();
         reads.insert(reads.end(), inputs.inPlaceReads.begin(), inputs.inPlaceReads.end());

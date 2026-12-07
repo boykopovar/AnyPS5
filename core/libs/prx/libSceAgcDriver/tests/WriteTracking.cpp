@@ -2944,6 +2944,23 @@ void CheckMarkPossiblyWrittenOrder() {
 #endif
 }
 
+void CheckWrittenSinceAtGeneration() {
+    PartlyCommitted range;
+    const auto base = range.Address();
+    range.Commit(0);
+    std::memset(range.Data(), 0x11, Block);
+    Runs runs;
+    const auto synced = CollectCommitted(range, runs);
+    Require(synced != 0 && !WrittenSince(base, Block, synced), "a collected range reads as written since its own collect");
+    Require(!WrittenSince(base, Block, TrackerGeneration()) && !WrittenSince(base, Block, TrackerGeneration() + 7), "a range reads as written since the current or a later generation");
+    range.Data()[8] = 0x22;
+    const auto written = CollectCommitted(range, runs);
+    Require(written > synced && WrittenSince(base, Block, synced) && !WrittenSince(base, Block, written), "a CPU write was not seen from the generation before it");
+    const auto stored = MarkWritten(base + 16, 4);
+    Require(stored != 0 && WrittenSince(base, Block, stored - 1) && !WrittenSince(base, Block, stored), "a driver store was not seen from the generation before it");
+    Require(!WrittenSince(base, Block, 0) && !WrittenSince(base, 0, synced), "an empty query reads as written");
+}
+
 int main(int argc, char** argv) {
     try {
 #ifdef _WIN32
@@ -3042,6 +3059,7 @@ int main(int argc, char** argv) {
         CheckWatchedMiddleStore();
 #endif
         CheckCoarseRuns();
+        CheckWrittenSinceAtGeneration();
 #ifdef _WIN32
         CheckSparseLeafBoundaries();
         CheckDeferredSharedImports();

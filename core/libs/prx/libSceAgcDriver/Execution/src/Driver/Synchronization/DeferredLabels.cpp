@@ -99,7 +99,7 @@ bool Driver::reapEachPacket() {
 std::uint64_t Driver::batchCap() {
     static const std::uint64_t value = [] {
         const char* text = std::getenv("APS5_BATCH_CAP");
-        return text ? std::strtoull(text, nullptr, 10) : 128ull;
+        return text ? std::strtoull(text, nullptr, 10) : 256ull;
     }();
     return value;
 }
@@ -138,6 +138,7 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         first = false;
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
+            Graphics::Recorder::CountLabelFallback(label.address, bytes.size(), reason);
             if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
             GuestMemory::Write(label.address, bytes, 4);
             KernelWakeSleepers_nid_no_patch();
@@ -169,6 +170,7 @@ bool Driver::recordLabelsForPacket(VulkanDevice* localDevice, std::uint32_t queu
     if (localDevice == nullptr || !packetFlush || !Graphics::Recorder::PendingLabelSince().has_value()) return false;
 
     const auto submitStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
+    const Graphics::Recorder::SubmitCauseScope cause(Graphics::Recorder::SubmitCause::LabelAtPacket);
     localDevice->SubmitRecorded(queue == 0);
     ++packetLockSubmits;
     if (profile) packetLockSubmitUs += static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - submitStart).count());

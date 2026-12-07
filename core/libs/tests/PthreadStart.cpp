@@ -7,6 +7,9 @@
 #include <stdexcept>
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <csignal>
+#include <pthread.h>
 #endif
 
 static std::atomic<std::uint32_t> workerMxcsrInDtor{0};
@@ -92,6 +95,10 @@ int main() {
     std::uint32_t hostMxcsrBefore = 0;
     asm volatile("stmxcsr %0" : "=m"(hostMxcsrBefore));
     sceKernelSetThreadDtors(WorkerThreadDtor);
+#ifndef _WIN32
+    sigset_t before;
+    pthread_sigmask(SIG_SETMASK, nullptr, &before);
+#endif
     for (int iteration = 0; iteration < 10000; ++iteration) {
         ThreadContext context;
         context.stackSize = (iteration % 2 + 1) * (1u << 20);
@@ -115,6 +122,13 @@ int main() {
         if (workerMxcsrAfterReturn.load() != context.incomingHostMxcsr)
             throw std::runtime_error("Worker thread host MXCSR was not restored upon guest return");
     }
+#ifndef _WIN32
+    sigset_t after;
+    pthread_sigmask(SIG_SETMASK, nullptr, &after);
+    for (const int number : {SIGSEGV, SIGBUS, SIGUSR1})
+        if (sigismember(&before, number) != sigismember(&after, number))
+            throw std::runtime_error("A guest thread exit changed the signal mask of the thread that joined it");
+#endif
 #ifdef _WIN32
     for (int iteration = 0; iteration < 100; ++iteration) {
         ThreadContext context;

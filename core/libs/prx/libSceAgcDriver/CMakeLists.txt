@@ -761,6 +761,19 @@ add_custom_command(
         VERBATIM
 )
 
+set(agcDrawCommitterSource ${CMAKE_CURRENT_SOURCE_DIR}/tests/shaders/DrawCommitter.frag)
+set(agcDrawCommitterSpv ${agcTestShaderGeneratedRoot}/DrawCommitter_frag.spv)
+set(agcDrawCommitterHeader ${agcTestShaderGeneratedRoot}/DrawCommitter_frag_spv.h)
+add_custom_command(
+        OUTPUT "${agcDrawCommitterHeader}"
+        COMMAND ${CMAKE_COMMAND} -E make_directory "${agcTestShaderGeneratedRoot}"
+        COMMAND "$<TARGET_FILE:glslang-standalone>" -V --target-env vulkan1.1 -o "${agcDrawCommitterSpv}" "${agcDrawCommitterSource}"
+        COMMAND ${CMAKE_COMMAND} -DINPUT=${agcDrawCommitterSpv} -DOUTPUT=${agcDrawCommitterHeader}
+        -DSYMBOL=DRAW_COMMITTER_FRAG_SPV -P "${CMAKE_CURRENT_SOURCE_DIR}/embed_spirv.cmake"
+        DEPENDS "${agcDrawCommitterSource}" glslang-standalone
+        VERBATIM
+)
+
 foreach(agcVertexRangeShader IN ITEMS VertexRange.vert VertexRangeProducer.frag)
     string(REPLACE "." "_" agcVertexRangeName "${agcVertexRangeShader}")
     string(TOUPPER "${agcVertexRangeName}_SPV" agcVertexRangeSymbol)

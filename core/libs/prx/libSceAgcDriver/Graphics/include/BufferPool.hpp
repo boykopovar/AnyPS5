@@ -134,11 +134,12 @@ private:
         VkMemoryPropertyFlags properties;
         std::uint32_t memoryType = 0;
         bool hostPlaced = false;
+        std::size_t bufferBytes = 0;
         bool operator==(const SlotKey&) const = default;
     };
     struct SlotKeyHash {
         std::size_t operator()(const SlotKey& key) const noexcept {
-            return std::hash<std::size_t>{}(key.bytes) ^ (static_cast<std::size_t>(key.usage) << 32u) ^ (static_cast<std::size_t>(key.properties) << 48u) ^ (static_cast<std::size_t>(key.memoryType) << 56u) ^ (static_cast<std::size_t>(key.hostPlaced) << 63u);
+            return std::hash<std::size_t>{}(key.bytes) ^ (static_cast<std::size_t>(key.usage) << 32u) ^ (static_cast<std::size_t>(key.properties) << 48u) ^ (static_cast<std::size_t>(key.memoryType) << 56u) ^ (static_cast<std::size_t>(key.hostPlaced) << 63u) ^ (key.bufferBytes * 0x9e3779b97f4a7c15ull);
         }
     };
     // One retention tier: its slots by key (each list oldest first), their count and bytes, the
@@ -146,12 +147,33 @@ private:
     // from Take).
     struct Tier {
         std::unordered_map<SlotKey, std::deque<Slot>, SlotKeyHash> free;
+        std::unordered_map<SlotKey, std::vector<std::size_t>, SlotKeyHash> bufferSizes;
         std::size_t slots = 0;
         VkDeviceSize retainedBytes = 0;
         VkDeviceSize budget = 0;
         std::uint64_t hits = 0;
         std::uint64_t misses = 0;
         std::uint64_t evictions = 0;
+        std::deque<Slot>& slotsFor(const SlotKey& key) {
+            const auto [found, created] = free.try_emplace(key);
+            if (created && key.usage != 0) {
+                auto bucket = key;
+                bucket.bufferBytes = 0;
+                try {
+                    bufferSizes[bucket].push_back(key.bufferBytes);
+                } catch (...) {
+                    free.erase(found);
+                    throw;
+                }
+            }
+            return found->second;
+        }
+        void erase(std::unordered_map<SlotKey, std::deque<Slot>, SlotKeyHash>::iterator found) noexcept {
+            auto bucket = found->first;
+            bucket.bufferBytes = 0;
+            if (const auto sizes = bufferSizes.find(bucket); sizes != bufferSizes.end()) std::erase(sizes->second, found->first.bufferBytes);
+            free.erase(found);
+        }
     };
     Tier& tierFor(std::size_t capacity, VkMemoryPropertyFlags properties);
     static bool DeviceTierEnabled();
@@ -222,7 +244,6 @@ private:
     static constexpr std::size_t classLimit = std::size_t{1} << 20u;
     static constexpr unsigned deviceClassBits = 3;
     static constexpr std::size_t defaultSlots = 4096;
-    static constexpr std::size_t exactSizeScan = 64;
 };
 
 std::shared_ptr<BufferPool> GetBufferPool(const Context& context);

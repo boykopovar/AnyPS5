@@ -357,6 +357,7 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
             }
 
             if (!overlapSubmit || localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
+                const Graphics::Recorder::SubmitCauseScope recorderCause(Graphics::Recorder::SubmitCause::GuestWait);
                 const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
                 localDevice->SubmitRecorded(false);
             }
@@ -431,12 +432,14 @@ void Driver::waitMemory(std::span<const std::uint32_t> packet, std::uint32_t que
                 pollRefused(refusal);
             }
             if (localDevice->OpenWriteOverlaps(awaited, awaitedBytes)) {
+                const Graphics::Recorder::SubmitCauseScope recorderCause(Graphics::Recorder::SubmitCause::GuestWait);
                 const PerformanceTrace::SubmitCauseScope cause(SubmitCause::GuestWait);
                 localDevice->SubmitRecorded(false);
                 submitted = true;
             }
         }
         if (labelDue && !submitted && Graphics::Recorder::PendingLabelSince().has_value()) {
+            const Graphics::Recorder::SubmitCauseScope recorderCause(Graphics::Recorder::SubmitCause::GuestWait);
             const PerformanceTrace::SubmitCauseScope cause(SubmitCause::LabelDeadline);
             localDevice->SubmitRecorded(false);
             submitted = true;

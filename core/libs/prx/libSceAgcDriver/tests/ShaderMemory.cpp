@@ -5239,6 +5239,58 @@ void verifyEmptyImageTableResolution() {
     }
 }
 
+void verifySrtTapeWalkGrowth() {
+    using namespace ShaderRecompiler;
+    struct alignas(256) Texture {
+        std::array<std::uint8_t, 256> bytes{};
+    };
+    struct alignas(4096) Guest {
+        std::array<std::uint32_t, 64> srt{};
+        std::array<std::uint32_t, 4> output{};
+    };
+    static Texture texture;
+    static Guest guest;
+    const std::vector<std::uint32_t> code{0xf4000400u, 0xfa000050u, 0xf4080500u, 0xfa000020u, 0xf4080600u, 0xfa000040u, 0xbf8cc07fu, 0xf40c0200u, 0xfa000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00a20000u, 0xbf8c3f70u, 0xe0700000u, 0x80060000u, 0xbf810000u};
+    const auto image = TableT(texture.bytes.data(), TableFormat8888UNorm, TableType2D);
+    std::copy(image.begin(), image.end(), guest.srt.begin());
+    const auto output = TableV(guest.output.data(), 0u, 16u);
+    std::copy(output.begin(), output.end(), guest.srt.begin() + 16);
+    guest.srt[20] = 1u;
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(guest.srt.data()));
+    const std::array<std::uint32_t, 2> userData{static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
+    const auto plan = GetResourcePlan(TableRequest(code, userData));
+    const auto* tape = Detail::SrtTape::For(*plan);
+    require(tape != nullptr, "SRT tape growth: a complete plan has no tape");
+    SrtRuntime runtime{std::span<const std::uint32_t>(userData)};
+    runtime.readMemory = readDirect;
+    runtime.readSpecializationMemory = readDirect;
+    std::vector<DescriptorValue> results;
+    std::vector<std::uint32_t> flat;
+    std::vector<std::uint8_t> active;
+    {
+        SrtReadTrace trace;
+        SrtUserDataUse use;
+        runtime.readTrace = &trace;
+        runtime.userDataUse = &use;
+        for (int warm = 0; warm < 2; ++warm) require(tape->Run(*plan, runtime, results, flat, active), "SRT tape growth: the warming walk was refused");
+    }
+    for (const bool traced : {false, true}) {
+        SrtReadTrace trace;
+        SrtUserDataUse use;
+        runtime.readTrace = traced ? &trace : nullptr;
+        runtime.userDataUse = &use;
+        results.clear();
+        flat.clear();
+        active.clear();
+        const auto before = allocationCount;
+        const bool ok = tape->Run(*plan, runtime, results, flat, active);
+        const auto allocations = allocationCount - before;
+        require(ok && use.reads.size() > 8u, "SRT tape growth: the walk did not record its reads");
+        require(!traced || trace.otherReads.size() + trace.leaves.size() > 8u, "SRT tape growth: the walk did not trace its reads");
+        require(allocations <= (traced ? 6u : 4u), ("SRT tape growth: a walk of " + std::to_string(use.reads.size()) + " reads required " + std::to_string(allocations) + " allocations, expected one per recorded array").c_str());
+    }
+}
+
 void verifyImageTableBindingGrowth() {
     using namespace ShaderRecompiler;
     DescriptorBindingBuilder builder;
@@ -14088,6 +14140,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution") {
             verifySharedImageTableResolution();
             std::cout << "Shared image table resolutions reuse allocations and preserve sampler invalidation\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--srt-tape-walk-growth") {
+            verifySrtTapeWalkGrowth();
+            std::cout << "SRT tape walks bound their allocations by recorded array\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--table-binding-growth") {

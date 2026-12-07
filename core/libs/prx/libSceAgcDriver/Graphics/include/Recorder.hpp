@@ -21,6 +21,7 @@
 #include <memory>
 #include <optional>
 #include <span>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <unordered_set>
@@ -295,6 +296,8 @@ public:
     void OnDiscard(std::function<void()> action);
     void ChangeUndoneOnDiscard(const std::function<void()>& change, std::function<void()> undo);
     void OnWriteComplete(std::uint64_t address, std::size_t bytes, std::function<void()> action);
+    void OnComplete(std::function<void()> action, std::span<const VkBuffer> hostReads);
+    void NoteHostReads(std::span<const VkBuffer> buffers);
     void NotePendingWrite(std::uint64_t address, std::size_t bytes);
     void NotePendingFill(std::uint64_t address, std::size_t bytes, std::uint8_t value);
     void NotePendingWordFill(std::uint64_t address, std::size_t bytes, std::uint32_t word);
@@ -339,6 +342,7 @@ public:
     };
     std::vector<PendingWrite> PendingWritesOver(std::uint64_t address, std::size_t bytes) const;
     void PendingWriteRanges(std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
+    void PendingWriteRangesIn(std::uint64_t low, std::uint64_t high, std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) const;
     // Batch read tracking: the guest ranges the recorded work reads IN PLACE through a host import
     // and the GPU has not executed yet (a V# element bound in place, a region the GPU copies out of
     // an import, an address-based build's leased heaps, indirect arguments, a GPU-direct storage
@@ -686,6 +690,36 @@ public:
     // announced, or as the drain counts it): for a wrapper (VulkanDevice::ReapRecorded) whose
     // FinishUpTo counts the drain itself, so a CountSync there would count it twice.
     static void AnnounceSyncSite(const void* site);
+    enum class SubmitCause : std::uint8_t { Other, LabelAtPacket, LabelDeadline, BatchCap, EndOfPipe, SubmissionEnd, Suspend, Flip, GuestWait, Drain, KeptBytes, Sync, Lease, CommandBatch, Present, Dispatch, IdleStores, Count };
+    class SubmitCauseScope {
+    public:
+        explicit SubmitCauseScope(SubmitCause cause);
+        ~SubmitCauseScope();
+        SubmitCauseScope(const SubmitCauseScope&) = delete;
+        SubmitCauseScope& operator=(const SubmitCauseScope&) = delete;
+
+    private:
+        SubmitCause previous;
+    };
+    static bool SubmitStatsEnabled();
+    static PFN_vkGetDeviceProcAddr StatsDeviceProc(PFN_vkGetDeviceProcAddr resolver);
+    bool RecordsInto(VkCommandBuffer commands) const;
+    void Barrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const;
+    void Barrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess, std::span<const VkBuffer> hostReads);
+    class BarrierCallerScope {
+    public:
+        explicit BarrierCallerScope(const void* caller);
+        ~BarrierCallerScope();
+        BarrierCallerScope(const BarrierCallerScope&) = delete;
+        BarrierCallerScope& operator=(const BarrierCallerScope&) = delete;
+
+    private:
+        const void* previous;
+    };
+    static void NoteLabelParsed(std::chrono::steady_clock::time_point parsed);
+    static void CountStatsFrame();
+    static void CountCommandBatch(bool waited, double milliseconds);
+    static void CountLabelFallback(std::uint64_t address, std::size_t bytes, int reason);
     // APS5_PROFILE_DRAW: the calling thread's fence and timeline waits so far, in milliseconds (0
     // when not profiling): a caller reads it around a span of its own work to learn how much of
     // that span waited for the GPU (a resource build's nested flush-hook waits, a draw's).
@@ -728,6 +762,35 @@ public:
     std::uint32_t BeginInPassGpuTiming(std::uint64_t key);
     // `bytes`: what the range moved (a fill's, a copy's), summed per key on the [gputime] line.
     void EndGpuTiming(std::uint32_t index, std::uint64_t bytes = 0);
+    static int GpuBreakdownLevel();
+    void NoteBreakdownPass(std::string signature, std::uint64_t views);
+    void CountBreakdownDraw();
+    static constexpr std::uint8_t BreakdownHead = 0;
+    static constexpr std::uint8_t BreakdownPass = 1;
+    static constexpr std::uint8_t BreakdownAfter = 2;
+    static constexpr std::uint8_t BreakdownItem = 3;
+    static constexpr std::uint8_t BreakdownTail = 4;
+    static constexpr std::uint32_t BreakdownMarkCapacity = 2048;
+    static constexpr std::uint32_t BreakdownIndexBase = 0x80000000u;
+    struct BreakdownMark {
+        std::uint8_t kind = BreakdownHead;
+        std::uint64_t key = 0;
+        const void* site = nullptr;
+        std::uint64_t views = 0;
+        std::uint32_t draws = 0;
+        std::string label;
+        std::vector<std::uint64_t> contents;
+    };
+    struct BreakdownSegment {
+        std::string label;
+        double ms = 0;
+        std::uint32_t draws = 0;
+        bool pass = false;
+        bool restart = false;
+        std::string next;
+    };
+    static std::vector<BreakdownSegment> BreakdownSegments(std::span<const BreakdownMark> marks, std::span<const std::uint64_t> stamps, double period);
+    static std::string BreakdownKeyName(std::uint64_t key, const void* site);
     // The key of the whole-batch range (first to last command; reported as "batch" on the [gputime]
     // line, apart from the per-program totals).
     static constexpr std::uint64_t BatchTimingKey = 0x3;
@@ -869,6 +932,7 @@ private:
         // (the [syncwait] line reports what a wait's target and the batches ahead of it were).
         std::uint32_t queue = 0xffffffffu;
         std::chrono::steady_clock::time_point submittedAt{};
+        SubmitCause submitCause = SubmitCause::Other;
         VkQueryPool queries = VK_NULL_HANDLE;
         VkQueryPool samples = VK_NULL_HANDLE;
         std::shared_ptr<void> samplePool;
@@ -965,6 +1029,8 @@ private:
         PassHazards passHazards;
         // A pass ended in this batch: Submit records the host-read barrier its draws left out.
         bool hostReadOwed = false;
+        std::vector<VkBuffer> hostReads;
+        bool hostReadsUnknown = false;
         // Queued DCC key stores (see QueueKeyStore).
         struct KeyStore {
             VkBuffer buffer;
@@ -977,6 +1043,10 @@ private:
         std::vector<KeyStore> keyStores;
         std::vector<std::uint64_t> drawTraceTokens;
         std::unordered_set<std::uint64_t> drawTraceTokenSet;
+        VkQueryPool breakdownQueries = VK_NULL_HANDLE;
+        std::vector<BreakdownMark> breakdownMarks;
+        std::uint32_t breakdownOpenPass = NoTiming;
+        const void* submitSite = nullptr;
     };
     struct LabelEntry {
         std::uint32_t value;
@@ -1042,6 +1112,10 @@ private:
     // BeginGpuTiming on the open batch without Commands() (RecordStore times its own run, which
     // Commands() would close).
     std::uint32_t beginTiming(std::uint64_t key);
+    std::uint32_t breakdownBegin(std::uint64_t key, const void* site);
+    void breakdownMark(std::uint8_t kind, std::uint64_t key, const void* site);
+    void readBreakdown(Batch& batch);
+    std::vector<VkQueryPool> breakdownPools;
     // Vulkan entry points resolved once (constructor): the loader's vkGetDeviceProcAddr is a name
     // lookup per call, paid by every reap, store and submit otherwise. APS5_NO_PROC_TABLE=1 leaves
     // them null and resolves per call as before; vkWaitSemaphoresKHR stays a lazy lookup (timeline
@@ -1069,6 +1143,8 @@ private:
     bool gpuDone(const Batch& batch) const;
     std::uint64_t readTimeline() const;
     void recordBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const;
+    void recordHostBarrier(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess) const;
+    void recordHostReads(VkCommandBuffer commands, VkPipelineStageFlags sourceStage, VkPipelineStageFlags destinationStage, VkAccessFlags sourceAccess, VkAccessFlags destinationAccess, bool everyWrite);
     // Opens a batch when none is open, without closing a store run (Commands() does both).
     void ensureOpen();
     void flushDeferredDispatch();
