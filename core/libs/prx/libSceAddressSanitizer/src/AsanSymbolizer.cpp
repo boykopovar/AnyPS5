@@ -65,16 +65,6 @@ std::string StripModuleName(const std::string& module) {
     return slash == std::string::npos ? module : module.substr(slash + 1);
 }
 
-struct FrameInfo {
-    uptr address = 0;
-    bool hasModule = false;
-    std::string module;
-    uptr moduleOffset = 0;
-    bool hasFunction = false;
-    std::string function;
-    uptr functionOffset = 0;
-};
-
 bool ModuleForAddress(uptr address, std::string* name, uptr* base) {
     ModuleInfoEx info{};
     info.st_size = sizeof(info);
@@ -86,6 +76,12 @@ bool ModuleForAddress(uptr address, std::string* name, uptr* base) {
     *name = std::string(info.name, strnlen(info.name, sizeof(info.name)));
     *base = lowest;
     return true;
+}
+
+std::string RenderModuleLocation(const std::string& module, uptr offset) {
+    return Format("(%s+0x%zx)", StripPathPrefix(module).c_str(), static_cast<std::size_t>(offset));
+}
+
 }
 
 FrameInfo SymbolizePc(uptr pc) {
@@ -113,10 +109,6 @@ FrameInfo SymbolizePc(uptr pc) {
     }
 #endif
     return frame;
-}
-
-std::string RenderModuleLocation(const std::string& module, uptr offset) {
-    return Format("(%s+0x%zx)", StripPathPrefix(module).c_str(), static_cast<std::size_t>(offset));
 }
 
 std::string RenderFrame(const char* format, unsigned number, const FrameInfo& info) {
@@ -156,6 +148,8 @@ std::string RenderFrame(const char* format, unsigned number, const FrameInfo& in
     }
     return text;
 }
+
+namespace {
 
 std::mutex depotMutex;
 std::vector<Trace> depotTraces;

@@ -9,6 +9,7 @@
 #include <string>
 #include <sys/mman.h>
 #include <sys/wait.h>
+#include <dlfcn.h>
 #include <typeinfo>
 #include <unistd.h>
 
@@ -335,10 +336,17 @@ void Floats() {
     FloatCastV1 old{&FloatT, &UInt};
     const Outcome v1 = Run([&] { __ubsan_handle_float_cast_overflow(&old, negativeBits); });
     Require(ExitedWith(v1, 0), "float cast v1 status");
-    Require(v1.output.rfind("0x", 0) == 0, "float cast v1 caller address");
+    const bool unknownModule = v1.output.rfind("0x", 0) == 0;
+    Require(unknownModule || v1.output.rfind("(", 0) == 0, "float cast v1 caller is a module location or an address");
     Require(v1.output.find(": runtime error: -3.5 is outside the range of representable values of type 'unsigned int'\n"
-                           "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior\n") != std::string::npos,
-            "float cast v1 text");
+                           "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior (") != std::string::npos,
+            "float cast v1 text and symbolized summary");
+    Require(!unknownModule || v1.output.find("undefined-behavior (<unknown module>) ") != std::string::npos,
+            "an unresolved caller summarizes as an unknown module");
+    if (!unknownModule) {
+        const std::string module = v1.output.substr(0, v1.output.find(':'));
+        Require(v1.output.find("undefined-behavior " + module + " ") != std::string::npos, "the summary repeats the caller module location");
+    }
 
     unsigned char extended[16] = {0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x3f};
     TwoTypeData longCast{{"f.c", 2, 5}, &LongDouble, &Int};
@@ -592,8 +600,8 @@ void FunctionTypes() {
     Expect(Run([&] { __ubsan_handle_function_type_mismatch_v1(&call, 0x4000, first, first); }), 0, "", "equal rtti stays silent");
     FunctionTypeMismatchData mismatch{{"c.c", 3, 3}, &Int};
     Expect(Run([&] { __ubsan_handle_function_type_mismatch_v1(&mismatch, 0x4000, first, second); }), 0,
-           "c.c:3:3: runtime error: call to function 0x000000004000 through pointer to incorrect function type 'int'\n"
-           "0x000000004000: note: function defined here\n" + Summary("c.c:3:3"),
+           "c.c:3:3: runtime error: call to function (unknown) through pointer to incorrect function type 'int'\n"
+           "0x000000004000: note: (unknown) defined here\n" + Summary("c.c:3:3"),
            "function type mismatch");
     FunctionTypeMismatchData fatal{{"c.c", 4, 3}, &Int};
     Expect(Run([&] {
@@ -601,9 +609,22 @@ void FunctionTypes() {
                 std::fputs("returned\n", stderr);
             }),
             1,
-            "c.c:4:3: runtime error: call to function 0x000000004000 through pointer to incorrect function type 'int'\n"
-            "0x000000004000: note: function defined here\n" + Summary("c.c:4:3"),
+            "c.c:4:3: runtime error: call to function (unknown) through pointer to incorrect function type 'int'\n"
+            "0x000000004000: note: (unknown) defined here\n" + Summary("c.c:4:3"),
             "function mismatch abort exits 1");
+
+    const auto callee = reinterpret_cast<std::uintptr_t>(&__ubsan_handle_add_overflow);
+    Dl_info symbol{};
+    const bool named = ::dladdr(reinterpret_cast<const void*>(callee), &symbol) != 0 && symbol.dli_sname != nullptr && symbol.dli_saddr != nullptr;
+    const std::string name = named ? symbol.dli_sname : "(unknown)";
+    FunctionTypeMismatchData real{{"c.c", 7, 3}, &Int};
+    const Outcome namedCall = Run([&] { __ubsan_handle_function_type_mismatch_v1(&real, callee, first, second); });
+    Require(ExitedWith(namedCall, 0), "symbolized callee status");
+    Require(namedCall.output.rfind("c.c:7:3: runtime error: call to function " + name + " through pointer to incorrect function type 'int'\n", 0) == 0,
+            "the callee prints as its symbol name");
+    Require(namedCall.output.find(": note: " + name + " defined here\n") != std::string::npos, "the note names the callee");
+    Require(namedCall.output.find("SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior c.c:7:3 in \n") != std::string::npos,
+            "a source location keeps the source summary");
 }
 
 void LegacyTypes() {
@@ -630,8 +651,8 @@ void LegacyTypes() {
 
     FunctionTypeMismatchData call{{"c.c", 5, 3}, &Int};
     Expect(Run([&] { __ubsan_handle_function_type_mismatch(&call, 0x4000); }), 0,
-           "c.c:5:3: runtime error: call to function 0x000000004000 through pointer to incorrect function type 'int'\n"
-           "0x000000004000: note: function defined here\n" + Summary("c.c:5:3"),
+           "c.c:5:3: runtime error: call to function (unknown) through pointer to incorrect function type 'int'\n"
+           "0x000000004000: note: (unknown) defined here\n" + Summary("c.c:5:3"),
            "legacy function type mismatch");
     FunctionTypeMismatchData fatalCall{{"c.c", 6, 3}, &Int};
     Expect(Run([&] {
@@ -639,8 +660,8 @@ void LegacyTypes() {
                 std::fputs("returned\n", stderr);
             }),
             1,
-            "c.c:6:3: runtime error: call to function 0x000000004000 through pointer to incorrect function type 'int'\n"
-            "0x000000004000: note: function defined here\n" + Summary("c.c:6:3"),
+            "c.c:6:3: runtime error: call to function (unknown) through pointer to incorrect function type 'int'\n"
+            "0x000000004000: note: (unknown) defined here\n" + Summary("c.c:6:3"),
             "legacy function mismatch abort exits 1");
 
     OldNonNullReturnData nonnull{{"r.c", 7, 3}, {"h.h", 1, 2}};

@@ -140,6 +140,19 @@ std::size_t StackDepotSize();
 int CurrentThreadId();
 std::string ThreadIdAndName(int tid);
 bool ModuleAndOffsetForPc(uptr pc, std::string* module, uptr* offset);
+
+struct FrameInfo {
+    uptr address = 0;
+    bool hasModule = false;
+    std::string module;
+    uptr moduleOffset = 0;
+    bool hasFunction = false;
+    std::string function;
+    uptr functionOffset = 0;
+};
+
+FrameInfo SymbolizePc(uptr pc);
+std::string RenderFrame(const char* format, unsigned number, const FrameInfo& info);
 void InitializeCoverage();
 void DumpGuardCoverage();
 inline constexpr uptr StackTraceMax = 255;

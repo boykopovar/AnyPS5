@@ -4,6 +4,7 @@
  * SPDX-License-Identifier: Apache-2.0 WITH LLVM-exception */
 #include "prx/libSceAddressSanitizer/include/Api.hpp"
 #include "prx/libSceAddressSanitizer/src/Asan.hpp"
+#include "prx/libSceAddressSanitizer/src/AsanRuntime.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libc/include/Shutdown.hpp"
 
@@ -210,14 +211,20 @@ std::string RenderValue(const Value& value) {
 struct Location {
     bool source = false;
     SourceLocation at;
-    std::uintptr_t pc = 0;
+    Asan::Runtime::FrameInfo frame;
 };
 
-Location AtSource(const SourceLocation& at) { return Location{true, at, 0}; }
-Location AtCaller(std::uintptr_t pc) { return Location{false, {}, pc}; }
+Location AtSource(const SourceLocation& at) { return Location{true, at, {}}; }
+
+Location AtSymbolized(std::uintptr_t pc) { return Location{false, {}, Asan::Runtime::SymbolizePc(pc)}; }
+
+Location AtCaller(std::uintptr_t pc) { return AtSymbolized(Asan::Runtime::PreviousInstructionPc(pc)); }
 
 std::string RenderLocation(const Location& location) {
-    if (!location.source) return RenderPointer(location.pc);
+    if (!location.source) {
+        if (location.frame.hasModule) return Asan::Runtime::RenderFrame("%L", 0, location.frame);
+        return RenderPointer(location.frame.address);
+    }
     if (location.at.IsInvalid()) return "<unknown>";
     std::string file;
     if (CopyGuestString_nid_no_patch(reinterpret_cast<const char*>(location.at.filename), FileNameMaximum, file) != 0)
@@ -253,6 +260,7 @@ public:
     explicit Report(const Location& summary) : exceptions(std::uncaught_exceptions()) {
         tail = "SUMMARY: UndefinedBehaviorSanitizer: undefined-behavior";
         if (summary.source && !summary.at.IsInvalid()) tail += " " + RenderLocation(summary) + " in ";
+        if (!summary.source) tail += " " + Asan::Runtime::RenderFrame("%L %F", 0, summary.frame);
         tail += "\n";
     }
 
@@ -554,8 +562,10 @@ void FunctionTypeMismatch(const void* data, std::uintptr_t function, bool rttiMi
     if (Ignore(at, unrecoverable)) return;
     const Location location = at.IsInvalid() ? AtCaller(pc) : AtSource(at);
     Report report(location);
-    report.Error("function-type-mismatch", location, "call to function " + RenderPointer(function) + " through pointer to incorrect function type " + RenderType(type));
-    report.Note(function, "function defined here");
+    const Location callee = AtSymbolized(function);
+    const std::string name = callee.frame.hasFunction ? callee.frame.function : "(unknown)";
+    report.Error("function-type-mismatch", location, "call to function " + name + " through pointer to incorrect function type " + RenderType(type));
+    report.Note(callee, name + " defined here");
 }
 
 void LegacyTypeMismatch(const void* data, std::uintptr_t pointer, bool unrecoverable, std::uintptr_t pc) {
