@@ -88,13 +88,15 @@ public:
         const std::vector<Domain::CodeRange>& data,
         const std::vector<std::uint64_t>& branchTargets,
         const std::set<std::size_t>& pending,
+        const std::set<std::size_t>& movableNops,
+        const std::set<std::size_t>& movableNopOffsets,
         const std::set<std::size_t>& claimed,
         const std::vector<std::uint64_t>& instructionStarts,
         const std::set<std::size_t>& nonEntryWindowStarts,
         const std::optional<std::size_t> firstModifiedOffset,
         const IAmd64OnlyInstructionMatcher& matcher,
         const bool keepSegmentAccesses
-    ) : _seg(seg), _matches(matches), _ph(ph), _data(data), _branchTargets(branchTargets), _pending(pending), _claimed(claimed), _instructionStarts(instructionStarts), _nonEntryWindowStarts(nonEntryWindowStarts), _firstModifiedOffset(firstModifiedOffset), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
+    ) : _seg(seg), _matches(matches), _ph(ph), _data(data), _branchTargets(branchTargets), _pending(pending), _movableNops(movableNops), _movableNopOffsets(movableNopOffsets), _claimed(claimed), _instructionStarts(instructionStarts), _nonEntryWindowStarts(nonEntryWindowStarts), _firstModifiedOffset(firstModifiedOffset), _matcher(matcher), _keepSegmentAccesses(keepSegmentAccesses) {}
 
     [[nodiscard]] std::optional<Placement> Window(const std::size_t index) const {
         std::optional<Placement> fallback;
@@ -117,21 +119,25 @@ public:
 
     [[nodiscard]] std::optional<Placement> Island(const std::size_t index) {
         const auto store = _address(index);
-        for (std::size_t distance = 1;; ++distance) {
-            bool inReach = false;
-            for (const bool before : {true, false}) {
-                if (before ? distance > index : index + distance >= _matches.size())
-                    continue;
-                const auto start = before ? index - distance : index + distance;
-                if (_address(start) + kIslandSearchBytes < store || _address(start) > store + kIslandSearchBytes)
-                    continue;
-                inReach = true;
-                if (auto placement = _islandAt(index, start))
-                    return placement;
+        for (const bool useReturnPadding : {false, true}) {
+            for (std::size_t distance = 1;; ++distance) {
+                bool inReach = false;
+                for (const bool before : {true, false}) {
+                    if (before ? distance > index : index + distance >= _matches.size())
+                        continue;
+                    const auto start = before ? index - distance : index + distance;
+                    if (_address(start) + kIslandSearchBytes < store || _address(start) > store + kIslandSearchBytes)
+                        continue;
+                    inReach = true;
+                    auto placement = useReturnPadding ? _returnPaddingAt(index, start) : _islandAt(index, start);
+                    if (placement)
+                        return placement;
+                }
+                if (!inReach)
+                    break;
             }
-            if (!inReach)
-                return std::nullopt;
         }
+        return std::nullopt;
     }
 
 private:
@@ -141,6 +147,8 @@ private:
     const std::vector<Domain::CodeRange>& _data;
     const std::vector<std::uint64_t>& _branchTargets;
     const std::set<std::size_t>& _pending;
+    const std::set<std::size_t>& _movableNops;
+    const std::set<std::size_t>& _movableNopOffsets;
     const std::set<std::size_t>& _claimed;
     const std::vector<std::uint64_t>& _instructionStarts;
     const std::set<std::size_t>& _nonEntryWindowStarts;
@@ -166,6 +174,8 @@ private:
     }
 
     [[nodiscard]] bool _padding(const std::size_t index) const {
+        if (_movableNops.contains(index))
+            return false;
         return _paddingInfo(_seg, static_cast<std::size_t>(_matches[index].Offset), _info(index));
     }
 
@@ -203,7 +213,7 @@ private:
                 return true;
             if (_blocksFollowingInfo(info))
                 return true;
-            if (!_paddingInfo(_seg, prev, info))
+            if (_movableNopOffsets.contains(prev) || !_paddingInfo(_seg, prev, info))
                 return false;
             cursor = prev;
         }
@@ -328,12 +338,43 @@ private:
         return std::nullopt;
     }
 
+    [[nodiscard]] std::optional<Placement> _returnPaddingAt(const std::size_t index, const std::size_t start) {
+        using Amd64OnlySubstitutionTable::kJmpRel32;
+        if (start == 0 || start + kJmpRel32.Size >= _matches.size() ||
+            _info(start - 1).FlowKind != ControlFlowKind::Return || !_int3(start) ||
+            _end(start - 1) != _address(start))
+            return std::nullopt;
+
+        const auto first = start + 1;
+        const auto island = _address(first);
+        const auto reach = _distance(island, _address(index) + kShortJumpSize);
+        if (reach < std::numeric_limits<std::int8_t>::min() || reach > std::numeric_limits<std::int8_t>::max())
+            return std::nullopt;
+
+        const auto target = std::lower_bound(_branchTargets.begin(), _branchTargets.end(), island);
+        if (target != _branchTargets.end() && *target < island + kJmpRel32.Size)
+            return std::nullopt;
+
+        Placement placement;
+        for (std::size_t byte = 0; byte < kJmpRel32.Size; ++byte) {
+            const auto padding = first + byte;
+            if (!_int3(padding) || !_movable(padding, true) || _address(padding) != island + byte)
+                return std::nullopt;
+            placement.Claimed.push_back(padding);
+        }
+        try {
+            _appendIsland(placement, index, island);
+        } catch (const CodegenException&) {
+            return std::nullopt;
+        }
+        return placement;
+    }
+
     [[nodiscard]] Placement _buildIsland(const std::size_t index, const std::size_t start, const std::size_t last, const std::size_t head) {
         using Amd64OnlySubstitutionTable::kJmpRel32;
         const auto windowStart = _address(start);
         const auto windowEnd = _end(last);
         const auto island = windowStart + head;
-        const auto store = _address(index);
         Placement placement;
 
         StubBodyBuilder moved;
@@ -344,7 +385,13 @@ private:
         if (!_blocksFollowing(last))
             moved.JumpTo(static_cast<std::int64_t>(windowEnd - windowStart));
         placement.Sites.push_back(_site(windowStart, head, moved.Finish()));
+        _appendIsland(placement, index, island);
+        return placement;
+    }
 
+    void _appendIsland(Placement& placement, const std::size_t index, const std::uint64_t island) {
+        using Amd64OnlySubstitutionTable::kJmpRel32;
+        const auto store = _address(index);
         StubBodyBuilder lowered;
         lowered.Seek(_distance(store, island));
         _matcher.EmitOutOfLine(lowered, _bytes(index));
@@ -357,7 +404,6 @@ private:
         std::fill_n(_seg.begin() + static_cast<std::ptrdiff_t>(offset), _matches[index].Length, Amd64OnlySubstitutionTable::kTrapFill);
         _seg[offset] = X64OpcodeConstants::OneByteJmpRel8;
         _seg[offset + 1] = static_cast<std::uint8_t>(static_cast<std::int8_t>(_distance(island, store + kShortJumpSize)));
-        return placement;
     }
 };
 
@@ -683,18 +729,16 @@ void Amd64OnlyConverter::_convertSegment(
     const auto& branchTargets = analysis.BranchTargets;
     const auto& matches = analysis.LocalMatches;
 
+    const auto writeInPlace = [&](const Pending& item) {
+        const auto& match = item.Instruction;
+        const auto& bytes = item.Substitution.ReplacementBytes;
+        if (bytes.size() != match.Length)
+            throw CodegenException("Intel substitution changes the instruction length", ph.Offset + match.Offset);
+        std::copy(bytes.begin(), bytes.end(), seg.begin() + static_cast<std::ptrdiff_t>(match.Offset));
+    };
     std::set<std::size_t> pendingIndices;
-    if (!matches.empty()) {
-        std::size_t cursor = 0;
-        for (auto& item : pending) {
-            while (cursor < matches.size() && matches[cursor].Offset < item.Instruction.Offset)
-                ++cursor;
-            if (cursor < matches.size() && matches[cursor].Offset == item.Instruction.Offset) {
-                item.Index = cursor;
-                pendingIndices.insert(cursor);
-            }
-        }
-    }
+    std::set<std::size_t> movableNops;
+    std::set<std::size_t> movableNopOffsets;
     std::set<std::size_t> claimed;
     std::set<std::size_t> consumed;
     std::optional<std::size_t> firstModifiedOffset;
@@ -702,6 +746,25 @@ void Amd64OnlyConverter::_convertSegment(
         if (!firstModifiedOffset || offset < *firstModifiedOffset)
             firstModifiedOffset = offset;
     };
+    std::size_t cursor = 0;
+    for (auto& item : pending) {
+        if (!matches.empty()) {
+            while (cursor < matches.size() && matches[cursor].Offset < item.Instruction.Offset)
+                ++cursor;
+            if (cursor < matches.size() && matches[cursor].Offset == item.Instruction.Offset)
+                item.Index = cursor;
+        }
+        if (item.Substitution.MovableNop) {
+            writeInPlace(item);
+            const auto offset = static_cast<std::size_t>(item.Instruction.Offset);
+            noteModification(offset);
+            movableNopOffsets.insert(offset);
+            if (item.Index != kNoMatchIndex)
+                movableNops.insert(item.Index);
+        } else if (item.Index != kNoMatchIndex) {
+            pendingIndices.insert(item.Index);
+        }
+    }
 
     std::size_t processed = 0;
     for (const auto& item : pending) {
@@ -717,17 +780,17 @@ void Amd64OnlyConverter::_convertSegment(
 
         switch (substitution.Lowering) {
         case Amd64OnlyLowering::InPlace: {
-            if (substitution.ReplacementBytes.size() != match.Length)
-                throw CodegenException("Intel substitution changes the instruction length", fileOffset);
-            std::copy(substitution.ReplacementBytes.begin(), substitution.ReplacementBytes.end(), seg.begin() + static_cast<std::ptrdiff_t>(match.Offset));
-            noteModification(static_cast<std::size_t>(match.Offset));
+            if (!substitution.MovableNop) {
+                writeInPlace(item);
+                noteModification(static_cast<std::size_t>(match.Offset));
+            }
             replacementLength = substitution.ReplacementBytes.size();
             ++result.ReplacedCount;
             break;
         }
         case Amd64OnlyLowering::Trampoline: {
             if (substitution.RelocatableWindow && match.Length < Amd64OnlySubstitutionTable::kJmpRel32.Size) {
-                WindowPlacer placer(seg, matches, ph, data, branchTargets, pendingIndices, claimed, analysis.InstructionStarts, analysis.NonEntryWindowStarts, firstModifiedOffset, *_matcher, _keepSegmentAccesses);
+                WindowPlacer placer(seg, matches, ph, data, branchTargets, pendingIndices, movableNops, movableNopOffsets, claimed, analysis.InstructionStarts, analysis.NonEntryWindowStarts, firstModifiedOffset, *_matcher, _keepSegmentAccesses);
                 auto placement = placer.Window(item.Index);
                 if (!placement) {
                     placement = placer.Island(item.Index);

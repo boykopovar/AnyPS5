@@ -516,7 +516,9 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
         const auto opcode = instr.Data + pos;
         if (std::find(instr.Data, opcode, PrefixLock) != opcode)
             return std::nullopt;
-        return _inPlace(*flush, length, {});
+        auto match = _inPlace(*flush, length, {});
+        match.MovableNop = true;
+        return match;
     }
 
     if (lead == TwoByteOpcodeEscape) {
@@ -596,7 +598,9 @@ std::optional<Amd64OnlyMatch> Amd64OnlyInstructionMatcher::Match(
                 const auto opcode = instr.Data + pos;
                 if (std::find(instr.Data, opcode, PrefixLock) != opcode)
                     throw CodegenException(std::string(flush->Name) + " with a LOCK prefix");
-                return _inPlace(*flush, length, {});
+                auto match = _inPlace(*flush, length, {});
+                match.MovableNop = true;
+                return match;
             }
             if (_target == Amd64OnlyTarget::Rosetta && instr.IsXsaveopt()) {
                 std::vector<std::uint8_t> replacement(instr.Data, instr.Data + instr.Length);
