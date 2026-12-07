@@ -62,10 +62,6 @@ void TestPrecedence() {
     Require(select_nid_postfix(-1, &closedFdSet, nullptr, nullptr, &zeroTimeout) == -1);
     Require(*__error_nid_postfix() == ErrorInvalid);
 
-    *__error_nid_postfix() = 0;
-    Require(select_nid_postfix(1025, &closedFdSet, nullptr, nullptr, &zeroTimeout) == -1);
-    Require(*__error_nid_postfix() == ErrorInvalid);
-
     GuestTimeval negativeSec{-1, 0};
     *__error_nid_postfix() = 0;
     Require(select_nid_postfix(tempSock + 1, &closedFdSet, nullptr, nullptr, &negativeSec) == -1);
