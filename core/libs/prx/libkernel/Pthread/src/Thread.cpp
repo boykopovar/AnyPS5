@@ -15,8 +15,11 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libc/include/CpuTopology.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestHeap.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include <algorithm>
+#include <cerrno>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
@@ -24,6 +27,8 @@
 #include <functional>
 #include <limits>
 #include <map>
+#include <mutex>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 #include <string>
@@ -576,6 +581,8 @@ struct CpuClockRegistry {
     std::map<int, PthreadPrivate*> threads;
     int nextThread = 100000;
     KernelCpumask processAffinity = DEFAULT_THREAD_AFFINITY;
+    std::uint64_t retiredUserNanos = 0;
+    std::uint64_t retiredSystemNanos = 0;
 };
 
 static CpuClockRegistry& CpuClocks() {
@@ -590,6 +597,78 @@ static bool GuestThreadEnded(const PthreadPrivate* thread) {
 #else
     return false;
 #endif
+}
+
+static bool GuestThreadCpuTimes(const PthreadPrivate* thread, std::uint64_t* userNanos, std::uint64_t* systemNanos) {
+    *userNanos = 0;
+    *systemNanos = 0;
+#ifdef _WIN32
+    if (thread->nativeHandle == nullptr) return true;
+    FILETIME creation{}, exitTime{}, kernel{}, user{};
+    if (!GetThreadTimes(static_cast<HANDLE>(thread->nativeHandle), &creation, &exitTime, &kernel, &user)) return false;
+    const auto ticks = [](const FILETIME& time) {
+        return (static_cast<std::uint64_t>(time.dwHighDateTime) << 32) | time.dwLowDateTime;
+    };
+    *userNanos = ticks(user) * 100ULL;
+    *systemNanos = ticks(kernel) * 100ULL;
+    return true;
+#elif defined(__APPLE__)
+    if (!thread->hostCpuClockBound) return true;
+    thread_basic_info_data_t info{};
+    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
+    if (thread_info(thread->hostMachThread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS) return false;
+    *userNanos = (static_cast<std::uint64_t>(info.user_time.seconds) * 1000000ULL + static_cast<std::uint64_t>(info.user_time.microseconds)) * 1000ULL;
+    *systemNanos = (static_cast<std::uint64_t>(info.system_time.seconds) * 1000000ULL + static_cast<std::uint64_t>(info.system_time.microseconds)) * 1000ULL;
+    return true;
+#else
+    if (!thread->hostCpuClockBound || thread->hostTid == 0) return true;
+    char path[48];
+    std::snprintf(path, sizeof(path), "/proc/self/task/%d/stat", thread->hostTid);
+    FILE* file = std::fopen(path, "r");
+    if (file == nullptr) return false;
+    char stat[2048]{};
+    const bool read = std::fgets(stat, sizeof(stat), file) != nullptr;
+    std::fclose(file);
+    if (!read) return false;
+    char* field = std::strrchr(stat, ')');
+    if (field == nullptr) return false;
+    ++field;
+    const auto skipField = [&field] {
+        while (*field == ' ') ++field;
+        if (*field == '\0') return false;
+        while (*field != '\0' && *field != ' ') ++field;
+        return true;
+    };
+    for (int index = 3; index < 14; ++index) if (!skipField()) return false;
+    while (*field == ' ') ++field;
+    char* end = nullptr;
+    errno = 0;
+    const auto userTicks = std::strtoull(field, &end, 10);
+    if (end == field || errno != 0) return false;
+    field = end;
+    while (*field == ' ') ++field;
+    errno = 0;
+    const auto systemTicks = std::strtoull(field, &end, 10);
+    if (end == field || errno != 0) return false;
+    const long rate = sysconf(_SC_CLK_TCK);
+    if (rate <= 0) return false;
+    const auto toNanos = [rate](std::uint64_t value) {
+        const auto frequency = static_cast<std::uint64_t>(rate);
+        return value / frequency * 1000000000ULL + value % frequency * 1000000000ULL / frequency;
+    };
+    *userNanos = toNanos(userTicks);
+    *systemNanos = toNanos(systemTicks);
+    return true;
+#endif
+}
+
+static void RetireGuestThreadCpu(CpuClockRegistry& registry, PthreadPrivate* thread) {
+    if (thread->cpuClockRetired) return;
+    std::uint64_t userNanos = 0, systemNanos = 0;
+    if (!GuestThreadCpuTimes(thread, &userNanos, &systemNanos)) return;
+    registry.retiredUserNanos += userNanos;
+    registry.retiredSystemNanos += systemNanos;
+    thread->cpuClockRetired = true;
 }
 
 PthreadPrivate::PthreadPrivate(const PthreadAttrPrivate* attr) : _finished(false), _retval(nullptr), _detached(false), _adopted(false), _handleStorage(nullptr), _joined(false) {
@@ -635,7 +714,16 @@ std::unique_lock<std::mutex> LockMainGuestThread_nid_no_patch(PthreadPrivate*& t
 PthreadPrivate::~PthreadPrivate() {
     auto& registry = CpuClocks();
     std::lock_guard lock(registry.lock);
+    RetireGuestThreadCpu(registry, this);
     registry.threads.erase(cpuClockThread);
+}
+
+void* PthreadPrivate::operator new(std::size_t bytes) {
+    return GuestHeap::GuestHeapAlign_nid_postfix(alignof(PthreadPrivate), bytes);
+}
+
+void PthreadPrivate::operator delete(void* pointer) noexcept {
+    GuestHeap::GuestHeapFree_nid_postfix(pointer);
 }
 
 static void BindHostCpuClock(PthreadPrivate* self) {
@@ -779,6 +867,18 @@ bool GetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int& policy, int& pr
     return false;
 }
 
+bool SetLiveGuestThreadSched_nid_no_patch(std::int64_t tid, int policy, int priority) {
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    for (const auto& [id, thread] : registry.threads) {
+        if (thread->tid != tid || GuestThreadEnded(thread)) continue;
+        thread->schedPolicy.store(policy, std::memory_order_relaxed);
+        thread->priority.store(priority, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
 int SetLiveGuestThreadAffinity_nid_no_patch(std::int64_t tid, KernelCpumask mask) {
     constexpr int GuestEsrch = 3, GuestEdeadlk = 11;
     auto& registry = CpuClocks();
@@ -855,13 +955,8 @@ bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
         return true;
     }
 #ifdef __APPLE__
-    thread_basic_info_data_t info{};
-    mach_msg_type_number_t count = THREAD_BASIC_INFO_COUNT;
-    if (thread_info(thread->hostMachThread, THREAD_BASIC_INFO, reinterpret_cast<thread_info_t>(&info), &count) != KERN_SUCCESS)
+    if (!HostMachThreadCpuNanos_nid_no_patch(thread->hostMachThread, nanos))
         return false;
-    const auto microseconds = (static_cast<std::uint64_t>(info.user_time.seconds) + static_cast<std::uint64_t>(info.system_time.seconds)) * 1000000ULL +
-        static_cast<std::uint64_t>(info.user_time.microseconds) + static_cast<std::uint64_t>(info.system_time.microseconds);
-    *nanos = microseconds * 1000ULL;
 #else
     struct timespec time{};
     if (clock_gettime(thread->hostCpuClock, &time) != 0)
@@ -869,6 +964,32 @@ bool GuestThreadCpuNanos(int cpuClockThread, std::uint64_t* nanos) {
     *nanos = static_cast<std::uint64_t>(time.tv_sec) * 1000000000ULL + static_cast<std::uint64_t>(time.tv_nsec);
 #endif
 #endif
+    return true;
+}
+
+bool GuestProcessCpuTimes_nid_no_patch(std::uint64_t* userNanos, std::uint64_t* systemNanos) {
+    if (userNanos == nullptr || systemNanos == nullptr) return false;
+    auto& registry = CpuClocks();
+    std::lock_guard lock(registry.lock);
+    for (const auto& entry : registry.threads) {
+        auto* thread = entry.second;
+        if (!thread->cpuClockRetired && GuestThreadEnded(thread)) {
+            RetireGuestThreadCpu(registry, thread);
+            if (!thread->cpuClockRetired) return false;
+        }
+    }
+    std::uint64_t user = registry.retiredUserNanos;
+    std::uint64_t system = registry.retiredSystemNanos;
+    for (const auto& entry : registry.threads) {
+        auto* thread = entry.second;
+        if (thread->cpuClockRetired || GuestThreadEnded(thread)) continue;
+        std::uint64_t threadUser = 0, threadSystem = 0;
+        if (!GuestThreadCpuTimes(thread, &threadUser, &threadSystem)) return false;
+        user += threadUser;
+        system += threadSystem;
+    }
+    *userNanos = user;
+    *systemNanos = system;
     return true;
 }
 #ifndef _WIN32
@@ -939,6 +1060,11 @@ static void finishThread(PthreadPrivate* self, void* retval) {
         callback();
     ThreadLifecycle::RunKeyDtors();
     ThreadLifecycle::ReleaseRobustUmutexes();
+    {
+        auto& registry = CpuClocks();
+        std::lock_guard lock(registry.lock);
+        RetireGuestThreadCpu(registry, self);
+    }
     {
         std::unique_lock<std::mutex> lk(self->_join_mtx);
         self->_retval = retval;
@@ -1534,6 +1660,9 @@ Pthread APS5_VABI scePthreadSelf() {
         BindHostCpuClock(adoptedThread.get());
         adoptedThread->threadId = std::this_thread::get_id();
         adoptedThread->hostThread = pthread_self();
+#ifdef __linux__
+        adoptedThread->hostTid = static_cast<int>(gettid());
+#endif
         SetStackFromHost(adoptedThread.get());
         CurrentGuestState().current = adoptedThread.get();
     }
@@ -1630,7 +1759,8 @@ int APS5_VABI scePthreadGetaffinity(Pthread thread, KernelCpumask* mask) {
 }
 
 int APS5_VABI scePthreadGetname(Pthread thread, char* name) {
-    if (!thread || !name) return SCE_KERNEL_ERROR_EINVAL;
+    if (!thread) return SCE_KERNEL_ERROR_ESRCH;
+    if (!name) return SCE_KERNEL_ERROR_EFAULT;
     auto registered = LockRegisteredGuestThread(thread);
     if (!registered) return SCE_KERNEL_ERROR_ESRCH;
     char copy[THREAD_NAME_CAPACITY];
@@ -1737,11 +1867,32 @@ int APS5_VABI scePthreadSetprio(Pthread thread, int prio) {
     return SCE_OK;
 }
 
+static std::mutex sceOnceMutex;
+static std::condition_variable sceOnceChanged;
+static std::unordered_set<int32_t*> sceOnceRunning;
+
+static bool ReadSceOnceState(const int32_t* once, int32_t& state) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&state, once, sizeof(state));
+    errno = savedErrno;
+    return copied;
+}
+
+static bool WriteSceOnceState(int32_t* once, int32_t state) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(once, &state, sizeof(state));
+    errno = savedErrno;
+    return copied;
+}
+
 static void APS5_VABI ResetOnce(void* once) {
-    constexpr int32_t Never = 0;
-    std::atomic_ref<int32_t> state(*static_cast<int32_t*>(once));
-    state.store(Never, std::memory_order_release);
-    state.notify_all();
+    auto* const control = static_cast<int32_t*>(once);
+    {
+        std::lock_guard lock(sceOnceMutex);
+        WriteSceOnceState(control, 0);
+        sceOnceRunning.erase(control);
+    }
+    sceOnceChanged.notify_all();
 }
 
 int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
@@ -1749,11 +1900,22 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
     constexpr int32_t Never = 0;
     constexpr int32_t Done = 1;
     constexpr int32_t Running = 2;
-    std::atomic_ref<int32_t> state(*once);
-    for (int32_t expected = Never; !state.compare_exchange_strong(expected, Running, std::memory_order_acq_rel); expected = Never) {
-        if (expected != Running) return SCE_OK;
-        state.wait(Running, std::memory_order_acquire);
+    std::unique_lock lock(sceOnceMutex);
+    sceOnceChanged.wait(lock, [&] {
+        return !sceOnceRunning.contains(once);
+    });
+    int32_t state = Never;
+    if (!ReadSceOnceState(once, state)) return SCE_KERNEL_ERROR_EFAULT;
+    if (state == Running) return SCE_KERNEL_ERROR_EFAULT;
+    if (state != Never) return SCE_OK;
+    sceOnceRunning.insert(once);
+    if (!WriteSceOnceState(once, Running)) {
+        sceOnceRunning.erase(once);
+        lock.unlock();
+        sceOnceChanged.notify_all();
+        return SCE_KERNEL_ERROR_EFAULT;
     }
+    lock.unlock();
     CleanupHandler reset{};
     void* const mark = ThreadCancel::CleanupMark();
     __pthread_cleanup_push_imp_nid_postfix(ResetOnce, once, &reset);
@@ -1766,9 +1928,12 @@ int APS5_VABI scePthreadOnce(int32_t* once, void (APS5_VABI* init)(void)) {
         throw;
     }
     ThreadCancel::CleanupRestore(mark);
-    state.store(Done, std::memory_order_release);
-    state.notify_all();
-    return SCE_OK;
+    lock.lock();
+    const bool updated = WriteSceOnceState(once, Done);
+    sceOnceRunning.erase(once);
+    lock.unlock();
+    sceOnceChanged.notify_all();
+    return updated ? SCE_OK : SCE_KERNEL_ERROR_EFAULT;
 }
 
 }
