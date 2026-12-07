@@ -118,6 +118,20 @@ def with_load_file_size(image, file_size, memory_size=None):
     return image
 
 
+def with_second_load(image, first_file_size, second_vaddr, second_offset, second_file_size,
+                     first_memory_size=None, second_memory_size=None):
+    image = with_load_file_size(image, first_file_size, first_memory_size)
+    if second_memory_size is None:
+        second_memory_size = second_file_size
+    phnum = struct.unpack_from("<H", image, 56)[0]
+    if phnum < 4:
+        struct.pack_into("<H", image, 56, 4)
+    struct.pack_into("<IIQQQQQQ", image, 64 + 3 * 56,
+                     1, 7, second_offset, second_vaddr, second_vaddr,
+                     second_file_size, second_memory_size, 0x1000)
+    return image
+
+
 def with_empty_gnu_hash_and_dynsym(symbol_index, linux):
     image = fixture(os_tags=False, symbol_bytes=None, symbol_index=symbol_index,
                     relocation_type=1, data_relocations=True, linux=linux)
@@ -214,6 +228,21 @@ def main():
             gnu_empty_first_oob = with_hash(
                 fixture(**base_options), DT_GNU_HASH, struct.pack("<IIIIQI", 1, 0xFFFFFFFF, 1, 0, 0, 0))
             run(relinker, work, f"gnu-empty-first-oob-{output_target}", gnu_empty_first_oob,
+                "Dynamic symbol table: unmapped address", target=output_target)
+            sysv_table_split_load = with_second_load(
+                with_hash(fixture(**base_options), DT_HASH, struct.pack("<IIIII", 1, 2, 1, 0, 0), address=0x9F0),
+                0x9F8, 0x9F0, 0x9F0, 0x20)
+            run(relinker, work, f"sysv-table-split-load-{output_target}", sysv_table_split_load,
+                "Dynamic symbol table: unmapped address", target=output_target)
+            sysv_symtab_split_load = with_second_load(
+                with_sysv_hash(fixture(symtab=0x9C0, **base_options), 16),
+                0xA00, 0x9C0, 0x9C0, 0x200)
+            run(relinker, work, f"sysv-symtab-split-load-{output_target}", sysv_symtab_split_load,
+                "Dynamic symbol table: unmapped address", target=output_target)
+            gnu_chain_split_load = with_second_load(
+                with_hash(fixture(**base_options), DT_GNU_HASH, struct.pack("<IIIIQIII", 1, 1, 1, 0, 0, 1, 0, 1), address=0x9E0),
+                0xA00, 0xA00, 0xA00, 0x10, first_memory_size=0xA00)
+            run(relinker, work, f"gnu-chain-split-load-{output_target}", gnu_chain_split_load,
                 "Dynamic symbol table: unmapped address", target=output_target)
         for output_target in ("linux", "windows", "macos"):
             run(relinker, work, f"gnu-empty-buckets-dynsym-valid-{output_target}",
