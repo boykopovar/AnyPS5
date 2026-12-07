@@ -892,8 +892,7 @@ public:
     const void* m_inputBegin { nullptr };
 
     bool m_didSeeSyntaxViolation { false };
-    static constexpr size_t defaultInlineBufferSize = 2048;
-    using LCharBuffer = Vector<LChar, defaultInlineBufferSize>;
+    using LCharBuffer = Vector<LChar, 0>;
 
     template<typename CharacterType> void parse(const CharacterType*, const unsigned length, const URL&, const URLTextEncoding*);
     template<typename CharacterType> void parseAuthority(CodePointIterator<CharacterType>);
