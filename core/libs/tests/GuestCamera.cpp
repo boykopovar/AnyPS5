@@ -129,8 +129,8 @@ void CheckVideoSync(bool open) {
         Require(sceCameraSetVideoSyncInternal(99, &withOption) == ErrorNotOpen, "internal video sync before open must report NOT_OPEN");
         return;
     }
-    RequireNotImplemented([&] { sceCameraSetVideoSync(99, &param); }, "sceCameraSetVideoSync");
-    RequireNotImplemented([&] { sceCameraSetVideoSyncInternal(99, &withOption); }, "sceCameraSetVideoSyncInternal");
+    Require(sceCameraSetVideoSync(99, &param) == ErrorNotConnected, "video sync while open with no camera must report NOT_CONNECTED");
+    Require(sceCameraSetVideoSyncInternal(99, &withOption) == ErrorNotConnected, "internal video sync while open with no camera must report NOT_CONNECTED");
 }
 
 void CheckSystemCalls(bool open) {
@@ -152,10 +152,10 @@ void CheckSystemCalls(bool open) {
     Require(sceCameraOpenByModuleId(1, 0, 0, nullptr, 0) == ErrorParam, "open by module must reject a user other than the system user");
     Require(sceCameraOpenByModuleId(SystemUser, 1, 0, nullptr, 0) == ErrorParam && sceCameraOpenByModuleId(SystemUser, 0, 1, nullptr, 0) == ErrorParam, "open by module must reject a type or index other than 0");
     CheckVideoSync(open);
-    RequireNotImplemented([] { sceCameraSetTrackerMode(0); }, "sceCameraSetTrackerMode");
-    RequireNotImplemented([&] { sceCameraSetRegister(0xFF, 0, &value, 12); }, "sceCameraSetRegister");
-    RequireNotImplemented([&] { sceCameraSetRegister(0x16, 0, &value, -1); }, "sceCameraSetRegister");
-    RequireNotImplemented([] { sceCameraOpenByModuleId(SystemUser, 0, 0, nullptr, 1); }, "sceCameraOpenByModuleId");
+    Require(sceCameraSetTrackerMode(0) == ErrorNotConnected, "tracker mode without a camera must report NOT_CONNECTED");
+    Require(sceCameraSetRegister(0xFF, 0, &value, 12) == ErrorNotConnected, "register write without a camera must report NOT_CONNECTED");
+    Require(sceCameraSetRegister(0x16, 0, &value, -1) == ErrorNotConnected, "register write with negative size without a camera must report NOT_CONNECTED");
+    Require(sceCameraOpenByModuleId(SystemUser, 0, 0, nullptr, 1) == ErrorNotConnected, "open by module without a camera must report NOT_CONNECTED");
     if (!open) {
         Require(sceCameraSetCalibData(2, calib.data(), 0, info.data()) == ErrorNotInit, "calibration data before open must report NOT_INIT before the id");
         Require(sceCameraSetCalibData(1, calib.data(), 0, info.data()) == ErrorNotInit, "calibration data before open must report NOT_INIT");
@@ -165,9 +165,9 @@ void CheckSystemCalls(bool open) {
         return;
     }
     Require(sceCameraSetCalibData(2, calib.data(), 0, info.data()) == ErrorParam, "calibration data while open must reject an id other than 1");
-    RequireNotImplemented([&] { sceCameraSetCalibData(1, calib.data(), 0, info.data()); }, "sceCameraSetCalibData");
-    RequireNotImplemented([&] { sceCameraSetCalibDataForEve(3, calib.data(), 0, info.data()); }, "sceCameraSetCalibDataForEve");
-    RequireNotImplemented([] { sceCameraInitializeRegistryCalibData(); }, "sceCameraInitializeRegistryCalibData");
+    Require(sceCameraSetCalibData(1, calib.data(), 0, info.data()) == ErrorNotConnected, "calibration data while open with no camera must report NOT_CONNECTED");
+    Require(sceCameraSetCalibDataForEve(3, calib.data(), 0, info.data()) == ErrorNotConnected, "Eve calibration data while open with no camera must report NOT_CONNECTED");
+    Require(sceCameraInitializeRegistryCalibData() == ErrorNotConnected, "registry calibration while open with no camera must report NOT_CONNECTED");
     Require(sceCameraGetCalibDataFromDevice(1, calib.data()) == ErrorNotConnected, "device calibration while open must report NOT_CONNECTED");
     for (const std::uint8_t byte : calib) Require(byte == 0, "a refused device calibration must not write the buffer");
 }

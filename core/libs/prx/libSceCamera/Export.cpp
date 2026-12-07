@@ -65,7 +65,7 @@ int APS5_VABI sceCameraGetDeviceIDWithoutOpen(void) {
 
 int APS5_VABI sceCameraInitializeRegistryCalibData(void) {
     if (!Camera::IsOpen()) return SCE_CAMERA_ERROR_NOT_INIT;
-    NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 int APS5_VABI sceCameraGetConnectedDeviceAndDriverMode(void* info) {
@@ -80,7 +80,7 @@ int APS5_VABI sceCameraGetConnectedDeviceAndDriverMode(void* info) {
 
 int APS5_VABI sceCameraSetTrackerMode(std::uint32_t mode) {
     if (mode >= TWO_STATE_LIMIT) return SCE_CAMERA_ERROR_PARAM;
-    NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 int APS5_VABI sceCameraGetCalibDataForEve(std::int32_t id) {
@@ -95,7 +95,7 @@ int APS5_VABI sceCameraIsConnectedForSystem(std::int32_t handle) {
 
 int APS5_VABI sceCameraSetRegister(std::uint32_t deviceId, std::uint32_t, const void* data, std::int32_t size) {
     if (!data || size >= REGISTER_DATA_SIZE_LIMIT || !RegisterDevice(deviceId)) return SCE_CAMERA_ERROR_PARAM;
-    NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 int APS5_VABI sceCameraSetVideoSyncInternal(std::int32_t handle, const CameraVideoSyncParameter* param) {
@@ -107,7 +107,7 @@ int APS5_VABI sceCameraSetVideoSyncInternal(std::int32_t handle, const CameraVid
     errno = savedErrno;
     if (!copied || optionSize != VIDEO_SYNC_MODE_OPTION_SIZE) return SCE_CAMERA_ERROR_PARAM;
     if (!Camera::IsOpen()) return SCE_CAMERA_ERROR_NOT_OPEN;
-    NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 int APS5_VABI sceCameraSetAttributeInternal(void) {
@@ -126,14 +126,14 @@ int APS5_VABI sceCameraGetVrCaptureInfo(void) {
 int APS5_VABI sceCameraSetCalibDataForEve(std::int32_t id, const void* calibData, std::uint64_t, const void* info) {
     if (!calibData || !info || id != CALIB_DATA_ID_FOR_EVE) return SCE_CAMERA_ERROR_PARAM;
     if (!Camera::IsOpen()) return SCE_CAMERA_ERROR_NOT_INIT;
-    NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 int APS5_VABI sceCameraSetCalibData(std::int32_t id, const void* calibData, std::uint64_t, const void* info) {
     if (!calibData || !info) return SCE_CAMERA_ERROR_PARAM;
     if (!Camera::IsOpen()) return SCE_CAMERA_ERROR_NOT_INIT;
     if (id != CALIB_DATA_ID) return SCE_CAMERA_ERROR_PARAM;
-    NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 int APS5_VABI sceCameraSetProcessFocusByHandle(std::int32_t) {
@@ -156,7 +156,7 @@ int APS5_VABI sceCameraChangeAppModuleState(std::int32_t appModuleId) {
 
 int APS5_VABI sceCameraOpenByModuleId(std::int32_t userId, std::int32_t type, std::int32_t index, void*, std::int32_t) {
     if (userId != SCE_USER_SERVICE_USER_ID_SYSTEM || type != 0 || index != 0) return SCE_CAMERA_ERROR_PARAM;
-    NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 int APS5_VABI sceCamera2GetCalibrationData(void) {
@@ -234,7 +234,7 @@ int APS5_VABI sceCameraSetVideoSync(std::int32_t handle, const CameraVideoSyncPa
     CameraVideoSyncParameter local{};
     if (const int error = CheckVideoSync(handle, param, false, local)) return error;
     if (!Camera::IsOpen()) return SCE_CAMERA_ERROR_NOT_OPEN;
-    NotImplemented_nid_no_patch(__func__);
+    return SCE_CAMERA_ERROR_NOT_CONNECTED;
 }
 
 int APS5_VABI sceCameraAudioReset(void) {
