@@ -912,11 +912,22 @@ const char* bindImport(const Context& context, HostImport& entry, VkExternalMemo
     return nullptr;
 }
 
+#ifdef _WIN32
+constexpr const char* hostStoresOpen = "open host stores";
+#endif
+
 const char* createHostPointerImport(const Context& context, HostImport& entry, VkResult& failure) {
     if (!context.hostPointerImport) {
         failure = VK_ERROR_EXTENSION_NOT_PRESENT;
         return "VK_EXT_external_memory_host";
     }
+#ifdef _WIN32
+    const GuestArena::PointerImportWindow window(reinterpret_cast<const void*>(entry.base), static_cast<std::size_t>(entry.bytes));
+    if (!window.Open()) {
+        failure = VK_NOT_READY;
+        return hostStoresOpen;
+    }
+#endif
     void* const host = entry.alias != nullptr ? entry.alias : reinterpret_cast<void*>(entry.base);
     VkMemoryHostPointerPropertiesEXT pointer{VK_STRUCTURE_TYPE_MEMORY_HOST_POINTER_PROPERTIES_EXT};
     if (const auto result = context.Function<PFN_vkGetMemoryHostPointerPropertiesEXT>("vkGetMemoryHostPointerPropertiesEXT")(context.device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_HOST_ALLOCATION_BIT_EXT, host, &pointer); result != VK_SUCCESS) {
@@ -2787,6 +2798,12 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
         return step == nullptr;
     }, watchedHostPointer);
     if (step == readTrapped) return nullptr;
+#ifdef _WIN32
+    if (step == hostStoresOpen) {
+        ++counts.deferredByHostStores;
+        return nullptr;
+    }
+#endif
 #ifndef _WIN32
     if (dmaBufOnly) {
         const bool hostFallback = GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
@@ -5389,6 +5406,7 @@ std::string FormatHostImportCounts(const HostImportCounts& counts) {
         total.refusedBytes += requested.refusedBytes;
         total.failed += requested.failed;
         total.remembered += requested.remembered;
+        total.deferredByHostStores += requested.deferredByHostStores;
         char part[96];
         std::snprintf(part, sizeof(part), "%s%s %llu/%llu/%llu", index == 0 ? "" : ", ", ImportRequesterName(static_cast<ImportRequester>(index)), static_cast<unsigned long long>(requested.made), static_cast<unsigned long long>(requested.refused), static_cast<unsigned long long>(requested.failed));
         requesters += part;
@@ -5405,6 +5423,11 @@ std::string FormatHostImportCounts(const HostImportCounts& counts) {
         std::snprintf(credited, sizeof(credited), "; %llu (%.1f MiB) admitted on retire credit", static_cast<unsigned long long>(counts.credited), counts.creditedBytes / 1048576.0);
         requesters += credited;
     }
+    if (total.deferredByHostStores != 0) {
+        char deferred[96];
+        std::snprintf(deferred, sizeof(deferred), "; %llu deferred while host stores were open", static_cast<unsigned long long>(total.deferredByHostStores));
+        requesters += deferred;
+    }
     if (counts.labelBytes != 0) {
         char label[64];
         std::snprintf(label, sizeof(label), "; %.1f MiB of label windows", counts.labelBytes / 1048576.0);
@@ -5415,7 +5438,7 @@ std::string FormatHostImportCounts(const HostImportCounts& counts) {
 
 void ReportHostImports() {
     const auto counts = HostImportCounters();
-    if (std::all_of(counts.requesters.begin(), counts.requesters.end(), [](const HostImportRequesterCounts& requested) { return requested.made == 0 && requested.refused == 0 && requested.failed == 0; })) return;
+    if (std::all_of(counts.requesters.begin(), counts.requesters.end(), [](const HostImportRequesterCounts& requested) { return requested.made == 0 && requested.refused == 0 && requested.failed == 0 && requested.deferredByHostStores == 0; })) return;
     std::fprintf(stderr, "[gpu] host imports at shutdown: %s\n", FormatHostImportCounts(counts).c_str());
 }
 

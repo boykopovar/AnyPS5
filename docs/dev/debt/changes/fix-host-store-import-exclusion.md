@@ -1,0 +1,5 @@
+# libSceAgcDriver
+
+## add Functional
+
+- [Guest stores during a host-pointer import](../../../core/libs/prx/libSceAgcDriver/Graphics/src/GuestBufferMemory.cpp) (libSceAgcDriver) - on Windows, NVIDIA 621.14 reads byte 0 of each 4 KiB page in `vkAllocateMemory` of a host-pointer import and writes the old value back, so a concurrent CPU store to that byte is lost. Host stores (`GuestArena::HostWrite`) and the import's Vulkan calls exclude each other: an import over an open store falls back to copies until a later request, and a store over an import in flight waits. Guest CPU stores are not excluded and can still be lost. A read-only view cannot stall them: the import then fails with VK_ERROR_OUT_OF_DEVICE_MEMORY after the probe wrote the pages before it. The settle read after the import is outside the exclusion. AMD 32.0.21045 also marks every page at import; it, Linux and macOS are unmeasured for lost stores. Closes when: imports never cover guest-writable ranges or guest memory is exportable Vulkan memory.

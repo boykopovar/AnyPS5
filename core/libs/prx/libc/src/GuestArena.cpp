@@ -1289,6 +1289,16 @@ void GuestArenaEndHostWrite_nid_postfix(void* pointer, std::size_t bytes) {
     GuestWriteWatch::GuestWriteWatchEndHostWrite_nid_postfix(pointer, bytes);
 }
 
+#ifdef _WIN32
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
+    return WindowsMappings::Get().BeginPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+
+void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes) {
+    WindowsMappings::Get().EndPointerImport(reinterpret_cast<std::uintptr_t>(pointer), bytes);
+}
+#endif
+
 #ifndef _WIN32
 namespace {
 

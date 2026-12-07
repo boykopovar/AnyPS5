@@ -97,6 +97,8 @@ std::uint64_t GuestArenaKnownZeroMarks_nid_no_patch();
 void GuestArenaForgetSection_nid_postfix(void* section);
 bool GuestArenaBeginHostImport_nid_no_patch(void* pointer, std::size_t bytes);
 void GuestArenaEndHostImport_nid_no_patch(void* pointer, std::size_t bytes);
+bool GuestArenaBeginPointerImport_nid_no_patch(const void* pointer, std::size_t bytes);
+void GuestArenaEndPointerImport_nid_no_patch(const void* pointer, std::size_t bytes);
 bool GuestArenaForgetReusableSection_nid_no_patch(void* section);
 #else
 void GuestArenaSetSharedBacking_nid_postfix(SharedBackingResolver resolver);
@@ -162,6 +164,22 @@ public:
 
 private:
     void* pointer;
+    std::size_t bytes;
+    bool open;
+};
+
+class PointerImportWindow {
+public:
+    PointerImportWindow(const void* pointer, std::size_t bytes) : pointer(pointer), bytes(bytes), open(GuestArenaBeginPointerImport_nid_no_patch(pointer, bytes)) {}
+    ~PointerImportWindow() {
+        if (open) GuestArenaEndPointerImport_nid_no_patch(pointer, bytes);
+    }
+    PointerImportWindow(const PointerImportWindow&) = delete;
+    PointerImportWindow& operator=(const PointerImportWindow&) = delete;
+    bool Open() const { return open; }
+
+private:
+    const void* pointer;
     std::size_t bytes;
     bool open;
 };
