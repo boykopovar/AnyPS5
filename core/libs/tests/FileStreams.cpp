@@ -1577,7 +1577,8 @@ static int FreopenAliasesChild([[maybe_unused]] const std::string& base) {
     return !unexpectedlyOpened && bothClosed ? 0 : 112;
 }
 
-static int SwitchModeAfterDetachChild() {
+template <typename Operation>
+static int LockedOperationAfterDetachChild(Operation operation) {
     std::promise<void> finished;
     std::thread watchdog([done = finished.get_future()] {
         if (done.wait_for(std::chrono::seconds(5)) == std::future_status::ready) return;
@@ -1600,7 +1601,8 @@ static int SwitchModeAfterDetachChild() {
     auto switching = std::async(std::launch::async, [&] {
         entered.set_value();
         try {
-            return stream.SwitchToWriting() ? 1 : 0;
+            operation(stream);
+            return 1;
         } catch (const std::runtime_error&) {
             return 2;
         }
@@ -1636,6 +1638,16 @@ static int SwitchModeAfterDetachChild() {
     finished.set_value();
     return 0;
 }
+
+static int SwitchModeAfterDetachChild() {
+    return LockedOperationAfterDetachChild([](FileStream& stream) { stream.SwitchToWriting(); });
+}
+
+#ifdef _WIN32
+static int PushBackAfterDetachChild() {
+    return LockedOperationAfterDetachChild([](FileStream& stream) { stream.PushBack('x'); });
+}
+#endif
 
 static int FreopenStandardOwnerChild(const std::string& base) {
     const std::string target = base + ".freopen.standard-owner";
@@ -2752,6 +2764,9 @@ int main(int argc, char** argv) {
     if (argc == 3 && std::strcmp(argv[2], "--fcloseall-read-in-progress-child") == 0) return FcloseallReadInProgressChild();
     if (argc == 3 && std::strcmp(argv[2], "--freopen-lock-child") == 0) return FreopenLockChild(argv[1]);
     if (argc == 3 && std::strcmp(argv[2], "--switch-mode-after-detach-child") == 0) return SwitchModeAfterDetachChild();
+#ifdef _WIN32
+    if (argc == 3 && std::strcmp(argv[2], "--pushback-after-detach-child") == 0) return PushBackAfterDetachChild();
+#endif
     if (argc == 3 && std::strcmp(argv[2], "--libcxx-filebuf-open") == 0) {
         CheckLibcxxFilebufOpen(argv[1]);
         return 0;
@@ -2928,6 +2943,11 @@ int main(int argc, char** argv) {
     const int switchAfterDetach = RunFcloseallChild(argv[0], argv[1], "--switch-mode-after-detach-child");
     if (switchAfterDetach != 0) std::cerr << "mode switch after detach child exit " << switchAfterDetach << '\n';
     Require(switchAfterDetach == 0, "a mode switch that waited for the stream lock while the stream was detached left the lock held");
+#ifdef _WIN32
+    const int pushBackAfterDetach = RunFcloseallChild(argv[0], argv[1], "--pushback-after-detach-child");
+    if (pushBackAfterDetach != 0) std::cerr << "pushback after detach child exit " << pushBackAfterDetach << '\n';
+    Require(pushBackAfterDetach == 0, "an ungetc that waited for the stream lock while the stream was detached left the lock held");
+#endif
     const int freopenException = RunFcloseallChild(argv[0], argv[1], "--freopen-exception-child");
     if (freopenException != 0) std::cerr << "freopen exception cleanup child exit " << freopenException << '\n';
     Require(freopenException == 0, "freopen exception cleanup child failed");

@@ -762,11 +762,9 @@ public:
     int PushBack(int value) {
 #ifdef _WIN32
         auto* native = GetHandle();
-        ::_lock_file(native);
+        const NativeStreamLock lock(native);
         if (value != EOF) MakePushbackRoomUnlocked();
-        const int result = ::_ungetc_nolock(value, native);
-        ::_unlock_file(native);
-        return result;
+        return ::_ungetc_nolock(value, native);
 #else
         return std::ungetc(value, GetHandle());
 #endif
