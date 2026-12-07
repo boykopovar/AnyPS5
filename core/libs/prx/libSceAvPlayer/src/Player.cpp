@@ -309,7 +309,7 @@ int Player::Start(std::uint64_t startTime) {
 }
 
 int Player::startLocked(std::uint64_t startTime) {
-    if (!source) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
+    if (!source || !source->StartAccepted(startTime)) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     if (state != State::Ready && state != State::Stop && stopLocked() != SCE_OK) return SCE_AVPLAYER_ERROR_OPERATION_FAILED;
     const int result = source->Start(startTime);
     if (result != SCE_OK) {

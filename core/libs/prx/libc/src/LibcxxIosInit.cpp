@@ -56,12 +56,29 @@ private:
     LibcxxLocale locale{};
 };
 
-void Notify(IosBase* ios, int event) {
-    for (auto index = Read(&ios->callbackCount); index != 0;) {
+template <typename T>
+T* Member(void* ios, T IosBase::*member) {
+    static const IosBase layout{};
+    const auto offset = reinterpret_cast<const std::byte*>(&(layout.*member)) - reinterpret_cast<const std::byte*>(&layout);
+    return reinterpret_cast<T*>(reinterpret_cast<std::uintptr_t>(ios) + offset);
+}
+
+template <typename T>
+const T* Member(const void* ios, T IosBase::*member) {
+    return Member(const_cast<void*>(ios), member);
+}
+
+template <typename T>
+const T* Element(const T* array, std::uint64_t index) {
+    return reinterpret_cast<const T*>(reinterpret_cast<std::uintptr_t>(array) + index * sizeof(T));
+}
+
+void Notify(void* ios, int event) {
+    for (auto index = Read(Member(ios, &IosBase::callbackCount)); index != 0;) {
         --index;
-        const auto callback = Read(Read(&ios->callbacks) + index);
+        const auto callback = Read(Element(Read(Member(ios, &IosBase::callbacks)), index));
         if (callback == nullptr) Inaccessible();
-        callback(event, ios, Read(Read(&ios->callbackIndexes) + index));
+        callback(event, ios, Read(Element(Read(Member(ios, &IosBase::callbackIndexes)), index)));
     }
 }
 
@@ -87,7 +104,7 @@ void APS5_VABI _ZNSt3__18ios_base4initEPv_nid_postfix(void* self, void* buffer) 
 }
 
 void* APS5_VABI _ZNKSt3__18ios_base6getlocEv_nid_postfix(void* result, const void* self) {
-    const auto locale = Read(&static_cast<const IosBase*>(self)->locale);
+    const auto locale = Read(Member(self, &IosBase::locale));
     OwnedLocale copy(locale);
     Write(static_cast<LibcxxLocale*>(result), copy.Get());
     copy.Release();
@@ -95,27 +112,25 @@ void* APS5_VABI _ZNKSt3__18ios_base6getlocEv_nid_postfix(void* result, const voi
 }
 
 void* APS5_VABI _ZNSt3__18ios_base5imbueERKNS_6localeE_nid_postfix(void* result, void* self, const void* locale) {
-    auto* const ios = static_cast<IosBase*>(self);
-    auto previous = Read(&ios->locale);
+    auto previous = Read(Member(self, &IosBase::locale));
     if (previous.imp == nullptr) Inaccessible();
     const auto given = Read(static_cast<const LibcxxLocale*>(locale));
     OwnedLocale replacement(given);
     Write(static_cast<LibcxxLocale*>(result), previous);
-    Write(&ios->locale, replacement.Get());
+    Write(Member(self, &IosBase::locale), replacement.Get());
     replacement.Release();
     OwnedLocale returned(std::move(previous));
-    Notify(ios, ImbueEvent);
+    Notify(self, ImbueEvent);
     returned.Release();
     return result;
 }
 
 void APS5_VABI _ZNSt3__18ios_baseD2Ev_nid_postfix(void* self) {
-    auto* const ios = static_cast<IosBase*>(self);
-    if (Read(&ios->locale).imp == nullptr) return;
+    if (Read(Member(self, &IosBase::locale)).imp == nullptr) return;
     const void* const addressPoint = &_ZTVNSt3__18ios_baseE_nid_postfix.destructors;
-    Write(&ios->vtable, addressPoint);
-    Notify(ios, EraseEvent);
-    auto base = Read(ios);
+    Write(Member(self, &IosBase::vtable), addressPoint);
+    Notify(self, EraseEvent);
+    auto base = Read(static_cast<const IosBase*>(self));
     _ZNSt3__16localeD1Ev_nid_postfix(&base.locale);
     free_nid_postfix(const_cast<Callback*>(base.callbacks));
     free_nid_postfix(const_cast<int*>(base.callbackIndexes));

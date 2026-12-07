@@ -146,7 +146,7 @@ static void TestTransform() {
 
 static void TestNoopEmbolden() {
     constexpr std::int64_t big = std::int64_t{1} << 40;
-    std::array<GuestVector, 4> points{{{big, -big}, {big + 640, -big}, {big + 640, -big + 640}, {big, -big + 640}}};
+    std::vector<GuestVector> points{{big, -big}, {big + 640, -big}, {big + 640, -big + 640}, {big, -big + 640}};
     const auto original = points;
     unsigned char tags[] = {1, 1, 1, 1};
     unsigned short end = 3;
@@ -442,6 +442,37 @@ static void TestHugeCountsRejectedBeforeAllocation() {
     Require(bigTargetContours[0] == huge - 1);
 }
 
+static void TestTransformHostWriteGuard() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    const std::size_t page = info.dwPageSize;
+    auto* roPoints = static_cast<GuestVector*>(VirtualAlloc(nullptr, page, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY));
+    Require(roPoints != nullptr);
+#else
+    const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    auto* roPoints = static_cast<GuestVector*>(mmap(nullptr, page, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(roPoints != MAP_FAILED);
+#endif
+    unsigned char tags[4]{1, 1, 1, 1};
+    std::uint16_t contour = 3;
+    GuestOutline outline{1, 4, roPoints, tags, &contour, 0};
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roPoints);
+        g_expectedHostWriteSize = 4 * sizeof(GuestVector);
+        g_expectedHostWriteHits = 0;
+        errno = 0x57;
+        Require(FT_Outline_Embolden_nid_postfix(&outline, 64) == FT_Err_Invalid_Outline);
+        Require(g_expectedHostWriteHits == 1 && errno == 0x57);
+    }
+#ifdef _WIN32
+    Require(VirtualFree(roPoints, 0, MEM_RELEASE) != 0);
+#else
+    Require(munmap(roPoints, page) == 0);
+#endif
+}
+
 int main() {
     TestEmbolden();
     TestEmboldenXY();
@@ -451,4 +482,5 @@ int main() {
     TestUnreadable();
     TestHugeCountsRejectedBeforeAllocation();
     TestCopyHostWriteGuard();
+    TestTransformHostWriteGuard();
 }

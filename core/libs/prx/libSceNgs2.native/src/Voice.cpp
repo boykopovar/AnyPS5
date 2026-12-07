@@ -143,7 +143,8 @@ void Ngs2Voice::SetEvent(std::uint32_t eventId) {
     switch (eventId) {
         case SCE_NGS2_VOICE_EVENT_PLAY:
             if (IsSampler() && (state == Ngs2PlayState::Playing || state == Ngs2PlayState::Paused) &&
-                std::any_of(filters.begin(), filters.end(), [](const Ngs2Filter& filter) { return filter.enabled; })) {
+                (rack->rackId == SCE_NGS2_RACK_ID_SAMPLER ||
+                 std::any_of(filters.begin(), filters.end(), [](const Ngs2Filter& filter) { return filter.enabled; }))) {
                 state = Ngs2PlayState::Stopped;
                 stateFlags = SCE_NGS2_VOICE_STATE_FLAG_INUSE;
             }
@@ -1361,6 +1362,10 @@ int APS5_VABI sceNgs2VoiceRunCommands(uintptr_t voice_handle, const Ngs2VoiceCom
     return SCE_NGS2_OK;
 }
 
+static std::uint32_t QueriedStateFlags(const Ngs2Voice& voice) {
+    return voice.pendingPlay ? SCE_NGS2_VOICE_STATE_FLAG_INUSE : voice.stateFlags;
+}
+
 int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state, size_t state_size) {
     if (PS4_LIBRARY && state_size < sizeof(state->state_flags)) return SCE_NGS2_ERROR_PS4_INVALID_STATE_SIZE;
     const Ngs2Lock lock;
@@ -1402,14 +1407,14 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
         case SCE_NGS2_RACK_ID_REVERB: {
             if (state_size != sizeof(Ngs2VoiceState)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
             Ngs2VoiceState reverb{};
-            reverb.state_flags = voice.stateFlags;
+            reverb.state_flags = QueriedStateFlags(voice);
             if (!WriteGuest(state, reverb)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
         }
         case SCE_NGS2_RACK_ID_SUBMIXER: {
             if (state_size != sizeof(Ngs2SubmixerVoiceState)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
             Ngs2SubmixerVoiceState submixer{};
-            submixer.voice_state.state_flags = voice.stateFlags;
+            submixer.voice_state.state_flags = QueriedStateFlags(voice);
             submixer.peak_height = voice.peakHeight;
             if (!WriteGuestBytes(state, &submixer, sizeof(submixer))) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             return SCE_NGS2_OK;
@@ -1434,7 +1439,7 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
             if (state_size != sizeof(Ngs2VoiceState) && !(meter && state_size >= SCE_NGS2_CUSTOM_PEAK_METER_VOICE_STATE_SIZE)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
             if (state_size > sizeof(Ngs2VoiceState) && voice.peakMeterMode != 0) throw std::runtime_error("NGS2: the peak meter module state of mode " + std::to_string(voice.peakMeterMode) + " is not implemented");
             Ngs2VoiceState common{};
-            common.state_flags = voice.stateFlags;
+            common.state_flags = QueriedStateFlags(voice);
             if (!WriteGuest(state, common)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             static constexpr std::array<std::uint8_t, 4096> zeros{};
             auto* tail = reinterpret_cast<std::uint8_t*>(state) + sizeof(common);
@@ -1517,7 +1522,7 @@ int APS5_VABI sceNgs2VoiceGetStateFlags(uintptr_t voice_handle, uint32_t* state_
         return SCE_NGS2_ERROR_PS4_INVALID_VOICE_HANDLE;
     }
     if (found == nullptr) return SCE_NGS2_ERROR_INVALID_VOICE_HANDLE;
-    const std::uint32_t flags = found->pendingPlay ? SCE_NGS2_VOICE_STATE_FLAG_INUSE : found->stateFlags;
+    const std::uint32_t flags = QueriedStateFlags(*found);
     if (!WriteGuest(state_flags, flags)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
     return SCE_NGS2_OK;
 }
