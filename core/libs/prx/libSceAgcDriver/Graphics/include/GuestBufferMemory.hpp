@@ -92,10 +92,11 @@ struct ImportProbe {
 };
 
 ImportProbe ProbeImportWriteProtection(const Context& context);
-ImportProbe ProbeDmaBufImportWriteProtection(const Context& context);
+ImportProbe ProbeDmaBufImportWriteProtection(const Context& context, bool sparse = false);
 ImportWatch PrepareImportWatch(const Context& context);
 void SetImportWatch(const Context& context, ImportWatch watch);
 bool DmaBufImportSelected(const Context& context);
+bool SparseDmaBufImportSelected(const Context& context);
 
 enum class ImportRequester : std::uint8_t { Map, Build, Access, Join, Segment, ColorTarget, Label };
 inline constexpr std::size_t ImportRequesterCount = 7;
