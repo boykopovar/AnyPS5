@@ -1478,7 +1478,7 @@ class PreparationTests(unittest.TestCase):
         build.mkdir()
         source = self.root / "source"
         subprocess.run(["git", "init", "-q", str(source)], check=True)
-        subprocess.run(["git", "-C", str(source), "-c", "user.name=AnyPS5", "-c", "user.email=anyps5@example.invalid",
+        subprocess.run(["git", "-C", str(source), "-c", "user.name=AnyPS5", "-c", "user.email=anyps5@example.invalid", "-c", "commit.gpgsign=false",
                         "commit", "-q", "--allow-empty", "-m", "source"], check=True)
         (build / "CMakeCache.txt").write_text(f"CMAKE_HOME_DIRECTORY:INTERNAL={source}\n", encoding="utf-8")
         done = subprocess.run([sys.executable, str(Path(title_run.__file__)), "--games", str(self.root / "games"), "--out", str(out),
