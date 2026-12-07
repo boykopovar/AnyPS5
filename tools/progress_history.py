@@ -50,7 +50,9 @@ def git(*args):
 
 
 def daily_commits(ref):
-    log = git("log", "--first-parent", "--format=%H %ct", ref)
+    if ref == "--":
+        raise ValueError(f"{ref!r} is not a Git revision")
+    log = git("log", "--first-parent", "--format=%H %ct", "--end-of-options", ref, "--")
     seen = {}
     for line in log.decode("utf-8").splitlines():
         sha, timestamp = line.split()
@@ -321,11 +323,12 @@ def chart(points):
     return "\n".join(out)
 
 
-def gained(points, days):
-    last = date.fromisoformat(points[-1]["date"])
-    before = [p for p in points if (last - date.fromisoformat(p["date"])).days >= days]
-    start = before[-1] if before else points[0]
-    return points[-1]["libraries"]["done"] - start["libraries"]["done"]
+def gain_window(points, days):
+    stop = points[-1]
+    end = date.fromisoformat(stop["date"])
+    start = next((point for point in reversed(points) if (end - date.fromisoformat(point["date"])).days >= days),
+                 points[0])
+    return measured_days((start, stop)), stop["libraries"]["done"] - start["libraries"]["done"]
 
 
 def measured_days(points):
@@ -337,42 +340,45 @@ def day_count_text(days):
 
 
 def weekly_badge(points):
-    days = min(7, measured_days(points))
-    value = f"{gained(points, days):+,} functions" if days else "unavailable"
+    days, gain = gain_window(points, 7)
+    value = f"{gain:+,} functions" if days else "unavailable"
     return progress.badge(f"implemented in {day_count_text(days or 7)}", points[-1]["libraries"], value, "#2f81f7")
 
 
 def daily(points):
-    bars = [(p["date"], p["libraries"]["done"] - q["libraries"]["done"]) for q, p in zip(points, points[1:])]
+    bars = [(q["date"], p["date"], p["libraries"]["done"] - q["libraries"]["done"], measured_days((q, p)))
+            for q, p in zip(points, points[1:])]
     if not bars:
         return ""
-    step, peak = scale(max(max(change for _, change in bars), 1))
-    lowest = min(min(change for _, change in bars), 0)
+    step, peak = scale(max(max(change for _, _, change, _ in bars), 1))
+    lowest = min(min(change for _, _, change, _ in bars), 0)
     height, top = 214, 34
     base = top + 150 * peak / (peak - lowest)
     py = lambda v: base - v / (peak - lowest) * 150
     slot = (WIDTH - LEFT - RIGHT) / len(bars)
+    period = "per day" if all(days == 1 for _, _, _, days in bars) else "between measurements"
+    heading = f"System library functions implemented {period}"
     out = [f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {WIDTH} {height}" role="img" '
-           'aria-label="System library functions implemented per day" '
+           f'aria-label="{heading}" '
            f'font-family="sans-serif" font-size="12" fill="{TEXT}">',
            f'<rect width="{WIDTH}" height="{height}" rx="6" fill="{BACKGROUND}"/>',
-           f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">System library functions implemented per day</text>']
+           f'<text x="{LEFT}" y="{top - 12}" font-size="13" font-weight="bold">{heading}</text>']
     for tick in range(0, peak + 1, step):
         out.append(f'<line x1="{LEFT}" x2="{WIDTH - RIGHT}" y1="{py(tick):.1f}" y2="{py(tick):.1f}" stroke="{GRID}"/>'
                    f'<text x="{LEFT - 6}" y="{py(tick) + 4:.1f}" text-anchor="end" fill="{MUTED}">{tick:,}</text>')
-    for index, (day, change) in enumerate(bars):
+    for index, (start, day, change, days) in enumerate(bars):
+        span = day if days == 1 else f"{start} to {day}"
         x, y = LEFT + index * slot, py(max(change, 0))
         out.append(f'<rect x="{x + slot * 0.15:.1f}" y="{y:.1f}" width="{slot * 0.7:.1f}" height="{abs(py(change) - base):.1f}" '
-                   f'fill="{LIBRARY_SERIES[2]}"><title>{day}: {change:+,} implemented</title></rect>')
+                   f'fill="{LIBRARY_SERIES[2]}"><title>{span}: {change:+,} implemented</title></rect>')
         label = labelled(date.fromisoformat(day), len(bars))
         if label:
             out.append(f'<text x="{x + slot / 2:.1f}" y="{top + 168}" text-anchor="middle" font-size="11" fill="{MUTED}">{label}</text>')
-    days = min(7, measured_days(points))
-    gain = gained(points, days)
-    last_days = measured_days(points[-2:])
+    days, gain = gain_window(points, 7)
+    _, _, last_gain, last_days = bars[-1]
     last_label = "Last day" if last_days == 1 else f"Last {last_days}-day interval"
     out.append(f'<text x="{WIDTH - RIGHT + 8}" y="{top + 16}" fill="{TEXT}" font-weight="bold">Last {day_count_text(days)} {gain:+,}</text>'
-               f'<text x="{WIDTH - RIGHT + 8}" y="{top + 34}" fill="{MUTED}">{last_label} {bars[-1][1]:+,}</text>')
+               f'<text x="{WIDTH - RIGHT + 8}" y="{top + 34}" fill="{MUTED}">{last_label} {last_gain:+,}</text>')
     out.append(SVG_STYLE)
     out.append("</svg>")
     return "\n".join(out)
