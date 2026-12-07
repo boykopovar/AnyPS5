@@ -138,9 +138,7 @@ const void* APS5_VABI WKBundleNodeHandleCopyDocumentFrame(const void* nodeHandle
 const void* APS5_VABI WKBundleNodeHandleCopyHTMLIFrameElementContentFrame(const void* nodeHandleRef);
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutoFillAvailable(const void* nodeHandleRef, bool autoFillAvailable);
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutoFilled(const void* nodeHandleRef, bool autoFilled);
-bool APS5_VABI WKBundleNodeHandleGetHTMLInputElementAutoFilled(const void* nodeHandleRef);
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutofilled(const void* nodeHandleRef, bool autofilled);
-bool APS5_VABI WKBundleNodeHandleGetHTMLInputElementAutofilled(const void* nodeHandleRef);
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementAutoFilledAndViewable(const void* nodeHandleRef, bool autoFilledAndViewable);
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementSpellcheckEnabled(const void* nodeHandleRef, bool enabled);
 void APS5_VABI WKBundleNodeHandleSetHTMLInputElementValueForUser(const void* nodeHandleRef, const void* valueRef);
@@ -167,6 +165,8 @@ void APS5_VABI WKBundlePageSetBottomOverhangImage(const void* pageRef, const voi
 void APS5_VABI WKBundlePageSetTopOverhangImage(const void* pageRef, const void* imageRef);
 void APS5_VABI WKBundlePageSetPaintedObjectsCounterThreshold(const void* pageRef, std::uint64_t threshold);
 bool APS5_VABI WKBundlePageHasLocalDataForURL(const void* pageRef, const void* urlRef);
+bool APS5_VABI WKBundlePageIsUsingDarkAppearance(const void* pageRef);
+void APS5_VABI WKBundlePageSetUseDarkAppearance(const void* pageRef, bool useDarkAppearance);
 std::uint32_t APS5_VABI WKBundlePageOverlayGetTypeID();
 std::uint32_t APS5_VABI WKBundleRangeHandleGetTypeID();
 std::uint32_t APS5_VABI WKBundleScriptWorldGetTypeID();
