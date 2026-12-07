@@ -2,6 +2,7 @@
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/GuardedBuffer.hpp"
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -417,6 +418,18 @@ int main(int argc, char** argv) {
         *__error_nid_postfix() = 0;
         require(recallocarray_nid_postfix(nullptr, 0, SIZE_MAX, 2) == nullptr && *__error_nid_postfix() == 12);
         ApplicationHeapFree_nid_no_patch(pointer);
+        {
+            GuardedBuffer guarded;
+            auto* bytes = guarded.At(64);
+            std::memset(bytes, 0x5a, 64);
+            *__error_nid_postfix() = 0;
+            require(recallocarray_nid_postfix(bytes, 9, 16, 8) == nullptr && *__error_nid_postfix() == 14);
+            for (unsigned i = 0; i < 64; ++i) require(bytes[i] == 0x5a);
+        }
+        *__error_nid_postfix() = 0;
+        require(recallocarray_nid_postfix(reinterpret_cast<void*>(0x10), 4, 6, 10) == nullptr && *__error_nid_postfix() == 14);
+        *__error_nid_postfix() = 0;
+        require(recallocarray_nid_postfix(reinterpret_cast<void*>(0x10), 4, 3, 10) == nullptr && *__error_nid_postfix() == 14);
         pointer = static_cast<unsigned char*>(recallocarray_nid_postfix(nullptr, 0, 20, 1000));
         require(pointer != nullptr && ApplicationHeapUsableSize_nid_no_patch(pointer) == 20000);
         std::memset(pointer, 0x33, 20000);
