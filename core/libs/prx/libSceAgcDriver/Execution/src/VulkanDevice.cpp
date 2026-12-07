@@ -7282,9 +7282,10 @@ ComputePipelineCapture VulkanDevice::computePipelineCapture(const ShaderRecompil
     const std::uint32_t extraSets = shader.splitStateLanes != 0 ? ShaderRecompiler::SplitStateAbi::DescriptorSet : scratchPool ? ShaderRecompiler::ScratchPoolDescriptorSet : shader.workgroupMemoryDwords != 0 ? ShaderRecompiler::WorkgroupMemoryDescriptorSet : 0u;
     for (std::uint32_t set = 0; set < extraSets; ++set) capture.sets.push_back({0, {{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0}}});
     if (shader.bindlessHeap) {
-        require(state->bindlessImages, "a bindless image program needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
+        const auto* layouts = state->LayoutHeap();
+        require(layouts != nullptr || state->bindlessImages, "a bindless image program needs the device's descriptor heap (APS5_BINDLESS_IMAGES=1 on a device that supports it)");
         using Heap = Graphics::DescriptorHeap;
-        const auto capacities = state->bindlessTable != nullptr ? Heap::Capacities{state->bindlessTable->Heap().Capacity(Heap::Array::Samplers), state->bindlessTable->Heap().Capacity(Heap::Array::SampledImages), state->bindlessTable->Heap().Capacity(Heap::Array::StorageImages)} : Heap::DeviceCapacities(graphicsContext());
+        const auto capacities = layouts != nullptr ? layouts->Held() : Heap::DeviceCapacities(graphicsContext());
         capture.sets.resize(ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet);
         ComputeDescriptorSetLayout heapLayout{Heap::LayoutFlags, {}};
         for (const auto& [binding, flags] : Heap::Bindings(capacities, VK_SHADER_STAGE_COMPUTE_BIT)) heapLayout.bindings.push_back({binding.binding, binding.descriptorType, binding.descriptorCount, binding.stageFlags, flags});
@@ -7310,7 +7311,6 @@ std::uint64_t VulkanDevice::JournalDeviceFingerprint() const {
 
 ComputePipelineCapture VulkanDevice::DescribeComputePipeline(const ShaderRecompiler::RecompileResult& shader, bool pushConstants) {
     require(state->compileOnly, "describing a compute pipeline requires a compile-only device");
-    require(!shader.bindlessHeap, "the compute capture format cannot represent a bindless heap layout");
     ShaderRecompiler::RuntimeAbi::RequireVersion(shader.runtimeAbiVersion);
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto layouts = Graphics::DescribeSetLayouts(graphicsContext(), shaders);
