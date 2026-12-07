@@ -4,6 +4,7 @@
 
 #include <limits>
 #include "prx/libSceLibreSsl/include/Error.hpp"
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
@@ -29,6 +30,8 @@ static_assert(offsetof(LibreSslSslInternal, msgCallbackArg) == 72);
 static_assert(offsetof(LibreSslSslInternal, verifyCallback) == 88);
 static_assert(offsetof(LibreSslSslInternal, infoCallback) == 96);
 static_assert(offsetof(LibreSslSslInternal, readAhead) == 212);
+static_assert(offsetof(LibreSslSslInternal, hit) == 216);
+static_assert(offsetof(LibreSslSslInternal, tlsextDebugArg) == 112);
 static_assert(offsetof(LibreSslSslInternal, aeadReadCtx) == 240);
 static_assert(offsetof(LibreSslSslInternal, aeadWriteCtx) == 248);
 static_assert(offsetof(LibreSslSslInternal, encWriteCtx) == 256);
@@ -58,7 +61,10 @@ const LibreSslSslInternal& Internal(const LibreSslSsl* ssl, const char* function
 }
 
 struct Ssl3StateInternal {
-    unsigned char beforeSendConnectionBinding[1012];
+    unsigned char beforeTotalRenegotiations[336];
+    int totalRenegotiations;
+    int numRenegotiations;
+    unsigned char beforeSendConnectionBinding[668];
     int sendConnectionBinding;
     unsigned char beforeAlpnSelected[8];
     const unsigned char* alpnSelected;
@@ -67,8 +73,9 @@ struct Ssl3StateInternal {
 };
 
 struct Ssl3State {
-    unsigned char beforeInternal[136];
-    const Ssl3StateInternal* internal;
+    std::int64_t flags;
+    unsigned char beforeInternal[128];
+    Ssl3StateInternal* internal;
 };
 
 struct Dtls1StateInternal {
@@ -95,6 +102,9 @@ struct SslMethod {
 
 static_assert(sizeof(Ssl3StateInternal) == 1040);
 static_assert(offsetof(Ssl3StateInternal, sendConnectionBinding) == 1012);
+static_assert(offsetof(Ssl3StateInternal, totalRenegotiations) == 336);
+static_assert(offsetof(Ssl3StateInternal, numRenegotiations) == 340);
+static_assert(offsetof(Ssl3State, internal) == 136);
 static_assert(offsetof(Ssl3StateInternal, alpnSelected) == 1024);
 static_assert(offsetof(Ssl3StateInternal, alpnSelectedLength) == 1032);
 static_assert(sizeof(Ssl3State) == 144);
@@ -117,6 +127,45 @@ constexpr int ControlGetRenegotiationInfoSupport = 76;
 constexpr int ControlClearOptions = 77;
 constexpr int ControlClearMode = 78;
 constexpr int ControlSetTlsExtHostName = 55;
+constexpr int ControlNeedTmpRsa = 1;
+constexpr int ControlSetTmpRsa = 2;
+constexpr int ControlSetTmpDh = 3;
+constexpr int ControlSetTmpEcdh = 4;
+constexpr int ControlSetTmpRsaCallback = 5;
+constexpr int ControlSetTmpDhCallback = 6;
+constexpr int ControlSetTmpEcdhCallback = 7;
+constexpr int ControlGetSessionReused = 8;
+constexpr int ControlGetClientCertRequest = 9;
+constexpr int ControlGetNumRenegotiations = 10;
+constexpr int ControlClearNumRenegotiations = 11;
+constexpr int ControlGetTotalRenegotiations = 12;
+constexpr int ControlGetFlags = 13;
+constexpr int ControlSetTlsExtDebugArgument = 57;
+constexpr int ControlSetTlsExtStatusType = 65;
+constexpr int ControlGetTlsExtStatusExtensions = 66;
+constexpr int ControlSetTlsExtStatusExtensions = 67;
+constexpr int ControlGetTlsExtStatusIds = 68;
+constexpr int ControlSetTlsExtStatusIds = 69;
+constexpr int ControlGetTlsExtStatusResponse = 70;
+constexpr int ControlSetTlsExtStatusResponse = 71;
+constexpr int DtlsControlGetTimeout = 73;
+constexpr int DtlsControlListen = 75;
+constexpr int ControlSetGroups = 91;
+constexpr int ControlSetGroupsList = 92;
+constexpr int ControlSetEcdhAuto = 94;
+constexpr int ControlGetServerTmpKey = 109;
+constexpr int ControlSetDhAuto = 118;
+constexpr int ControlSetChain = 88;
+constexpr int ControlAddChainCert = 89;
+constexpr int ControlGetSharedGroup = 93;
+constexpr int ControlGetPeerSignatureNid = 108;
+constexpr int ControlGetChainCerts = 115;
+constexpr int ControlSetMinProtoVersion = 123;
+constexpr int ControlSetMaxProtoVersion = 124;
+constexpr int ControlGetTlsExtStatusType = 127;
+constexpr int ControlGetMinProtoVersion = 130;
+constexpr int ControlGetMaxProtoVersion = 131;
+constexpr int ControlGetSignatureNid = 132;
 constexpr int Dtls1Version = 0xFEFF;
 constexpr int StateConnectBefore = 0x5000;
 constexpr std::int64_t DtlsMinimumMtu = 228;
@@ -145,6 +194,55 @@ const Ssl3StateInternal* Ssl3Internal(const LibreSslSsl& connection, const char*
     if (!state) return nullptr;
     if (!state->internal) throw std::invalid_argument(std::string(function) + ": null SSL3 state");
     return state->internal;
+}
+
+const Ssl3State& RequiredSsl3(const LibreSslSsl& connection, const char* function) {
+    const auto* state = static_cast<const Ssl3State*>(connection.s3);
+    if (!state) throw std::invalid_argument(std::string(function) + ": null SSL3 state");
+    return *state;
+}
+
+Ssl3StateInternal& RequiredSsl3Internal(const LibreSslSsl& connection, const char* function) {
+    const Ssl3State& state = RequiredSsl3(connection, function);
+    if (!state.internal) throw std::invalid_argument(std::string(function) + ": null SSL3 state");
+    return *state.internal;
+}
+
+bool Ssl3ControlNotModelled(int command) {
+    switch (command) {
+    case ControlSetTmpRsa:
+    case ControlSetTmpDh:
+    case ControlSetTmpEcdh:
+    case ControlSetTmpRsaCallback:
+    case ControlSetTmpDhCallback:
+    case ControlSetTmpEcdhCallback:
+    case ControlSetTlsExtStatusType:
+    case ControlGetTlsExtStatusExtensions:
+    case ControlSetTlsExtStatusExtensions:
+    case ControlGetTlsExtStatusIds:
+    case ControlSetTlsExtStatusIds:
+    case ControlGetTlsExtStatusResponse:
+    case ControlSetTlsExtStatusResponse:
+    case ControlSetGroups:
+    case ControlSetGroupsList:
+    case ControlSetEcdhAuto:
+    case ControlGetServerTmpKey:
+    case ControlSetDhAuto:
+    case ControlSetChain:
+    case ControlAddChainCert:
+    case ControlGetSharedGroup:
+    case ControlGetPeerSignatureNid:
+    case ControlGetChainCerts:
+    case ControlSetMinProtoVersion:
+    case ControlSetMaxProtoVersion:
+    case ControlGetTlsExtStatusType:
+    case ControlGetMinProtoVersion:
+    case ControlGetMaxProtoVersion:
+    case ControlGetSignatureNid:
+        return true;
+    default:
+        return false;
+    }
 }
 
 constexpr int MinimumNodes = 4;
@@ -239,8 +337,13 @@ void APS5_VABI SSL_set_verify_nid_postfix(LibreSslSsl* ssl, int mode, void* call
 void APS5_VABI SSL_get0_alpn_selected_nid_postfix(const LibreSslSsl* ssl, const unsigned char** data, unsigned int* length) {
     if (!data || !length) throw std::invalid_argument(std::string(__func__) + ": null output");
     const Ssl3StateInternal* state = Ssl3Internal(Connection(ssl, __func__), __func__);
-    *data = state ? state->alpnSelected : nullptr;
-    *length = state ? state->alpnSelectedLength : 0;
+    const unsigned char* const selected = state ? state->alpnSelected : nullptr;
+    const unsigned int selectedLength = state ? state->alpnSelectedLength : 0;
+    const int savedErrno = errno;
+    const bool written = GuestWritable_nid_no_patch(data, sizeof(*data)) && GuestWritable_nid_no_patch(length, sizeof(*length))
+        && GuestCopyOut_nid_no_patch(data, &selected, sizeof(selected)) && GuestCopyOut_nid_no_patch(length, &selectedLength, sizeof(selectedLength));
+    errno = savedErrno;
+    if (!written) throw std::invalid_argument(std::string(__func__) + ": unwritable output");
 }
 
 void APS5_VABI SSL_set_connect_state_nid_postfix(LibreSslSsl* ssl) {
@@ -303,8 +406,40 @@ std::int64_t APS5_VABI SSL_ctrl_nid_postfix(LibreSslSsl* ssl, int command, std::
     }
     case ControlSetTlsExtHostName:
         return LibreSslSetTlsExtHostName_nid_no_patch(Connection(ssl, __func__), argument, pointer);
-    default:
-        NotImplemented_nid_no_patch(("SSL_ctrl: command " + std::to_string(command)).c_str());
+    case ControlNeedTmpRsa:
+    case ControlGetClientCertRequest:
+        Method(Connection(ssl, __func__), __func__);
+        return 0;
+    case ControlGetSessionReused:
+        Method(Connection(ssl, __func__), __func__);
+        return Internal(ssl, __func__).hit;
+    case ControlGetNumRenegotiations:
+    case ControlClearNumRenegotiations:
+    case ControlGetTotalRenegotiations: {
+        const LibreSslSsl& connection = Connection(ssl, __func__);
+        Method(connection, __func__);
+        Ssl3StateInternal& state = RequiredSsl3Internal(connection, __func__);
+        if (command == ControlGetTotalRenegotiations) return state.totalRenegotiations;
+        const int count = state.numRenegotiations;
+        if (command == ControlClearNumRenegotiations) state.numRenegotiations = 0;
+        return count;
+    }
+    case ControlGetFlags: {
+        const LibreSslSsl& connection = Connection(ssl, __func__);
+        Method(connection, __func__);
+        return static_cast<int>(RequiredSsl3(connection, __func__).flags);
+    }
+    case ControlSetTlsExtDebugArgument:
+        Method(Connection(ssl, __func__), __func__);
+        Internal(ssl, __func__).tlsextDebugArg = pointer;
+        return 1;
+    default: {
+        const SslMethodInternal& method = Method(Connection(ssl, __func__), __func__);
+        const bool dtlsCommand = method.version == Dtls1Version && command >= DtlsControlGetTimeout && command <= DtlsControlListen;
+        if (dtlsCommand || Ssl3ControlNotModelled(command))
+            NotImplemented_nid_no_patch(("SSL_ctrl: command " + std::to_string(command)).c_str());
+        return 0;
+    }
     }
 }
 

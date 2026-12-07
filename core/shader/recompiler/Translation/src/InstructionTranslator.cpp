@@ -380,7 +380,8 @@ void emitEntryPrologue(IrProgram& program, IrBlock& entryBlock, const TranslateO
         IrValue& firstIndex = argument(MeshArgumentFirstIndexDword);
         IrValue& vertices = minimum(subtractSaturate(indexCount, firstVertex), u32(mesh.verticesPerGroup));
         IrValue& primitives = entryIr.Select(entryIr.ULessThan(vertices, u32(size)), u32(0u), entryIr.IAdd(entryIr.Emit(IrOpcode::UDiv32, IrOpcodeType(IrOpcode::UDiv32), {&subtractSaturate(vertices, u32(size)), &step}), u32(1u)));
-        entryIr.SetScalarReg(static_cast<ScalarReg>(2), entryIr.BitwiseOr(entryIr.ShiftLeftLogical(vertices, u32(12u)), entryIr.ShiftLeftLogical(primitives, u32(22u))));
+        IrValue& groupVertices = minimum(entryIr.IMul(primitives, u32(mesh.verticesPerPrimitive != 0u ? mesh.verticesPerPrimitive : mesh.outputPrimitiveSize)), u32(mesh.maxVertices));
+        entryIr.SetScalarReg(static_cast<ScalarReg>(2), entryIr.BitwiseOr(entryIr.ShiftLeftLogical(groupVertices, u32(12u)), entryIr.ShiftLeftLogical(primitives, u32(22u))));
         IrValue& wave = entryIr.ShiftRightLogical(local, u32(options.waveSize == 32u ? 5u : 6u));
         IrValue& waveBase = entryIr.BitwiseAnd(local, u32(~(options.waveSize - 1u)));
         IrValue& vertexCount = mesh.capturedInput ? u32(0u) : minimum(subtractSaturate(vertices, waveBase), u32(options.waveSize));
@@ -658,6 +659,8 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
     IrProgram program;
     program.SetWaveSize(options.waveSize);
     std::uint32_t windowBase = NumVectorRegs;
+    std::uint32_t indexedReadBase = NumVectorRegs;
+    std::uint32_t indexedWriteBase = NumVectorRegs;
     bool indexedWrites = false;
     std::unordered_set<std::uint32_t> relativeBlocks;
     for (const auto& cfgBlock : cfg.blocks) {
@@ -667,17 +670,27 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
             switch (instruction.op) {
                 case RdnaOpcode::VMovrelsB32:
                     windowBase = std::min(windowBase, instruction.source0.reg);
+                    indexedReadBase = std::min(indexedReadBase, instruction.source0.reg);
                     relativeBlocks.insert(cfgBlock.id);
                     break;
                 case RdnaOpcode::VMovreldB32:
                     windowBase = std::min(windowBase, instruction.destination.reg);
+                    indexedWriteBase = std::min(indexedWriteBase, instruction.destination.reg);
                     indexedWrites = true;
                     relativeBlocks.insert(cfgBlock.id);
                     break;
                 case RdnaOpcode::VMovrelsdB32:
                 case RdnaOpcode::VMovrelsd2B32:
+                    windowBase = std::min({windowBase, instruction.source0.reg, instruction.destination.reg});
+                    indexedReadBase = std::min(indexedReadBase, instruction.source0.reg);
+                    indexedWriteBase = std::min(indexedWriteBase, instruction.destination.reg);
+                    indexedWrites = true;
+                    relativeBlocks.insert(cfgBlock.id);
+                    break;
                 case RdnaOpcode::VSwaprelB32:
                     windowBase = std::min({windowBase, instruction.source0.reg, instruction.destination.reg});
+                    indexedReadBase = std::min({indexedReadBase, instruction.source0.reg, instruction.destination.reg});
+                    indexedWriteBase = std::min({indexedWriteBase, instruction.source0.reg, instruction.destination.reg});
                     indexedWrites = true;
                     relativeBlocks.insert(cfgBlock.id);
                     break;
@@ -691,6 +704,8 @@ IrProgram InstructionTranslator::Translate(const RdnaProgram& decoded, const Con
         program.Metadata().vectorWindowBase = windowBase;
         program.Metadata().vectorWindowSize = vectorLimit - windowBase;
         program.Metadata().vectorWindowIndexedWrites = indexedWrites;
+        program.Metadata().vectorWindowIndexedReadSlot = indexedReadBase - windowBase;
+        program.Metadata().vectorWindowIndexedWriteSlot = indexedWriteBase - windowBase;
     }
     static const bool unscopedWindow = std::getenv("APS5_NO_SCOPED_VECTOR_WINDOW") != nullptr;
     const auto predecessors = blockPredecessors(cfg);
