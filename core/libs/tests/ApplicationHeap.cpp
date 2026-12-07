@@ -53,6 +53,7 @@ bool fail = false;
 bool recurse = false;
 bool nullPosixResult = false;
 bool clobberReleaseErrno = false;
+bool throwRelease = false;
 
 void require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
@@ -122,6 +123,7 @@ void APS5_VABI release(void* pointer) {
     require(pointer == storage.data());
     std::memcpy(lastFreedBytes.data(), storage.data(), storage.size());
     ++frees;
+    if (throwRelease) throw std::runtime_error("application heap test failed");
     if (clobberReleaseErrno) *__error_nid_postfix() = 77;
 }
 
@@ -629,6 +631,18 @@ int main(int argc, char** argv) {
         require(recallocarray_nid_postfix(unreadable, 9, 16, 8) == nullptr && *__error_nid_postfix() == 14);
         clobberReleaseErrno = false;
         require(frees == freesBeforeUnreadable + 1);
+        for (unsigned i = 0; i < 64; ++i) require(unreadable[i] == 0x5a);
+    }
+    {
+        GuardedBuffer guarded;
+        auto* unreadable = guarded.At(64);
+        std::memset(unreadable, 0x5a, 64);
+        const auto freesBeforeThrow = frees;
+        *__error_nid_postfix() = 0;
+        throwRelease = true;
+        require(recallocarray_nid_postfix(unreadable, 9, 16, 8) == nullptr && *__error_nid_postfix() == 14);
+        throwRelease = false;
+        require(frees == freesBeforeThrow + 1);
         for (unsigned i = 0; i < 64; ++i) require(unreadable[i] == 0x5a);
     }
     const auto beforeScripting = frees;
