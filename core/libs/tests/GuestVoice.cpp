@@ -91,6 +91,13 @@ int main() {
     Require(sceVoiceSetVolume(128, 1.0f) == notInitialized);
     Require(sceVoiceSetMuteFlag(128, 1) == notInitialized);
     Require(sceVoiceDeletePort(128) == notInitialized);
+    Require(sceVoiceDeletePort(0) == notInitialized);
+    Require(sceVoiceConnectIPortToOPort(0, 1) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(0, 0) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(1, 2) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(127, 127) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(128, 0) == notInitialized);
+    Require(sceVoiceDisconnectIPortFromOPort(0xFFFFFFFFu, 0xFFFFFFFFu) == notInitialized);
     Require(sceVoiceResetPort(0) == notInitialized);
     Require(sceVoicePausePort(0) == notInitialized);
     Require(sceVoiceResumePort(0) == notInitialized);
@@ -121,12 +128,15 @@ int main() {
     Require(pages != MAP_FAILED);
     Require(mprotect(pages + pageBytes, pageBytes, PROT_NONE) == 0);
 #endif
-    auto* const tailParam = reinterpret_cast<VoiceInitParam*>(pages + pageBytes - sizeof(std::int32_t));
-    tailParam->app_type = 1;
+    char* const tail = pages + pageBytes - sizeof(std::int32_t);
+    const auto* const tailParam = reinterpret_cast<const VoiceInitParam*>(tail);
+    const std::int32_t invalidType = 1;
+    std::memcpy(tail, &invalidType, sizeof(invalidType));
     errno = 71;
     Require(sceVoiceInit(tailParam, 100) == invalidArgument);
     Require(errno == 71);
-    tailParam->app_type = 0x10000000;
+    const std::int32_t validType = 0x10000000;
+    std::memcpy(tail, &validType, sizeof(validType));
     errno = 71;
     Require(sceVoiceInit(tailParam, 100) == 0);
     Require(errno == 71);
