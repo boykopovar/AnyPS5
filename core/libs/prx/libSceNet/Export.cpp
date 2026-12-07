@@ -1,5 +1,6 @@
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceNet/include/Net.hpp"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -1151,6 +1152,32 @@ int PollSockets(KernelSocketPoll::Entry* entries, int count, int timeoutMillisec
     if (descriptors.empty()) return 0;
 #ifdef _WIN32
     const int result = WSAPoll(descriptors.data(), static_cast<ULONG>(descriptors.size()), timeoutMilliseconds);
+#elif defined(__APPLE__)
+    const bool waitsForUrgent = std::any_of(descriptors.begin(), descriptors.end(), [](const pollfd& descriptor) { return (descriptor.events & NativeUrgent) != 0; });
+    std::vector<bool> urgent(waitsForUrgent ? descriptors.size() : 0);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMilliseconds < 0 ? 0 : timeoutMilliseconds);
+    int result = 0;
+    for (;;) {
+        bool urgentPending = false;
+        for (std::size_t index = 0; waitsForUrgent && index < descriptors.size(); ++index) {
+            urgent[index] = (descriptors[index].events & NativeUrgent) != 0 && KernelSocketUrgentPending_nid_no_patch(static_cast<std::uintptr_t>(descriptors[index].fd));
+            urgentPending = urgentPending || urgent[index];
+        }
+        int slice = timeoutMilliseconds;
+        if (urgentPending) slice = 0;
+        else if (waitsForUrgent) {
+            const auto left = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - std::chrono::steady_clock::now()).count();
+            slice = timeoutMilliseconds < 0 ? 1 : static_cast<int>(std::clamp<long long>(left, 0, 1));
+        }
+        result = ::poll(descriptors.data(), descriptors.size(), slice);
+        if (result < 0) return -native_error();
+        for (std::size_t index = 0; urgentPending && index < descriptors.size(); ++index) {
+            if (!urgent[index]) continue;
+            if (descriptors[index].revents == 0) ++result;
+            descriptors[index].revents = static_cast<short>(descriptors[index].revents | NativeUrgent);
+        }
+        if (result != 0 || !waitsForUrgent || (timeoutMilliseconds >= 0 && std::chrono::steady_clock::now() >= deadline)) break;
+    }
 #else
     const int result = ::poll(descriptors.data(), descriptors.size(), timeoutMilliseconds);
 #endif
@@ -4174,11 +4201,17 @@ int APS5_VABI sceNetSyncCreate(NetSyncObject* sync, std::uint32_t signals, const
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (!sync) return fail(NET_EINVAL);
     const int savedErrno = errno;
-    if (!GuestWritable_nid_no_patch(sync, sizeof(*sync))) {
-        return fail(NET_EFAULT);
+    int result = 0;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(sync, sizeof(*sync));
+        writable = write.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
+        if (writable) result = create_sync(sync, signals, name);
     }
     errno = savedErrno;
-    const int result = create_sync(sync, signals, name);
+    if (!writable) {
+        return fail(NET_EFAULT);
+    }
     return result < 0 ? fail_with_status(result) : result;
 }
 
@@ -4186,11 +4219,16 @@ int APS5_VABI sceNetSyncDestroy(NetSyncObject* sync) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (!sync) return fail(NET_EINVAL);
     const int savedErrno = errno;
-    if (!GuestWritable_nid_no_patch(sync, sizeof(*sync))) {
-        return fail(NET_EFAULT);
+    bool writable = false;
+    {
+        const GuestArena::HostWrite write(sync, sizeof(*sync));
+        writable = write.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
+        if (writable) destroy_sync(sync);
     }
     errno = savedErrno;
-    destroy_sync(sync);
+    if (!writable) {
+        return fail(NET_EFAULT);
+    }
     return 0;
 }
 
@@ -4202,10 +4240,10 @@ int APS5_VABI sceNetSyncSignal(NetSyncObject* sync, std::uint32_t signals) {
     if (!net_initialized()) return fail(NET_ENOTINIT);
     if (!sync) return fail(NET_EINVAL);
     const int savedErrno = errno;
-    if (!GuestWritable_nid_no_patch(sync, sizeof(*sync))) {
-        return fail(NET_EFAULT);
-    }
+    const GuestArena::HostWrite syncWrite(sync, sizeof(*sync));
+    const bool writable = syncWrite.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
     errno = savedErrno;
+    if (!writable) return fail(NET_EFAULT);
     int result = scePthreadMutexLock(&sync->mutex);
     if (result >= 0) {
         sync->signals |= signals;
@@ -4217,18 +4255,16 @@ int APS5_VABI sceNetSyncSignal(NetSyncObject* sync, std::uint32_t signals) {
 
 int APS5_VABI sceNetSyncWait(NetSyncObject* sync, std::uint32_t* timeout) {
     if (!sync) return fail(NET_EINVAL);
-    const int savedErrno = errno;
-    if (!GuestWritable_nid_no_patch(sync, sizeof(*sync))) {
-        return fail(NET_EFAULT);
-    }
     std::uint32_t localTimeout = 0;
-    if (timeout != nullptr) {
-        if (!GuestCopyIn_nid_no_patch(&localTimeout, timeout, sizeof(localTimeout)) ||
-            !GuestWritable_nid_no_patch(timeout, sizeof(*timeout))) {
-            return fail(NET_EFAULT);
-        }
-    }
+    const int savedErrno = errno;
+    const GuestArena::HostWrite syncWrite(sync, sizeof(*sync));
+    const GuestArena::HostWrite timeoutWrite(timeout, timeout ? sizeof(*timeout) : 0);
+    const bool syncWritable = syncWrite.Open() && GuestWritable_nid_no_patch(sync, sizeof(*sync));
+    const bool timeoutValid = timeout == nullptr || (timeoutWrite.Open() &&
+                                                     GuestCopyIn_nid_no_patch(&localTimeout, timeout, sizeof(localTimeout)) &&
+                                                     GuestWritable_nid_no_patch(timeout, sizeof(*timeout)));
     errno = savedErrno;
+    if (!syncWritable || !timeoutValid) return fail(NET_EFAULT);
     if (scePthreadMutexLock(&sync->mutex) < 0) return 0;
     while (sync->signals == 0) {
         const int waited = timeout == nullptr ? scePthreadCondWait(&sync->condition, &sync->mutex)

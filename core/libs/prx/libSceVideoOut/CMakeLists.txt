@@ -588,6 +588,17 @@ if(BUILD_TESTING)
 endif()
 
 if(BUILD_TESTING)
+    add_test_executable(guest_video_out_status_native_ex_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutStatusNativeEx.cpp)
+    target_include_directories(guest_video_out_status_native_ex_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(guest_video_out_status_native_ex_tests PRIVATE libSceVideoOut libSceAgcDriver libkernel libc)
+    configure_windows_unwind(guest_video_out_status_native_ex_tests)
+    add_test(NAME guest_video_out_status_native_ex COMMAND guest_video_out_status_native_ex_tests)
+    set_tests_properties(guest_video_out_status_native_ex PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
+    if(WIN32)
+        set_tests_properties(guest_video_out_status_native_ex PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
     add_test_executable(guest_video_out_hdr_tests ${LIBS_INCLUDE_DIR}/tests/GuestVideoOutHdr.cpp)
     target_include_directories(guest_video_out_hdr_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_video_out_hdr_tests PRIVATE libSceVideoOut libSceSystemService libSceAgcDriver libkernel libc)
@@ -618,6 +629,17 @@ if(BUILD_TESTING)
     set_tests_properties(guest_video_out_vrr_bounds PROPERTIES TIMEOUT 20 SKIP_RETURN_CODE 77 RESOURCE_LOCK videoout_app0)
     if(WIN32)
         set_tests_properties(guest_video_out_vrr_bounds PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+
+    add_test_executable(video_out_color_space_conversion_host_write_tests tests/ColorSpaceConversionHostWrite.cpp)
+    target_include_directories(video_out_color_space_conversion_host_write_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(video_out_color_space_conversion_host_write_tests PRIVATE libSceVideoOut libc)
+    configure_windows_unwind(video_out_color_space_conversion_host_write_tests)
+    add_test(NAME video_out_color_space_conversion_host_write_tests COMMAND video_out_color_space_conversion_host_write_tests)
+    set_tests_properties(video_out_color_space_conversion_host_write_tests PROPERTIES TIMEOUT 20)
+    if(WIN32)
+        set_tests_properties(video_out_color_space_conversion_host_write_tests PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 

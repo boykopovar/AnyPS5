@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/PreciseWait.hpp"
 #include <algorithm>
 #include <atomic>
@@ -56,7 +57,15 @@ void StoreXtime(Xtime* destination, const Xtime& value, const char* function) {
 }
 
 bool JoinCodeWritable(int* code) {
-    return code == nullptr || GuestWritable_nid_no_patch(code, sizeof(*code));
+    if (code == nullptr) return true;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite writeGuard(code, sizeof(*code));
+        writable = writeGuard.Open() && GuestWritable_nid_no_patch(code, sizeof(*code));
+    }
+    errno = savedErrno;
+    return writable;
 }
 
 void StoreJoinCode(int* code, void* result) {
@@ -716,11 +725,29 @@ int APS5_VABI _Thrd_detach_nid_postfix(void* thread) {
 
 static Pthread CheckedLibcxxThread(Pthread* thread, const char* function) {
     Pthread value = nullptr;
-    if (reinterpret_cast<std::uintptr_t>(thread) % alignof(Pthread) != 0 ||
-        !GuestWritable_nid_no_patch(thread, sizeof(Pthread)) ||
-        !GuestCopyIn_nid_no_patch(&value, thread, sizeof(value)))
+    if (reinterpret_cast<std::uintptr_t>(thread) % alignof(Pthread) != 0)
+        throw std::invalid_argument(std::string(function) + ": invalid thread address");
+    const int savedErrno = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite writeGuard(thread, sizeof(Pthread));
+        ok = writeGuard.Open() &&
+             GuestWritable_nid_no_patch(thread, sizeof(Pthread)) &&
+             GuestCopyIn_nid_no_patch(&value, thread, sizeof(value));
+    }
+    errno = savedErrno;
+    if (!ok)
         throw std::invalid_argument(std::string(function) + ": invalid thread address");
     return value;
+}
+
+static void ClearLibcxxThread(Pthread* thread, const char* function) {
+    const Pthread cleared = nullptr;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(thread, &cleared, sizeof(cleared));
+    errno = savedErrno;
+    if (!copied)
+        throw std::invalid_argument(std::string(function) + ": invalid thread address");
 }
 
 void APS5_VABI _ZNSt3__16thread4joinEv_nid_postfix(Pthread* thread) {
@@ -730,7 +757,7 @@ void APS5_VABI _ZNSt3__16thread4joinEv_nid_postfix(Pthread* thread) {
     if (!join) throw std::runtime_error("thread::join: pthread_join is not registered");
     const int error = join(value, nullptr);
     if (error != 0) throw std::system_error(error, std::generic_category(), "thread::join failed");
-    *thread = nullptr;
+    ClearLibcxxThread(thread, __func__);
 }
 
 void APS5_VABI _ZNSt3__16thread6detachEv_nid_postfix(Pthread* thread) {
@@ -740,7 +767,7 @@ void APS5_VABI _ZNSt3__16thread6detachEv_nid_postfix(Pthread* thread) {
     if (!detach) throw std::runtime_error("thread::detach: pthread_detach is not registered");
     const int error = detach(value);
     if (error != 0) throw std::system_error(error, std::generic_category(), "thread::detach failed");
-    *thread = nullptr;
+    ClearLibcxxThread(thread, __func__);
 }
 
 void APS5_VABI _ZNSt3__16threadD1Ev_nid_postfix(Pthread* thread) {
