@@ -2756,17 +2756,10 @@ float APS5_VABI tanf_nid_postfix(float x) {
 }
 
 void APS5_VABI sincosf_nid_postfix(float x, float* sinp, float* cosp) {
-    const int entryError = errno;
     const float sine = sinf_nid_postfix(x);
     const float cosine = cosf_nid_postfix(x);
-    if (!GuestCopyOut_nid_no_patch(sinp, &sine, sizeof(sine))) {
-        errno = entryError;
-        throw std::invalid_argument("sincosf: unwritable sine");
-    }
-    if (!GuestCopyOut_nid_no_patch(cosp, &cosine, sizeof(cosine))) {
-        errno = entryError;
-        throw std::invalid_argument("sincosf: unwritable cosine");
-    }
+    if (!GuestCopyOut_nid_no_patch(sinp, &sine, sizeof(sine))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(cosp, &cosine, sizeof(cosine))) GuestFault_nid_no_patch(__func__);
 }
 
 static std::int32_t HighWord(double x) {
@@ -4053,17 +4046,10 @@ static void SincosHost(double x, double& sine, double& cosine) {
 }
 
 void APS5_VABI sincos_nid_postfix(double x, double* sinp, double* cosp) {
-    const int entryError = errno;
     double sine, cosine;
     SincosHost(x, sine, cosine);
-    if (!GuestCopyOut_nid_no_patch(sinp, &sine, sizeof(sine))) {
-        errno = entryError;
-        throw std::invalid_argument("sincos: unwritable sine");
-    }
-    if (!GuestCopyOut_nid_no_patch(cosp, &cosine, sizeof(cosine))) {
-        errno = entryError;
-        throw std::invalid_argument("sincos: unwritable cosine");
-    }
+    if (!GuestCopyOut_nid_no_patch(sinp, &sine, sizeof(sine))) GuestFault_nid_no_patch(__func__);
+    if (!GuestCopyOut_nid_no_patch(cosp, &cosine, sizeof(cosine))) GuestFault_nid_no_patch(__func__);
 }
 
 float APS5_VABI atanf_nid_postfix(float x) {

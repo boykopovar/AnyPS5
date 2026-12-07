@@ -366,12 +366,13 @@ static void CheckSincosErrno() {
 }
 
 static void CheckSincosGuestPointers() {
-    const auto rejectsKeepingErrno = [](auto call) {
-        errno = 71;
+    const auto rejectsFaultingInput = [](auto call) {
         bool caught = false;
         try { call(); }
-        catch (const std::invalid_argument&) { caught = true; }
-        return caught && errno == 71;
+        catch (const std::runtime_error& error) {
+            caught = std::strstr(error.what(), "called with an input the console module faults on") != nullptr;
+        }
+        return caught;
     };
     static const double readOnlySine = 7.0;
     static const double readOnlyCosine = 9.0;
@@ -381,16 +382,16 @@ static void CheckSincosGuestPointers() {
     double cosine = 5.0;
     float sineFloat = 5.0f;
     float cosineFloat = 5.0f;
-    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, unmappedDouble, &cosine); }));
-    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, &sine, unmappedDouble); }));
-    Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(7.0f, unmappedFloat, &cosineFloat); }));
-    Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(7.0f, &sineFloat, unmappedFloat); }));
-    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, nullptr, &cosine); }));
-    Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(7.0f, &sineFloat, nullptr); }));
-    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(INFINITY, unmappedDouble, &cosine); }));
-    Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(INFINITY, unmappedFloat, &cosineFloat); }));
-    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, const_cast<double*>(&readOnlySine), &cosine); }));
-    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, &sine, const_cast<double*>(&readOnlyCosine)); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, unmappedDouble, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, &sine, unmappedDouble); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, unmappedFloat, &cosineFloat); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, &sineFloat, unmappedFloat); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, nullptr, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(7.0f, &sineFloat, nullptr); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(INFINITY, unmappedDouble, &cosine); }));
+    Require(rejectsFaultingInput([&] { sincosf_nid_postfix(INFINITY, unmappedFloat, &cosineFloat); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, const_cast<double*>(&readOnlySine), &cosine); }));
+    Require(rejectsFaultingInput([&] { sincos_nid_postfix(7.0, &sine, const_cast<double*>(&readOnlyCosine)); }));
     Require(readOnlySine == 7.0 && readOnlyCosine == 9.0);
 }
 
