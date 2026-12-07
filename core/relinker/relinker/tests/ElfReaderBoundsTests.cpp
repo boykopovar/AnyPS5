@@ -531,6 +531,79 @@ int main() {
                 RejectSections(std::move(zeroSections), "Section header string table index out of bounds", 0x3e);
             }
         }},
+        {"extended section header count and name table index", [] {
+            auto extended = Fixture();
+            Write<std::uint16_t>(extended, 60, 0);
+            Write<std::uint64_t>(extended, 160, 3);
+            auto sections = Relinker::ElfReader(extended).ReadSectionHeaders();
+            Require(sections.size() == 3 && sections[1].Name == ".text" && sections[2].Name == ".shstrtab");
+            Write<std::uint16_t>(extended, 62, 0xffff);
+            Write<std::uint32_t>(extended, 168, 2);
+            sections = Relinker::ElfReader(extended).ReadSectionHeaders();
+            Require(sections.size() == 3 && sections[0].SectionSize == 3 && sections[0].Link == 2 && sections[1].Name == ".text");
+            auto extendedIndex = Fixture();
+            Write<std::uint16_t>(extendedIndex, 62, 0xffff);
+            Write<std::uint32_t>(extendedIndex, 168, 2);
+            sections = Relinker::ElfReader(std::move(extendedIndex)).ReadSectionHeaders();
+            Require(sections.size() == 3 && sections[2].Name == ".shstrtab");
+            auto empty = Fixture();
+            Write<std::uint16_t>(empty, 60, 0);
+            Write<std::uint16_t>(empty, 62, 0);
+            Require(Relinker::ElfReader(std::move(empty)).ReadSectionHeaders().empty());
+            auto symbols = Fixture();
+            Write<std::uint16_t>(symbols, 60, 0);
+            Write<std::uint64_t>(symbols, 160, 3);
+            Write<std::uint32_t>(symbols, 196, 11);
+            Write<std::uint64_t>(symbols, 224, 48);
+            Write<std::uint64_t>(symbols, 248, 24);
+            Require(Relinker::ElfReader(std::move(symbols)).ReadDynamicSymbolCount(0x240, 1) == 2);
+        }},
+        {"dynamic symbol count does not resolve section names", [] {
+            auto symbols = Fixture();
+            Write<std::uint16_t>(symbols, 60, 0);
+            Write<std::uint64_t>(symbols, 160, 3);
+            Write<std::uint32_t>(symbols, 192, 0xffff);
+            Write<std::uint32_t>(symbols, 196, 11);
+            Write<std::uint64_t>(symbols, 224, 48);
+            Write<std::uint64_t>(symbols, 248, 24);
+            RejectSections(symbols, "Section name offset out of bounds", 0xffff);
+            Require(Relinker::ElfReader(symbols).ReadDynamicSymbolCount(0x240, 1) == 2);
+            Write<std::uint32_t>(symbols, 232, 3);
+            try {
+                Relinker::ElfReader(std::move(symbols)).ReadDynamicSymbolCount(0x240, 1);
+            } catch (const Relinker::RelinkerException& error) {
+                Require(std::string(error.what()) == "Section link index out of bounds" && error.FailureOffset == 232);
+                return;
+            }
+            throw std::runtime_error("Invalid section metadata was accepted");
+        }},
+        {"extended section header count and name table index bounds", [] {
+            for (const std::uint64_t count : {std::uint64_t{0x300 / 64 - 1}, std::uint64_t{0x300 / 64 + 1}, std::numeric_limits<std::uint64_t>::max()}) {
+                auto bytes = Fixture();
+                Write<std::uint16_t>(bytes, 60, 0);
+                Write<std::uint64_t>(bytes, 160, count);
+                RejectSections(std::move(bytes), "Section header table out of bounds", 128);
+            }
+            auto pastEnd = Fixture();
+            Write<std::uint16_t>(pastEnd, 60, 0);
+            Write<std::uint64_t>(pastEnd, 40, 0x300 - 63);
+            RejectSections(std::move(pastEnd), "Section header table out of bounds", 0x300 - 63);
+            auto stride = Fixture();
+            Write<std::uint16_t>(stride, 60, 0);
+            Write<std::uint16_t>(stride, 58, 56);
+            RejectSections(std::move(stride), "Invalid ELF section header entry size: expected 64 bytes", 0x3a);
+            for (const std::uint32_t link : {std::uint32_t{3}, std::numeric_limits<std::uint32_t>::max()}) {
+                auto bytes = Fixture();
+                Write<std::uint16_t>(bytes, 62, 0xffff);
+                Write<std::uint32_t>(bytes, 168, link);
+                RejectSections(std::move(bytes), "Section header string table index out of bounds", 0x3e);
+            }
+            auto noTable = Fixture();
+            Write<std::uint16_t>(noTable, 60, 0);
+            Write<std::uint64_t>(noTable, 40, 0);
+            Write<std::uint16_t>(noTable, 62, 0xffff);
+            RejectSections(std::move(noTable), "Section header string table index out of bounds", 0x3e);
+        }},
         {"section name table type", [] {
             auto bytes = Fixture();
             Write<std::uint32_t>(bytes, 260, 1);
