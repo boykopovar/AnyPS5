@@ -47,6 +47,26 @@ Export Address Table -- Ordinal Base 1
   00176fd0  45  __emutls_get_address
 """
 
+INDENTED_EXPORT_AFTER_LIBGCC = """
+The Import Tables (interpreted .idata section contents):
+  DLL Name: libgcc_s_seh-1.dll
+  vma:  Hint/Ord Member-Name Bound-To
+  00176fd0  45  __gcc_personality_v0
+  [Ordinal/Name Pointer] Table
+  [   0] __emutls_get_address
+"""
+
+BLANK_BETWEEN_DLLS = """
+The Import Tables (interpreted .idata section contents):
+  DLL Name: KERNEL32.dll
+  vma:  Hint/Ord Member-Name Bound-To
+  00000000   1  ExitProcess
+
+  DLL Name: libgcc_s_seh-1.dll
+  vma:  Hint/Ord Member-Name Bound-To
+  00176fd0  45  __emutls_get_address
+"""
+
 
 class ImportedFromTests(unittest.TestCase):
     def test_libgcc_import(self):
@@ -63,6 +83,12 @@ class ImportedFromTests(unittest.TestCase):
 
     def test_export_after_libgcc_import_block_without_blank_line(self):
         self.assertIsNone(check_emutls_imports.imported_from(EXPORT_AFTER_LIBGCC_NO_BLANK))
+
+    def test_indented_export_table_after_libgcc_import(self):
+        self.assertIsNone(check_emutls_imports.imported_from(INDENTED_EXPORT_AFTER_LIBGCC))
+
+    def test_blank_line_between_import_dlls(self):
+        self.assertEqual(check_emutls_imports.imported_from(BLANK_BETWEEN_DLLS), "libgcc_s_seh-1.dll")
 
 
 class PeModulesTests(unittest.TestCase):

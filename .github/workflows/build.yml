@@ -1015,6 +1015,10 @@ jobs:
         if: github.event_name != 'pull_request'
         shell: cmd
         run: cmake --build build --target libs
+      - name: Check Windows PRX __emutls_get_address imports
+        if: github.event_name != 'pull_request'
+        shell: cmd
+        run: python tools/check_emutls_imports.py build/core/libs/libs/unpatched
       - name: Build the video_out test executables excluded from the default build
         if: github.event_name != 'pull_request'
         shell: cmd
