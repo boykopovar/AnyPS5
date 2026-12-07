@@ -1,6 +1,8 @@
+#include "prx/libkernel/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libSceAgcDriver/tests/GuestMemoryLifetimeSupport.hpp"
 #include "DepthFastClearHarness.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -90,6 +92,34 @@ Words& Block() {
 Vertices& Later() {
     return Guest().At<Vertices>(LaterOffset);
 }
+
+constexpr std::size_t DirectBytes = 0x10000;
+
+class DirectViews {
+public:
+    DirectViews() {
+        if (sceKernelAllocateDirectMemory(0, 0x7fffffffffll, DirectBytes, DirectBytes, 0, &physical) != 0) throw std::runtime_error("pass deferred fill: cannot allocate direct memory");
+        if (sceKernelMapDirectMemory(&first, DirectBytes, 0x33, 0, physical, DirectBytes) != 0 || sceKernelMapDirectMemory(&second, DirectBytes, 0x33, 0, physical, DirectBytes) != 0 || first == second) {
+            sceKernelReleaseDirectMemory(physical, DirectBytes);
+            throw std::runtime_error("pass deferred fill: cannot map the direct memory twice");
+        }
+    }
+
+    ~DirectViews() {
+        sceKernelReleaseDirectMemory(physical, DirectBytes);
+    }
+
+    DirectViews(const DirectViews&) = delete;
+    DirectViews& operator=(const DirectViews&) = delete;
+
+    Vertices& First() { return *static_cast<Vertices*>(first); }
+    Vertices& Second() { return *static_cast<Vertices*>(second); }
+
+private:
+    std::int64_t physical = 0;
+    void* first = nullptr;
+    void* second = nullptr;
+};
 alignas(256) Vertices Cover{};
 alignas(256) Vertices Empty{};
 
@@ -169,16 +199,20 @@ int main() {
 #else
         setenv("APS5_PROFILE_DRAW", "1", 1);
 #endif
-        const bool deferring = std::getenv("APS5_PASS_DEFER_FILLS") != nullptr;
+        const bool deferring = std::getenv("APS5_PASS_DEFER_FILLS") != nullptr && std::getenv("APS5_BARRIER_VALIDATE") == nullptr;
         GuestBlock guest;
         Mapped = &guest;
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
+        if (!GuestMemoryLifetimeHasHostImports(device->Device())) return VulkanTestSkipped;
+        DirectViews direct;
         Load(Cover);
         Load(Later());
+        Load(direct.Second());
         const auto cover = Compile(*device, Cover.data());
         const auto empty = Compile(*device, Empty.data());
         const auto later = Compile(*device, Later().data());
+        const auto aliased = Compile(*device, direct.Second().data());
         device->WaitIdle();
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
 
@@ -210,6 +244,18 @@ int main() {
         ExpectPasses(before, 1u, 0u, "a draw reading the memory a fill wrote after the pass began");
         Settle(*device);
         Expect(Lit(Read()) == 0u, "a draw read its vertices from before the fill recorded ahead of it");
+
+        Fill(*device, direct.First().data(), sizeof(Vertices), Zero, "the fill that imports the first direct view");
+        Fill(*device, direct.Second().data(), sizeof(Vertices), Zero, "the fill that imports the second direct view");
+        Settle(*device);
+        Load(direct.Second());
+        std::fill(Pixels().begin(), Pixels().end(), std::byte{0});
+        Draw(*device, empty);
+        before = Passes();
+        Fill(*device, direct.First().data(), sizeof(Vertices), Zero, "a fill through one direct view of the vertices a later draw reads through another");
+        Draw(*device, aliased);
+        ExpectPasses(before, 1u, 0u, "a draw reading through another view the direct memory a fill wrote after the pass began");
+        Settle(*device);
 
         Draw(*device, cover);
         before = Passes();
