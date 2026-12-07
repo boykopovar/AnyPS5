@@ -34,14 +34,15 @@ struct CodecvtMethods {
     void* beforeOut[3]{};
     int (APS5_VABI* out)(const void*, ConversionState*, const char*, const char*, const char**,
                         char*, char*, char**){};
-    void* in{};
+    int (APS5_VABI* in)(const void*, ConversionState*, const char*, const char*, const char**,
+                       char*, char*, char**){};
     int (APS5_VABI* unshift)(const void*, ConversionState*, char*, char*, char**){};
     int (APS5_VABI* encoding)(const void*){};
     void* alwaysNoconv{};
     int (APS5_VABI* length)(const void*, ConversionState*, const char*, const char*, std::size_t){};
 };
 
-enum class OutputConversion { Partial, Noconv, NoProgress, PartialError };
+enum class OutputConversion { Partial, Noconv, Prefix, NoProgress, PartialError };
 
 struct Codecvt {
     const CodecvtMethods* methods{};
@@ -106,7 +107,7 @@ int APS5_VABI ConvertOut(const void* self, ConversionState* state, const char* f
     if (facet->outCalls != nullptr) ++*facet->outCalls;
     *targetNext = target;
     if (mode == OutputConversion::Noconv) {
-        *next = last;
+        *next = first;
         return 3;
     }
     if (mode == OutputConversion::NoProgress) {
@@ -116,8 +117,9 @@ int APS5_VABI ConvertOut(const void* self, ConversionState* state, const char* f
     Require(first != last, "output conversion must receive pending bytes");
     if (state->front() == std::byte{}) {
         Require(target != limit, "output conversion must receive an external buffer");
-        *target = static_cast<char>(*first - 'a' + 'A');
-        *next = first + 1;
+        const bool prefix = mode == OutputConversion::Prefix;
+        *target = prefix ? '^' : static_cast<char>(*first - 'a' + 'A');
+        *next = prefix ? first : first + 1;
         *targetNext = target + 1;
         state->front() = std::byte{1};
         return 1;
@@ -191,6 +193,150 @@ void RequireBytes(FileStream* file, std::string_view expected) {
     const auto count = fread_nid_postfix(bytes, 1, sizeof(bytes), file);
     Require(std::string_view(bytes, count) == expected, "write the expected filebuf output");
     Require(fclose_nid_postfix(file) == 0, "close filebuf output");
+}
+
+int ReadUnderflow(Filebuf* buffer) {
+    return _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix(buffer);
+}
+
+FileStream* MakeInput(const char* path, std::string_view data) {
+    auto* const file = fopen_nid_postfix(path, "w+b");
+    Require(file != nullptr, "open the input fixture");
+    Require(fwrite_nid_postfix(data.data(), 1, data.size(), file) == data.size() &&
+            fseeko_nid_postfix(file, 0, SEEK_SET) == 0, "prepare the input fixture");
+    return file;
+}
+
+int APS5_VABI NarrowPairs(const void*, ConversionState* state, const char* first, const char* last,
+                         const char** next, char* target, char* limit, char** targetNext) {
+    while (last - first >= 2 && target != limit) {
+        *target++ = *first;
+        first += 2;
+    }
+    *next = first;
+    *targetNext = target;
+    state->front() = std::byte{7};
+    return first == last ? 0 : 1;
+}
+
+int APS5_VABI NoInputConversion(const void*, ConversionState*, const char* first, const char*,
+                               const char** next, char* target, char*, char** targetNext) {
+    *next = first;
+    *targetNext = target;
+    return 3;
+}
+
+void CheckRawUnderflow(const char* path) {
+    Filebuf closed;
+    Require(ReadUnderflow(&closed) == EOF, "underflow detects a closed file");
+    char storage[8]{};
+    char put[4]{};
+    const char data[]{static_cast<char>(0xff), 'b', 'c', 'd', 'e', 'f', 'g', 'h', 'i', 'j'};
+    auto* const file = MakeInput(path, {data, sizeof(data)});
+    Filebuf input{.putBegin = put, .putCurrent = put + 1, .putEnd = put + 3,
+                  .external = storage, .externalSize = sizeof(storage),
+                  .file = file, .currentMode = Out, .noConversion = 1};
+    Require(ReadUnderflow(&input) == 255 && ReadUnderflow(&input) == 255,
+            "peek the first byte as an unsigned char without consuming it");
+    Require(input.currentMode == In && input.putBegin == nullptr && input.getCurrent == storage &&
+            input.getEnd == storage + 8, "enter read mode and fill an empty get area");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'i' && input.getCurrent == storage + 4 &&
+            input.getEnd == storage + 6 && std::string_view(storage, 6) == "efghij",
+            "keep four bytes of lookbehind and refill the remaining get area");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == EOF, "return EOF after consuming the remaining input");
+    Require(fclose_nid_postfix(file) == 0, "close buffered input");
+
+    auto* const tiny = MakeInput(path, "pq");
+    Filebuf oneByte{.file = tiny, .noConversion = 1};
+    Require(ReadUnderflow(&oneByte) == 'p' && ReadUnderflow(&oneByte) == 'q' &&
+            ReadUnderflow(&oneByte) == EOF, "read an unbuffered input a byte at a time");
+    Require(oneByte.getBegin == nullptr && oneByte.getCurrent == nullptr && oneByte.getEnd == nullptr,
+            "do not keep a temporary read buffer");
+    Require(fclose_nid_postfix(tiny) == 0, "close unbuffered input");
+}
+
+void CheckConvertedUnderflow(const char* path) {
+    auto* const file = MakeInput(path, "AaBbCcDdEeFfGg");
+    const CodecvtMethods converting{.in = NarrowPairs};
+    const Codecvt facet{.methods = &converting};
+    char external[8]{};
+    char decoded[6]{};
+    Filebuf input{.external = external, .externalSize = sizeof(external), .internal = decoded,
+                  .internalSize = sizeof(decoded), .file = file, .codecvt = &facet};
+    Require(ReadUnderflow(&input) == 'A' && std::string_view(input.getCurrent, 3) == "ABC" &&
+            input.getEnd == decoded + 3, "convert external input into the internal get area");
+    Require(input.previousConversion.front() == std::byte{} && input.conversion.front() == std::byte{7},
+            "save the conversion state from before the refill");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'D' && std::string_view(decoded, 3) == "CDE" &&
+            input.externalEnd - input.externalCurrent == 1 && *input.externalCurrent == 'F',
+            "retain a trailing external byte when conversion is partial");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'F' && std::string_view(decoded, 3) == "EFG" &&
+            input.externalCurrent == input.externalEnd, "prepend pending input to the next refill");
+    Require(input.previousConversion.front() == std::byte{7}, "save the post-conversion state for the next refill");
+    Require(fclose_nid_postfix(file) == 0, "close converted input");
+
+    const CodecvtMethods direct{.in = NoInputConversion};
+    const Codecvt fallbackFacet{.methods = &direct};
+    auto* const fallbackFile = MakeInput(path, "raw");
+    Filebuf fallback{.external = external, .externalSize = sizeof(external), .internal = decoded,
+                     .internalSize = sizeof(decoded), .file = fallbackFile, .codecvt = &fallbackFacet};
+    Require(ReadUnderflow(&fallback) == 'r' && fallback.getCurrent == external &&
+            fallback.getEnd == external + 3, "use the external window for codecvt noconv");
+    Require(fclose_nid_postfix(fallbackFile) == 0, "close the noconv input");
+}
+
+int APS5_VABI DoubleBytes(const void*, ConversionState*, const char* first, const char* last,
+                         const char** next, char* target, char* limit, char** output) {
+    while (first != last && limit - target >= 2) {
+        *target++ = *first;
+        *target++ = *first++;
+    }
+    *next = first;
+    *output = target;
+    return first == last ? 0 : 1;
+}
+
+void CheckNoconvInputOwnership(const char* path) {
+    auto* const file = MakeInput(path, "abcdefghi");
+    char external[8]{};
+    char internal[8]{};
+    const CodecvtMethods methods{.in = NoInputConversion};
+    const Codecvt facet{.methods = &methods};
+    Filebuf input{.external = external, .externalSize = sizeof(external), .internal = internal,
+                  .internalSize = sizeof(internal), .file = file, .codecvt = &facet};
+    Require(ReadUnderflow(&input) == 'a' && input.getBegin == external && input.getEnd == external + 8 &&
+            input.externalCurrent == input.externalEnd, "expose noconv input only through the get area");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'i' && input.getEnd - input.getCurrent == 1,
+            "read the byte after a consumed noconv get area");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == EOF, "report EOF after the last noconv byte");
+    Require(fclose_nid_postfix(file) == 0, "close the noconv ownership fixture");
+}
+
+void CheckPendingInputAtEnd(const char* path) {
+    auto* const file = MakeInput(path, "abcdefgh");
+    char external[8]{};
+    char internal[8]{};
+    const CodecvtMethods methods{.in = DoubleBytes};
+    const Codecvt facet{.methods = &methods};
+    Filebuf input{.external = external, .externalSize = sizeof(external), .internal = internal,
+                  .internalSize = sizeof(internal), .file = file, .codecvt = &facet};
+    Require(ReadUnderflow(&input) == 'a' && ftello_nid_postfix(file) == 8 &&
+            input.externalEnd - input.externalCurrent == 4, "leave four external bytes pending at native EOF");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'e' && std::string_view(input.getCurrent, 4) == "eeff",
+            "convert the pending bytes after a zero-byte native read");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == 'g' && std::string_view(input.getCurrent, 4) == "gghh",
+            "drain the last pending bytes before returning EOF");
+    input.getCurrent = input.getEnd;
+    Require(ReadUnderflow(&input) == EOF, "report EOF once all external bytes have been converted");
+    Require(fclose_nid_postfix(file) == 0, "close the pending-input fixture");
 }
 
 void CheckRawOverflow(const char* path) {
@@ -295,18 +441,19 @@ FILE* OpenShortOutput(ShortOutput& output) {
     return native;
 }
 
-void CheckRefusedTrigger() {
-    ShortOutput output{.firstWrite = false, .refusedWrite = 2};
+void CheckRefusedTrigger(bool full) {
+    ShortOutput output{.firstWrite = false, .refusedWrite = full ? 2 : 1};
     FileStream file(OpenShortOutput(output));
     char external[16]{};
     Filebuf buffer{.external = external, .externalSize = sizeof(external), .file = &file, .noConversion = 1};
     Require(WriteOverflow(&buffer, EOF) == 0, "initialize the refused-trigger put area");
-    constexpr std::string_view filled = "abcdefghijklmno";
+    const std::string_view filled = full ? "abcdefghijklmno" : "";
     for (const char byte : filled) *buffer.putCurrent++ = byte;
     Require(WriteOverflow(&buffer, '!') == EOF, "report a refused trigger character");
     Require(buffer.putBegin == buffer.putCurrent, "drop a trigger character that was not written");
     Require(WriteOverflow(&buffer, '!') == '!', "accept the trigger character on retry");
-    Require(std::string_view(output.bytes, output.used) == "abcdefghijklmno!", "write the trigger character once");
+    Require(std::string_view(output.bytes, output.used) == (full ? "abcdefghijklmno!" : "!"),
+            "write the trigger character once");
     Require(fclose_nid_postfix(&file) == 0, "close the refused-trigger sink");
 }
 
@@ -362,14 +509,15 @@ void CheckConvertedOverflow(const char* path, OutputConversion mode, std::string
     Require(WriteOverflow(&buffer, EOF) == 0 && buffer.putBegin == internal && buffer.putEnd == internal + 15,
             "set up the internal put area without converting an empty buffer");
     buffer.putCurrent = internal + 2;
-    const bool success = mode == OutputConversion::Partial || mode == OutputConversion::Noconv;
+    const bool success = mode == OutputConversion::Partial || mode == OutputConversion::Noconv ||
+                         mode == OutputConversion::Prefix;
     Require(WriteOverflow(&buffer, 'c') == (success ? 'c' : EOF), "honor output conversion result");
     if (success) {
         Require(buffer.putBegin == internal && buffer.putCurrent == internal && buffer.putEnd == internal + 15,
                 "restore the internal put area after all output is written");
     } else {
         const bool partial = mode == OutputConversion::PartialError;
-        Require(buffer.putBegin == internal + (partial ? 1 : 0) && buffer.putCurrent == internal + 3 &&
+        Require(buffer.putBegin == internal + (partial ? 1 : 0) && buffer.putCurrent == internal + 2 &&
                 buffer.putEnd == internal + (partial ? 3 : 15), "retain the remaining put area after conversion fails");
     }
     RequireBytes(file, expected);
@@ -402,8 +550,12 @@ void CheckSetbuf() {
             buffer.putBegin == nullptr && buffer.putCurrent == nullptr && buffer.putEnd == nullptr,
             "setbuf clears the get and put areas");
     Require(buffer.openMode == (In | Out) && buffer.currentMode == In &&
-            buffer.externalCurrent == caller + 2 && buffer.externalEnd == caller + 3,
-            "retain mode and conversion cursors while setting buffer storage");
+            buffer.externalCurrent == nullptr && buffer.externalEnd == nullptr,
+            "retain the mode and clear pending input when the external storage changes");
+    buffer.externalCurrent = small + 2;
+    buffer.externalEnd = small + 3;
+    Require(Setbuf(&buffer, nullptr, 8) == &buffer && buffer.externalCurrent == small + 2 &&
+            buffer.externalEnd == small + 3, "retain pending input when the external storage is unchanged");
     Filebuf writing{.externalCurrent = caller + 2, .externalEnd = caller + 3, .openMode = Out, .currentMode = Out,
                     .noConversion = 1};
     Require(Setbuf(&writing, caller, 8) == &writing && writing.externalCurrent == nullptr &&
@@ -559,6 +711,15 @@ void CheckInput(const char* path, const InputCase& fixture) {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 3 && std::string_view(argv[2]) == "--underflow") {
+        CheckRawUnderflow(argv[1]);
+        CheckConvertedUnderflow(argv[1]);
+        CheckPendingInputAtEnd(argv[1]);
+        CheckNoconvInputOwnership(argv[1]);
+        Require(std::remove(argv[1]) == 0, "remove the underflow temporary file");
+        std::puts("PASS: libc++ filebuf input refill and conversion");
+        return 0;
+    }
     if (argc == 2 && (std::string_view(argv[1]) == "--setbuf" || std::string_view(argv[1]) == "--setbuf-ownership")) {
         ApplicationHeapInitialize_nid_no_patch(ApplicationEmptyProcessParameters_nid_no_patch());
         if (std::string_view(argv[1]) == "--setbuf") CheckSetbuf();
@@ -573,6 +734,7 @@ int main(int argc, char** argv) {
         CheckRawOverflow(argv[1]);
         CheckConvertedOverflow(argv[1], OutputConversion::Partial, "ABC");
         CheckConvertedOverflow(argv[1], OutputConversion::Noconv, "abc");
+        CheckConvertedOverflow(argv[1], OutputConversion::Prefix, "^ABC");
         CheckConvertedOverflow(argv[1], OutputConversion::NoProgress, "");
         CheckConvertedOverflow(argv[1], OutputConversion::PartialError, "A");
         CheckSyncWithOverflow(argv[1]);
@@ -580,7 +742,8 @@ int main(int argc, char** argv) {
         CheckShortOutput(false);
         CheckShortOutput(true);
         CheckShortOutputFromFullArea();
-        CheckRefusedTrigger();
+        CheckRefusedTrigger(true);
+        CheckRefusedTrigger(false);
         CheckShortUnshift();
 #endif
         Require(std::remove(argv[1]) == 0, "remove the overflow temporary file");
