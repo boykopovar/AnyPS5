@@ -76,6 +76,8 @@ public:
     std::optional<BufferAllocation> Take(std::size_t bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags properties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, const char* category = nullptr, bool hostPlaced = false);
     void Put(const BufferAllocation& allocation) noexcept;
     VkDeviceSize ReclaimIdleDevice(VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
+    bool CanReclaimIdleDeviceOnHeap(std::uint32_t heap) const;
+    VkDeviceSize ReclaimIdleDeviceOnHeap(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now);
     static bool SlabEligible(std::size_t capacity, VkDeviceSize alignment, VkDeviceSize size, VkDeviceSize atom);
     static VkDeviceSize SlabBlockBytes(std::size_t capacity);
     SlabSlot TakeSlot(const Context& context, std::uint32_t memoryType, std::size_t capacity, bool addressable);
@@ -157,14 +159,18 @@ private:
     static bool DeviceTiered(VkMemoryPropertyFlags properties);
     static std::size_t NextCapacity(std::size_t capacity);
     VkDeviceSize destroy(const BufferAllocation& allocation, bool retained = false) noexcept;
+    VkDeviceSize reclaimIdleDevice(std::uint32_t heap, VkDeviceSize bytes, std::chrono::steady_clock::time_point now, bool includeSmall);
     VkDeviceSize trim();
     // Moves the tier's least recently used slot (the oldest front of its lists) to `evicted`; the
     // caller destroys those after releasing the mutex, so builds taking buffers on other threads
     // do not wait behind the Vulkan destroy calls. Nothing changes when the vector cannot grow.
     void evictOldest(Tier& tier, std::vector<BufferAllocation>& evicted);
+    void evictImageSlot(std::list<Slot*>::iterator order, std::vector<BufferAllocation>& evicted);
     bool evictOldestImage(std::vector<BufferAllocation>& evicted);
     bool imagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const;
-    bool heapOverBudget();
+    bool hostImagePooled(VkDeviceSize bytes, std::uint32_t memoryType) const;
+    static VkDeviceSize HostImageBudget();
+    bool heapOverBudget(std::uint32_t memoryType);
     // The retained-slot bound of each tier (APS5_BUFFER_POOL_SLOTS, default `defaultSlots`), read once.
     static std::size_t MaxSlots();
     std::size_t maxSlots;
@@ -184,8 +190,10 @@ private:
     Tier largeTier;
     Tier deviceTier;
     Tier smallDeviceTier;
+    Tier hostImageTier;
+    std::list<Slot*> hostImageOrder;
     std::chrono::steady_clock::time_point heapRead{};
-    bool heapOver = false;
+    std::uint32_t heapOver = 0;
     VkDeviceSize imageBudget = 0;
     VkDeviceSize imageBytes = 0;
     std::size_t imageSlots = 0;
@@ -197,7 +205,8 @@ private:
     std::optional<std::chrono::steady_clock::time_point> idleRead;
     std::uint64_t idleClock = 0;
     std::uint64_t reclaimBefore = 0;
-    std::uint64_t scannedIdleClock = 0;
+    std::array<std::uint64_t, VK_MAX_MEMORY_HEAPS> scannedIdleClocks{};
+    std::uint64_t scannedStorageIdleClock = 0;
     AgcDriver::Mutex slabMutex;
     std::unordered_map<std::uint64_t, Slab> slabs;
     std::unordered_map<VkDeviceMemory, std::unique_ptr<SlabBlock>> slabBlocks;
