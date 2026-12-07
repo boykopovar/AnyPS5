@@ -2101,6 +2101,42 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
     return true;
 }
 
+bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces;
+    {
+        std::unique_lock lock(g_directLock, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto start = bounds[index * 2];
+            const auto end = bounds[index * 2 + 1];
+            auto it = g_directMappings.upper_bound(start);
+            if (it != g_directMappings.begin()) --it;
+            for (; it != g_directMappings.end() && it->first < end; ++it) {
+                const auto first = std::max<std::uintptr_t>(start, it->first);
+                const auto last = std::min<std::uintptr_t>(end, it->second.end);
+                if (first < last) pieces.emplace_back(first, last);
+            }
+        }
+    }
+    std::uint64_t directBytes = 0;
+    std::uint64_t mappedBytes = 0;
+    std::unique_lock lock(g_protectionLock, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    for (const auto& [start, end] : pieces) {
+        directBytes += end - start;
+        auto it = g_protections.upper_bound(start);
+        if (it != g_protections.begin()) --it;
+        for (; it != g_protections.end() && it->first < end; ++it) {
+            const auto first = std::max<std::uintptr_t>(start, it->first);
+            const auto last = std::min<std::uintptr_t>(end, it->second.end);
+            if (it->second.prot != 0 && first < last) mappedBytes += last - first;
+        }
+    }
+    *direct = directBytes;
+    *mapped = mappedBytes;
+    return true;
+}
+
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     const auto end = address + bytes;
     std::lock_guard lock(g_directLock);
