@@ -23,6 +23,7 @@
 #endif
 #include <windows.h>
 #else
+#include "prx/libc/include/GuestWriteWatch.hpp"
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -375,6 +376,7 @@ void TestGuestOutputPointers() {
     HookState hook{watchedPage, pageSize, 0};
     activeHook = &hook;
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        errno = EIO;
         if (!activeHook || bytes == 0) return;
         const auto start = reinterpret_cast<std::uintptr_t>(activeHook->page);
         if (address < start + activeHook->size && address + bytes > start) {
@@ -387,12 +389,31 @@ void TestGuestOutputPointers() {
 #endif
         }
     });
+    errno = ENOENT;
     const int written = i2d_PUBKEY_nid_postfix(key, watchedOutPtr);
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
     activeHook = nullptr;
+    Require(errno == ENOENT);
     Require(written == static_cast<int>(RsaSpkiDer.size()) && hook.hits >= 1);
     Require(*watchedOutPtr == watchedBuf + RsaSpkiDer.size());
     Require(std::memcmp(watchedBuf, RsaSpkiDer.data(), RsaSpkiDer.size()) == 0);
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(watchedPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedPage), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedPage), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedPage), pageSize, ignore, nullptr);
+            *watchedOutPtr = watchedBuf;
+            std::memset(watchedBuf, 0, RsaSpkiDer.size());
+            Require(i2d_PUBKEY_nid_postfix(key, watchedOutPtr) == static_cast<int>(RsaSpkiDer.size()));
+            Require(*watchedOutPtr == watchedBuf + RsaSpkiDer.size());
+            Require(std::memcmp(watchedBuf, RsaSpkiDer.data(), RsaSpkiDer.size()) == 0);
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(watchedPage, pageSize);
+    }
+#endif
 
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 #ifdef _WIN32
