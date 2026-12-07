@@ -178,8 +178,8 @@ ShaderStageInputInfo BuildShaderStageInputInfo(ShaderStageKind stage, const Gues
         for (const auto& merge : pixel.targetMerges) {
             const auto& first = pixel.targetMerges.front();
             if (merge.mask == 0u || merge.target >= 8u || std::ranges::count(pixel.targetMerges, merge.target, &TargetMerge::target) != 1 || (merge.samples != 1u && merge.samples != 2u && merge.samples != 4u && merge.samples != 8u) || merge.samples != first.samples || merge.depthStencilWrites != first.depthStencilWrites || merge.depthStencilTests != first.depthStencilTests) throw std::runtime_error("ShaderInputInfoBuilder: invalid color target merge");
-            if (merge.blend.enabled ? merge.packing != ColorExportPacking::None : merge.packing != ColorExportPacking::Unorm4_4_4_4 && merge.packing != ColorExportPacking::Float11_11_10) throw std::runtime_error("ShaderInputInfoBuilder: a color target merge into an unsupported packing");
-            if (merge.blendControl != 0u && merge.packing != ColorExportPacking::Float11_11_10) {
+            if (merge.blend.enabled ? merge.packing != ColorExportPacking::None : merge.packing != ColorExportPacking::Unorm4_4_4_4 && merge.packing != ColorExportPacking::Float11_11_10 && merge.packing != ColorExportPacking::Unorm10_11_11) throw std::runtime_error("ShaderInputInfoBuilder: a color target merge into an unsupported packing");
+            if (merge.blendControl != 0u && merge.packing != ColorExportPacking::Float11_11_10 && merge.packing != ColorExportPacking::Unorm10_11_11) {
                 namespace Packing = Packed4444Blend;
                 const auto control = merge.blendControl;
                 const auto mapping = (control >> Packing::MappingShift) & 0xffu;
