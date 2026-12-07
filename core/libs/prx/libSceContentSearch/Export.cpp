@@ -25,6 +25,7 @@ constexpr int ErrorLimitTooBig = static_cast<int>(0x809D100Au);
 constexpr int ErrorLegacyServiceUnavailable = static_cast<int>(0x809D100Du);
 constexpr int ErrorServiceUnavailable = static_cast<int>(0x809D0002u);
 constexpr std::uint32_t MaxSearchLimit = 92;
+constexpr std::size_t MetadataFieldScanLimit = 256;
 constexpr std::uint32_t DirectServiceErrorSdk = 0x06500000;
 constexpr std::int64_t LibraryUpdateId = 0;
 constexpr int ErrorAvEventState = static_cast<int>(0x809D1014u);
@@ -50,9 +51,9 @@ bool IsSortColumn(std::int32_t column) {
 bool IsConnector(std::int32_t connector) { return connector >= 0 && connector <= 2; }
 
 bool IsSpecialMetadataField(const char* field) {
-    return std::strcmp(field, "timestamp") == 0 ||
-           std::strcmp(field, "timeline_tag") == 0 ||
-           std::strcmp(field, "constant_tag") == 0;
+    std::string text;
+    if (CopyGuestString_nid_no_patch(field, MetadataFieldScanLimit, text) != 0) return false;
+    return text == "timestamp" || text == "timeline_tag" || text == "constant_tag";
 }
 
 template <typename T>

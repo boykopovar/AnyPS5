@@ -488,8 +488,10 @@ std::string PathName(const std::optional<Path>& path) {
     return path ? "the CPU path (" + std::string(AgcDriver::Graphics::IndirectDrawPathName(*path)) + ")" : std::string("the GPU");
 }
 
-std::string Classified(Fixture& fixture, const std::string& what, const ShaderRecompiler::RecompileResult& vertex, const std::vector<std::uint32_t>& userData, AgcDriver::Pm4::DrawParameters& draw, std::optional<Path> expectedPath, Rule expectedRule, bool rectList = false) {
-    const auto path = AgcDriver::DriverDetail::Driver::ClassifyIndirectDraw(vertex, fixture.State(rectList), Program(userData), fixture.device, draw, false);
+std::string Classified(Fixture& fixture, const std::string& what, const ShaderRecompiler::RecompileResult& vertex, const std::vector<std::uint32_t>& userData, AgcDriver::Pm4::DrawParameters& draw, std::optional<Path> expectedPath, Rule expectedRule, bool rectList = false, bool quadList = false) {
+    auto state = fixture.State(rectList);
+    state.quadList = quadList;
+    const auto path = AgcDriver::DriverDetail::Driver::ClassifyIndirectDraw(vertex, state, Program(userData), fixture.device, draw, false);
     const auto& indirect = *draw.indirect;
     const bool rules = expectedPath || (indirect.vertexRule == expectedRule && indirect.instanceRule == expectedRule);
     std::cout << what << ": classified to " << PathName(path) << '\n';
@@ -762,6 +764,9 @@ std::string Run(Fixture& fixture) {
         AgcDriver::Pm4::DrawParameters packet{indexAddress, static_cast<std::uint32_t>(Indices.size()), 2, 0, 0, true, 0, 0};
         packet.indirect = indexedIndirect;
         failures += Classified(fixture, what, fixture.Vertex(VertexCode, staleUserData), staleUserData, packet, Path::NotFolded, Rule::Constant);
+        AgcDriver::Pm4::DrawParameters quadPacket{indexAddress, static_cast<std::uint32_t>(Indices.size()), 2, 0, 0, true, 0, 0};
+        quadPacket.indirect = indexedIndirect;
+        failures += Classified(fixture, what + ", as a quad list", fixture.Vertex(VertexCode, staleUserData), staleUserData, quadPacket, Path::NotFolded, Rule::Constant, false, true);
         const auto arguments = AgcDriver::Pm4::ReadDrawArguments(indexedIndirect, 0);
         const auto userData = fixture.UserData(arguments.vertexOffset, arguments.firstInstance);
         const auto vertex = fixture.Vertex(VertexCode, userData);

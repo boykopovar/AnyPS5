@@ -258,6 +258,7 @@ add_library(webrtc_yuv STATIC EXCLUDE_FROM_ALL
 target_include_directories(webrtc_yuv PUBLIC ${CMAKE_SOURCE_DIR}/3rdparty/libyuv/include)
 set_target_properties(webrtc_yuv PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden)
 target_compile_options(webrtc_yuv PRIVATE -w)
+set_source_files_properties(${CMAKE_SOURCE_DIR}/3rdparty/libyuv/source/scale_common.cc PROPERTIES COMPILE_OPTIONS -fwrapv)
 target_link_libraries(libwebrtc PRIVATE webrtc_yuv)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(libwebrtc PRIVATE LINKER:--exclude-libs,ALL)
@@ -308,6 +309,16 @@ if(BUILD_TESTING)
     if(WIN32)
         set_tests_properties(guest_abstract_youtube_immediate_returns PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAbstractYoutube>")
+    endif()
+
+    add_test_executable(guest_playready_profile_tests tests/GuestPlayReadyProfile.cpp)
+    target_include_directories(guest_playready_profile_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
+    target_link_libraries(guest_playready_profile_tests PRIVATE libScePlayReady4 libc)
+    configure_windows_unwind(guest_playready_profile_tests)
+    add_test(NAME guest_playready_profile COMMAND guest_playready_profile_tests)
+    if(WIN32)
+        set_tests_properties(guest_playready_profile PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libScePlayReady4>")
     endif()
 endif()
 
@@ -386,7 +397,12 @@ if(BUILD_TESTING)
         target_compile_options(guest_kernel_sys_paths_tests PRIVATE -fasynchronous-unwind-tables)
         target_link_options(guest_kernel_sys_paths_tests PRIVATE -static -static-libgcc -static-libstdc++)
     endif()
-    foreach(case IN ITEMS statfs symlinkat symlinkat_errors futimesat readlink_limits readlinkat_limits)
+    set(kernelSysPathsCases statfs symlinkat symlinkat_errors futimesat readlink_limits readlinkat_limits)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        # Mount namespaces exist only on Linux; elsewhere this case can only skip.
+        list(APPEND kernelSysPathsCases readlink_remounts)
+    endif()
+    foreach(case IN LISTS kernelSysPathsCases)
         add_test(NAME guest_kernel_sys_paths_${case} COMMAND guest_kernel_sys_paths_tests ${UNPATCHED_DIR} unpatched ${case})
         add_test(NAME guest_kernel_sys_paths_${case}_patched COMMAND guest_kernel_sys_paths_tests ${PATCHED_DIR} patched ${case})
         set_tests_properties(guest_kernel_sys_paths_${case} guest_kernel_sys_paths_${case}_patched PROPERTIES TIMEOUT 20)
@@ -399,6 +415,10 @@ if(BUILD_TESTING)
     set_tests_properties(guest_kernel_sys_paths_symlinkat guest_kernel_sys_paths_symlinkat_patched
         guest_kernel_sys_paths_readlink_limits guest_kernel_sys_paths_readlink_limits_patched
         guest_kernel_sys_paths_readlinkat_limits guest_kernel_sys_paths_readlinkat_limits_patched PROPERTIES SKIP_RETURN_CODE 77)
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        set_tests_properties(guest_kernel_sys_paths_readlink_remounts guest_kernel_sys_paths_readlink_remounts_patched
+            PROPERTIES SKIP_RETURN_CODE 77)
+    endif()
 
     add_test_executable(guest_kernel_mapper_export_parity_tests tests/GuestKernelMapperExportParity.cpp
         nid/src/NidCompute.cpp nid/src/Sha1.cpp)
@@ -649,10 +669,10 @@ if(BUILD_TESTING)
         add_test(NAME public_headers COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_public_headers.py --audit-only --manifest "${public_header_manifest}")
         set_tests_properties(public_headers PROPERTIES TIMEOUT 300 RUN_SERIAL TRUE FIXTURES_SETUP public_headers_manifest)
-        foreach(batch RANGE 0 63)
+        foreach(batch RANGE 0 255)
             add_test(NAME public_headers_compile_${batch} COMMAND ${Python3_EXECUTABLE}
                 ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_public_headers.py --compiler ${CMAKE_CXX_COMPILER} ${public_header_compiler_args}
-                --manifest "${public_header_manifest}" --batch-index ${batch} --batch-count 64)
+                --manifest "${public_header_manifest}" --batch-index ${batch} --batch-count 256)
             set_tests_properties(public_headers_compile_${batch} PROPERTIES TIMEOUT 30 FIXTURES_REQUIRED public_headers_manifest)
         endforeach()
         add_test(NAME nid_gnu_hash COMMAND ${Python3_EXECUTABLE}
@@ -1076,6 +1096,14 @@ if(BUILD_TESTING)
         set_tests_properties(windows_crash_thread_name PROPERTIES TIMEOUT 20
             PASS_REGULAR_EXPRESSION "on thread [0-9]+ 'a+Z'[^~]*thread [0-9]+ 'c+Y':"
             FAIL_REGULAR_EXPRESSION "thread [0-9]+ 'a+Z[^']|thread [0-9]+ 'c+Y[^']|did not fault")
+        add_test_executable(windows_timed_dump_tests tests/WindowsTimedDump.cpp)
+        add_dependencies(windows_timed_dump_tests libc)
+        configure_host_test_executable(windows_timed_dump_tests)
+        add_test(NAME windows_timed_dump COMMAND windows_timed_dump_tests $<TARGET_FILE:libc>)
+        set_tests_properties(windows_timed_dump PROPERTIES TIMEOUT 20
+            ENVIRONMENT "APS5_HANG_DUMP_SECS=1"
+            PASS_REGULAR_EXPRESSION "timed dump after 1 s[^~]*all threads:[^~]*thread [0-9]+ 'idleworker':"
+            FAIL_REGULAR_EXPRESSION "did not end the process")
         add_test_executable(windows_crash_text_tests tests/WindowsCrashText.cpp)
         add_dependencies(windows_crash_text_tests libc)
         if(MINGW)
