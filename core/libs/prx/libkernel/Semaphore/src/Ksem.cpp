@@ -350,6 +350,12 @@ int APS5_VABI ksem_open_nid_postfix(std::intptr_t* idp, const char* name, int of
 int APS5_VABI ksem_close_nid_postfix(std::intptr_t id) {
     const auto ksem = Find(id);
     if (!ksem || !ksem->named) return Fail(GuestEinval);
+    {
+        std::lock_guard lock(g_ksemLock);
+        const auto found = g_ksems.find(static_cast<int>(id));
+        if (found == g_ksems.end() || found->second != ksem) return Fail(GuestEinval);
+        g_ksems.erase(found);
+    }
     return close_nid_postfix(static_cast<int>(id));
 }
 
