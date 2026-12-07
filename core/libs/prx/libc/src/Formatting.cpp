@@ -1008,6 +1008,12 @@ int APS5_VABI vprintf_nid_postfix(const char* str, VaList* c) {
 #endif
 }
 
+int GuestStandardOutputPrint_nid_no_patch(const char* format, const void* args) {
+    const FileStreamOperation_nid_no_patch operation(&_Stdout_nid_postfix);
+    if (!operation.Open()) { errno = 9; return -1; }
+    return LibcDetail::PrintWindows(format, args);
+}
+
 int APS5_VABI vsprintf_nid_postfix(char* str, const char* format, VaList* args) {
 #ifdef _WIN32
     return LibcDetail::FormatWindows(str, SIZE_MAX, format, args);

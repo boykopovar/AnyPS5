@@ -1,11 +1,15 @@
 #include "prx/libSceAvPlayer.native/include/Api.hpp"
 #include "prx/libSceAvPlayer/include/Api.hpp"
+#include "prx/libc/include/FileStream.hpp"
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <cstdarg>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
+#include <stdexcept>
 #include <thread>
 #ifdef _WIN32
 #include "prx/libc/include/WindowsFormatting.hpp"
@@ -124,6 +128,29 @@ static void CheckReentrantCallbackReplacement() {
     Require(sceAvPlayerSetLogCallback(nullptr, nullptr) == 0);
 }
 
+static void CheckFallbackWaitsForTheStandardOutputGate() {
+    std::fflush(stdout);
+    auto operation = std::make_unique<FileStreamOperation_nid_no_patch>(&_Stdout_nid_postfix);
+    int result = 0;
+    int error = 0;
+    bool threw = false;
+    std::thread logger([&] {
+        try {
+            result = sceAvPlayerPrintf("closed %d\n", 3);
+        } catch (const std::exception&) {
+            threw = true;
+        }
+        error = errno;
+    });
+    const bool closed = _Stdout_nid_postfix.Close() == 0;
+    operation.reset();
+    logger.join();
+    if (!closed || threw || result != -1 || error != 9) {
+        std::fputs("a fallback log that started while the guest standard output was closing did not wait for its gate\n", stderr);
+        std::abort();
+    }
+}
+
 int main() {
     CheckConcurrentCallbackReplacement();
     CheckReentrantCallbackReplacement();
@@ -150,4 +177,6 @@ int main() {
 
     Require(sceAvPlayerPrintf(nullptr) == -1);
     Require(PrintFormatted(nullptr) == -1);
+
+    CheckFallbackWaitsForTheStandardOutputGate();
 }
