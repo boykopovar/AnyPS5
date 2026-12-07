@@ -15,7 +15,6 @@ struct SourceSpan {
     bool terminated;
 };
 
-// GuestUnitReader fills its window from one 4 KiB page at a time, so a page is the unit of guest access here.
 constexpr std::uintptr_t PageBytes = 0x1000;
 
 std::size_t UnitsLeftInPage(const char16_t* base, std::size_t index) {
@@ -23,9 +22,6 @@ std::size_t UnitsLeftInPage(const char16_t* base, std::size_t index) {
     return (std::max)(std::size_t{1}, static_cast<std::size_t>((PageBytes - offset) / sizeof(char16_t)));
 }
 
-// ICU copies one unit at a time: it reads a source unit, stores it, then reads the next. Each run below stays inside
-// one source page and one destination page, where access is all allowed or all refused, so reading the run before
-// storing it faults on the same access ICU faults on. The copy stops after the terminator or after limit units.
 SourceSpan CopyString(char16_t* destination, const char16_t* source, std::size_t limit, const char* function) {
     Icu::GuestUnitReader text(source, function);
     char16_t run[Icu::GuestChunkUnits];

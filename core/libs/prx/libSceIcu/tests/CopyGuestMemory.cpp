@@ -252,8 +252,6 @@ void UnreadableStrings(Mapping& mapping) {
     Require(sceKernelMprotect(mapping.At(Page), Page, 3) == 0);
 }
 
-// ICU reads a unit and stores it before reading the next, so when the destination turns read-only before the source
-// turns unreadable, the store faults first and the units before it are already written.
 void FaultOrder(Mapping& mapping) {
     constexpr std::size_t Writable = 4;
     constexpr std::size_t Readable = 8;
