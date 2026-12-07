@@ -1047,8 +1047,13 @@ void TestPlayback() {
     Check(WaitFor([&] { return events.Seen(EventPlay); }), "resume event missing");
 
     Check(sceAvPlayerJumpToTime(player, 700) == 0, "jump failed");
+    Check(WaitFor([&] {
+        if (sceAvPlayerGetAudioData(player, &sound)) {
+            Check(sound.timestamp + 1024u * 1000u / SampleRate > 700, "pre-seek audio after a jump request");
+        }
+        return sceAvPlayerGetVideoDataEx(player, &frame) != 0;
+    }), "no frame after the jump");
     Check(WaitFor([&] { return events.Seen(EventWarning, JumpComplete); }), "jump completion missing");
-    Check(WaitFor([&] { return sceAvPlayerGetVideoDataEx(player, &frame) != 0; }), "no frame after the jump");
     CheckVideoFrame(frame);
     Check(frame.timestamp >= 700 && frame.timestamp <= 767, "jump landed at " + std::to_string(frame.timestamp));
 
