@@ -1898,6 +1898,7 @@ const LibreSsl3PkeyMethod* FindNativePkeyMethod_nid_no_patch(std::int32_t keyTyp
     if (keyType == LibreSsl3PkeyRsa) return &RsaMethod;
     if (keyType == LibreSsl3PkeyRsaPss) return &RsaPssMethod;
     if (keyType == LibreSsl3PkeyEc) return &EcMethod;
+    if (keyType == LibreSsl3PkeyHkdf) return HkdfPkeyMethod_nid_no_patch();
     return nullptr;
 }
 
@@ -1918,12 +1919,11 @@ constexpr std::int32_t PkeyCmac = 894;
 constexpr std::int32_t PkeyDh = 28;
 constexpr std::int32_t PkeyDsa = 116;
 constexpr std::int32_t PkeyEd25519 = 952;
-constexpr std::int32_t PkeyHkdf = 1022;
 constexpr std::int32_t PkeyTls1Prf = 1055;
 constexpr std::int32_t PkeyX25519 = 950;
 
 bool IsLibreSslOnlyPkeyMethod(int keyType) {
-    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, PkeyHkdf, LibreSsl3PkeyHmac, PkeyTls1Prf,
+    for (const auto supported : {PkeyCmac, PkeyDh, PkeyDsa, PkeyEd25519, LibreSsl3PkeyHmac, PkeyTls1Prf,
              PkeyX25519}) {
         if (keyType == supported) return true;
     }
