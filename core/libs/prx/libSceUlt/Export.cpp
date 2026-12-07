@@ -17,7 +17,7 @@
 #include <mutex>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "SceTypes.hpp"
@@ -27,15 +27,200 @@
 
 namespace {
 
+template <typename V>
+class FlatPtrMap {
+public:
+    struct Slot {
+        void* first = nullptr;
+        V second{};
+    };
+
+    class Iterator {
+    public:
+        Iterator(Slot* cur, Slot* end) : cur_(cur), end_(end) { advance(); }
+        Slot& operator*() const { return *cur_; }
+        Slot* operator->() const { return cur_; }
+        Iterator& operator++() {
+            ++cur_;
+            advance();
+            return *this;
+        }
+        bool operator==(const Iterator& other) const { return cur_ == other.cur_; }
+        bool operator!=(const Iterator& other) const { return cur_ != other.cur_; }
+
+    private:
+        void advance() {
+            while (cur_ < end_ && cur_->first == nullptr) ++cur_;
+        }
+
+        friend class FlatPtrMap;
+        Slot* cur_;
+        Slot* end_;
+    };
+
+    class ConstIterator {
+    public:
+        ConstIterator(const Slot* cur, const Slot* end) : cur_(cur), end_(end) { advance(); }
+        const Slot& operator*() const { return *cur_; }
+        const Slot* operator->() const { return cur_; }
+        ConstIterator& operator++() {
+            ++cur_;
+            advance();
+            return *this;
+        }
+        bool operator==(const ConstIterator& other) const { return cur_ == other.cur_; }
+        bool operator!=(const ConstIterator& other) const { return cur_ != other.cur_; }
+
+    private:
+        void advance() {
+            while (cur_ < end_ && cur_->first == nullptr) ++cur_;
+        }
+
+        const Slot* cur_;
+        const Slot* end_;
+    };
+
+    Iterator begin() { return Iterator(slots_.data(), slots_.data() + slots_.size()); }
+    Iterator end() { Slot* p = slots_.data() + slots_.size(); return Iterator(p, p); }
+    ConstIterator begin() const { return ConstIterator(slots_.data(), slots_.data() + slots_.size()); }
+    ConstIterator end() const { const Slot* p = slots_.data() + slots_.size(); return ConstIterator(p, p); }
+
+    bool empty() const { return size_ == 0; }
+    std::size_t size() const { return size_; }
+
+    Iterator find(void* key) {
+        if (key == nullptr || size_ == 0) return end();
+        const std::size_t idx = findSlot(key);
+        return idx < slots_.size() ? Iterator(&slots_[idx], slots_.data() + slots_.size()) : end();
+    }
+
+    ConstIterator find(void* key) const {
+        if (key == nullptr || size_ == 0) return end();
+        const std::size_t idx = findSlot(key);
+        return idx < slots_.size() ? ConstIterator(&slots_[idx], slots_.data() + slots_.size()) : end();
+    }
+
+    bool contains(void* key) const {
+        return key != nullptr && size_ != 0 && findSlot(key) < slots_.size();
+    }
+
+    template <typename... Args>
+    void emplace(void* key, Args&&... args) {
+        ensureCapacity();
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t idx = hashPtr(key) & mask;
+        while (slots_[idx].first != nullptr) {
+            if (slots_[idx].first == key) return;
+            idx = (idx + 1) & mask;
+        }
+        slots_[idx].first = key;
+        slots_[idx].second = V(std::forward<Args>(args)...);
+        ++size_;
+    }
+
+    V& operator[](void* key) {
+        ensureCapacity();
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t idx = hashPtr(key) & mask;
+        while (slots_[idx].first != nullptr) {
+            if (slots_[idx].first == key) return slots_[idx].second;
+            idx = (idx + 1) & mask;
+        }
+        slots_[idx].first = key;
+        slots_[idx].second = V{};
+        ++size_;
+        return slots_[idx].second;
+    }
+
+    void erase(void* key) {
+        if (key == nullptr || size_ == 0) return;
+        const std::size_t idx = findSlot(key);
+        if (idx < slots_.size()) eraseAt(idx);
+    }
+
+    void erase(Iterator it) {
+        if (it == end()) return;
+        eraseAt(static_cast<std::size_t>(it.cur_ - slots_.data()));
+    }
+
+    void clear() {
+        for (auto& slot : slots_) {
+            if (slot.first != nullptr) {
+                slot.first = nullptr;
+                slot.second = V{};
+            }
+        }
+        size_ = 0;
+    }
+
+private:
+    static std::size_t hashPtr(void* key) {
+        std::uint64_t x = reinterpret_cast<std::uintptr_t>(key);
+        x ^= x >> 33;
+        x *= 0xff51afd7ed558ccduLL;
+        x ^= x >> 33;
+        return static_cast<std::size_t>(x);
+    }
+
+    std::size_t findSlot(void* key) const {
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t idx = hashPtr(key) & mask;
+        while (slots_[idx].first != nullptr) {
+            if (slots_[idx].first == key) return idx;
+            idx = (idx + 1) & mask;
+        }
+        return slots_.size();
+    }
+
+    void ensureCapacity() {
+        if ((size_ + 1) * 10 >= slots_.size() * 6) {
+            rehash(slots_.empty() ? 16 : slots_.size() * 2);
+        }
+    }
+
+    void eraseAt(std::size_t hole) {
+        const std::size_t mask = slots_.size() - 1;
+        std::size_t cur = (hole + 1) & mask;
+        while (slots_[cur].first != nullptr) {
+            const std::size_t home = hashPtr(slots_[cur].first) & mask;
+            if (((cur - home) & mask) >= ((cur - hole) & mask)) {
+                slots_[hole] = std::move(slots_[cur]);
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
+        slots_[hole].first = nullptr;
+        slots_[hole].second = V{};
+        --size_;
+    }
+
+    void rehash(std::size_t capacity) {
+        std::vector<Slot> grown(capacity);
+        const std::size_t mask = capacity - 1;
+        for (auto& slot : slots_) {
+            if (slot.first == nullptr) continue;
+            std::size_t idx = hashPtr(slot.first) & mask;
+            while (grown[idx].first != nullptr) {
+                idx = (idx + 1) & mask;
+            }
+            grown[idx] = std::move(slot);
+        }
+        slots_ = std::move(grown);
+    }
+
+    std::vector<Slot> slots_;
+    std::size_t size_ = 0;
+};
+
 std::mutex gMutex;
-std::unordered_map<void*, std::shared_ptr<UltMutexState>> gMutexes;
-std::unordered_map<void*, std::shared_ptr<UltConditionState>> gConditions;
-std::unordered_map<void*, std::shared_ptr<UltSemaphoreState>> gSemaphores;
-std::unordered_map<void*, UltResourcePoolState> gResourcePools;
-std::unordered_map<void*, std::shared_ptr<UltQueueDataPoolState>> gQueueDataPools;
-std::unordered_map<void*, std::shared_ptr<UltQueueState>> gQueues;
-std::unordered_map<void*, UltRuntimeState> gRuntimes;
-std::unordered_map<void*, std::shared_ptr<UltUlthreadState>> gUlthreads;
+FlatPtrMap<std::shared_ptr<UltMutexState>> gMutexes;
+FlatPtrMap<std::shared_ptr<UltConditionState>> gConditions;
+FlatPtrMap<std::shared_ptr<UltSemaphoreState>> gSemaphores;
+FlatPtrMap<UltResourcePoolState> gResourcePools;
+FlatPtrMap<std::shared_ptr<UltQueueDataPoolState>> gQueueDataPools;
+FlatPtrMap<std::shared_ptr<UltQueueState>> gQueues;
+FlatPtrMap<UltRuntimeState> gRuntimes;
+FlatPtrMap<std::shared_ptr<UltUlthreadState>> gUlthreads;
 
 int validateCommonOptParam(const void* optParam) {
     if (optParam == nullptr) return ULT_OK;
