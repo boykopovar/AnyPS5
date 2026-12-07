@@ -365,6 +365,33 @@ static void CheckSincosErrno() {
     Require(sineFloat == 0.0f && cosineFloat == 1.0f && errno == 0);
 }
 
+static void CheckSincosGuestPointers() {
+    const auto rejectsKeepingErrno = [](auto call) {
+        errno = 71;
+        bool caught = false;
+        try { call(); }
+        catch (const std::invalid_argument&) { caught = true; }
+        return caught && errno == 71;
+    };
+    static const double readOnlySine = 7.0;
+    static const double readOnlyCosine = 9.0;
+    auto* const unmappedDouble = reinterpret_cast<double*>(std::uintptr_t{0x10});
+    auto* const unmappedFloat = reinterpret_cast<float*>(std::uintptr_t{0x10});
+    double sine = 5.0;
+    double cosine = 5.0;
+    float sineFloat = 5.0f;
+    float cosineFloat = 5.0f;
+    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, unmappedDouble, &cosine); }));
+    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, &sine, unmappedDouble); }));
+    Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(7.0f, unmappedFloat, &cosineFloat); }));
+    Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(7.0f, &sineFloat, unmappedFloat); }));
+    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, nullptr, &cosine); }));
+    Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(7.0f, &sineFloat, nullptr); }));
+    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, const_cast<double*>(&readOnlySine), &cosine); }));
+    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, &sine, const_cast<double*>(&readOnlyCosine)); }));
+    Require(readOnlySine == 7.0 && readOnlyCosine == 9.0);
+}
+
 template<typename Bits>
 struct ModfCase { Bits input, fraction, integral; unsigned flags; };
 
@@ -5773,6 +5800,7 @@ int main() {
     CheckFegetenv();
     CheckRemquoGuestPointers();
     CheckSincosErrno();
+    CheckSincosGuestPointers();
     CheckLongDouble();
     CheckScalbnErrno();
     CheckAtanConsoleBits();
