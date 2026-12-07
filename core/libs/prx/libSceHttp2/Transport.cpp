@@ -392,6 +392,8 @@ struct Request::State {
     int streamFailure = 0;
     bool started = false;
     bool callbackActive = false;
+    bool inParser = false;
+    bool closeSession = false;
     std::unique_lock<std::mutex>* callbackLock = nullptr;
     bool ready = false;
     bool ended = false;
@@ -453,7 +455,10 @@ struct Request::State {
 
     void Close() {
         callbackLock = nullptr;
-        if (session) nghttp2_session_del(std::exchange(session, nullptr));
+        if (session) {
+            if (inParser) closeSession = true;
+            else nghttp2_session_del(std::exchange(session, nullptr));
+        }
         if (ssl >= 0) sceSslDeleteConnection(std::exchange(ssl, -1));
         if (socket >= 0) sceNetSocketClose(std::exchange(socket, -1));
         socketOwner.reset();
@@ -498,6 +503,37 @@ struct Request::State {
             return state.settings.sslCallback(context, errors, certificates, count, state.settings.sslArgument);
         });
         return decision == 0 ? 0 : -1;
+    }
+
+    void ReceiveCookie(std::string_view value) {
+        if (settings.cookieBox == 0) return;
+        const std::string address = Address();
+        if (const auto callback = settings.cookieRecvCallback) {
+            Require(callbackLock != nullptr, "sceHttp2: unexpected cookie receive callback phase");
+            const std::string cookie(value);
+            const int decision = InvokeCallback(*callbackLock, [&] {
+                return callback(id, address.c_str(), cookie.c_str(), cookie.size(), settings.cookieRecvArgument);
+            });
+            if (decision != 0) return;
+            Http2StoreResponseCookie(settings.cookieBox, address, cookie);
+            return;
+        }
+        Http2StoreResponseCookie(settings.cookieBox, address, value);
+    }
+
+    std::optional<std::string> OutgoingCookie() {
+        if (settings.cookieBox == 0) return std::nullopt;
+        const std::string address = Address();
+        auto stored = Http2CookieHeader(settings.cookieBox, address);
+        if (!stored) return std::nullopt;
+        if (const auto callback = settings.cookieSendCallback) {
+            Require(callbackLock != nullptr, "sceHttp2: unexpected cookie send callback phase");
+            const int decision = InvokeCallback(*callbackLock, [&] {
+                return callback(id, address.c_str(), stored->c_str(), settings.cookieSendArgument);
+            });
+            if (decision != 0 || !Http2HasCookieBox(settings.cookieBox)) return std::nullopt;
+        }
+        return stored;
     }
 
     void Check(Limit deadline) {
@@ -675,7 +711,9 @@ struct Request::State {
     }
 
     int TryRead(void* data, std::size_t size) {
-        const auto count = url.secure ? SslRead_nid_no_patch(ssl, data, size, 0) : sceNetRecv(socket, data, size, 0);
+        const auto read = ReadHookSlot().load(std::memory_order_acquire);
+        const auto count = url.secure ? SslRead_nid_no_patch(ssl, data, size, 0) :
+            read ? read(socket, data, size, 0) : sceNetRecv(socket, data, size, 0);
         if (!url.secure && count < 0 && *sceNetErrnoLoc() == 35) return WantRead;
         if (count == ConnectionReset) Raise(!url.secure ? ConnectionReset : ready ? 0 : ConnectionEnded, "sceHttp2: TLS reset after the response headers; console error mapping is unknown");
         Require((count >= 0 && count <= std::numeric_limits<int>::max()) || count == WantRead || count == WantWrite,
@@ -792,8 +830,8 @@ struct Request::State {
                     Require(!hasLocation, "sceHttp2: duplicate HTTP1 Location");
                     hasLocation = true;
                     location = value;
-                } else if (name == "set-cookie" && settings.cookieBox != 0) {
-                    Http2StoreResponseCookie(settings.cookieBox, Address(), value);
+                } else if (name == "set-cookie") {
+                    ReceiveCookie(value);
                 } else if (name == "www-authenticate") {
                     hasAuthChallenge = true;
                 } else if (name == "proxy-authenticate") {
@@ -830,12 +868,10 @@ struct Request::State {
                 hasCookie = true;
             } else if (name != "host") header += name + ": " + value + "\r\n";
         }
-        if (settings.cookieBox != 0) {
-            if (const auto stored = Http2CookieHeader(settings.cookieBox, Address())) {
-                if (!cookies.empty()) cookies += "; ";
-                cookies += *stored;
-                hasCookie = true;
-            }
+        if (const auto stored = OutgoingCookie()) {
+            if (!cookies.empty()) cookies += "; ";
+            cookies += *stored;
+            hasCookie = true;
         }
         if (hasCookie) header += "cookie: " + cookies + "\r\n";
         const bool chunkUpload = settings.noContentLength && size;
@@ -990,7 +1026,7 @@ struct Request::State {
                 state.contentLength = Number(text);
                 state.hasLength = true;
             }
-            if (key == "set-cookie" && state.settings.cookieBox != 0) Http2StoreResponseCookie(state.settings.cookieBox, state.Address(), text);
+            if (key == "set-cookie") state.ReceiveCookie(text);
             if (key == "content-encoding" && !state.hasEncoding) {
                 state.contentEncoding = Lower(std::string(text));
                 state.hasEncoding = true;
@@ -1098,9 +1134,7 @@ struct Request::State {
         if (!settings.userAgent.empty() && std::none_of(settings.headers.begin(), settings.headers.end(), [](const auto& header) { return header.first == "user-agent"; }))
             fields.emplace_back("user-agent", settings.userAgent);
         for (const auto& header : settings.headers) if (header.first != "host") fields.push_back(header);
-        if (settings.cookieBox != 0) {
-            if (auto cookie = Http2CookieHeader(settings.cookieBox, Address())) fields.emplace_back("cookie", std::move(*cookie));
-        }
+        if (auto cookie = OutgoingCookie()) fields.emplace_back("cookie", std::move(*cookie));
         if (!settings.noContentLength) fields.emplace_back("content-length", std::to_string(settings.contentLength));
         std::vector<nghttp2_nv> headers;
         for (auto& [name, value] : fields) headers.push_back({reinterpret_cast<std::uint8_t*>(name.data()),
@@ -1133,6 +1167,17 @@ struct Request::State {
         {
             const int size = RawRead(buffer.data(), buffer.size(), deadline);
             if (size == 0) Raise(ready ? ConnectionReset : ConnectionEnded, "sceHttp2: HTTP/2 connection ended");
+            struct ParserGuard {
+                State& state;
+                explicit ParserGuard(State& state) : state(state) { state.inParser = true; }
+                ~ParserGuard() {
+                    state.inParser = false;
+                    if (state.closeSession && state.session) {
+                        nghttp2_session_del(std::exchange(state.session, nullptr));
+                        state.closeSession = false;
+                    }
+                }
+            } parserGuard(*this);
             const auto consumed = nghttp2_session_mem_recv2(session, buffer.data(), static_cast<std::size_t>(size));
             if (callbackFailure) std::rethrow_exception(callbackFailure);
             CheckNg(static_cast<int>(consumed));
@@ -1169,6 +1214,20 @@ int Request::Send(const void* data, std::size_t size) {
     const bool disconnected = std::getenv("APS5_NET_DISCONNECTED") != nullptr;
     Require(disconnected || state->settings.noContentLength || size == state->settings.contentLength, "sceHttp2SendRequest: body length mismatch");
     Require(disconnected || state->version != 1 || !state->settings.noContentLength || size == 0, "sceHttp2: HTTP1.0 upload without a length is unsupported");
+    std::vector<std::uint8_t> nativeBody;
+    if (size) {
+        std::array<std::uint8_t, 16384> staging;
+        try {
+            for (std::size_t done = 0; done < size;) {
+                const std::size_t step = std::min<std::size_t>(size - done, staging.size());
+                if (!Http2Guest::CopyIn(staging.data(), static_cast<const std::uint8_t*>(data) + done, step)) return InvalidValue;
+                nativeBody.insert(nativeBody.end(), staging.begin(), staging.begin() + step);
+                done += step;
+            }
+        } catch (const std::bad_alloc&) {
+            return InvalidValue;
+        }
+    }
     state->started = true;
     state->totalDeadline = Clock::now() + std::chrono::microseconds(state->settings.timeout);
     try {
@@ -1176,15 +1235,18 @@ int Request::Send(const void* data, std::size_t size) {
             state->Check(state->Total());
             state->Raise(NetworkError, "sceHttp2: network disconnected");
         }
-        const void* payload = data;
+        const void* payload = size ? nativeBody.data() : data;
         std::size_t payloadSize = size;
         for (unsigned redirects = 0;; ++redirects) {
             const int active = state->capacity->active.fetch_add(1);
             state->acquired = true;
             Require(active < state->capacity->maximum, "sceHttp2: connection slot waiting is not implemented");
-            state->callbackLock = &lock;
+            struct CallbackLockGuard {
+                std::unique_lock<std::mutex>*& slot;
+                CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
+                ~CallbackLockGuard() { slot = nullptr; }
+            } callbackGuard(state->callbackLock, lock);
             state->networkResult = state->Connect();
-            state->callbackLock = nullptr;
             if (state->networkResult < 0) { state->Close(); return state->networkResult; }
             if (state->version < 3) state->SendHttp1(payload, payloadSize);
             else {
@@ -1279,7 +1341,12 @@ int Request::Read(void* data, std::size_t size) {
     if (state->ended && state->body.empty()) return 0;
     try {
         if (state->version < 3 && !state->Inflating() && !state->inflatedGzip) {
-            const int count = state->ReadHttp1(data, size, state->Deadline(state->settings.recvTimeout, ReceiveTimedOut));
+            const auto deadline = state->Deadline(state->settings.recvTimeout, ReceiveTimedOut);
+            std::array<std::uint8_t, 16384> staging;
+            const auto limit = std::min(size, static_cast<std::size_t>(std::numeric_limits<int>::max()));
+            const auto chunk = std::min<std::size_t>(limit, staging.size());
+            const int count = state->ReadHttp1(staging.data(), chunk, deadline);
+            if (count > 0 && !Http2Guest::CopyOut(data, staging.data(), static_cast<std::size_t>(count))) throw RequestFailure{InvalidValue};
             if (state->ended) state->Close();
             return count;
         }
@@ -1287,12 +1354,17 @@ int Request::Read(void* data, std::size_t size) {
         state->Check(deadline);
         if (state->version < 3) state->FinishHttp1Gzip(deadline);
         else {
+            struct CallbackLockGuard {
+                std::unique_lock<std::mutex>*& slot;
+                CallbackLockGuard(std::unique_lock<std::mutex>*& slot, std::unique_lock<std::mutex>& lock) : slot(slot) { slot = &lock; }
+                ~CallbackLockGuard() { slot = nullptr; }
+            } callbackGuard(state->callbackLock, lock);
             while (!state->ended && !state->streamFailure && (state->bodyOffset == state->body.size() || state->Inflating())) state->Pump(deadline);
             if (state->streamFailure) state->Raise(state->streamFailure, "sceHttp2: RST_STREAM");
         }
         const auto count = std::min({size, state->body.size() - state->bodyOffset, static_cast<std::size_t>(std::numeric_limits<int>::max())});
         state->Check(deadline);
-        if (count) std::memcpy(data, state->body.data() + state->bodyOffset, count);
+        if (count && !Http2Guest::CopyOut(data, state->body.data() + state->bodyOffset, count)) throw RequestFailure{InvalidValue};
         state->bodyOffset += count;
         if (state->bodyOffset == state->body.size()) { state->body.clear(); state->bodyOffset = 0; }
         if (count && !state->ended) CheckNg(nghttp2_session_consume(state->session, state->stream, count));

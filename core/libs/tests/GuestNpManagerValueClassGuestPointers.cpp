@@ -177,6 +177,7 @@ int main() {
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np10NpOnlineIdC1ERKS1_(badOnline, &fromPlain); return 0; }, "_ZN3sce2np10NpOnlineIdC1ERKS1_"));
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np10NpOnlineIdC1ERK13SceNpOnlineId(&copied, badPlain); return 0; }, "_ZN3sce2np10NpOnlineIdC1ERK13SceNpOnlineId"));
     Require(FaultsAsNotImplemented([&] { _ZN3sce2np10NpOnlineId5ClearEv(badOnline); return 0; }, "_ZN3sce2np10NpOnlineId5ClearEv"));
+    Require(FaultsAsNotImplemented([&] { return _ZNK3sce2np10NpOnlineId7IsEmptyEv(badOnline); }, "_ZNK3sce2np10NpOnlineId7IsEmptyEv"));
     Require(FaultsAsNotImplemented([&] { return _ZN3sce2npeqERKNS0_10NpOnlineIdES3_(badOnline, &online); }, "_ZN3sce2npeqERKNS0_10NpOnlineIdES3_"));
     Require(FaultsAsNotImplemented([&] { return _ZN3sce2npeqERK13SceNpOnlineIdRKNS0_10NpOnlineIdE(badPlain, &online); }, "_ZN3sce2npeqERK13SceNpOnlineIdRKNS0_10NpOnlineIdE"));
     Require(FaultsAsNotImplemented([&] { return _ZN3sce2npeqERKNS0_10NpOnlineIdERK13SceNpOnlineId(&online, badPlain); }, "_ZN3sce2npeqERKNS0_10NpOnlineIdERK13SceNpOnlineId"));
