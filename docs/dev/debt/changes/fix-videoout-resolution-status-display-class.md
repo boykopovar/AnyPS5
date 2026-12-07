@@ -1,0 +1,5 @@
+# libSceVideoOut
+
+## change [sceVideoOutGetResolutionStatus](
+
+- [sceVideoOutGetResolutionStatus](../../../core/libs/prx/libSceVideoOut/src/Output.cpp) (libSceVideoOut) - `screenSizeInInch` is 0, the value EDID uses for an undefined size, since the host display's size is not read; a PS5 (firmware 13.40, measured 2026-10-19 inside a retail title) reported its TV's 60.0f. The 48-byte layout, from the declarations in ps5-opengl and EVO-PLAYER-PS5 (#1578), is confirmed there: full size and pane 3840 x 2160, `refreshRate` 3, `flags` 0 and the rest 0 on the title's handle, 0x8029000B for handles 0 to 8, and a payload process on firmware 11.60 got the same sizes, `refreshRate` 3, 60.0f and `flags` 0 from a freshly opened main bus. `flags` is 0 here too; its bits are unknown. The pane equals the full size because `sceVideoOutSetWindowModeMargins` applies no margins. Full size and pane follow `sceVideoOutGetOutputStatus`'s display class (1920 x 1080 or 3840 x 2160) rather than the registered buffer size; the 1080p answer is inferred, not measured.
