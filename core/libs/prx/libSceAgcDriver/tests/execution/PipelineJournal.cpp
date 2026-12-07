@@ -1127,8 +1127,10 @@ int main(int argc, char** argv) {
                 Require(limited.graphics.size() == 2 && limited.requests.size() == 3,
                         "the same pipeline did not stop at two distinct inputs");
                 Require(PipelineInputLostDraws() == 1, "the refused draw was not counted");
+                ExpectTexel(*device, target, 0x801f, "the capped draws of the graphics admission fixture");
+                std::memset(target.data, 0, target.bytes);
                 Draw(*device, color, code, true, true, 2);
-                ExpectTexel(*device, target, 0x801f, "the graphics admission fixture");
+                ExpectTexel(*device, target, 0x801f, "the new pipeline of the graphics admission fixture");
                 FlushPipelineInputs();
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
