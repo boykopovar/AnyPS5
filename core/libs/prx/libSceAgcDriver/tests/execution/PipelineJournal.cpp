@@ -1420,7 +1420,7 @@ int main(int argc, char** argv) {
                 const auto code = Program(red);
                 const auto color = DecodeTarget(target);
                 for (std::uint32_t input = 0; input < 3; ++input) {
-                    Draw(*device, color, code, false, true, input, false, input == 2, false, input == 0);
+                    Draw(*device, color, code, false, true, input, input == 2, false, input == 0);
                     FlushPipelineInputs();
                 }
                 const auto limited = ReadPipelineInputs(PipelineInputsPath());
@@ -1433,7 +1433,7 @@ int main(int argc, char** argv) {
                 const auto extended = ReadPipelineInputs(PipelineInputsPath());
                 Require(extended.graphics.size() == 3 && extended.requests.size() == 4,
                         "the already capped module lost the first exact input of a new pipeline");
-                Draw(*device, color, code, true, true, 3, false, true);
+                Draw(*device, color, code, true, true, 3, true);
                 FlushPipelineInputs();
                 Require(PipelineInputLostDraws() == 2, "the module cap should refuse only the first draw of the new input");
                 const auto refused = ReadPipelineInputs(PipelineInputsPath());
@@ -1459,7 +1459,7 @@ int main(int argc, char** argv) {
                         "the graphics recipe did not distinguish generated barycentric stages from guest stages");
                 Block target(ColorTargetLayout(Width, Height, ColorTileMode::Linear, 2).Bytes());
                 const std::array<float, 4> red{1.0f, 0.0f, 0.0f, 1.0f};
-                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, false, !stageRetry, stageRetry, false, !stageRetry);
+                Draw(*device, DecodeTarget(target), Program(red), false, true, 0, !stageRetry, stageRetry, false, !stageRetry);
                 ExpectTexel(*device, target, 0x801f, "the graphics input fixture");
                 FlushPipelineInputs();
                 const auto contents = ReadPipelineInputs(PipelineInputsPath());
