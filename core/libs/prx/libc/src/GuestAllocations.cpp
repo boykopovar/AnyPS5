@@ -1036,6 +1036,24 @@ Lease GuestAllocationsAcquireRegistered_nid_postfix() {
     return Lease(std::move(ranges));
 }
 
+std::uint64_t GuestAllocationsRegisteredReadableEnd_nid_postfix(std::uint64_t address, std::uint64_t bytes, std::vector<Range>* pieces) {
+    if (pieces != nullptr) pieces->clear();
+    if (bytes == 0 || bytes > std::numeric_limits<std::uint64_t>::max() - address) return 0;
+    std::lock_guard lock(registry().mutex);
+    const auto& ranges = registry().ranges;
+    const auto end = address + bytes;
+    auto at = address;
+    while (at < end) {
+        const auto next = ranges.upper_bound(at);
+        if (next == ranges.begin()) return 0;
+        const auto& range = *std::prev(next)->second;
+        if (range.bytes == 0 || !range.HostReadable() || at >= range.address + range.bytes) return 0;
+        if (pieces != nullptr) pieces->push_back(range);
+        at = range.address + range.bytes;
+    }
+    return at;
+}
+
 void GuestAllocationsLookupEach_nid_postfix(const std::uintptr_t* addresses, std::size_t count, std::shared_ptr<const Range>* ranges) {
     std::lock_guard lock(registry().mutex);
     for (std::size_t index = 0; index < count; ++index) ranges[index] = lookupLocked(addresses[index], false);
