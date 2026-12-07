@@ -264,7 +264,7 @@ void advance(std::uint64_t handle, Decoder& decoder) {
             try {
                 sceVideodec2Decode_nid_postfix(handle, &input, &frame, &output);
             } catch (...) {
-                recyclePixelBuffer(decoder, std::move(pixels), false);
+                recyclePixelBuffer(decoder, std::move(pixels), true);
                 decoder.inputs.pop_front();
                 decoder.consumed.push_back({au, 0u});
                 throw;
@@ -276,7 +276,7 @@ void advance(std::uint64_t handle, Decoder& decoder) {
             try {
                 sceVideodec2Flush_nid_postfix(handle, &frame, &output);
             } catch (...) {
-                recyclePixelBuffer(decoder, std::move(pixels), false);
+                recyclePixelBuffer(decoder, std::move(pixels), true);
                 throw;
             }
 
