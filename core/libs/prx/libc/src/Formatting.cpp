@@ -53,11 +53,19 @@ void ReportConstraint(const char* message) {
 #ifndef _WIN32
 bool RequiresGuestFormatting(const char* format) {
     if (format == nullptr) return false;
+    bool numbered = false;
+    bool unnumbered = false;
     while ((format = std::strchr(format, '%')) != nullptr) {
         ++format;
         if (*format == '%') { ++format; continue; }
         bool precision = false;
-        while (*format && std::strchr("-+ #00123456789.*$", *format)) precision |= *format++ == '.';
+        int positions = 0;
+        int stars = 0;
+        for (; *format && std::strchr("-+ #00123456789.*$", *format); ++format) {
+            precision |= *format == '.';
+            positions += *format == '$';
+            stars += *format == '*';
+        }
         if (*format == 'S' || *format == 'C' || *format == 'p' ||
             (*format == 'l' && (format[1] == 's' || format[1] == 'c' || format[1] == 'p'))) return true;
         const char* lengthStart = format;
@@ -68,9 +76,11 @@ bool RequiresGuestFormatting(const char* format) {
         if (*format && std::strchr("aAeEfFgG", *format)) return true;
         if (*format == 'n') return true;
         if (precision && *format == 's') return true;
+        numbered |= positions > stars;
+        unnumbered |= positions <= stars || !*format;
         if (*format) ++format;
     }
-    return false;
+    return numbered && !unnumbered;
 }
 
 int FormatBounded(char* buffer, std::size_t size, const char* format, std::va_list arguments) {
@@ -149,11 +159,17 @@ bool HasNarrowScan(const char* format, const char* conversions) {
 bool HasNarrowCharacterScan(const char* format) {
     return HasNarrowScan(format, "c");
 }
-#else
-bool ScansInProcess(const char* format) {
-    return HasGuestWideScan(format) || HasNarrowScan(format, "cxXipaAeEfFgG");
-}
 #endif
+
+const char* PercentDirectiveEnd(const char* cursor) {
+    if (*cursor == '*') ++cursor;
+    while (std::isdigit(static_cast<unsigned char>(*cursor))) ++cursor;
+    if (*cursor == 'h' || *cursor == 'l') {
+        const char first = *cursor++;
+        if (*cursor == first) ++cursor;
+    } else if (*cursor != '\0' && std::strchr("jztL", *cursor)) ++cursor;
+    return *cursor == '%' ? cursor + 1 : nullptr;
+}
 
 const char* CutAtQuadScanDirective(const char* format, std::string& head) {
     const char* const quad = LibcDetail::FindQuadScanDirective(format);
@@ -420,13 +436,16 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
             while (std::isspace(source.Peek())) source.Skip();
             continue;
         }
-        if (*cursor != '%' || cursor[1] == '%') {
-            const char expected = *cursor == '%' ? '%' : *cursor;
-            cursor += *cursor == '%' ? 2 : 1;
-            if (expected == '%') while (std::isspace(source.Peek())) source.Skip();
+        const char* const percentEnd = *cursor == '%' ? PercentDirectiveEnd(cursor + 1) : nullptr;
+        if (*cursor != '%' || percentEnd != nullptr) {
+            const bool percent = percentEnd != nullptr;
+            const char expected = percent ? '%' : *cursor;
+            cursor = percent ? percentEnd : cursor + 1;
+            if (percent) while (std::isspace(source.Peek())) source.Skip();
             if (static_cast<unsigned char>(expected) >= 0x80) return finish(assigned);
-            if (source.Peek() != static_cast<unsigned char>(expected)) return finish(!converted && source.Peek() == EOF ? EOF : assigned);
+            if (source.Peek() != static_cast<unsigned char>(expected)) return finish(percent && !converted && source.Peek() == EOF ? EOF : assigned);
             source.Skip();
+            if (percent) converted = true;
             continue;
         }
         ++cursor;
@@ -751,6 +770,15 @@ int APS5_VABI vasprintf_nid_postfix(char** destination, const char* format, VaLi
     }
 }
 
+static int WriteFormatted(const std::string& text, int count, std::FILE* native) {
+    const int previousError = errno;
+    errno = 0;
+    const bool written = std::fwrite(text.data(), 1, static_cast<size_t>(count), native) == static_cast<size_t>(count);
+    const int nativeError = errno;
+    errno = nativeError != 0 ? GuestErrnoFromHost_nid_no_patch(nativeError) : previousError;
+    return written ? count : -1;
+}
+
 int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaList* args) {
     const FileStreamOperation_nid_no_patch operation(stream);
     if (stream && !operation.Open()) { errno = 9; return -1; }
@@ -760,19 +788,21 @@ int APS5_VABI vfprintf_nid_postfix(FileStream* stream, const char* format, VaLis
 #ifdef _WIN32
     std::string buffer;
     const int count = LibcDetail::FormatWindows(nullptr, 0, format, args, &buffer);
-    const int result = std::fwrite(buffer.data(), 1, static_cast<size_t>(count), native) ==
-        static_cast<size_t>(count) ? count : -1;
+    const int result = WriteFormatted(buffer, count, native);
 #else
     if (RequiresGuestFormatting(format)) {
         std::string buffer;
         const int count = LibcDetail::FormatWindows(nullptr, 0, format, args, &buffer);
-        const int result = std::fwrite(buffer.data(), 1, static_cast<size_t>(count), native) == static_cast<size_t>(count) ? count : -1;
+        const int result = WriteFormatted(buffer, count, native);
         stream->SyncStatus();
         return result;
     }
     std::va_list copy;
     va_copy(copy, *reinterpret_cast<std::va_list*>(args));
+    const int previousError = errno;
+    errno = 0;
     const int result = std::vfprintf(native, format, copy);
+    errno = errno != 0 ? GuestErrnoFromHost_nid_no_patch(errno) : previousError;
     va_end(copy);
 #endif
     stream->SyncStatus();
@@ -921,9 +951,6 @@ int APS5_VABI sprintf_nid_postfix(char* buffer, const char* format, ...) {
 int APS5_VABI vsscanf_nid_postfix(const char* input, const char* format, VaList* args) {
     std::string head;
     format = CutAtQuadScanDirective(format, head);
-#ifdef _WIN32
-    if (!ScansInProcess(format)) return LibcDetail::ScanWindows(input, format, args);
-#endif
     LibcDetail::FormatArguments arguments(args);
     return ScanGuest(input, format, false, [&] { return arguments.Next<void*>(); }, [] { return 0u; });
 }
@@ -1071,7 +1098,7 @@ static int WriteSecure(FileStream* stream, const char* format, const void* args)
     } catch (const LibcDetail::FormatConstraintViolation&) {
         return -1;
     }
-    const int result = std::fwrite(text.data(), 1, static_cast<size_t>(count), native) == static_cast<size_t>(count) ? count : -1;
+    const int result = WriteFormatted(text, count, native);
     stream->SyncStatus();
     return result;
 }
