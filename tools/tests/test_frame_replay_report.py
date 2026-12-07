@@ -126,6 +126,23 @@ class WarmPassSummaryTests(unittest.TestCase):
         self.assertIn("native replay completed 4 of 5 requested passes",
                       report.parse_replay_result(stdout, HOST, repeat=5)["issues"])
 
+    def test_one_ready_frame_per_pass_has_no_frame_percentiles(self):
+        native = warm_native()
+        for entry in native["passes"]:
+            entry["frames"] = 1
+        native["frames"] = 3
+        native["frame_ms"] = {"p50": 0, "p90": 0, "max": 0, "each": []}
+        assessment = report.parse_replay_result(json.dumps(native), HOST, repeat=4)
+        self.assertIsNotNone(assessment["native"])
+        self.assertTrue(any("fewer than two ready frames" in issue for issue in assessment["issues"]))
+        self.assertIsNone(report.comparison_metric(native, "p50_ms"))
+        native = warm_native()
+        native["frames"] = 12
+        native["frame_ms"]["each"] = [20] * 9
+        assessment = report.parse_replay_result(json.dumps(native), HOST, repeat=4)
+        self.assertEqual(assessment["issues"], [])
+        self.assertEqual(report.comparison_metric(native, "p50_ms"), native["frame_ms"]["p50"])
+
     def test_command_line_prints_the_summary_of_a_saved_result(self):
         with tempfile.TemporaryDirectory() as directory:
             result = Path(directory) / "replay.json"

@@ -280,8 +280,8 @@ def parse_replay_result(stdout, stderr="", expected_commit=None, repeat=1):
             result["issues"].append("native replay used multiple passes instead of a fresh process with repeat 1")
         elif len(passes) != repeat:
             result["issues"].append(f"native replay completed {len(passes)} of {repeat} requested passes")
-        if native["frames"] < 2:
-            result["issues"].append("native replay has fewer than two ready frames; frame percentiles are unavailable")
+        if not each:
+            result["issues"].append("native replay has fewer than two ready frames in every measured pass; frame percentiles are unavailable")
         if native["replay_s"] == 0:
             result["unknowns"].append("rounded replay duration is zero; throughput cannot be independently recomputed")
             result["issues"].append("native replay duration is not positive")
@@ -482,7 +482,7 @@ def verify_replay_bundle(root, manifest, *, exclude=(), max_bytes=MAX_TREE_BYTES
 def comparison_metric(native, key):
     if key == "p50_ms":
         frame_ms = native.get("frame_ms")
-        value = frame_ms.get("p50") if isinstance(frame_ms, dict) else None
+        value = frame_ms.get("p50") if isinstance(frame_ms, dict) and isinstance(frame_ms.get("each"), list) and frame_ms["each"] else None
     elif key in WARM_METRICS:
         passes = native.get("passes")
         try:
