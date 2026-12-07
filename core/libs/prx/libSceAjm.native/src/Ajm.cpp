@@ -691,6 +691,7 @@ struct PcmOutputs {
     std::uint32_t count;
     std::size_t capacity = 0;
     std::size_t produced = 0;
+    std::size_t written = 0;
     std::uint32_t index = 0;
     std::size_t offset = 0;
 
@@ -709,6 +710,7 @@ struct PcmOutputs {
         while (bytes > 0 && index < count) {
             const std::size_t chunk = std::min(buffers[index].size - offset, bytes);
             CopyBatchOut(static_cast<std::uint8_t*>(buffers[index].ptr) + offset, source, chunk, "AJM job output buffer is unwritable");
+            written += chunk;
             source += chunk;
             bytes -= chunk;
             offset += chunk;
@@ -796,6 +798,8 @@ void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t chann
     std::vector<std::uint8_t> frame(frameBytes);
     double position = resampler.position;
     float ratio = resampler.ratio;
+    std::vector<std::pair<double, float>> steps;
+    const std::size_t writtenBefore = outputs.written;
     while (outputs.Room() >= frameBytes) {
         if (available <= 2 || position >= static_cast<double>(available - 2)) break;
         const auto index = static_cast<std::size_t>(position);
@@ -812,15 +816,27 @@ void ResamplerProduce(Instance& instance, PcmOutputs& outputs, std::size_t chann
         if (resampler.change != 0.0f) {
             ratio = std::max(0.0f, ratio + resampler.change);
         }
+        if (writeBeforeConsuming) steps.emplace_back(position, ratio);
     }
-    if (writeBeforeConsuming) outputs.Flush();
-    resampler.position = position;
-    resampler.ratio = ratio;
-    const auto index = resampler.position >= static_cast<double>(available) ? available : static_cast<std::size_t>(resampler.position);
-    if (index > 1) {
-        resampler.frames.erase(resampler.frames.begin(), resampler.frames.begin() + static_cast<std::ptrdiff_t>((index - 1) * channels));
-        resampler.position -= static_cast<double>(index - 1);
+    const auto commit = [&](double committedPosition, float committedRatio) {
+        resampler.position = committedPosition;
+        resampler.ratio = committedRatio;
+        const auto index = resampler.position >= static_cast<double>(available) ? available : static_cast<std::size_t>(resampler.position);
+        if (index > 1) {
+            resampler.frames.erase(resampler.frames.begin(), resampler.frames.begin() + static_cast<std::ptrdiff_t>((index - 1) * channels));
+            resampler.position -= static_cast<double>(index - 1);
+        }
+    };
+    if (writeBeforeConsuming) {
+        try {
+            outputs.Flush();
+        } catch (...) {
+            const std::size_t done = (outputs.written - writtenBefore) / frameBytes;
+            if (done != 0) commit(steps[done - 1].first, steps[done - 1].second);
+            throw;
+        }
     }
+    commit(position, ratio);
 }
 
 void EmitFrame(Instance& instance, PcmOutputs& outputs, const std::uint8_t* pcm, std::size_t samples, std::size_t channels, std::size_t sampleBytes) {
@@ -1499,9 +1515,16 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
     if (Resampling(instance)) ResamplerProduce(instance, pcmOutputs, channels, encoding, sampleBytes, true);
     if (!instance.opusPending.empty()) {
         const std::size_t bytes = std::min(instance.opusPending.size(), pcmOutputs.Room() / frameBytes * frameBytes);
+        const std::size_t writtenBefore = pcmOutputs.written;
         pcmOutputs.Emit(instance.opusPending.data(), bytes);
-        pcmOutputs.Flush();
-        instance.opusPending.erase(instance.opusPending.begin(), instance.opusPending.begin() + static_cast<std::ptrdiff_t>(bytes));
+        const auto dropWritten = [&] { instance.opusPending.erase(instance.opusPending.begin(), instance.opusPending.begin() + static_cast<std::ptrdiff_t>(pcmOutputs.written - writtenBefore)); };
+        try {
+            pcmOutputs.Flush();
+        } catch (...) {
+            dropWritten();
+            throw;
+        }
+        dropWritten();
     }
     while (consumed < input.size() && instance.opusPending.empty()) {
         if (frames != 0 && pcmOutputs.Room() < frameBytes) break;

@@ -2290,6 +2290,38 @@ void TestResampledRefusedDrainKeepsFrames(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestResampledRefusedLaterBufferKeepsFrames(std::uint32_t context) {
+    const std::uint32_t reference = CreateOpus(context);
+    const auto expected = Stream(context, reference, OPUS_STEREO, sizeof(OPUS_STEREO), 2, 512, 0.5f);
+    const std::uint32_t instance = CreateOpus(context);
+    std::vector<std::int16_t> pcm(512 * 2);
+    std::vector<std::uint8_t> batch(4096);
+    AjmBatchInfo info{};
+    std::int64_t setResult[2] = {-1, -1};
+    DecodeSideband first{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, instance, 0.5f, 1, setResult) == 0);
+    Require(sceAjmBatchJobDecode(&info, instance, OPUS_STEREO, sizeof(OPUS_STEREO), pcm.data(), pcm.size() * sizeof(std::int16_t), &first) == 0);
+    Submit(context, info);
+    Require(setResult[0] == 0 && first.result == 0 && first.outputWritten == 512 * 2 * 2);
+    std::vector<std::int16_t> produced(pcm.begin(), pcm.end());
+    const auto offset = static_cast<std::size_t>(first.inputConsumed);
+    std::vector<std::int16_t> head(256 * 2);
+    const AjmBuffer input{const_cast<std::uint8_t*>(OPUS_STEREO + offset), sizeof(OPUS_STEREO) - offset};
+    const AjmBuffer outputs[2] = {{head.data(), head.size() * sizeof(std::int16_t)}, {reinterpret_cast<void*>(std::uintptr_t{0x10}), 256 * 2 * sizeof(std::int16_t)}};
+    DecodeSideband refused{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobSetResampleParameters(&info, instance, 0.5f, 1, setResult) == 0);
+    Require(sceAjmBatchJobDecodeSplit(&info, instance, &input, 1, outputs, 2, &refused) == 0);
+    Require(BatchFailure(context, info) == "AJM job output buffer is unwritable");
+    produced.insert(produced.end(), head.begin(), head.end());
+    const auto rest = Stream(context, instance, OPUS_STEREO + offset, sizeof(OPUS_STEREO) - offset, 2, 512, 0.5f);
+    produced.insert(produced.end(), rest.pcm.begin(), rest.pcm.end());
+    Require(produced == expected.pcm);
+    Require(sceAjmInstanceDestroy(context, reference) == 0);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestResampleMp3(std::uint32_t context) {
     std::uint32_t plain = 0;
     std::uint32_t faster = 0;
@@ -3498,6 +3530,29 @@ void TestPcmRefusedOutputKeepsInstance(std::uint32_t context) {
     Require(sceAjmInstanceDestroy(context, instance) == 0);
 }
 
+void TestOpusRefusedLaterBufferKeepsUnwritten(std::uint32_t context) {
+    const std::uint32_t instance = CreateOpus(context);
+    std::vector<std::int16_t> small(512 * 2);
+    const std::size_t smallBytes = small.size() * sizeof(std::int16_t);
+    const std::size_t packetBytes = 2 + (OPUS_STEREO[0] | (std::size_t{OPUS_STEREO[1]} << 8u));
+    DecodeSideband first{};
+    RunDecode(context, instance, OPUS_STEREO, packetBytes, small.data(), smallBytes, first);
+    Require(first.result == 0 && first.outputWritten == 512 * 2 * 2);
+    std::vector<std::int16_t> head(200 * 2);
+    const AjmBuffer input{const_cast<std::uint8_t*>(OPUS_STEREO + packetBytes), 0};
+    const AjmBuffer outputs[2] = {{head.data(), head.size() * sizeof(std::int16_t)}, {reinterpret_cast<void*>(std::uintptr_t{0x10}), 248 * 2 * sizeof(std::int16_t)}};
+    std::vector<std::uint8_t> batch(4096);
+    AjmBatchInfo info{};
+    DecodeSideband refused{};
+    Require(sceAjmBatchInitialize(batch.data(), batch.size(), &info) == 0);
+    Require(sceAjmBatchJobDecodeSplit(&info, instance, &input, 1, outputs, 2, &refused) == 0);
+    Require(BatchFailure(context, info) == "AJM job output buffer is unwritable");
+    DecodeSideband rest{};
+    RunDecode(context, instance, OPUS_STEREO + packetBytes, 0, small.data(), smallBytes, rest);
+    Require(rest.result == 0 && rest.inputConsumed == 0 && rest.outputWritten == (960 - 512 - 200) * 2 * 2);
+    Require(sceAjmInstanceDestroy(context, instance) == 0);
+}
+
 void TestPcmResample(std::uint32_t context) {
     constexpr std::uint64_t flags = 0x1002;
     constexpr std::int16_t untouched = 0x7FFF;
@@ -3797,6 +3852,7 @@ int main(int argc, char** argv) {
     TestM4aacInitialize(context);
     TestResampleOpus(context);
     TestResampledRefusedDrainKeepsFrames(context);
+    TestResampledRefusedLaterBufferKeepsFrames(context);
     TestResampleMp3(context);
     TestResampleParametersEx(context);
     TestBuildersWithoutBuffers(context);
@@ -3809,6 +3865,7 @@ int main(int argc, char** argv) {
     TestPcmResample(context);
     TestPcmRefusedOutputKeepsInstance(context);
     TestOpusRefusedDrainKeepsPending(context);
+    TestOpusRefusedLaterBufferKeepsUnwritten(context);
     TestConsoleBufferJobs(context);
     TestConsoleHandWrittenJobs(context);
     TestConsoleInlineBuffer(context, argv[1]);
