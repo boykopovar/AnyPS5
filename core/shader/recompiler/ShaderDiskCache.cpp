@@ -113,7 +113,7 @@ static_assert(sizeof(BindingLayout) == 16, "BindingLayout changed: update BuildK
 static_assert(sizeof(IrResourcePlan) == 728, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(sizeof(IrValue) == 144, "IrValue changed: update the plan value encoder");
 static_assert(sizeof(GuestRegister) == 8, "GuestRegister changed: update the plan value encoder");
-static_assert(sizeof(MemoryInfo) == 80, "MemoryInfo changed: update the plan encoder");
+static_assert(sizeof(MemoryInfo) == 84, "MemoryInfo changed: update the plan encoder");
 static_assert(sizeof(DescriptorSource) == 224, "DescriptorSource changed: update the plan encoder");
 static_assert(sizeof(TableColumn) == 120, "TableColumn changed: update the plan encoder");
 static_assert(sizeof(KeyDomain) == 16, "KeyDomain changed: update the plan encoder");
@@ -145,7 +145,7 @@ constexpr std::size_t fieldCount() {
 }
 
 static_assert(fieldCount<ShaderInfo>() == 24, "ShaderInfo changed: update the info encoder");
-static_assert(fieldCount<BufferResource>() == 12, "BufferResource changed: update the info encoder");
+static_assert(fieldCount<BufferResource>() == 13, "BufferResource changed: update the info encoder");
 static_assert(fieldCount<ImageResource>() == 54, "ImageResource changed: update the info encoder");
 static_assert(fieldCount<SamplerResource>() == 9, "SamplerResource changed: update the info encoder");
 static_assert(fieldCount<SampledResourcePair>() == 4, "SampledResourcePair changed: update the info encoder");
@@ -153,7 +153,7 @@ static_assert(fieldCount<StageInput>() == 5, "StageInput changed: update the inf
 static_assert(fieldCount<StageOutput>() == 4, "StageOutput changed: update the info encoder");
 static_assert(fieldCount<IrResourcePlan>() == 25, "IrResourcePlan changed: update EncodePlan and DecodePlan");
 static_assert(fieldCount<GuestRegister>() == 2, "GuestRegister changed: update the plan value encoder");
-static_assert(fieldCount<MemoryInfo>() == 32, "MemoryInfo changed: update the plan encoder");
+static_assert(fieldCount<MemoryInfo>() == 33, "MemoryInfo changed: update the plan encoder");
 static_assert(fieldCount<DescriptorSource>() == 4, "DescriptorSource changed: update the plan encoder");
 static_assert(fieldCount<TableColumn>() == 21, "TableColumn changed: update the plan encoder");
 static_assert(fieldCount<KeyDomain>() == 4, "KeyDomain changed: update the plan encoder");
@@ -848,6 +848,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
         out.Value(buffer.read);
         out.Value(buffer.written);
         out.Value(buffer.atomic);
+        out.Value(buffer.lds);
         out.Value(buffer.formatted);
         out.Value(buffer.descriptorFormatted);
         out.Value(buffer.formattedReadMask);
@@ -961,7 +962,7 @@ void encodeShaderInfo(Writer& writer, const ShaderInfo& info) {
 void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
     reader.Value(info.scratchDwords);
     reader.Value(info.sharedMemoryBytes);
-    reader.List(info.buffers, 27, [](Reader& in, BufferResource& buffer) {
+    reader.List(info.buffers, 28, [](Reader& in, BufferResource& buffer) {
         in.Value(buffer.source);
         in.Value(buffer.firstUsePc);
         in.Value(buffer.maxByteExtent);
@@ -969,6 +970,7 @@ void decodeShaderInfo(Reader& reader, ShaderInfo& info) {
         in.Value(buffer.read);
         in.Value(buffer.written);
         in.Value(buffer.atomic);
+        in.Value(buffer.lds);
         in.Value(buffer.formatted);
         in.Value(buffer.descriptorFormatted);
         in.Value(buffer.formattedReadMask);
@@ -1148,6 +1150,7 @@ void encodeMemoryInfo(Writer& out, const MemoryInfo& memory) {
     out.Value(memory.idxen);
     out.Value(memory.offen);
     out.Value(memory.planningOnly);
+    out.Value(memory.lds);
     out.Value(memory.coherent);
     out.Value(memory.gpuDescriptor);
     out.Value(memory.flushDenormals);
@@ -1183,6 +1186,7 @@ void decodeMemoryInfo(Reader& in, MemoryInfo& memory) {
     in.Value(memory.idxen);
     in.Value(memory.offen);
     in.Value(memory.planningOnly);
+    in.Value(memory.lds);
     in.Value(memory.coherent);
     in.Value(memory.gpuDescriptor);
     in.Value(memory.flushDenormals);
@@ -1409,7 +1413,7 @@ bool decodePlan(Reader& reader, IrResourcePlan& plan) {
         }
         value.SetDetachedOperands(std::move(arguments), std::move(phiBlocks));
     }
-    reader.List(plan.memoryInfo, 79, decodeMemoryInfo);
+    reader.List(plan.memoryInfo, 80, decodeMemoryInfo);
     reader.List(plan.descriptorSources, 82, [&](Reader& in, DescriptorSource& source) {
         for (auto& dword : source.dwords) dword = valueAt(in.Get<std::uint32_t>());
         in.Value(source.dwordCount);

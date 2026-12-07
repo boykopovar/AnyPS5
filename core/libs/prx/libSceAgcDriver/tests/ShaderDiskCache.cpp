@@ -1722,6 +1722,17 @@ void verifyBindingPlanSelection() {
     static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot));
     snapshot.buffers[1].dwords[3] = 0x31014facu;
     rejectsAlignment("base is not aligned to its element");
+    info.buffers[1].lds = true;
+    snapshot.buffers[1].dwords[3] = 0x80014facu;
+    bool ldsRejected = false;
+    try { static_cast<void>(builder.Prepare(compiled.layout, info, IrShaderStage::Compute, snapshot)); }
+    catch (const std::runtime_error& error) {
+        require(std::string_view(error.what()).find("buffer descriptor uses an unsupported type") != std::string_view::npos, "an LDS-target load through a discarded V# failed for another reason");
+        ldsRejected = true;
+    }
+    require(ldsRejected, "an LDS-target load accepted a type-2 buffer descriptor");
+    info.buffers[1].lds = false;
+    snapshot.buffers[1].dwords[3] = 0x31014facu;
 }
 
 void verifyVertexTypeSpecialization() {
@@ -2243,7 +2254,7 @@ IrResourcePlan handBuiltPlan() {
     plan.requiresSpecializationMemory = true;
     plan.srtPlanComplete = true;
     plan.resourceTrackingComplete = true;
-    plan.info.buffers = {BufferResource{}, BufferResource{2u, 0x40u, 0x100u, 0u, true, true, true, true, true, 0x7u, true, 4u}};
+    plan.info.buffers = {BufferResource{}, BufferResource{2u, 0x40u, 0x100u, 0u, true, true, true, false, true, true, 0x7u, true, 4u}};
     ImageResource image{};
     image.source = 1u;
     image.resourceClass = ImageResourceClass::Sampled;

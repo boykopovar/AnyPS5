@@ -41,8 +41,10 @@ void TranslationContext::bufferLoadToLds(const RdnaInstruction& inst, const Memo
     IrValue& lane = ir.Emit(IrOpcode::LaneId, IrType::U32, {});
     IrValue& target = ir.IAdd(ir.IAdd(base, ir.ShiftLeftLogical(lane, ir.Constant(2u))), ir.Constant(inst.memoryOffset));
     IrValue& active = ir.LogicalAnd(ir.GetExec(), ir.ULessThan(target, ir.Constant(bufferLdsBytes)));
+    MemoryInfo ldsMemory = memory;
+    ldsMemory.lds = true;
     IrValue* previous = &ir.Constant(0u);
-    IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), previous, &active}, addMemoryInfo(memory, inst.programCounter));
+    IrValue& loaded = ir.Emit(opcode, IrOpcodeType(opcode), {resource, &address.index.Value(), &address.offset.Value(), &address.soffset.Value(), previous, &active}, addMemoryInfo(ldsMemory, inst.programCounter));
     IrValue& dword = memory.dataBits == 32u ? loaded : widenSubdword(&loaded, memory.dataBits, memory.dataSigned).Value();
     MemoryInfo shared;
     shared.kind = ResourceKind::Lds;
