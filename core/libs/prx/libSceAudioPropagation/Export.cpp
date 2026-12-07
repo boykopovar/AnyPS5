@@ -1274,44 +1274,9 @@ int APS5_VABI sceAudioPropagationResetAttributes(Attribute* attributes, std::uin
         errno = savedErrno;
         return copied;
     };
-    const Attribute* attrBuf = nullptr;
-    if (count <= kStackAttrs) {
-        bool preloaded = false;
-        if (static_cast<std::size_t>(count) <= maxByAddr) {
-            const int savedErrno = errno;
-            preloaded = GuestCopyIn_nid_no_patch(stackAttrs.data(), attributes, static_cast<std::size_t>(count) * sizeof(Attribute));
-            errno = savedErrno;
-        }
-        if (!preloaded) {
-            for (std::uint32_t i = 0; i < count; ++i) {
-                if (!readOne(i, stackAttrs[i])) return ErrorInvalidArgument;
-            }
-        }
-        attrBuf = stackAttrs.data();
-    } else {
-        constexpr std::uint32_t Chunk = 2048;
-        for (std::uint32_t done = 0; done < count;) {
-            const std::uint32_t step = std::min(Chunk, count - done);
-            heapAttrs.resize(done + step);
-            bool chunkOk = false;
-            if (static_cast<std::size_t>(done + step) <= maxByAddr + 1 && static_cast<std::size_t>(step) <= (UINTPTR_MAX - (address + static_cast<std::size_t>(done) * sizeof(Attribute))) / sizeof(Attribute) + 1) {
-                const int savedErrno = errno;
-                chunkOk = GuestCopyIn_nid_no_patch(heapAttrs.data() + done, attributes + done, static_cast<std::size_t>(step) * sizeof(Attribute));
-                errno = savedErrno;
-            }
-            if (!chunkOk) {
-                for (std::uint32_t i = done; i < done + step; ++i) {
-                    if (!readOne(i, heapAttrs[i])) return ErrorInvalidArgument;
-                }
-            }
-            done += step;
-        }
-        attrBuf = heapAttrs.data();
-    }
     auto& state = registry();
     std::lock_guard lock(state.mutex);
-    for (std::uint32_t index = 0; index < count; ++index) {
-        const Attribute& attribute = attrBuf[index];
+    auto validateAttribute = [&](const Attribute& attribute) -> int {
         if (!attribute.value) return ErrorNullPointer;
         if (attribute.id > 0x10000) {
             const bool handle = attribute.id == 0x10001 || attribute.id == 0x20000;
@@ -1339,6 +1304,47 @@ int APS5_VABI sceAudioPropagationResetAttributes(Attribute* attributes, std::uin
         } else if (attribute.id != 0x10000 || attribute.valueSize != 16) {
             return ErrorInvalidArgument;
         }
+        return 0;
+    };
+    const Attribute* attrBuf = nullptr;
+    if (count <= kStackAttrs) {
+        bool preloaded = false;
+        if (static_cast<std::size_t>(count) <= maxByAddr) {
+            const int savedErrno = errno;
+            preloaded = GuestCopyIn_nid_no_patch(stackAttrs.data(), attributes, static_cast<std::size_t>(count) * sizeof(Attribute));
+            errno = savedErrno;
+        }
+        if (!preloaded) {
+            for (std::uint32_t i = 0; i < count; ++i) {
+                if (!readOne(i, stackAttrs[i])) return ErrorInvalidArgument;
+            }
+        }
+        for (std::uint32_t i = 0; i < count; ++i) {
+            if (const int err = validateAttribute(stackAttrs[i])) return err;
+        }
+        attrBuf = stackAttrs.data();
+    } else {
+        constexpr std::uint32_t Chunk = 2048;
+        for (std::uint32_t done = 0; done < count;) {
+            const std::uint32_t step = std::min(Chunk, count - done);
+            heapAttrs.resize(done + step);
+            bool chunkOk = false;
+            if (static_cast<std::size_t>(done + step) <= maxByAddr + 1 && static_cast<std::size_t>(step) <= (UINTPTR_MAX - (address + static_cast<std::size_t>(done) * sizeof(Attribute))) / sizeof(Attribute) + 1) {
+                const int savedErrno = errno;
+                chunkOk = GuestCopyIn_nid_no_patch(heapAttrs.data() + done, attributes + done, static_cast<std::size_t>(step) * sizeof(Attribute));
+                errno = savedErrno;
+            }
+            if (!chunkOk) {
+                for (std::uint32_t i = done; i < done + step; ++i) {
+                    if (!readOne(i, heapAttrs[i])) return ErrorInvalidArgument;
+                }
+            }
+            for (std::uint32_t i = done; i < done + step; ++i) {
+                if (const int err = validateAttribute(heapAttrs[i])) return err;
+            }
+            done += step;
+        }
+        attrBuf = heapAttrs.data();
     }
     for (std::uint32_t index = 0; index < count; ++index) {
         const Attribute& attribute = attrBuf[index];
