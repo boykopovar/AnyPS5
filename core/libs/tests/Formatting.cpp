@@ -164,6 +164,33 @@ static void CheckPlainScanResults() {
 #endif
 }
 
+static void CheckPercentAndLiteralAtEnd() {
+    using Scanner = int (APS5_VABI*)(const char*, const char*, ...);
+    for (const Scanner scan : {Scanner{sscanf_nid_postfix}, Scanner{ScanList}}) {
+        int value = -7;
+        int count = -7;
+        Require(scan("", "x%d", &value) == 0 && value == -7);
+        Require(scan("", "x") == 0);
+        Require(scan("%", "%%%d", &value) == 0 && value == -7);
+        Require(scan(" %", "%%%d", &value) == 0 && value == -7);
+        Require(scan("", "%5%%d", &value) == EOF);
+        Require(scan(" ", "%3%") == EOF);
+        for (const char* format : {"%5%%d", "%*%%d", "%l%%d", "%*5%%d"}) {
+            value = -7;
+            Require(scan("%5", format, &value) == 1 && value == 5);
+        }
+        value = -7;
+        Require(scan("", "%n%d", &count, &value) == 0 && count == 0 && value == -7);
+        count = -7;
+        Require(scan("%", "%%%n%d", &count, &value) == 0 && count == 1);
+        count = -7;
+        Require(scan("x", "x%n%d", &count, &value) == 0 && count == 1);
+        count = -7;
+        Require(scan("", "x%n%d", &count, &value) == 0 && count == -7);
+        Require(scan("", "%d", &value) == EOF && scan("  ", "%d", &value) == EOF);
+    }
+}
+
 static void CheckFloatingScanRange() {
     const auto scan = [](const std::string& input) {
         double value = 0.0;
@@ -1371,6 +1398,7 @@ int main(int argc, char** argv) {
     CheckDanglingExponentScan();
     CheckSecureCountBeforeInputFailure();
     CheckFloatingScanRange();
+    CheckPercentAndLiteralAtEnd();
     CheckScanIgnoredLengths();
     CheckPlainScanResults();
     CheckSizeLimits();
