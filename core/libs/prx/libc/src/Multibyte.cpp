@@ -439,9 +439,18 @@ std::size_t APS5_VABI mbsrtowcs_nid_postfix(std::uint16_t* destination, const ch
     const char* position = cursor;
     int error = 0;
     const auto converted = LocaleStringToWide(destination, cursor, capacity, conversionState, position, error);
-    if (destination && !GuestCopyOut_nid_no_patch(source, &position, sizeof(position))) {
-        std::memcpy(conversionState, entryState, StateSize);
-        GuestFault_nid_no_patch(__func__);
+    if (destination) {
+        bool published = false;
+        try {
+            published = GuestCopyOut_nid_no_patch(source, &position, sizeof(position));
+        } catch (...) {
+            std::memcpy(conversionState, entryState, StateSize);
+            throw;
+        }
+        if (!published) {
+            std::memcpy(conversionState, entryState, StateSize);
+            GuestFault_nid_no_patch(__func__);
+        }
     }
     if (converted == Invalid) {
         if (error == 14) GuestFault_nid_no_patch(__func__);
