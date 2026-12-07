@@ -4237,20 +4237,27 @@ void forgetPendingFillSpan(std::uint64_t id) {
     std::erase_if(pendingFillSpans(), [&](const PendingFillSpan& span) { return span.id == id; });
 }
 
-void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
-    std::lock_guard lock(copyDestinationsMutex());
-    auto& ranges = copyDestinations();
-    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
-    kept.reserve(ranges.size());
-    for (const auto& [first, last] : ranges) {
-        if (last <= address || end <= first) {
-            kept.emplace_back(first, last);
+std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& ranges, std::uint64_t address, std::uint64_t end) {
+    std::vector<CopyDestination> kept;
+    kept.reserve(ranges.size() + 1u);
+    for (const auto& range : ranges) {
+        if (range.second <= address || end <= range.first) {
+            kept.push_back(range);
             continue;
         }
-        if (first < address) kept.emplace_back(first, address);
-        if (end < last) kept.emplace_back(end, last);
+        if (range.first < address) kept.push_back({range.first, address, range.serial});
+        if (end < range.second) kept.push_back({end, range.second, range.serial});
     }
-    ranges.swap(kept);
+    return kept;
+}
+
+void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
+    std::lock_guard lock(copyDestinationsMutex());
+    copyDestinations() = cutCopies(copyDestinations(), address, end);
+    auto evicted = cutCopies(evictedCopyDestinations(), address, end);
+    std::ranges::sort(evicted, {}, &CopyDestination::first);
+    compactEvictedCopies(evicted, address, end);
+    evictedCopyDestinations() = std::move(evicted);
 }
 
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {

@@ -623,6 +623,78 @@ void evictedCopyCapTests() {
     }
 }
 
+void replacedCopyTests() {
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    std::vector<std::uint32_t> storage(bytes / 4u + 48u);
+    const std::span words(storage.data() + 24u, bytes / 4u);
+    const auto address = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(words.data()));
+    GuestTextureResource descriptor{};
+    descriptor.width = extent.width;
+    descriptor.height = extent.height;
+    descriptor.mipCount = 1u;
+    descriptor.allocatedMipCount = 1u;
+    descriptor.format = 7u;
+    descriptor.dimension = TextureDimension::k2D;
+    descriptor.tileMode = TextureTileMode::kZ64KBX;
+    descriptor.dccPipeAligned = true;
+    descriptor.dccAddress = address;
+    const auto keys = [&] {
+        std::fill(words.begin(), words.end(), 0xfffffff0u);
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return TextureClearKeys(descriptor, extent.width * extent.height * BytesPerElement(descriptor.format));
+    };
+    const auto replace = [&](std::uint64_t first, std::size_t size) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        RetireReplacedDepth_nid_no_patch(static_cast<std::uintptr_t>(first), size);
+    };
+    const auto evictAll = [&] {
+        for (std::uint64_t index = 0u; index < 256u; ++index) NoteCopyDestination(0xffe0000000000000ull + index * 0x1000u, 16u);
+    };
+    const auto reset = [&] {
+        NoteHtileDepthClear(address - 64u, bytes + 128u);
+        replace(address - 64u, bytes + 128u);
+    };
+    reset();
+    Require(keys() == DccKeys::Clear1111, "the replaced copy test must start from a descriptor that proves its clear");
+
+    NoteCopyDestination(address - 32u, bytes + 64u);
+    Require(keys() == DccKeys::Uncompressed, "a pipe-aligned Z descriptor under a copy must read the texels as stored");
+    replace(address, bytes);
+    Require(keys() == DccKeys::Clear1111, "replaced memory must not stay marked as copied by a copy range that covered it");
+    reset();
+
+    NoteCopyDestination(address - 32u, bytes + 64u);
+    evictAll();
+    Require(keys() == DccKeys::Uncompressed, "a pipe-aligned Z descriptor under an evicted copy must read the texels as stored");
+    replace(address, bytes);
+    Require(keys() == DccKeys::Clear1111, "replaced memory must not stay marked as copied by an evicted copy range that covered it");
+    reset();
+
+    for (const bool evicted : {false, true}) {
+        const std::string which = evicted ? "an evicted" : "a";
+        {
+            PendingHtileFill fill;
+            NoteHtileDepthClear(address, bytes, 0u, fill.note);
+            NoteCopyDestination(address - 64u, bytes + 64u);
+            if (evicted) evictAll();
+            replace(address - 64u, 64u);
+            fill.Commit();
+        }
+        Require(keys() == DccKeys::Uncompressed, "the part of " + which + " copy range left after a replace must keep its serial, so a fill noted before the copy does not forget it");
+        reset();
+    }
+
+    for (std::uint64_t index = 0u; index < 400u; ++index) NoteCopyDestination(0xffc0000000000000ull + index * 0x100000u, 16u);
+    Require(EvictedCopyRangeCount() == 64u, "400 copies far apart must fill the evicted copy ranges to 64, not " + std::to_string(EvictedCopyRangeCount()));
+    NoteCopyDestination(address - 64u, bytes + 128u);
+    evictAll();
+    replace(address, bytes);
+    Require(EvictedCopyRangeCount() <= 64u, "a replace inside a full evicted copy list must leave at most 64 evicted ranges, not " + std::to_string(EvictedCopyRangeCount()));
+    Require(keys() == DccKeys::Clear1111, "a replace inside a full evicted copy list must leave the replaced span uncovered when the list is compacted");
+    reset();
+}
+
 void htileDescriptorProofTests() {
     constexpr VkExtent2D extent{64, 64};
     const auto bytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
@@ -732,7 +804,6 @@ void htileDescriptorProofTests() {
     stored(descriptor, "a pipe-aligned Z descriptor with copied metadata words in the middle");
     stored(descriptor, "a pipe-aligned Z descriptor read again after a copy and no clear");
     NoteHtileDepthClear(address, bytes / 2u);
-    forget();
     stored(descriptor, "a pipe-aligned Z descriptor whose copied words a later fill of the other half did not cover");
     NoteHtileDepthClear(address, bytes);
     forget();
@@ -744,7 +815,6 @@ void htileDescriptorProofTests() {
     NoteCopyDestination(address - 16u, 32u);
     stored(descriptor, "a copy straddling the start of the metadata");
     NoteHtileDepthClear(address, bytes);
-    forget();
     stored(descriptor, "a copy straddling the start of the metadata that a fill of the metadata alone does not contain");
     forgetCopies();
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill containing the straddling copy must give the descriptor its clear again");
@@ -755,7 +825,6 @@ void htileDescriptorProofTests() {
         NoteHtileDepthClear(address, bytes, 0u, fill.note);
         stored(descriptor, "a copy into the metadata under a fill whose dispatch is not recorded yet");
     }
-    forget();
     stored(descriptor, "a copy into the metadata after a fill whose dispatch was dropped");
     {
         PendingHtileFill fill;
@@ -770,7 +839,6 @@ void htileDescriptorProofTests() {
         NoteCopyDestination(address + bytes / 2u, 16u);
         fill.Commit();
     }
-    forget();
     stored(descriptor, "a copy into the metadata made after a fill was noted and before its dispatch was recorded");
     forgetCopies();
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill noted after that copy must give the descriptor its clear again");
@@ -1000,6 +1068,7 @@ void RunTextureFormatTests() {
     htileR16DepthSampleKeysTests();
     htileFillDropTests();
     evictedCopyCapTests();
+    replacedCopyTests();
     htileDescriptorProofTests();
     packedFloatDccClearTests();
     fillContractTests();
