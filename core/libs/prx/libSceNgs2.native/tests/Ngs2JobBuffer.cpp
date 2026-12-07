@@ -550,6 +550,51 @@ static void TestCaptureValidation() {
     ResetBuffers(firstBuffer);
 }
 
+struct QueriedShape {
+    std::uint32_t channels;
+    std::uint32_t levels;
+    bool operator==(const QueriedShape&) const = default;
+};
+
+static QueriedShape QueryShape(std::uintptr_t voice) {
+    Ngs2VoiceChannelsInfo channels{};
+    Require(sceNgs2VoiceQueryInfo(voice, SCE_NGS2_VOICE_INFO_CHANNELS, &channels, sizeof(channels)) == SCE_NGS2_OK);
+    Ngs2VoiceMatrixInfo matrix{};
+    Require(sceNgs2VoiceGetMatrixInfo(voice, 0, &matrix, sizeof(matrix)) == SCE_NGS2_OK);
+    return {channels.num_channels, matrix.num_levels};
+}
+
+static void TestBufferedSetupQueries() {
+    const auto firstBuffer = usedBuffers;
+    PeerAction peer;
+    const auto setup = CreatePeerSystem(peer);
+    const auto cleared = Voice(CreateRack(setup.system, SCE_NGS2_RACK_ID_SUBMIXER));
+    const auto refilled = Voice(CreateRack(setup.system, SCE_NGS2_RACK_ID_SUBMIXER));
+    const std::array<float, 4> levels{0.5f, 0.25f, 0.125f, 1.0f};
+    for (const auto voice : {cleared, refilled}) {
+        Control(voice, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 2, 0});
+        Control(voice, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 4, levels.data()});
+    }
+    QueriedShape pendingCleared{}, pendingRefilled{};
+    peer.action = [&](unsigned tick) {
+        if (tick != 0) return;
+        Control(cleared, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 2, levels.data()});
+        Control(cleared, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 1, 0});
+        Control(refilled, SCE_NGS2_SUBMIXER_VOICE_PARAM_SETUP, Ngs2SubmixerVoiceSetupParam{{}, 1, 0});
+        Control(refilled, SCE_NGS2_VOICE_PARAM_MATRIX_LEVELS, Ngs2VoiceMatrixLevelsParam{{}, 0, 3, levels.data()});
+        pendingCleared = QueryShape(cleared);
+        pendingRefilled = QueryShape(refilled);
+    };
+    RenderGrain(setup.system);
+    Require((pendingCleared == QueriedShape{1, 0}));
+    Require((pendingRefilled == QueriedShape{1, 3}));
+    RenderGrain(setup.system);
+    Require(QueryShape(cleared) == pendingCleared);
+    Require(QueryShape(refilled) == pendingRefilled);
+    Require(sceNgs2SystemDestroy(setup.system, nullptr) == SCE_NGS2_OK);
+    ResetBuffers(firstBuffer);
+}
+
 static int AddNoBlocks(std::uintptr_t voice, std::uint32_t flags) {
     const Ngs2WaveformBlock unused{};
     Ngs2SamplerVoiceWaveformBlocksParam param{{sizeof(param), 0, SCE_NGS2_SAMPLER_VOICE_PARAM_ADD_WAVEFORM_BLOCKS}, &unused, flags, 0, &unused};
@@ -936,6 +981,8 @@ int main(int argc, char** argv) {
         ++cases;
     }
     TestBufferedSamplerSetup();
+    ++cases;
+    TestBufferedSetupQueries();
     ++cases;
     TestCaptureValidation();
     TestBufferedWaveformCodes();
