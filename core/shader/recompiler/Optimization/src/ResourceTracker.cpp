@@ -877,6 +877,7 @@ private:
         bool address = false;
         FirstLaneOffset baseLane;
         bool laneBase = false;
+        bool sharedHeap = true;
         for (std::uint32_t dword = 0; dword < words; dword++) {
             IrValue* read = ResolveInvariantPhi(m_program.Resources(), handle.Argument(dword));
             if (read == nullptr) return false;
@@ -935,6 +936,7 @@ private:
                 if (leafHandle != heapHandle && !EquivalentValue(m_program.Resources(), heapHandle, leafHandle)) {
                     return false;
                 }
+                sharedHeap = sharedHeap && EquivalentValue(m_program.Resources(), heapHandle, leafHandle, RuntimeReadComparison::SameInstruction);
                 plan.memory.push_back(leafIndex);
                 plan.reads.push_back(leaf);
             }
@@ -942,7 +944,7 @@ private:
         IrValue* descriptor = handle.Argument(0)->Resolve();
         std::vector<const IrValue*> web;
         const bool carried = !AvailableAt(offset, handle.Parent()) || !SharedOffset(*descriptor, *offset, web);
-        if (carried && (address || !descriptor->IsPhi())) {
+        if (carried && (address || !descriptor->IsPhi() || !sharedHeap)) {
             return false;
         }
         for (std::uint32_t dword = 0; m_bindlessHandles && dword < heapHandle->ArgumentCount(); dword++) {

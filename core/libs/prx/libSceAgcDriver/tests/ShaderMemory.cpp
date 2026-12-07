@@ -5460,6 +5460,19 @@ void verifyGuardedTableOffset() {
         compiles(siblingRequest, "guarded table offset: the sibling-read table did not compile");
     });
 
+    const auto reloadedSiblings = program({0x7e220500u, 0xbf06800cu, 0xbf850007u, 0x9310a011u, 0xf4080100u, 0xfa000000u, 0xbf8cc07fu, 0xf42c0502u, 0x20000000u, 0xbf820006u, 0x9310a011u, 0xf4080100u, 0xfa000000u, 0xbf8cc07fu, 0xf42c0502u, 0x20000000u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u});
+    attempt("the sibling heap reloads", [&] {
+        bool refused = false;
+        try {
+            const auto reloadedPlan = GetResourcePlan(TableRequest(reloadedSiblings, userData));
+            refused = reloadedPlan->info.images.size() != 1u || !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
+            check(refused, std::string("guarded table offset: the sibling heap reloads failed with an unexpected error: ") + error.what());
+        }
+        check(refused, "guarded table offset: T# reads in two branches through heap V#s each branch loaded again were planned as one table through the first heap read");
+    });
+
     heap[1] = heap[0];
     heap[1][5] = (heap[1][5] & ~0x1fffu) | 1u;
     const auto pipelined = program({0xbe910380u, 0xf42c0502u, 0xfa000040u, 0xbf068180u, 0x9310a011u, 0xf4280502u, 0x20000000u, 0xbf840005u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xf4280602u, 0x20000010u, 0x80118111u, 0xbf0a8211u, 0xbf85fff2u, 0xbf810000u});
