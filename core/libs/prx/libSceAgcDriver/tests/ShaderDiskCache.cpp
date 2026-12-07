@@ -38,6 +38,7 @@
 #include <string_view>
 #include <thread>
 #include <vector>
+#include <spirv/unified1/spirv.hpp>
 #ifdef _WIN32
 #ifndef NOMINMAX
 #define NOMINMAX
@@ -272,9 +273,9 @@ DescriptorBinding sampleBinding(std::uint32_t seed) {
 RecompileResult sampleResult() {
     RecompileResult result;
     result.meshWindowBuffer = true;
-    std::vector<std::uint32_t> words(1000);
-    for (std::size_t i = 0; i < words.size(); ++i) words[i] = static_cast<std::uint32_t>(i * 2654435761u);
-    words[0] = 0x07230203u;
+    constexpr std::array<std::uint32_t, 5> header{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u};
+    std::vector<std::uint32_t> words(1000, (1u << 16u) | spv::OpNop);
+    std::ranges::copy(header, words.begin());
     result.spirv = std::move(words);
     result.bindings = {sampleBinding(1), sampleBinding(2)};
     result.bindings[1].kind = DescriptorKind::StorageBuffer;
@@ -545,6 +546,13 @@ void verifyEntryRoundTrip() {
     require(ShaderDiskCache::DecodeEntry(file, key, decoded) == ShaderDiskCache::LoadStatus::Loaded, "an encoded entry does not decode");
     requireSameVariant(variant, decoded, "entry round trip");
     require(decoded.artifact.variantId == 0, "the artifact stored a per-process id");
+
+    for (const auto count : {0u, 2u}) {
+        auto malformed = variant;
+        malformed.artifact.spirv = std::vector<std::uint32_t>{spv::MagicNumber, 0x00010300u, 0u, 1u, 0u, (count << 16u) | spv::OpNop};
+        const auto malformedFile = ShaderDiskCache::EncodeEntry(key, malformed);
+        require(ShaderDiskCache::DecodeEntry(malformedFile, key, decoded) == ShaderDiskCache::LoadStatus::Rejected, "an entry with an invalid SPIR-V instruction word count loads");
+    }
 
     for (std::size_t size = 0; size < file.size(); size += size < 512 ? 1 : 131) {
         CompiledVariant partial;
@@ -1581,12 +1589,12 @@ std::string computeEntryName() {
     return ShaderDiskCache::EntryName(key);
 }
 
-void verifyTraceSwitchKeepsKey(const char* self) {
+void verifyTraceSwitchKeepsKey(const std::filesystem::path& self) {
     clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
     const auto expected = computeEntryName();
     setEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS", "1");
-    const std::string command = "\"" + std::string(self) + "\" --entry-name " + expected;
-    const auto status = std::system(command.c_str());
+    const auto command = "--entry-name " + expected;
+    const auto status = RunSelf(self, command.c_str());
     clearEnvironment("APS5_TRACE_SPECIALIZATION_VARIANTS");
     require(status == 0, "APS5_TRACE_SPECIALIZATION_VARIANTS=1 changed the shader disk-cache key");
 }
@@ -3616,7 +3624,7 @@ int main(int argc, char** argv) {
         if (argc == 3 && std::string_view(argv[1]) == "--specialized-switch") return runSwitchedSpecialized(argv[2]);
         if (argc == 2 && std::string_view(argv[1]).starts_with("--load-plan")) return runPlanLoadingProcess(argv[1]);
         if (argc == 3 && std::string_view(argv[1]) == "--entry-name") return computeEntryName() == argv[2] ? 0 : 1;
-        verifyTraceSwitchKeepsKey(argv[0]);
+        verifyTraceSwitchKeepsKey(ArgumentPath(argv, 0));
         verifySpecializationConstantNames();
         const auto directory = std::filesystem::temp_directory_path() / ("aps5-shader-disk-cache-test-" + std::to_string(std::random_device{}()));
         std::filesystem::remove_all(directory);

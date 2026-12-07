@@ -6,6 +6,7 @@
 #include "PipelineSpecialization.hpp"
 #include "ShaderCachePack.hpp"
 #include "ShaderCacheDirectory.hpp"
+#include "SpirvBackend/src/SpirvInstructionOperands.hpp"
 #include "ThreadOwned.hpp"
 #include "Optimization/ResourceMaterializer.hpp"
 #ifdef _WIN32
@@ -2175,6 +2176,13 @@ LoadStatus DecodeEntry(std::span<const std::byte> file, std::span<const std::byt
     decodeInfo(reader, decoded.info);
     decodeAllocation(reader, decoded.bindings);
     if (!reader.Done() || decoded.artifact.runtimeAbiVersion != RuntimeAbi::Version) return LoadStatus::Rejected;
+    const auto words = decoded.artifact.spirv.Words();
+    if (words.size() < 5u || words[0] != spv::MagicNumber) return LoadStatus::Rejected;
+    try {
+        for (std::size_t cursor = 5; cursor < words.size();) cursor += SpirvInstructions::InstructionWordCount(words, cursor);
+    } catch (const std::runtime_error&) {
+        return LoadStatus::Rejected;
+    }
     variant.info = std::move(decoded.info);
     variant.bindings = std::move(decoded.bindings);
     variant.artifact = std::move(decoded.artifact);

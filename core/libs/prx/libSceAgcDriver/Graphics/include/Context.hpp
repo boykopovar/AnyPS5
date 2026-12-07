@@ -10,6 +10,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/MemoryBudget.hpp"
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <optional>
 #include <cstdio>
@@ -254,6 +255,8 @@ struct Context {
     std::mutex* settleQueueMutex = nullptr;
     PFN_vkGetPhysicalDeviceMemoryProperties2 memoryProperties2 = nullptr;
     VkDeviceSize (*cacheReclaim)(VkDeviceSize bytes, bool newImage) = nullptr;
+    static constexpr std::chrono::milliseconds FruitlessReclaimPause{100};
+    std::shared_ptr<std::atomic<std::chrono::steady_clock::rep>> reclaimPausedUntil = std::make_shared<std::atomic<std::chrono::steady_clock::rep>>(0);
     RenderCache* renderCache = nullptr;
     DrawQueue* drawQueue = nullptr;
     GraphicsPipelineCache* graphicsPipelines = nullptr;
@@ -467,10 +470,12 @@ struct Context {
         if (report.Fits(bytes)) return type;
         const auto host = HostMemoryType(mask);
         if (!host) return type;
-        if (cacheReclaim != nullptr) {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
+        if (cacheReclaim != nullptr && now >= reclaimPausedUntil->load(std::memory_order_relaxed)) {
             const auto wanted = bytes + (report.usage > report.budget ? report.usage - report.budget : 0u);
             const auto released = cacheReclaim(wanted, true);
             if (released >= wanted) return type;
+            if (released == 0) reclaimPausedUntil->store((std::chrono::steady_clock::now() + FruitlessReclaimPause).time_since_epoch().count(), std::memory_order_relaxed);
             if (released != 0) {
                 const auto after = ReportedHeap(heap);
                 if (after.Fits(bytes)) return type;
