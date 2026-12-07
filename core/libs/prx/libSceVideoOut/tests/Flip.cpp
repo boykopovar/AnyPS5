@@ -677,6 +677,11 @@ void testControls() {
     check(sceVideoOutIsOutputSupported(handle, 0xd000000aull, nullptr, nullptr, 0) == VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE, "unknown output mode is supported");
     check(sceVideoOutConfigureOutput(handle, 0xd000000aull, nullptr, nullptr, 0) == VIDEO_OUT_ERROR_UNKNOWN_OUTPUT_MODE, "unknown output mode was configured");
     check(sceVideoOutConfigureOutput(handle, VIDEO_OUT_OUTPUT_MODE_DEFAULT, nullptr, nullptr, 0) == 0, "default output mode was rejected");
+#ifdef _WIN32
+    check(_putenv_s("APS5_FLIP_RATE", "") == 0, "APS5_FLIP_RATE was not cleared");
+#else
+    check(unsetenv("APS5_FLIP_RATE") == 0 || std::getenv("APS5_FLIP_RATE") == nullptr, "APS5_FLIP_RATE was not cleared");
+#endif
     for (int rate = 0; rate <= 2; ++rate) {
         check(sceVideoOutSetFlipRate(handle, rate) == 0 && cfg->flipRate == rate, "flip rate was not applied");
     }
@@ -984,9 +989,17 @@ void testOverlay() {
     flip(mainHandle, mainCfg, 8);
     const auto afterUnregister = presentsAfter(afterBlack);
     check(afterUnregister > afterBlack && planes() == planesAtStart + 1, "an unregistered overlay buffer was composited");
-    sceVideoOutClose(overlayHandle);
+    check(sceVideoOutRegisterBuffers2(overlayHandle, 0, 0, &overlayBuffer, 1, &attribute, 0, nullptr) == 0, "overlay buffer re-registration failed");
     flip(mainHandle, mainCfg, 9);
-    check(presentsAfter(afterUnregister) > afterUnregister && planes() == planesAtStart + 1, "a closed overlay port was composited");
+    const auto afterReregister = presentsAfter(afterUnregister);
+    check(afterReregister > afterUnregister && planes() == planesAtStart + 1, "a re-registered overlay buffer that never flipped was composited");
+    flip(overlayHandle, overlayCfg, 10);
+    flip(mainHandle, mainCfg, 11);
+    const auto afterReflip = presentsAfter(afterReregister);
+    check(afterReflip > afterReregister && planes() == planesAtStart + 2, "a re-registered overlay buffer was not composited after its flip");
+    sceVideoOutClose(overlayHandle);
+    flip(mainHandle, mainCfg, 12);
+    check(presentsAfter(afterReflip) > afterReflip && planes() == planesAtStart + 2, "a closed overlay port was composited");
     sceVideoOutUnregisterBuffers(mainHandle, 0);
     sceVideoOutClose(mainHandle);
     LibcRunShutdown_nid_postfix();

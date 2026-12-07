@@ -435,7 +435,7 @@ int main(int argc, char** argv) {
             RequireRejected(*device, Case{0u, 0u}, "compute texture derivatives require enabled ComputeDerivativeGroupLinearKHR");
             std::puts("image sample LOD clamp: using explicit samples because the device lacks compute derivatives");
         }
-        for (const auto& item : {Case{0u, 0u}, Case{0x200u, 0u}, Case{0x200u, 1u}, Case{0x200u, 0u, 0x300u}}) RunAndCheck(*device, code, 6u, item, false, checks);
+        for (const auto& item : {Case{0u, 0u}, Case{0x200u, 0u}, Case{0x200u, 1u}, Case{0x200u, 0u, 0x300u}, Case{0u, 2u}, Case{0x300u, 2u}, Case{0u, 3u, 0x100u}, Case{0x400u, 3u}, Case{0u, 4u}}) RunAndCheck(*device, code, 6u, item, false, checks);
         if (!shaderClamp) RunAndCheck(*device, GradientCode, 1u, Case{0x100u, 1u, 0xfffu, 1u, -128}, false);
         if (!shaderClamp) RunAndCheck(*device, GradientCode, 1u, Case{0x200u, 0u, 0xfffu, 1u, -256}, false);
         if (!shaderClamp) RunAndCheck(*device, code, 6u, Case{0u, 0u, 0xfffu, 1u, 256}, false, checks);
