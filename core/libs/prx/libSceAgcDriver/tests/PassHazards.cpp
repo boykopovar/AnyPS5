@@ -268,6 +268,7 @@ void testAtomics() {
     counter.atomics = {{0x5000, 0x5080}};
     hazards.Add(counter.View());
     Expect(!hazards.Empty(), "atomics are tracked");
+    Expect(hazards.HasWriteOnly(), "atomics need a seal");
     Expect(hazards.Check(counter.View(), true) == PassHazard::None, "draws only updating a counter atomically continue the pass");
     Use reader;
     reader.reads = {{0x5040, 0x5044}};
@@ -285,6 +286,8 @@ void testAtomics() {
     elsewhere.reads = {{0x6000, 0x7000}};
     elsewhere.atomics = {{0x7000, 0x7004}};
     Expect(hazards.Check(elsewhere.View(), true) == PassHazard::None, "atomics and reads elsewhere");
+    hazards.SealWriteOnly();
+    Expect(!hazards.HasWriteOnly(), "sealed atomics no longer need a seal");
     hazards.Clear();
     hazards.BeginPass();
     Use readOnly;
