@@ -4,6 +4,7 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "libatrac9.h"
+#include <opus.h>
 extern "C" {
 #include "atrac9_dec.h"
 #include <libavcodec/avcodec.h>
@@ -85,6 +86,7 @@ constexpr std::uint64_t RUN_GET_CODEC_INFO = 1ull << 11;
 constexpr std::uint64_t RUN_MULTIPLE_FRAMES = 1ull << 12;
 constexpr std::uint64_t CONTROL_RESET = 1ull << 13;
 constexpr std::uint64_t CONTROL_INITIALIZE = 1ull << 14;
+constexpr std::uint64_t CONTROL_RESAMPLE = 1ull << 15;
 constexpr std::uint64_t SIDEBAND_GAPLESS_DECODE = 1ull << 45;
 constexpr std::uint64_t SIDEBAND_FORMAT = 1ull << 46;
 constexpr std::uint64_t SIDEBAND_STREAM = 1ull << 47;
@@ -132,6 +134,11 @@ struct SidebandM4aacCodecInfo {
     std::uint32_t reserved;
 };
 
+struct SidebandResampleParameters {
+    float ratio;
+    std::uint32_t flags;
+};
+
 struct SidebandResampleInfo {
     float ratio;
     std::int32_t samples;
@@ -174,6 +181,7 @@ struct Instance {
     bool opusLayoutPending = false;
     std::uint32_t opusSampleRate = 0;
     std::vector<std::uint8_t> opusPending;
+    std::vector<float> opusSoftClipMemory;
     AVCodecContext* aac = nullptr;
     AVCodecContext* ac3Encoder = nullptr;
     std::uint32_t aacConfig = 0;
@@ -508,6 +516,15 @@ void ClearResampler(Instance& instance) {
     instance.resampler.position = 1.0;
 }
 
+bool ValidResampleRatio(float ratio) {
+    return std::isfinite(ratio) && ratio > 0.0f;
+}
+
+void SetResampleRatio(Instance& instance, float ratio, float change) {
+    instance.resampler.ratio = ratio;
+    instance.resampler.change = change;
+}
+
 std::int32_t InitializePcm(Instance& instance, const std::uint8_t* parameters, std::uint64_t size) {
     if (size != 12) NotImplemented_nid_no_patch("sceAjmBatchJobInitialize (codec 23 parameters other than 12 bytes)");
     std::uint32_t words[3] = {};
@@ -546,6 +563,7 @@ std::int32_t InitializeInstance(Instance& instance, const std::uint8_t* paramete
         instance.opusLayoutPending = mappingFamily == 255 && channels > 1;
         if (!instance.opusLayoutPending) OpenOpus(instance);
         instance.opusPending.clear();
+        instance.opusSoftClipMemory.clear();
         instance.initialized = true;
         instance.totalDecodedSamples = 0;
         instance.segmentSamples = 0;
@@ -1138,6 +1156,10 @@ void RunMp3(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, c
         Mp3Frame frame{};
         std::array<std::uint8_t, 4> header{};
         const std::size_t headerBytes = std::min(header.size(), input.size() - consumed);
+        if (headerBytes < header.size()) {
+            result |= AJM_RESULT_PARTIAL_INPUT;
+            break;
+        }
         input.Copy(consumed, header.data(), headerBytes);
         if (!ParseMp3Frame(header.data(), headerBytes, frame)) {
             result |= AJM_RESULT_INVALID_DATA;
@@ -1457,6 +1479,16 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             if (format != AV_SAMPLE_FMT_FLTP && format != AV_SAMPLE_FMT_FLT) throw std::runtime_error("AJM Opus: FFmpeg sample format " + std::to_string(decoded->format) + " is not converted");
             const auto frameChannels = static_cast<std::size_t>(decoded->ch_layout.nb_channels);
             const auto frameSamples = static_cast<std::size_t>(decoded->nb_samples);
+            if (encoding == 0) {
+                if (av_frame_make_writable(decoded.get()) < 0) throw std::bad_alloc();
+                instance.opusSoftClipMemory.resize(frameChannels);
+                if (format == AV_SAMPLE_FMT_FLTP) {
+                    for (std::size_t channel = 0; channel < frameChannels; ++channel)
+                        opus_pcm_soft_clip(reinterpret_cast<float*>(decoded->extended_data[channel]), decoded->nb_samples, 1, &instance.opusSoftClipMemory[channel]);
+                } else {
+                    opus_pcm_soft_clip(reinterpret_cast<float*>(decoded->data[0]), decoded->nb_samples, decoded->ch_layout.nb_channels, instance.opusSoftClipMemory.data());
+                }
+            }
             const auto value = [&](std::size_t sample, std::size_t channel) {
                 const std::size_t sourceChannel = std::min(channel, frameChannels - 1);
                 return format == AV_SAMPLE_FMT_FLTP ? reinterpret_cast<const float*>(decoded->extended_data[sourceChannel])[sample]
@@ -1498,7 +1530,7 @@ void RunOpus(Instance& instance, const JobHeader& job, const AjmBuffer* inputs, 
             result |= AJM_RESULT_INVALID_DATA;
             break;
         }
-        if ((job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
+        if ((job.console || Resampling(instance)) && (job.flags & RUN_MULTIPLE_FRAMES) == 0) break;
     }
     if (consumed == input.size() && frames == 0 && pcmOutputs.produced == 0 && result == 0) result |= AJM_RESULT_PARTIAL_INPUT;
 
@@ -1817,6 +1849,7 @@ std::int32_t ClearContext(Instance& instance) {
         if (!instance.initialized) result = AJM_RESULT_CODEC_ERROR;
     }
     instance.opusPending.clear();
+    instance.opusSoftClipMemory.clear();
     instance.pcmResampled = false;
     ClearResampler(instance);
     return result;
@@ -1883,14 +1916,25 @@ void Control(Instance& instance, const JobHeader& job, const AjmBuffer* inputs) 
     }
     const std::size_t inputSize = job.inputCount ? inputs[0].size : 0;
     const std::size_t gaplessSize = (job.flags & SIDEBAND_GAPLESS_DECODE) ? sizeof(SidebandGaplessDecode) : 0;
+    const std::size_t resampleSize = (job.flags & CONTROL_RESAMPLE) ? sizeof(SidebandResampleParameters) : 0;
     const std::size_t initializeSize = (job.flags & CONTROL_INITIALIZE) ? ControlInitializeSize(instance.codec) : 0;
-    if (inputSize != gaplessSize + initializeSize) NotImplemented_nid_no_patch("sceAjmBatchJobControl (sideband input size other than the gapless decode and the codec's initialize parameters)");
+    if (inputSize != gaplessSize + resampleSize + initializeSize) NotImplemented_nid_no_patch("sceAjmBatchJobControl (sideband input size other than the gapless decode, the resample parameters and the codec's initialize parameters)");
     std::vector<std::uint8_t> copied(inputSize);
     if (inputSize != 0) CopyBatchIn(copied.data(), inputs[0].ptr, inputSize, "AJM control job input is unreadable");
     const auto* input = job.inputCount ? copied.data() : nullptr;
+    SidebandResampleParameters resample{1.0f, 0};
+    if (resampleSize) {
+        std::memcpy(&resample, input + gaplessSize, sizeof(resample));
+        if (!ValidResampleRatio(resample.ratio)) {
+            AJM_TRACE("[ajm] instance %u control flags 0x%llx: resample ratio %f refused\n", job.instance, static_cast<unsigned long long>(job.flags), static_cast<double>(resample.ratio));
+            WriteResult(job.sideband, job.sidebandSize, AJM_RESULT_INVALID_PARAMETER);
+            return;
+        }
+    }
     std::int32_t result = 0;
     if (job.flags & CONTROL_RESET) result = ClearContext(instance);
-    if (result == 0 && (job.flags & CONTROL_INITIALIZE)) result = InitializeInstance(instance, input + gaplessSize, initializeSize);
+    if (result == 0 && (job.flags & CONTROL_INITIALIZE)) result = InitializeInstance(instance, input + gaplessSize + resampleSize, initializeSize);
+    if (resampleSize) SetResampleRatio(instance, resample.ratio, 0.0f);
     if (gaplessSize) {
         SidebandGaplessDecode gapless{};
         std::memcpy(&gapless, input, sizeof(gapless));
@@ -1964,8 +2008,7 @@ void Execute(const JobHeader& job, const AjmBuffer* inputs, const AjmBuffer* out
     case JobKind::SetResampleParameters: {
         float params[2] = {1.0f, 0.0f};
         std::memcpy(params, job.parameters, std::min<std::size_t>(job.parameterSize, sizeof(params)));
-        instance->resampler.ratio = params[0];
-        instance->resampler.change = job.parameterSize >= sizeof(float) * 2 ? params[1] : 0.0f;
+        SetResampleRatio(*instance, params[0], job.parameterSize >= sizeof(float) * 2 ? params[1] : 0.0f);
         AJM_TRACE("[ajm] instance %u set resample ratio %f change %f\n", job.instance, static_cast<double>(instance->resampler.ratio), static_cast<double>(instance->resampler.change));
         WriteResult(job.sideband, job.sidebandSize, 0);
         break;
@@ -2208,8 +2251,8 @@ bool ReadConsoleJob(std::uint32_t instance, const std::uint8_t* job, const std::
     if (instance == CONSOLE_STATISTICS_INSTANCE) {
         header.kind = JobKind::GetStatistics;
     } else if (flagsKind == ConsoleChunk::ControlFlags) {
-        constexpr std::uint64_t implemented = CONSOLE_FLAGS_VERSION_AND_CODEC | CONTROL_RESET | CONTROL_INITIALIZE | SIDEBAND_GAPLESS_DECODE;
-        if ((header.flags & ~implemented) != 0) NotImplemented_nid_no_patch("sceAjmBatchStartBuffer (control job flags other than RESET, INITIALIZE and SIDEBAND_GAPLESS_DECODE)");
+        constexpr std::uint64_t implemented = CONSOLE_FLAGS_VERSION_AND_CODEC | CONTROL_RESET | CONTROL_INITIALIZE | CONTROL_RESAMPLE | SIDEBAND_GAPLESS_DECODE;
+        if ((header.flags & ~implemented) != 0) NotImplemented_nid_no_patch("sceAjmBatchStartBuffer (control job flags other than RESET, INITIALIZE, RESAMPLE and SIDEBAND_GAPLESS_DECODE)");
         if (!inputs.empty() || !outputs.empty()) NotImplemented_nid_no_patch("sceAjmBatchStartBuffer (control job with run buffers)");
         header.kind = JobKind::Control;
         if (controlInput.size) inputs.push_back(controlInput);
@@ -2379,8 +2422,8 @@ int APS5_VABI sceAjmBatchJobSetGaplessDecode(AjmBatchInfo* info, uint32_t instan
 }
 
 int APS5_VABI sceAjmBatchJobControl(AjmBatchInfo* info, uint32_t instance, uint64_t flags, const void* sideband_input, size_t sideband_input_size, void* sideband_output, size_t sideband_output_size) {
-    constexpr std::uint64_t supported = CONTROL_RESET | CONTROL_INITIALIZE | SIDEBAND_GAPLESS_DECODE;
-    if (flags == 0 || (flags & ~supported) != 0) NotImplemented_nid_no_patch("sceAjmBatchJobControl (flags other than a combination of RESET, INITIALIZE and SIDEBAND_GAPLESS_DECODE)");
+    constexpr std::uint64_t supported = CONTROL_RESET | CONTROL_INITIALIZE | CONTROL_RESAMPLE | SIDEBAND_GAPLESS_DECODE;
+    if (flags == 0 || (flags & ~supported) != 0) NotImplemented_nid_no_patch("sceAjmBatchJobControl (flags other than a combination of RESET, INITIALIZE, RESAMPLE and SIDEBAND_GAPLESS_DECODE)");
     if ((flags & SIDEBAND_GAPLESS_DECODE) != 0 && (flags & CONTROL_RESET) == 0) NotImplemented_nid_no_patch("sceAjmBatchJobControl (SIDEBAND_GAPLESS_DECODE without RESET)");
     if (sideband_output_size != sizeof(SidebandResult)) NotImplemented_nid_no_patch("sceAjmBatchJobControl (sideband output other than the 8-byte result)");
     if (sideband_input_size != 0 && !sideband_input) NotImplemented_nid_no_patch("sceAjmBatchJobControl (null sideband input)");
@@ -2447,7 +2490,7 @@ int APS5_VABI sceAjmBatchJobRun(AjmBatchInfo* info, uint32_t instance, uint64_t 
 
 int APS5_VABI sceAjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t instance, float ratio, uint32_t flags, void* result) {
     (void)flags;
-    if (!std::isfinite(ratio) || ratio <= 0.0f) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    if (!ValidResampleRatio(ratio)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     auto header = MakeHeader(JobKind::SetResampleParameters, instance, result, sizeof(SidebandResult));
     std::memcpy(header.parameters, &ratio, sizeof(ratio));
     header.parameterSize = sizeof(ratio);
@@ -2456,7 +2499,7 @@ int APS5_VABI sceAjmBatchJobSetResampleParameters(AjmBatchInfo* info, uint32_t i
 
 int APS5_VABI sceAjmBatchJobSetResampleParametersEx(AjmBatchInfo* info, uint32_t instance, float ratio_start, float ratio_change_per_sample, uint32_t flags, void* result) {
     (void)flags;
-    if (!std::isfinite(ratio_start) || ratio_start <= 0.0f || !std::isfinite(ratio_change_per_sample)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    if (!ValidResampleRatio(ratio_start) || !std::isfinite(ratio_change_per_sample)) return SCE_AJM_ERROR_INVALID_PARAMETER;
     auto header = MakeHeader(JobKind::SetResampleParameters, instance, result, sizeof(SidebandResult));
     const float parameters[2] = {ratio_start, ratio_change_per_sample};
     std::memcpy(header.parameters, parameters, sizeof(parameters));

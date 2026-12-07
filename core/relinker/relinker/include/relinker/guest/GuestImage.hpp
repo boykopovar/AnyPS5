@@ -68,8 +68,14 @@ struct GuestImage {
     std::vector<std::size_t> NamedImports;
 };
 
+struct GuestModuleIdentity {
+    std::string Soname;
+    std::vector<std::string> ModuleNames;
+};
+
 class GuestImageReader {
 public:
+    GuestModuleIdentity ReadIdentity(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) const;
     GuestImage Read(const std::filesystem::path& path, std::vector<std::uint8_t> bytes, bool windows = false, bool functionSymbolRoots = false) const;
 };
 
