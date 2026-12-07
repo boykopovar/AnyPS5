@@ -1175,18 +1175,21 @@ public:
 
     void CheckResource(const GuestTextureResource& resource) const {
         if (target.samples == 1u) return;
+        const auto require = [&](bool condition, const char* reason) {
+            if (!condition) Require(false, std::string(reason) + DescribeRead(resource));
+        };
         const bool stencil = target.stencilAddress != 0u && resource.baseAddress == target.stencilAddress;
         const bool identity = stencil ? resource.format == 5u : resource.baseAddress == target.address && resource.format == (target.format == VK_FORMAT_D16_UNORM ? 7u : 22u);
-        Require(identity && resource.width == target.extent.width && resource.height == target.extent.height && resource.samples == target.samples, "native multisample depth sampled identity or format mismatch");
-        Require(resource.dimension == TextureDimension::k2DMsaa && resource.tileMode == TextureTileMode::kZ64KBX && resource.depthOrLastArray == 0u && resource.baseArray == 0u && resource.baseLevel == 0u && resource.lastLevel == 0u && resource.mipCount == 1u && resource.allocatedMipCount == 1u && resource.minLod == 0u, "native multisample depth sampled array, mip or layout is not implemented");
+        require(identity && resource.width == target.extent.width && resource.height == target.extent.height && resource.samples == target.samples, "native multisample depth sampled identity or format mismatch");
+        require(resource.dimension == TextureDimension::k2DMsaa && resource.tileMode == TextureTileMode::kZ64KBX && resource.depthOrLastArray == 0u && resource.baseArray == 0u && resource.baseLevel == 0u && resource.lastLevel == 0u && resource.mipCount == 1u && resource.allocatedMipCount == 1u && resource.minLod == 0u, "native multisample depth sampled array, mip or layout is not implemented");
         if (uniformPlaneTarget(target) || bareDepthTarget(target)) {
-            Require(resource.pipeBankXor == target.pipeBankXor && resource.dccAddress == 0u && !resource.dccAlphaOnMsb, "native multisample depth sampled metadata or XOR mismatch");
+            require(resource.pipeBankXor == target.pipeBankXor && resource.dccAddress == 0u && !resource.dccAlphaOnMsb, "native multisample depth sampled metadata or XOR mismatch");
             return;
         }
         const bool htile = resource.dccAddress == target.htileAddress && resource.dccPipeAligned == target.htilePipeAligned;
         const bool bare = resource.dccAddress == 0u && !resource.dccPipeAligned;
         if (stencil) {
-            Require(resource.pipeBankXor == target.pipeBankXor && bare && !resource.dccAlphaOnMsb && ((!target.htileStencil && target.htileDepthOnly) || expanded), "native multisample depth sampled metadata or XOR mismatch");
+            require(resource.pipeBankXor == target.pipeBankXor && bare && !resource.dccAlphaOnMsb && ((!target.htileStencil && target.htileDepthOnly) || expanded), "native multisample depth sampled metadata or XOR mismatch");
             return;
         }
         const bool layout = resource.pipeBankXor == target.pipeBankXor && resource.iterate256 == target.iterate256 && !resource.dccAlphaOnMsb;
@@ -1194,7 +1197,15 @@ public:
             static std::atomic<int> reports{0};
             if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] native multisample depth 0x%llx sampled through a descriptor without metadata before an in-place expand (last DB_RENDER_CONTROL 0x%08x)\n", static_cast<unsigned long long>(target.address), renderControl);
         }
-        Require(layout && (htile || (bare && expanded)), "native multisample depth sampled metadata or XOR mismatch");
+        require(layout && (htile || (bare && expanded)), "native multisample depth sampled metadata or XOR mismatch");
+    }
+
+    std::string DescribeRead(const GuestTextureResource& resource) const {
+        char text[768];
+        std::snprintf(text, sizeof(text), " (T# 0x%llx: format %u, %ux%u, %u samples, dimension %d, swizzle mode %u, XOR 0x%x, metadata 0x%llx%s%s%s, levels %u-%u of %u allocated %u, slices %u-%u, min LOD %u; target 0x%llx: stencil 0x%llx, vk format %d, %ux%u, %u samples, swizzle mode %u, XOR 0x%x, HTILE 0x%llx%s%s%s%s)",
+                      static_cast<unsigned long long>(resource.baseAddress), resource.format, resource.width, resource.height, resource.samples, static_cast<int>(resource.dimension), static_cast<unsigned>(resource.tileMode), resource.pipeBankXor, static_cast<unsigned long long>(resource.dccAddress), resource.dccPipeAligned ? " pipe-aligned" : "", resource.iterate256 ? " iterate256" : "", resource.dccAlphaOnMsb ? " alpha on MSB" : "", resource.baseLevel, resource.lastLevel, resource.mipCount, resource.allocatedMipCount, resource.baseArray, resource.depthOrLastArray, resource.minLod,
+                      static_cast<unsigned long long>(target.address), static_cast<unsigned long long>(target.stencilAddress), static_cast<int>(target.format), target.extent.width, target.extent.height, target.samples, target.depthSwizzle, target.pipeBankXor, static_cast<unsigned long long>(target.htileAddress), target.htilePipeAligned ? " pipe-aligned" : "", target.iterate256 ? " iterate256" : "", target.htileDepthOnly ? " depth only" : "", expanded ? ", expanded" : "");
+        return text;
     }
 
     bool clearedPlane(std::size_t index) const {
@@ -1394,6 +1405,13 @@ public:
         noteStalePlane(begin, end);
     }
 
+    void ForgetMetadataClear() {
+        replacedHtile = true;
+        replacementClear = 0;
+        ForgetClear(pendingClear & ((depthFill.has_value() ? 0u : VK_IMAGE_ASPECT_DEPTH_BIT) | (stencilFill.has_value() ? 0u : VK_IMAGE_ASPECT_STENCIL_BIT)));
+        expanded = false;
+    }
+
     void NoteHtileClear(VkImageAspectFlags aspects) {
         ForgetClear(aspects);
         pendingClear |= aspects;
@@ -1402,6 +1420,7 @@ public:
     }
 
     void NotePlaneFill(VkImageAspectFlagBits aspect, float depth, std::uint8_t stencil) {
+        replacementClear &= ~aspect;
         pendingClear |= aspect;
         if (aspect == VK_IMAGE_ASPECT_DEPTH_BIT) {
             depthFill = depth;
@@ -1506,10 +1525,20 @@ public:
 
     bool PublishToGuest(DepthReadCause cause);
 
+    void PublishForGuestRead() {
+        if (!hostWritten->load(std::memory_order_acquire)) return;
+        Require(!HoldsMultisampleTargetsLock(), "sample-preserving guest publication of native multisample depth is not implemented while a multisampled colour target is being acquired");
+        PublishToGuest(DepthReadCause::Access);
+    }
+
     std::uint64_t written = ++depthWrites;
     std::shared_ptr<std::atomic<bool>> hostWritten = std::make_shared<std::atomic<bool>>(false);
     std::shared_ptr<std::atomic<bool>> hostEverWritten = std::make_shared<std::atomic<bool>>(false);
     bool retired = false;
+    bool replacedHtile = false;
+    VkImageAspectFlags replacementClear = 0;
+    std::uint64_t replacementDepthGeneration = 0;
+    std::uint64_t replacementStencilGeneration = 0;
 
     bool Overlaps(std::uint64_t address, std::uint64_t bytes) const {
         const auto end = address + bytes;
@@ -1671,6 +1700,7 @@ public:
             auto& plane = stencil ? stencilPlane : depthPlane;
             if (plane.storage.get() == &candidate) {
                 if (stencil || !StoreOverwrite(candidate)) copyPlane(plane, plane.storage, stencil, false);
+                replacementClear &= ~(stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
                 written = ++depthWrites;
                 NoteHostWrite();
                 return true;
@@ -1680,6 +1710,19 @@ public:
             std::snprintf(text, sizeof(text), "AGC graphics: storage image writes to the %s plane of depth surface 0x%llx through a view that another view of the plane (guest format %u, tile mode %d) replaced are not implemented", stencil ? "stencil" : "depth", static_cast<unsigned long long>(target.address), plane.storage->Descriptor().format, static_cast<int>(plane.storage->Descriptor().tileMode));
             throw std::runtime_error(text);
         }
+        return false;
+    }
+
+    void PrepareDepthUpload() {
+        if (DepthUploadImage(context)) static_cast<void>(depthUploadImage());
+    }
+
+    bool CopyStagingToDepth(VkCommandBuffer commands, VkBuffer staging, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch = nullptr) {
+        if (DepthUploadImage(context)) {
+            copyStagingThroughDepthUpload(commands, staging, regions, recorder, batch);
+            return true;
+        }
+        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging, image, VK_IMAGE_LAYOUT_GENERAL, static_cast<std::uint32_t>(regions.size()), regions.data());
         return false;
     }
 
@@ -1693,13 +1736,20 @@ public:
         copyPlane(stencilPlane, storage, true, true);
     }
 
-    bool StoreBackCovering(const StorageTexture& candidate) {
+    bool Covers(const StorageTexture& candidate) const {
+        return CoversPlane(candidate, false) || CoversPlane(candidate, true);
+    }
+
+    bool StoreBackCovering(const StorageTexture& candidate, bool keepClear) {
         for (const bool stencil : {false, true}) {
             if (!CoversPlane(candidate, stencil)) continue;
+            const auto aspect = stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT;
+            if (keepClear && ((pendingClear | replacementClear) & aspect) != 0u) return false;
             auto& plane = stencil ? stencilPlane : depthPlane;
             const auto source = std::const_pointer_cast<StorageTexture>(candidate.shared_from_this());
             copyPlane(plane, source, stencil, false);
-            ForgetClear(stencil ? VK_IMAGE_ASPECT_STENCIL_BIT : VK_IMAGE_ASPECT_DEPTH_BIT);
+            ForgetClear(aspect);
+            replacementClear &= ~aspect;
             written = ++depthWrites;
             NoteHostWrite();
             return true;
@@ -2565,6 +2615,35 @@ private:
         return stencil ? format == VK_FORMAT_R8_UINT : d16 ? raw16DepthAlias(format) : format == VK_FORMAT_R32_SFLOAT;
     }
 
+    void copyStagingThroughDepthUpload(VkCommandBuffer commands, VkBuffer staging, std::span<const VkBufferImageCopy> regions, Recorder* recorder, CommandBatch* batch) {
+        const auto& upload = depthUploadImage();
+        if (recorder != nullptr) recorder->Keep(upload);
+        else batch->Keep(upload);
+        const auto count = static_cast<std::uint32_t>(regions.size());
+        const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
+        VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toTransfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+        toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        toTransfer.image = upload->image;
+        toTransfer.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(hostFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, 1, 0, 1};
+        barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toTransfer);
+        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging, upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions.data());
+        VkImageMemoryBarrier toSource = toTransfer;
+        toSource.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+        toSource.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        toSource.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+        toSource.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+        barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
+        std::vector<VkImageCopy> copies;
+        copies.reserve(regions.size());
+        for (const auto& region : regions) copies.push_back({region.imageSubresource, region.imageOffset, region.imageSubresource, region.imageOffset, region.imageExtent});
+        context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, upload->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, image, VK_IMAGE_LAYOUT_GENERAL, count, copies.data());
+        depthUploads.fetch_add(1, std::memory_order_relaxed);
+    }
+
     void copyPlaneConverted(PlaneStorage& plane, const std::shared_ptr<StorageTexture>& storage, bool toDepth, bool ownBatch, const std::vector<VkRect2D>* rects) {
         Require(context.detiler != nullptr, "depth format conversion requires a texture detiler");
         std::vector<VkRect2D> areas;
@@ -2626,6 +2705,7 @@ private:
             if (recorder != nullptr) recorder->OnValidated(std::move(validation));
             else batch->OnValidated(std::move(validation));
         };
+        std::uint32_t uploadBarriers = 0;
         if (toDepth) {
             for (std::size_t index = 0; index < areas.size(); ++index) {
                 const auto copy = region(r16Offsets[index], paddedDepthRowTexels(areas[index].extent.width), areas[index], VK_IMAGE_ASPECT_COLOR_BIT);
@@ -2636,10 +2716,12 @@ private:
                 context.detiler->DispatchDepthConvert(commands, plane.staging->Handle(), r16Offsets[index], plane.conversion->Handle(), depthOffsets[index], areas[index].extent.width, areas[index].extent.height, paddedDepthRowTexels(areas[index].extent.width) * 2u, areas[index].extent.width * 4u, hostFormat, true, registerValidation);
             }
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
+            std::vector<VkBufferImageCopy> copies;
+            copies.reserve(areas.size());
             for (std::size_t index = 0; index < areas.size(); ++index) {
-                const auto copy = region(depthOffsets[index], 0, areas[index], VK_IMAGE_ASPECT_DEPTH_BIT);
-                context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, plane.conversion->Handle(), image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+                copies.push_back(region(depthOffsets[index], 0, areas[index], VK_IMAGE_ASPECT_DEPTH_BIT));
             }
+            if (CopyStagingToDepth(commands, plane.conversion->Handle(), copies, recorder, batch.get())) uploadBarriers = 2;
         } else {
             for (std::size_t index = 0; index < areas.size(); ++index) {
                 const auto copy = region(depthOffsets[index], 0, areas[index], VK_IMAGE_ASPECT_DEPTH_BIT);
@@ -2660,7 +2742,7 @@ private:
             batch->SubmitAndWait();
             return;
         }
-        Recorder::CountBarriers(Recorder::CommandClass::Copy, 4);
+        Recorder::CountBarriers(Recorder::CommandClass::Copy, 4 + uploadBarriers);
         recorder->EndGpuTiming(timing, moved);
     }
 
@@ -2747,30 +2829,7 @@ private:
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT);
         const bool throughUpload = !toStorage && !stencil && DepthUploadImage(context);
         if (throughUpload) {
-            const auto& upload = depthUploadImage();
-            if (recorder != nullptr) recorder->Keep(upload);
-            const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
-            VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            toTransfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            toTransfer.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            toTransfer.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            toTransfer.image = upload->image;
-            toTransfer.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(hostFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, 1, 0, 1};
-            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toTransfer);
-            context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, plane.staging->Handle(), upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, planeRegions.data());
-            VkImageMemoryBarrier toSource = toTransfer;
-            toSource.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-            toSource.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-            toSource.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
-            toSource.newLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-            barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
-            std::vector<VkImageCopy> copies;
-            copies.reserve(planeRegions.size());
-            for (const auto& region : planeRegions) copies.push_back({region.imageSubresource, region.imageOffset, region.imageSubresource, region.imageOffset, region.imageExtent});
-            context.Function<PFN_vkCmdCopyImage>("vkCmdCopyImage")(commands, upload->image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, destinationImage, VK_IMAGE_LAYOUT_GENERAL, count, copies.data());
-            depthUploads.fetch_add(1, std::memory_order_relaxed);
+            copyStagingThroughDepthUpload(commands, plane.staging->Handle(), planeRegions, recorder, batch.get());
         } else {
             context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, plane.staging->Handle(), destinationImage, VK_IMAGE_LAYOUT_GENERAL, count, toStorage ? colorRegions.data() : planeRegions.data());
         }
@@ -3199,9 +3258,11 @@ public:
         }
         const auto copyToBuffer = context.Function<PFN_vkCmdCopyImageToBuffer>("vkCmdCopyImageToBuffer");
         const auto copyToImage = context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage");
+        std::uint32_t uploadBarriers = 0;
         if (fallbackDepthFormat(base.format, hostFormat)) {
             Require(context.detiler != nullptr, "a layered depth conversion requires a texture detiler");
             Require(conversion != nullptr, "a layered depth conversion needs its staging buffers");
+            if (!toStorage) for (const auto& slice : slices) slice.surface->PrepareDepthUpload();
             const auto hostLayerBytes = hostSliceBytes();
             const auto paddedLayerBytes = paddedR16Bytes();
             const auto paddedWidth = paddedDepthRowTexels(extent.width);
@@ -3230,13 +3291,13 @@ public:
                 RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT);
                 for (const auto& slice : slices) {
                     const auto copy = region(slice.layer, VK_IMAGE_ASPECT_DEPTH_BIT, 0, hostLayerBytes * slice.layer);
-                    copyToImage(commands, conversion->Handle(), slice.surface->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+                    if (slice.surface->CopyStagingToDepth(commands, conversion->Handle(), {&copy, 1}, recorder)) uploadBarriers += 2;
                 }
             }
             RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
             recorder->Keep(staging, staging->Size());
             recorder->Keep(conversion, conversion->Size());
-            Recorder::CountBarriers(Recorder::CommandClass::Copy, 4);
+            Recorder::CountBarriers(Recorder::CommandClass::Copy, 4 + uploadBarriers);
             recorder->EndGpuTiming(timing, sliceBytes() * slices.size());
             return;
         }
@@ -3256,12 +3317,12 @@ public:
         } else {
             for (const auto& slice : slices) {
                 const auto copy = region(slice.layer, VK_IMAGE_ASPECT_DEPTH_BIT, 0, stagingSliceBytes() * slice.layer);
-                copyToImage(commands, staging->Handle(), slice.surface->image, VK_IMAGE_LAYOUT_GENERAL, 1, &copy);
+                if (slice.surface->CopyStagingToDepth(commands, staging->Handle(), {&copy, 1}, recorder)) uploadBarriers += 2;
             }
         }
         RecordMemoryBarrier(context, commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT);
         recorder->Keep(staging, staging->Size());
-        Recorder::CountBarriers(Recorder::CommandClass::Copy, 3);
+        Recorder::CountBarriers(Recorder::CommandClass::Copy, 3 + uploadBarriers);
         recorder->EndGpuTiming(timing, sliceBytes() * slices.size());
     }
 
@@ -3551,17 +3612,16 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     } scope{publicationInProgress};
     publicationInProgress = true;
     if (publicationFailure) std::rethrow_exception(publicationFailure);
-    if (!clearPending && (clearGeneration != 0u || stencilClearGeneration != 0u) &&
-        target.format == VK_FORMAT_D32_SFLOAT_S8_UINT && hostFormat == target.format &&
-        publication.size() == (uniformPlaneTarget(target) ? 2u : 3u) &&
-        sampling.refusal.empty() && sampleable && context.detiler != nullptr) {
-        CheckCurrent();
-        if (publicationFailure) std::rethrow_exception(publicationFailure);
-    }
     const bool bare = bareDepthTarget(target);
     const bool htile = !uniformPlaneTarget(target) && !bare;
     const bool stencilOwner = target.format == VK_FORMAT_D32_SFLOAT_S8_UINT;
     const bool publishable = bare ? publication.size() == 1u : (stencilOwner || target.format == VK_FORMAT_D32_SFLOAT) && publication.size() == (stencilOwner && htile ? 3u : 2u);
+    if (!clearPending && (clearGeneration != 0u || stencilClearGeneration != 0u) &&
+        publishable && hostFormat == target.format &&
+        sampling.refusal.empty() && sampleable && context.detiler != nullptr) {
+        CheckCurrent();
+        if (publicationFailure) std::rethrow_exception(publicationFailure);
+    }
     Require(publishable && hostFormat == target.format, "sample-preserving guest publication of native multisample depth is not implemented for this owner");
     Require(sampling.refusal.empty(), sampling.refusal);
     if (stencilOwner) RequireStencilProven();
@@ -3622,7 +3682,9 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     }
     std::array<std::vector<std::byte>, 3> current;
     std::array<bool, 3> tookGuest{};
+    std::array<std::vector<std::size_t>, 3> undecided;
     bool ambiguous = false;
+    bool rewritten = false;
     std::vector<GuestMemory::UnchangedQuery> observed;
     for (std::size_t index = 0u; index < publication.size(); ++index) {
         const auto& plane = publication[index];
@@ -3651,6 +3713,7 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
                             if (*pageUnstored || GuestMemory::StoreUnchangedSinceLastCollect(plane.range.address + offset, 1u, plane.range.generation)) continue;
                             if (cause == DepthReadCause::Access || cause == DepthReadCause::Write) {
                                 ambiguous = true;
+                                undecided[index].push_back(offset);
                                 continue;
                             }
                             tookGuest[index] = true;
@@ -3715,7 +3778,13 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
         else if (bareDepthTarget(target)) importable = bareImportable();
         else if (target.htileAddress != 0u) importable = htileProven() && (!separateStencil || std::all_of(result[2].begin(), result[2].end(), [&](std::byte value) { return value == static_cast<std::byte>(this->clearStencil); }));
         else importable = false;
-        Require(importable, "native multisample depth publication cannot re-import the guest's undecided byte");
+        if (!importable) {
+            for (std::size_t index = 0u; index < undecided.size(); ++index) {
+                for (const auto offset : undecided[index]) result[index][offset] = current[index][offset];
+                tookGuest[index] = tookGuest[index] || !undecided[index].empty();
+            }
+            rewritten = true;
+        }
     }
     if (const auto hook = depthPublicationHook.load(std::memory_order_acquire)) hook(DepthPublicationStage::GuestCopied);
     for (const auto& range : observed) GuestMemory::CollectWritesUncached(range.address, range.bytes);
@@ -3754,11 +3823,39 @@ bool DepthSurface::PublishToGuest(DepthReadCause cause) {
     publication.clear();
     if (superseded[0]) RetireMultisampleColorTarget(sampling.depthAlias->active);
     if (superseded[2]) RetireMultisampleColorTarget(sampling.stencilAlias->active);
+    if (rewritten) {
+        active->store(false, std::memory_order_release);
+        std::unique_lock guardLock(depthGuardMutex());
+        const auto removed = std::erase_if(depthGuards(), [&](const auto& range) { return range.active == active; });
+        publishDepthGuards(removed != 0u);
+        static std::atomic<std::uint32_t> reports{0};
+        if (reports.fetch_add(1) < 8) std::fprintf(stderr, "[gpu] native multisample depth 0x%llx (%ux%u, %u samples) ended at a publication: the guest rewrote its planes and %zu bytes it may have stored were left as the guest's\n", static_cast<unsigned long long>(target.address), target.extent.width, target.extent.height, target.samples, undecided[0].size() + undecided[1].size() + undecided[2].size());
+    }
     return std::ranges::find(tookGuest, true) != tookGuest.end();
 }
 
 std::vector<std::shared_ptr<std::atomic<bool>>> publishWrittenDepth(std::span<const std::shared_ptr<std::atomic<bool>>> written, DepthReadCause cause) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
+    if (!Recorder::InCompletion()) {
+        std::vector<std::pair<Recorder*, std::pair<std::uint64_t, std::size_t>>> pendingHtileClears;
+        {
+            std::lock_guard lock(surfacesMutex());
+            for (const auto& flag : written) {
+                if (!flag->load(std::memory_order_acquire)) continue;
+                const auto found = std::ranges::find_if(surfaces(), [&](const auto& surface) { return surface->hostWritten == flag && surface->active->load(std::memory_order_acquire); });
+                if (found == surfaces().end()) continue;
+                const auto& surface = **found;
+                if (!surface.samplingActive || surface.clearGeneration == 0u || !surface.clearCompletionQueued || !surface.sampling.refusal.empty() || surface.sampling.initial.size() <= 1u) continue;
+                if (auto* recorder = RecorderFor(surface.context)) {
+                    const auto& range = surface.sampling.initial[1];
+                    if (recorder->PendingWriteOverlaps(range.address, range.bytes)) pendingHtileClears.emplace_back(recorder, std::pair{range.address, range.bytes});
+                }
+            }
+        }
+        for (const auto& [recorder, metadata] : pendingHtileClears) {
+            if (recorder->PendingWriteOverlaps(metadata.first, metadata.second)) recorder->SyncThrough(metadata.first, metadata.second);
+        }
+    }
     std::lock_guard lock(surfacesMutex());
     std::vector<std::shared_ptr<std::atomic<bool>>> tookGuest;
     for (const auto& flag : written) {
@@ -3941,6 +4038,22 @@ bool copiedOver(std::uint64_t address, std::size_t bytes) {
 void forgetCopiesInside(std::uint64_t address, std::size_t bytes) {
     std::lock_guard lock(copyDestinationsMutex());
     std::erase_if(copyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
+}
+
+void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
+    std::lock_guard lock(copyDestinationsMutex());
+    auto& ranges = copyDestinations();
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> kept;
+    kept.reserve(ranges.size());
+    for (const auto& [first, last] : ranges) {
+        if (last <= address || end <= first) {
+            kept.emplace_back(first, last);
+            continue;
+        }
+        if (first < address) kept.emplace_back(first, address);
+        if (end < last) kept.emplace_back(end, last);
+    }
+    ranges.swap(kept);
 }
 
 VkImageAspectFlags storeBackClearedHtile(const Context& context, const DepthTarget& target) {
@@ -4409,12 +4522,12 @@ void RetireUnmappedDepth_nid_no_patch(std::uintptr_t address, std::size_t bytes)
     static_cast<void>(retireDepthOver(address, bytes, false));
 }
 
-static bool surfaceFootprintOverlaps(const DepthSurface& surface, std::uint64_t address, std::uint64_t end) {
+static bool surfaceFootprintOverlaps(const DepthSurface& surface, std::uint64_t address, std::uint64_t end, bool metadata = true) {
     const auto overlaps = [&](std::uint64_t begin, std::uint64_t length) { return begin != 0u && begin < end && address < begin + length; };
     const auto& target = surface.target;
     const bool d16 = target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT;
     const auto planeBytes = [&](std::uint32_t bytesPerTexel) { return target.samples == 1u ? DepthSliceBytes(target.extent, bytesPerTexel) : MultisampledDepthBytes_nid_no_patch(target.extent, bytesPerTexel, target.samples); };
-    return overlaps(target.address, planeBytes(d16 ? 2u : 4u)) || overlaps(target.stencilAddress, planeBytes(1u)) || overlaps(target.htileAddress, HtileMetadataBytes(target.extent));
+    return overlaps(target.address, planeBytes(d16 ? 2u : 4u)) || overlaps(target.stencilAddress, planeBytes(1u)) || (metadata && overlaps(target.htileAddress, HtileMetadataBytes(target.extent)));
 }
 
 RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_t bytes) {
@@ -4425,11 +4538,17 @@ RetiredDepth RetireReplacedDepth_nid_no_patch(std::uintptr_t address, std::size_
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::lock_guard lock(surfacesMutex());
     forgetHtileReads(address, bytes);
+    forgetReplacedCopies(address, end);
     std::erase_if(clearedHtiles(), [&](const auto& cleared) { return cleared.first < end && address < cleared.first + cleared.second; });
     for (const auto& surface : surfaces()) {
-        if (surface->retired || !surfaceFootprintOverlaps(*surface, address, end)) continue;
+        const bool keepsMetadata = surface->retired && surface->target.samples == 1u;
+        if (!surfaceFootprintOverlaps(*surface, address, end, !keepsMetadata)) {
+            if (keepsMetadata && surfaceFootprintOverlaps(*surface, address, end)) surface->ForgetMetadataClear();
+            continue;
+        }
         surface->active->store(false, std::memory_order_release);
         surface->hostWritten->store(false, std::memory_order_release);
+        if (surface->retired) continue;
         retired.planes += surface->AnyStale() || surface->stencilStale;
         ++retired.surfaces;
         retire(*surface);
@@ -4604,7 +4723,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     ClaimMultisampleTargetMemory(target.address, planeBytes(target.format == VK_FORMAT_D16_UNORM || target.format == VK_FORMAT_D16_UNORM_S8_UINT ? 2u : 4u));
     if (target.stencilAddress != 0u) ClaimMultisampleTargetMemory(target.stencilAddress, planeBytes(1u));
     if (target.htileAddress != 0u) ClaimMultisampleTargetMemory(target.htileAddress, HtileMetadataBytes(target.extent));
-    const auto htileCleared = RoutesToNativeDepthOwner(target) ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
+    auto htileCleared = RoutesToNativeDepthOwner(target) ? VkImageAspectFlags{0} : storeBackClearedHtile(context, target);
     std::lock_guard gpu(GuestMemory::GpuMutex());
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
@@ -4625,6 +4744,30 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
         std::erase_if(depthGuards(), [&](const auto& range) { return range.active == surface->active; });
         anyDepthGuard().store(!depthGuards().empty(), std::memory_order_release);
         surface = nullptr;
+    }
+    if (htileCleared != 0u) {
+        for (const auto& candidate : surfaces()) {
+            if (candidate.get() == surface || candidate->context.device != context.device || !candidate->replacedHtile || !candidate->retired || !candidate->active->load(std::memory_order_acquire)) continue;
+            const auto& other = candidate->target;
+            if (other.htileAddress == target.htileAddress && other.htileStencil == target.htileStencil && HtileMetadataBytes(other.extent) == HtileMetadataBytes(target.extent)) {
+                candidate->replacementClear |= htileCleared;
+                if ((htileCleared & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && mirrorable(other)) candidate->replacementDepthGeneration = GuestMemory::TrackerGeneration();
+                if ((htileCleared & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && candidate->StencilMirrorable()) candidate->replacementStencilGeneration = GuestMemory::TrackerGeneration();
+            }
+        }
+    }
+    if (surface != nullptr) {
+        auto savedClear = std::exchange(surface->replacementClear, 0u);
+        if ((savedClear & VK_IMAGE_ASPECT_DEPTH_BIT) != 0u && surface->replacementDepthGeneration != 0u &&
+            GuestMemory::StoredAllSince_nid_no_patch(surface->target.address, static_cast<std::size_t>(surface->MirrorBytes()), surface->replacementDepthGeneration)) {
+            savedClear &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
+        }
+        if ((savedClear & VK_IMAGE_ASPECT_STENCIL_BIT) != 0u && surface->replacementStencilGeneration != 0u &&
+            GuestMemory::StoredAllSince_nid_no_patch(surface->target.stencilAddress, static_cast<std::size_t>(surface->StencilMirrorBytes()), surface->replacementStencilGeneration)) {
+            savedClear &= ~VK_IMAGE_ASPECT_STENCIL_BIT;
+        }
+        htileCleared |= savedClear;
+        surface->replacedHtile = false;
     }
     const bool created = surface == nullptr;
     if (!created) surface->ProveOverwrite();
@@ -5302,6 +5445,10 @@ std::shared_ptr<Texture> DepthSurfaceTexture(const Context& context, std::span<c
     if (found == nullptr) return nullptr;
     const auto& base = found->target;
     const bool stencil = base.stencilAddress != 0 && resource.baseAddress == base.stencilAddress;
+    if (base.samples != 1u && resource.dimension != TextureDimension::k2DMsaa && found->samplingActive && !depthCopySourceActive) {
+        found->PublishForGuestRead();
+        return nullptr;
+    }
     if (stencil && BytesPerElement(resource.format) != 1u) return nullptr;
     if (stencil && found->StencilMirrorable()) found->SyncStencilFromMemory(stencilResource(base));
     if (base.samples != 1u && resource.dimension != TextureDimension::k2DMsaa && found->GuestHoldsSamples()) return nullptr;
@@ -5720,25 +5867,36 @@ std::array<std::uint32_t, 8> DepthCopySourceWords(const DepthTarget& target, boo
     return {static_cast<std::uint32_t>(base), static_cast<std::uint32_t>((base >> 32u) & 255u) | ((stencil ? 5u : 22u) << 20u) | ((width & 3u) << 30u), (width >> 2u) | (height << 14u), (type << 28u) | (target.depthSwizzle << 20u) | (count << 16u) | 0x204u, 0u, count << 4u, word6, static_cast<std::uint32_t>(metadata >> 8u)};
 }
 
-bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage) {
+bool DepthSurfaceStoreBack(const Context& context, const StorageTexture& storage, bool wholePlaneWritten) {
     std::lock_guard lock(surfacesMutex());
     for (auto& [key, entry] : layeredStorages()) {
         if (std::get<0>(key) != context.device || entry->storage.get() != &storage) continue;
         const auto slices = layeredSlices(context, *entry);
         entry->Copy(slices, false);
         for (const auto& slice : slices) {
+            slice.surface->replacementClear &= ~VK_IMAGE_ASPECT_DEPTH_BIT;
             slice.surface->written = ++depthWrites;
             slice.surface->NoteHostWrite();
         }
         return true;
     }
+    const DepthSurface* backing = nullptr;
     for (const auto& surface : surfaces()) {
-        if (surface->active->load(std::memory_order_acquire) && surface->context.device == context.device && surface->StoreBack(storage)) return true;
+        if (!surface->active->load(std::memory_order_acquire) || surface->context.device != context.device || !surface->StoreBack(storage)) continue;
+        backing = surface.get();
+        break;
     }
-    for (auto surface = surfaces().rbegin(); surface != surfaces().rend(); ++surface) {
-        if ((*surface)->context.device == context.device && (*surface)->StoreBackCovering(storage)) return true;
+    const DepthSurface* newest = nullptr;
+    if (backing == nullptr) {
+        const auto found = std::find_if(surfaces().rbegin(), surfaces().rend(), [&](const auto& surface) { return surface->context.device == context.device && surface->active->load(std::memory_order_acquire) && surface->Covers(storage); });
+        if (found != surfaces().rend()) newest = found->get();
     }
-    return false;
+    bool stored = backing != nullptr;
+    for (const auto& surface : surfaces()) {
+        if (surface.get() == backing || surface->context.device != context.device || !surface->active->load(std::memory_order_acquire)) continue;
+        if (backing != nullptr || wholePlaneWritten || surface.get() == newest) stored = surface->StoreBackCovering(storage, surface.get() != newest && !wholePlaneWritten) || stored;
+    }
+    return stored;
 }
 
 bool DepthSurfaceAt(std::uint64_t address) {
