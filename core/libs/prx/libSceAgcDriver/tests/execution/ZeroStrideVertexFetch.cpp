@@ -149,34 +149,37 @@ void Draw(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Case& va
     device->WaitIdle();
 }
 
+void Refused(const std::shared_ptr<AgcDriver::VulkanDevice>& device, const Case& value, std::uint32_t selector, std::uint32_t component) {
+    const auto fields = VertexBufferDescriptor(value);
+    char expected[192];
+    std::snprintf(expected, sizeof(expected), "reserved prepared vertex component selector %u at location 0 component %u (V#=[%08x %08x %08x %08x])",
+        selector, component, fields[0], fields[1], fields[2], fields[3]);
+    bool rejected = false;
+    try {
+        Draw(device, value);
+    } catch (const std::runtime_error& error) {
+        const std::string message(error.what());
+        Require(message.find(expected) != std::string::npos, "reserved selector error did not identify the component and descriptor: " + message);
+        rejected = true;
+    }
+    Require(rejected, std::string("a reserved vertex component selector was accepted: ") + value.what);
+}
+
 void DescriptorDiagnostics(const std::shared_ptr<AgcDriver::VulkanDevice>& device) {
     for (std::uint32_t component = 0; component < 4u; ++component) {
-        for (const auto selector : {2u, 3u}) {
-            const auto shift = component * 3u;
-            const Case value{3u, 16u, true, "reserved selector", (0xfacu & ~(7u << shift)) | (selector << shift)};
-            const auto fields = VertexBufferDescriptor(value);
-            char expected[192];
-            std::snprintf(expected, sizeof(expected), "reserved prepared vertex component selector %u at location 0 component %u (V#=[%08x %08x %08x %08x])",
-                selector, component, fields[0], fields[1], fields[2], fields[3]);
-            bool rejected = false;
-            try {
-                Draw(device, value);
-            } catch (const std::runtime_error& error) {
-                const std::string message(error.what());
-                Require(message.find(expected) != std::string::npos, "reserved selector error did not identify the component and descriptor: " + message);
-                rejected = true;
-            }
-            Require(rejected, "a reserved vertex component selector was accepted");
-        }
+        const auto shift = component * 3u;
+        Refused(device, {3u, 16u, true, "selector 3", (0xfacu & ~(7u << shift)) | (3u << shift)}, 3u, component);
     }
+    Refused(device, {3u, 16u, true, "selector 2 on a component the format lacks", 4u | (2u << 3u) | (1u << 9u), 0u, 22u}, 2u, 1u);
 }
 
 void Check(const Case& value) {
     for (std::uint32_t vertex = 0; vertex < Vertices; ++vertex) {
         for (std::uint32_t component = 0; component < 4u; ++component) {
             const auto selector = (value.selectors >> (component * 3u)) & 7u;
-            const auto selected = selector >= 4u ? std::bit_cast<std::uint32_t>(Element[selector - 4u]) : selector == 1u ? std::bit_cast<std::uint32_t>(1.0f) : 0u;
-            const auto expected = value.inRange || selector < 4u ? selected : 0u;
+            const bool fromMemory = selector >= 4u || selector == 2u;
+            const auto selected = fromMemory ? std::bit_cast<std::uint32_t>(Element[selector == 2u ? component : selector - 4u]) : selector == 1u ? std::bit_cast<std::uint32_t>(1.0f) : 0u;
+            const auto expected = value.inRange || !fromMemory ? selected : 0u;
             const auto actual = Output[(value.firstVertex + vertex) * 4u + component];
             Require(actual == expected, std::string(value.what) + ": vertex " + std::to_string(vertex) + " v" + std::to_string(8u + component) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected));
         }
@@ -259,7 +262,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         constexpr std::uint32_t Wzyx = 7u | (6u << 3u) | (1u << 6u) | (0u << 9u);
-        constexpr std::array<Case, 20> cases{{
+        constexpr std::uint32_t OwnChannels = 2u | (2u << 3u) | (2u << 6u) | (2u << 9u);
+        constexpr std::uint32_t OwnZ10 = 2u | (6u << 3u) | (1u << 6u) | (0u << 9u);
+        constexpr std::array<Case, 23> cases{{
             {0u, 0u, false, "OOB_SELECT 0, no records"},
             {0u, 1u, false, "OOB_SELECT 0, one record"},
             {0u, 16u, false, "OOB_SELECT 0, records cover the element's bytes"},
@@ -280,6 +285,9 @@ int main(int argc, char** argv) {
             {3u, 0xffffffffu, true, "OOB_SELECT 3, NUM_RECORDS 0xffffffff"},
             {3u, 16u, true, "OOB_SELECT 3, selectors W Z 1 0", Wzyx},
             {3u, 8u, false, "OOB_SELECT 3, partly fits, selectors W Z 1 0", Wzyx},
+            {3u, 16u, true, "OOB_SELECT 3, selectors 2 2 2 2 read their own channels", OwnChannels},
+            {3u, 8u, false, "OOB_SELECT 3, partly fits, selectors 2 2 2 2", OwnChannels},
+            {1u, 3u, true, "OOB_SELECT 1, selectors 2 Z 1 0", OwnZ10},
         }};
         for (const auto& value : cases) {
             Draw(device, value);
