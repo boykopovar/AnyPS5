@@ -37,10 +37,10 @@ TCallback ReadCallback(FreeType::GuestMemoryRec* guest, TCallback FreeType::Gues
 
 void* Allocate(FT_Memory memory, long size) {
     auto* context = ContextOf(memory);
-    if (context->fault) return nullptr;
-    const auto alloc = ReadCallback(context->guest, &FreeType::GuestMemoryRec::alloc);
+    const auto alloc = context->fault ? nullptr : ReadCallback(context->guest, &FreeType::GuestMemoryRec::alloc);
     if (!alloc) {
         context->fault = true;
+        context->allocated.push_back(false);
         return nullptr;
     }
     void* block = alloc(context->guest, size);

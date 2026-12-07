@@ -221,11 +221,31 @@ public:
 #endif
     }
 
+    void Hide() const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Require(VirtualProtect(pages, pageSize, PAGE_NOACCESS, &oldProtect) != 0);
+#else
+        Require(mprotect(pages, pageSize, PROT_NONE) == 0);
+#endif
+    }
+
     GuardedRecord(const GuardedRecord&) = delete;
     GuardedRecord& operator=(const GuardedRecord&) = delete;
 
     FreeType::GuestMemoryRec* record = nullptr;
 };
+
+const GuardedRecord* hiddenAfterFirstAllocation = nullptr;
+
+void* APS5_VABI GuestAllocThenHide(FreeType::GuestMemoryRec* memory, std::int64_t size) {
+    void* block = GuestAlloc(memory, size);
+    if (hiddenAfterFirstAllocation) {
+        hiddenAfterFirstAllocation->Hide();
+        hiddenAfterFirstAllocation = nullptr;
+    }
+    return block;
+}
 
 void* APS5_VABI GuestRealloc(FreeType::GuestMemoryRec*, std::int64_t, std::int64_t, void*) {
     std::abort();
@@ -559,6 +579,17 @@ void CheckUncompressMemoryRecords() {
     Require(FT_Gzip_Uncompress_nid_postfix(reallocHidden.record, output.data(), &length, Gzip.data(), Gzip.size()) == 0);
     Require(length == TextLength && std::memcmp(output.data(), Text, TextLength) == 0);
     Require(reallocHiddenCounter.allocations > 0 && reallocHiddenCounter.allocations == reallocHiddenCounter.frees);
+
+    Counter hiddenLaterCounter;
+    const GuardedRecord hiddenLater(sizeof(FreeType::GuestMemoryRec), {&hiddenLaterCounter, GuestAllocThenHide, GuestFree, GuestRealloc});
+    hiddenAfterFirstAllocation = &hiddenLater;
+    output.fill(0);
+    length = TextLength / 2;
+    Require(Faults([&] { FT_Gzip_Uncompress_nid_postfix(hiddenLater.record, output.data(), &length, Gzip.data(), Gzip.size()); }));
+    Require(hiddenAfterFirstAllocation == nullptr && hiddenLaterCounter.allocations == 1 && hiddenLaterCounter.frees == 0);
+    Require(length == TextLength / 2);
+    length = output.size();
+    ReleaseLeaks(hiddenLaterCounter);
 
     Counter streamCounter;
     const GuardedRecord streamAllocHidden(offsetof(FreeType::GuestMemoryRec, alloc), {&streamCounter, GuestAlloc, GuestFree, GuestRealloc});
