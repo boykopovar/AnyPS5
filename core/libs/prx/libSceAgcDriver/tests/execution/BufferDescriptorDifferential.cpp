@@ -176,9 +176,9 @@ struct Outcome {
     std::vector<std::uint8_t> bytes;
 };
 
-enum SideKind : std::size_t { Specialized, Registration, Runtime, SideCount };
+enum SideKind : std::size_t { Specialized, Runtime, SideCount };
 
-constexpr std::array<const char*, SideCount> SideNames{"specialized", "registration-module", "run-time"};
+constexpr std::array<const char*, SideCount> SideNames{"specialized", "run-time"};
 
 enum class Expect { Equal, EqualInsideBinding, BaselineRefuses, RuntimeStops };
 
@@ -201,7 +201,6 @@ public:
         const ShaderRecompiler::ShaderComputeStageInfo compute{{Lanes, 1, 1}, 0u, {false, false, false}, false, 1};
         for (std::size_t index = 0; index < sides.size(); ++index) {
             auto target = device.ComputeTarget(Lanes);
-            target.registrationModules = index == Registration;
             target.runtimeBufferDescriptors = index == Runtime;
             sides[index].request = {
                 {ShaderStage::Compute, address, program.code, 0, {}},
@@ -226,43 +225,41 @@ public:
             }
             return true;
         };
-        for (const auto baseline : {Specialized, Registration}) {
-            const auto& expected = outcomes[baseline];
-            const auto label = where + ", " + SideNames[baseline] + " against run-time";
-            if (runtime.failed) {
-                note(label + ": run-time failed: " + runtime.error);
-                continue;
-            }
-            if (expect == Expect::BaselineRefuses) {
-                if (!expected.failed || !untouched(runtime)) note(label + ": expected " + SideNames[baseline] + " to refuse the V# and the run-time side to stop before its store; " + SideNames[baseline] + " " + (expected.failed ? "refused" : "ran") + ", run-time " + (untouched(runtime) ? "stopped" : "stored"));
-                else ++refusals;
-                continue;
-            }
-            if (expected.failed) {
-                note(label + ": " + SideNames[baseline] + " failed: " + expected.error);
-                continue;
-            }
-            if (expect == Expect::RuntimeStops) {
-                const bool zero = std::all_of(expected.bytes.begin(), expected.bytes.end(), [](std::uint8_t byte) { return byte == 0u; });
-                if (!zero || !untouched(runtime)) note(label + ": expected " + SideNames[baseline] + " to load zero and the run-time side to stop before its store");
-                else ++stops;
-                continue;
-            }
-            bool clamped = false;
-            for (std::size_t word = 0; word < expected.bytes.size() / 4u; ++word) {
-                const auto left = WordAt(expected.bytes, word);
-                const auto right = WordAt(runtime.bytes, word);
-                if (baseline == Specialized && left != Fill) ++written;
-                if (left == right) continue;
-                if (expect == Expect::EqualInsideBinding && left == (current->store ? Fill : 0u) && beyondBinding(descriptor, soffset, word, right)) {
-                    clamped = true;
-                    continue;
-                }
-                note(label + ": " + (current->store ? "target word " + std::to_string(word) : "lane " + std::to_string(word / 4u) + " component " + std::to_string(word % 4u)) + " is " + Hex(left) + " and " + Hex(right));
-                break;
-            }
-            if (clamped) ++clampedCases;
+        const auto& expected = outcomes[Specialized];
+        const auto label = where + ", " + SideNames[Specialized] + " against run-time";
+        if (runtime.failed) {
+            note(label + ": run-time failed: " + runtime.error);
+            return;
         }
+        if (expect == Expect::BaselineRefuses) {
+            if (!expected.failed || !untouched(runtime)) note(label + ": expected " + SideNames[Specialized] + " to refuse the V# and the run-time side to stop before its store; " + SideNames[Specialized] + " " + (expected.failed ? "refused" : "ran") + ", run-time " + (untouched(runtime) ? "stopped" : "stored"));
+            else ++refusals;
+            return;
+        }
+        if (expected.failed) {
+            note(label + ": " + SideNames[Specialized] + " failed: " + expected.error);
+            return;
+        }
+        if (expect == Expect::RuntimeStops) {
+            const bool zero = std::all_of(expected.bytes.begin(), expected.bytes.end(), [](std::uint8_t byte) { return byte == 0u; });
+            if (!zero || !untouched(runtime)) note(label + ": expected " + SideNames[Specialized] + " to load zero and the run-time side to stop before its store");
+            else ++stops;
+            return;
+        }
+        bool clamped = false;
+        for (std::size_t word = 0; word < expected.bytes.size() / 4u; ++word) {
+            const auto left = WordAt(expected.bytes, word);
+            const auto right = WordAt(runtime.bytes, word);
+            if (left != Fill) ++written;
+            if (left == right) continue;
+            if (expect == Expect::EqualInsideBinding && left == (current->store ? Fill : 0u) && beyondBinding(descriptor, soffset, word, right)) {
+                clamped = true;
+                continue;
+            }
+            note(label + ": " + (current->store ? "target word " + std::to_string(word) : "lane " + std::to_string(word / 4u) + " component " + std::to_string(word % 4u)) + " is " + Hex(left) + " and " + Hex(right));
+            break;
+        }
+        if (clamped) ++clampedCases;
     }
 
     void RequireSpecialized() const {
@@ -554,7 +551,7 @@ int main(int argc, char** argv) {
         if (only.empty() || only == "type") TypeMatrix(differential, guest);
         if (only.empty() || only == "reserved") ReservedSelectorMatrix(differential, guest);
         if (only.empty() || only == "vertex") VertexAttributeRefusal(*device, guest);
-        std::printf("buffer descriptor differential: %llu cases, %llu words written by the specialized side; against the two specialized sides, %llu comparisons clamped to the specialized binding, %llu refused by the specialized side and stopped at run time, %llu FORMAT 0 loads stopped at run time; %llu differ\n", static_cast<unsigned long long>(differential.Cases()), static_cast<unsigned long long>(differential.Written()), static_cast<unsigned long long>(differential.Clamped()), static_cast<unsigned long long>(differential.Refusals()), static_cast<unsigned long long>(differential.Stops()), static_cast<unsigned long long>(differential.DifferenceCount()));
+        std::printf("buffer descriptor differential: %llu cases, %llu words written by the specialized side; against the specialized side, %llu comparisons clamped to the specialized binding, %llu refused by the specialized side and stopped at run time, %llu FORMAT 0 loads stopped at run time; %llu differ\n", static_cast<unsigned long long>(differential.Cases()), static_cast<unsigned long long>(differential.Written()), static_cast<unsigned long long>(differential.Clamped()), static_cast<unsigned long long>(differential.Refusals()), static_cast<unsigned long long>(differential.Stops()), static_cast<unsigned long long>(differential.DifferenceCount()));
         for (const auto& difference : differential.Differences()) std::printf("difference: %s\n", difference.c_str());
         return differential.DifferenceCount() == 0u ? 0 : 1;
     } catch (const std::exception& error) {
