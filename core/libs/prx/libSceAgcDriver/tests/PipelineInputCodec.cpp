@@ -168,6 +168,25 @@ int main() try {
                          "the oversized record discarded the decoded prefix");
         }
     }
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        const auto header = EncodePipelineInputsHeader();
+        const auto prefix = EncodePipelineInputRequest(request);
+        auto damaged = EncodePipelineInputCompute(compute);
+        std::uint64_t payloadBytes = 0;
+        std::memcpy(&payloadBytes, damaged.data() + 2 * sizeof(std::uint32_t), sizeof(payloadBytes));
+        payloadBytes += 4096u;
+        std::memcpy(damaged.data() + 2 * sizeof(std::uint32_t), &payloadBytes, sizeof(payloadBytes));
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        out.write(reinterpret_cast<const char*>(prefix.data()), static_cast<std::streamsize>(prefix.size()));
+        out.write(reinterpret_cast<const char*>(damaged.data()), static_cast<std::streamsize>(damaged.size()));
+        out.close();
+        RequireCodec(static_cast<bool>(out), "could not write a record whose length runs past the file");
+        const auto read = ReadPipelineInputs(file);
+        RequireCodec(read.headerValid && read.recordErrors && read.validBytes == header.size() + prefix.size() &&
+                     read.skipped.contains("unreadable: record checksum mismatch") && !read.skipped.contains("unreadable: torn tail"),
+                     "a complete record whose damaged length runs past the file was taken for a repairable torn tail");
+    }
     return 0;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());

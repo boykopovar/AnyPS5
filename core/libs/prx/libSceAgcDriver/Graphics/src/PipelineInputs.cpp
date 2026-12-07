@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
+#include <cstddef>
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -32,8 +33,13 @@ struct RecordHeader {
     std::uint32_t version;
     std::uint64_t payloadBytes;
     std::uint64_t payloadHash;
+    std::uint64_t headerHash;
 };
-static_assert(sizeof(RecordHeader) == 24 && std::is_trivially_copyable_v<RecordHeader>);
+static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
+
+std::uint64_t recordHeaderHash(const RecordHeader& header) {
+    return ShaderRecompiler::HashBytes(std::as_bytes(std::span(&header, 1)).first(offsetof(RecordHeader, headerHash)));
+}
 
 struct FieldHeader {
     std::uint32_t tag;
@@ -381,6 +387,10 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
             scan.oversizedRecord = true;
             break;
         }
+        if (recordHeaderHash(record) != record.headerHash) {
+            scan.checksumMismatch = true;
+            break;
+        }
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (record.payloadBytes > scan.size - payloadOffset ||
             record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -509,7 +519,9 @@ std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::ui
         payload.insert(payload.end(), encoded.begin(), encoded.end());
     }
     Bytes record;
-    record.Raw(RecordHeader{static_cast<std::uint32_t>(kind), version, payload.size(), ShaderRecompiler::HashBytes(payload)}).Span(payload);
+    RecordHeader header{static_cast<std::uint32_t>(kind), version, payload.size(), ShaderRecompiler::HashBytes(payload), 0u};
+    header.headerHash = recordHeaderHash(header);
+    record.Raw(header).Span(payload);
     record.out.resize(static_cast<std::size_t>(padded(record.out.size())));
     return std::move(record.out);
 }
