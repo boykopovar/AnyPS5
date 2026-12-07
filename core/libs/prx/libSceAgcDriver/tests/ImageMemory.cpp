@@ -1135,8 +1135,30 @@ void MemoryAccountingRanges() {
     Clean();
 }
 
+void SlabsOff() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        const auto first = NewImage();
+        const auto second = NewImage();
+        auto firstAllocation = Take(context, first);
+        Bind(first, firstAllocation);
+        auto secondAllocation = Take(context, second);
+        Bind(second, secondAllocation);
+        Expect(MemoryOf(firstAllocation) != MemoryOf(secondAllocation) && mock.allocations == 2, "two small images shared one driver allocation with image slabs switched off");
+        Drop(first, firstAllocation);
+        Drop(second, secondAllocation);
+    }
+    Clean();
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--slabs-off") == 0) {
+            SlabsOff();
+            std::puts("image allocation: small images take driver allocations of their own with image slabs switched off");
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--memory-accounting") == 0) {
             Expect(MemoryAccounting::Enabled(), "memory accounting is not enabled");
             MemoryAccountingRanges();
