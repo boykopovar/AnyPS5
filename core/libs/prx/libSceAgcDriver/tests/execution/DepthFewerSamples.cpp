@@ -831,6 +831,11 @@ int main(int argc, char** argv) {
                 if ((context.sampleLocationSampleCounts & samples) != 0u && AgcDriver::Graphics::SampleLocationsCompatibleDepth(context, AgcDriver::Graphics::HostDepthFormat(context, VK_FORMAT_D32_SFLOAT_S8_UINT), samples)) LocatedSampleCounts |= samples;
             }
         }
+        const bool stencilWriting = argc == 2 && std::string_view(argv[1]) == "--stencil-writing-color";
+        if (stencilWriting && !SampleRateShading) {
+            std::puts("skipped, the stencil-writing color test needs sampleRateShading");
+            return VulkanTestSkipped;
+        }
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Registered(PixelHeader, WhitePixelCode.data(), sizeof(WhitePixelCode), 1);
         const std::array<ShaderRegister, 3> pixelContext{{{0x203, 0x800}, {0x1c4, 9}, {0x1b6, 0}}};
@@ -839,12 +844,7 @@ int main(int argc, char** argv) {
         StorePixelCode = {0x7e0002ffu, static_cast<std::uint32_t>(store), 0x7e0202ffu, static_cast<std::uint32_t>(store >> 32u), 0x7e0402ffu, 0x5au, 0xdc708000u, 0x007d0200u, 0xf800180fu, 0x02020202u, 0xbf810000u};
         Registered(StorePixelHeader, StorePixelCode.data(), sizeof(StorePixelCode), 1);
         AgcDriverResolveShaderAbi_nid_postfix(&StorePixelHeader.shader, pixelContext, {});
-        const bool stencilWriting = argc == 2 && std::string_view(argv[1]) == "--stencil-writing-color";
         if (stencilWriting) {
-            if (!SampleRateShading) {
-                std::puts("skipped, the stencil-writing color test needs sampleRateShading");
-                return VulkanTestSkipped;
-            }
 #ifdef _WIN32
             Require(GuestArena::GuestArenaAvailable_nid_postfix() && GuestArena::GuestArenaWriteWatched_nid_postfix(), "the stencil-writing color test needs the guest arena reserved with page write watching");
             DepthMemory = static_cast<std::byte*>(GuestArena::GuestArenaAllocate_nid_postfix(PlaneBytes * 2, PlaneBytes));
