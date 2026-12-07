@@ -134,6 +134,7 @@ struct GraphicsInputKey {
     GraphicsInputRequests requests;
     std::array<VkColorComponentFlags, 8> writeMasks{};
     std::array<std::array<std::uint32_t, 3>, 8> colorExports{};
+    std::uint64_t recipe = 0;
 
     auto operator<=>(const GraphicsInputKey&) const = default;
 };
@@ -380,8 +381,11 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                                   VkImageLayout attachmentLayout, const std::shared_ptr<Pipeline>& pipeline) {
     if (!PipelineInputsEnabled() || PipelineJournalReplaying() || state.tessellationCapture != nullptr) return;
     try {
+        if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr; })) return;
+        auto recipe = MakeGraphicsPipelineRecipe(state, vertexInput, layouts, shaders, attachmentLayout);
         PipelineInputGraphics input;
         input.recipeFormat = PipelineInputsRecipeVersion;
+        input.recipe = EncodeGraphicsPipelineRecipe(recipe);
         std::shared_ptr<std::atomic<std::uint64_t>> pending;
         {
             auto& registered = registeredInputs();
@@ -398,6 +402,7 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
                 registered.nextStoreCheck = now + std::chrono::milliseconds(250);
             }
             GraphicsInputKey key;
+            key.recipe = ShaderRecompiler::HashBytes(input.recipe);
             if (shaders.size() > key.requests.size() || state.blends.size() > key.writeMasks.size() ||
                 state.colors.size() > key.colorExports.size()) return;
             for (std::size_t index = 0; index < state.blends.size(); ++index) key.writeMasks[index] = state.blends[index].colorWriteMask;
@@ -437,8 +442,6 @@ void RecordGraphicsPipelineInputs(const Context& context, const State& state, co
             pending = pendingInputWrite(publication);
             recorded.insert_or_assign(key, publication);
         }
-        auto recipe = MakeGraphicsPipelineRecipe(state, vertexInput, layouts, shaders, attachmentLayout);
-        input.recipe = EncodeGraphicsPipelineRecipe(recipe);
         for (auto& stage : recipe.stages) stage.identity = {};
         input.id = GraphicsPipelineInputId(input.stages, EncodeGraphicsPipelineRecipe(recipe));
         const auto bytes = input.recipe.size() + input.stages.size() * sizeof(PipelineInputStage) + sizeof(PipelineInputGraphics);
