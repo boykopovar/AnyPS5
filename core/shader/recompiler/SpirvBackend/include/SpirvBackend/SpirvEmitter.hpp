@@ -58,6 +58,7 @@ struct SpirvTargetOptions {
     bool spannedUnreachableStays = false;
     bool spannedUnreachableVerify = false;
     bool narrowReadFirstLaneExchange = true;
+    bool bindlessImages = false;
 };
 
 struct SpirvEmitInfo {
