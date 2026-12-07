@@ -80,6 +80,14 @@ void MemoryTests() {
     Require(!MayStart(11776 * MiB, options) && MayStart(11776 * MiB + 1, options), "the start does not need more than the 11.5 GiB reserve free");
 }
 
+void JournalOutcomeTests() {
+    using AgcDriver::PipelineWarm::JournalOutcome;
+    using AgcDriver::PipelineWarm::JudgeJournal;
+    Require(JudgeJournal(true, 0, 0) == JournalOutcome::Done, "a complete warm was not done");
+    Require(JudgeJournal(true, 0, 2) == JournalOutcome::Uncovered, "a warm that rejected journal records was reported done");
+    Require(JudgeJournal(true, 1, 2) == JournalOutcome::Failed && JudgeJournal(false, 0, 0) == JournalOutcome::Failed, "a failed build or an unreadable journal was not a failure");
+}
+
 void UseLockTests() {
     const auto directory = std::filesystem::temp_directory_path() / ("aps5-pipeline-warm-test-" + std::to_string(std::random_device{}()));
     std::filesystem::create_directories(directory);
@@ -131,6 +139,7 @@ int main() {
         ParseTests();
         MemoryTests();
         UseLockTests();
+        JournalOutcomeTests();
 #ifndef _WIN32
         PriorityTests();
 #endif
