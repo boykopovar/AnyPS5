@@ -75,7 +75,7 @@ std::u16string toUtf16(const std::string& text) {
 
 }
 
-WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports) const {
+WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, const std::uint32_t entryRva, const WindowsImports& nativeImports, const std::vector<std::string>& libraries, const std::vector<PeImport>& imports, const std::string& runPath, const bool lazyBinding, const bool dependencyDiagnostics, const std::vector<Domain::GuestRuntime>& guestModules, const std::set<std::string>& unmatchedImportModules, const bool traceImports, const std::set<std::string>& executableModules) const {
     if (!imports.empty() && libraries.empty())
         throw Domain::RelinkerException("ELF imports have no DT_NEEDED libraries");
     const auto path = normalizeRunPath(runPath);
@@ -155,9 +155,15 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
         allocatorUnits.push_back(wideName.size());
     }
 
+    const auto onExecutable = [&](const std::size_t index) { return index >= guestModules.size() && executableModules.contains(libraries[index]); };
     std::vector<std::uint32_t> libraryPaths;
     std::vector<std::size_t> libraryUnits;
     for (std::size_t index = 0; index < libraries.size(); ++index) {
+        if (onExecutable(index)) {
+            libraryPaths.push_back(0);
+            libraryUnits.push_back(0);
+            continue;
+        }
         auto name = index < guestModules.size() ? libraries[index] : path + libraries[index];
         std::replace(name.begin(), name.end(), '/', '\\');
         const auto wideName = toUtf16(name);
@@ -195,12 +201,12 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             if (name.ends_with(".guest.prx")) name.resize(name.size() - 10);
             const bool guestName = index < guestModules.size() &&
                 std::find(guestModules[index].Names.begin(), guestModules[index].Names.end(), import.Library) != guestModules[index].Names.end();
-            if (import.Library.empty() || name == library || guestName) order.push_back(CheckedRva(index));
+            if ((import.Library.empty() && !onExecutable(index)) || name == library || guestName) order.push_back(CheckedRva(index));
             if (import.TargetModule < 0 && !import.Library.empty() && index < guestModules.size() && (name == library || guestName)) executableImports[index] = true;
         }
         if (order.empty()) throw Domain::RelinkerException("Import module is not a dependency: " + import.Library);
         const bool hostModule = !import.Library.empty() &&
-            std::any_of(order.begin(), order.end(), [&](auto index) { return index >= guestModules.size(); });
+            std::any_of(order.begin(), order.end(), [&](auto index) { return index >= guestModules.size() && !onExecutable(index); });
         std::size_t familyBegin = order.size();
         std::size_t familyEnd = order.size();
         if (hostModule) {
@@ -635,6 +641,12 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
     code.PatchBranch(noAllocator, code.GetRva());
 
     for (std::size_t index = 0; index < libraries.size(); ++index) {
+        if (onExecutable(index)) {
+            code.Emit({0x31, 0xc9});
+            call("GetModuleHandleW");
+            code.Rip({0x48, 0x89, 0x05}, CheckedRva(handles + index * 8));
+            continue;
+        }
         if (index >= guestModules.size() && !imported[index] && !familyFallbacks[index] && !unscopedImports) continue;
         if (absolutePath && index >= guestModules.size()) {
             code.Rip({0x48, 0x8d, 0x0d}, libraryPaths[index]);
@@ -920,7 +932,7 @@ WindowsEntryStub WindowsEntryStubBuilder::Build(const std::uint32_t dataRva, con
             code.PatchBranch(branch, code.GetRva());
         writeString(searched, true);
         for (std::size_t index = 0; index < resolvedPaths.size(); ++index) {
-            if (index >= guestModules.size() && !imported[index] && !familyFallbacks[index] && !unscopedImports) continue;
+            if (onExecutable(index) || (index >= guestModules.size() && !imported[index] && !familyFallbacks[index] && !unscopedImports)) continue;
             writeString(indent, true);
             writeString(resolvedPaths[index], true);
             writeString(newline, true);
