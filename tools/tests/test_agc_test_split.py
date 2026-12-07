@@ -97,6 +97,13 @@ class SplitTextTests(unittest.TestCase):
         self.assertLess(lists.index("agc_add_default_test(${agcTest})"), include)
         self.assertLess(include, lists.index("get_directory_property(agcRegisteredTests TESTS)"))
 
+    def test_split_keeps_comment_like_lines_inside_a_quoted_argument(self):
+        text = ("add_test_executable(agc_alpha_tests tests/Alpha.cpp)\n"
+                "set_tests_properties(agc_alpha PROPERTIES PASS_REGULAR_EXPRESSION \"ok\n#done\")\n"
+                "add_test(NAME agc_alpha COMMAND agc_alpha_tests)\n")
+        _lists, fragments = agc_test_split.split_text(text)
+        self.assertIn('"ok\n#done")', fragments["agc_alpha_tests"])
+
     def test_split_keeps_a_loop_over_several_executables(self):
         tweaks = ("    foreach(agcTest IN ITEMS agc_alpha_tests agc_gamma_tests)\n"
                   "        set_target_properties(${agcTest} PROPERTIES FOLDER tests)\n"
@@ -237,6 +244,21 @@ class ResolveTests(unittest.TestCase):
         self.git("checkout", "-q", "change")
         self.assertNotEqual(self.git("rebase", "main", check=False).returncode, 0)
         return self.tool("resolve")
+
+    @unittest.skipIf(os.name == "nt", "Windows paths cannot end in a space")
+    def test_split_runs_in_a_checkout_whose_path_ends_in_a_space(self):
+        parent = self.root
+        self.root = parent / "checkout "
+        self.root.mkdir()
+        self.addCleanup(shutil.rmtree, parent, ignore_errors=True)
+        self.git("init", "-q", "-b", "main")
+        self.write(LISTS, original())
+        self.write(agc_test_split.EXECUTION + "/Image.cpp", "")
+        result = self.tool("split")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("4 fragments", result.stdout)
+        self.assertTrue((self.root / FRAGMENTS / "agc_alpha_tests.cmake").is_file())
+        self.assertNotIn("add_test_executable(agc_alpha_tests", self.read(LISTS))
 
     def test_resolve_moves_a_new_test_executable_into_its_own_fragment(self):
         result = self.rebase(original(blocks=(ALPHA, BETA, DELTA)))

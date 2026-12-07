@@ -53,6 +53,7 @@ constexpr int IntegerType = 2;
 constexpr int BitStringType = 3;
 constexpr int OctetStringType = 4;
 constexpr int Utf8StringType = 12;
+constexpr int SequenceType = 16;
 constexpr int NumericStringType = 18;
 constexpr int PrintableStringType = 19;
 constexpr int T61StringType = 20;
@@ -317,7 +318,7 @@ void FreeString(Asn1String* value) {
 void FreeObject(const LibreSslAsn1Object* object) {
     if (!object) return;
     if (object->flags & ObjectDynamicData) free_nid_postfix(const_cast<unsigned char*>(object->data));
-    free_nid_postfix(const_cast<LibreSslAsn1Object*>(object));
+    if (object->flags & ObjectDynamic) free_nid_postfix(const_cast<LibreSslAsn1Object*>(object));
 }
 
 void FreeParameter(LibreSsl3Asn1Type* parameter) {
@@ -410,6 +411,14 @@ void FreeCertificate(CertificateObject* certificate) {
     free_nid_postfix(certificate);
 }
 
+}
+
+void APS5_VABI FreeCertificate_nid_no_patch(LibreSsl3X509* certificate) {
+    FreeCertificate(reinterpret_cast<CertificateObject*>(certificate));
+}
+
+namespace {
+
 LibreSsl3Stack* NewStack() {
     auto* stack = reinterpret_cast<LibreSsl3Stack*>(sk_new_nid_postfix(nullptr));
     if (!stack) PutAsn1Error(MallocFailure);
@@ -439,6 +448,7 @@ Asn1String* DecodeNameValue(const Tlv& value) {
 
 LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
     void* decoded = nullptr;
+    int typeId = value.tag;
     if (value.tag == NullTag) {
         if (!value.content.empty()) {
             PutAsn1Error(SequenceLengthMismatch);
@@ -452,6 +462,9 @@ LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
         decoded = NewString(OctetStringType, value.content);
     } else if (value.tag == ObjectTag) {
         decoded = NewObject(value.content);
+    } else if (value.tag == SequenceTag) {
+        typeId = SequenceType;
+        decoded = NewString(SequenceType, value.encoded);
     } else if (IsStringTag(value.tag)) {
         decoded = NewString(value.tag, value.content);
     } else {
@@ -468,7 +481,7 @@ LibreSsl3Asn1Type* DecodeAnyType(const Tlv& value) {
         PutAsn1Error(MallocFailure);
         return nullptr;
     }
-    type->type = value.tag;
+    type->type = typeId;
     type->value = decoded;
     return type;
 }
@@ -498,7 +511,12 @@ LibreSsl3X509Algor* DecodeAlgor(std::span<const unsigned char>& input) {
             FreeAlgor(algor);
             return nullptr;
         }
-        algor->parameter = DecodeAnyType(parameter);
+        try {
+            algor->parameter = DecodeAnyType(parameter);
+        } catch (...) {
+            FreeAlgor(algor);
+            throw;
+        }
         if (!algor->parameter) {
             FreeAlgor(algor);
             return nullptr;

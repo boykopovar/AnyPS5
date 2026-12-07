@@ -99,7 +99,7 @@ if(BUILD_TESTING)
     endif()
     target_link_libraries(audio_out_default_open_tests PRIVATE libc libkernel libScePad)
     configure_windows_unwind(audio_out_default_open_tests)
-    foreach(defaultOpenMode IN ITEMS zero_default wasapi_zero_default no_endpoint positive unknown disconnect retry_absent retry_open retry_absent_multiple retry_open_multiple)
+    foreach(defaultOpenMode IN ITEMS zero_default wasapi_zero_default no_endpoint positive unknown disconnect retry_absent retry_open retry_absent_multiple retry_open_multiple slow_reopen slow_reopen_multiple)
         set(defaultOpenTest "audio_out_default_open_${defaultOpenMode}")
         add_test(NAME ${defaultOpenTest} COMMAND audio_out_default_open_tests ${defaultOpenMode})
         set_tests_properties(${defaultOpenTest} PROPERTIES TIMEOUT 5)
@@ -127,6 +127,12 @@ if(BUILD_TESTING)
     set_tests_properties(audio_out_buffer_size_any_index PROPERTIES TIMEOUT 5)
     if(WIN32)
         set_tests_properties(audio_out_buffer_size_any_index PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
+    endif()
+    add_test(NAME audio_out_buffer_size_invalid_length COMMAND audio_out_buffer_size_tests invalid_length)
+    set_tests_properties(audio_out_buffer_size_invalid_length PROPERTIES TIMEOUT 5)
+    if(WIN32)
+        set_tests_properties(audio_out_buffer_size_invalid_length PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 
@@ -202,6 +208,16 @@ if(BUILD_TESTING)
     add_test(NAME audio_out_mix_level_pad_spk COMMAND audio_out_mix_level_pad_spk_tests)
     if(WIN32)
         set_tests_properties(audio_out_mix_level_pad_spk PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+    endif()
+
+    add_test_executable(audio_out_set_volume_channel_mask_tests tests/AudioOutSetVolumeChannelMask.cpp)
+    target_include_directories(audio_out_set_volume_channel_mask_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(audio_out_set_volume_channel_mask_tests PRIVATE libSceAudioOut libc)
+    configure_windows_unwind(audio_out_set_volume_channel_mask_tests)
+    add_test(NAME audio_out_set_volume_channel_mask COMMAND audio_out_set_volume_channel_mask_tests)
+    if(WIN32)
+        set_tests_properties(audio_out_set_volume_channel_mask PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
@@ -367,6 +383,16 @@ if(BUILD_TESTING)
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
 
+    add_test_executable(audio_out_port_state_tests tests/AudioOutPortState.cpp)
+    target_include_directories(audio_out_port_state_tests PRIVATE ${LIBS_INCLUDE_DIR})
+    target_link_libraries(audio_out_port_state_tests PRIVATE libSceAudioOut libc)
+    configure_windows_unwind(audio_out_port_state_tests)
+    add_test(NAME audio_out_port_state COMMAND audio_out_port_state_tests)
+    if(WIN32)
+        set_tests_properties(audio_out_port_state PROPERTIES ENVIRONMENT_MODIFICATION
+            "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
+    endif()
+
     add_test_executable(guest_audio_out_tests ${LIBS_INCLUDE_DIR}/tests/GuestAudioOut.cpp)
     target_include_directories(guest_audio_out_tests PRIVATE ${LIBS_INCLUDE_DIR})
     target_link_libraries(guest_audio_out_tests PRIVATE libSceAudioOut libc)
@@ -468,7 +494,6 @@ if(BUILD_TESTING)
         set_tests_properties(guest_audio_out_volume_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>")
     endif()
-endif()
 
     add_test_executable(guest_audio_out_port_bounds_tests ${LIBS_INCLUDE_DIR}/tests/GuestAudioOutPortBounds.cpp)
     target_include_directories(guest_audio_out_port_bounds_tests PRIVATE ${LIBS_INCLUDE_DIR})
@@ -491,4 +516,5 @@ endif()
         set_tests_properties(guest_audio_out_system_state_output_time_bounds PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libSceAudioOut>;PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
+endif()
 

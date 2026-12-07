@@ -2,6 +2,7 @@
 #include "SceTypes.hpp"
 #include <algorithm>
 #include <cerrno>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -83,7 +84,7 @@ void CheckPriority() {
     Require(sceSrcUtilityGetPriority(handle.data(), &priority) == INVALID_HANDLE && priority == 7, "a changed magic is rejected");
 }
 
-void CheckUnwritablePriorityOutput() {
+void CheckGuestPointerAccess() {
     constexpr std::size_t kRegionSize = 0xA000;
     std::uint8_t* page = nullptr;
 #ifdef _WIN32
@@ -112,6 +113,28 @@ void CheckUnwritablePriorityOutput() {
             "get must report an unreadable priority field as invalid handle");
     Require(sceSrcUtilitySetPriority(page, 1) == INVALID_HANDLE && errno == 71,
             "set must report an unwritable handle as invalid handle");
+#ifdef _WIN32
+    Require(VirtualProtect(page, 4096, PAGE_READWRITE, &oldProtect) != 0, "make first page writable for initialization");
+#else
+    Require(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0, "make first page writable for initialization");
+#endif
+    std::memset(page, 0, kRegionSize);
+    Require(sceSrcUtilityInitialize(1, 0, 44100, 48000, page) == 0, "initialize the mapped handle");
+#ifdef _WIN32
+    Require(VirtualProtect(page, 4096, PAGE_READONLY, &oldProtect) != 0, "make the state field read-only");
+#else
+    Require(mprotect(page, 4096, PROT_READ) == 0, "make the state field read-only");
+#endif
+    float output = 0.0f;
+    std::uint32_t produced = 0;
+    Require(sceSrcUtilityFlush(page, 1, &output, &produced) == INVALID_HANDLE, "flush reports failure to store terminal state");
+#ifdef _WIN32
+    Require(VirtualProtect(page, 4096, PAGE_READWRITE, &oldProtect) != 0, "restore the writable state field");
+#else
+    Require(mprotect(page, 4096, PROT_READ | PROT_WRITE) == 0, "restore the writable state field");
+#endif
+    Require(sceSrcUtilityFlush(page, 1, &output, &produced) == 0, "flush can publish terminal state after restoring write access");
+    Require(sceSrcUtilityFinalize(page) == 0, "finalize the mapped handle");
 #ifdef _WIN32
     VirtualFree(page, 0, MEM_RELEASE);
 #else
@@ -146,7 +169,8 @@ void CheckEarlyAnswers() {
         Require(sceSrcUtilityFinalize(bad) == INVALID_HANDLE, "finalize needs an initialized handle");
         Require(sceSrcUtilityDeleteEx(bad) == INVALID_HANDLE, "delete ex needs an initialized handle");
         Require(sceSrcUtilityFlush(bad, -1, nullptr, nullptr) == INVALID_HANDLE, "flush checks the handle first");
-        Require(sceSrcUtilityResample(bad, -1) == INVALID_HANDLE, "resample checks the handle first");
+        Require(sceSrcUtilityResample(bad, -1, nullptr, 0, nullptr, nullptr) == INVALID_HANDLE, "resample checks the handle first");
+        Require(sceSrcUtilityGetDelaySamples(bad, nullptr) == INVALID_HANDLE, "get delay samples checks the handle first");
     }
     std::memcpy(handle.data() + 0x9470, &MAGIC, sizeof(MAGIC));
     std::uint32_t first = 0;
@@ -157,7 +181,8 @@ void CheckEarlyAnswers() {
     const std::uint32_t flushed = 2;
     std::memcpy(handle.data() + 0x30, &flushed, sizeof(flushed));
     Require(sceSrcUtilityFlush(handle.data(), 0, &first, &second) == FLUSHED, "flush after a flush");
-    Require(sceSrcUtilityResample(handle.data(), -1) == INVALID_POINTER, "resample refuses a negative count");
+    Require(sceSrcUtilityResample(handle.data(), -1, nullptr, 0, nullptr, &second) == INVALID_POINTER, "resample refuses a negative count");
+    Require(sceSrcUtilityGetDelaySamples(handle.data(), nullptr) == INVALID_POINTER, "get delay samples needs output pointer");
     Require(first == 0 && second == 0, "flush checks write nothing");
 
     Require(sceSrcUtilityGetAjmContext(nullptr, &context) == INVALID_HANDLE && context == 7, "the context needs a handle");
@@ -171,11 +196,72 @@ void CheckEarlyAnswers() {
     Require(sceSrcUtilityGetAjmContext(plain.data(), &context) == 0 && context == stored, "the magic is not checked");
 }
 
+void CheckResampleAndFlush() {
+    constexpr int FLUSHED = static_cast<int>(0x815D000A);
+    for (std::uint32_t channels = 1; channels <= 8; ++channels) {
+        std::vector<std::uint8_t> handle(HANDLE_SIZE, 0xCC);
+        Require(sceSrcUtilityInitialize(channels, 0, 44100, 48000, handle.data()) == 0, "initialize succeeds");
+        std::uint64_t magic = 0;
+        std::memcpy(&magic, handle.data() + 0x9470, sizeof(magic));
+        Require(magic == MAGIC, "initialize writes magic");
+        std::uint32_t priority = 0;
+        Require(sceSrcUtilityGetPriority(handle.data(), &priority) == 0 && priority == 0x28, "default priority is 0x28");
+        std::uint32_t context = 0;
+        Require(sceSrcUtilityGetAjmContext(handle.data(), &context) == 0 && context != 0, "ajm context populated");
+
+        constexpr std::uint32_t inFrames = 441;
+        std::vector<float> input(static_cast<std::size_t>(inFrames) * channels);
+        for (std::uint32_t frame = 0; frame < inFrames; ++frame) {
+            for (std::uint32_t ch = 0; ch < channels; ++ch) {
+                input[frame * channels + ch] = 0.25f * static_cast<float>(ch + 1) / static_cast<float>(channels);
+            }
+        }
+        std::vector<float> output(1024 * channels, 0.0f);
+        std::uint32_t outFrames = 0;
+        Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == 0, "upsample succeeds");
+        Require(outFrames > 400 && outFrames <= 512, "upsample frame count near 480");
+
+        std::vector<float> flushOut(1024 * channels, 0.0f);
+        std::uint32_t flushedFrames = 0;
+        Require(sceSrcUtilityFlush(handle.data(), 1024, flushOut.data(), &flushedFrames) == 0, "flush succeeds");
+        const std::uint32_t totalFrames = outFrames + flushedFrames;
+        Require(totalFrames >= 460 && totalFrames <= 510, "total upsampled frames near 480");
+
+        const float midSample = output[(outFrames / 2) * channels + (channels - 1)];
+        Require(std::fabs(midSample - 0.25f) < 0.05f, "dc level preserved on last channel");
+
+        Require(sceSrcUtilityFlush(handle.data(), 1024, flushOut.data(), &flushedFrames) == FLUSHED, "second flush returns flushed");
+        Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == FLUSHED, "resample after flush returns flushed");
+        Require(sceSrcUtilityFinalize(handle.data()) == 0, "finalize succeeds");
+        Require(sceSrcUtilityFinalize(handle.data()) == INVALID_HANDLE, "finalize clears magic");
+    }
+
+    std::uint32_t sharedContext = 0;
+    Require(sceSrcUtilityInitializeEx(&sharedContext) == 0 && sharedContext != 0, "initialize ex succeeds");
+    std::vector<std::uint8_t> handle(HANDLE_SIZE, 0xDD);
+    Require(sceSrcUtilityCreateEx(&sharedContext, 2, 1, 48000, 44100, handle.data()) == 0, "create ex succeeds");
+    std::uint32_t handleContext = 0;
+    Require(sceSrcUtilityGetAjmContext(handle.data(), &handleContext) == 0 && handleContext == sharedContext, "create ex stores shared context");
+
+    constexpr std::uint32_t inFrames = 480;
+    std::vector<float> input(inFrames * 2, 0.5f);
+    std::vector<float> output(1024 * 2, 0.0f);
+    std::uint32_t outFrames = 0;
+    Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inFrames), input.data(), 1024, output.data(), &outFrames) == 0, "downsample succeeds");
+    std::uint32_t flushedFrames = 0;
+    Require(sceSrcUtilityFlush(handle.data(), 1024, output.data(), &flushedFrames) == 0, "downsample flush succeeds");
+    const std::uint32_t total = outFrames + flushedFrames;
+    Require(total >= 420 && total <= 465, "total downsampled frames near 441");
+    Require(sceSrcUtilityDeleteEx(handle.data()) == 0, "delete ex succeeds");
+    Require(sceSrcUtilityDeleteEx(handle.data()) == INVALID_HANDLE, "delete ex clears magic");
+}
+
 }
 
 int main() {
     CheckHandleSize();
     CheckPriority();
-    CheckUnwritablePriorityOutput();
+    CheckGuestPointerAccess();
     CheckEarlyAnswers();
+    CheckResampleAndFlush();
 }

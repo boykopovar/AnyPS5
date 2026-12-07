@@ -16,11 +16,21 @@ REPORT_LINES = (
     re.compile(r"^.*runtime error: .*", re.MULTILINE),
     re.compile(r"^\w+Sanitizer:DEADLYSIGNAL\b", re.MULTILINE),
 )
+SANITIZER_NAMES = r"(?:Address|Leak|Thread|UndefinedBehavior)Sanitizer"
+FAILURE_LINES = (
+    re.compile(rf"^(?:==\d+==[ \t]*)?SUMMARY: {SANITIZER_NAMES}: .+", re.MULTILINE),
+    re.compile(rf"^(?:==\d+==[ \t]*)?(?:ERROR|WARNING|FATAL): {SANITIZER_NAMES}: .+", re.MULTILINE),
+    re.compile(r"^(?!(?:(?!: runtime error: )[^\r\n])*?(?:(?<![\w./\\-])|(?<=\])-+)"
+               r"(?:\d{4}-\d{2}-\d{2}[T ])?\d{1,2}:\d{2}:\d{2}(?:[.:,]\d{1,9})?: runtime error: )"
+               r".+:\d+:\d+: runtime error: .+", re.MULTILINE),
+    re.compile(rf"^{SANITIZER_NAMES}:DEADLYSIGNAL\b", re.MULTILINE),
+)
 REPORT_LENGTH = 200
 
 
-def results(path):
-    root = ET.parse(path).getroot()
+def results(path, *, root=None):
+    if root is None:
+        root = ET.parse(path).getroot()
     if root.tag not in ("testsuite", "testsuites"):
         raise ValueError(f"{path}: expected a JUnit testsuite or testsuites root, got {root.tag!r}")
     found = {}
@@ -42,6 +52,8 @@ def results(path):
             outcome = "skipped"
         elif status in FAILED_STATUSES:
             outcome = "failed"
+        elif first_report(case_output(case), FAILURE_LINES):
+            outcome = "failed"
         else:
             outcome = "passed"
         found[name] = outcome
@@ -50,22 +62,29 @@ def results(path):
     return found
 
 
-def first_report(output):
-    for pattern in REPORT_LINES:
+def case_output(case):
+    return "\n".join(case.findtext(channel) or "" for channel in ("system-out", "system-err"))
+
+
+def first_report(output, patterns=REPORT_LINES):
+    for pattern in patterns:
         if match := pattern.search(output):
             line = " ".join(match.group(0).split())
             return line if len(line) <= REPORT_LENGTH else line[:REPORT_LENGTH - 3] + "..."
     return ""
 
 
-def reports(path):
+def reports(path, *, root=None):
+    if root is None:
+        root = ET.parse(path).getroot()
     found = {}
-    for case in ET.parse(path).getroot().iter("testcase"):
-        output = [case.findtext(channel) or "" for channel in ("system-out", "system-err")]
+    for case in root.iter("testcase"):
+        output = [case_output(case)]
         for element in case:
             if element.tag in ("failure", "error"):
                 output.extend((element.text or "", element.get("message", "")))
-        if report := first_report("\n".join(output)):
+        text = "\n".join(output)
+        if report := first_report(text, FAILURE_LINES) or first_report(text):
             found[case.get("name")] = report
     return found
 
@@ -160,7 +179,8 @@ def main(argv=None):
                                            (source.exists() and args.summary.exists() and source.samefile(args.summary))):
                     raise ValueError(f"summary output must differ from input: {source}")
         known = load_known(args.known, args.sanitizer) if args.known else {}
-        found, details = results(args.junit), reports(args.junit)
+        root = ET.parse(args.junit).getroot()
+        found, details = results(args.junit, root=root), reports(args.junit, root=root)
         text, failing = summarize(args.title, found, known, details)
         output = text
         if args.json:
