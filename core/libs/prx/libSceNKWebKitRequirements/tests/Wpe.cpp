@@ -3,6 +3,7 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -11,6 +12,12 @@
 #include <limits>
 #include <new>
 #include <stdexcept>
+#include <type_traits>
+#include <unordered_set>
+#ifndef _WIN32
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -106,6 +113,25 @@ int Check(const char* name, Function function, const Case* cases, std::size_t co
 }
 
 std::size_t lastCallocSize = 0;
+std::unordered_set<void*> liveAllocations;
+std::size_t freeCalls = 0;
+
+static_assert(sizeof(NKWebKit::WpePasteboardStringVector) == 16);
+static_assert(offsetof(NKWebKit::WpePasteboardStringVector, strings) == 0);
+static_assert(offsetof(NKWebKit::WpePasteboardStringVector, length) == 8);
+static_assert(std::is_same_v<decltype(&wpe_pasteboard_string_vector_free), void (APS5_VABI*)(NKWebKit::WpePasteboardStringVector*)>);
+
+template <typename TException, typename Callback>
+bool ExpectThrowsPreservingErrno(Callback&& callback, int sentinelErrno) {
+    errno = sentinelErrno;
+    bool threw = false;
+    try {
+        callback();
+    } catch (const TException&) {
+        threw = true;
+    }
+    return threw && errno == sentinelErrno;
+}
 
 int CheckPasteboardString() {
     NKWebKit::WpePasteboardString string{};
@@ -150,17 +176,150 @@ int CheckPasteboardString() {
     return 0;
 }
 
+int CheckPasteboardStringVector() {
+    constexpr std::uint64_t Count = 3;
+    auto* elements = static_cast<NKWebKit::WpePasteboardString*>(std::calloc(Count, sizeof(NKWebKit::WpePasteboardString)));
+    if (!elements) return 1;
+    liveAllocations.insert(elements);
+    wpe_pasteboard_string_initialize(elements, "text/plain", 10);
+    wpe_pasteboard_string_initialize(elements + 1, nullptr, 0);
+    wpe_pasteboard_string_initialize(elements + 2, "text/html", 9);
+
+    NKWebKit::WpePasteboardStringVector vector{elements, Count};
+    errno = 41;
+    wpe_pasteboard_string_vector_free(&vector);
+    if (vector.strings != nullptr || vector.length != 0 || errno != 41 || !liveAllocations.empty()) {
+        std::fprintf(stderr, "WPE pasteboard string vector free failed to clear or free all elements.\n");
+        return 1;
+    }
+
+    const std::size_t freesBeforeIdempotent = freeCalls;
+    wpe_pasteboard_string_vector_free(&vector);
+    if (vector.strings != nullptr || vector.length != 0 || freeCalls != freesBeforeIdempotent) {
+        std::fprintf(stderr, "WPE pasteboard string vector free was not idempotent on empty vector.\n");
+        return 1;
+    }
+
+    vector = {nullptr, 7};
+    wpe_pasteboard_string_vector_free(&vector);
+    if (vector.strings != nullptr || vector.length != 0 || freeCalls != freesBeforeIdempotent) {
+        std::fprintf(stderr, "WPE pasteboard string vector free freed null strings with nonzero length.\n");
+        return 1;
+    }
+
+    auto* zeroLengthElements = static_cast<NKWebKit::WpePasteboardString*>(std::calloc(1, sizeof(NKWebKit::WpePasteboardString)));
+    if (!zeroLengthElements) return 1;
+    liveAllocations.insert(zeroLengthElements);
+    vector = {zeroLengthElements, 0};
+    wpe_pasteboard_string_vector_free(&vector);
+    if (vector.strings != nullptr || vector.length != 0 || !liveAllocations.empty()) {
+        std::fprintf(stderr, "WPE pasteboard string vector free failed for zero length with non-null array.\n");
+        return 1;
+    }
+
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>([] { wpe_pasteboard_string_vector_free(nullptr); }, 71)) {
+        std::fprintf(stderr, "WPE pasteboard string vector free accepted null vector.\n");
+        return 1;
+    }
+
+    auto* unmappedVector = reinterpret_cast<NKWebKit::WpePasteboardStringVector*>(std::uintptr_t{0x1000});
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>([unmappedVector] { wpe_pasteboard_string_vector_free(unmappedVector); }, 72)) {
+        std::fprintf(stderr, "WPE pasteboard string vector free accepted unmapped vector.\n");
+        return 1;
+    }
+
+    NKWebKit::WpePasteboardString dummyElement{};
+    NKWebKit::WpePasteboardStringVector overflowVector{
+        &dummyElement, std::numeric_limits<std::uint64_t>::max() / sizeof(NKWebKit::WpePasteboardString) + 1};
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>(
+            [&overflowVector] { wpe_pasteboard_string_vector_free(&overflowVector); }, 73) ||
+        overflowVector.strings != &dummyElement) {
+        std::fprintf(stderr, "WPE pasteboard string vector free did not reject overflowing length.\n");
+        return 1;
+    }
+
+    NKWebKit::WpePasteboardStringVector unmappedElementsVector{
+        reinterpret_cast<NKWebKit::WpePasteboardString*>(std::uintptr_t{0x1000}), 2};
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>(
+            [&unmappedElementsVector] { wpe_pasteboard_string_vector_free(&unmappedElementsVector); }, 74) ||
+        unmappedElementsVector.strings == nullptr || unmappedElementsVector.length != 2) {
+        std::fprintf(stderr, "WPE pasteboard string vector free mutated vector on unmapped elements.\n");
+        return 1;
+    }
+
+#ifndef _WIN32
+    const long rawPageSize = ::sysconf(_SC_PAGESIZE);
+    if (rawPageSize <= 0) return 1;
+    const std::size_t pageSize = static_cast<std::size_t>(rawPageSize);
+    void* mapping = ::mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (mapping == MAP_FAILED) return 1;
+    auto* base = static_cast<unsigned char*>(mapping);
+    auto* readonlyVector = reinterpret_cast<NKWebKit::WpePasteboardStringVector*>(base + pageSize);
+    *readonlyVector = {nullptr, 0};
+    if (::mprotect(base + pageSize, pageSize, PROT_READ) != 0) {
+        ::munmap(mapping, pageSize * 2);
+        return 1;
+    }
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>(
+            [readonlyVector] { wpe_pasteboard_string_vector_free(readonlyVector); }, 75)) {
+        ::munmap(mapping, pageSize * 2);
+        std::fprintf(stderr, "WPE pasteboard string vector free allowed read-only vector.\n");
+        return 1;
+    }
+
+    auto* boundaryStrings = reinterpret_cast<NKWebKit::WpePasteboardString*>(base + pageSize) - 1;
+    wpe_pasteboard_string_initialize(boundaryStrings, "keep", 4);
+    char* keptData = boundaryStrings->data;
+    NKWebKit::WpePasteboardStringVector boundaryVector{boundaryStrings, 2};
+    if (!ExpectThrowsPreservingErrno<std::runtime_error>(
+            [&boundaryVector] { wpe_pasteboard_string_vector_free(&boundaryVector); }, 76) ||
+        boundaryVector.strings != boundaryStrings || boundaryVector.length != 2 ||
+        boundaryStrings->data != keptData || boundaryStrings->length != 4 ||
+        !liveAllocations.contains(keptData)) {
+        ::munmap(mapping, pageSize * 2);
+        std::fprintf(stderr, "WPE pasteboard string vector free leaked or partially mutated on unwritable element.\n");
+        return 1;
+    }
+    wpe_pasteboard_string_free(boundaryStrings);
+    ::munmap(mapping, pageSize * 2);
+    if (!liveAllocations.empty()) {
+        std::fprintf(stderr, "WPE pasteboard string vector cleanup leaked test allocation.\n");
+        return 1;
+    }
+#endif
+    return 0;
+}
+
 } // namespace
 
 namespace {
 
-void* APS5_VABI HeapAllocate(std::size_t bytes) { return std::malloc(bytes); }
-void APS5_VABI HeapFree(void* pointer) { std::free(pointer); }
+void* APS5_VABI HeapAllocate(std::size_t bytes) {
+    void* pointer = std::malloc(bytes);
+    if (pointer) liveAllocations.insert(pointer);
+    return pointer;
+}
+void APS5_VABI HeapFree(void* pointer) {
+    if (pointer) {
+        ++freeCalls;
+        liveAllocations.erase(pointer);
+    }
+    std::free(pointer);
+}
 void* APS5_VABI HeapCallocate(std::size_t count, std::size_t bytes) {
     lastCallocSize = count * bytes;
-    return std::calloc(count, bytes);
+    void* pointer = std::calloc(count, bytes);
+    if (pointer) liveAllocations.insert(pointer);
+    return pointer;
 }
-void* APS5_VABI HeapReallocate(void* pointer, std::size_t bytes) { return std::realloc(pointer, bytes); }
+void* APS5_VABI HeapReallocate(void* pointer, std::size_t bytes) {
+    void* updated = std::realloc(pointer, bytes);
+    if (updated) {
+        liveAllocations.erase(pointer);
+        liveAllocations.insert(updated);
+    }
+    return updated;
+}
 void* APS5_VABI UnexpectedAlign(std::size_t, std::size_t) { std::abort(); }
 void* APS5_VABI UnexpectedRealign(void*, std::size_t, std::size_t) { std::abort(); }
 int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abort(); }
@@ -182,6 +341,7 @@ int main() {
     failures += Check("wpe_unicode_to_key_code", wpe_unicode_to_key_code_nid_postfix, UnicodeToKeyCode,
         sizeof(UnicodeToKeyCode) / sizeof(UnicodeToKeyCode[0]));
     failures += CheckPasteboardString();
+    failures += CheckPasteboardStringVector();
     if (failures != 0) {
         std::fprintf(stderr, "%d WPE key code cases failed\n", failures);
         return EXIT_FAILURE;
