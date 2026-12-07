@@ -641,7 +641,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 const bool stagesMatch = std::ranges::equal(graphics.stages, decoded.stages,
                     [](const PipelineInputStage& input, const GraphicsPipelineRecipe::Stage& stage) {
                         return input.stage == stage.stage && input.output == stage.identity &&
-                               input.pushConstantOffset == stage.pushConstantOffset;
+                               input.pushConstantOffset == stage.pushConstantOffset && input.Generated() == stage.generated;
                     });
                 if (!stagesMatch) return badRecord("unreadable: graphics stages differ from recipe");
                 for (auto& stage : decoded.stages) stage.identity = {};

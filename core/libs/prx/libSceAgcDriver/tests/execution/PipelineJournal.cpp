@@ -1121,6 +1121,25 @@ int main(int argc, char** argv) {
                     Require(request != contents.requests.end() && request->stage == stage.stage && request->output == stage.output && stage.output == recipe.stages[index].identity,
                             "the graphics recipe lost its recorded stage input identity");
                 }
+                {
+                    auto contradictory = graphics;
+                    auto flagged = recipe;
+                    flagged.stages.front().generated = true;
+                    contradictory.recipe = EncodeGraphicsPipelineRecipe(flagged);
+                    for (auto& stage : flagged.stages) stage.identity = {};
+                    contradictory.id = GraphicsPipelineInputId(contradictory.stages, EncodeGraphicsPipelineRecipe(flagged));
+                    const auto path = PipelineInputsPath().parent_path() / "contradictory.inputs";
+                    std::ofstream store(path, std::ios::binary);
+                    const auto write = [&](const std::vector<std::byte>& bytes) { store.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size())); };
+                    write(EncodePipelineInputsHeader());
+                    for (const auto& request : contents.requests) write(EncodePipelineInputRequest(request));
+                    write(EncodePipelineInputGraphics(contradictory));
+                    store.close();
+                    Require(store.good(), "could not write the contradictory graphics record");
+                    const auto read = ReadPipelineInputs(path);
+                    Require(read.headerValid && read.requests.size() == contents.requests.size() && read.graphics.empty(),
+                            "a graphics record whose stage disagrees with its recipe on being generated was accepted");
+                }
                 return 0;
             }
             if (computeInput) {
