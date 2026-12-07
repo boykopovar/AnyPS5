@@ -442,6 +442,18 @@ static void CheckReverseCopyLengthRejected() {
     Require(reversedWords[0] == 2 && reversedWords[1] == 1);
 }
 
+static void CheckNarrowReverseCopy() {
+    const unsigned char bytes[] = {1, 2, 3, 4, 5};
+    unsigned char reversedBytes[6] = {9, 9, 9, 9, 9, 9};
+    __std_reverse_copy_trivially_copyable_1_nid_postfix(bytes, bytes + 5, reversedBytes);
+    Require(reversedBytes[0] == 5 && reversedBytes[1] == 4 && reversedBytes[2] == 3 && reversedBytes[3] == 2 && reversedBytes[4] == 1 && reversedBytes[5] == 9);
+
+    const std::uint16_t halves[] = {0x1234, 0x5678, 0x9abc};
+    std::uint16_t reversedHalves[4] = {7, 7, 7, 7};
+    __std_reverse_copy_trivially_copyable_2_nid_postfix(halves, halves + 3, reversedHalves);
+    Require(reversedHalves[0] == 0x9abc && reversedHalves[1] == 0x5678 && reversedHalves[2] == 0x1234 && reversedHalves[3] == 7);
+}
+
 static void CheckReverseAndSwap() {
     std::uint16_t halves[] = {1, 2, 3, 4, 5};
     __std_reverse_trivially_swappable_2_nid_postfix(halves, halves + 5);
@@ -645,6 +657,7 @@ int main() {
     CheckMaxValue();
     CheckReverseAndSwap();
     CheckReverseCopyLengthRejected();
+    CheckNarrowReverseCopy();
     CheckSignedMin64Value();
     CheckInvalidRanges();
     CheckElementTies();

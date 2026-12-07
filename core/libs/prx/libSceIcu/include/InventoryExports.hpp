@@ -5,7 +5,6 @@
 extern "C" {
 
 int APS5_VABI ubrk_setUText();
-int APS5_VABI ucnv_cbFromUWriteBytes();
 int APS5_VABI ucnv_close();
 int APS5_VABI ucnv_convertEx();
 int APS5_VABI ucnv_fromUnicode();
@@ -14,9 +13,7 @@ int APS5_VABI ucnv_getName();
 int APS5_VABI ucnv_open();
 int APS5_VABI ucnv_reset();
 int APS5_VABI ucnv_setFallback();
-int APS5_VABI ucnv_setFromUCallBack();
 int APS5_VABI ucnv_setSubstChars();
-int APS5_VABI ucnv_setToUCallBack();
 int APS5_VABI ucnv_toUChars();
 int APS5_VABI ucnv_toUnicode();
 int APS5_VABI ucurr_getName();
