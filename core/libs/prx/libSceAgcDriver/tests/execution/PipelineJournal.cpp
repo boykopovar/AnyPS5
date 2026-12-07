@@ -1016,10 +1016,12 @@ void ComputeInputIdentityTests() {
     Require(check().matched == 1, "a repeated compute record hid its matching request");
     recipe.pushConstants = !pushConstants;
     writeStore(true);
-    Require(check().matched == 0, "an input with different push constants matched the journal");
+    const auto mismatchedPush = check();
+    Require(mismatchedPush.readable && mismatchedPush.compute == 1 && mismatchedPush.matched == 0, "an input with different push constants matched the journal or was not read");
     recipe.pushConstants = pushConstants;
     writeStore(false);
-    Require(check().matched == 0, "a compute input without its request matched the journal");
+    const auto missingRequest = check();
+    Require(missingRequest.readable && missingRequest.compute == 1 && missingRequest.matched == 0, "a compute input without its request matched the journal or was not read");
     writeStore(true);
     {
         std::ofstream torn(inputsPath, std::ios::binary | std::ios::app);
