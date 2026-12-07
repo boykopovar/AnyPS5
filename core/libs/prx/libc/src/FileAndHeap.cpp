@@ -1587,25 +1587,27 @@ void* APS5_VABI recallocarray_nid_postfix(void* ptr, size_t oldnmemb, size_t nme
         errno = 12;
         return nullptr;
     }
+    struct NewAllocation {
+        void* pointer;
+        ~NewAllocation() { if (pointer) free_nid_postfix(pointer); }
+    } allocation{newptr};
     if (newsize > oldsize) {
         if (oldsize != 0 && !GuestCopyIn_nid_no_patch(newptr, ptr, oldsize)) {
-            free_nid_postfix(newptr);
             errno = 14;
             return nullptr;
         }
         std::memset(static_cast<char*>(newptr) + oldsize, 0, newsize - oldsize);
     } else {
         if (newsize != 0 && !GuestCopyIn_nid_no_patch(newptr, ptr, newsize)) {
-            free_nid_postfix(newptr);
             errno = 14;
             return nullptr;
         }
     }
     if (!ZeroGuestBuffer(ptr, oldsize)) {
-        free_nid_postfix(newptr);
         errno = 14;
         return nullptr;
     }
+    allocation.pointer = nullptr;
     free_nid_postfix(ptr);
     return newptr;
 }
