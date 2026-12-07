@@ -6,12 +6,14 @@
 #include <atomic>
 #include <bit>
 #include <cmath>
+#include <cstdio>
 #include <cstring>
 #include <memory>
 #include <optional>
 #include <span>
 #include <string>
 #include <string_view>
+#include <vector>
 #include <type_traits>
 
 namespace {
@@ -157,6 +159,7 @@ void RunSamplerReductionTests(const Fields& base) {
     context.limits.maxSamplerAnisotropy = 1.0f;
     context.deviceProc = captureProc;
     context.samplerFilterMinmax = true;
+    context.samplerFilterMinmaxAcrossMips = true;
 
     const std::array<std::uint32_t, 4> capturedSampler{0x20000092u, 0x00fff000u, 0x05500000u, 0u};
     const auto captured = DecodeSamplerResource(capturedSampler);
@@ -188,11 +191,24 @@ void RunSamplerReductionTests(const Fields& base) {
     noMip.mipFilter = 0;
     Require(DecodeSamplerResource(pack(noMip)).reductionMode == VK_SAMPLER_REDUCTION_MODE_MAX_EXT, "a max sampler without mip filtering was not decoded");
     Fields linearMip = base;
-    linearMip.filterMode = 1;
-    rejectFields(linearMip, "min or max reduction with a linear mip filter");
-    linearMip.xyMagFilter = 0;
-    linearMip.xyMinFilter = 0;
-    rejectFields(linearMip, "min or max reduction with a linear mip filter");
+    linearMip.mipFilter = 2;
+    for (std::uint32_t mode = 1; mode < modes.size(); ++mode) {
+        for (const std::uint32_t filter : {0u, 1u}) {
+            linearMip.filterMode = mode;
+            linearMip.xyMagFilter = filter;
+            linearMip.xyMinFilter = filter;
+            const auto decoded = DecodeSamplerResource(pack(linearMip));
+            Require(decoded.reductionMode == modes.at(mode) && decoded.mipmapMode == VK_SAMPLER_MIPMAP_MODE_LINEAR, "a min or max sampler with a linear mip filter decoded incorrectly");
+            const auto created = createSampler(context, decoded);
+            Require(created.reductionMode == modes.at(mode), "a min or max sampler with a linear mip filter did not chain its reduction mode");
+            Require(Sampler(context, decoded).RequiresFilterMinmax(), "a min or max sampler with a linear mip filter does not require min/max filtering");
+        }
+    }
+    context.samplerFilterMinmaxAcrossMips = false;
+    reject([&] { createSampler(context, DecodeSamplerResource(pack(linearMip))); }, "lavapipe does not reduce across both levels");
+    linearMip.mipFilter = 1;
+    static_cast<void>(createSampler(context, DecodeSamplerResource(pack(linearMip))));
+    context.samplerFilterMinmaxAcrossMips = true;
 
     for (const std::uint32_t mip : {1u, 2u}) {
         Fields blendMode = base;
@@ -228,9 +244,6 @@ void RunSamplerReductionTests(const Fields& base) {
     context.limits.maxSamplerAnisotropy = 1.0f;
     anisoReduction.filterMode = 0;
     Require(DecodeSamplerResource(pack(anisoReduction)).anisotropyEnable, "anisotropic weighted-average sampler was rejected");
-    anisoReduction.filterMode = 1;
-    anisoReduction.mipFilter = 2;
-    rejectFields(anisoReduction, "min or max reduction with a linear mip filter");
 
     auto compared = captured;
     compared.compareEnable = true;
@@ -483,7 +496,20 @@ void RunSamplerCacheDegammaTests(const Fields& base) {
 
 }
 
+void RunPairedSamplerTests() {
+    const auto visited = [](std::uint64_t pairs, std::size_t samplers) {
+        std::vector<std::uint32_t> result;
+        ForEachPairedSampler(pairs, samplers, [&](std::uint32_t sampler) { result.push_back(sampler); });
+        return result;
+    };
+    const std::uint64_t pairs = (std::uint64_t{1} << 0u) | (std::uint64_t{1} << 31u) | (std::uint64_t{1} << 32u) | (std::uint64_t{1} << 40u) | (std::uint64_t{1} << 63u);
+    Require(visited(pairs, 64u) == std::vector<std::uint32_t>{0u, 31u, 32u, 40u, 63u}, "an image paired with sampler elements 32 and above did not visit them");
+    Require(visited(pairs, 33u) == std::vector<std::uint32_t>{0u, 31u, 32u}, "an image paired with sampler elements past the shader's samplers visited them");
+    Require(visited(0u, 64u).empty(), "an image paired with no sampler visited one");
+}
+
 void RunGuestSamplerResourceTests() {
+    RunPairedSamplerTests();
     Fields base;
     auto result = DecodeSamplerResource(pack(base));
     Require(result.magFilter == VK_FILTER_LINEAR && result.minFilter == VK_FILTER_LINEAR, "linear filter fields decoded incorrectly");
@@ -712,6 +738,12 @@ void RunGuestSamplerResourceTests() {
     Fields badPreclamp = base;
     badPreclamp.pointPreclamp = true;
     rejectFields(badPreclamp, "point preclamping");
+    {
+        const auto words = pack(badPreclamp);
+        char expected[48];
+        std::snprintf(expected, sizeof(expected), "(S# %08x %08x %08x %08x)", words[0], words[1], words[2], words[3]);
+        rejectFields(badPreclamp, expected);
+    }
 
     Fields anisoOverride = base;
     anisoOverride.xyMagFilter = 2;
