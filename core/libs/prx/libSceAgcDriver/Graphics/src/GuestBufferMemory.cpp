@@ -408,6 +408,14 @@ struct GrowthRun {
     std::uint64_t pinnedBytes = 0;
 };
 
+#ifdef _WIN32
+struct RetiredDirectImport {
+    std::uint64_t base;
+    std::uint64_t bytes;
+    std::shared_ptr<const std::atomic<bool>> released;
+};
+#endif
+
 struct HostImports {
     ImportsMutex mutex;
     VkDevice device = VK_NULL_HANDLE;
@@ -415,6 +423,9 @@ struct HostImports {
     PFN_vkFreeMemory freeMemory = nullptr;
     std::map<std::uint64_t, HostImport> imports;
     std::map<VkDevice, std::vector<std::shared_ptr<RetiredImport>>> parked;
+#ifdef _WIN32
+    std::vector<RetiredDirectImport> retiredDirect;
+#endif
     std::uint64_t liveBytes = 0;
     std::uint64_t labelBytes = 0;
     std::map<std::uint64_t, ImportFailure> failed;
@@ -629,6 +640,7 @@ struct RetiredImport {
         MemoryAccounting::Free(freeMemory, device, entry.memory);
 #ifdef _WIN32
         GuestArena::GuestArenaUnmapAlias_nid_postfix(entry.alias);
+        if (released != nullptr) released->store(true, std::memory_order_release);
 #endif
         if (!pinned) return;
         retiredPinnedBytes.fetch_sub(entry.pinnedBytes, std::memory_order_acq_rel);
@@ -646,7 +658,43 @@ struct RetiredImport {
     PFN_vkFreeMemory freeMemory;
     ImportNode node;
     bool pinned = false;
+#ifdef _WIN32
+    std::shared_ptr<std::atomic<bool>> released;
+#endif
 };
+
+#ifdef _WIN32
+void forgetReleasedDirectImports(HostImports& state) {
+    std::erase_if(state.retiredDirect, [](const auto& entry) { return entry.released->load(std::memory_order_acquire); });
+}
+
+void rememberRetiredDirectImport(HostImports& state, RetiredImport& holder) {
+    const auto& entry = holder.node.mapped();
+    if (entry.alias != nullptr) return;
+    forgetReleasedDirectImports(state);
+    holder.released = std::make_shared<std::atomic<bool>>(false);
+    state.retiredDirect.push_back({entry.memoryBase, entry.pinnedBytes, holder.released});
+}
+
+bool aliasOverlapsDirectImport(HostImports& state, std::uint64_t base, std::uint64_t bytes) {
+    const auto end = base + bytes;
+    const auto overlapsResident = [&](std::uint64_t importBase, std::uint64_t importBytes) {
+        const auto first = std::max(base, importBase);
+        const auto last = std::min(end, importBase + importBytes);
+        std::uintptr_t residentBase = 0;
+        std::uintptr_t residentEnd = 0;
+        return first < last && GuestArena::GuestArenaResidentSpan_nid_postfix(first, last - first, &residentBase, &residentEnd);
+    };
+    auto it = state.imports.lower_bound(base);
+    if (it != state.imports.begin()) --it;
+    for (; it != state.imports.end() && it->first < end; ++it) {
+        const auto& entry = it->second;
+        if (entry.alias == nullptr && overlapsResident(entry.memoryBase, entry.pinnedBytes)) return true;
+    }
+    forgetReleasedDirectImports(state);
+    return std::any_of(state.retiredDirect.begin(), state.retiredDirect.end(), [&](const auto& entry) { return overlapsResident(entry.base, entry.bytes); });
+}
+#endif
 
 std::uint64_t importedTotal(const HostImports& state) {
     return state.liveBytes + retiredPinnedBytes.load(std::memory_order_acquire);
@@ -707,6 +755,7 @@ void retireImport(VkDevice device, HostImports& state, std::map<std::uint64_t, H
     if (it->second.label) state.labelBytes -= std::min(state.labelBytes, it->second.pinnedBytes);
     auto holder = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, state.imports.extract(it));
 #ifdef _WIN32
+    rememberRetiredDirectImport(state, *holder);
     if (reading != nullptr) {
         holder->Pin();
         reading->retired.push_back(holder);
@@ -2535,6 +2584,12 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
     }
     if (alignment == 0 || base % alignment != 0 || bytes % alignment != 0) return nullptr;
     if (const auto limit = importMaxBytes.load(std::memory_order_relaxed); limit != 0 && bytes > limit) return nullptr;
+#ifdef _WIN32
+    if (aliasOverlapsDirectImport(state, base, bytes)) {
+        const auto pages = importPages(base, bytes);
+        if (pages.committed && !pages.writable && !pages.readOnly) return stepDown ? importAllocation(context, state, address, lease, requester, end, evict, bytes / 2) : nullptr;
+    }
+#endif
     if (const auto failed = failures.find(base); !stepDown && failed != failures.end()) {
         if (sameRun(failed->second, run)) return nullptr;
         failures.erase(failed);
@@ -2684,6 +2739,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
             state.failedBlocks.insert_or_assign(std::pair{base, bytes}, ImportFailure{base, bytes, GuestAllocations::Mapped(entry.ranges.begin(), entry.ranges.end())});
             return importAllocation(context, state, address, lease, requester, end, evict);
         }
+        if (aliasOverlapsDirectImport(state, base, bytes)) return nullptr;
         std::erase_if(state.gateRefusals, [&](const auto& refusal) { return refusal.first.first < base + bytes && base < refusal.first.first + refusal.first.second; });
         bool boundsRefused = false;
         try {
@@ -2935,6 +2991,9 @@ void refreshImports(const Context& context, HostImports& state, const GuestAlloc
             auto node = state.imports.extract(state.imports.begin());
             if (state.device != VK_NULL_HANDLE && state.destroyBuffer != nullptr && state.freeMemory != nullptr) {
                 auto parked = std::make_shared<RetiredImport>(state.device, state.destroyBuffer, state.freeMemory, std::move(node));
+#ifdef _WIN32
+                rememberRetiredDirectImport(state, *parked);
+#endif
                 parked->Pin();
                 state.parked[state.device].push_back(std::move(parked));
                 continue;

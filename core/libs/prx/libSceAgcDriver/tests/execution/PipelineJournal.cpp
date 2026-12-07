@@ -42,6 +42,7 @@
 #include <cerrno>
 #endif
 #include <array>
+#include <atomic>
 #include <utility>
 #include <bit>
 #include <chrono>
@@ -58,6 +59,7 @@
 #include <random>
 #include <span>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace AgcDriver {
@@ -379,6 +381,26 @@ ShaderRecompiler::RecompileResult CompileCompute(AgcDriver::VulkanDevice& device
     return result;
 }
 
+std::atomic<bool> backgroundCreateEntered{false};
+std::atomic<bool> cancelBackgroundCreate{false};
+std::uint64_t joinsBeforeBackgroundCreate = 0;
+std::chrono::steady_clock::time_point backgroundCreateDeadline;
+
+struct InjectedBackgroundCreateFailure : std::runtime_error {
+    InjectedBackgroundCreateFailure() : std::runtime_error("injected background pipeline creation failure") {}
+};
+
+void FailJoinedBackgroundCreate(bool background) {
+    if (!background) return;
+    backgroundCreateEntered.store(true, std::memory_order_release);
+    while (AgcDriver::VulkanDevice::ComputePipelineCounts().joined == joinsBeforeBackgroundCreate) {
+        if (cancelBackgroundCreate.load(std::memory_order_acquire)) throw std::runtime_error("the background creation fixture was cancelled");
+        if (std::chrono::steady_clock::now() >= backgroundCreateDeadline) throw std::runtime_error("the foreground dispatch did not join before the coordination deadline");
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    throw InjectedBackgroundCreateFailure{};
+}
+
 void ExpectConstantStore(const Block& block, const char* what) {
     using namespace NarrowConstantStoreFixture;
     for (std::size_t offset = 0; offset < Threads * LaneBytes; ++offset) {
@@ -406,6 +428,46 @@ void CompileReserveTest(AgcDriver::VulkanDevice& device) {
     Require(device.HasComputePipeline(shader), "the configured background reserve held up a foreground build");
     ExpectConstantStore(output, "the foreground pipeline did not run");
     AgcDriver::Graphics::FlushPipelineJournal();
+}
+
+void BackgroundCreateFallback(AgcDriver::VulkanDevice& device) {
+    using AgcDriver::VulkanDevice;
+    Block output(BlockBytes);
+    std::memset(output.data, NarrowConstantStoreFixture::Fill, output.bytes);
+    const auto code = ComputeCode(0);
+    const auto shader = CompileCompute(device, code, AddressWords(output), 32);
+    const auto address = reinterpret_cast<std::uintptr_t>(code.data());
+    const auto before = VulkanDevice::ComputePipelineCounts();
+    joinsBeforeBackgroundCreate = before.joined;
+    backgroundCreateDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+    backgroundCreateEntered.store(false, std::memory_order_relaxed);
+    cancelBackgroundCreate.store(false, std::memory_order_relaxed);
+    std::future<bool> prebuild;
+    struct ResetHook {
+        ~ResetHook() {
+            cancelBackgroundCreate.store(true, std::memory_order_release);
+            VulkanDevice::SetComputeCreateHookForTest(nullptr);
+        }
+    } reset;
+    VulkanDevice::SetComputeCreateHookForTest(&FailJoinedBackgroundCreate);
+    prebuild = std::async(std::launch::async, [&] {
+        try {
+            device.PrebuildComputePipeline(shader, address);
+        } catch (const InjectedBackgroundCreateFailure&) {
+            return true;
+        }
+        return false;
+    });
+    while (!backgroundCreateEntered.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < backgroundCreateDeadline) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    Require(backgroundCreateEntered.load(std::memory_order_acquire), "the background pipeline did not reach creation");
+    device.Dispatch(shader, 1, 1, 1, {}, address);
+    device.WaitIdle();
+    Require(prebuild.get(), "the background pipeline did not report the injected failure");
+    ExpectConstantStore(output, "the dispatch after the background create failed");
+    const auto after = VulkanDevice::ComputePipelineCounts();
+    Require(after.joined == before.joined + 1 && after.backgroundFallbacks == before.backgroundFallbacks + 1 && after.created == before.created + 1 && after.ahead == before.ahead, "the dispatch did not join the background build and create exactly one foreground pipeline");
 }
 
 void KeepVulkanDriversLoaded() {
@@ -1385,6 +1447,12 @@ void UndecodableModuleIsNotExpanded() {
 
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--background-fallback") {
+            const auto device = OpenVulkanTestDevice();
+            if (!device) return VulkanTestSkipped;
+            BackgroundCreateFallback(*device);
+            return 0;
+        }
         const bool recoverInputHeader = argc == 2 && std::string_view(argv[1]) == "--compute-input-recover-header";
         const bool computeInput = recoverInputHeader || (argc >= 2 && argc <= 3 && std::string_view(argv[1]) == "--compute-input");
         const bool stageRetry = argc == 2 && std::string_view(argv[1]) == "--graphics-input-stage-retry";
