@@ -387,6 +387,8 @@ static void CheckSincosGuestPointers() {
     Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(7.0f, &sineFloat, unmappedFloat); }));
     Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, nullptr, &cosine); }));
     Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(7.0f, &sineFloat, nullptr); }));
+    Require(rejectsKeepingErrno([&] { sincos_nid_postfix(INFINITY, unmappedDouble, &cosine); }));
+    Require(rejectsKeepingErrno([&] { sincosf_nid_postfix(INFINITY, unmappedFloat, &cosineFloat); }));
     Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, const_cast<double*>(&readOnlySine), &cosine); }));
     Require(rejectsKeepingErrno([&] { sincos_nid_postfix(7.0, &sine, const_cast<double*>(&readOnlyCosine)); }));
     Require(readOnlySine == 7.0 && readOnlyCosine == 9.0);
