@@ -1,4 +1,5 @@
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "prx/libSceFios2/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
@@ -480,6 +481,7 @@ bool UpdateParameters(const void* params) {
 
 void Terminate() {
     CancelAll();
+    ArchiveUnmountAll();
     CloseAllFiles();
     const std::lock_guard lock(Global().mutex);
     State& state = Global();
@@ -616,6 +618,7 @@ void FillStat(const FileStat& native, SceFiosStat& stat) {
 }
 
 std::int32_t StatPath(const std::string& path, SceFiosStat& stat) {
+    if (ArchiveStatPath(path, stat)) return SCE_FIOS_OK;
     FileStat native{};
     if (const int result = sceKernelStat(path.c_str(), &native); result < 0) return FromKernelError(result);
     FillStat(native, stat);

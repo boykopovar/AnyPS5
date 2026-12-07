@@ -1,10 +1,12 @@
 #include "prx/libSceFios2/include/Api.hpp"
 #include "Runtime.hpp"
+#include "Archive.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/include/Api.hpp"
 #include "prx/libkernel/File/include/File.hpp"
 #include "prx/libkernel/File/include/FileFlags.hpp"
+#include <algorithm>
 #include <cstring>
 #include <vector>
 
@@ -69,9 +71,21 @@ SceFiosOp StartOpen(const SceFiosOpAttr* attr, SceFiosDH* outDH, const char* pat
         }
         auto directory = std::make_shared<Fios::DirectoryHandle>();
         directory->path = target;
-        if (const std::int32_t error = ListNames(resolved, directory->names)) {
-            completion.error = error;
-            return;
+        const bool fromArchive = Fios::ArchiveListDirectory(resolved, directory->names);
+        if (!fromArchive) {
+            if (const std::int32_t error = ListNames(resolved, directory->names)) {
+                completion.error = error;
+                return;
+            }
+        } else {
+            std::vector<std::string> hostNames;
+            if (ListNames(resolved, hostNames) == SCE_FIOS_OK) {
+                for (const std::string& name : hostNames) {
+                    if (std::find(directory->names.begin(), directory->names.end(), name) == directory->names.end()) {
+                        directory->names.push_back(name);
+                    }
+                }
+            }
         }
         const std::uint64_t required = RequiredBytes(directory->names);
         completion.result = static_cast<std::int64_t>(required);

@@ -1,0 +1,232 @@
+#include "prx/libSceFios2/include/Api.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include <zlib.h>
+#include <algorithm>
+#include <array>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace {
+
+void Require(bool condition, int line) {
+    if (!condition) {
+        std::fprintf(stderr, "guest_fios2_archive check failed at line %d\n", line);
+        std::abort();
+    }
+}
+
+#define REQUIRE(condition) Require((condition), __LINE__)
+
+void WriteBe16(std::vector<std::uint8_t>& out, std::uint16_t value) {
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>(value & 0xffu));
+}
+
+void WriteBe32(std::vector<std::uint8_t>& out, std::uint32_t value) {
+    out.push_back(static_cast<std::uint8_t>((value >> 24) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>(value & 0xffu));
+}
+
+void WriteBe40(std::vector<std::uint8_t>& out, std::uint64_t value) {
+    out.push_back(static_cast<std::uint8_t>((value >> 32) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 24) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 16) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>((value >> 8) & 0xffu));
+    out.push_back(static_cast<std::uint8_t>(value & 0xffu));
+}
+
+struct InputEntry {
+    std::string path;
+    std::vector<std::uint8_t> data;
+    bool compress = false;
+};
+
+std::vector<std::uint8_t> BuildPsarc(const std::vector<InputEntry>& files, std::uint32_t blockSize, std::uint32_t flags) {
+    std::string manifestText;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        if (i != 0) manifestText += '\n';
+        manifestText += files[i].path;
+    }
+
+    std::vector<InputEntry> allEntries;
+    allEntries.push_back({"", std::vector<std::uint8_t>(manifestText.begin(), manifestText.end()), false});
+    for (const auto& f : files) allEntries.push_back(f);
+
+    struct BuiltEntry {
+        std::uint32_t blockStart = 0;
+        std::uint64_t uncompressedSize = 0;
+        std::vector<std::uint8_t> payload;
+    };
+
+    std::vector<std::uint16_t> blockSizes;
+    std::vector<BuiltEntry> built(allEntries.size());
+
+    for (std::size_t i = 0; i < allEntries.size(); ++i) {
+        built[i].blockStart = static_cast<std::uint32_t>(blockSizes.size());
+        built[i].uncompressedSize = allEntries[i].data.size();
+        const auto& src = allEntries[i].data;
+        for (std::size_t offset = 0; offset < src.size(); offset += blockSize) {
+            const std::size_t chunkLen = std::min<std::size_t>(blockSize, src.size() - offset);
+            if (allEntries[i].compress) {
+                uLongf destLen = compressBound(static_cast<uLong>(chunkLen));
+                std::vector<std::uint8_t> zbuf(destLen);
+                REQUIRE(compress2(zbuf.data(), &destLen, src.data() + offset, static_cast<uLong>(chunkLen), Z_BEST_COMPRESSION) == Z_OK);
+                if (destLen < chunkLen) {
+                    zbuf.resize(destLen);
+                    blockSizes.push_back(static_cast<std::uint16_t>(destLen));
+                    built[i].payload.insert(built[i].payload.end(), zbuf.begin(), zbuf.end());
+                    continue;
+                }
+            }
+            blockSizes.push_back(chunkLen == blockSize ? 0u : static_cast<std::uint16_t>(chunkLen));
+            built[i].payload.insert(built[i].payload.end(), src.begin() + static_cast<std::ptrdiff_t>(offset), src.begin() + static_cast<std::ptrdiff_t>(offset + chunkLen));
+        }
+    }
+
+    const std::uint32_t tocLength = 32u + static_cast<std::uint32_t>(built.size()) * 30u + static_cast<std::uint32_t>(blockSizes.size()) * 2u;
+    std::vector<std::uint8_t> image;
+    WriteBe32(image, 0x50534152u);
+    WriteBe16(image, 1u);
+    WriteBe16(image, 4u);
+    WriteBe32(image, 0x7a6c6962u);
+    WriteBe32(image, tocLength);
+    WriteBe32(image, 30u);
+    WriteBe32(image, static_cast<std::uint32_t>(built.size()));
+    WriteBe32(image, blockSize);
+    WriteBe32(image, flags);
+
+    std::uint64_t dataOffset = tocLength;
+    for (const auto& entry : built) {
+        for (int m = 0; m < 16; ++m) image.push_back(0);
+        WriteBe32(image, entry.blockStart);
+        WriteBe40(image, entry.uncompressedSize);
+        WriteBe40(image, dataOffset);
+        dataOffset += entry.payload.size();
+    }
+    for (const std::uint16_t sz : blockSizes) WriteBe16(image, sz);
+    REQUIRE(image.size() == tocLength);
+    for (const auto& entry : built) image.insert(image.end(), entry.payload.begin(), entry.payload.end());
+    return image;
+}
+
+void WriteFile(const std::filesystem::path& path, const std::vector<std::uint8_t>& bytes) {
+    std::ofstream stream(path, std::ios::binary | std::ios::trunc);
+    REQUIRE(stream.is_open());
+    stream.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    REQUIRE(stream.good());
+}
+
+} // namespace
+
+int main() {
+    const auto tempRoot = std::filesystem::temp_directory_path() / "anyps5_fios2_archive_test";
+    std::filesystem::remove_all(tempRoot);
+    std::filesystem::create_directories(tempRoot);
+
+    const std::string textPayload = "hello from psarc archive!";
+    std::vector<std::uint8_t> bigPayload(10000);
+    for (std::size_t i = 0; i < bigPayload.size(); ++i) bigPayload[i] = static_cast<std::uint8_t>((i * 13u + (i / 64u)) & 0xffu);
+
+    const auto psarc1Path = tempRoot / "base.psarc";
+    WriteFile(psarc1Path, BuildPsarc({
+        {"hello.txt", std::vector<std::uint8_t>(textPayload.begin(), textPayload.end()), false},
+        {"assets/mesh.bin", bigPayload, true},
+    }, 4096u, 2u));
+
+    const std::string overrideText = "override from higher priority archive";
+    const auto psarc2Path = tempRoot / "patch.psarc";
+    WriteFile(psarc2Path, BuildPsarc({
+        {"hello.txt", std::vector<std::uint8_t>(overrideText.begin(), overrideText.end()), true},
+    }, 4096u, 2u));
+
+    const std::string psarc1 = psarc1Path.string();
+    const std::string psarc2 = psarc2Path.string();
+
+    SceFiosSize mountSize = 0;
+    const SceFiosSize returnedSize = sceFiosArchiveGetMountBufferSizeSync(nullptr, psarc1.c_str(), &mountSize);
+    REQUIRE(returnedSize > 32 && returnedSize == mountSize);
+
+    std::vector<std::uint8_t> mountBuf1(static_cast<std::size_t>(mountSize));
+    SceFiosFH archive1 = 0;
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive1, psarc1.c_str(), "/pak", mountBuf1.data(), mountBuf1.size() - 1, nullptr, 5) == SCE_FIOS_ERROR_BAD_SIZE);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive1, psarc1.c_str(), "/pak", mountBuf1.data(), mountBuf1.size(), nullptr, 0x80) == SCE_FIOS_ERROR_BAD_ORDER);
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive1, psarc1.c_str(), "/pak", mountBuf1.data(), mountBuf1.size(), nullptr, 5) == SCE_FIOS_OK);
+    REQUIRE(archive1 > 0);
+
+    REQUIRE(sceFiosExistsSync(nullptr, "/pak/hello.txt"));
+    REQUIRE(sceFiosFileExistsSync(nullptr, "/pak/HELLO.TXT"));
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, "/pak"));
+    REQUIRE(sceFiosDirectoryExistsSync(nullptr, "/pak/assets"));
+    REQUIRE(sceFiosFileGetSizeSync(nullptr, "/pak/assets/mesh.bin") == static_cast<SceFiosSize>(bigPayload.size()));
+
+    SceFiosStat stat{};
+    REQUIRE(sceFiosStatSync(nullptr, "/pak/assets/mesh.bin", &stat) == SCE_FIOS_OK);
+    REQUIRE(stat.fileSize == static_cast<SceFiosOffset>(bigPayload.size()) && (stat.statFlags & SCE_FIOS_STAT_DIRECTORY) == 0);
+
+    std::vector<std::uint8_t> readBack(bigPayload.size());
+    REQUIRE(sceFiosFileReadSync(nullptr, "/pak/assets/mesh.bin", readBack.data(), static_cast<SceFiosSize>(readBack.size()), 0) == static_cast<SceFiosSize>(bigPayload.size()));
+    REQUIRE(readBack == bigPayload);
+
+    SceFiosFH fh = 0;
+    SceFiosOpenParams writeParams{};
+    writeParams.openFlags = SCE_FIOS_O_WRITE;
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, "/pak/hello.txt", &writeParams) == SCE_FIOS_ERROR_READ_ONLY);
+
+    REQUIRE(sceFiosFHOpenSync(nullptr, &fh, "/pak/assets/mesh.bin", nullptr) == SCE_FIOS_OK);
+    REQUIRE(sceFiosFHGetSize(fh) == static_cast<SceFiosSize>(bigPayload.size()));
+    REQUIRE(sceFiosFHSeek(fh, 5000, SCE_FIOS_SEEK_SET) == 5000);
+    REQUIRE(sceFiosFHTell(fh) == 5000);
+    std::array<std::uint8_t, 512> slice{};
+    REQUIRE(sceFiosFHReadSync(nullptr, fh, slice.data(), static_cast<SceFiosSize>(slice.size())) == static_cast<SceFiosSize>(slice.size()));
+    REQUIRE(std::memcmp(slice.data(), bigPayload.data() + 5000, slice.size()) == 0);
+    REQUIRE(sceFiosFHTell(fh) == 5512);
+    REQUIRE(sceFiosFHPreadSync(nullptr, fh, slice.data(), static_cast<SceFiosSize>(slice.size()), 123) == static_cast<SceFiosSize>(slice.size()));
+    REQUIRE(std::memcmp(slice.data(), bigPayload.data() + 123, slice.size()) == 0);
+    REQUIRE(sceFiosFHCloseSync(nullptr, fh) == SCE_FIOS_OK);
+
+    SceFiosDH dh = 0;
+    std::array<std::uint8_t, 4096> dirBuf{};
+    SceFiosBuffer fiosBuf{dirBuf.data(), dirBuf.size()};
+    REQUIRE(sceFiosDHOpenSync(nullptr, &dh, "/pak", fiosBuf) == SCE_FIOS_OK);
+    std::vector<std::string> listed;
+    for (;;) {
+        SceFiosDirEntry entry{};
+        const int r = sceFiosDHReadSync(nullptr, dh, &entry);
+        if (r == SCE_FIOS_ERROR_EOF) break;
+        REQUIRE(r == SCE_FIOS_OK);
+        listed.emplace_back(entry.fullPath + entry.offsetToName, entry.nameLength);
+    }
+    REQUIRE(sceFiosDHCloseSync(nullptr, dh) == SCE_FIOS_OK);
+    REQUIRE(std::find(listed.begin(), listed.end(), "hello.txt") != listed.end());
+    REQUIRE(std::find(listed.begin(), listed.end(), "assets") != listed.end());
+
+    const SceFiosSize size2 = sceFiosArchiveGetMountBufferSizeSync(nullptr, psarc2.c_str(), nullptr);
+    REQUIRE(size2 > 32);
+    std::vector<std::uint8_t> mountBuf2(static_cast<std::size_t>(size2));
+    SceFiosFH archive2 = 0;
+    REQUIRE(sceFiosArchiveMountWithOrderSync(nullptr, &archive2, psarc2.c_str(), "/pak", mountBuf2.data(), mountBuf2.size(), nullptr, 1) == SCE_FIOS_OK);
+    std::string textOut(overrideText.size(), '\0');
+    REQUIRE(sceFiosFileReadSync(nullptr, "/pak/hello.txt", textOut.data(), static_cast<SceFiosSize>(textOut.size()), 0) == static_cast<SceFiosSize>(overrideText.size()));
+    REQUIRE(textOut == overrideText);
+
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive2) == SCE_FIOS_OK);
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive2) == SCE_FIOS_ERROR_BAD_FH);
+    std::string baseOut(textPayload.size(), '\0');
+    REQUIRE(sceFiosFileReadSync(nullptr, "/pak/hello.txt", baseOut.data(), static_cast<SceFiosSize>(baseOut.size()), 0) == static_cast<SceFiosSize>(textPayload.size()));
+    REQUIRE(baseOut == textPayload);
+
+    REQUIRE(sceFiosArchiveUnmountSync(nullptr, archive1) == SCE_FIOS_OK);
+    REQUIRE(!sceFiosExistsSync(nullptr, "/pak/hello.txt"));
+
+    std::filesystem::remove_all(tempRoot);
+    return 0;
+}
