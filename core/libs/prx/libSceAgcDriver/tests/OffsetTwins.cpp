@@ -203,6 +203,37 @@ void SameAddressIsNotATwin() {
     Check(!table.Note(0x1000, changed.Words()), "new code at the same address was reported as its own twin");
 }
 
+void AddressWithNewOffsetsIsCountedOnce() {
+    OffsetTwinTable table;
+    Program second;
+    second.dwordOffset = 0xf4;
+    Program third;
+    third.dwordOffset = 0xf8;
+    Check(!table.Note(0x1000, Program{}.Words()), "the first program of its code was reported");
+    Check(table.Note(0x2000, second.Words()).has_value(), "the second copy was not reported");
+    Check(!table.Note(0x2000, third.Words()), "an address was reported twice");
+    const auto line = table.Note(0x3000, third.Words());
+    Check(line.has_value(), "a third set of offsets at a new address was not reported");
+    Check(line->ends_with("copies of this code: 3; families so far: 1 with 2 extra copies"), "the third set of offsets was not counted once");
+    Check(!table.Note(0x4000, third.Words()), "a known set of offsets at a new address was reported");
+}
+
+void UndecodableCodeIsNotReportedAndDoesNotThrow() {
+    const auto words = Program{}.Words();
+    std::optional<std::vector<std::uint32_t>> undecodable;
+    for (std::size_t word = 0; word < FooterStart && !undecodable; ++word) {
+        for (int bit = 0; bit < 32 && !undecodable; ++bit) {
+            auto flipped = words;
+            flipped[word] ^= 1u << bit;
+            if (!HashOf(flipped)) undecodable = flipped;
+        }
+    }
+    Check(undecodable.has_value(), "no single-bit change made the test program undecodable");
+    OffsetTwinTable table;
+    Check(!table.Note(0x1000, words), "the first program of its code was reported");
+    Check(!table.Note(0x2000, *undecodable), "undecodable code was reported");
+}
+
 }
 
 int main() {
@@ -213,6 +244,8 @@ int main() {
         FamiliesAreCountedApart();
         OtherDifferencesAreNotReported();
         SameAddressIsNotATwin();
+        AddressWithNewOffsetsIsCountedOnce();
+        UndecodableCodeIsNotReportedAndDoesNotThrow();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
         return 1;

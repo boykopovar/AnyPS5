@@ -30,9 +30,11 @@ OffsetMaskedCode MaskImmediateOffsets(std::span<const std::uint32_t> code);
 
 class OffsetTwinTable {
 public:
-    std::optional<std::string> Note(std::uint64_t address, std::span<const std::uint32_t> code);
+    std::optional<std::string> Note(std::uint64_t address, std::span<const std::uint32_t> code) noexcept;
 
 private:
+    std::optional<std::string> Record(std::uint64_t address, std::span<const std::uint32_t> code);
+
     struct First {
         std::uint64_t address;
         std::size_t words;
