@@ -240,11 +240,36 @@ void TestEof(const Fixture& fixture) {
 }
 
 #ifdef _WIN32
+bool IsDotOrDotDot(const wchar_t* name) {
+    return name[0] == L'.' && (name[1] == 0 || (name[1] == L'.' && name[2] == 0));
+}
+
+void RemoveExtendedTree(const std::filesystem::path& root) {
+    const auto ext = L"\\\\?\\" + root.wstring();
+    const DWORD attrs = GetFileAttributesW(ext.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES) return;
+    if ((attrs & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+        Require(DeleteFileW(ext.c_str()) != 0, "cannot delete leftover long path file");
+        return;
+    }
+    WIN32_FIND_DATAW findData{};
+    const HANDLE find = FindFirstFileW((ext + L"\\*").c_str(), &findData);
+    if (find != INVALID_HANDLE_VALUE) {
+        do {
+            if (IsDotOrDotDot(findData.cFileName)) continue;
+            RemoveExtendedTree(root / findData.cFileName);
+        } while (FindNextFileW(find, &findData) != 0);
+        FindClose(find);
+    }
+    Require(RemoveDirectoryW(ext.c_str()) != 0, "cannot remove leftover long directory");
+}
+
 void TestLongEof() {
     constexpr std::size_t payloadBytes = 100;
     std::vector<std::filesystem::path> directories{std::filesystem::current_path() / "apr_long"};
     while (directories.back().native().size() < MAX_PATH + 16) directories.push_back(directories.back() / std::wstring(40, L'a'));
     const auto extended = [](const std::filesystem::path& path) { return L"\\\\?\\" + path.wstring(); };
+    RemoveExtendedTree(directories.front());
     for (const auto& directory : directories) Require(CreateDirectoryW(extended(directory).c_str(), nullptr) != 0, "cannot create the long directory");
     const auto file = directories.back() / L"payload.bin";
     const HANDLE handle = CreateFileW(extended(file).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
@@ -267,11 +292,15 @@ void TestLongEof() {
     } catch (const std::exception& caught) {
         error = caught.what();
     }
-    DeleteFileW(extended(file).c_str());
-    for (auto it = directories.rbegin(); it != directories.rend(); ++it) RemoveDirectoryW(extended(*it).c_str());
+    const bool deletedFile = DeleteFileW(extended(file).c_str()) != 0;
+    bool removedDirs = true;
+    for (auto it = directories.rbegin(); it != directories.rend(); ++it) {
+        if (RemoveDirectoryW(extended(*it).c_str()) == 0) removedDirs = false;
+    }
     Require(wrote, "cannot write the long path file");
     Require(resolved, "cannot resolve the long path APR file");
     Require(error.empty(), "APR read of the long path file failed");
+    Require(deletedFile && removedDirs, "cannot clean up the long path APR fixture");
     Require(storage.front() == 0xCC && storage.back() == 0xCC, "APR wrote outside the requested range");
     for (std::size_t index = 0; index < 2 * payloadBytes; ++index) {
         const auto expected = index < payloadBytes ? FileByte(index) : std::uint8_t{0};
@@ -955,7 +984,9 @@ void TestConcurrentBatch(const Fixture& fixture) {
         Append(commands, Apr::CommandHeader{Apr::Opcode::PopMarker, sizeof(Apr::CommandHeader)});
 
         alignas(8) std::uint64_t barrierFlag = 0;
-        Append(commands, WriteValue(&barrierFlag, 0x123456789abcdef0ull));
+        constexpr std::uint64_t barrierMarker = 0x123456789abcdef0ull;
+        Append(commands, WriteValue(&barrierFlag, barrierMarker));
+        Append(commands, WriteValue(reinterpret_cast<std::uint64_t*>(slices[0].ptr), barrierMarker));
 
         for (std::size_t k = 0; k < 8; ++k) {
             std::uint8_t* dst = storage.Data() + (8u << 20u) + 64u + k * slotStride;
@@ -972,8 +1003,15 @@ void TestConcurrentBatch(const Fixture& fixture) {
         std::uint32_t id = 0;
         Require(sceKernelAprSubmitCommandBufferAndGetId(&buffer, 0, &id) == 0 && id != 0, "concurrent batch submit failed");
         Require(sceKernelAprWaitCommandBuffer(id) == 0, "concurrent batch returned nonzero status");
-        Require(LoadValue(&barrierFlag) == 0x123456789abcdef0ull, "concurrent batch barrier write did not run");
-        for (std::size_t i = 0; i < 20; ++i) CheckRange(slices[i].ptr, slices[i].offset, slices[i].size, FileBytes, "concurrent batch slice mismatch");
+        Require(LoadValue(&barrierFlag) == barrierMarker, "concurrent batch barrier write did not run");
+        Require(LoadValue(reinterpret_cast<std::uint64_t*>(slices[0].ptr)) == barrierMarker,
+                "completion store did not overwrite the read destination");
+        Require(slices[0].ptr[-1] == 0xA5 && slices[0].ptr[slices[0].size] == 0x5A, "slice 0 sentinel corrupted");
+        for (std::size_t j = 8; j < slices[0].size; ++j) {
+            const auto expected = slices[0].offset + j < FileBytes ? FileByte(slices[0].offset + j) : std::uint8_t{0};
+            Require(slices[0].ptr[j] == expected, "slice 0 tail mismatch");
+        }
+        for (std::size_t i = 1; i < 20; ++i) CheckRange(slices[i].ptr, slices[i].offset, slices[i].size, FileBytes, "concurrent batch slice mismatch");
         Require(gatherDst[-1] == 0xA5 && gatherDst[62768u] == 0x5A, "gather chain wrote out of bounds");
         for (std::size_t i = 20; i <= 22; ++i) {
             for (std::size_t j = 0; j < slices[i].size; ++j) Require(slices[i].ptr[j] == FileByte(slices[i].offset + j), "gather chain byte mismatch");
@@ -1091,6 +1129,117 @@ void TestConcurrentBatch(const Fixture& fixture) {
         throw;
     }
     std::filesystem::remove(swapPath, cleanupErr);
+
+    const char* replacePath = "apr_replace.bin";
+    const char* backupPath = "apr_replace.bak";
+    std::filesystem::remove(replacePath, cleanupErr);
+    std::filesystem::remove(backupPath, cleanupErr);
+    try {
+        {
+            std::ofstream out(replacePath, std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'A');
+            out.close();
+            Require(!out.fail(), "cannot create replace test file");
+        }
+        std::uint32_t replaceId = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&replacePath, 1, &replaceId, &failed) == 0 && failed == 0, "cannot resolve replace test file");
+        std::vector<std::uint8_t> buf(4096, 0);
+        Fixture::ReadFile(replaceId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'A'; }), "initial replace file read mismatch");
+        std::filesystem::rename(replacePath, backupPath);
+        {
+            std::ofstream out(replacePath, std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'B');
+            out.close();
+            Require(!out.fail(), "cannot recreate replaced test file");
+        }
+        std::fill(buf.begin(), buf.end(), 0xCC);
+        Fixture::ReadFile(replaceId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'B'; }), "replaced file still returned old linked content");
+    } catch (...) {
+        std::filesystem::remove(replacePath, cleanupErr);
+        std::filesystem::remove(backupPath, cleanupErr);
+        throw;
+    }
+    std::filesystem::remove(replacePath, cleanupErr);
+    std::filesystem::remove(backupPath, cleanupErr);
+
+    const std::filesystem::path dirA = "apr_dir_a";
+    const std::filesystem::path dirB = "apr_dir_b";
+    std::filesystem::remove_all(dirA, cleanupErr);
+    std::filesystem::remove_all(dirB, cleanupErr);
+    try {
+        std::filesystem::create_directories(dirA);
+        {
+            std::ofstream out(dirA / "item.bin", std::ios::binary | std::ios::trunc);
+            out << std::string(4096, 'D');
+            out.close();
+            Require(!out.fail(), "cannot create dir rename test file");
+        }
+        const std::string itemGuest = "apr_dir_a/item.bin";
+        const char* itemPtr = itemGuest.c_str();
+        std::uint32_t itemId = 0;
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(&itemPtr, 1, &itemId, &failed) == 0 && failed == 0, "cannot resolve dir rename test file");
+        std::vector<std::uint8_t> buf(4096, 0);
+        Fixture::ReadFile(itemId, buf.data(), buf.size(), 0);
+        Require(std::all_of(buf.begin(), buf.end(), [](std::uint8_t b) { return b == 'D'; }), "dir rename file read mismatch");
+        Require(sceKernelRename("apr_dir_a", "apr_dir_b") == 0, "directory rename after APR read failed");
+        Require(std::filesystem::exists(dirB / "item.bin"), "renamed directory did not contain item.bin");
+    } catch (...) {
+        std::filesystem::remove_all(dirA, cleanupErr);
+        std::filesystem::remove_all(dirB, cleanupErr);
+        throw;
+    }
+    std::filesystem::remove_all(dirA, cleanupErr);
+    std::filesystem::remove_all(dirB, cleanupErr);
+
+    const std::filesystem::path appDir = std::filesystem::current_path() / "apr_app0_lru";
+    std::filesystem::remove_all(appDir, cleanupErr);
+    try {
+        std::filesystem::create_directories(appDir);
+        constexpr std::size_t fileCount = 70;
+        std::vector<std::string> guestPaths;
+        std::vector<const char*> pathPtrs;
+        std::vector<std::uint32_t> fileIds(fileCount, 0);
+        guestPaths.reserve(fileCount);
+        pathPtrs.reserve(fileCount);
+        for (std::size_t i = 0; i < fileCount; ++i) {
+            const std::string name = "f" + std::to_string(i) + ".bin";
+            std::ofstream out(appDir / name, std::ios::binary | std::ios::trunc);
+            out << std::string(512, static_cast<char>(0x30 + (i % 64)));
+            out.close();
+            Require(!out.fail(), "cannot create /app0 LRU test file");
+            guestPaths.push_back("/app0/" + name);
+            pathPtrs.push_back(guestPaths.back().c_str());
+        }
+        AddPathAlias_nid_no_patch("/app0", appDir.string().c_str());
+        std::uint32_t failed = 0;
+        Require(sceKernelAprResolveFilepathsToIds(pathPtrs.data(), static_cast<std::uint32_t>(fileCount), fileIds.data(), &failed) == 0 && failed == 0,
+                "cannot resolve /app0 LRU test files");
+        std::array<std::uint8_t, 512> one{};
+        for (std::size_t i = 0; i < fileCount; ++i) {
+            one.fill(0);
+            Fixture::ReadFile(fileIds[i], one.data(), one.size(), 0);
+            const auto expected = static_cast<std::uint8_t>(0x30 + (i % 64));
+            Require(std::all_of(one.begin(), one.end(), [expected](std::uint8_t b) { return b == expected; }),
+                    "/app0 LRU read content mismatch");
+        }
+        one.fill(0);
+        Fixture::ReadFile(fileIds[0], one.data(), one.size(), 0);
+        Require(std::all_of(one.begin(), one.end(), [](std::uint8_t b) { return b == 0x30; }),
+                "/app0 evicted entry re-read mismatch");
+        RemovePathAlias_nid_no_patch("/app0");
+        Fixture::ReadFile(fixture.Id(), one.data(), 16, 0);
+    } catch (...) {
+        RemovePathAlias_nid_no_patch("/app0");
+        std::uint8_t dummy[16]{};
+        Fixture::ReadStatus(fixture.Id(), dummy, sizeof(dummy), 0);
+        std::filesystem::remove_all(appDir, cleanupErr);
+        throw;
+    }
+    std::filesystem::remove_all(appDir);
 }
 
 std::uint64_t NextRng(std::uint64_t& state) {
