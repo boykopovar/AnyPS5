@@ -258,7 +258,7 @@ static const char** MapStraddlingSlot(const char* contents) {
     Require(pages != MAP_FAILED, "allocate the straddling page pair");
 #endif
     auto* slot = reinterpret_cast<const char**>(pages + PageSize() - sizeof(const char*) / 2);
-    *slot = contents;
+    std::memcpy(slot, &contents, sizeof(contents));
 #ifdef _WIN32
     DWORD previous = 0;
     Require(VirtualProtect(pages + PageSize(), PageSize(), PAGE_READONLY, &previous) != 0, "protect the second page read-only");
@@ -340,7 +340,8 @@ static void CheckCheckedRanges() {
         "mbsrtowcs completes a length query through a read-only source slot");
 
     auto* straddlingSlot = MapStraddlingSlot(text);
-    const void* entrySlot = *straddlingSlot;
+    const char* entrySlot = nullptr;
+    std::memcpy(&entrySlot, straddlingSlot, sizeof(entrySlot));
     std::memset(wide, 0xcc, sizeof(wide));
     std::memset(state, 0, sizeof(state));
     Require(faults([&] { mbsrtowcs_nid_postfix(wide, straddlingSlot, 4, state); }),
