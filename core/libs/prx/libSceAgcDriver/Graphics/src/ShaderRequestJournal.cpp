@@ -59,7 +59,7 @@ static_assert(sizeof(ShaderRecompiler::ShaderVertexResourceDestination) == 16, "
 static_assert(sizeof(ShaderRecompiler::ShaderVertexStageInfo) == 1064, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::ShaderFloatMode) == 8, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::BindingLayout) == 16, "BindingLayout changed: update ShaderRequestJournal codec");
-static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 40, "MeshConfiguration changed: update ShaderRequestJournal codec");
+static_assert(sizeof(ShaderRecompiler::MeshConfiguration) == 44, "MeshConfiguration changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::TessellationConfiguration) == 40, "TessellationConfiguration changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::FragmentParameter) == 16, "FragmentParameter changed: update ShaderRequestJournal codec");
 static_assert(sizeof(ShaderRecompiler::BarycentricEmulation) == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
@@ -95,7 +95,7 @@ static_assert(fieldCount<ShaderRecompiler::ShaderVertexResourceDestination>() ==
 static_assert(fieldCount<ShaderRecompiler::ShaderVertexStageInfo>() == 12, "ShaderVertexStageInfo changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::ShaderFloatMode>() == 4, "ShaderFloatMode changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BindingLayout>() == 4, "BindingLayout changed: update ShaderRequestJournal codec");
-static_assert(fieldCount<ShaderRecompiler::MeshConfiguration>() == 10, "MeshConfiguration changed: update ShaderRequestJournal codec");
+static_assert(fieldCount<ShaderRecompiler::MeshConfiguration>() == 11, "MeshConfiguration changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::TessellationConfiguration>() == 11, "TessellationConfiguration changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::FragmentParameter>() == 8, "FragmentParameter changed: update ShaderRequestJournal codec");
 static_assert(fieldCount<ShaderRecompiler::BarycentricEmulation>() == 4, "BarycentricEmulation changed: update ShaderRequestJournal codec");
@@ -713,6 +713,7 @@ void encodeMesh(Writer& writer, const ShaderRecompiler::MeshConfiguration& mesh)
     writer.U32(mesh.provokingVertex);
     writer.U32(mesh.esgsItemSize);
     writer.U32(mesh.outputPrimitiveSize);
+    writer.U32(mesh.verticesPerPrimitive);
 }
 
 void decodeMesh(Reader& reader, ShaderRecompiler::MeshConfiguration& mesh) {
@@ -727,6 +728,7 @@ void decodeMesh(Reader& reader, ShaderRecompiler::MeshConfiguration& mesh) {
     mesh.provokingVertex = reader.U32();
     mesh.esgsItemSize = reader.U32();
     mesh.outputPrimitiveSize = reader.U32();
+    mesh.verticesPerPrimitive = reader.U32();
 }
 
 void encodeTessellation(Writer& writer, const ShaderRecompiler::TessellationConfiguration& tessellation) {
