@@ -47,11 +47,72 @@ long long APS5_VABI strtonum_nid_postfix(const char* text, long long minimum, lo
 
 char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     if (buffer == nullptr) throw std::invalid_argument("basename_r: null buffer");
-    std::string_view name = path && *path ? path : ".";
-    while (name.size() > 1 && name.back() == '/') name.remove_suffix(1);
-    if (name != "/") {
-        const auto separator = name.find_last_of('/');
-        if (separator != std::string_view::npos) name.remove_prefix(separator + 1);
+    std::string component;
+    std::string previous;
+    bool componentTooLong = false;
+    bool previousTooLong = false;
+    bool sawByte = false;
+    bool sawNonSlash = false;
+    const auto finishComponent = [&] {
+        if (component.empty() && !componentTooLong) return;
+        previous = std::move(component);
+        previousTooLong = componentTooLong;
+        component.clear();
+        componentTooLong = false;
+    };
+    const auto consume = [&](char value) {
+        if (value == '\0') return true;
+        sawByte = true;
+        if (value == '/') {
+            finishComponent();
+            return false;
+        }
+        sawNonSlash = true;
+        if (!componentTooLong) {
+            if (component.size() == 1023) componentTooLong = true;
+            else component.push_back(value);
+        }
+        return false;
+    };
+    std::string_view name = ".";
+    if (path != nullptr) {
+        std::array<char, 256> bytes;
+        const auto start = reinterpret_cast<std::uintptr_t>(path);
+        std::size_t offset = 0;
+        bool complete = false;
+        while (!complete) {
+            if (start > UINTPTR_MAX - offset) { errno = 14; return nullptr; }
+            const auto address = start + offset;
+            const auto count = (std::min)(bytes.size(), static_cast<std::size_t>(UINTPTR_MAX - address));
+            if (count == 0) { errno = 14; return nullptr; }
+            if (GuestCopyIn_nid_no_patch(bytes.data(), reinterpret_cast<const void*>(address), count)) {
+                for (std::size_t index = 0; index < count; ++index) {
+                    if (consume(bytes[index])) {
+                        complete = true;
+                        offset += index + 1;
+                        break;
+                    }
+                }
+                if (!complete) offset += count;
+            } else {
+                char value = 0;
+                if (!GuestCopyIn_nid_no_patch(&value, reinterpret_cast<const void*>(address), sizeof(value))) {
+                    errno = 14;
+                    return nullptr;
+                }
+                complete = consume(value);
+                ++offset;
+            }
+        }
+        if (!sawByte) name = ".";
+        else if (!sawNonSlash) name = "/";
+        else if (!component.empty() || componentTooLong) {
+            if (componentTooLong) { errno = 63; return nullptr; }
+            name = component;
+        } else {
+            if (previousTooLong) { errno = 63; return nullptr; }
+            name = previous;
+        }
     }
     if (name.size() >= 1024) { errno = 63; return nullptr; }
     const std::string text(name);
