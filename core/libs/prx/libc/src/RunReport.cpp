@@ -6,6 +6,7 @@
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -594,13 +595,26 @@ std::vector<std::string> CommandLineArguments() {
     return arguments;
 }
 
+namespace {
+
+std::string UpperRecipeName(std::string_view name) {
+    std::string upper(name);
+    for (auto& character : upper) {
+        if (character >= 'a' && character <= 'z') character = static_cast<char>(character - 'a' + 'A');
+    }
+    return upper;
+}
+
+}
+
 bool RecipeVariableAllowed(std::string_view name) {
-    if (!name.starts_with("ANYPS5_")) return false;
-    const auto upper = [&](std::string_view text) {
-        std::string result(text);
-        for (auto& character : result) character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
-        return result;
-    }(name);
+    const auto upper = UpperRecipeName(name);
+#ifdef _WIN32
+    const std::string_view matchingName = upper;
+#else
+    const std::string_view matchingName = name;
+#endif
+    if (!matchingName.starts_with("ANYPS5_")) return false;
     for (const char* secret : {"TOKEN", "KEY", "PASSWORD", "PASSCODE", "SECRET", "CREDENTIAL", "COOKIE", "AUTH", "SESSION", "LOGIN"}) {
         if (upper.find(secret) != std::string::npos) return false;
     }
@@ -642,7 +656,8 @@ EnvironmentVariables ProcessEnvironment() {
         const auto equals = entry.find('=');
         if (equals == std::string::npos || equals == 0u) continue;
         const auto name = entry.substr(0, equals);
-        if (RecipeVariableAllowed(name)) all.emplace_back(name, entry.substr(equals + 1u));
+        if (!RecipeVariableAllowed(name) || std::ranges::any_of(all, [&](const auto& kept) { return kept.first == name; })) continue;
+        all.emplace_back(name, entry.substr(equals + 1u));
     }
     return RecipeEnvironment(all);
 }
@@ -650,7 +665,12 @@ EnvironmentVariables ProcessEnvironment() {
 std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
     std::vector<std::string> names;
     for (const auto& [name, value] : environment) {
-        if (name != "ANYPS5_INPUT_CONFIG" || value.empty()) continue;
+#ifdef _WIN32
+        const bool inputConfig = UpperRecipeName(name) == "ANYPS5_INPUT_CONFIG";
+#else
+        const bool inputConfig = name == "ANYPS5_INPUT_CONFIG";
+#endif
+        if (!inputConfig || value.empty()) continue;
         const auto leaf = fs::path(value).filename().string();
         if (!leaf.empty()) names.push_back(leaf);
     }
@@ -1757,8 +1777,10 @@ void Collector::Finish(Exit exit, Stop stop, std::optional<std::int64_t> exitCod
                 }
             }
             if (exit != Exit::Abort) {
-                if (written) std::fprintf(stderr, "[run-report] wrote %s\n", reportPath.filename().string().c_str());
-                else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
+                if (written) {
+                    const auto shown = reportPath.u8string();
+                    std::fprintf(stderr, "[run-report] wrote %s\n", reinterpret_cast<const char*>(shown.c_str()));
+                } else std::fprintf(stderr, "[run-report] could not write %s: %s\n", reportPath.filename().string().c_str(), error.c_str());
             }
         } catch (const std::exception& failure) {
             if (exit != Exit::Abort) std::fprintf(stderr, "[run-report] could not write the report: %s\n", failure.what());
@@ -1826,6 +1848,10 @@ bool GameProcess() {
 }
 
 bool StartRunReport() noexcept {
+    const struct ErrnoGuard {
+        int saved = errno;
+        ~ErrnoGuard() { errno = saved; }
+    } restoreErrno{};
     try {
         const char* environment = std::getenv("APS5_REPORT");
         const auto arguments = RunReport::CommandLineArguments();

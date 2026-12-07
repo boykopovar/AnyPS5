@@ -1,5 +1,6 @@
 #include "prx/libc/include/CallTrace.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/CommandLineArgument.hpp"
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -242,7 +243,7 @@ int main(int argc, char** argv) {
     Require(alias(1, 2, 3, 4, 5, 6, 7, 8) == Integers(1, 2, 3, 4, 5, 6, 7, 8));
 
     Require(Traced(&Unlabeled, "Unlabeled", "") == &Unlabeled);
-    const auto executable = std::filesystem::path(argv[0]).filename().string();
+    const auto executable = ArgumentPath(argv, 0).filename().string();
 #ifdef _WIN32
     Require(_putenv_s("APS5_TRACE_CALLS", executable.c_str()) == 0);
 #else
