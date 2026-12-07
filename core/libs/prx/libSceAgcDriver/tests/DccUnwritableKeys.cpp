@@ -29,7 +29,6 @@ namespace {
 using namespace AgcDriver::Graphics;
 
 constexpr int VulkanTestSkipped = 77;
-constexpr std::uint8_t ClearKey = 0x00;
 constexpr std::uint32_t Stale = 0x5a5a5a5au;
 constexpr std::size_t PageBytes = 4096;
 
@@ -38,6 +37,8 @@ struct Case {
     std::uint32_t width;
     std::uint32_t height;
     std::size_t writableKeyBytes;
+    std::uint8_t key;
+    bool retries;
 };
 
 constexpr std::size_t SurfaceCapacity = 6u << 20;
@@ -62,18 +63,18 @@ ColorTarget target(const Case& scenario) {
     return color;
 }
 
-void reserveKeys(std::size_t keyBytes, std::size_t writableBytes) {
+void reserveKeys(std::size_t keyBytes, std::size_t writableBytes, std::uint8_t key) {
 #ifdef _WIN32
     Keys = static_cast<std::uint8_t*>(VirtualAlloc(nullptr, KeyCapacity, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
     Require(Keys != nullptr, "allocating the DCC keys");
-    std::memset(Keys, ClearKey, keyBytes);
+    std::memset(Keys, key, keyBytes);
     DWORD previous = 0;
     if (writableBytes < KeyCapacity) Require(VirtualProtect(Keys + writableBytes, KeyCapacity - writableBytes, PAGE_READONLY, &previous) != 0, "removing write access from the DCC keys");
 #else
     void* mapped = mmap(nullptr, KeyCapacity, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     Require(mapped != MAP_FAILED, "allocating the DCC keys");
     Keys = static_cast<std::uint8_t*>(mapped);
-    std::memset(Keys, ClearKey, keyBytes);
+    std::memset(Keys, key, keyBytes);
     if (writableBytes < KeyCapacity) Require(mprotect(Keys + writableBytes, KeyCapacity - writableBytes, PROT_READ) == 0, "removing write access from the DCC keys");
 #endif
 }
@@ -165,9 +166,9 @@ std::size_t changedOutsideDraw(AgcDriver::VulkanDevice& device, const ColorTarge
     return changed;
 }
 
-std::size_t unchangedKeys(const ColorTarget& color) {
+std::size_t unchangedKeys(const ColorTarget& color, std::uint8_t key) {
     std::size_t kept = 0;
-    for (std::size_t index = 0; index < color.bytes / 256u; ++index) kept += Keys[index] == ClearKey ? 1u : 0u;
+    for (std::size_t index = 0; index < color.bytes / 256u; ++index) kept += Keys[index] == key ? 1u : 0u;
     return kept;
 }
 
@@ -175,7 +176,7 @@ void unwritableKeys(AgcDriver::VulkanDevice& device, const Case& scenario) {
     auto color = target(scenario);
     Require(color.bytes / 256u <= KeyCapacity, std::string(scenario.name) + ": the key buffer covers the surface");
     Require(color.bytes <= SurfaceCapacity, std::string(scenario.name) + ": the surface buffer covers the surface");
-    reserveKeys(color.bytes / 256u, scenario.writableKeyBytes);
+    reserveKeys(color.bytes / 256u, scenario.writableKeyBytes, scenario.key);
     color.dccAddress = reinterpret_cast<std::uintptr_t>(Keys);
     prepare(color);
     const std::string what = std::string("a draw into a DCC color target whose clear keys are readable but ") + scenario.name;
@@ -193,12 +194,14 @@ void unwritableKeys(AgcDriver::VulkanDevice& device, const Case& scenario) {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
         Require(StorageTexture::FindPending(color.address, color.bytes) == nullptr, what + ": the refused draw left resident output pending for the target");
     }
-    const auto kept = unchangedKeys(color);
+    const auto kept = unchangedKeys(color, scenario.key);
     restoreKeyWrites();
-    draw(device, color);
-    const auto outside = static_cast<std::size_t>(color.extent.width - 20u) * color.extent.height;
-    const auto cleared = texelsOutsideDrawEqualTo(device, color, 0u);
-    Require(cleared == outside, what + ": after the refusal and a retry with writable keys only " + std::to_string(cleared) + " of " + std::to_string(outside) + " texels outside the draw hold the clear value");
+    if (scenario.retries) {
+        draw(device, color);
+        const auto outside = static_cast<std::size_t>(color.extent.width - 20u) * color.extent.height;
+        const auto cleared = texelsOutsideDrawEqualTo(device, color, 0u);
+        Require(cleared == outside, what + ": after the refusal and a retry with writable keys only " + std::to_string(cleared) + " of " + std::to_string(outside) + " texels outside the draw hold the clear value");
+    }
     releaseKeys();
     Require(kept == color.bytes / 256u, what + ": the keys changed although they are not writable");
 }
@@ -219,8 +222,10 @@ int main() {
             GuestAllocations::Mutation mutation;
             mutation.Add(SurfaceStorage.data(), SurfaceStorage.size(), true, true, true);
         }
-        unwritableKeys(*device, {"entirely unwritable", 61, 13, 0});
-        unwritableKeys(*device, {"partly writable", 1024, 1024, PageBytes});
+        unwritableKeys(*device, {"entirely unwritable", 61, 13, 0, 0x00, true});
+        unwritableKeys(*device, {"partly writable", 1024, 1024, PageBytes, 0x00, true});
+        unwritableKeys(*device, {"a comp-to-single fast clear, entirely unwritable", 61, 13, 0, 0x10, false});
+        unwritableKeys(*device, {"a comp-to-single fast clear, partly writable", 1024, 1024, PageBytes, 0x10, false});
         device->WaitIdle();
         device.reset();
         {
