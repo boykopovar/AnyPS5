@@ -1531,8 +1531,13 @@ void committedTests(const Device& device) {
         Require(frame.prepares == count + 1u, what + ": " + std::to_string(frame.prepares) + " entries were prepared again, expected " + std::to_string(count + 1u));
     };
     expect(present(), Reason::Changed, 0u, Entries - 1u, "an unchanged committed subset, with a write before the proof");
+    const auto written = service.Find(fixture.Key(3u));
+    Require(written && written->fault == 0u, "the committed entry over the written surface did not resolve");
+    resolver.reused.insert(fixture.records[3].image);
     memory.Touch(resolver.Surface(3u), 64u);
     expect(present(), Reason::CommittedChanged, 1u, Entries - 1u, "a write over a committed range after the proof");
+    const auto rewritten = service.Find(fixture.Key(3u));
+    Require(rewritten && rewritten->fault == 0u && rewritten->slot != written->slot && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, rewritten->slot), "a write over a committed range kept the old image installed instead of the replacement");
     expect(present(), Reason::Changed, 0u, Entries - 1u, "the entry refreshed after a write");
     memory.Touch(resolver.Surface(3u) + 128u, 64u);
     memory.Touch(resolver.Surface(5u), 64u);

@@ -98,7 +98,7 @@ bool GuestBindlessMemory::Mapped(std::uint64_t address, std::size_t bytes) {
 std::optional<std::array<std::uint64_t, 4>> GuestBindlessMemory::CommittedLayout() {
 #ifdef _WIN32
     const auto commits = GuestArena::GuestArenaCommitGeneration_nid_postfix();
-    if (GuestArena::GuestArenaCommitsInFlight_nid_postfix() != 0) return std::nullopt;
+    if (GuestArena::GuestArenaCommitsInFlight_nid_postfix() != 0 || GuestArena::GuestArenaCommitGeneration_nid_postfix() != commits) return std::nullopt;
 #else
     const std::uint64_t commits = 0;
 #endif
