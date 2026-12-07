@@ -4954,10 +4954,6 @@ int APS5_VABI _ZNK6icu_6819FilteredNormalizer216isNormalizedUTF8ENS_11StringPiec
     NotImplemented_nid_no_patch(__func__);
 }
 
-int APS5_VABI ucnv_swap_nid_postfix() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
 int APS5_VABI ubrk_openBinaryRules_nid_postfix() {
     NotImplemented_nid_no_patch(__func__);
 }
