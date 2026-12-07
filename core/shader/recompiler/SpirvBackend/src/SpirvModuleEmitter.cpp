@@ -397,46 +397,30 @@ std::uint32_t EmitAttributeValue(SpirvEmitterState& state, std::uint32_t attr, s
 }
 
 std::uint32_t EmitSubF32PreservingDenorms(SpirvEmitterState& state, std::uint32_t lhsF32, std::uint32_t rhsF32) {
-    const auto rawDelta = Binary(state, spv::OpFSub, TypeF32(state), lhsF32, rhsF32);
-    const auto rawBits = Unary(state, spv::OpBitcast, TypeU32(state), rawDelta);
-    if (!state.float32FlushToZero) {
-        return rawBits;
-    }
     const auto u32 = TypeU32(state);
     const auto f32 = TypeF32(state);
     const auto boolean = TypeBool(state);
+    const auto rawBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, lhsF32, rhsF32));
+    if (!state.float32FlushToZero) {
+        return rawBits;
+    }
     const auto lhsBits = Unary(state, spv::OpBitcast, u32, lhsF32);
     const auto rhsBits = Unary(state, spv::OpBitcast, u32, rhsF32);
     const auto lhsMag = Binary(state, spv::OpBitwiseAnd, u32, lhsBits, ConstantU32(state, 0x7fffffffu));
     const auto rhsMag = Binary(state, spv::OpBitwiseAnd, u32, rhsBits, ConstantU32(state, 0x7fffffffu));
-    const auto scale64 = [&](std::uint32_t bits, std::uint32_t mag) {
-        const auto zero = Binary(state, spv::OpIEqual, boolean, mag, ConstantU32(state, 0u));
-        const auto subnormal = Binary(state, spv::OpULessThan, boolean, mag, ConstantU32(state, 0x00800000u));
+    const auto scaleUp = [&](std::uint32_t bits, std::uint32_t mag) {
         const auto sign = Binary(state, spv::OpBitwiseAnd, u32, bits, ConstantU32(state, 0x80000000u));
-        const auto mantAsFloat = Unary(state, spv::OpConvertUToF, f32, mag);
-        const auto scaledSub = Binary(state, spv::OpBitwiseOr, u32, sign, Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFMul, f32, mantAsFloat, ConstantF32(state, 0x15000000u))));
-        const auto safeBits = Select(state, u32, Binary(state, spv::OpULessThan, boolean, mag, ConstantU32(state, 0x1f800000u)), bits, ConstantU32(state, 0u));
-        const auto scaledNormal = Binary(state, spv::OpIAdd, u32, safeBits, ConstantU32(state, 0x20000000u));
-        return Unary(state, spv::OpBitcast, f32, Select(state, u32, zero, bits, Select(state, u32, subnormal, scaledSub, scaledNormal)));
+        const auto subnormal = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFMul, f32, Unary(state, spv::OpConvertUToF, f32, mag), ConstantF32(state, 0x15000000u)));
+        const auto normal = Binary(state, spv::OpIAdd, u32, bits, ConstantU32(state, 0x20000000u));
+        const auto isSubnormal = Binary(state, spv::OpULessThan, boolean, mag, ConstantU32(state, 0x00800000u));
+        return Unary(state, spv::OpBitcast, f32, Select(state, u32, isSubnormal, Binary(state, spv::OpBitwiseOr, u32, sign, subnormal), normal));
     };
-    const auto diffBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, scale64(lhsBits, lhsMag), scale64(rhsBits, rhsMag)));
-    const auto dSign = Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x80000000u));
-    const auto dMag = Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x7fffffffu));
-    const auto dExp = Binary(state, spv::OpShiftRightLogical, u32, dMag, ConstantU32(state, 23u));
-    const auto dNormal = Binary(state, spv::OpISub, u32, diffBits, ConstantU32(state, 0x20000000u));
-    const auto clampedExp = Select(state, u32, Binary(state, spv::OpULessThan, boolean, dExp, ConstantU32(state, 41u)), ConstantU32(state, 41u), Select(state, u32, Binary(state, spv::OpUGreaterThan, boolean, dExp, ConstantU32(state, 64u)), ConstantU32(state, 64u), dExp));
-    const auto shift = Binary(state, spv::OpISub, u32, ConstantU32(state, 65u), clampedExp);
-    const auto sig = Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x007fffffu)), ConstantU32(state, 0x00800000u));
-    const auto q = Binary(state, spv::OpShiftRightLogical, u32, sig, shift);
-    const auto remMask = Binary(state, spv::OpISub, u32, Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1u), shift), ConstantU32(state, 1u));
-    const auto rem = Binary(state, spv::OpBitwiseAnd, u32, sig, remMask);
-    const auto half = Binary(state, spv::OpShiftLeftLogical, u32, ConstantU32(state, 1u), Binary(state, spv::OpISub, u32, shift, ConstantU32(state, 1u)));
-    const auto tie = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpIEqual, boolean, rem, half), Binary(state, spv::OpINotEqual, boolean, Binary(state, spv::OpBitwiseAnd, u32, q, ConstantU32(state, 1u)), ConstantU32(state, 0u)));
-    const auto roundUp = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpUGreaterThan, boolean, rem, half), tie);
-    const auto subMag = Binary(state, spv::OpIAdd, u32, q, Select(state, u32, roundUp, ConstantU32(state, 1u), ConstantU32(state, 0u)));
-    const auto tiny = Binary(state, spv::OpLogicalOr, boolean, Binary(state, spv::OpIEqual, boolean, dMag, ConstantU32(state, 0u)), Binary(state, spv::OpULessThan, boolean, dExp, ConstantU32(state, 41u)));
-    const auto subUnscaled = Binary(state, spv::OpBitwiseOr, u32, dSign, Select(state, u32, tiny, ConstantU32(state, 0u), subMag));
-    const auto unscaled = Select(state, u32, Binary(state, spv::OpUGreaterThan, boolean, dExp, ConstantU32(state, 64u)), dNormal, subUnscaled);
+    const auto diffBits = Unary(state, spv::OpBitcast, u32, Binary(state, spv::OpFSub, f32, scaleUp(lhsBits, lhsMag), scaleUp(rhsBits, rhsMag)));
+    const auto diffMag = Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x7fffffffu));
+    const auto normal = Binary(state, spv::OpISub, u32, diffBits, ConstantU32(state, 0x20000000u));
+    const auto units = Unary(state, spv::OpConvertFToU, u32, Binary(state, spv::OpFMul, f32, Unary(state, spv::OpBitcast, f32, diffMag), ConstantF32(state, 0x6a000000u)));
+    const auto subnormal = Binary(state, spv::OpBitwiseOr, u32, Binary(state, spv::OpBitwiseAnd, u32, diffBits, ConstantU32(state, 0x80000000u)), units);
+    const auto unscaled = Select(state, u32, Binary(state, spv::OpUGreaterThanEqual, boolean, diffMag, ConstantU32(state, 0x20800000u)), normal, subnormal);
     const auto bothSmall = Binary(state, spv::OpLogicalAnd, boolean, Binary(state, spv::OpULessThan, boolean, lhsMag, ConstantU32(state, 0x1f800000u)), Binary(state, spv::OpULessThan, boolean, rhsMag, ConstantU32(state, 0x1f800000u)));
     return Select(state, u32, bothSmall, unscaled, rawBits);
 }
