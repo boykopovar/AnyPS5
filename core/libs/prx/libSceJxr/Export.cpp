@@ -97,9 +97,24 @@ TSlot Slot(TFunction* function) {
     return reinterpret_cast<TSlot>(function);
 }
 
-std::int64_t AllocateZeroed(void** out, std::size_t size) {
-    *out = calloc_nid_postfix(1, size);
-    return *out ? WmpErrSuccess : WmpErrOutOfMemory;
+std::int64_t AllocateZeroed(void** out, std::size_t size, void** createdOut = nullptr) {
+    if (!out) APS5_INVALID_ARG_EX;
+    void* existing = nullptr;
+    const int probeErrno = errno;
+    const bool probed = GuestCopyIn_nid_no_patch(&existing, out, sizeof(existing)) &&
+        GuestCopyOut_nid_no_patch(out, &existing, sizeof(existing));
+    errno = probeErrno;
+    if (!probed) APS5_INVALID_ARG_EX;
+    void* allocated = calloc_nid_postfix(1, size);
+    const int writeErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(out, &allocated, sizeof(allocated));
+    errno = writeErrno;
+    if (!written) {
+        free_nid_postfix(allocated);
+        APS5_INVALID_ARG_EX;
+    }
+    if (createdOut) *createdOut = allocated;
+    return allocated ? WmpErrSuccess : WmpErrOutOfMemory;
 }
 
 std::int64_t APS5_VABI CloseWS_File_nid_no_patch(Jxr::Stream** stream) {
@@ -134,9 +149,17 @@ extern "C" {
 APS5_DUMMY_FUN
 std::int64_t APS5_VABI PKFree_nid_postfix(void** memory) {
     if (memory != nullptr) {
-        free_nid_postfix(*memory);
-
-        *memory = nullptr;
+        void* target = nullptr;
+        const int readErrno = errno;
+        const bool readOk = GuestCopyIn_nid_no_patch(&target, memory, sizeof(target));
+        errno = readErrno;
+        if (!readOk) APS5_INVALID_ARG_EX;
+        void* cleared = nullptr;
+        const int writeErrno = errno;
+        const bool writeOk = GuestCopyOut_nid_no_patch(memory, &cleared, sizeof(cleared));
+        errno = writeErrno;
+        if (!writeOk) APS5_INVALID_ARG_EX;
+        free_nid_postfix(target);
     }
     return WmpErrSuccess;
 }
@@ -179,9 +202,10 @@ std::int64_t APS5_VABI writeIS_nid_postfix(void*, Jxr::BitIo* io) {
 
 std::int64_t APS5_VABI CreateWS_Memory_nid_postfix(Jxr::Stream** stream, void* buffer, std::size_t size) {
     if (!stream) APS5_INVALID_ARG_EX;
-    const auto result = WMPAlloc_nid_postfix(reinterpret_cast<void**>(stream), sizeof(Jxr::Stream));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(reinterpret_cast<void**>(stream), sizeof(Jxr::Stream), &raw);
     if (result < 0) return result;
-    auto* created = *stream;
+    auto* created = static_cast<Jxr::Stream*>(raw);
     created->state[MemoryBuffer] = reinterpret_cast<std::uintptr_t>(buffer);
     created->state[MemorySize] = size;
     created->state[MemoryPosition] = 0;
@@ -243,9 +267,10 @@ int APS5_VABI PKCodecFactory_CreateDecoderFromFile_nid_postfix() {
 
 std::int64_t APS5_VABI PKCodecFactory_CreateFormatConverter_nid_postfix(void** converter) {
     if (!converter) APS5_INVALID_ARG_EX;
-    const auto result = AllocateZeroed(converter, sizeof(Jxr::FormatConverter));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(converter, sizeof(Jxr::FormatConverter), &raw);
     if (result != WmpErrSuccess) return result;
-    auto* value = static_cast<Jxr::FormatConverter*>(*converter);
+    auto* value = static_cast<Jxr::FormatConverter*>(raw);
     value->initialize = Slot<decltype(value->initialize)>(&PKFormatConverter_Initialize_nid_postfix);
     value->initializeConvert = Slot<decltype(value->initializeConvert)>(&PKFormatConverter_InitializeConvert_nid_postfix);
     value->getPixelFormat = Slot<decltype(value->getPixelFormat)>(&PKFormatConverter_GetPixelFormat_nid_postfix);
@@ -264,9 +289,10 @@ std::int64_t APS5_VABI PKCreateCodecFactory_Release_nid_postfix(void** factory) 
 
 std::int64_t APS5_VABI PKCreateCodecFactory_nid_postfix(void** factory, std::uint32_t) {
     if (!factory) APS5_INVALID_ARG_EX;
-    const auto result = AllocateZeroed(factory, sizeof(Jxr::CodecFactory));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(factory, sizeof(Jxr::CodecFactory), &raw);
     if (result != WmpErrSuccess) return result;
-    auto* value = static_cast<Jxr::CodecFactory*>(*factory);
+    auto* value = static_cast<Jxr::CodecFactory*>(raw);
     value->createCodec = &PKCodecFactory_CreateCodec_nid_postfix;
     value->createDecoderFromFile = Slot<decltype(value->createDecoderFromFile)>(&PKCodecFactory_CreateDecoderFromFile_nid_postfix);
     value->createFormatConverter = &PKCodecFactory_CreateFormatConverter_nid_postfix;
@@ -285,9 +311,10 @@ std::int64_t APS5_VABI PKCreateFactory_Release_nid_postfix(void** factory) {
 
 std::int64_t APS5_VABI PKCreateFactory_nid_postfix(void** factory, std::uint32_t) {
     if (!factory) APS5_INVALID_ARG_EX;
-    const auto result = AllocateZeroed(factory, sizeof(Jxr::Factory));
+    void* raw = nullptr;
+    const auto result = AllocateZeroed(factory, sizeof(Jxr::Factory), &raw);
     if (result != WmpErrSuccess) return result;
-    auto* value = static_cast<Jxr::Factory*>(*factory);
+    auto* value = static_cast<Jxr::Factory*>(raw);
     value->createStream = Slot<decltype(value->createStream)>(&PKCreateFactory_CreateStream_nid_postfix);
     value->createStreamFromFilename = &CreateStreamFromFilename_nid_no_patch;
     value->createStreamFromMemory = Slot<decltype(value->createStreamFromMemory)>(&CreateWS_Memory_nid_postfix);
@@ -458,19 +485,27 @@ std::int64_t APS5_VABI PKImageEncode_SetPhotoshopMetadata_WMP_nid_postfix(
 std::int64_t APS5_VABI PKImageEncode_SetXMPMetadata_WMP_nid_postfix(tagPKImageEncode* encoder,
                                                                    const std::uint8_t* metadata, std::uint32_t size) {
     if (!encoder) throw std::invalid_argument("XMP metadata setter requires an encoder");
-    auto* prefix = reinterpret_cast<Jxr::ImageEncodeMetadataPrefix*>(encoder);
-    if (prefix->headerDone != 0) {
-        prefix->xmpMetadataByteCount = 0;
+    const auto headerDoneAddress = Jxr::MetadataGuestField(encoder, offsetof(Jxr::ImageEncodeMetadataPrefix, headerDone), sizeof(std::int32_t), __func__);
+    const auto storedAddress = Jxr::MetadataGuestField(encoder, offsetof(Jxr::ImageEncodeMetadataPrefix, xmpMetadata), sizeof(std::uint8_t*), __func__);
+    const auto storedSizeAddress = Jxr::MetadataGuestField(encoder, offsetof(Jxr::ImageEncodeMetadataPrefix, xmpMetadataByteCount), sizeof(std::uint32_t), __func__);
+    if (Jxr::CopyInGuestField<std::int32_t>(headerDoneAddress, __func__) != 0) {
+        static_cast<void>(Jxr::CopyInGuestField<std::uint32_t>(storedSizeAddress, __func__));
+        const std::uint32_t zeroSize = 0;
+        Jxr::CopyOutGuestField(storedSizeAddress, zeroSize, __func__);
         return Jxr::WmpErrOutOfSequence;
     }
 
-    auto* record = reinterpret_cast<std::byte*>(encoder);
-    auto** stored = reinterpret_cast<std::uint8_t**>(record + offsetof(Jxr::ImageEncodeMetadataPrefix, xmpMetadata));
-    auto* storedSize = reinterpret_cast<std::uint32_t*>(record + offsetof(Jxr::ImageEncodeMetadataPrefix, xmpMetadataByteCount));
-    void* previous = *stored;
+    auto* previousPointer = Jxr::CopyInGuestField<std::uint8_t*>(storedAddress, __func__);
+    static_cast<void>(Jxr::CopyInGuestField<std::uint32_t>(storedSizeAddress, __func__));
+    Jxr::RequireWritableGuestField(storedAddress, sizeof(std::uint8_t*), __func__);
+    Jxr::RequireWritableGuestField(storedSizeAddress, sizeof(std::uint32_t), __func__);
+
+    void* previous = previousPointer;
     PKFree_nid_postfix(&previous);
-    *stored = static_cast<std::uint8_t*>(previous);
-    *storedSize = 0;
+    auto* clearedPointer = static_cast<std::uint8_t*>(previous);
+    const std::uint32_t zeroSize = 0;
+    Jxr::CopyOutGuestField(storedAddress, clearedPointer, __func__);
+    Jxr::CopyOutGuestField(storedSizeAddress, zeroSize, __func__);
 
     constexpr char format[] = "<dc:format>image/vnd.ms-photo</dc:format>";
     constexpr char opening[] = "<dc:format>";
@@ -489,7 +524,10 @@ std::int64_t APS5_VABI PKImageEncode_SetXMPMetadata_WMP_nid_postfix(tagPKImageEn
         throw std::invalid_argument("XMP metadata setter requires input bytes");
     }
     auto* temporary = static_cast<char*>(allocation);
-    if (size != 0) std::memcpy(temporary, metadata, size);
+    if (size != 0 && !Jxr::CopyInGuestBytes(temporary, metadata, size)) {
+        PKFree_nid_postfix(&allocation);
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     temporary[size] = '\0';
     const auto inputSize = std::strlen(temporary);
     auto* formatBegin = std::strstr(temporary, opening);
@@ -506,12 +544,29 @@ std::int64_t APS5_VABI PKImageEncode_SetXMPMetadata_WMP_nid_postfix(tagPKImageEn
         const auto endOffset = static_cast<std::size_t>(formatEnd - temporary);
         outputSize = inputSize - (endOffset - beginOffset) + sizeof(format) - 1;
         const auto tailSize = inputSize - endOffset;
-        const auto* originalTail = metadata + endOffset;
-        std::memcpy(formatBegin, format, sizeof(format));
-        std::memcpy(formatBegin + sizeof(format) - 1, originalTail, tailSize);
+        if (tailSize != 0) std::memmove(formatBegin + sizeof(format) - 1, temporary + endOffset, tailSize);
+        std::memcpy(formatBegin, format, tailSize == 0 ? sizeof(format) : sizeof(format) - 1);
     }
-    *stored = static_cast<std::uint8_t*>(allocation);
-    *storedSize = static_cast<std::uint32_t>(outputSize);
+    auto* storedPointer = static_cast<std::uint8_t*>(allocation);
+    const auto storedOutputSize = static_cast<std::uint32_t>(outputSize);
+    const int ptrErrno = errno;
+    const bool ptrOk = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(storedAddress), &storedPointer, sizeof(storedPointer));
+    errno = ptrErrno;
+    if (!ptrOk) {
+        PKFree_nid_postfix(&allocation);
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
+    const int sizeErrno = errno;
+    const bool sizeOk = GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(storedSizeAddress), &storedOutputSize, sizeof(storedOutputSize));
+    errno = sizeErrno;
+    if (!sizeOk) {
+        PKFree_nid_postfix(&allocation);
+        auto* nullPointer = static_cast<std::uint8_t*>(allocation);
+        const int rollbackErrno = errno;
+        static_cast<void>(GuestCopyOut_nid_no_patch(reinterpret_cast<void*>(storedAddress), &nullPointer, sizeof(nullPointer)));
+        errno = rollbackErrno;
+        NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    }
     return allocationResult;
 }
 
