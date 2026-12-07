@@ -75,6 +75,27 @@ std::set<std::size_t> Pages(std::size_t begin, std::size_t end) {
     return result;
 }
 
+void CheckZeroViewCollect() {
+    constexpr std::size_t Page = 0x4000;
+    Region region;
+    auto& mappings = Mappings::Get();
+    mappings.MapZero(region.first, 2 * Page);
+    Require(region.Protection(0) == PAGE_READONLY && region.Protection(4) == PAGE_READONLY, "zero views were not read-only");
+    Require(region.Collect(Collection::All) == Pages(8, 16), "collect did not skip read-only zero views");
+    region.Write(8, 1);
+    Require(region.Collect(Collection::Armed) == Pages(8, 9), "an armed write next to the zero views was missed");
+
+    mappings.Reset(region.first + Page, Page);
+    std::array<void*, Bytes / Small> written{};
+    auto count = written.size();
+    const auto address = reinterpret_cast<std::uintptr_t>(region.first);
+    Require(!mappings.Collect(address, Bytes, written.data(), &count, true), "a reset zero view remained collectable");
+    Require(region.Collect(Collection::All, 0, Page / Small).empty(), "resetting a zero view changed its neighbor");
+
+    mappings.MapZero(region.first + Page, Page);
+    Require(region.Collect(Collection::All).empty(), "a remapped zero view was reported written");
+}
+
 void CheckArmed() {
     Region region;
     Require(region.Collect(Collection::Armed).empty(), "import collected fresh memory");
@@ -1037,9 +1058,17 @@ void CheckKnownZeroShared() {
 void CheckResidentRunNoAccessTransitions() {
     constexpr std::size_t Page = 16384;
     constexpr std::size_t Large = 4 * Bytes;
+    constexpr std::size_t Chunk = 0x200000;
     auto& mappings = Mappings::Get();
     HANDLE section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE | SEC_RESERVE, 0, Large, nullptr);
-    auto* first = static_cast<unsigned char*>(mappings.Reserve(nullptr, Large));
+    unsigned char* first = nullptr;
+    for (int attempt = 0; attempt < 8 && first == nullptr; ++attempt) {
+        auto* span = static_cast<unsigned char*>(VirtualAlloc(nullptr, 2 * Chunk, MEM_RESERVE, PAGE_NOACCESS));
+        Require(span != nullptr, "cannot find an address range for the resident run");
+        const auto aligned = (reinterpret_cast<std::uintptr_t>(span) + Chunk - 1) & ~static_cast<std::uintptr_t>(Chunk - 1);
+        VirtualFree(span, 0, MEM_RELEASE);
+        first = static_cast<unsigned char*>(mappings.Reserve(reinterpret_cast<void*>(aligned), Large));
+    }
     Require(section && first, "cannot allocate resident no-access transition test memory");
     mappings.ForgetSection(section);
     const auto address = reinterpret_cast<std::uintptr_t>(first);
@@ -1145,6 +1174,7 @@ int main(int argc, char** argv) {
             RemoveVectoredExceptionHandler(handler);
             return 0;
         }
+        CheckZeroViewCollect();
         CheckArmed();
         CheckFresh();
         CheckAliasesAndCapacity();
