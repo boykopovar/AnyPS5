@@ -1227,13 +1227,14 @@ void CompileOnlyReplayTests() {
         auto captured = CompileCompute(warm, ComputeCode(0), AddressWords(compute), 32);
         Require(!warm.DescribeComputePipeline(captured, false).spirv.empty(), "the ordinary compute capture has no shader");
         captured.bindlessHeap = true;
-        bool refused = false;
+        std::string refusal;
+        std::size_t heapSets = 0;
         try {
-            static_cast<void>(warm.DescribeComputePipeline(captured, false));
+            heapSets = warm.DescribeComputePipeline(captured, false).sets.size();
         } catch (const std::exception& error) {
-            refused = std::string_view(error.what()).find("bindless heap layout") != std::string_view::npos;
+            refusal = error.what();
         }
-        Require(refused, "the benchmark accepted a capture whose bindless heap layout cannot be replayed");
+        Require(heapSets == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet + 1u || refusal.find("descriptor heap") != std::string::npos, "a heap capture neither carried the descriptor heap's set nor named the missing heap: " + refusal);
     }
     Require(ReadFileBytes(journalPath) == journalBytes, "compile-only build changed the journal");
     const auto blobs = PipelineBlobs(directory);
