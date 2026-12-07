@@ -340,6 +340,15 @@ static void TestCertificateAuto() {
     f.Ctrl(94, 0, nullptr, 1);
     expected.ecdhTemporaryAuto = 0;
     Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    for (int cmd : {3, 4}) {
+        try {
+            SSL_CTX_ctrl_nid_postfix(f.Context(), cmd, 0, nullptr);
+            Require(false);
+        } catch (const std::exception& error) {
+            Require(std::strstr(error.what(), "not implemented") != nullptr);
+        }
+        Require(std::memcmp(&certificate, &expected, sizeof expected) == 0);
+    }
     for (void* unusable : {static_cast<void*>(nullptr), Pointer(0x10)}) {
         f.SetInternal<void*>(ContextCertificate, unusable);
         for (int cmd : {94, 118}) {

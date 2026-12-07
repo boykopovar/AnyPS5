@@ -416,10 +416,10 @@ std::int64_t APS5_VABI SSL_CTX_ctrl_nid_postfix(LibreSslCtx* ctx, int cmd, std::
         CopyGuestBytesOutPreservingErrno(parg, &extraCerts, sizeof(extraCerts), __func__);
         return 1;
     }
-    case SetTmpDh:
-    case SetTmpEcdh:
     case SetDhAuto: return SetCertificateAuto(internal, &LibreSslCert::dhTemporaryAuto, larg, __func__);
     case SetEcdhAuto: return SetCertificateAuto(internal, &LibreSslCert::ecdhTemporaryAuto, larg, __func__);
+    case SetTmpDh:
+    case SetTmpEcdh:
     case ExtraChainCert:
     case SessNumber:
     case ClearExtraChainCerts:
