@@ -14513,6 +14513,11 @@ int main(int argc, char** argv) {
         std::vector<std::uint64_t> anySubgroupKey;
         RecompileCacheKey::Build(anySubgroup, anySubgroupKey);
         require(plainKey != anySubgroupKey, "spanned waves of any subgroup size did not change the cache key");
+        auto nullDescriptor = uncached;
+        nullDescriptor.target.nullDescriptor = !uncached.target.nullDescriptor;
+        std::vector<std::uint64_t> nullDescriptorKey;
+        RecompileCacheKey::Build(nullDescriptor, nullDescriptorKey);
+        require(plainKey != nullDescriptorKey, "nullDescriptor did not change the cache key");
         auto changedLayout = request;
         changedLayout.layout.pushConstantSizeBytes = 64;
         require(!Recompile(changedLayout).cacheHit, "binding layout change reused an incompatible variant");
