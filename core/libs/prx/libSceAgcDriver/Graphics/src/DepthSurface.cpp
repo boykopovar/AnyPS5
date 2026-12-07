@@ -3352,6 +3352,16 @@ std::vector<std::unique_ptr<DepthSurface>>& surfaces() {
     return *list;
 }
 
+DepthSurface* drawnSurface(const Context& context, const DepthTarget& target) {
+    DepthSurface* within = nullptr;
+    for (const auto& candidate : surfaces()) {
+        if (!candidate->active->load(std::memory_order_acquire) || candidate->context.device != context.device) continue;
+        if (sameSurface(candidate->target, target)) return candidate.get();
+        if (within == nullptr && sameLayoutWithin(candidate->target, target)) within = candidate.get();
+    }
+    return within;
+}
+
 struct PlaneOwner {
     DepthSurface* surface = nullptr;
     std::uint64_t serial = 0;
@@ -4411,9 +4421,7 @@ std::optional<RenderedSampleLocations> NoteDepthSurfaceWrite(const Context& cont
 
 void NoteDepthSurfaceRendered(const Context& context, const DepthTarget& target, const RenderedSampleLocations& rendered) {
     std::lock_guard lock(surfacesMutex());
-    for (const auto& surface : surfaces()) {
-        if (surface->active->load(std::memory_order_acquire) && surface->context.device == context.device && holdsTarget(surface->target, target)) surface->rendered = rendered;
-    }
+    if (auto* surface = drawnSurface(context, target)) surface->rendered = rendered;
 }
 
 bool HasResidentDepthGuards_nid_no_patch() {
@@ -4674,16 +4682,7 @@ VkImageView DepthSurfaceViewWithStencilWriteIntent(const Context& context, const
     settlePendingHtileClear(context, target.address);
     std::unique_lock lock(surfacesMutex());
     const bool cleared = takeClearedHtile(target);
-    DepthSurface* surface = nullptr;
-    for (const auto& candidate : surfaces()) {
-        if (candidate->active->load(std::memory_order_acquire) && candidate->context.device == context.device && sameSurface(candidate->target, target)) {
-            surface = candidate.get();
-            break;
-        }
-    }
-    for (const auto& candidate : surfaces()) {
-        if (surface == nullptr && candidate->active->load(std::memory_order_acquire) && candidate->context.device == context.device && sameLayoutWithin(candidate->target, target)) surface = candidate.get();
-    }
+    auto* surface = drawnSurface(context, target);
     if (surface != nullptr && ((overwrittenStencil && surface->PublishedUnderStorage()) || surface->GuestReplacedSincePublication())) {
         std::unique_lock guardLock(depthGuardMutex());
         surface->active->store(false, std::memory_order_release);
@@ -4802,13 +4801,11 @@ DepthSampleLocations DepthSurfaceSampleLocations(const Context& context, const D
 SampleOrderTarget DepthSurfaceAnchorSource(const Context& context, const DepthTarget& target, std::optional<RenderedSampleLocations>& rendered) {
     std::lock_guard gpu(GuestMemory::GpuMutex());
     std::unique_lock lock(surfacesMutex());
-    for (const auto& candidate : surfaces()) {
-        if (!candidate->active->load(std::memory_order_acquire) || candidate->context.device != context.device || !holdsTarget(candidate->target, target)) continue;
-        Require(candidate->target.samples == target.samples && candidate->owned != nullptr, "the depth surface expanded for a color-writing draw is not a multisampled surface of its own");
-        rendered = candidate->rendered;
-        return {candidate->image, candidate->view, candidate->hostFormat, candidate->target.extent, target.samples, DepthSampleOrderMethod(context, target), candidate->owned};
-    }
-    throw std::runtime_error("AGC graphics: the depth surface expanded for a color-writing draw is not resident");
+    auto* surface = drawnSurface(context, target);
+    if (surface == nullptr) throw std::runtime_error("AGC graphics: the depth surface expanded for a color-writing draw is not resident");
+    Require(surface->target.samples == target.samples && surface->owned != nullptr, "the depth surface expanded for a color-writing draw is not a multisampled surface of its own");
+    rendered = surface->rendered;
+    return {surface->image, surface->view, surface->hostFormat, surface->target.extent, target.samples, DepthSampleOrderMethod(context, target), surface->owned};
 }
 
 namespace {
