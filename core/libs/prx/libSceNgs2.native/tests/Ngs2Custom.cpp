@@ -1828,15 +1828,17 @@ static void TestMasteringPeakMeterState() {
     Require(readWord(168) == 0 && readLevel(0) == 0.0f && readLevel(2) == 0.0f);
     fixture.Destroy();
 
-    const MasteringFixture upstreamMeter(ModulesRackOption(2, 172, {{0x18, 16, 156}, {0x17, 0, 0}}), 2, 0);
+    const MasteringFixture upstreamMeter(ModulesRackOption(2, 176, {{0x18, 20, 156}, {0x17, 0, 0}}), 2, 0);
     Ngs2CustomVoiceChannelMixerParam matrix{};
     matrix.level[0][0] = 0.25f;
     Require(MasteringControl(upstreamMeter.voice, 0x40001701, matrix) == SCE_NGS2_OK);
     Require(MasteringControl(upstreamMeter.voice, 0x40001800, Ngs2VoicePeakMeterParam{{}, 1, 0}) == SCE_NGS2_OK);
     const auto attenuated = RenderChannels(upstreamMeter.system, 2);
     Require(attenuated[(Grain - 1) * 2] == 0.125f);
-    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 172) == SCE_NGS2_OK);
-    Require(readLevel(0) == 0.5f && readLevel(1) == 0.0f);
+    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 172) == SCE_NGS2_ERROR_INVALID_OUT_SIZE);
+    Require(sceNgs2VoiceGetState(upstreamMeter.voice, header, 176) == SCE_NGS2_OK);
+    Require(readWord(16) == 0 && std::bit_cast<float>(readWord(20)) == 0.5f && readWord(24) == 0);
+    Require(readWord(172) == 2);
     upstreamMeter.Destroy();
 
     const MasteringFixture plain(ModulesRackOption(2, 16, {{0x17, 0, 0}}), 2, 0);

@@ -1466,10 +1466,11 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
             };
             static_assert(sizeof(MeterState) == SCE_NGS2_CUSTOM_PEAK_METER_STATE_SIZE);
             const bool active = voice.peakMeterMode != 0;
+            const auto offset = static_cast<std::size_t>(voice.rack->masteringMeterStateOffset);
             MeterState output{};
             if (active) {
                 if (meter->state_size == 0) throw std::runtime_error("NGS2: active custom mastering meter has no state mapping");
-                if (meter->state_offset > state_size || state_size - meter->state_offset < sizeof(output)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
+                if (offset > state_size || state_size - offset < sizeof(output)) return SCE_NGS2_ERROR_INVALID_OUT_SIZE;
                 const auto* system = voice.rack->system;
                 const auto& levels = system != nullptr && system->jobsExecuting ? voice.publishedMasteringChannelPeaks : voice.masteringChannelPeaks;
                 if (levels.size() >= output.levels.size()) {
@@ -1491,7 +1492,6 @@ int APS5_VABI sceNgs2VoiceGetState(uintptr_t voice_handle, Ngs2VoiceState* state
                 return true;
             };
             if (active) {
-                const auto offset = static_cast<std::size_t>(meter->state_offset);
                 if (!zero(sizeof(common), offset) || !WriteGuestBytes(bytes + offset, &output, sizeof(output)) ||
                     !zero(offset + sizeof(output), state_size)) return SCE_NGS2_ERROR_INVALID_OUT_ADDRESS;
             } else if (!zero(sizeof(common), state_size)) {

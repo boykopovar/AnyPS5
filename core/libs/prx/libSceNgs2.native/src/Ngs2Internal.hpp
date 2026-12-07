@@ -357,6 +357,7 @@ struct Ngs2Rack {
     std::vector<std::vector<std::uint8_t>> userFxParam;
     std::vector<std::uint32_t> customModuleIds;
     std::vector<Ngs2CustomModuleInfo> customModules;
+    std::uint32_t masteringMeterStateOffset = 0;
     std::vector<std::uint32_t> customPortBuffers;
     std::thread::id lockOwner{};
     std::uint32_t lockDepth = 0;
