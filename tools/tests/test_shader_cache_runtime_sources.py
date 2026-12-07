@@ -235,6 +235,17 @@ class ShaderCacheRuntimeSourceTests(unittest.TestCase):
         header.write_text(header.read_text(encoding='utf-8').replace('#include <cstdint>', '#include "BdaAbi.hpp"\n#include <cstdint>'), encoding='utf-8')
         self.assertIn('is part of the final shader step but includes core/shader/recompiler/BdaAbi.hpp', fixture.version(False))
 
+    def test_final_step_angle_include_outside_its_list_is_rejected(self):
+        fixture = self.fixture(True)
+        source = fixture.recompiler / 'SpirvBackend/src/SpirvOptimizer.cpp'
+        original = source.read_text(encoding='utf-8')
+        source.write_text('#include <Recompiler.hpp>\n' + original, encoding='utf-8')
+        self.assertIn('is part of the final shader step but includes core/shader/recompiler/Recompiler.hpp', fixture.version(False))
+        header = fixture.recompiler / 'SpirvBackend/include/SpirvBackend/SpirvOptimizer.hpp'
+        source.write_text(original, encoding='utf-8')
+        header.write_text(header.read_text(encoding='utf-8').replace('#include <cstdint>', '#include <BdaAbi.hpp>\n#include <cstdint>'), encoding='utf-8')
+        self.assertIn('is part of the final shader step but includes core/shader/recompiler/BdaAbi.hpp', fixture.version(False))
+
     def test_final_step_script_include_outside_its_list_is_rejected(self):
         fixture = self.fixture(True)
         script = fixture.recompiler / 'SpirvOptimizer.cmake'
