@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
 #include <array>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -16,8 +17,33 @@ extern const void* const _ZTVSt8bad_cast_nid_postfix[5];
 namespace {
 
 using GuestLibcxxLocale = GuestLocale::LibcxxLocale;
+using GuestLibcxxFacet = GuestLocale::LibcxxFacet;
 
 struct GuestLibcxxString { std::array<unsigned char, 24> bytes; };
+
+struct GuestNarrowCtype {
+    GuestLibcxxFacet facet;
+    const std::uint64_t* classes;
+    bool ownsTable;
+};
+
+struct GuestNarrowCtypeVtable {
+    GuestLocale::LibcxxFacetVtable facet;
+    char (APS5_VABI *upper)(const GuestLibcxxFacet*, char);
+    const char* (APS5_VABI *upperRange)(const GuestLibcxxFacet*, char*, const char*);
+    char (APS5_VABI *lower)(const GuestLibcxxFacet*, char);
+    const char* (APS5_VABI *lowerRange)(const GuestLibcxxFacet*, char*, const char*);
+    char (APS5_VABI *widen)(const GuestLibcxxFacet*, char);
+    const char* (APS5_VABI *widenRange)(const GuestLibcxxFacet*, const char*, const char*, char*);
+    char (APS5_VABI *narrow)(const GuestLibcxxFacet*, char, char);
+    const char* (APS5_VABI *narrowRange)(const GuestLibcxxFacet*, const char*, const char*, char, char*);
+};
+
+static_assert(sizeof(GuestNarrowCtype) == 0x20);
+static_assert(offsetof(GuestNarrowCtype, classes) == 0x10);
+static_assert(offsetof(GuestNarrowCtype, ownsTable) == 0x18);
+static_assert(offsetof(GuestNarrowCtypeVtable, upper) == 0x18);
+static_assert(offsetof(GuestNarrowCtypeVtable, narrowRange) == 0x50);
 
 void Require(bool condition, int line) {
     if (condition) return;
@@ -126,7 +152,6 @@ void RequireInvalid(TCall call) {
 }
 
 GuestLocale::LibcxxLocaleId* const classicIds[] {
-    &_ZNSt3__15ctypeIcE2idE_nid_postfix,
     &_ZNSt3__17codecvtIcc11__mbstate_tE2idE_nid_postfix,
     &_ZNSt3__17codecvtIDic11__mbstate_tE2idE_nid_postfix,
     &_ZNSt3__17collateIcE2idE_nid_postfix,
@@ -157,6 +182,57 @@ void CheckClassic() {
     RequireBadCast(classic, guestFacetId);
 }
 
+void CheckClassicCtype() {
+    constexpr std::uint64_t Alpha = 0x0100, Control = 0x0200, Digit = 0x0400, Lower = 0x1000,
+        Space = 0x4000, Upper = 0x8000, Hex = 0x10000, Blank = 0x20000, Print = 0x40000;
+    auto& id = _ZNSt3__15ctypeIcE2idE_nid_postfix;
+    REQUIRE(HasFacet(Classic(), id));
+    const auto* facet = UseFacet(Classic(), id);
+    REQUIRE(facet != nullptr && facet->vtable != nullptr);
+    REQUIRE(std::strcmp(TypeName(facet), "NSt3__15ctypeIcEE") == 0);
+    const auto* type = static_cast<const LibcException::MultipleTypeRecord<2>*>(
+        reinterpret_cast<const void* const*>(facet->vtable)[-1]);
+    REQUIRE(type->flags == 0 && type->baseCount == 2);
+    REQUIRE(type->bases[0].type == &_ZTINSt3__16locale5facetE_nid_postfix);
+    REQUIRE(std::strcmp(type->bases[1].type->name, "NSt3__110ctype_baseE") == 0);
+    REQUIRE(type->bases[0].offsetFlags == 2 && type->bases[1].offsetFlags == 2);
+
+    GuestNarrowCtype layout{};
+    std::memcpy(&layout, facet, sizeof(layout));
+    REQUIRE(layout.classes != nullptr && !layout.ownsTable);
+    const auto* classes = layout.classes;
+    REQUIRE((classes['A'] & (Alpha | Upper | Lower | Hex | Print)) == (Alpha | Upper | Hex | Print));
+    REQUIRE((classes['z'] & (Alpha | Upper | Lower | Hex | Print)) == (Alpha | Lower | Print));
+    REQUIRE((classes['5'] & (Digit | Alpha | Hex | Print)) == (Digit | Hex | Print));
+    REQUIRE((classes[' '] & (Space | Blank | Print | Control)) == (Space | Blank | Print));
+    REQUIRE((classes['\t'] & (Space | Blank | Print | Control)) == (Space | Blank | Control));
+    REQUIRE((classes['\n'] & (Space | Blank | Print | Control)) == (Space | Control));
+    REQUIRE((classes[0x7f] & (Print | Control)) == Control);
+    REQUIRE(classes[0x80] == 0 && classes[0xff] == 0);
+
+    GuestNarrowCtypeVtable methods{};
+    std::memcpy(&methods, facet->vtable, sizeof(methods));
+    const char highByte = static_cast<char>(0xff);
+    REQUIRE(methods.upper(facet, 'a') == 'A' && methods.upper(facet, highByte) == highByte);
+    REQUIRE(methods.lower(facet, 'Z') == 'z' && methods.lower(facet, highByte) == highByte);
+    REQUIRE(methods.widen(facet, 'a') == 'a' && methods.widen(facet, highByte) == highByte);
+    REQUIRE(methods.narrow(facet, '\0', '?') == '\0' && methods.narrow(facet, highByte, '?') == '?');
+
+    std::array<char, 5> text{'!', 'a', 'Z', highByte, '!'};
+    auto* const first = text.data() + 1;
+    const auto* const last = text.data() + 4;
+    REQUIRE(methods.upperRange(facet, first, last) == last);
+    REQUIRE((text == std::array<char, 5>{'!', 'A', 'Z', highByte, '!'}));
+    REQUIRE(methods.lowerRange(facet, first, last) == last);
+    REQUIRE((text == std::array<char, 5>{'!', 'a', 'z', highByte, '!'}));
+    std::array<char, 5> converted{'#', '#', '#', '#', '#'};
+    REQUIRE(methods.widenRange(facet, first, last, converted.data() + 1) == last);
+    REQUIRE((converted == std::array<char, 5>{'#', 'a', 'z', highByte, '#'}));
+    REQUIRE(methods.narrowRange(facet, first, last, '*', converted.data() + 1) == last);
+    REQUIRE((converted == std::array<char, 5>{'#', 'a', 'z', '*', '#'}));
+    REQUIRE(methods.narrowRange(facet, first, first, '?', converted.data()) == first && converted[0] == '#');
+}
+
 void CheckDefaultCopyAssign() {
     GuestLibcxxLocale first = Default();
     REQUIRE(first.imp == Classic().imp);
@@ -171,7 +247,9 @@ void CheckDefaultCopyAssign() {
     Destroy(second);
     GuestLibcxxLocale third = Default();
     REQUIRE(third.imp == Classic().imp);
-    REQUIRE(HasFacet(third, _ZNSt3__15ctypeIcE2idE_nid_postfix));
+    auto& ctypeId = _ZNSt3__15ctypeIcE2idE_nid_postfix;
+    REQUIRE(HasFacet(third, ctypeId));
+    REQUIRE(UseFacet(third, ctypeId) == UseFacet(Classic(), ctypeId));
     Destroy(third);
 }
 
@@ -188,7 +266,8 @@ void CheckInstalledFacet() {
     REQUIRE(HasFacet(installed, guestFacetId));
     REQUIRE(UseFacet(installed, guestFacetId) == &facet);
     REQUIRE(HasFacet(installed, _ZNSt3__15ctypeIcE2idE_nid_postfix));
-    RequireUnprovided(installed, _ZNSt3__15ctypeIcE2idE_nid_postfix);
+    auto& ctypeId = _ZNSt3__15ctypeIcE2idE_nid_postfix;
+    REQUIRE(UseFacet(installed, ctypeId) == UseFacet(Classic(), ctypeId));
     REQUIRE(!HasFacet(installed, unusedFacetId));
     RequireBadCast(installed, unusedFacetId);
     REQUIRE(!HasFacet(Classic(), guestFacetId));
@@ -238,13 +317,15 @@ void CheckInstalledFacet() {
 void CheckStandardSlotReplacement() {
     GuestLocale::LibcxxFacet facet = MakeGuestFacet();
     auto& ctypeId = _ZNSt3__15ctypeIcE2idE_nid_postfix;
+    const auto* classicFacet = UseFacet(Classic(), ctypeId);
     GuestLibcxxLocale installed = Install(Classic(), &facet, _ZNSt3__16locale2id5__getEv_nid_postfix(&ctypeId));
     REQUIRE(UseFacet(installed, ctypeId) == &facet);
-    RequireUnprovided(Classic(), ctypeId);
+    REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
     RequireUnprovided(installed, _ZNSt3__18numpunctIcE2idE_nid_postfix);
     const int before = zeroSharedCalls;
     Destroy(installed);
     REQUIRE(zeroSharedCalls == before + 1 && zeroSharedFacet == &facet);
+    REQUIRE(UseFacet(Classic(), ctypeId) == classicFacet);
 }
 
 void CheckNullFacetShares() {
@@ -355,6 +436,7 @@ void CheckInvalid() {
 
 int main() {
     CheckClassic();
+    CheckClassicCtype();
     CheckDefaultCopyAssign();
     CheckInstalledFacet();
     CheckStandardSlotReplacement();

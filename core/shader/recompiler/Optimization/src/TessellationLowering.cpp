@@ -913,7 +913,8 @@ public:
         program.Metadata().tessellationControlStride = controlStride;
         program.Metadata().tessellationPatchStride = patchStride;
         program.Metadata().tessellationSharedStride = sharedStride;
-        if (merged) requireMergedLimits();
+        if (merged) requireHullLimits("merged hull program");
+        else if (stage == IrShaderStage::TessellationControl && tessellation.onChip && !passthrough) requireHullLimits("on-chip hull shader");
     }
 
 private:
@@ -1562,15 +1563,28 @@ private:
         if (limits == nullptr) Fail("the target has no tessellation limits for a pass-through hull shader on chip", 0u);
         const auto input = 4u * ((localStride + 15u) / 16u);
         const auto output = 4u * ((controlStride + 15u) / 16u);
-        if (input > limits->maxControlPerVertexInputComponents || output > limits->maxControlPerVertexOutputComponents) {
-            char text[256];
-            std::snprintf(text, sizeof(text), "the pass-through hull shader's control points exceed the device limits (%u input and %u output components per control point, %u and %u allowed)", input, output, limits->maxControlPerVertexInputComponents, limits->maxControlPerVertexOutputComponents);
+        const auto shared = 4u * ((sharedStride + 15u) / 16u);
+        const auto patch = 4u * ((patchStride + 15u) / 16u);
+        const auto total = static_cast<std::uint64_t>(tessellation.outputControlPoints) * (output + shared) + patch;
+        if (input > limits->maxControlPerVertexInputComponents || output + shared > limits->maxControlPerVertexOutputComponents || patch > limits->maxControlPerPatchOutputComponents || total > limits->maxControlTotalOutputComponents) {
+            char text[320];
+            std::snprintf(text, sizeof(text), "the pass-through hull shader's control points exceed the device limits (%u input and %u output components per control point, %u and %u allowed; %u patch and %llu total output components, %u and %u allowed)", input, output + shared, limits->maxControlPerVertexInputComponents, limits->maxControlPerVertexOutputComponents, patch, static_cast<unsigned long long>(total), limits->maxControlPerPatchOutputComponents, limits->maxControlTotalOutputComponents);
+            Fail(text, 0u);
+        }
+        const auto locations = (output + patch + shared) / 4u;
+        if (4u * locations > limits->maxControlPerVertexOutputComponents) {
+            char text[160];
+            std::snprintf(text, sizeof(text), "the pass-through hull shader's outputs need %u locations, %u allowed", locations, limits->maxControlPerVertexOutputComponents / 4u);
             Fail(text, 0u);
         }
     }
 
-    void requireMergedLimits() const {
-        if (limits == nullptr) Fail("the target has no tessellation limits for a merged hull program", 0u);
+    void requireHullLimits(const char* program) const {
+        if (limits == nullptr) {
+            char text[128];
+            std::snprintf(text, sizeof(text), "the target has no tessellation limits for a %s", program);
+            Fail(text, 0u);
+        }
         const auto vectors = [](std::uint32_t bytes) { return (bytes + 15u) / 16u; };
         const auto patch = vectors(patchStride);
         const auto perVertex = vectors(controlStride) + vectors(sharedStride);
@@ -1578,7 +1592,7 @@ private:
         const auto total = 4ull * (static_cast<std::uint64_t>(tessellation.outputControlPoints) * perVertex + patch);
         if (4u * locations > limits->maxControlPerVertexOutputComponents || 4u * patch > limits->maxControlPerPatchOutputComponents || total > limits->maxControlTotalOutputComponents || 4u > limits->maxControlPerVertexInputComponents) {
             char text[256];
-            std::snprintf(text, sizeof(text), "the merged hull program's outputs exceed the device limits (%u per-vertex locations, %u patch vectors, %llu components)", locations, patch, static_cast<unsigned long long>(total));
+            std::snprintf(text, sizeof(text), "the %s's outputs exceed the device limits (%u per-vertex locations, %u patch vectors, %llu components)", program, locations, patch, static_cast<unsigned long long>(total));
             Fail(text, 0u);
         }
     }

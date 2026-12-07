@@ -287,20 +287,43 @@ void Draw(AgcDriver::VulkanDevice& device, const Stages& stages, const Tessellat
     device.WaitIdle();
 }
 
-void RequirePatches(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> hull, std::span<const std::uint32_t> domain, bool onChip, const std::string& program, const std::optional<Constants>& constants = std::nullopt, std::uint32_t primitiveGroupSize = 0u) {
-    const auto target = device.Target();
-    const auto configuration = Patches(onChip, primitiveGroupSize);
+Stages CompileStages(const ShaderRecompiler::SpirvTarget& target, std::span<const std::uint32_t> hull, std::span<const std::uint32_t> domain, const TessellationConfiguration& configuration, const std::optional<Constants>& constants) {
     const auto hullUsers = constants ? HullUserData(*constants) : std::array<std::uint32_t, 8>{};
     const auto domainUsers = constants ? ConstantBuffer(*constants) : std::array<std::uint32_t, 4>{};
     const auto hullData = constants ? std::span<const std::uint32_t>(hullUsers) : std::span<const std::uint32_t>();
     const auto domainData = constants ? std::span<const std::uint32_t>(domainUsers) : std::span<const std::uint32_t>();
     std::uint32_t cursor = 0;
-    Stages stages{
+    return {
         Compile(target, ShaderStage::Local, GcnLocal, cursor, configuration),
         Compile(target, ShaderStage::TessellationControl, hull, cursor, configuration, hullData, constants),
         Compile(target, ShaderStage::TessellationEvaluation, domain, cursor, configuration, domainData, constants),
         Compile(target, ShaderStage::Fragment, PixelCode, cursor, configuration),
     };
+}
+
+void ExpectDrawRefusal(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> hull, std::span<const std::uint32_t> domain, const Constants& constants, const std::string& program, const std::string& reason) {
+    const auto target = device.Target();
+    const auto configuration = Patches(true);
+    const auto domainUsers = ConstantBuffer(constants);
+    std::uint32_t cursor = 0;
+    const Stages stages{
+        Compile(target, ShaderStage::Local, GcnLocal, cursor, configuration),
+        Compile(target, ShaderStage::TessellationControl, hull, cursor, configuration),
+        Compile(target, ShaderStage::TessellationEvaluation, domain, cursor, configuration, domainUsers, constants),
+        Compile(target, ShaderStage::Fragment, PixelCode, cursor, configuration),
+    };
+    try {
+        Draw(device, stages, configuration);
+    } catch (const std::exception& error) {
+        Require(std::string(error.what()).find(reason) != std::string::npos, program + ": the draw was refused for another reason: " + error.what());
+        return;
+    }
+    Require(false, program + ": the draw was accepted although " + reason);
+}
+
+void RequirePatches(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> hull, std::span<const std::uint32_t> domain, bool onChip, const std::string& program, const std::optional<Constants>& constants = std::nullopt, std::uint32_t primitiveGroupSize = 0u) {
+    const auto configuration = Patches(onChip, primitiveGroupSize);
+    const auto stages = CompileStages(device.Target(), hull, domain, configuration, constants);
     Draw(device, stages, configuration);
     constexpr std::array<std::pair<float, float>, 4> inside{{{0.25f, -0.267f}, {0.06f, -0.72f}, {0.44f, -0.72f}, {0.25f, 0.4f}}};
     for (std::uint32_t patch = 0; patch < 3u; ++patch) {
@@ -394,12 +417,27 @@ int main() {
         ExpectRefusal(target, ShaderStage::TessellationEvaluation, GcnDomainOnChipBelowOutputs, "at a computed offset that can fall below the hull shader's on-chip output control points", outputDomainUsers, OutputConstants);
         ExpectRefusal(target, ShaderStage::TessellationControl, GcnHullOnChipComputedOutputRead, "a pass-through hull shader on chip reads LDS after it may have written it there", hullUsers, PassthroughConstants);
         RequirePatches(*device, GcnHullOnChipOutputs, GcnDomainOnChipInputs, true, "GCN on-chip pass-through LS-HS-VS draw whose hull reads its input control points before it writes them", PassthroughConstants);
+        ExpectDrawRefusal(*device, GcnHullOnChip, GcnDomainOnChipInputs, PassthroughConstants, "GCN on-chip pass-through draw whose hull has no LDS access", "graphics interfaces disagree at location 0 (stage 1 output missing");
+        ExpectDrawRefusal(*device, GcnHullOnChip, GcnDomainOnChipInputs, OutputConstants, "GCN on-chip draw whose hull has no LDS access and whose domain reads hull outputs above the input control points", "graphics interfaces disagree at location 0 (stage 1 output missing");
         auto narrowOutputs = target;
         narrowOutputs.tessellation->maxControlPerVertexOutputComponents = 2u;
         ExpectRefusal(narrowOutputs, ShaderStage::TessellationControl, GcnHullOnChipPassthrough, "the pass-through hull shader's control points exceed the device limits (4 input and 4 output components per control point", hullUsers, PassthroughConstants);
         auto narrowInputs = target;
         narrowInputs.tessellation->maxControlPerVertexInputComponents = 2u;
         ExpectRefusal(narrowInputs, ShaderStage::TessellationControl, GcnHullOnChipPassthrough, "the pass-through hull shader's control points exceed the device limits (4 input and 4 output components per control point", hullUsers, PassthroughConstants);
+        auto narrowPatch = target;
+        narrowPatch.tessellation->maxControlPerPatchOutputComponents = 0u;
+        ExpectRefusal(narrowPatch, ShaderStage::TessellationControl, GcnHullOnChipPassthrough, "the pass-through hull shader's control points exceed the device limits (4 input and 4 output components per control point", hullUsers, PassthroughConstants);
+        auto narrowTotal = target;
+        narrowTotal.tessellation->maxControlTotalOutputComponents = 15u;
+        ExpectRefusal(narrowTotal, ShaderStage::TessellationControl, GcnHullOnChipPassthrough, "the pass-through hull shader's control points exceed the device limits (4 input and 4 output components per control point", hullUsers, PassthroughConstants);
+        auto narrowLocations = target;
+        narrowLocations.tessellation->maxControlPerVertexOutputComponents = 4u;
+        ExpectRefusal(narrowLocations, ShaderStage::TessellationControl, GcnHullOnChipPassthrough, "the pass-through hull shader's outputs need 2 locations, 1 allowed", hullUsers, PassthroughConstants);
+        const auto outputHullUsers = HullUserData(OutputConstants);
+        auto narrowOnChip = target;
+        narrowOnChip.tessellation->maxControlPerVertexOutputComponents = 0u;
+        ExpectRefusal(narrowOnChip, ShaderStage::TessellationControl, GcnHullOnChipOutputs, "the on-chip hull shader's outputs exceed the device limits", outputHullUsers, OutputConstants);
         ShaderRecompiler::SetGcnGuestShaders(false);
         device.reset();
         std::puts("GCN tessellation tests passed");
