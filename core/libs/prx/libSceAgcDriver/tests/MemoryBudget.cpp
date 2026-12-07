@@ -237,7 +237,13 @@ void heapCapTie() {
     const auto cappedOrdered = CappedDeviceLocalHeaps(ordered, SmallCardBudget);
     Require(TextureCacheBudget(cappedReordered) == TextureCacheBudget(cappedOrdered), "a capped tie took the texture cache budget from another heap when the largest heap comes second");
     Require(BufferPool::DeviceBudget(cappedReordered) == BufferPool::DeviceBudget(cappedOrdered), "a capped tie took the device buffer budget from another heap when the largest heap comes second");
-    Require(UnitShadowBudget(cappedReordered, nullptr) == UnitShadowBudget(cappedOrdered, nullptr), "a capped tie took the unit shadow budget from another heap when the largest heap comes second");
+    VkPhysicalDeviceMemoryBudgetPropertiesEXT reportedReordered{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
+    reportedReordered.heapBudget[0] = 256 * MiB;
+    reportedReordered.heapBudget[2] = 4 * GiB;
+    auto reportedOrdered = reportedReordered;
+    std::swap(reportedOrdered.heapBudget[0], reportedOrdered.heapBudget[2]);
+    Require(UnitShadowBudget(cappedOrdered, &reportedOrdered) == 512 * MiB, "the unit shadow budget did not come from the largest heap's reported budget");
+    Require(UnitShadowBudget(cappedReordered, &reportedReordered) == UnitShadowBudget(cappedOrdered, &reportedOrdered), "a capped tie took the unit shadow budget from another heap when the largest heap comes second");
     std::puts("device-local heap cap tie tests passed");
 }
 
