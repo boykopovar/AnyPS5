@@ -1769,6 +1769,8 @@ int DoSigVerInitialize(LibreSsl3::DigestContext* ctx, LibreSsl3PkeyContext** pct
     if (verify) {
         if (method->digestVerification)
             NotImplemented_nid_no_patch("EVP_DigestVerifyInit with a digestverify method");
+        if (createdGuard.created && !method->verification)
+            NotImplemented_nid_no_patch("EVP_DigestVerifyInit creating a context for a key type that cannot verify");
         if (EVP_PKEY_verify_init_nid_postfix(keyContext) <= 0) return 0;
     } else if (method->signatureContextInitialize) {
         if (method->signatureContextInitialize(keyContext, ctx) <= 0) return 0;
@@ -2454,6 +2456,8 @@ int APS5_VABI EVP_DigestSignFinal_nid_postfix(LibreSsl3::DigestContext* ctx,
     if (method->flags & LibreSsl3PkeyMethodFlagSignatureContextCustom)
         NotImplemented_nid_no_patch("EVP_DigestSignFinal with a custom signature context");
     if (method->signatureContext) {
+        if (FindNativePkeyMethod_nid_no_patch(method->keyType) != method)
+            NotImplemented_nid_no_patch("EVP_DigestSignFinal with a foreign EVP_PKEY_CTX");
         if (!sigret) return method->signatureContext(pctx, nullptr, siglen, ctx) > 0 ? 1 : 0;
         return SignContextFinal(ctx, pctx, sigret, siglen);
     }

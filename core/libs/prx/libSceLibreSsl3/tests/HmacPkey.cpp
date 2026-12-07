@@ -159,9 +159,20 @@ void UnsupportedOperations() {
     auto* key = NewMacKey(HmacKey.data(), HmacKey.size());
     auto* md = EVP_MD_CTX_new_nid_postfix();
     int engineMarker = 0;
-    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr, Sha256(), &engineMarker, key) == 0);
-    ExpectErrors({EvpCode(150)});
+    bool unsettled = false;
+    try {
+        EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr, Sha256(), &engineMarker, key);
+    } catch (const std::exception& error) {
+        unsettled = std::string_view(error.what()).find("not implemented") != std::string_view::npos;
+    }
+    Require(unsettled);
     Require(md->keyContext == nullptr);
+    ExpectErrors({});
+    LibreSsl3PkeyContext* signing = nullptr;
+    Require(EVP_DigestSignInit_nid_postfix(md, &signing, Sha256(), nullptr, key) == 1);
+    Require(EVP_DigestVerifyInit_nid_disambig1_nid_postfix(md, nullptr, Sha256(), nullptr, key) == 0);
+    ExpectErrors({EvpCode(150)});
+    Require(md->keyContext == signing);
     EVP_MD_CTX_free_nid_postfix(md);
 
     auto* context = EVP_PKEY_CTX_new_nid_postfix(key, nullptr);
@@ -222,6 +233,33 @@ void GuestFaultInputs() {
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
 }
 
+int APS5_VABI ForeignSignatureContext(LibreSsl3PkeyContext*, unsigned char*, std::size_t*, LibreSsl3::DigestContext*) {
+    std::abort();
+}
+
+void ForeignContext() {
+    LibreSsl3PkeyMethod foreignMethod {};
+    foreignMethod.keyType = LibreSsl3PkeyHmac;
+    foreignMethod.signatureContext = &ForeignSignatureContext;
+    LibreSsl3PkeyContext foreignContext {};
+    foreignContext.method = &foreignMethod;
+    auto* md = EVP_MD_CTX_new_nid_postfix();
+    md->keyContext = &foreignContext;
+    md->digest = Sha256();
+    std::size_t length = 0;
+    bool unsettled = false;
+    try {
+        EVP_DigestSignFinal_nid_postfix(md, nullptr, &length);
+    } catch (const std::exception& error) {
+        unsettled = std::string_view(error.what()).find("not implemented") != std::string_view::npos;
+    }
+    Require(unsettled);
+    md->keyContext = nullptr;
+    md->digest = nullptr;
+    EVP_MD_CTX_free_nid_postfix(md);
+    ExpectErrors({});
+}
+
 }
 
 int main() {
@@ -235,6 +273,7 @@ int main() {
     UnsupportedOperations();
     Controls();
     GuestFaultInputs();
+    ForeignContext();
     Require(allocations.empty());
     std::puts("LibreSSL3 HMAC EVP_PKEY tests passed");
     return 0;
