@@ -77,6 +77,27 @@ class FrameTimingReportTest(unittest.TestCase):
                     self.assertIn(str(path), error.getvalue())
                     self.assertEqual(output.getvalue(), '')
 
+    def test_cli_rejects_truncated_frame_records(self):
+        complete = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)')])
+        broken = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)'),
+                               ('Async.Graphics.Draw.total', '(20,12.')])
+        cases = (
+            (complete.rstrip('\n'), 'unterminated frame timing record'),
+            (broken.rstrip('\n'), 'unterminated frame timing record'),
+            (broken, 'malformed frame timing metric'),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            for tail, message in cases:
+                with self.subTest(tail=tail):
+                    path.write_text(''.join(LOG[:2]) + tail, encoding='utf-8')
+                    with contextlib.redirect_stderr(io.StringIO()) as error, \
+                            contextlib.redirect_stdout(io.StringIO()) as output, self.assertRaises(SystemExit) as status:
+                        frame_timing_report.main([str(path), '--json'])
+                    self.assertEqual(status.exception.code, 2)
+                    self.assertIn(f'line 3: {message}', error.getvalue())
+                    self.assertEqual(output.getvalue(), '')
+
     def test_cli_json_and_match(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / 'frame-timing.log'
