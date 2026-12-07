@@ -4,8 +4,10 @@
 #include <algorithm>
 #include <array>
 #include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <cstring>
 #include <stdexcept>
 
 namespace {
@@ -76,6 +78,29 @@ int main() {
             Require(Throws([&] { sceContentSearchGetMetadataValue(id, field, valueBuf.data()); }));
         }
     }
+
+    constexpr std::uint32_t ProtectionNoAccess = 0x01;
+    constexpr std::uint32_t ProtectionReadWrite = 0x04;
+    constexpr std::size_t PageBytes = 0x1000;
+    auto* unreadable = static_cast<char*>(GuestArena::GuestArenaAllocate_nid_postfix(PageBytes, PageBytes));
+    Require(unreadable != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(unreadable, PageBytes, ProtectionReadWrite, PageBytes);
+    GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(unreadable), PageBytes, ProtectionNoAccess);
+    for (const std::int32_t id : {0, 15}) {
+        Require(sceContentSearchGetMetadataFieldInfo(id, unreadable, &metaType, &metaSize) == ErrorInvalidArgument);
+        Require(sceContentSearchGetMetadataValue(id, unreadable, valueBuf.data()) == ErrorInvalidArgument);
+    }
+    GuestArena::GuestArenaSetProtection_nid_postfix(reinterpret_cast<std::uintptr_t>(unreadable), PageBytes, ProtectionReadWrite);
+
+    Require(sceContentSearchGetMetadataFieldInfo(0, nullptr, &metaType, &metaSize) == ErrorInvalidArgument);
+    Require(sceContentSearchGetMetadataValue(0, nullptr, valueBuf.data()) == ErrorInvalidArgument);
+
+    auto* unterminated = static_cast<char*>(GuestArena::GuestArenaAllocate_nid_postfix(PageBytes, PageBytes));
+    Require(unterminated != nullptr);
+    GuestArena::GuestArenaCommit_nid_postfix(unterminated, PageBytes, ProtectionReadWrite, PageBytes);
+    std::memset(unterminated, 'a', 256);
+    Require(sceContentSearchGetMetadataFieldInfo(0, unterminated, &metaType, &metaSize) == ErrorInvalidArgument);
+    Require(sceContentSearchGetMetadataValue(0, unterminated, valueBuf.data()) == ErrorInvalidArgument);
     Require(metaType == -1 && metaSize == -1);
     Require(std::all_of(valueBuf.begin(), valueBuf.end(), [](unsigned char byte) { return byte == 0xA5; }));
 
