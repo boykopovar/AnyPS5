@@ -1445,6 +1445,16 @@ void VerifyBindlessTargetFlags() {
             Require(serializer.Serialize(replay.request) == encoded);
         }
     }
+    ShaderRecompiler::RecompileRequest mesh{};
+    mesh.shader.stage = ShaderRecompiler::ShaderStage::Mesh;
+    mesh.target.bindlessImages = true;
+    mesh.graphics.emplace();
+    mesh.graphics->mesh = ShaderRecompiler::MeshConfiguration{4u, 21u, 63u, 64u, 21u, 64u, 256u, 0u, 12u, 3u, 5u};
+    const auto encoded = serializer.Serialize(mesh);
+    Require(DecodeBase64(encoded)[4] == 74u);
+    const auto replay = serializer.Deserialize(encoded);
+    Require(replay.request.target.bindlessImages && replay.request.graphics.has_value() && replay.request.graphics->mesh.has_value() && replay.request.graphics->mesh->verticesPerPrimitive == 5u);
+    Require(serializer.Serialize(replay.request) == encoded);
 }
 
 int main() {
