@@ -7,6 +7,8 @@
 #include <stdexcept>
 #include <type_traits>
 
+#include "NpUniversalDataSystem.hpp"
+
 namespace Uds {
 
 Value Clone(const Value& value) {
@@ -227,6 +229,7 @@ std::optional<std::uint64_t> unsignedValue(const Value& value) {
 
 void flatten(const NpUniversalDataSystemEventPropertyObject& object, const std::string& prefix, std::vector<NpTrophy2EventProperty>& properties) {
     for (const auto& [key, value] : object.properties) {
+        if (key.empty() || key.find('.') != std::string::npos) continue;
         auto path = prefix.empty() ? key : prefix + "." + key;
         if (const auto* child = std::get_if<std::shared_ptr<NpUniversalDataSystemEventPropertyObject>>(&value)) {
             flatten(**child, path, properties);
@@ -275,6 +278,16 @@ std::size_t MessagePackSize(const NpUniversalDataSystemEvent& event) {
            lengthPrefixed(PropertiesKey.size(), 32) + packedSize(event.properties);
 }
 
+std::size_t MessagePackSize(const NpUniversalDataSystemEventPropertyObject& object) {
+    return packedSize(object);
+}
+
+std::size_t MessagePackSize(const NpUniversalDataSystemEventPropertyArray& array) {
+    std::size_t size = containerHeader(array.values.size());
+    for (const auto& element : array.values) size += packedSize(element);
+    return size;
+}
+
 std::string DebugString(const NpUniversalDataSystemEvent& event) {
     NpUniversalDataSystemEventPropertyObject root;
     root.Set(EventNameKey, event.name);
@@ -294,6 +307,7 @@ NpTrophy2Event StatEvent(const NpUniversalDataSystemEvent& event) {
 }
 
 Uds::Value& NpUniversalDataSystemEventPropertyObject::Set(std::string_view key, Uds::Value value) {
+    Uds::NotifyEventPropertyCheckpoint(Uds::EventPropertyCheckpoint::MutationBegin);
     for (auto& [name, stored] : properties) {
         if (name == key) {
             stored = std::move(value);
@@ -318,6 +332,7 @@ NpUniversalDataSystemEventPropertyObject NpUniversalDataSystemEventPropertyObjec
 }
 
 Uds::Value& NpUniversalDataSystemEventPropertyArray::Add(Uds::Value value) {
+    Uds::NotifyEventPropertyCheckpoint(Uds::EventPropertyCheckpoint::MutationBegin);
     return values.emplace_back(std::move(value));
 }
 

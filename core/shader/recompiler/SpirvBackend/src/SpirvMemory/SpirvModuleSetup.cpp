@@ -193,6 +193,31 @@ private:
 };
 
 constexpr std::uint64_t MaxNarrowedSwitchCases = 4096;
+constexpr std::uint32_t MaxSelectWindowSlots = 128;
+constexpr std::uint64_t MaxSelectWindowCases = 32768;
+
+bool WindowSelectsAllowed(const IrProgram& program, std::uint32_t laneCount) {
+    const auto window = program.Metadata().vectorWindowSize;
+    if (window == 0u || window > MaxSelectWindowSlots) return false;
+    std::uint64_t dynamicAccesses = 0;
+    for (const auto& block : program.Blocks()) {
+        for (const IrValue* inst : block->Instructions()) {
+            if (inst->Opcode() != IrOpcode::LoadVectorWindow && inst->Opcode() != IrOpcode::StoreVectorWindow) continue;
+            const IrValue* index = inst->Argument(0)->Resolve();
+            if (index->HasImmediate()) {
+                if (index->ImmediateU32() >= window) return false;
+                continue;
+            }
+            if (index->Opcode() != IrOpcode::UMin32) return false;
+            const IrValue* lhs = index->Argument(0)->Resolve();
+            const IrValue* rhs = index->Argument(1)->Resolve();
+            const bool bounded = (rhs->HasImmediate() && rhs->ImmediateU32() < window) || (lhs->HasImmediate() && lhs->ImmediateU32() < window);
+            if (!bounded) return false;
+            ++dynamicAccesses;
+        }
+    }
+    return dynamicAccesses != 0u && dynamicAccesses * window * laneCount <= MaxSelectWindowCases;
+}
 
 std::uint32_t IndexedWindowSlots(const IrProgram& program, std::uint32_t laneCount) {
     const auto window = program.Metadata().vectorWindowSize;
@@ -305,7 +330,6 @@ void PlanMeshWindowBuffer(SpirvEmitterState& state) {
             liveBefore(*inst, live);
         }
     }
-    state.meshWindowEntryLive = order.empty() ? Slots(slots, true) : liveIn.at(order.front());
 }
 
 bool WritesGuestMemory(const IrProgram& program) {
@@ -338,18 +362,22 @@ void DefineModule(SpirvEmitterState& state) {
     if (state.requirements.functionLds && !state.pixelFunctionLdsBuffer) {
         state.ldsVariable = state.module.AllocateId();
     }
-    if (state.requirements.functionScratch) {
+    if (ScratchPoolActive(state)) {
+        state.scratchPoolCandidateVariable = state.module.AllocateId();
+        state.scratchPoolWonVariable = state.module.AllocateId();
+    } else if (state.requirements.functionScratch) {
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
             state.scratchVariable.at(half) = state.module.AllocateId();
         }
     }
     if (const auto window = state.program.Metadata().vectorWindowSize; window != 0u) {
         static const bool narrowWindow = std::getenv("APS5_NO_WINDOW_NARROWING") == nullptr;
-        state.vectorWindowIndexed = narrowWindow && !state.meshWindowBuffer ? IndexedWindowSlots(state.program, state.laneCount) : 0u;
+        state.vectorWindowSelects = state.windowSelectsRequested && !state.meshWindowBuffer && WindowSelectsAllowed(state.program, state.laneCount);
+        state.vectorWindowIndexed = narrowWindow && !state.meshWindowBuffer && !state.vectorWindowSelects ? IndexedWindowSlots(state.program, state.laneCount) : 0u;
         if (state.meshWindowBuffer) PlanMeshWindowBuffer(state);
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
             state.vectorWindowVariable.at(half) = state.module.AllocateId();
-            if (state.vectorWindowIndexed == 0u && !state.meshWindowBuffer) continue;
+            if (state.vectorWindowIndexed == 0u && !state.meshWindowBuffer && !state.vectorWindowSelects) continue;
             auto& slots = state.vectorWindowSlots.at(half);
             for (std::uint32_t slot = state.vectorWindowIndexed; slot < window; slot++) slots.push_back(state.module.AllocateId());
         }
@@ -368,19 +396,26 @@ void DefineModule(SpirvEmitterState& state) {
         DefineTessellationExecutionModes(state);
     }
     state.entryLabel = state.module.AllocateId();
-    EmitBaseHeader(state.module, state.program);
+    EmitBaseHeader(state.module, state.program, state.stencilReplayLateStore || state.requirements.imageAtomicLocks || state.requirements.bufferAtomicLocks || state.requirements.narrowImageAtomicLocks);
     for (const auto capability : state.requirements.capabilities) {
         state.module.EmitCapability(capability);
     }
     for (const auto& extension : state.requirements.extensions) {
         state.module.EmitExtension(extension);
     }
-    if (state.requirements.bufferInt64Atomics) {
+    if (state.requirements.bufferInt64Atomics && !state.requirements.bufferAtomicLocks) {
         if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) == state.supportedCapabilities.end()) {
             FailEmit("64-bit buffer atomics need shaderBufferInt64Atomics");
         }
     }
     if (state.requirements.bufferU64View) {
+        state.module.EmitCapability(spv::CapabilityInt64);
+        state.module.EmitCapability(spv::CapabilityInt64Atomics);
+    }
+    if (state.requirements.gdsInt64Atomics) {
+        if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInt64Atomics)) == state.supportedCapabilities.end()) {
+            FailEmit("64-bit GDS atomics need shaderBufferInt64Atomics");
+        }
         state.module.EmitCapability(spv::CapabilityInt64);
         state.module.EmitCapability(spv::CapabilityInt64Atomics);
     }
@@ -391,10 +426,17 @@ void DefineModule(SpirvEmitterState& state) {
         state.module.EmitCapability(spv::CapabilityInt64);
         state.module.EmitCapability(spv::CapabilityInt64Atomics);
     }
-    if (state.requirements.imageInt64Atomics) {
-        if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(spv::CapabilityInt64ImageEXT)) == state.supportedCapabilities.end()) {
-            FailEmit("64-bit image atomics need VK_EXT_shader_image_atomic_int64");
+    if (state.requirements.narrowImageAtomicLocks) {
+        for (const auto capability : {spv::CapabilityStorageImageReadWithoutFormat, spv::CapabilityStorageImageWriteWithoutFormat}) {
+            if (std::find(state.supportedCapabilities.begin(), state.supportedCapabilities.end(), static_cast<std::uint32_t>(capability)) == state.supportedCapabilities.end()) {
+                FailEmit("8- and 16-bit image atomics need storage image reads and writes without format");
+            }
+            state.module.EmitCapability(capability);
         }
+    }
+    if (state.requirements.imageAtomicLocks) {
+        state.module.EmitCapability(spv::CapabilityStorageImageExtendedFormats);
+    } else if (state.requirements.imageInt64Atomics) {
         state.module.EmitCapability(spv::CapabilityInt64);
         state.module.EmitCapability(spv::CapabilityInt64Atomics);
         state.module.EmitCapability(spv::CapabilityInt64ImageEXT);
@@ -425,9 +467,15 @@ void DefineModule(SpirvEmitterState& state) {
             state.module.EmitCapability(spv::CapabilityShaderViewportIndexLayerEXT);
         }
     }
-    if (state.viewportIndexVariable != 0) {
+    if (state.viewportIndexVariable != 0 && layerExtension) {
+        state.module.EmitCapability(spv::CapabilityShaderViewportIndexLayerEXT);
+        state.module.EmitExtension("SPV_EXT_shader_viewport_index_layer");
+    } else if (state.viewportIndexVariable != 0) {
         state.module.RequireVersion(0x00010500u);
         state.module.EmitCapability(spv::CapabilityShaderViewportIndex);
+    }
+    if (StageOf(state) == IrShaderStage::Mesh && std::ranges::any_of(state.outputs, [](const SpirvOutputBinding& output) { return output.kind == StageOutputKind::ViewportIndex; })) {
+        state.module.EmitCapability(spv::CapabilityMultiViewport);
     }
     if (InputVariableForKind(state, StageInputKind::SampleId) != 0) {
         state.module.EmitCapability(spv::CapabilitySampleRateShading);
@@ -509,7 +557,7 @@ void DefineModule(SpirvEmitterState& state) {
             state.module.AddExecutionMode(state.mainFunc, spv::ExecutionModeStencilRefReplacingEXT);
         }
         const bool merge = !pixel.merges.empty();
-        const std::string mergeName = merge && pixel.merges.front().blend.enabled ? "blending into an unclamped normalized color target" : "a partial write of a packed color target";
+        const std::string mergeName = merge && pixel.merges.front().blend.enabled ? "blending into an unclamped normalized color target" : merge && pixel.merges.front().blendControl != 0u ? "blending into an 11_11_10 float color target" : "a partial write of a packed color target";
         if (merge && (state.depthVariable != 0 || state.stencilRefVariable != 0 || pixel.psDepthExportEnable || pixel.psSampleMaskExportEnable || pixel.psStencilRefExportEnable || pixel.psAlphaToCoverage || pixel.QuadMasked() || (pixel.psPixelKillEnable && !pixel.psEarlyZ && pixel.mergeDepthStencilWrites))) {
             throw std::runtime_error(mergeName + " merges inside the pixel shader after early depth and stencil tests, which a shader that kills pixels under late tests of a draw writing depth or stencil, exports depth, stencil or coverage, or runs with a quad sample mask cannot use");
         }
@@ -538,12 +586,15 @@ void DefineModule(SpirvEmitterState& state) {
     if (state.requirements.functionLds && !state.pixelFunctionLdsBuffer) {
         state.module.AddName(state.ldsVariable, "lds_dwords");
     }
-    if (state.requirements.functionScratch) {
+    if (ScratchPoolActive(state)) {
+        state.module.AddName(state.scratchPoolCandidateVariable, "scratch_pool_candidate");
+        state.module.AddName(state.scratchPoolWonVariable, "scratch_pool_won");
+    } else if (state.requirements.functionScratch) {
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
             state.module.AddName(state.scratchVariable.at(half), "scratch_dwords");
         }
     }
-    if (state.program.Metadata().vectorWindowSize != 0u && !state.meshWindowBuffer) {
+    if (state.program.Metadata().vectorWindowSize != 0u && !state.meshWindowBuffer && !state.vectorWindowSelects) {
         for (std::uint32_t half = 0; half < state.laneCount; half++) {
             state.module.AddName(state.vectorWindowVariable.at(half), "vector_window");
         }

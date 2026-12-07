@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ShaderInputState.hpp"
@@ -64,11 +65,18 @@ namespace {
 using AgcDriver::Graphics::Check;
 using AgcDriver::Graphics::Context;
 using AgcDriver::Graphics::KeptSampleOrder;
+using AgcDriver::Graphics::Recorder;
 using AgcDriver::Graphics::Require;
 using AgcDriver::Graphics::SampleOrder;
 using AgcDriver::Graphics::SampleOrderMethod;
 using AgcDriver::Graphics::SampleOrderPass;
 using AgcDriver::Graphics::SampleOrderTarget;
+
+void RecordSampleOrderOn(const Context& context, VkCommandBuffer commands, const SampleOrderPass& pass, std::span<const SampleOrderTarget> targets, bool toHost, std::vector<std::shared_ptr<void>>& kept) {
+    AgcDriver::Graphics::CommandState recording;
+    recording.Begin(commands);
+    AgcDriver::Graphics::RecordSampleOrder(context, recording, pass, targets, toHost, kept);
+}
 using ShaderRecompiler::PixelInput;
 using ShaderRecompiler::PixelInputBit;
 using ShaderRecompiler::ShaderStage;
@@ -258,7 +266,7 @@ public:
         context.Function<PFN_vkCmdPushConstants>("vkCmdPushConstants")(commands, layout, stages, 0u, pushBytes, push);
     }
     void Dispatch(VkCommandBuffer commands, const void* push, VkExtent2D extent) const {
-        context.Function<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_COMPUTE, pipeline);
+        context.BindComputePipeline(commands, pipeline);
         Bind(commands, VK_PIPELINE_BIND_POINT_COMPUTE, push);
         context.Function<PFN_vkCmdDispatch>("vkCmdDispatch")(commands, (extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1u);
     }
@@ -393,7 +401,9 @@ public:
         begin.framebuffer = framebuffer;
         begin.renderArea = {{0, 0}, extent};
         context.Function<PFN_vkCmdBeginRenderPass>("vkCmdBeginRenderPass")(commands, &begin, VK_SUBPASS_CONTENTS_INLINE);
-        context.Function<PFN_vkCmdBindPipeline>("vkCmdBindPipeline")(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+        AgcDriver::Graphics::CommandState state;
+        state.Begin(commands, false);
+        state.BindPipeline(context, pipeline, 0);
         const std::array<std::uint32_t, 2> push{extent.width, samples};
         program->Bind(commands, VK_PIPELINE_BIND_POINT_GRAPHICS, push.data());
         context.Function<PFN_vkCmdDraw>("vkCmdDraw")(commands, 3u, 1u, 0u, 0u);
@@ -536,14 +546,14 @@ bool ColorSwaps(const Context& context, VkFormat format, std::uint32_t elementBy
     });
     Require(Masked(ReadValues(values, count), elementBytes) == before, name + ": the stored samples did not read back");
     Submit(context, [&](VkCommandBuffer commands) {
-        AgcDriver::Graphics::RecordSampleOrder(context, commands, pass, std::span(&target, 1u), true, kept);
+        RecordSampleOrderOn(context, commands, pass, std::span(&target, 1u), true, kept);
         FullBarrier(context, commands);
         texels.Dispatch(commands, load.data(), SwapExtent);
         HostBarrier(context, commands);
     });
     CheckOrdered(before, Masked(ReadValues(values, count), elementBytes), SwapExtent, SwapRegion, samples, order, true, name + " put in the host's order");
     Submit(context, [&](VkCommandBuffer commands) {
-        AgcDriver::Graphics::RecordSampleOrder(context, commands, pass, std::span(&target, 1u), false, kept);
+        RecordSampleOrderOn(context, commands, pass, std::span(&target, 1u), false, kept);
         FullBarrier(context, commands);
         texels.Dispatch(commands, load.data(), SwapExtent);
         HostBarrier(context, commands);
@@ -624,14 +634,14 @@ bool DepthSwaps(const Context& context, VkFormat format, std::uint32_t samples, 
         Require(depthHeld && (!stencil || before[index][1] == filled[index][1]), name + ": the filled sample " + std::to_string(index) + " did not read back");
     }
     Submit(context, [&](VkCommandBuffer commands) {
-        AgcDriver::Graphics::RecordSampleOrder(context, commands, pass, std::span(&target, 1u), true, kept);
+        RecordSampleOrderOn(context, commands, pass, std::span(&target, 1u), true, kept);
         FullBarrier(context, commands);
         read.Dispatch(commands, push.data(), SwapExtent);
         HostBarrier(context, commands);
     });
     CheckOrdered(before, ReadValues(values, count), SwapExtent, SwapRegion, samples, order, true, name + " put in the host's order");
     Submit(context, [&](VkCommandBuffer commands) {
-        AgcDriver::Graphics::RecordSampleOrder(context, commands, pass, std::span(&target, 1u), false, kept);
+        RecordSampleOrderOn(context, commands, pass, std::span(&target, 1u), false, kept);
         FullBarrier(context, commands);
         read.Dispatch(commands, push.data(), SwapExtent);
         HostBarrier(context, commands);
@@ -720,7 +730,8 @@ struct Pass {
 };
 
 void Draw(AgcDriver::VulkanDevice& device, const Context& context, const Pass& pass) {
-    const auto target = device.Target();
+    auto target = device.Target();
+    target.fixedPushSlots = context.graphicsPipelineLibrary;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
     const auto vertexBuffer = BufferDescriptor(pass.vertexMemory != nullptr ? pass.vertexMemory : pass.vertices->data(), 16u, static_cast<std::uint32_t>(pass.vertices->size()));
     std::copy(vertexBuffer.begin(), vertexBuffer.end(), vertexUserData.begin());
@@ -827,6 +838,36 @@ void Settle(AgcDriver::VulkanDevice& device) {
     }
     device.WaitIdle();
 }
+
+void Settle(AgcDriver::VulkanDevice& device, const Context& context) {
+    if (context.recorder == AgcDriver::VulkanDeviceTestAccess::ContextOf(device).recorder) {
+        Settle(device);
+        return;
+    }
+    {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        context.recorder->Sync();
+    }
+    device.WaitIdle();
+}
+
+struct OwnRecorder {
+    OwnRecorder(Context& context, Recorder* device) : recorder(context), device(device) {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.Activate();
+        context.recorder = &recorder;
+    }
+    ~OwnRecorder() {
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        recorder.Sync();
+        if (device != nullptr) device->Activate();
+    }
+    OwnRecorder(const OwnRecorder&) = delete;
+    OwnRecorder& operator=(const OwnRecorder&) = delete;
+
+    Recorder recorder;
+    Recorder* device;
+};
 
 Vertices Rectangle(float left, float right, float z) {
     return {{left, -1.0f, z, 1.0f}, {right, -1.0f, z, 1.0f}, {right, 1.0f, z, 1.0f}, {left, -1.0f, z, 1.0f}, {right, 1.0f, z, 1.0f}, {left, 1.0f, z, 1.0f}};
@@ -1182,7 +1223,7 @@ Rendered RenderCheckerboard(AgcDriver::VulkanDevice& device, const Context& cont
     colorPass.vertices = &shade;
     colorPass.depthCompare = VK_COMPARE_OP_LESS_OR_EQUAL;
     Draw(device, context, colorPass);
-    Settle(device);
+    Settle(device, context);
     Rendered rendered;
     rendered.color = ReadTarget(context, AgcDriver::Graphics::MultisampleTargetView(context, color), true, samples);
     rendered.depth = ReadDepth(context, depth, samples);
@@ -1426,6 +1467,48 @@ int RecipeDepthLocations(AgcDriver::VulkanDevice& device) {
     return 0;
 }
 
+int RenderPassDepthLocations(AgcDriver::VulkanDevice& device) {
+    const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
+    ClearTargets clearTargets{device, context.device};
+    constexpr std::uint32_t samples = 2u;
+    if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.framebufferDepthSampleCounts & samples) == 0u || !DepthSampleable(context, VK_FORMAT_D32_SFLOAT, samples)) {
+        std::printf("skipped, the device has no 2x color and sampleable 2x depth targets\n");
+        return VulkanTestSkipped;
+    }
+    if ((context.sampleLocationSampleCounts & samples) == 0u || !AgcDriver::Graphics::SampleLocationsCompatibleDepth(context, VK_FORMAT_D32_SFLOAT, samples)) {
+        std::printf("skipped, the device has no custom sample locations at 2 samples\n");
+        return VulkanTestSkipped;
+    }
+    const auto locations = UniformLocations(VillageLocations, 0u);
+    if (std::getenv("APS5_NO_PIPELINE_CACHE") == nullptr || std::getenv("APS5_NO_DRAW_RECIPE") == nullptr) {
+        std::printf("skipped, the pipeline store and draw recipes do not key the rendering mode: run with APS5_NO_PIPELINE_CACHE=1 and APS5_NO_DRAW_RECIPE=1\n");
+        return VulkanTestSkipped;
+    }
+    if (!context.graphicsPipelineLibrary) {
+        std::printf("skipped, the device draws only through render passes, so no rendering mode independent of render pass begin draws the reference\n");
+        return VulkanTestSkipped;
+    }
+    const auto reference = RenderCheckerboard(device, context, samples, 0u, locations);
+    CheckScene(reference, samples, "dynamic rendering");
+    auto passes = context;
+    passes.graphicsPipelineLibrary = false;
+    OwnRecorder own(passes, context.recorder);
+    constexpr std::size_t runs = 4u;
+    std::size_t differences = 0;
+    for (std::size_t run = 0; run < runs; ++run) {
+        const auto rendered = RenderCheckerboard(device, passes, samples, 1u + run, locations);
+        const auto what = "render pass run " + std::to_string(run);
+        CheckScene(rendered, samples, what);
+        const auto color = Differences(reference.color, rendered.color, samples, what + ", color", true);
+        const auto depth = Differences(reference.depth, rendered.depth, samples, what + ", depth", true);
+        std::printf("%s at %ux%u, 2x, pixel (0,0)'s locations in every pixel: %zu color and %zu depth samples differ from the dynamic rendering reference\n", what.c_str(), ReferenceExtent.width, ReferenceExtent.height, color, depth);
+        differences += color + depth;
+    }
+    Require(differences == 0u, "a 2x draw at custom sample locations through render passes did not render like dynamic rendering, bit for bit, in every run");
+    std::puts("a 2x draw at custom sample locations renders through render passes like dynamic rendering, bit for bit, in every run");
+    return 0;
+}
+
 int Bench(AgcDriver::VulkanDevice& device, VkExtent2D extent, std::uint32_t samples, std::uint32_t frames) {
     const auto context = AgcDriver::VulkanDeviceTestAccess::ContextOf(device);
     if ((context.limits.framebufferColorSampleCounts & samples) == 0u || (context.limits.framebufferDepthSampleCounts & samples) == 0u) {
@@ -1466,13 +1549,13 @@ int Bench(AgcDriver::VulkanDevice& device, VkExtent2D extent, std::uint32_t samp
                     context.Function<PFN_vkCmdWriteTimestamp>("vkCmdWriteTimestamp")(commands, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, queries, query);
                 };
                 stamp(0u);
-                AgcDriver::Graphics::RecordSampleOrder(context, commands, pass, std::span(targets).subspan(1u), true, kept);
+                RecordSampleOrderOn(context, commands, pass, std::span(targets).subspan(1u), true, kept);
                 stamp(1u);
-                AgcDriver::Graphics::RecordSampleOrder(context, commands, pass, std::span(targets).subspan(1u), false, kept);
+                RecordSampleOrderOn(context, commands, pass, std::span(targets).subspan(1u), false, kept);
                 stamp(2u);
-                AgcDriver::Graphics::RecordSampleOrder(context, commands, pass, targets, true, kept);
+                RecordSampleOrderOn(context, commands, pass, targets, true, kept);
                 stamp(3u);
-                AgcDriver::Graphics::RecordSampleOrder(context, commands, pass, targets, false, kept);
+                RecordSampleOrderOn(context, commands, pass, targets, false, kept);
                 stamp(4u);
             });
             std::array<std::uint64_t, 5> ticks{};
@@ -1515,6 +1598,7 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         if (mode == "--grid-reference") return GridReference(*device);
         if (mode == "--recipe-depth-locations") return RecipeDepthLocations(*device);
+        if (mode == "--render-pass-depth-locations") return RenderPassDepthLocations(*device);
         if (mode == "--bench") {
             VkExtent2D extent{1920u, 2160u};
             if (argc > 2) Require(std::sscanf(argv[2], "%ux%u", &extent.width, &extent.height) == 2, "--bench takes WIDTHxHEIGHT");

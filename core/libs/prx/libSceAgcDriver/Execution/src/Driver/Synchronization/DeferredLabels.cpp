@@ -3,7 +3,9 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/SynchronizationStatistics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libc/include/HostThreadSlot.hpp"
+#include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "ThreadOwned.hpp"
+#include <algorithm>
 #include <cstdlib>
 
 namespace AgcDriver::DriverDetail {
@@ -43,7 +45,7 @@ bool NeedsRecordedLabels(std::uint32_t header) {
     if (header == FlipPacketHeader) return true;
     switch ((header >> 8u) & 0xffu) {
         case 0x10: case 0x11: case 0x12: case 0x13: case 0x26: case 0x28: case 0x2a: case 0x2f:
-        case 0x42: case 0x46: case 0x58: case 0x68: case 0x69: case 0x76: case 0x78: case 0x79: case 0x7a: case 0x81:
+        case 0x42: case 0x46: case 0x58: case 0x68: case 0x69: case 0x76: case 0x78: case 0x79: case 0x7a: case 0x81: case 0x8e:
             return false;
         default: return true;
     }
@@ -65,7 +67,15 @@ bool Driver::labelTryEachPacket() {
 std::chrono::microseconds Driver::labelFlushDeadline() {
     static const std::chrono::microseconds value = [] {
         const char* text = std::getenv("APS5_LABEL_FLUSH_US");
-        return std::chrono::microseconds(text ? std::atoi(text) : (LabelBatchSubmit() ? 1000 : 250));
+        return std::chrono::microseconds(text ? std::atoi(text) : (LabelBatchSubmit() ? 100 : 250));
+    }();
+    return value;
+}
+
+std::chrono::microseconds Driver::labelFlushBusyDeadline() {
+    static const std::chrono::microseconds value = [] {
+        const char* text = std::getenv("APS5_LABEL_FLUSH_BUSY_US");
+        return std::max(labelFlushDeadline(), std::chrono::microseconds(text ? std::atoi(text) : 1000));
     }();
     return value;
 }
@@ -89,7 +99,7 @@ bool Driver::reapEachPacket() {
 std::uint64_t Driver::batchCap() {
     static const std::uint64_t value = [] {
         const char* text = std::getenv("APS5_BATCH_CAP");
-        return text ? std::strtoull(text, nullptr, 10) : 64ull;
+        return text ? std::strtoull(text, nullptr, 10) : 128ull;
     }();
     return value;
 }
@@ -105,9 +115,13 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
     struct Clear {
         std::vector<DeferredLabel>& labels;
         std::uint32_t queue;
+        VulkanDevice* device;
         ~Clear() {
             const bool failed = std::uncaught_exceptions() != 0;
             if (failed) std::fprintf(stderr, "[gpu] queue 0x%x dropped %zu queued labels: their record failed\n", queue, labels.size());
+            if (failed && device != nullptr) {
+                device->DropEarlyLabelReap();
+            }
             labels.clear();
 
             Graphics::Recorder::CloseLabelGroup(failed ? 0 : GuestMemory::TrackerGeneration());
@@ -115,7 +129,7 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
             Graphics::Recorder::ForgetQueuedLabels();
             queuedLabelsNoted() = 0;
         }
-    } clear{labels, queue};
+    } clear{labels, queue, localDevice};
     bool first = true;
     for (const auto& label : labels) {
         const auto bytes = std::span<const std::byte>(label.bytes).first(label.size);
@@ -124,10 +138,14 @@ void Driver::recordDeferredLabels(VulkanDevice* localDevice, std::uint32_t queue
         first = false;
         countLabelOutcome(reason);
         if (reason != 0 && reason != 5) {
-            if (reason != 1 && localDevice != nullptr) localDevice->WaitIdle();
+            if (reason != 1 && reason != 7 && localDevice != nullptr) localDevice->WaitIdle();
             GuestMemory::Write(label.address, bytes, 4);
+            KernelWakeSleepers_nid_no_patch();
         }
         noteLabelStore(label.address, bytes, stamp, queue);
+    }
+    if (localDevice != nullptr) {
+        localDevice->ReapAfterEarlyLabel(queue);
     }
     ++labelGroups;
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
@@ -187,6 +205,50 @@ bool Driver::recordQueuedLabelsAfterCapture(std::uint32_t queue, std::span<const
     recordDeferredLabels(localDevice.get(), queue);
     ++captureTryRecords;
     return false;
+}
+
+namespace {
+
+std::atomic<void (*)()> captureCheckHook{nullptr};
+
+struct RecapturingTag {};
+using Recapturing = HostThreadSlot<bool, RecapturingTag>;
+
+}
+
+void Driver::SetCaptureCheckHook(void (*hook)()) {
+    captureCheckHook.store(hook, std::memory_order_release);
+}
+
+void Driver::runCaptureCheckHook() {
+    if (const auto hook = captureCheckHook.load(std::memory_order_acquire)) hook();
+}
+
+bool Driver::capturedMemoryChanged(std::span<const ShaderRecompiler::MemoryRegion> regions, std::span<Graphics::GuestMemorySnapshot> compared, const PreparedShaderState::UserDataLink* linking) {
+    if (Recapturing::Get()) return false;
+    const bool mark = compared.size() == regions.size();
+    std::vector<VouchedRegions> vouched;
+    if (linking != nullptr && vouchedValidation() && !validateLegacy()) linking->VouchRegions(regions, vouched);
+    for (std::size_t i = 0, range = 0; i < regions.size(); ++i) {
+        while (range < vouched.size() && i >= vouched[range].end) ++range;
+        if (range < vouched.size() && i >= vouched[range].begin) {
+            if (mark) compared[i].compared = true;
+            continue;
+        }
+        const auto outcome = GuestMemory::CompareMapped(regions[i].guestAddress, regions[i].bytes);
+        if (outcome == GuestMemory::Compare::Differs) return true;
+        if (mark && outcome == GuestMemory::Compare::Equal) compared[i].compared = true;
+    }
+    return false;
+}
+
+Driver::RecaptureScope::RecaptureScope() {
+    Recapturing::Set(true);
+    ++captureChangeRetries;
+}
+
+Driver::RecaptureScope::~RecaptureScope() {
+    Recapturing::Set(false);
 }
 
 void Driver::noteQueuedLabels(std::uint32_t queue) {

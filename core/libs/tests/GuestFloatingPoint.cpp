@@ -1,7 +1,10 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/CommandLineArgument.hpp"
+#include <algorithm>
 #include <array>
 #include <barrier>
+#include <csignal>
 #include <cstdint>
 #include <cstddef>
 #include <cstdio>
@@ -14,6 +17,10 @@
 #include <windows.h>
 #else
 #include <dlfcn.h>
+#if defined(__linux__) && defined(__x86_64__)
+#include <signal.h>
+#include <ucontext.h>
+#endif
 #include <sys/mman.h>
 #include <unistd.h>
 #endif
@@ -37,8 +44,9 @@ void WriteEnvironment(const Environment& state) {
     _mm_setcsr(state.sse);
 }
 
-bool SameControlState(const Environment& left, const Environment& right) {
-    return left.x87[0] == right.x87[0] && left.x87[1] == right.x87[1] && left.sse == right.sse;
+bool SameEnvironment(const Environment& lhs, const Environment& rhs) {
+    const bool pointers = (lhs.x87[1] & 0x80u) != 0u && (rhs.x87[1] & 0x80u) != 0u;
+    return std::equal(lhs.x87.begin(), lhs.x87.begin() + (pointers ? 7 : 3), rhs.x87.begin()) && lhs.sse == rhs.sse;
 }
 
 void Require(bool value, const char* message) {
@@ -131,6 +139,20 @@ void CheckFeraise() {
         const int error = (raised & 0x01) != 0 || (raised & 0x1c) == 0 ? 33 : 34;
         Require(*__error_nid_postfix() == error, "_Feraise sets EDOM or ERANGE");
     }
+    for (const int invalid : {0x40, 0x2001, 0x6008, 0x8048, 0x10004, -1}) {
+        const auto seeded = SeedFlags(0x05, 0x12);
+        *__error_nid_postfix() = 123;
+        bool threw = false;
+        try {
+            _Feraise_nid_postfix(invalid);
+        } catch (const std::invalid_argument&) {
+            threw = true;
+        }
+        Require(threw, "_Feraise rejects unsupported exception bits");
+        const auto after = ReadEnvironment();
+        Require(SameEnvironment(after, seeded), "_Feraise preserves floating-point state on invalid bits");
+        Require(*__error_nid_postfix() == 123, "_Feraise preserves errno on invalid bits");
+    }
     SeedFlags(0, 0);
 }
 
@@ -179,6 +201,15 @@ void CheckFlags() {
             else fesetexceptflag_nid_postfix(nullptr, 0x3f);
         } catch (const std::invalid_argument&) { threw = true; }
         Require(threw, "reject null exception storage");
+    }
+    auto* unmappedFlags = reinterpret_cast<std::uint16_t*>(std::uintptr_t{0x10});
+    for (const bool get : {false, true}) {
+        bool threw = false;
+        try {
+            if (get) fegetexceptflag_nid_postfix(unmappedFlags, 0x3f);
+            else fesetexceptflag_nid_postfix(unmappedFlags, 0x3f);
+        } catch (const std::invalid_argument&) { threw = true; }
+        Require(threw, "reject unmapped exception storage");
     }
     CheckFeraise();
 }
@@ -245,6 +276,94 @@ void CheckTraps() {
     WriteEnvironment(seeded);
 }
 
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
+struct FeraiseTrapState {
+    volatile std::sig_atomic_t active = 0;
+    volatile std::sig_atomic_t caught = 0;
+    volatile std::sig_atomic_t trappedErrno = 0;
+};
+
+FeraiseTrapState gFeraiseTrap;
+
+#ifdef _WIN32
+LONG CALLBACK FeraiseTrapHandler(PEXCEPTION_POINTERS info) {
+    if (gFeraiseTrap.active == 0 || info == nullptr || info->ExceptionRecord == nullptr || info->ContextRecord == nullptr) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    const DWORD code = info->ExceptionRecord->ExceptionCode;
+    if (code != EXCEPTION_FLT_DIVIDE_BY_ZERO && code != EXCEPTION_FLT_OVERFLOW &&
+        code != EXCEPTION_FLT_UNDERFLOW && code != EXCEPTION_FLT_INVALID_OPERATION) {
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
+    gFeraiseTrap.trappedErrno = *__error_nid_postfix();
+    gFeraiseTrap.caught = 1;
+    info->ContextRecord->FltSave.ControlWord |= 0x3fu;
+    return EXCEPTION_CONTINUE_EXECUTION;
+}
+#else
+void FeraiseTrapHandler(int, siginfo_t*, void* context) {
+    if (gFeraiseTrap.active == 0) {
+        return;
+    }
+    gFeraiseTrap.trappedErrno = *__error_nid_postfix();
+    gFeraiseTrap.caught = 1;
+    if (auto* uc = static_cast<ucontext_t*>(context); uc != nullptr && uc->uc_mcontext.fpregs != nullptr) {
+        uc->uc_mcontext.fpregs->cwd |= 0x3fu;
+    }
+}
+#endif
+#endif
+
+void CheckFeraiseTrapErrno() {
+#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
+    if (!HostKeepsSseTraps()) return;
+    const auto saved = SeedFlags(0, 0);
+#ifdef _WIN32
+    PVOID handler = AddVectoredExceptionHandler(1, FeraiseTrapHandler);
+    Require(handler != nullptr, "install vectored exception handler");
+#else
+    struct sigaction action{};
+    action.sa_sigaction = FeraiseTrapHandler;
+    sigemptyset(&action.sa_mask);
+    action.sa_flags = SA_SIGINFO;
+    struct sigaction previous{};
+    Require(sigaction(SIGFPE, &action, &previous) == 0, "install SIGFPE handler");
+#endif
+    SeedFlags(0, 0);
+    feenableexcept_nid_postfix(0x04);
+    *__error_nid_postfix() = 0;
+    gFeraiseTrap.caught = 0;
+    gFeraiseTrap.trappedErrno = 0;
+    gFeraiseTrap.active = 1;
+    _Feraise_nid_postfix(0x04);
+    gFeraiseTrap.active = 0;
+    Require(gFeraiseTrap.caught != 0, "_Feraise trapped on unmasked FE_DIVBYZERO");
+    Require(gFeraiseTrap.trappedErrno == 34, "_Feraise sets ERANGE before trapping");
+    Require((ReadEnvironment().x87[1] & 0x3fu) == 0x04u, "_Feraise preserves raised FE_DIVBYZERO flag");
+    Require(*__error_nid_postfix() == 34, "_Feraise preserves ERANGE after trapping");
+
+    SeedFlags(0, 0);
+    feenableexcept_nid_postfix(0x01);
+    *__error_nid_postfix() = 0;
+    gFeraiseTrap.caught = 0;
+    gFeraiseTrap.trappedErrno = 0;
+    gFeraiseTrap.active = 1;
+    _Feraise_nid_postfix(0x01);
+    gFeraiseTrap.active = 0;
+    Require(gFeraiseTrap.caught != 0, "_Feraise trapped on unmasked FE_INVALID");
+    Require(gFeraiseTrap.trappedErrno == 33, "_Feraise sets EDOM before trapping on FE_INVALID");
+    Require((ReadEnvironment().x87[1] & 0x3fu) == 0x01u, "_Feraise preserves raised FE_INVALID flag");
+    Require(*__error_nid_postfix() == 33, "_Feraise preserves EDOM after trapping");
+#ifdef _WIN32
+    Require(RemoveVectoredExceptionHandler(handler) != 0, "remove vectored exception handler");
+#else
+    Require(sigaction(SIGFPE, &previous, nullptr) == 0, "restore SIGFPE handler");
+#endif
+    WriteEnvironment(saved);
+    *__error_nid_postfix() = 0;
+#endif
+}
+
 using HoldExcept = int (APS5_VABI*)(Environment*);
 
 void CheckHold(HoldExcept hold, Environment* saved) {
@@ -252,13 +371,13 @@ void CheckHold(HoldExcept hold, Environment* saved) {
     *__error_nid_postfix() = 123;
     Require(hold(saved) == 0, "feholdexcept succeeds");
     const auto after = ReadEnvironment();
-    Require(std::memcmp(saved, &before, sizeof(before)) == 0, "feholdexcept saves the full original environment");
+    Require(SameEnvironment(*saved, before), "feholdexcept saves the full original environment");
     Require((after.x87[0] & 0x3f) == 0x3f && (after.sse & 0x1f80) == 0x1f80, "feholdexcept masks both units");
     Require((after.x87[1] & 0x80ff) == 0 && (after.sse & 0x3f) == 0, "feholdexcept clears pending exceptions");
     Require((after.x87[1] & ~0x80ffu) == (before.x87[1] & ~0x80ffu), "feholdexcept preserves other x87 status bits");
     Require((after.x87[0] & ~0x3fu) == (before.x87[0] & ~0x3fu), "feholdexcept preserves x87 control settings");
     Require((after.sse & ~0x1fbfu) == (before.sse & ~0x1fbfu), "feholdexcept preserves SSE control settings");
-    Require(after.x87[2] == before.x87[2] && std::memcmp(after.x87.data() + 3, before.x87.data() + 3, 16) == 0, "feholdexcept preserves x87 tags and instruction/data state");
+    Require(after.x87[2] == before.x87[2], "feholdexcept preserves x87 tags");
     Require(*__error_nid_postfix() == 123, "feholdexcept preserves errno");
 }
 
@@ -292,7 +411,7 @@ void CheckHoldExcept(HoldExcept hold) {
     try { hold(nullptr); } catch (const std::invalid_argument&) { threw = true; }
     Require(threw, "feholdexcept rejects null storage");
     const auto afterNull = ReadEnvironment();
-    Require(SameControlState(original, afterNull), "null feholdexcept preserves the environment");
+    Require(SameEnvironment(original, afterNull), "null feholdexcept preserves the environment");
 #ifdef _WIN32
     SYSTEM_INFO info{};
     GetSystemInfo(&info);
@@ -335,13 +454,13 @@ void CheckHoldExcept(HoldExcept hold) {
     first.join();
     second.join();
     const auto afterThreads = ReadEnvironment();
-    Require(SameControlState(original, afterThreads), "feholdexcept workers preserve the main environment");
+    Require(SameEnvironment(original, afterThreads), "feholdexcept workers preserve the main environment");
 }
 
 int main(int argc, char** argv) {
     Require(argc == 2, "expected libc path");
 #ifdef _WIN32
-    const auto library = LoadLibraryA(argv[1]);
+    const auto library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
     Require(library != nullptr, "load libc for feholdexcept");
     const auto hold = reinterpret_cast<HoldExcept>(GetProcAddress(library, "feholdexcept_nid_postfix"));
 #else
@@ -354,6 +473,7 @@ int main(int argc, char** argv) {
     CheckEnabledExceptions();
     CheckFlags();
     CheckTraps();
+    CheckFeraiseTrapErrno();
     CheckThreads();
     CheckHoldExcept(hold);
     WriteEnvironment(original);

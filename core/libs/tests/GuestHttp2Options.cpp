@@ -48,6 +48,8 @@ int main() {
     int tag = 0;
     Require(sceHttp2SetAuthInfoCallback(tmpl, nullptr, &tag) == 0);
     Require(sceHttp2SetPreSendCallback(tmpl, &tag, &tag) == 0);
+    Require(sceHttp2SetCookieRecvCallback(tmpl, nullptr, &tag) == 0);
+    Require(sceHttp2SetCookieSendCallback(tmpl, nullptr, &tag) == 0);
     Require(sceHttp2AddRequestHeader(tmpl, "X-Test", "one", 0) == 0);
     Require(sceHttp2AddRequestHeader(tmpl, "x-test", "two", 1) == 0);
 
@@ -108,6 +110,8 @@ int main() {
 
     Require(sceHttp2SetAuthInfoCallback(request, nullptr, nullptr) == 0);
     Require(sceHttp2SetPreSendCallback(request, nullptr, nullptr) == 0);
+    Require(sceHttp2SetCookieRecvCallback(request, nullptr, nullptr) == 0);
+    Require(sceHttp2SetCookieSendCallback(request, nullptr, nullptr) == 0);
     Require(sceHttp2GetAutoRedirect(request, nullptr) == InvalidValue);
     Require(sceHttp2GetAutoRedirect(0, nullptr) == InvalidId);
     Require(sceHttp2GetAuthEnabled(0, nullptr) == InvalidId);
@@ -134,9 +138,18 @@ int main() {
     Require(Throws([&] { sceHttp2RemoveRequestHeader(sent, "X-Sent"); }));
     Require(Throws([&] { sceHttp2SetAuthInfoCallback(sent, nullptr, nullptr); }));
     Require(Throws([&] { sceHttp2SetPreSendCallback(sent, nullptr, nullptr); }));
+    Require(Throws([&] { sceHttp2SetCookieRecvCallback(sent, nullptr, nullptr); }));
+    Require(Throws([&] { sceHttp2SetCookieSendCallback(sent, nullptr, nullptr); }));
     Require(sceHttp2DeleteRequest(sent) == 0);
 
+    const int sized = sceHttp2CreateRequestWithURL(tmpl, "POST", "https://localhost/", 0);
+    Require(sized > 0);
+    Require(sceHttp2SetRequestContentLength(sized, 42) == 0);
+    Require(sceHttp2DeleteRequest(sized) == 0);
+    Require(sceHttp2SetRequestContentLength(sized, 42) == InvalidId);
+
     Require(sceHttp2DeleteRequest(request) == 0);
+    Require(sceHttp2SetRequestContentLength(tmpl, 42) == 0);
     const int invalidIds[] = {0, -1, 0x7fffffff, request, context, box};
     for (const int invalid : invalidIds) {
         int value = -2;
@@ -148,7 +161,12 @@ int main() {
         Require(sceHttp2RemoveRequestHeader(invalid, "X-Test") == InvalidId);
         Require(sceHttp2SetAuthInfoCallback(invalid, nullptr, nullptr) == InvalidId);
         Require(sceHttp2SetPreSendCallback(invalid, nullptr, nullptr) == InvalidId);
+        Require(sceHttp2SetCookieRecvCallback(invalid, nullptr, nullptr) == InvalidId);
+        Require(sceHttp2SetCookieSendCallback(invalid, nullptr, nullptr) == InvalidId);
+        Require(sceHttp2SetRedirectCallback(invalid, nullptr, nullptr) == InvalidId);
+        if (invalid != context) Require(sceHttp2SetSslCallback(invalid, nullptr, nullptr) == InvalidId);
         if (invalid != context) Require(sceHttp2AuthCacheFlush(invalid) == InvalidId);
+        if (invalid != context && invalid != box) Require(sceHttp2SetRequestContentLength(invalid, 42) == InvalidId);
         Require(sceHttp2RedirectCacheFlush(invalid) == 0);
     }
 

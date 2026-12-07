@@ -65,7 +65,9 @@ void collectRelativeEntries(
     std::uint64_t tableAddress,
     std::uint64_t tableSize,
     bool sceTable,
+    bool hasSceDynlibData,
     std::uint64_t sceTableBase,
+    std::uint64_t sceTableSize,
     std::unordered_map<VirtualAddress, VirtualAddress>& out
 ) {
     if (tableSize == 0 && !sceTable) return;
@@ -74,6 +76,8 @@ void collectRelativeEntries(
 
     if (sceTable && tableAddress > std::numeric_limits<std::uint64_t>::max() - sceTableBase)
         throw RelinkerException("Relocation table file offset overflow", tableAddress);
+    if (sceTable && hasSceDynlibData && (tableAddress > sceTableSize || tableSize > sceTableSize - tableAddress))
+        throw RelinkerException("Relocation table is outside PT_SCE_DYNLIBDATA", sceTableBase + tableAddress);
     std::uint64_t tableFileOff = sceTable ? sceTableBase + tableAddress : vaddrToFileOffset(loads, tableAddress, tableSize);
     if (tableFileOff > elfBytes.size())
         throw RelinkerException("Relocation table out of bounds", tableFileOff);
@@ -94,6 +98,9 @@ void collectRelativeEntries(
 
         if (rAddend < 0)
             throw RelinkerException("Relative relocation target address is negative", rOffset);
+
+        if (rOffset > std::numeric_limits<VirtualAddress>::max() - 8)
+            throw RelinkerException("Relocation target address overflow", rOffset);
 
         auto [it, inserted] = out.emplace(static_cast<VirtualAddress>(rOffset), static_cast<VirtualAddress>(rAddend));
         if (!inserted && it->second != static_cast<VirtualAddress>(rAddend))
@@ -121,6 +128,10 @@ public:
         return result;
     }
 
+    std::map<VirtualAddress, VirtualAddress> SlotTargets() const override {
+        return {_targets.begin(), _targets.end()};
+    }
+
 private:
     std::unordered_map<VirtualAddress, VirtualAddress> _targets;
 };
@@ -145,6 +156,7 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
 
     std::vector<LoadSegment> loads;
     std::uint64_t sceTableBase = 0;
+    std::uint64_t sceTableSize = 0;
     bool hasSceDynlibData = false;
     for (std::uint16_t i = 0; i < phCount; ++i) {
         std::size_t phPos = static_cast<std::size_t>(phOff) + i * phEntSize;
@@ -154,6 +166,9 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
             if (hasSceDynlibData) throw RelinkerException("Multiple PT_SCE_DYNLIBDATA segments", phPos);
             hasSceDynlibData = true;
             sceTableBase = read64(elfBytes, phPos + 8);
+            sceTableSize = read64(elfBytes, phPos + 32);
+            if (sceTableBase > elfBytes.size() || sceTableSize > elfBytes.size() - sceTableBase)
+                throw RelinkerException("PT_SCE_DYNLIBDATA segment out of bounds", phPos);
         }
     }
     const auto headers = ElfReader(elfBytes).ReadProgramHeaders();
@@ -180,16 +195,22 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
 
         std::optional<VirtualAddress> relaVa;
         std::optional<std::uint64_t> relaSz;
+        std::optional<std::uint64_t> relaEnt;
         std::optional<VirtualAddress> jmprelVa;
         std::optional<std::uint64_t> pltrelsz;
+        std::optional<std::uint64_t> pltrel;
         bool hasSysvRela = false;
         bool hasOsRela = false;
         bool hasSysvRelaSz = false;
         bool hasOsRelaSz = false;
+        bool hasSysvRelaEnt = false;
+        bool hasOsRelaEnt = false;
         bool hasSysvJmprel = false;
         bool hasOsJmprel = false;
         bool hasSysvPltrelsz = false;
         bool hasOsPltrelsz = false;
+        bool hasSysvPltrel = false;
+        bool hasOsPltrel = false;
         bool terminated = false;
         std::vector<Domain::DynamicTag> relrTags;
 
@@ -202,6 +223,8 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
                 terminated = true;
                 break;
             }
+            if (tag == DT_REL || tag == DT_RELSZ || tag == DT_RELENT)
+                throw RelinkerException("DT_REL relocations are not supported");
             if (tag == DT_RELR || tag == DT_RELRSZ || tag == DT_RELRENT) relrTags.push_back({tag, val});
             if (tag == DT_RELA) {
                 if (hasOsRela) throw RelinkerException("Both DT_OS_ and DT_ variants present for DT_RELA");
@@ -227,6 +250,18 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
                 hasOsRelaSz = true;
                 relaSz = val;
             }
+            if (tag == DT_RELAENT) {
+                if (hasOsRelaEnt) throw RelinkerException("Both DT_OS_ and DT_ variants present for DT_RELAENT");
+                if (hasSysvRelaEnt && relaEnt.value() != val) throw RelinkerException("Conflicting duplicate DT_RELAENT tags");
+                hasSysvRelaEnt = true;
+                relaEnt = val;
+            }
+            if (tag == DT_OS_RELAENT) {
+                if (hasSysvRelaEnt) throw RelinkerException("Both DT_OS_ and DT_ variants present for DT_RELAENT");
+                if (hasOsRelaEnt && relaEnt.value() != val) throw RelinkerException("Conflicting duplicate DT_OS_RELAENT tags");
+                hasOsRelaEnt = true;
+                relaEnt = val;
+            }
             if (tag == DT_JMPREL) {
                 if (hasOsJmprel) throw RelinkerException("Both DT_OS_ and DT_ variants present for DT_JMPREL");
                 if (hasSysvJmprel && jmprelVa.value() != val) throw RelinkerException("Conflicting duplicate DT_JMPREL tags");
@@ -251,24 +286,44 @@ std::unique_ptr<IRelativeRelocationIndex> BuildRelativeRelocationIndex(
                 hasOsPltrelsz = true;
                 pltrelsz = val;
             }
+            if (tag == DT_PLTREL) {
+                if (hasOsPltrel) throw RelinkerException("Both DT_OS_ and DT_ variants present for DT_PLTREL");
+                if (hasSysvPltrel && pltrel.value() != val) throw RelinkerException("Conflicting duplicate DT_PLTREL tags");
+                hasSysvPltrel = true;
+                pltrel = val;
+            }
+            if (tag == DT_OS_PLTREL) {
+                if (hasSysvPltrel) throw RelinkerException("Both DT_OS_ and DT_ variants present for DT_PLTREL");
+                if (hasOsPltrel && pltrel.value() != val) throw RelinkerException("Conflicting duplicate DT_OS_PLTREL tags");
+                hasOsPltrel = true;
+                pltrel = val;
+            }
         }
 
         if (!terminated) throw RelinkerException("Unterminated dynamic segment", segOff);
 
         if ((hasSysvRela && hasOsRelaSz) || (hasOsRela && hasSysvRelaSz))
             throw RelinkerException("Mismatched DT_RELA and DT_RELASZ tag variants");
+        if ((hasSysvRela && hasOsRelaEnt) || (hasOsRela && hasSysvRelaEnt))
+            throw RelinkerException("Mismatched DT_RELA and DT_RELAENT tag variants");
         if (relaVa.has_value() != relaSz.has_value())
             throw RelinkerException("Incomplete relocation table metadata");
+        if (relaEnt.has_value() && *relaEnt != RelaEntSize)
+            throw RelinkerException("Unsupported DT_RELAENT value: " + std::to_string(*relaEnt) + "; expected 24 bytes");
 
         if ((hasSysvJmprel && hasOsPltrelsz) || (hasOsJmprel && hasSysvPltrelsz))
             throw RelinkerException("Mismatched DT_JMPREL and DT_PLTRELSZ tag variants");
+        if ((hasSysvJmprel && hasOsPltrel) || (hasOsJmprel && hasSysvPltrel))
+            throw RelinkerException("Mismatched DT_JMPREL and DT_PLTREL tag variants");
         if (jmprelVa.has_value() != pltrelsz.has_value())
             throw RelinkerException("Incomplete PLT relocation table metadata");
+        if (pltrel.has_value() && *pltrel != static_cast<std::uint64_t>(DT_RELA))
+            throw RelinkerException("Unsupported DT_PLTREL type: " + std::to_string(*pltrel) + "; expected DT_RELA (7)");
 
         if (relaVa.has_value())
-            collectRelativeEntries(elfBytes, loads, *relaVa, *relaSz, hasOsRela, sceTableBase, targets);
+            collectRelativeEntries(elfBytes, loads, *relaVa, *relaSz, hasOsRela, hasSceDynlibData, sceTableBase, sceTableSize, targets);
         if (jmprelVa.has_value())
-            collectRelativeEntries(elfBytes, loads, *jmprelVa, *pltrelsz, hasOsJmprel, sceTableBase, targets);
+            collectRelativeEntries(elfBytes, loads, *jmprelVa, *pltrelsz, hasOsJmprel, hasSceDynlibData, sceTableBase, sceTableSize, targets);
         for (const auto& [target, addend] : ReadRelrRelocations(elfBytes, headers, relrTags)) {
             if (addend > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
                 throw RelinkerException("Relative relocation target address is negative", target);

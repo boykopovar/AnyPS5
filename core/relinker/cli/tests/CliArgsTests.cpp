@@ -1,5 +1,6 @@
 #include <Cli.hpp>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -52,8 +53,9 @@ void defaults() {
     const auto args = parse({"input.elf", "output.elf"});
     require(args.inputPath == "input.elf", "input path was not captured");
     require(args.outputPath == "output.elf", "output path was not captured");
-    require(!args.skipSyscallCheck && !args.trapSdkSyscallStubs && !args.skipSceModule && !args.toIntel && !args.writeRegistry &&
-        !args.toWindows && !args.lazyBinding && !args.autorun && !args.windowsDiagnostics && !args.windowsGui,
+    require(!args.dryRun && !args.skipSyscallCheck && !args.trapSdkSyscallStubs && !args.skipSceModule && !args.toIntel && !args.writeRegistry &&
+        !args.toWindows && !args.lazyBinding && !args.autorun && !args.windowsDiagnostics && !args.windowsGui && !args.traceImports &&
+        !args.showHelp && !args.showVersion,
         "a flag defaulted to true");
     require(args.unusedFilterLevel == 0u, "unused filter level did not default to 0");
     require(args.runPath == "$ORIGIN/libs", "run path did not keep its default");
@@ -76,6 +78,12 @@ void booleanFlags() {
     require(args.inputPath == "input.elf" && args.outputPath == "output.elf", "flags consumed the positional paths");
 }
 
+void functionSymbolRoots() {
+    const auto args = parse({"--function-symbol-roots", "input.elf", "output.elf"});
+    require(args.functionSymbolRoots, "--function-symbol-roots was ignored");
+    require(args.inputPath == "input.elf" && args.outputPath == "output.elf", "--function-symbol-roots consumed the positional paths");
+}
+
 void trapSdkSyscallStubs() {
     const auto args = parse({"--trap-sdk-syscall-stubs", "input.elf", "output.elf"});
     require(args.trapSdkSyscallStubs, "--trap-sdk-syscall-stubs was ignored");
@@ -94,9 +102,36 @@ void singleDashIsPositional() {
     require(args.inputPath == "-x" && args.outputPath == "-o", "a single-dash argument was not treated as a positional");
 }
 
+void optionTerminator() {
+    const auto paths = parse({"--", "--help", "--version"});
+    require(paths.inputPath == "--help" && paths.outputPath == "--version" && !paths.showHelp && !paths.showVersion,
+        "options after the terminator were not treated as paths");
+    const auto target = parse({"--windows", "--", "unused-filter=2", "--registry"});
+    require(target.toWindows && target.inputPath == "unused-filter=2" && target.outputPath == "--registry" &&
+        target.unusedFilterLevel == 0 && !target.writeRegistry, "the terminator changed preceding options or parsed a following one");
+    const auto output = parse({"input.elf", "--", "--"});
+    require(output.inputPath == "input.elf" && output.outputPath == "--", "a second terminator was not a literal path");
+    const auto value = parse({"--rpath", "--", "input.elf", "output.elf"});
+    require(value.runPath == "--" && value.outputPath == "output.elf", "an option value ended option parsing");
+    const auto verify = parse({"--verify-patches", "p.toml", "--", "--windows"});
+    require(verify.inputPath == "--windows" && !verify.toWindows, "a verification path was recorded as an option");
+    expectUsage({"--"});
+    expectUsage({"--", "input.elf"});
+    expectThrows({"--", "", "output.elf"}, "input and output paths must be nonempty");
+    expectThrows({"--", "input.elf", "output.elf", "--help"}, "unexpected argument: --help");
+}
+
 void rpath() {
     const auto args = parse({"--rpath", "/custom/libs", "input.elf", "output.elf"});
     require(args.runPath == "/custom/libs", "--rpath value was not captured");
+}
+
+void omitUnavailableDependencies() {
+    require(!parse({"input.elf", "output.elf"}).omitUnavailableDependencies, "dependencies were left out by default");
+    require(parse({"--omit-unavailable-dependencies", "input.elf", "output.elf"}).omitUnavailableDependencies, "--omit-unavailable-dependencies was ignored");
+    const std::string message = "--omit-unavailable-dependencies cannot be used with --windows or --macos";
+    expectThrows({"--windows", "--omit-unavailable-dependencies", "input.elf", "output.exe"}, message);
+    expectThrows({"--omit-unavailable-dependencies", "--macos", "input.elf", "output"}, message);
 }
 
 void rpathConsumesNextTokenVerbatim() {
@@ -107,6 +142,25 @@ void rpathConsumesNextTokenVerbatim() {
 
 void rpathWithoutValue() {
     expectThrows({"--rpath"}, "--rpath requires a value");
+}
+
+void rpathRepeated() {
+    expectThrows({"--rpath", "/first", "--rpath", "/second", "input.elf", "output.elf"}, "--rpath cannot be repeated");
+}
+
+void traceImports() {
+    const auto args = parse({"--trace-imports", "input.elf", "output.elf"});
+    require(args.traceImports, "--trace-imports was ignored");
+    const std::string conflict = "--trace-imports conflicts with --lazy-binding";
+    expectThrows({"--trace-imports", "--lazy-binding", "input.elf", "output.elf"}, conflict);
+    expectThrows({"--lazy-binding", "--trace-imports", "input.elf", "output.elf"}, conflict);
+}
+
+void helpAndVersion() {
+    require(parse({"--help"}).showHelp, "--help was ignored");
+    require(parse({"--version"}).showVersion, "--version was ignored");
+    require(parse({"--help", "input.elf"}).showHelp, "--help with positionals was ignored");
+    require(parse({"--version", "input.elf"}).showVersion, "--version with positionals was ignored");
 }
 
 void excludeSceModule() {
@@ -134,6 +188,20 @@ void excludeConflictsWithSkip() {
     const std::string message = "--exclude-sce-module conflicts with --skip-sce-module";
     expectThrows({"--skip-sce-module", "--exclude-sce-module", "m", "input.elf", "output.elf"}, message);
     expectThrows({"--exclude-sce-module", "m", "--skip-sce-module", "input.elf", "output.elf"}, message);
+}
+
+void executableModules() {
+    const auto args = parse({"--executable-module", "GbxGame", "input.elf", "--executable-module", "Main.prx", "output.elf"});
+    require(args.executableModules == std::set<std::string>{"GbxGame", "Main.prx"}, "--executable-module names were not recorded");
+    require(parse({"input.elf", "output.elf"}).executableModules.empty(), "--executable-module has a default");
+    const std::string missing = "--executable-module requires a module name";
+    expectThrows({"--executable-module"}, missing);
+    for (const auto* name : {"", "libs/GbxGame", "libs\\GbxGame", "C:GbxGame", "$ORIGIN", "Gbx\nGame", "Gbx\rGame"})
+        expectThrows({"--executable-module", name, "input.elf", "output.elf"}, missing);
+    expectThrows({"--skip-sce-module", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --skip-sce-module");
+    expectThrows({"--executable-module", "GbxGame", "--executable", "picker/picker.bin", "input.elf", "output.elf"}, "--executable-module conflicts with --executable");
+    expectThrows({"--executable", "picker/picker.bin", "--executable-module", "GbxGame", "input.elf", "output.elf"}, "--executable-module conflicts with --executable");
+    expectThrows({"--verify-patches", "p.toml", "--executable-module", "GbxGame", "in.elf"}, "--executable-module cannot be used with --verify-patches");
 }
 
 void executables() {
@@ -172,7 +240,6 @@ void unusedFilterBareWordIsUnknown() {
 
 void unknownOption() {
     expectThrows({"--nonexistent", "input.elf", "output.elf"}, "unknown option: --nonexistent");
-    expectThrows({"--", "input.elf", "output.elf"}, "unknown option: --");
 }
 
 void emptyPositionals() {
@@ -313,6 +380,10 @@ void targetSelection() {
     const std::string rosettaConflict = "--to-rosetta conflicts with --windows";
     expectThrows({"--windows", "--to-rosetta", "input.elf", "output.elf"}, rosettaConflict);
     expectThrows({"--to-rosetta", "--windows", "input.elf", "output.elf"}, rosettaConflict);
+    const auto avx = parse({"--macos", "--to-avx", "input.elf", "output.elf"});
+    require(avx.toMacos && avx.toAvx && avx.toIntel && !avx.toRosetta, "--to-avx did not imply --to-intel on macOS");
+    expectThrows({"--to-avx", "input.elf", "output.elf"}, "--to-avx requires --macos");
+    expectThrows({"--windows", "--to-avx", "input.elf", "output.elf"}, "--to-avx requires --macos");
 }
 
 void patchOptions() {
@@ -348,21 +419,49 @@ void verifyMode() {
     expectThrows({"--verify-patches", "p.toml", "unused-filter=1", "in.elf"}, "unused-filter= cannot be used with --verify-patches");
     expectThrows({"--verify-patches", "p.toml", "--linux-fixed-base", "0x10000", "in.elf"}, "--linux-fixed-base cannot be used with --verify-patches");
     expectThrows({"--verify-patches", "p.toml", "--macos-fixed-base", "0x20000", "in.elf"}, "--macos-fixed-base cannot be used with --verify-patches");
+    expectThrows({"--verify-patches", "p.toml", "--verify-patches", "q.toml", "in.elf"}, "--verify-patches cannot be repeated");
     expectThrows({"--verify-output", "in.elf", "out.elf"}, "--verify-output requires --verify-patches");
     expectThrows({"--verify-patches"}, "--verify-patches requires a file");
     expectUsage({"--verify-patches", "p.toml"});
 }
 
+void dryRun() {
+    for (const auto* target : {"--windows", "--macos"}) {
+        const auto args = parse({"input.elf", "--dry-run", target, "--registry", "output"});
+        require(args.dryRun && args.writeRegistry, "dry run must preserve conversion options");
+        require(args.inputPath == "input.elf" && args.outputPath == "output", "dry run consumed a positional path");
+    }
+    const auto text = parse({"--dry-run", "input.elf", "output"});
+    require(text.dryRun && !text.dryRunJson, "text dry run was ignored");
+    const auto json = parse({"input.elf", "--dry-run-json", "--dry-run", "output"});
+    require(json.dryRun && json.dryRunJson && json.outputPath == "output", "JSON dry run did not preserve its mode and paths");
+    require(parse({"--dry-run", "--dry-run", "input.elf", "output"}).dryRun, "repeated dry run was rejected");
+    expectThrows({"--dry-run", "--autorun", "input.elf", "output"}, "--dry-run conflicts with --autorun");
+    expectThrows({"--autorun", "--dry-run", "input.elf", "output"}, "--dry-run conflicts with --autorun");
+    expectThrows({"--verify-patches", "p.toml", "--dry-run", "input.elf"}, "--dry-run cannot be used with --verify-patches");
+    expectUsage({"--dry-run", "input.elf"});
+    expectUsage({"--dry-run-json", "input.elf"});
+    expectThrows({"--dry-run-json", "--autorun", "input.elf", "output"}, "--dry-run-json conflicts with --autorun");
+    expectThrows({"--verify-patches", "p.toml", "--dry-run-json", "input.elf"}, "--dry-run-json cannot be used with --verify-patches");
+}
+
 int main() {
     try {
         defaults();
+        dryRun();
         booleanFlags();
+        functionSymbolRoots();
         trapSdkSyscallStubs();
         positionalsInterleaveWithFlags();
         singleDashIsPositional();
+        optionTerminator();
         rpath();
+        rpathRepeated();
+        omitUnavailableDependencies();
         rpathConsumesNextTokenVerbatim();
         rpathWithoutValue();
+        traceImports();
+        helpAndVersion();
         excludeSceModule();
         excludeSceModuleConsumesNextTokenVerbatim();
         excludeSceModuleWithoutValue();
@@ -370,6 +469,7 @@ int main() {
         moduleDirectories();
         sceModulePath();
         targetSelection();
+        executableModules();
         executables();
         unusedFilter();
         unusedFilterRejectsBadValues();
