@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
 #include "VulkanTestDevice.hpp"
 #include <algorithm>
@@ -196,6 +197,13 @@ void DrawDirectReference() {
     Require(direct != 0 && direct != DirectMemory.size(), "the direct draw covered " + std::to_string(direct) + " of " + std::to_string(DirectMemory.size()) + " bytes, expected an edge through the target");
 }
 
+std::uint64_t HandoverRequests() {
+    const auto totals = AgcDriver::Graphics::HandoverPipelineTotals();
+    auto asked = totals.requested + totals.resident + totals.inFlight + totals.saturated;
+    for (const auto refused : totals.refused) asked += refused;
+    return asked;
+}
+
 void IndirectDrawsQueueBehindTheCommitter() {
     FirstMemory.fill(Kept);
     SecondMemory.fill(Kept);
@@ -260,8 +268,10 @@ int main() {
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Registered(PixelHeader, PixelCode.data(), sizeof(PixelCode), 1);
         DrawDirectReference();
+        const auto before = HandoverRequests();
         IndirectDrawsQueueBehindTheCommitter();
         IndirectDrawWaitsForItsQueuedRecordWrite();
+        Require(HandoverRequests() == before, "a pipelined indirect draw asked for a hand-over pipeline build (" + std::to_string(HandoverRequests() - before) + " requests or refusals)");
         AgcDriverShutdown_nid_postfix();
         std::puts("pipelined indirect draw tests passed");
         return 0;

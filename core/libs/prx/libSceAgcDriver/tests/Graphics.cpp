@@ -67,6 +67,7 @@
 #include <exception>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <random>
 #include <initializer_list>
 #include <iostream>
@@ -15642,6 +15643,81 @@ void pipelineDeferredBuildTests() {
     Require(mock.live == 0, "deferred pipeline builds leaked Vulkan objects past ClearCachedPipelines");
 }
 
+void pipelineHandoverRequestTests() {
+    using namespace AgcDriver::Graphics;
+    mock = MockVulkan{};
+    auto context = mockContext();
+    context.device = makeHandle<VkDevice>();
+    context.graphicsPipelineLibrary = true;
+    context.pipelineLinkTimeOptimization = false;
+    context.limits.framebufferNoAttachmentsSampleCounts = VK_SAMPLE_COUNT_1_BIT;
+    ShaderRecompiler::RecompileResult vertex, fragment;
+    vertex.spirv = makeModule({});
+    fragment.spirv = makeModule({.fragment = true});
+    vertex.variantId = 501;
+    fragment.variantId = 502;
+    const std::array<CompiledShader, 2> shaders{{{ShaderRecompiler::ShaderStage::Vertex, &vertex, 0}, {ShaderRecompiler::ShaderStage::Fragment, &fragment, PipelinePushSlotBytes}}};
+    std::array<std::uint32_t, 1> mainKey{61}, fragmentKey{62};
+    const PipelineSetLayouts resources{makeHandle<VkDescriptorSetLayout>(), makeHandle<VkDescriptorSetLayout>(), true, mainKey, fragmentKey};
+    const auto input = [](std::uint32_t configuration) {
+        VertexInputLayout layout;
+        layout.bindings.push_back({0, 4u * (configuration + 1u), VK_VERTEX_INPUT_RATE_VERTEX});
+        return layout;
+    };
+    std::vector<std::function<void()>> pool;
+    const std::function<bool(std::function<void()>)> offer = [&](std::function<void()> task) {
+        pool.push_back(std::move(task));
+        return true;
+    };
+    const auto request = [&](const Context& on, std::uint32_t configuration) { return RequestCachedPipeline(on, State{}, input(configuration), resources, shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, offer); };
+    const auto build = [&](const Context& on, std::uint32_t configuration) { return CachedPipeline(on, State{}, input(configuration), resources, shaders); };
+    const auto runPool = [&] {
+        auto tasks = std::move(pool);
+        pool.clear();
+        for (auto& task : tasks) task();
+    };
+    const auto since = [](const HandoverPipelineCounters& before) {
+        auto now = HandoverPipelineTotals();
+        now.requested -= before.requested;
+        now.saturated -= before.saturated;
+        now.prebuilt -= before.prebuilt;
+        now.dropped -= before.dropped;
+        now.takenOver -= before.takenOver;
+        now.refused[static_cast<std::size_t>(HandoverRefusal::Retired)] -= before.refused[static_cast<std::size_t>(HandoverRefusal::Retired)];
+        return now;
+    };
+    const auto start = HandoverPipelineTotals();
+    for (std::uint32_t configuration = 0; configuration < 32; ++configuration) Require(request(context, configuration), "request " + std::to_string(configuration) + " of 32 was refused by an empty queue");
+    Require(!request(context, 32) && since(start).saturated == 1, "a 33rd request was admitted while 32 waited in the pool");
+    static_cast<void>(build(context, 0));
+    Require(since(start).takenOver == 1, "the committer did not take over the request still queued in the pool");
+    Require(!request(context, 32) && since(start).saturated == 2, "a request taken over by the committer gave up its queue slot while its task still waited in the pool");
+    runPool();
+    const auto ran = since(start);
+    Require(ran.requested == 32 && ran.prebuilt == 31 && ran.dropped == 1, "the pool did not build the 31 queued requests and drop the taken-over one: requested " + std::to_string(ran.requested) + ", prebuilt " + std::to_string(ran.prebuilt) + ", dropped " + std::to_string(ran.dropped));
+    Require(request(context, 32), "the queue slots were not released once the pool ran the requests");
+    runPool();
+    ClearCachedPipelines(context.device);
+
+    auto replacement = context;
+    replacement.device = makeHandle<VkDevice>();
+    auto kept = build(replacement, 40);
+    const auto created = mock.pipelineCreateCount;
+    const auto retiring = HandoverPipelineTotals();
+    Require(!request(context, 41), "a request for a device whose pipelines were cleared was admitted");
+    Require(pool.empty() && since(retiring).refused[static_cast<std::size_t>(HandoverRefusal::Retired)] == 1, "a refused request of a cleared device was queued or not counted as retired");
+    runPool();
+    Require(build(replacement, 40) == kept && mock.pipelineCreateCount == created, "a request of the cleared device swept the replacement device's pipeline");
+    kept.reset();
+    ClearCachedPipelines(replacement.device);
+
+    static_cast<void>(build(context, 42));
+    Require(request(context, 43) && pool.size() == 1, "a device whose handle was used for a draw again after its pipelines were cleared still refused requests");
+    runPool();
+    ClearCachedPipelines(context.device);
+    Require(mock.live == 0, "hand-over pipeline requests leaked Vulkan objects");
+}
+
 // The pipeline store's bound without a GPU: 1536 configurations cycled through the default 1024
 // entries keep coming back after their eviction, so the bound doubles and a later pass finds every
 // pipeline resident; a bound set with APS5_PIPELINE_STORE_ENTRIES never moves.
@@ -17143,6 +17219,11 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-deferred-build-cache-off") {
             pipelineDeferredBuildCacheOffTests();
             std::cout << "with the pipeline cache off no pipeline build is reported as deferred\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--pipeline-handover-requests") {
+            pipelineHandoverRequestTests();
+            std::cout << "hand-over pipeline requests keep their queue slots and refuse a cleared device\n";
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--pipeline-library-path-failure") {

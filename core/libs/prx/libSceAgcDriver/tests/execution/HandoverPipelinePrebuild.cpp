@@ -322,8 +322,8 @@ std::uint64_t LinearTargetDraws() {
     WaitFor([&] { const auto now = Since(before); return now.prebuilt + now.failed + now.dropped >= Count; }, [&] { return std::string("the pool did not finish the requests: " + Describe(Since(before))); });
     const auto after = Since(before);
     std::cout << Describe(after) << '\n';
-    Require(after.requested == Count && after.prebuilt == Count && after.failed == 0, "each new combination must be requested and prebuilt once: " + Describe(after));
-    Require(after.createdAtUse == 0 || (after.createdAtUse == Count && after.joined == 0 && after.takenOver == 0), "a draw whose attachment layout was predicted wrong at hand-over must build its own pipeline, and a predicted one must use the prebuilt: " + Describe(after));
+    Require(after.requested == Count && after.prebuilt + after.takenOver == Count && after.failed == 0, "each new combination must be requested and either prebuilt or taken over by the committer once: " + Describe(after));
+    Require(after.createdAtUse == after.takenOver || (after.createdAtUse == Count && after.joined == 0 && after.takenOver == 0), "a draw whose attachment layout was predicted wrong at hand-over must build its own pipeline, and a predicted one must use the prebuilt unless the committer took its request over: " + Describe(after));
     return CheckPixels(draws);
 }
 

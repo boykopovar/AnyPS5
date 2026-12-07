@@ -161,7 +161,7 @@ struct PipelineStoreCounters {
     std::uint64_t bound = 0;
 };
 PipelineStoreCounters PipelineStoreTotals();
-enum class HandoverRefusal : std::size_t { Unready, TessellationGeometry, MeshLayerWindows, StencilReplay, EarlyTestsSampleMask, ProxiedFormat, DeferredBuild, Unkeyed, Unpredictable, Count };
+enum class HandoverRefusal : std::size_t { Unready, TessellationGeometry, MeshLayerWindows, StencilReplay, EarlyTestsSampleMask, ProxiedFormat, DeferredBuild, Unkeyed, Unpredictable, Retired, Count };
 struct HandoverPipelineCounters {
     std::uint64_t requested = 0;
     std::uint64_t resident = 0;
