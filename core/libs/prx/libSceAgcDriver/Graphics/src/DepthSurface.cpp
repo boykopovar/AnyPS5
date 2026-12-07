@@ -3400,7 +3400,7 @@ void takePlane(DepthSurface& surface, PlaneOwners& owners, std::uint64_t address
                 surface.depthMark = std::max(surface.depthMark, owner->depthMark);
             } else {
                 surface.stencilFill = owner->stencilFill;
-                if (surface.target.samples == 1u && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
+                if (surface.target.samples == 1u && surface.target.htileAddress != owner->target.htileAddress && !surface.stencilFill.has_value()) surface.stencilFill = owner->clearStencil;
                 surface.stencilMark = std::max(surface.stencilMark, owner->stencilMark);
             }
             if (!created || (aspect == VK_IMAGE_ASPECT_DEPTH_BIT ? surface.depthFill.has_value() : surface.stencilFill.has_value())) surface.pendingClear |= aspect;

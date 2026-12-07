@@ -169,6 +169,18 @@ void SharedWrites(Fixture& fixture) {
     }
 }
 
+void AlternatingWrites(Fixture& fixture) {
+    fixture.Write(0u, 37u);
+    fixture.Write(1u, 203u);
+    fixture.Write(0u, 91u);
+    const auto ranges = AgcDriver::Graphics::FlushDepthPlanes(fixture.Stencil(), Block);
+    fixture.device.WaitIdle();
+    std::vector<std::byte> bytes(Block);
+    AgcDriver::GuestMemory::ReadCommitted(fixture.Stencil(), bytes);
+    Require(std::ranges::all_of(bytes, [](std::byte byte) { return byte == std::byte{91}; }), "an older stencil replica overwrote the newest bytes");
+    Require(ranges.size() == 1u, "a superseded stencil replica was also published");
+}
+
 void ReadOnly(Fixture& fixture) {
     fixture.Write(0u, 37u);
     fixture.Write(1u, 203u);
@@ -271,6 +283,7 @@ int main(int argc, char** argv) {
         if (!device) return VulkanTestSkipped;
         Fixture fixture(*device, mode == "d16" ? VK_FORMAT_D16_UNORM_S8_UINT : VK_FORMAT_D32_SFLOAT_S8_UINT);
         if (mode == "write" || mode == "d16") SharedWrites(fixture);
+        else if (mode == "alternate") AlternatingWrites(fixture);
         else if (mode == "readonly") ReadOnly(fixture);
         else if (mode == "cpu" || mode == "cpu_fresh") {
             if (!AgcDriver::GuestMemory::WriteWatched() || !AgcDriver::GuestMemory::Watched(fixture.Stencil(), Block)) {
