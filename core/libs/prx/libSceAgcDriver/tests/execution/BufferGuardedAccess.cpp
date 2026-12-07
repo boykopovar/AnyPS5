@@ -27,11 +27,11 @@ alignas(256) std::array<std::uint32_t, Lanes * 2u> Returned{};
 alignas(256) std::array<std::uint32_t, Lanes * 4u> Stored{};
 alignas(256) std::array<std::uint32_t, 4> Contended{};
 
-alignas(256) constexpr std::array<std::uint32_t, 25> Code{
+alignas(256) constexpr std::array<std::uint32_t, 29> Code{
     0x34020082u, 0x36040083u, 0x7e0a0281u, 0x340c0084u, 0x34100082u, 0x4a121081u, 0x4a141082u, 0x4a161083u,
-    0x7da800ffu, 0x00000025u, 0xe0c85000u, 0x80000201u, 0xe0c84000u, 0x80030500u, 0xe0781000u, 0x80020806u,
-    0xbf8c3f70u, 0xbefe04c1u, 0xe0701000u, 0x80010201u, 0xe0701100u, 0x80010501u, 0xbf810000u, 0xbf810000u,
-    0xbf810000u,
+    0x7da800ffu, 0x00000025u, 0xe0c85000u, 0x80000201u, 0xe0c81000u, 0x80000901u, 0xe0c80004u, 0x80030500u,
+    0xe0c84000u, 0x80030500u, 0xe0781000u, 0x80020806u, 0xbf8c3f70u, 0xbefe04c1u, 0xe0701000u, 0x80010201u,
+    0xe0701100u, 0x80010501u, 0xbf810000u, 0xbf810000u, 0xbf810000u,
 };
 
 std::uint32_t Initial(std::uint32_t dword) {
@@ -90,9 +90,10 @@ void Check(const std::string& run) {
         Require(contended[index] == expected, "buffer guarded access " + run + ": contended buffer_atomic_add returned values are not the " + std::to_string(ActiveLanes) + " consecutive values from " + Hex(ContendedInitial) + " (sorted value " + std::to_string(index) + " is " + Hex(contended[index]) + ")");
     }
     Require(Contended[0] == ContendedInitial + ActiveLanes, "buffer guarded access " + run + ": contended dword is " + Hex(Contended[0]) + ", expected " + Hex(ContendedInitial + ActiveLanes));
+    Require(Contended[1] == ActiveLanes, "buffer guarded access " + run + ": dword 1 after a buffer_atomic_add of 1 with no returned result from every lane is " + Hex(Contended[1]) + ", expected " + Hex(ActiveLanes));
     for (std::uint32_t dword = 0; dword < Lanes; ++dword) {
         auto expected = Initial(dword);
-        if (dword < ActiveLanes && inTarget(dword)) expected += dword & 3u;
+        if (dword < ActiveLanes && inTarget(dword)) expected += (dword & 3u) + dword * 4u + 1u;
         Require(Target[dword] == expected, "buffer guarded access " + run + ": target dword " + std::to_string(dword) + " is " + Hex(Target[dword]) + ", expected " + Hex(expected));
     }
 }
