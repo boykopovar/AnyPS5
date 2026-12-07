@@ -2704,6 +2704,8 @@ private:
         if (recorder != nullptr) recorder->Keep(upload);
         else batch->Keep(upload);
         const auto count = static_cast<std::uint32_t>(regions.size());
+        std::vector<VkBufferImageCopy> staged(regions.begin(), regions.end());
+        for (auto& region : staged) region.imageSubresource.baseArrayLayer = 0;
         const auto barrier = context.Resolved(&DeviceFunctions::cmdPipelineBarrier, "vkCmdPipelineBarrier");
         VkImageMemoryBarrier toTransfer{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         toTransfer.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
@@ -2714,7 +2716,7 @@ private:
         toTransfer.image = upload->image;
         toTransfer.subresourceRange = {VK_IMAGE_ASPECT_DEPTH_BIT | (HasStencil(hostFormat) ? VK_IMAGE_ASPECT_STENCIL_BIT : 0u), 0, 1, 0, 1};
         barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toTransfer);
-        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging, upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, regions.data());
+        context.Function<PFN_vkCmdCopyBufferToImage>("vkCmdCopyBufferToImage")(commands, staging, upload->image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, count, staged.data());
         VkImageMemoryBarrier toSource = toTransfer;
         toSource.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         toSource.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
@@ -2723,7 +2725,7 @@ private:
         barrier(commands, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0, nullptr, 0, nullptr, 1, &toSource);
         std::vector<VkImageCopy> copies;
         copies.reserve(regions.size());
-        for (const auto& region : regions) {
+        for (const auto& region : staged) {
             auto destination = region.imageSubresource;
             destination.baseArrayLayer = layer;
             copies.push_back({region.imageSubresource, region.imageOffset, destination, region.imageOffset, region.imageExtent});
