@@ -1636,6 +1636,8 @@ void testColdPipelines() {
     check(std::getenv("APS5_FRAME_CAPTURE") == nullptr, "replay kept the capture setting");
     const auto* diskCache = std::getenv("__GL_SHADER_DISK_CACHE");
     check(diskCache != nullptr && std::string_view(diskCache) == "0", "cold replay did not disable the driver shader disk cache");
+    const auto* binaries = std::getenv("APS5_NO_PIPELINE_BINARIES");
+    check(binaries != nullptr && std::string_view(binaries) == "1", "cold replay did not turn off stored pipeline binaries");
     const auto* diskCachePath = std::getenv("__GL_SHADER_DISK_CACHE_PATH");
     check(!firstColdCache.dir.empty() && std::filesystem::exists(firstColdCache.dir), "cold replay did not create a temporary driver shader cache directory");
     check(diskCachePath != nullptr && std::filesystem::path(diskCachePath) == firstColdCache.dir, "cold replay did not point the driver shader cache at its temporary directory");
