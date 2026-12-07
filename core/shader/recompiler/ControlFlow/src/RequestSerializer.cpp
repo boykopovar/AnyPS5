@@ -605,7 +605,7 @@ MeshTargetLimits readMeshTargetLimits(Reader& reader) {
     return limits;
 }
 
-constexpr std::uint32_t LegacyGraphicsFieldsRequestVersion = 67u;
+constexpr std::uint32_t LegacyDescriptorLimitsRequestVersion = 66u;
 constexpr std::uint32_t LegacyBindlessImagesRequestVersion = 68u;
 constexpr std::uint32_t LegacyBindlessGraphicsFieldsRequestVersion = 69u;
 constexpr auto DescriptorLimitsRequestBytes = 24u * sizeof(std::uint32_t) + sizeof(std::uint64_t);
@@ -648,6 +648,7 @@ void writeMeshConfiguration(Writer& writer, const MeshConfiguration& configurati
     writer.WriteU32(configuration.provokingVertex);
     writer.WriteU32(configuration.esgsItemSize);
     writer.WriteU32(configuration.outputPrimitiveSize);
+    writer.WriteU32(configuration.verticesPerPrimitive);
 }
 
 MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
@@ -662,6 +663,7 @@ MeshConfiguration readMeshConfiguration(Reader& reader, std::uint32_t version) {
     configuration.provokingVertex = reader.ReadU32();
     configuration.esgsItemSize = version >= 4u ? reader.ReadU32() : 4u;
     if (version >= 31u) configuration.outputPrimitiveSize = reader.ReadU32();
+    if (version >= 67u && version != LegacyBindlessImagesRequestVersion && version != LegacyBindlessGraphicsFieldsRequestVersion) configuration.verticesPerPrimitive = reader.ReadU32();
     return configuration;
 }
 
@@ -1124,9 +1126,9 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
     }
     if (version >= 65u) result.request.target.windowSelects = reader.ReadBool();
     const auto remaining = reader.Remaining();
-    const bool legacyDescriptorLimits = version == ReplayOptionsRequestVersion &&
+    const bool legacyDescriptorLimits = version == LegacyDescriptorLimitsRequestVersion &&
         (remaining == DescriptorLimitsRequestBytes || remaining == DescriptorLimitsRequestBytes + 1u);
-    if ((version == ReplayOptionsRequestVersion && !legacyDescriptorLimits) || version >= DescriptorLimitsRequestVersion) {
+    if ((version >= LegacyDescriptorLimitsRequestVersion && version <= ReplayOptionsRequestVersion && !legacyDescriptorLimits) || version >= DescriptorLimitsRequestVersion) {
         result.request.context.convertedSamples = reader.ReadBool();
         result.request.context.layerRowSamples = reader.ReadBool();
         result.request.target.robustBufferAccess2 = reader.ReadBool();
@@ -1139,8 +1141,7 @@ DeserializedRequest RequestSerializer::Deserialize(std::string_view text) const 
         result.request.target.float16HostNans = reader.ReadBool();
         result.request.target.meshInlineFunctions = reader.ReadBool();
     }
-    const bool graphicsVersion = version == LegacyGraphicsFieldsRequestVersion || version == LegacyBindlessGraphicsFieldsRequestVersion ||
-        version == GraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
+    const bool graphicsVersion = version == LegacyBindlessGraphicsFieldsRequestVersion || version == GraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
     result.request.target.bindlessImages = version == LegacyBindlessImagesRequestVersion || version == BindlessImagesRequestVersion ||
         version == LegacyBindlessGraphicsFieldsRequestVersion || version == BindlessGraphicsFieldsRequestVersion;
     const bool descriptorLimits = legacyDescriptorLimits || version == DescriptorLimitsRequestVersion ||
