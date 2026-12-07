@@ -4,9 +4,9 @@
 
 extern "C" {
 
-int APS5_VABI sceVoiceChatInitialize(void* param);
+int APS5_VABI sceVoiceChatInitialize(const void* param);
 int APS5_VABI sceVoiceChatTerminate(void);
-int APS5_VABI sceVoiceChatRegisterHandlers(void* handlers, void* userArg);
+int APS5_VABI sceVoiceChatRegisterHandlers(const void* handlers, void* userArg);
 int APS5_VABI sceVoiceChatRegisterMicEventHandler(std::int32_t userId, void* handler, void* userArg);
 int APS5_VABI sceVoiceChatProcessEvent(void);
 int APS5_VABI sceVoiceChatDeleteRequest(int requestId);
@@ -62,7 +62,7 @@ int APS5_VABI sceVoiceChatUnregisterAccessibilityEventHandler(void* a);
 int APS5_VABI sceVoiceChatUnregisterChannelEventHandler(void* a);
 int APS5_VABI sceVoiceChatUnregisterDaemonEventHandler(void* a);
 int APS5_VABI sceVoiceChatUnregisterMemberEventHandler(void* a);
-int APS5_VABI sceVoiceChatUnregisterMicEventHandler(void* a);
+int APS5_VABI sceVoiceChatUnregisterMicEventHandler(std::int32_t userId);
 int APS5_VABI sceVoiceChatUnregisterPartyUserStateChangedHandler(void* a);
 int APS5_VABI sceVoiceChatUnregisterRangedMemberEventHandler(void* a);
 int APS5_VABI sceVoiceChatUnregisterVoiceEventHandler(void* a);
