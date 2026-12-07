@@ -91,10 +91,12 @@ class CheckCompilePrepareTests(CheckCompileFixture):
     def test_prepare_builds_every_object_output_once(self):
         source = self.source("unit.cpp")
         entry = {"directory": str(self.build), "file": str(source), "output": "unit.o"}
+        absolute_entry = dict(entry, output=str(self.build / "unit.o"))
         with patch.object(check_compile, "ninja_for_build", return_value="ninja"), \
                 patch.object(check_compile.subprocess, "run") as run:
             run.return_value = subprocess.CompletedProcess([], 0, "", "")
-            self.assertTrue(check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry, entry])]))
+            tasks = [(source, "unit.cpp", self.build, [entry, absolute_entry])]
+            self.assertTrue(check_compile.prepare_objects(self.build, tasks))
         self.assertEqual(run.call_args.args[0], ["ninja", "-C", str(self.build), "unit.o"])
 
     def test_prepare_reports_a_failed_ninja_run(self):
@@ -111,6 +113,39 @@ class CheckCompilePrepareTests(CheckCompileFixture):
         with patch.object(check_compile, "ninja_for_build", return_value="ninja"):
             with self.assertRaises(ValueError):
                 check_compile.prepare_objects(self.build, [(source, "unit.cpp", self.build, [entry])])
+
+    def test_prepare_builds_generated_header_with_absolute_object_output(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.15)
+project(CompileAudit C)
+add_custom_command(OUTPUT "${CMAKE_BINARY_DIR}/generated.h"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_SOURCE_DIR}/value.in" "${CMAKE_BINARY_DIR}/generated.h"
+    DEPENDS "${CMAKE_SOURCE_DIR}/value.in")
+add_library(unit OBJECT unit.c "${CMAKE_BINARY_DIR}/generated.h")
+target_include_directories(unit PRIVATE "${CMAKE_BINARY_DIR}")
+""")
+        self.source("unit.c", '#include "generated.h"\nint unit(void) { return Value; }\n')
+        self.source("value.in", "enum { Value = 7 };\n")
+        subprocess.run([cmake, "-S", str(self.root), "-B", str(self.build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}", "-DCMAKE_EXPORT_COMPILE_COMMANDS=ON"],
+                       check=True, capture_output=True)
+        database = self.build / "compile_commands.json"
+        entries = json.loads(database.read_text(encoding="utf-8"))
+        for entry in entries:
+            output = check_compile.compilation_output(entry)
+            self.assertIsNotNone(output)
+            entry["output"] = str(Path(entry["directory"]) / output)
+        self.manifest(entries)
+        self.assertFalse((self.build / "generated.h").exists())
+        self.assertEqual(self.tool("--build", str(self.build), "unit.c").returncode, 1)
+        result = self.tool("--build", str(self.build), "--prepare", "unit.c")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertTrue((self.build / "generated.h").is_file())
+        self.assertIn("1 translation units compile", result.stdout)
 
     @unittest.skipIf(os.name == "nt", "the fake Ninja launcher is a POSIX script")
     def test_prepare_builds_the_generated_headers_before_checking(self):
