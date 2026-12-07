@@ -3606,6 +3606,10 @@ static void CheckPeerSocketTypes() {
 }
 
 int main(int argc, char** argv) {
+    if (argc == 2 && std::strcmp(argv[1], "--connect-timeout-expiry") == 0) {
+        CheckConnectTimeoutExpiry();
+        return 0;
+    }
     if (argc == 2 && std::strcmp(argv[1], "--inet-pton-source-faults") == 0) {
         CheckInetPtonSourceFaults();
         CheckInetPtonWhitespace();
@@ -3920,7 +3924,6 @@ int main(int argc, char** argv) {
     CheckReceiveTimeout(udp_receiver, udp_sender, address);
     CheckStreamReceiveTimeout();
     CheckConnectTimeout();
-    CheckConnectTimeoutExpiry();
     CheckMicrosecondTimeouts(udp_receiver);
     CheckMessages(udp_receiver, udp_sender, address);
     CheckOverlappingReceiveVectors(udp_receiver, udp_sender, address);
