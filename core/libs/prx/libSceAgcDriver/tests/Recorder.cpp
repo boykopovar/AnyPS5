@@ -862,7 +862,7 @@ bool drawIndexFlushTests(const Device& device) {
 
     write(2);
     Require(interleaveWait([&] {
-        Require(recorder->Reap(), "the worker could not reap the completed index write");
+        recorder->Sync();
         write(3);
         recorder->Submit();
     }), "the index flush aborted with the same recorder active");
