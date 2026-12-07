@@ -26,9 +26,10 @@ LC_RPATH = 0x8000001C
 LC_DYLD_INFO_ONLY = 0x80000022
 LC_MAIN = 0x80000028
 PAGE = 0x1000
-IMAGE_BASE = 0x140000000
+IMAGE_BASE = 0x3F0000
 META_VERSION = 2
 PROT_EXEC = 4
+CODE_SIGNATURE_RESERVE = 0x400
 FS_LOAD = bytes.fromhex("64488b0425" "00000000")
 GS_LOAD = bytes.fromhex("65488b04c5" "00000000")
 
@@ -99,15 +100,30 @@ def check_structure(name, data):
     check(names[:2] == ["__PAGEZERO", "__TEXT"] and names[-1] == "__LINKEDIT", f"{name}: unexpected segment order {names}")
     check(any(n.startswith("__ELF") for n in names) and "__APS5DATA" in names, f"{name}: image segments missing")
     zero = macho.segment("__PAGEZERO")
+    first_load = next(segment for segment in macho.segments if segment["name"].startswith("__ELF"))
+    check(first_load["vmaddr"] == 0x400000, f"{name}: the lowest ELF load page is at {first_load['vmaddr']:#x}, not at the default 0x400000")
+    low = macho.segment("__APS5LOW")
+    text = macho.segment("__TEXT")
+    linkedit = macho.segment("__LINKEDIT")
+    check(low["vmaddr"] + low["vmsize"] == linkedit["vmaddr"] and linkedit["vmaddr"] + linkedit["vmsize"] == 0x100000000
+          and low["initprot"] == 0 and low["maxprot"] == 0 and low["filesize"] == 0,
+          f"{name}: the address range from the image to 0x100000000 is not taken by __APS5LOW and __LINKEDIT: {low} {linkedit}")
+    export_end = macho.dyld_info[8] + macho.dyld_info[9] - linkedit["fileoff"] + linkedit["vmaddr"] - text["vmaddr"]
+    check(export_end <= 0xFFFFFFFF, f"{name}: the export trie ends {export_end:#x} past __TEXT, beyond dyld's 32-bit runtime offset")
     check(zero["vmaddr"] == 0 and zero["vmsize"] == IMAGE_BASE and zero["initprot"] == 0, f"{name}: bad __PAGEZERO")
     expected = IMAGE_BASE
     for segment in macho.segments[1:]:
         check(segment["vmaddr"] == expected and segment["vmaddr"] % PAGE == 0 and segment["vmsize"] % PAGE == 0, f"{name}: {segment['name']} is not contiguous and page aligned")
         check(segment["fileoff"] + segment["filesize"] <= len(data), f"{name}: {segment['name']} runs past the end of the file")
         expected += segment["vmsize"]
+    for segment in macho.segments:
+        guest_load = segment["name"].startswith("__ELF") and segment["initprot"] != 0
+        expected_max = 7 if guest_load else segment["initprot"]
+        check(segment["maxprot"] == expected_max, f"{name}: {segment['name']} maxprot {segment['maxprot']} is not {expected_max}, so a guest mprotect of its own load fails with EACCES")
     linkedit = macho.segment("__LINKEDIT")
     check(linkedit["initprot"] == 1 and linkedit["fileoff"] + linkedit["filesize"] == len(data), f"{name}: __LINKEDIT does not end the file")
     check(macho.entryoff is not None and any(lo <= macho.entryoff < hi for lo, hi in macho.executable_ranges()), f"{name}: entry point is outside the executable segments")
+    check(macho.entryoff >= macho.end + CODE_SIGNATURE_RESERVE, f"{name}: entry stub at {macho.entryoff:#x} leaves under {CODE_SIGNATURE_RESERVE:#x} bytes after the load commands for codesign")
     check("@rpath/libkernel.prx" in macho.dylibs and "/usr/lib/libSystem.B.dylib" in macho.dylibs, f"{name}: dependencies {macho.dylibs}")
     check(macho.rpaths == ["@executable_path/libs"], f"{name}: run paths {macho.rpaths}")
     check(macho.dyld_info is not None, f"{name}: no binding information")
@@ -143,10 +159,23 @@ def check_imports(data):
     check(bytes.fromhex("4883ec08") in code, "import: the guest code is missing from the image")
 
 
+def check_signed_entry(directory, data):
+    if sys.platform != "darwin":
+        return
+    signed = Path(directory) / "import-signed"
+    signed.write_bytes(data)
+    result = subprocess.run(["codesign", "-s", "-", "-f", str(signed)], capture_output=True, text=True, timeout=60)
+    check(result.returncode == 0, f"codesign failed: {result.stdout}{result.stderr}")
+    entryoff = MachO(data).entryoff
+    after = signed.read_bytes()
+    check(after[entryoff:entryoff + 64] == data[entryoff:entryoff + 64], "codesign overwrote the entry stub")
+
+
 def check_runtime_dependencies(relinker, directory):
     for needed, expected in (
             (b"libc.prx", ["@rpath/libc.prx", "@rpath/libkernel.prx"]),
-            (b"libkernel.prx", ["@rpath/libkernel.prx", "@rpath/libc.prx"]),
+            (b"libkernel.prx", ["@rpath/libkernel.prx", "@rpath/libc.prx", "@rpath/libkernel_sys.prx"]),
+            (b"libkernel.sprx", ["@rpath/libkernel.prx", "@rpath/libc.prx", "@rpath/libkernel_sys.prx"]),
             (b"libSceLibcInternal.prx", ["@rpath/libSceLibcInternal.prx", "@rpath/libkernel.prx", "@rpath/libc.prx"]),
             (b"libSceVideoOut.prx", ["@rpath/libSceVideoOut.prx", "@rpath/libkernel.prx", "@rpath/libc.prx"])):
         name = needed.decode().removesuffix(".prx")
@@ -173,6 +202,10 @@ def check_options(relinker, directory):
     source.write_bytes(bytes(import_fixture()))
     result = subprocess.run([str(relinker), "--macos", "--windows", "--skip-sce-module", str(source), str(Path(directory) / "conflict")], capture_output=True, text=True, timeout=120)
     check(result.returncode != 0 and "--windows conflicts with --macos" in result.stdout + result.stderr, "--macos together with --windows was accepted")
+    lazy = Path(directory) / "lazy"
+    result = subprocess.run([str(relinker), "--macos", "--lazy-binding", "--skip-sce-module", str(source), str(lazy)], capture_output=True, text=True, timeout=120)
+    check(result.returncode == 2 and "macOS target does not support --lazy-binding" in result.stderr, f"--macos with --lazy-binding: exit {result.returncode}: {result.stdout}{result.stderr}")
+    check(not lazy.exists(), "--macos with --lazy-binding created an output")
 
 
 def check_runpath_lists(relinker, directory):
@@ -205,14 +238,81 @@ def check_runpath_lists(relinker, directory):
         check(not output.exists(), "empty run path created an output")
 
 
+def uleb(data, offset):
+    value = shift = 0
+    while True:
+        byte = data[offset]
+        offset += 1
+        value |= (byte & 0x7F) << shift
+        shift += 7
+        if byte < 0x80:
+            return value, offset
+
+
+def rebases(data):
+    macho = MachO(data)
+    offset, end = macho.dyld_info[0], macho.dyld_info[0] + macho.dyld_info[1]
+    found = []
+    segment = address = 0
+    while offset < end:
+        opcode, immediate = data[offset] & 0xF0, data[offset] & 0x0F
+        offset += 1
+        if opcode == 0x00:
+            break
+        if opcode == 0x20:
+            segment = immediate
+            address, offset = uleb(data, offset)
+        elif opcode == 0x30:
+            delta, offset = uleb(data, offset)
+            address += delta
+        elif opcode == 0x40:
+            address += immediate * 8
+        elif opcode in (0x50, 0x60, 0x70):
+            count = immediate if opcode == 0x50 else 1
+            if opcode == 0x60:
+                count, offset = uleb(data, offset)
+            for _ in range(count):
+                found.append((macho.segments[segment]["name"], address))
+                address += 8
+            if opcode == 0x70:
+                delta, offset = uleb(data, offset)
+                address += delta
+        elif opcode != 0x10:
+            raise SystemExit(f"rebase opcode {opcode:#x} is not decoded")
+    return found
+
+
+def check_fixup_protection(relinker, directory):
+    for name, target in (("fixup-data", 0x5200), ("fixup-code", 0x4100)):
+        image = import_fixture()
+        struct.pack_into("<QQq", image, 0x5C30, target, 8, 0x5100)
+        struct.pack_into("<qQ", image, 0x5800 + 7 * 16, 8, 72)
+        source = Path(directory) / f"{name}.elf"
+        output = Path(directory) / name
+        source.write_bytes(bytes(image))
+        result = subprocess.run([str(relinker), "--macos", "--skip-sce-module", str(source), str(output)],
+                                capture_output=True, text=True, timeout=20)
+        if target == 0x4100:
+            check(result.returncode == 2 and "FAIL: Mach-O fixup target is not in a writable segment (offset 0x10100)" in result.stderr,
+                  f"{name}: rebase into a non-writable segment accepted: {result.returncode} {result.stdout}{result.stderr}")
+            check(not output.exists(), f"{name}: rejected fixup created an output")
+        else:
+            check(result.returncode == 0, f"{name}: {result.stdout}{result.stderr}")
+            found = rebases(output.read_bytes())
+            check(("__ELF1", 0x200) in found, f"{name}: no rebase at __ELF1+0x200 in {found}")
+
+
 def main():
     relinker = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory(prefix="anyps5-macos-output-") as directory:
-        check_imports(relink(relinker, directory, "import", import_fixture()))
+        imported = relink(relinker, directory, "import", import_fixture())
+        check_imports(imported)
+        check_signed_entry(directory, imported)
         check_runtime_dependencies(relinker, directory)
         check_tls(relink(relinker, directory, "tls", tls_fixture()))
         check_options(relinker, directory)
         check_runpath_lists(relinker, directory)
+        check_fixup_protection(relinker, directory)
     print("macOS output checks passed")
 
 

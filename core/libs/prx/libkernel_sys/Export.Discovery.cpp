@@ -1,18 +1,53 @@
 #include "prx/libkernel/KernelErrors.hpp"
 #include "prx/libkernel/Pthread/include/Pthread.hpp"
+#include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libkernel/Pthread/include/Atfork.hpp"
 #include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel/Pthread/Posix/Common.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestAllocations.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "SceTypes.hpp"
+#include "prx/libkernel/File/include/File.hpp"
 #include "prx/libc/include/General.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/DirectMemory/DirectMemory.hpp"
+#include <algorithm>
+#include <cerrno>
 #include <cstddef>
+#include <cerrno>
+#include <cstdint>
+#include <cstring>
 
 namespace {
 
+constexpr int GuestClockRealtime = 0;
+
 int SceResult(int error) {
     return error == 0 ? 0 : SceKernelError(error);
+}
+
+bool LoadAttr(const PthreadAttr* attr, PthreadAttr& value) {
+    if (!attr) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, attr, sizeof(value));
+    errno = savedErrno;
+    return copied && value;
+}
+
+bool CopyInBytes(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool CopyOutBytes(void* destination, const void* source, std::size_t bytes) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
 }
 
 }
@@ -44,29 +79,13 @@ int APS5_VABI blockpool_unmap_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI cpuset_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI cpuset_getid_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI cpuset_setid_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI dynlib_get_obj_member_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI futimesat_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI futimesat_nid_postfix(int directory, const char* path, const KernelTimeval* times) {
+    return PosixUtimesAt_nid_no_patch(directory, path, times);
 }
 
 int APS5_VABI get_module_info_list_nid_postfix(void) {
@@ -84,47 +103,15 @@ int APS5_VABI get_sdk_compiled_version_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI get_self_auth_info_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI get_self_auth_info_nid_postfix(KernelAuthInfo* info) {
+    return get_authinfo_nid_postfix(0, info);
 }
 
 int APS5_VABI get_vm_map_timestamp_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI getfsstat_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(static_cast<std::uint32_t>(GuestAllocations::GuestAllocationsMapGeneration_nid_postfix()));
 }
 
 int APS5_VABI ipmimgr_call_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI is_in_sandbox_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI kenv_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI kldload_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI kldstat_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI kldsym_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -134,47 +121,7 @@ int APS5_VABI kmq_notify_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI kmq_open_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI kmq_setattr_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI kmq_timedreceive_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI kmq_timedsend_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI kmq_unlink_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI ksem_close_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI ksem_destroy_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI ksem_getvalue_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI ksem_init_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -184,37 +131,12 @@ int APS5_VABI ksem_open_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI ksem_post_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI ksem_timedwait_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI ksem_trywait_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI ksem_unlink_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI ksem_wait_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI ktrace_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI lchflags_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -229,59 +151,107 @@ int APS5_VABI mdbg_service_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI mount_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI openintr_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI profil_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI pthread_attr_getaffinity_np_nid_postfix(const PthreadAttr* attr, std::size_t cpusetSize, void* cpuset) {
+    constexpr int GuestEinval = 22;
+    constexpr int GuestErange = 34;
+    constexpr int GuestEfault = 14;
+    PthreadAttr localAttr{};
+    if (!LoadAttr(attr, localAttr)) return GuestEinval;
+    if (cpusetSize < sizeof(KernelCpumask)) return GuestErange;
+    if (!cpuset) return GuestEfault;
+    const KernelCpumask mask = localAttr->_affinity;
+    if (!CopyOutBytes(cpuset, &mask, sizeof(mask))) return GuestEfault;
+    const unsigned char zeros[64] = {};
+    for (std::size_t offset = sizeof(mask); offset < cpusetSize;) {
+        const std::size_t count = std::min(sizeof(zeros), cpusetSize - offset);
+        if (!CopyOutBytes(static_cast<unsigned char*>(cpuset) + offset, zeros, count)) return GuestEfault;
+        offset += count;
+    }
     return 0;
 }
 
-int APS5_VABI pthread_attr_getaffinity_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI pthread_attr_getsolosched_np_nid_postfix(const PthreadAttr* attr, int* solosched) {
+    constexpr int GuestEinval = 22;
+    PthreadAttr localAttr{};
+    if (!LoadAttr(attr, localAttr) || !solosched) return GuestEinval;
+    const int value = localAttr->_solosched & 0x10;
+    if (!CopyOutBytes(solosched, &value, sizeof(value))) return GuestEinval;
     return 0;
 }
 
-int APS5_VABI pthread_attr_getsolosched_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI pthread_attr_setaffinity_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI pthread_attr_setaffinity_np_nid_postfix(PthreadAttr* attr, std::size_t cpusetSize, const void* cpuset) {
+    constexpr int GuestEinval = 22;
+    constexpr int GuestErange = 34;
+    constexpr int GuestEfault = 14;
+    PthreadAttr localAttr{};
+    if (!LoadAttr(attr, localAttr)) return GuestEinval;
+    if (cpusetSize == 0) return 0;
+    if (cpusetSize < sizeof(KernelCpumask)) return GuestErange;
+    if (!cpuset) return GuestEfault;
+    unsigned char chunk[64];
+    for (std::size_t offset = sizeof(KernelCpumask); offset < cpusetSize;) {
+        const std::size_t count = std::min(sizeof(chunk), cpusetSize - offset);
+        if (!CopyInBytes(chunk, static_cast<const unsigned char*>(cpuset) + offset, count)) return GuestEfault;
+        for (std::size_t i = 0; i < count; ++i) {
+            if (chunk[i] != 0) return GuestEinval;
+        }
+        offset += count;
+    }
+    KernelCpumask mask = 0;
+    if (!CopyInBytes(&mask, cpuset, sizeof(mask))) return GuestEfault;
+    localAttr->_affinity = mask;
+    localAttr->_affinityExplicit = true;
     return 0;
 }
 
 int APS5_VABI pthread_attr_setcreatesuspend_np_nid_postfix(PthreadAttr* attr) {
     constexpr int GuestEinval = 22;
-    if (!attr || !*attr) return GuestEinval;
-    (*attr)->_createSuspended = true;
+    if (!attr) return GuestEinval;
+    PthreadAttr localAttr{};
+    if (!GuestCopyIn_nid_no_patch(&localAttr, attr, sizeof(localAttr)) || !localAttr) return GuestEinval;
+    localAttr->_createSuspended = true;
     return 0;
 }
 
-int APS5_VABI pthread_attr_setstackaddr_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI pthread_attr_setstackaddr_nid_postfix(PthreadAttr* attr, void* stack_addr) {
+    constexpr int GuestEinval = 22;
+    PthreadAttr localAttr{};
+    if (!LoadAttr(attr, localAttr) || !stack_addr) return GuestEinval;
+    localAttr->stackAddress = stack_addr;
     return 0;
 }
 
-int APS5_VABI pthread_get_specificarray_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI pthread_get_specificarray_np_nid_postfix(PthreadKey key, int total, void** array) {
+    constexpr int GuestEinval = 22;
+    constexpr int GuestEfault = 14;
+    constexpr int MaxKeys = 512;
+    if (total <= 0 || key < 1 || key > MaxKeys || total > MaxKeys - (key - 1)) return GuestEinval;
+    if (!array) return GuestEfault;
+    const std::size_t bytes = static_cast<std::size_t>(total) * sizeof(void*);
+    const std::uintptr_t start = reinterpret_cast<std::uintptr_t>(array);
+    if (bytes > UINTPTR_MAX - start) return GuestEfault;
+    void* values[MaxKeys];
+    for (int i = 0; i < total; ++i) {
+        values[i] = scePthreadGetspecific(key + i);
+    }
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(array, bytes);
+        writable = guard.Open() && GuestWritable_nid_no_patch(array, bytes);
+    }
+    const bool copied = writable && CopyOutBytes(array, values, bytes);
+    errno = savedErrno;
+    if (!copied) return GuestEfault;
     return 0;
 }
 
 int APS5_VABI pthread_get_user_context_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI pthread_getstack_np_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -291,28 +261,26 @@ int APS5_VABI pthread_multi_np_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI pthread_mutex_getprioceiling_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI pthread_mutex_init_for_mono_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI pthread_mutex_setprioceiling_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI pthread_mutexattr_getgen_np_nid_postfix(const PthreadMutexattr* attr, int* generation) {
+    if (!attr || !generation) return PosixThread::GUEST_EINVAL;
+    PthreadMutexattr localAttr{};
+    if (!GuestCopyIn_nid_no_patch(&localAttr, attr, sizeof(localAttr)) || !localAttr) return PosixThread::GUEST_EINVAL;
+    const int val = localAttr->generation & 1;
+    if (!GuestCopyOut_nid_no_patch(generation, &val, sizeof(val))) return PosixThread::GUEST_EFAULT;
     return 0;
 }
 
-int APS5_VABI pthread_mutexattr_getgen_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI pthread_mutexattr_setgen_np_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI pthread_mutexattr_setgen_np_nid_postfix(PthreadMutexattr* attr, int generation) {
+    if (!attr) return PosixThread::GUEST_EINVAL;
+    PthreadMutexattr localAttr{};
+    if (!GuestCopyIn_nid_no_patch(&localAttr, attr, sizeof(localAttr)) || !localAttr) return PosixThread::GUEST_EINVAL;
+    if (generation != 0 && generation != 1) return PosixThread::GUEST_ENOTSUP;
+    localAttr->generation = generation;
     return 0;
 }
 
@@ -370,24 +338,22 @@ int APS5_VABI ptrace_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI pwrite_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI reboot_nid_postfix(int) {
+    *__error_nid_postfix() = 1;
+    return -1;
 }
 
-int APS5_VABI reboot_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI revoke_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI rfork_thread_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI revoke_nid_postfix(const char* path) {
+    constexpr std::uint16_t typeMask = 0170000;
+    constexpr std::uint16_t characterDevice = 0020000;
+    constexpr int guestEinval = 22;
+    FileStat status{};
+    if (stat_nid_postfix(path, &status) != 0) return -1;
+    if ((status.st_mode & typeMask) != characterDevice) {
+        *__error_nid_postfix() = guestEinval;
+        return -1;
+    }
+    NotImplemented_nid_no_patch("revoke of a character device");
 }
 
 int APS5_VABI rtld_printf_nid_postfix(void) {
@@ -444,17 +410,7 @@ int APS5_VABI sceKernelAllocateDirectMemory2(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelAllocateDirectMemoryForApp(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelAllocateDirectMemoryForMiniApp(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelAllocateToolMemory(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -479,11 +435,6 @@ int APS5_VABI sceKernelAprSubmitCommandBuffer_TEST(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelAvailableToolMemorySize(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelBacktraceSelf(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -495,16 +446,6 @@ int APS5_VABI sceKernelBeginAppMount(void) {
 }
 
 int APS5_VABI sceKernelBeginAppMount2(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelCallIndirectBuffer(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelCallIndirectBuffer2(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -636,7 +577,6 @@ int APS5_VABI sceKernelDirectMemoryQueryForId(void) {
 }
 
 int APS5_VABI sceKernelEnableDmemAliasing2(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -679,20 +619,11 @@ int APS5_VABI sceKernelExpectedHddFormat(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelFlock(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelGetACInfoAllForCoredump(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceKernelGetAppCategoryType(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
 
 int APS5_VABI sceKernelGetAppInfoByAppId(void) {
     NotImplemented_nid_no_patch(__func__);
@@ -769,9 +700,9 @@ int APS5_VABI sceKernelGetCompiledSdkVersionByPath(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelGetCompiledSdkVersionByPid(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceKernelGetCompiledSdkVersionByPid(int pid, std::int32_t* version) {
+    if (pid != getpid_nid_postfix() && pid != -1 && pid != 0) return static_cast<int>(0x80020003);
+    return sceKernelGetCompiledSdkVersion(version);
 }
 
 int APS5_VABI sceKernelGetCoredumpAppInfo(void) {
@@ -779,7 +710,7 @@ int APS5_VABI sceKernelGetCoredumpAppInfo(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelGetCpuUsage(void) {
+int APS5_VABI sceKernelGetCpuUsage(void* stats, int32_t* size) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -800,11 +731,6 @@ int APS5_VABI sceKernelGetCpuUsageProc2(void) {
 }
 
 int APS5_VABI sceKernelGetCpuUsageThread(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelGetCpumodeGame(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -840,11 +766,6 @@ int APS5_VABI sceKernelGetDefaultToolMemorySize(void) {
 }
 
 int APS5_VABI sceKernelGetEmergencyErrorLog(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelGetExecutableModuleHandle(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -919,9 +840,13 @@ int APS5_VABI sceKernelGetKnobs(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelGetKqueueFromEqueue(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceKernelGetKqueueFromEqueue(KernelEqueue eq, int* kq) {
+    if (!kq) return SCE_KERNEL_ERROR_EINVAL;
+    const int descriptor = static_cast<int>(static_cast<std::uint32_t>(eq));
+    const int savedErrno = errno;
+    const bool written = GuestCopyOut_nid_no_patch(kq, &descriptor, sizeof(descriptor));
+    errno = savedErrno;
+    return written ? 0 : SCE_KERNEL_ERROR_EINVAL;
 }
 
 int APS5_VABI sceKernelGetMemoryPstate(void) {
@@ -945,8 +870,7 @@ int APS5_VABI sceKernelGetParentApp(void) {
 }
 
 int APS5_VABI sceKernelGetPhysPageSize(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return static_cast<int>(PS5_PAGE_SIZE);
 }
 
 int APS5_VABI sceKernelGetProcessName(void) {
@@ -1014,11 +938,6 @@ int APS5_VABI sceKernelGetResidentCount(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelGetResidentFmemCount(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelGetResource(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1079,19 +998,13 @@ int APS5_VABI sceKernelGetSystemSwBeta(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelGetThreadName(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelGetUniversalMode(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
-int APS5_VABI sceKernelGetUpdVersion(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceKernelGetUpdVersion(std::uint32_t* version) {
+    return sysKernelGetUpdVersion_nid_postfix(version);
 }
 
 int APS5_VABI sceKernelGetUtokenDataExecutionForRcmgr(void) {
@@ -1150,11 +1063,6 @@ int APS5_VABI sceKernelGetUtokenWeakenedPortRestrictionForRcmgr(void) {
 }
 
 int APS5_VABI sceKernelGetVrCaptureSize(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelGiveDirectMemoryToMapper(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1360,37 +1268,12 @@ int APS5_VABI sceKernelIsExperimentalBeta(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelIsGenuineCEX(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelIsGenuineDevKit(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelIsGenuineKratosCex(void) {
     return 0;
 }
 
 int APS5_VABI sceKernelIsGenuineN(void) {
     return 1;
-}
-
-int APS5_VABI sceKernelIsGenuineTestKit(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelIsInSandbox(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelIsKratos(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceKernelIsM2DeviceAttached(void) {
@@ -1404,31 +1287,6 @@ int APS5_VABI sceKernelIsMainOnStanbyMode(void) {
 }
 
 int APS5_VABI sceKernelIsMainOnStandbyMode(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelIsModuleLoaded(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelIsNeoMode(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelIsProspero(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelIsPs4Process(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelIsTestKit(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1449,27 +1307,7 @@ int APS5_VABI sceKernelLoadStartModuleInternalForMono(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelLwfsAllocateBlock(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelLwfsLseek(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelLwfsSetAttribute(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelLwfsTrimBlock(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelLwfsWrite(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1479,18 +1317,8 @@ int APS5_VABI sceKernelMapSanitizerShadowMemory(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelMapToolMemory(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelMapTraceMemory(void) {
     return static_cast<int>(0x8002004e);
-}
-
-int APS5_VABI sceKernelMapperGetParam(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceKernelMemoryPoolMove(void) {
@@ -1505,11 +1333,6 @@ int APS5_VABI sceKernelMlockall(void) {
 
 int APS5_VABI sceKernelMsync(void* address, std::size_t length, int flags) {
     return msync_nid_postfix(address, length, flags) == 0 ? 0 : SceKernelError(*__error_nid_postfix());
-}
-
-int APS5_VABI sceKernelNormalizePath(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceKernelNotifyAppEvent(void) {
@@ -1566,11 +1389,6 @@ int APS5_VABI sceKernelProtectDirectMemory(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelProtectDirectMemoryForPID(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelQueryToolMemory(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1585,17 +1403,7 @@ int APS5_VABI sceKernelRandomizedPath(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelRdup(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelReboot(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelReleaseToolMemory(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1689,17 +1497,7 @@ int APS5_VABI sceKernelSetCallRecord(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelSetCompressionAttribute(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelSetCoredumpAppInfo(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelSetCpumodeGame(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1714,7 +1512,7 @@ int APS5_VABI sceKernelSetEmergencyErrorLog(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelSetFsstParam(void) {
+int APS5_VABI sceKernelSetFsstParam(int32_t fd, void* param) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1769,11 +1567,6 @@ int APS5_VABI sceKernelSetProcessName(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelSetProcessProperty(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelSetProcessPropertyString(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
@@ -1809,9 +1602,8 @@ int APS5_VABI sceKernelSetVmContainer(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelSettimeofday(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceKernelSettimeofday(const KernelTimeval* tv, const KernelTimezone* tz) {
+    return settimeofday_nid_postfix(tv, tz) == 0 ? 0 : SceKernelError(*__error_nid_postfix());
 }
 
 int APS5_VABI sceKernelSflashGetWritePrio(void) {
@@ -1830,41 +1622,6 @@ int APS5_VABI sceKernelSlvNotifyError(void) {
 }
 
 int APS5_VABI sceKernelSpawn(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelStreamWriteActivate(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelStreamWriteCreate(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelStreamWriteDeactivate(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelStreamWriteDelete(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelStreamWriteRead(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelStreamWriteStat(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelStreamWriteWrite(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -1909,11 +1666,6 @@ int APS5_VABI sceKernelTerminateSysCore(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelTitleWorkdaroundIsEnabled(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelTraceMemoryTypeProtect(void) {
     return static_cast<int>(0x8002004e);
 }
@@ -1927,107 +1679,12 @@ int APS5_VABI sceKernelVirtualQueryAll(void) {
     return 0;
 }
 
-int APS5_VABI sceKernelWaitCommandBufferCompletion(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteEventQueueOnCompletionCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteMapCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteMapCommand2(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteMapDirectCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteMapDirectWithGpuMaskIdCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteMapWithGpuMaskIdCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteModifyMtypeProtectWithGpuMaskIdCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteModifyProtectCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteModifyProtectWithGpuMaskIdCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteMultiMapCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteMultiMapWithGpuMaskIdCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteRemapCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteRemapWithGpuMaskIdCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI sceKernelWriteSdkEventLog(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceKernelWriteSdkEventLogV(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteUnmapCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteWaitOnAddressCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteWaitOnCounterCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteWriteAddressCommand(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceKernelWriteWriteCounterCommand(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }
@@ -2064,7 +1721,12 @@ int APS5_VABI scePthreadBarrierDestroy(PthreadBarrierPrivate** barrier) {
 }
 
 int APS5_VABI scePthreadBarrierInit(PthreadBarrierPrivate** barrier, PthreadBarrierattrPrivate* const* attr, unsigned count, const char* name) {
-    (void)name;
+    if (name) {
+        std::string copied;
+        const int error = CopyGuestString_nid_no_patch(name, 32, copied);
+        if (error == 63) return SCE_KERNEL_ERROR_ENAMETOOLONG;
+        if (error != 0) return SCE_KERNEL_ERROR_EFAULT;
+    }
     return SceResult(pthread_barrier_init_nid_postfix(barrier, attr, count));
 }
 
@@ -2090,11 +1752,15 @@ int APS5_VABI scePthreadBarrierattrSetpshared(PthreadBarrierattrPrivate** attr, 
 }
 
 int APS5_VABI scePthreadGetconcurrency(void) {
-    return pthread_getconcurrency_nid_postfix();
+    const int level = pthread_getconcurrency_nid_postfix();
+    return level == 0 ? 0 : static_cast<int>(0x80020000u | static_cast<unsigned>(level));
 }
 
 int APS5_VABI scePthreadGetcpuclockid(Pthread thread, int* clockId) {
-    return SceResult(pthread_getcpuclockid_nid_postfix(thread, clockId));
+    const int error = pthread_getcpuclockid_nid_postfix(thread, clockId);
+    if (error != 0) return SceResult(error);
+    constexpr int ClockThreadCpuTimeId = 14;
+    return CopyOutBytes(clockId, &ClockThreadCpuTimeId, sizeof(ClockThreadCpuTimeId)) ? 0 : SceKernelError(14);
 }
 
 
@@ -2103,39 +1769,20 @@ int APS5_VABI scePthreadMulti(void) {
     return error == 0 ? 0 : SceKernelError(error);
 }
 
-int APS5_VABI scePthreadMutexGetprioceiling(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI scePthreadMutexInitForInternalLibc(PthreadMutex* mutex, const PthreadMutexattr* attr) {
+    return SceResult(pthread_mutex_init_nid_postfix(mutex, attr));
 }
 
-int APS5_VABI scePthreadMutexInitForInternalLibc(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI scePthreadMutexattrGetgen(const PthreadMutexattr* attr, int* generation) {
+    return SceResult(pthread_mutexattr_getgen_np_nid_postfix(attr, generation));
 }
 
-int APS5_VABI scePthreadMutexIsowned(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI scePthreadMutexattrInitForInternalLibc(PthreadMutexattr* attr) {
+    return SceResult(pthread_mutexattr_init_nid_postfix(attr));
 }
 
-int APS5_VABI scePthreadMutexSetprioceiling(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI scePthreadMutexattrGetgen(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI scePthreadMutexattrInitForInternalLibc(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI scePthreadMutexattrSetgen(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI scePthreadMutexattrSetgen(PthreadMutexattr* attr, int generation) {
+    return SceResult(pthread_mutexattr_setgen_np_nid_postfix(attr, generation));
 }
 
 int APS5_VABI scePthreadResume(Pthread thread) {
@@ -2171,34 +1818,30 @@ int APS5_VABI scePthreadSuspendAll(void) {
     return 0;
 }
 
-int APS5_VABI scePthreadTimedjoin(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI scePthreadTimedjoin(Pthread thread, void** value, KernelUseconds usec) {
+    KernelTimespec abstime{};
+    if (clock_gettime_nid_postfix(GuestClockRealtime, &abstime) != 0) {
+        return SCE_KERNEL_ERROR_EINVAL;
+    }
+    abstime.tv_sec += static_cast<std::int64_t>(usec / 1000000ULL);
+    abstime.tv_nsec += static_cast<std::int64_t>((usec % 1000000ULL) * 1000ULL);
+    if (abstime.tv_nsec >= 1000000000LL) {
+        abstime.tv_sec += 1;
+        abstime.tv_nsec -= 1000000000LL;
+    }
+    return SceResult(pthread_timedjoin_np_nid_postfix(thread, value, &abstime));
 }
 
-int APS5_VABI sched_getparam_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sched_getscheduler_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sched_setparam_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sched_setscheduler_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sem_setname_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sched_setscheduler_nid_postfix(int pid, int, const KernelSchedParam* param) {
+    constexpr int GuestEperm = 1, GuestEsrch = 3, GuestEfault = 14;
+    const auto fail = [](int error) {
+        *__error_nid_postfix() = error;
+        return -1;
+    };
+    KernelSchedParam requested{};
+    if (!GuestCopyIn_nid_no_patch(&requested, param, sizeof(requested))) return fail(GuestEfault);
+    if (pid != 0 && pid != getpid_nid_postfix()) return fail(GuestEsrch);
+    return fail(GuestEperm);
 }
 
 int APS5_VABI set_phys_fmem_limit_nid_postfix(void) {
@@ -2211,24 +1854,12 @@ int APS5_VABI sigqueue_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI sigreturn_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sigreturn_nid_postfix(const UserUcontext* context) {
+    return SigreturnContext_nid_no_patch(context);
 }
 
-int APS5_VABI statfs_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI swapon_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI symlinkat_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI statfs_nid_postfix(const char* path, KernelStatfs* buf) {
+    return PosixStatfs_nid_no_patch(path, buf);
 }
 
 int APS5_VABI sysc_e00_nid_postfix(void) {
@@ -2246,37 +1877,7 @@ int APS5_VABI sysc_s00_nid_postfix(void) {
     return 0;
 }
 
-int APS5_VABI tcgetsid_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI tcsetsid_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI unmount_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI utrace_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
 int APS5_VABI vfork_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI wait3_nid_postfix(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI wait4_nid_postfix(void) {
     NotImplemented_nid_no_patch(__func__);
     return 0;
 }

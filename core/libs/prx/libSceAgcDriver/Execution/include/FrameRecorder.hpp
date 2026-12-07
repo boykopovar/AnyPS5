@@ -6,6 +6,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "SceShaders.hpp"
 #include "SceTypes.hpp"
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <deque>
@@ -14,8 +15,11 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <set>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -23,6 +27,8 @@ namespace AgcDriver {
 class FrameRecorder {
 public:
     static constexpr std::uint64_t DefaultFrames = 10;
+    static constexpr std::uint64_t DefaultStallMilliseconds = 60000;
+    static constexpr std::uint64_t MaximumStallMilliseconds = 86400000;
     static constexpr std::size_t ReservationHistory = 256;
     static constexpr std::size_t SnapshotPieceBytes = 64u * 1024u * 1024u;
     static constexpr std::uint64_t MinimumFreeBytes = std::uint64_t{4} << 30;
@@ -42,6 +48,11 @@ public:
     void Suspend(const std::function<void()>& accept);
     void PresentBuffer(const DisplayBuffer& buffer);
     void FrameBoundary();
+    void RewindTailFlips(std::uint64_t flips);
+    void RewindReleased(std::uint32_t queue);
+    static void SetStartIdleWaitForTest(std::function<bool()> wait);
+    static bool WaitWhileProgressing(const std::function<bool(std::chrono::milliseconds)>& wait, const std::function<std::pair<std::uint64_t, std::uint64_t>()>& progress, std::chrono::milliseconds stall);
+    std::chrono::milliseconds Stall() const { return stall; }
 
 private:
     enum class State { Waiting, Recording, Done };
@@ -53,6 +64,8 @@ private:
         std::uint32_t protection = 0;
         std::uint32_t access = 0;
         bool readable = false;
+        bool trapped = false;
+        std::uint64_t since = 0;
     };
 
     FrameRecorder(std::filesystem::path directory, std::filesystem::path trigger, std::uint64_t atBoundary, std::uint64_t frames);
@@ -65,28 +78,35 @@ private:
     FrameCall make(FrameCallKind kind);
     void record(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders = {}, const std::function<void()>& accept = {});
     void recordLocked(FrameCall call, bool prologueCall, std::span<const Shader* const> shaders);
-    void emitDelta();
+    void emitDelta(std::optional<std::uint32_t> releasing = std::nullopt);
+    static void collectShaderPages(std::span<const Shader* const> shaders, std::set<std::uint64_t>& blocks, std::set<std::uint64_t>& hostPages);
     void emitShaderDelta(std::span<const Shader* const> shaders);
-    void writeDelta(std::span<const Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {});
+    void writeDelta(std::span<Span> spans, std::span<const std::uint64_t> hostPages, std::span<const Range> added = {}, std::optional<std::uint32_t> releasing = std::nullopt);
+    void frameBoundaryLocked();
     bool triggered();
     void start();
     void finish();
     void snapshot(const Range& range);
+    static void settleTrapped(Range& range);
+    void readGuest(std::uint64_t address, std::span<std::byte> bytes);
     void writeReferenceFrames();
     bool abandonIfDiskLow();
     void stop(const char* reason);
     std::string header() const;
     std::vector<Range> committedRanges();
     std::vector<Range> newRanges();
+    std::uint64_t blockSince(std::uint64_t block) const;
 
     std::filesystem::path directory;
     std::filesystem::path trigger;
     std::uint64_t atBoundary = 0;
     std::uint64_t frames = DefaultFrames;
+    bool beforeFirstSubmit = false;
     std::mutex mutex;
     State state = State::Waiting;
     std::unique_ptr<FrameCaptureWriter> writer;
     std::vector<FrameCall> prologue;
+    std::set<std::uint64_t> prologueHostPages;
     std::deque<FrameCall> reservations;
     std::vector<Range> ranges;
     std::map<std::uint64_t, std::uint64_t> shaderMarks;
@@ -95,17 +115,23 @@ private:
     std::map<std::uint64_t, DisplayBuffer> displayBuffers;
     std::uint64_t ordinal = 0;
     std::uint64_t boundaries = 0;
+    std::uint64_t rewindTailFlips = 0;
     std::uint64_t startBoundary = 0;
     std::uint64_t recordedFrames = 0;
-    std::uint64_t generation = 0;
+    std::uint64_t startGeneration = 0;
     std::uint64_t deltaGroups = 0;
     std::uint64_t deltaBytes = 0;
     std::uint64_t snapshotBytes = 0;
     std::uint64_t recordedCalls = 0;
     std::uint64_t startAttempts = 0;
+    std::chrono::milliseconds stall{DefaultStallMilliseconds};
+    std::atomic<std::uint64_t> unrecordedAccepts{0};
+    inline static std::function<bool()> startIdleWaitForTest;
     std::uint64_t unreadableBytes = 0;
+    std::uint64_t hostOnlySampleBytes = 0;
     std::uint64_t allocationsGeneration = 0;
     std::uint64_t lateRanges = 0;
+    std::atomic<std::uint64_t> releasesLeftToNextCall{0};
     std::vector<std::string> warnings;
     std::chrono::steady_clock::time_point origin;
     std::chrono::steady_clock::time_point startedAt;

@@ -145,6 +145,7 @@ struct DrawSetup {
     std::span<const std::array<float, 4>> vertices = Triangle;
     std::uint64_t depth = 0;
     bool depthWrite = false;
+    VkCompareOp depthCompare = VK_COMPARE_OP_LESS;
 };
 
 struct Block {
@@ -261,7 +262,7 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
         state.depth = AgcDriver::Graphics::DepthTarget{setup.depth, 0, {Width, Height}, VK_FORMAT_D32_SFLOAT, 1.0f, 0, 0, false};
         state.depthTest = true;
         state.depthWrite = setup.depthWrite;
-        state.depthCompare = VK_COMPARE_OP_LESS;
+        state.depthCompare = setup.depthCompare;
     }
 
     const auto codeAddress = reinterpret_cast<std::uintptr_t>(pixelCode.data());
@@ -279,9 +280,9 @@ std::uint32_t Draw(AgcDriver::VulkanDevice& device, AgcDriver::Graphics::ColorTa
     fragment.shader.code = snapshot.code;
     fragment.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
-    fragment.context.pixel->targetMerge = AgcDriver::Graphics::ExportTargetMerge(state);
-    Require(fragment.context.pixel->pixelKillEnable == ((setup.shaderControl & LateKill) != 0u) && !fragment.context.pixel->earlyZ && fragment.context.pixel->targetMerge.depthStencilWrites == (partial && setup.depth != 0 && setup.depthWrite), "the draw's pixel kill under late tests or its depth and stencil writes did not decode");
-    Require((fragment.context.pixel->targetMerge.mask != 0u) == partial && fragment.context.pixel->targetMerge.mask == color.partialWriteMask, "the draw's target merge disagrees with its write mask");
+    fragment.context.pixel->targetMerges = AgcDriver::Graphics::ExportTargetMerges(state);
+    Require(fragment.context.pixel->pixelKillEnable == ((setup.shaderControl & LateKill) != 0u) && !fragment.context.pixel->earlyZ && std::ranges::all_of(fragment.context.pixel->targetMerges, [&](const ShaderRecompiler::TargetMerge& merge) { return merge.depthStencilWrites == (setup.depth != 0 && setup.depthWrite); }), "the draw's pixel kill under late tests or its depth and stencil writes did not decode");
+    Require(fragment.context.pixel->targetMerges.size() == (partial ? 1u : 0u) && (!partial || fragment.context.pixel->targetMerges.front().mask == color.partialWriteMask), "the draw's target merge disagrees with its write mask");
     const ShaderRecompiler::SrtRuntime runtime{};
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
@@ -393,11 +394,11 @@ void SameDrawOverdraw(AgcDriver::VulkanDevice& device, Block& block, const Color
 
 void DepthRejection(AgcDriver::VulkanDevice& device, Block& block, const ColorTargetLayout& layout, const AgcDriver::Graphics::ColorTarget& color) {
     Block depth(static_cast<std::size_t>(Width) * Height * 4u);
-    const std::vector<float> cleared(depth.bytes / 4u, 1.0f);
-    std::memcpy(depth.data, cleared.data(), depth.bytes);
     const std::array<float, 4> nearer{0.6f, 0.2f, 0.8f, 0.4f};
     const std::array<float, 4> behind{0.0f, 1.0f, 1.0f, 1.0f};
     const std::array<float, 4> front{1.0f, 0.0f, 0.0f, 1.0f / 15.0f};
+    DrawCase(device, color, 0xfu, 0xffffu, Float32Export, Float32Program(behind), {0u, 0u, TriangleAt(1.0f), depth.Address(), true, VK_COMPARE_OP_ALWAYS});
+    ReadBack(device, block);
     auto before = Fill(block, 301u);
     auto expected = before;
     const auto inside = [](std::uint32_t x) { return x < ScissorWidth; };
@@ -473,6 +474,10 @@ int main() {
         if (!device) return VulkanTestSkipped;
         if (!TargetHasCapability(device->Target(), spv::CapabilityFragmentShaderPixelInterlockEXT)) {
             std::puts("skipped, the device lacks fragmentShaderPixelInterlock");
+            return VulkanTestSkipped;
+        }
+        if (!TargetHasCapability(device->Target(), spv::CapabilityStorageImageReadWithoutFormat)) {
+            std::puts("skipped, the device lacks shaderStorageImageReadWithoutFormat");
             return VulkanTestSkipped;
         }
         const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);

@@ -1,10 +1,13 @@
 #include "prx/libSceAgcDriver/Graphics/include/ShaderResources.hpp"
+#include "BindlessImageAbi.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <map>
 #include <mutex>
+#include <tuple>
+#include <unordered_map>
 #include <unordered_set>
 #include <utility>
 
@@ -65,6 +68,37 @@ bool definesNoPointerValue(std::uint32_t opcode) {
     }
 }
 
+bool referencesNoValue(std::uint32_t opcode) {
+    switch (static_cast<spv::Op>(opcode)) {
+    case spv::OpCapability:
+    case spv::OpExtension:
+    case spv::OpExtInstImport:
+    case spv::OpMemoryModel:
+    case spv::OpEntryPoint:
+    case spv::OpExecutionMode:
+    case spv::OpExecutionModeId:
+    case spv::OpSource:
+    case spv::OpSourceExtension:
+    case spv::OpString:
+    case spv::OpLine:
+    case spv::OpNoLine:
+    case spv::OpModuleProcessed:
+    case spv::OpConstantTrue:
+    case spv::OpConstantFalse:
+    case spv::OpConstant:
+    case spv::OpConstantComposite:
+    case spv::OpConstantNull:
+    case spv::OpSpecConstantTrue:
+    case spv::OpSpecConstantFalse:
+    case spv::OpSpecConstant:
+    case spv::OpSpecConstantComposite:
+    case spv::OpSpecConstantOp:
+        return true;
+    default:
+        return definesNoPointerValue(opcode) || (opcode >= spv::OpTypeVoid && opcode <= spv::OpTypeForwardPointer);
+    }
+}
+
 template<typename TVisit>
 bool forEachInstruction(std::span<const std::uint32_t> words, const TVisit& visit) {
     for (std::size_t at = 5; at < words.size();) {
@@ -74,6 +108,53 @@ bool forEachInstruction(std::span<const std::uint32_t> words, const TVisit& visi
         at += count;
     }
     return true;
+}
+
+std::unordered_set<std::uint32_t> heapHeaderPointers(std::span<const std::uint32_t> words) {
+    std::unordered_map<std::uint32_t, std::uint32_t> sets;
+    std::unordered_map<std::uint32_t, std::uint32_t> bindings;
+    std::unordered_map<std::uint32_t, std::span<const std::uint32_t>> definitions;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationDescriptorSet) sets[instruction[1]] = instruction[3];
+        if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationBinding) bindings[instruction[1]] = instruction[3];
+        const bool defined = opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain || opcode == spv::OpLoad || opcode == spv::OpUConvert || opcode == spv::OpShiftLeftLogical || opcode == spv::OpBitwiseOr || opcode == spv::OpIAdd || opcode == spv::OpConvertUToPtr;
+        if (defined && instruction.size() > 3) definitions[instruction[2]] = instruction;
+    });
+    const auto definition = [&](std::uint32_t id, spv::Op opcode, std::size_t operands) -> std::span<const std::uint32_t> {
+        const auto found = definitions.find(id);
+        if (found == definitions.end() || (found->second[0] & 0xffffu) != static_cast<std::uint32_t>(opcode) || found->second.size() != 3u + operands) return {};
+        return found->second;
+    };
+    const auto headerVariable = [&](std::uint32_t id) {
+        const auto set = sets.find(id);
+        const auto binding = bindings.find(id);
+        return set != sets.end() && binding != bindings.end() && set->second == ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet && binding->second == ShaderRecompiler::BindlessImageAbi::HeaderBinding;
+    };
+    const auto headerWide = [&](std::uint32_t id) {
+        const auto widened = definition(id, spv::OpUConvert, 1u);
+        if (widened.empty()) return false;
+        const auto load = definitions.find(widened[3]);
+        if (load == definitions.end() || (load->second[0] & 0xffffu) != spv::OpLoad || load->second.size() < 4u) return false;
+        const auto chain = definitions.find(load->second[3]);
+        if (chain == definitions.end() || ((chain->second[0] & 0xffffu) != spv::OpAccessChain && (chain->second[0] & 0xffffu) != spv::OpInBoundsAccessChain)) return false;
+        return headerVariable(chain->second[3]);
+    };
+    const auto headerAddress = [&](std::uint32_t id) {
+        const auto joined = definition(id, spv::OpBitwiseOr, 2u);
+        if (joined.empty()) return false;
+        for (std::size_t low = 3; low < 5; ++low) {
+            const auto high = definition(joined[low == 3 ? 4 : 3], spv::OpShiftLeftLogical, 2u);
+            if (headerWide(joined[low]) && !high.empty() && headerWide(high[3])) return true;
+        }
+        return false;
+    };
+    std::unordered_set<std::uint32_t> result;
+    for (const auto& [id, instruction] : definitions) {
+        if ((instruction[0] & 0xffffu) != spv::OpConvertUToPtr || instruction.size() != 4u) continue;
+        const auto sum = definition(instruction[3], spv::OpIAdd, 2u);
+        if (!sum.empty() && (headerAddress(sum[3]) || headerAddress(sum[4]))) result.insert(id);
+    }
+    return result;
 }
 
 bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
@@ -89,6 +170,21 @@ bool storesThroughAddressesCached(const ShaderRecompiler::SharedSpirv& spirv) {
     std::lock_guard lock(mutex);
     known.emplace(key, stores);
     return stores;
+}
+
+bool faultReportOnlyCached(const ShaderRecompiler::SharedSpirv& spirv, std::uint32_t set, std::uint32_t binding) {
+    static std::mutex mutex;
+    static std::map<std::tuple<std::uint64_t, std::uint64_t, std::uint32_t, std::uint32_t>, bool> known;
+    const auto hash = spirv.ContentHash();
+    const std::tuple key{hash.low, hash.high, set, binding};
+    {
+        std::lock_guard lock(mutex);
+        if (const auto found = known.find(key); found != known.end()) return found->second;
+    }
+    const bool reportOnly = SpirvFaultReportOnly(spirv.Words(), set, binding);
+    std::lock_guard lock(mutex);
+    known.emplace(key, reportOnly);
+    return reportOnly;
 }
 
 }
@@ -109,13 +205,59 @@ bool SpirvStoresThroughAddresses(std::span<const std::uint32_t> words) {
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         if (instruction.size() > 2 && !definesNoPointerValue(opcode) && pointerTypes.contains(instruction[1])) pointers.insert(instruction[2]);
     });
+    const auto heapHeader = heapHeaderPointers(words);
     bool stores = false;
     forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
         const auto pointer = pointerOperandStored(opcode, instruction);
         const bool extendedWithPointer = opcode == spv::OpExtInst && std::any_of(instruction.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(5u, instruction.size())), instruction.end(), [&](std::uint32_t operand) { return pointers.contains(operand); });
-        stores = stores || extendedWithPointer || (pointer != 0 && pointers.contains(pointer));
+        stores = stores || extendedWithPointer || (pointer != 0 && pointers.contains(pointer) && !heapHeader.contains(pointer));
     });
     return stores;
+}
+
+bool SpirvFaultReportOnly(std::span<const std::uint32_t> words, std::uint32_t set, std::uint32_t binding) {
+    constexpr std::uint32_t reportWords = sizeof(ShaderRecompiler::BdaAbi::Fault) / sizeof(std::uint32_t);
+    if (words.size() < 5 || words[0] != spv::MagicNumber) return false;
+    std::unordered_map<std::uint32_t, std::uint32_t> sets;
+    std::unordered_map<std::uint32_t, std::uint32_t> bindings;
+    std::unordered_map<std::uint32_t, std::uint32_t> constants;
+    std::unordered_map<std::uint32_t, std::pair<std::uint32_t, std::uint32_t>> selects;
+    const bool readable = forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationDescriptorSet) sets[instruction[1]] = instruction[3];
+        if (opcode == spv::OpDecorate && instruction.size() == 4 && instruction[2] == spv::DecorationBinding) bindings[instruction[1]] = instruction[3];
+        if (opcode == spv::OpConstant && instruction.size() == 4) constants[instruction[2]] = instruction[3];
+        if (opcode == spv::OpSelect && instruction.size() == 6) selects[instruction[2]] = {instruction[4], instruction[5]};
+    });
+    if (!readable) return false;
+    std::unordered_set<std::uint32_t> buffers;
+    for (const auto& [id, number] : bindings) {
+        if (const auto found = sets.find(id); number == binding && found != sets.end() && found->second == set) buffers.insert(id);
+    }
+    const auto constantBelow = [&](std::uint32_t id, std::uint32_t limit) {
+        const auto below = [&](std::uint32_t value) {
+            const auto found = constants.find(value);
+            return found != constants.end() && found->second < limit;
+        };
+        const auto selected = selects.find(id);
+        return below(id) || (selected != selects.end() && below(selected->second.first) && below(selected->second.second));
+    };
+    const auto chainsBuffer = [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        return (opcode == spv::OpAccessChain || opcode == spv::OpInBoundsAccessChain) && instruction.size() > 3 && buffers.contains(instruction[3]);
+    };
+    bool reportOnly = !buffers.empty();
+    std::unordered_set<std::uint32_t> reportPointers;
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (!chainsBuffer(opcode, instruction)) return;
+        reportOnly = reportOnly && instruction.size() == 6 && constantBelow(instruction[4], 1) && constantBelow(instruction[5], reportWords);
+        reportPointers.insert(instruction[2]);
+    });
+    forEachInstruction(words, [&](std::uint32_t opcode, std::span<const std::uint32_t> instruction) {
+        if (!reportOnly || referencesNoValue(opcode) || chainsBuffer(opcode, instruction) || (opcode == spv::OpVariable && instruction.size() > 2 && buffers.contains(instruction[2]))) return;
+        const auto accessed = opcode == spv::OpLoad || opcode == spv::OpAtomicLoad ? (instruction.size() > 3 ? instruction[3] : 0u) : pointerOperandStored(opcode, instruction);
+        const auto references = std::count_if(instruction.begin() + 1, instruction.end(), [&](std::uint32_t word) { return buffers.contains(word) || reportPointers.contains(word); });
+        reportOnly = references == (reportPointers.contains(accessed) ? 1 : 0);
+    });
+    return reportOnly;
 }
 
 void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots) {
@@ -127,8 +269,12 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         for (const auto& binding : shader.program->bindings) {
             if (binding.role != ShaderRecompiler::DescriptorRole::BdaPagetable && binding.role != ShaderRecompiler::DescriptorRole::FaultBuffer) continue;
             Require(binding.kind == ShaderRecompiler::DescriptorKind::StorageBuffer && binding.count == 1 && binding.guestDescriptor.empty() && !binding.readOnly, "invalid BDA descriptor contract");
-            if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable) ++tables;
-            else ++faults;
+            if (binding.role == ShaderRecompiler::DescriptorRole::BdaPagetable) {
+                ++tables;
+            } else {
+                ++faults;
+                faultReportOnly = faultReportOnly && faultReportOnlyCached(shader.program->spirv, binding.descriptorSet, binding.binding);
+            }
         }
         const bool faultOnly = tables == 0 && faults == 1 && shader.program->bdaAbiVersion == ShaderRecompiler::BdaAbi::Version;
         Require((tables == faults || faultOnly) && tables <= 1 && faults <= 1, "invalid BDA table and fault descriptors");
@@ -138,12 +284,13 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
         if (tables != 0 && storesThroughAddressesCached(shader.program->spirv)) bdaReadOnly = false;
         usesFaultBuffer = usesFaultBuffer || faults != 0;
         const bool tableFaultsOnly = std::any_of(shader.program->bindings.begin(), shader.program->bindings.end(), [](const ShaderRecompiler::DescriptorBinding& binding) { return binding.role == ShaderRecompiler::DescriptorRole::ImageTableMap; });
-        faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || loopGuarded));
+        faultChecks = faultChecks || tables != 0 || (faults != 0 && (!tableFaultsOnly || shader.program->imageTableFaults != 0 || shader.program->poisonedSrtReads != 0 || shader.program->windowLaneGuards != 0 || shader.program->descriptorFaults != 0 || shader.program->splitStateLanes != 0 || loopGuarded));
     }
     if (usesBda) {
         Require(context.bufferDeviceAddress, "buffer device address is not enabled");
         static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
         guestMemory.AcquireRegistered();
+        if (!bdaReadOnly) guestMemory.AllowAddressStores();
         const auto snapshotsStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         for (const auto& snapshot : snapshots) guestMemory.AddSnapshot(snapshot);
         if (profile) GuestBufferMemory::CountAddressBuild(std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - snapshotsStart).count());
@@ -151,10 +298,12 @@ void ShaderResources::prepareAddressBindings(std::span<const CompiledShader> sha
 }
 
 VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
-    if (allocation.guest) return guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment);
+    if (allocation.guest) return wholeDwordRange(guestMemory.Descriptor(allocation.address, allocation.size, allocation.adjustment));
     if (allocation.role == ShaderRecompiler::DescriptorRole::GuestBuffers) {
-        Require(context.emptyBuffer != VK_NULL_HANDLE, "no placeholder buffer for a null V#");
-        return {context.emptyBuffer, 0, allocation.size};
+        if (allocation.oversized && context.nullDescriptors) return {VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
+        const auto placeholder = allocation.oversized ? context.oversizedBuffer : context.emptyBuffer;
+        Require(placeholder != VK_NULL_HANDLE, "no placeholder buffer for a null V#");
+        return {placeholder, 0, allocation.size};
     }
     if (allocation.role == ShaderRecompiler::DescriptorRole::BdaPagetable || allocation.role == ShaderRecompiler::DescriptorRole::FaultBuffer) {
         Require(bda != nullptr, "BDA descriptors have no memory owner");
@@ -162,6 +311,11 @@ VkDescriptorBufferInfo ShaderResources::descriptor(Allocation& allocation) {
     }
     Require(allocation.buffer != nullptr, "shader data has no buffer owner");
     return {allocation.buffer->Handle(), 0, allocation.size};
+}
+
+VkDescriptorBufferInfo ShaderResources::wholeDwordRange(VkDescriptorBufferInfo info) const {
+    if (context.exactRobustLoads && info.range >= 4u) info.range &= ~VkDeviceSize{3};
+    return info;
 }
 
 }

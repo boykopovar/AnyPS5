@@ -1,6 +1,10 @@
 #include "prx/libSceAudioOut/include/AudioOut2.hpp"
+#include "prx/libSceAudioOut/include/InventoryExports.hpp"
+#include "prx/libSceAudioOut/src/AudioOut2Internal.hpp"
+#include "prx/libSceAudioOut/src/AudioOut2PadMix.hpp"
 #include "SceTypes.hpp"
 
+#include <cerrno>
 #include <chrono>
 #include <cmath>
 #include <cstddef>
@@ -9,10 +13,13 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iterator>
+#include <mutex>
 #include <random>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 static void Require(bool value) { if (!value) std::abort(); }
@@ -22,6 +29,14 @@ static void SetEnvironment(const char* name, const std::string& value) {
     _putenv_s(name, value.c_str());
 #else
     setenv(name, value.c_str(), 1);
+#endif
+}
+
+static void UnsetEnvironment(const char* name) {
+#ifdef _WIN32
+    _putenv_s(name, "");
+#else
+    unsetenv(name);
 #endif
 }
 
@@ -44,6 +59,7 @@ struct Session {
     std::filesystem::path path;
     AudioOut2ContextHandle context = 0;
     AudioOut2PortHandle port = 0;
+    std::vector<std::byte> memory;
     std::vector<float> buffer = std::vector<float>(static_cast<std::size_t>(grain) * 2, 0.0f);
 
     bool low;
@@ -55,7 +71,14 @@ struct Session {
         Require(sceAudioOut2ContextResetParam(&params) == 0);
         params.num_grains = grain;
         params.queue_depth = queueDepth;
-        Require((low ? sceAudioOut2LoContextCreate : sceAudioOut2ContextCreate)(&params, nullptr, 0, &context) == 0);
+        if (low) {
+            std::size_t memorySize = 0;
+            Require(sceAudioOut2LoContextQueryMemory(&params, &memorySize) == 0);
+            memory = std::vector<std::byte>(memorySize);
+            Require(sceAudioOut2LoContextCreate(&params, memory.data(), memory.size(), &context) == 0);
+        } else {
+            Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &context) == 0);
+        }
         AudioOut2PortParam port{};
         port.port_type = 0;
         port.data_format = formatStereoFloat;
@@ -161,6 +184,144 @@ void TestLevelExcludesCushion() {
     session.Close();
 }
 
+void TestDeviceLevelDoesNotWaitForTheContext(bool low) {
+    Session session("anyps5_audio_out2_level_poll.raw", low);
+    auto& context = *reinterpret_cast<AudioOut2Context*>(session.context);
+    Require(context.device != 0);
+    std::promise<void> started;
+    auto ready = started.get_future();
+    std::unique_lock lock(context.lock);
+    auto poll = std::async(std::launch::async, [&] {
+        started.set_value();
+        std::uint32_t level = 99;
+        std::uint32_t available = 99;
+        Require((low ? sceAudioOut2LoContextGetQueueLevel : sceAudioOut2ContextGetQueueLevel)(session.context, &level, &available) == 0);
+        return std::pair{level, available};
+    });
+    ready.wait();
+    const bool completed = poll.wait_for(std::chrono::seconds(1)) == std::future_status::ready;
+    lock.unlock();
+    const auto result = poll.get();
+    session.Close();
+    Require(completed);
+    Require(result.first == 0 && result.second == queueDepth);
+}
+
+void TestLevelWithoutADeviceUsesThePlaybackClock() {
+    Session session("anyps5_audio_out2_no_device.raw");
+    auto& context = *reinterpret_cast<AudioOut2Context*>(session.context);
+    SDL_CloseAudioDevice(std::exchange(context.device, 0));
+    context.deviceBacked = false;
+    context.queued = queueDepth;
+    context.playHead = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    std::uint32_t level = 99;
+    std::uint32_t available = 99;
+    Require(sceAudioOut2ContextGetQueueLevel(session.context, &level, &available) == 0);
+    Require(level == queueDepth && available == 0);
+    context.playHead = std::chrono::steady_clock::now() - std::chrono::seconds(5);
+    Require(sceAudioOut2LoContextGetQueueLevel(session.context, &level, &available) == 0);
+    Require(level == 0 && available == queueDepth);
+    session.Close();
+}
+
+void TestBlockingPushWaitsForRoomWithoutADevice() {
+    SetEnvironment("SDL_DISKAUDIOFILE", std::filesystem::temp_directory_path().string());
+    constexpr std::uint32_t paced = 1024;
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0);
+    params.num_grains = paced;
+    params.queue_depth = queueDepth;
+    AudioOut2ContextHandle handle = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &handle) == 0);
+    Require(reinterpret_cast<AudioOut2Context*>(handle)->device == 0);
+    std::uint32_t level = 99;
+    std::uint32_t available = 99;
+    for (std::uint32_t round = 0; round < 4; round++) {
+        Require(sceAudioOut2ContextPush(handle, 1) == 0);
+        Require(sceAudioOut2ContextGetQueueLevel(handle, &level, &available) == 0);
+        Require(level < queueDepth && available > 0);
+    }
+    Require(sceAudioOut2ContextDestroy(handle) == 0);
+}
+
+AudioOut2ContextHandle CreateContextOnATestClock() {
+    SetEnvironment("SDL_DISKAUDIOFILE", std::filesystem::temp_directory_path().string());
+    AudioOut2ContextParam params{};
+    Require(sceAudioOut2ContextResetParam(&params) == 0);
+    params.num_grains = grain;
+    params.queue_depth = queueDepth;
+    AudioOut2ContextHandle handle = 0;
+    Require(sceAudioOut2ContextCreate(&params, nullptr, 0, &handle) == 0);
+    auto& context = *reinterpret_cast<AudioOut2Context*>(handle);
+    std::lock_guard lock(context.lock);
+    Require(context.device == 0);
+    const auto start = std::chrono::steady_clock::now();
+    context.clockForTest = start;
+    context.playHead = start;
+    return handle;
+}
+
+void PlayOneGrainOnTheTestClock(AudioOut2ContextHandle handle) {
+    auto& context = *reinterpret_cast<AudioOut2Context*>(handle);
+    std::lock_guard lock(context.lock);
+    *context.clockForTest += std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(static_cast<double>(grain) / frequency)) + std::chrono::microseconds(1);
+}
+
+template<class Predicate>
+bool ContextReaches(AudioOut2ContextHandle handle, std::chrono::milliseconds limit, Predicate predicate) {
+    auto& context = *reinterpret_cast<AudioOut2Context*>(handle);
+    const auto deadline = std::chrono::steady_clock::now() + limit;
+    for (;;) {
+        {
+            std::lock_guard lock(context.lock);
+            if (predicate(context)) return true;
+        }
+        if (std::chrono::steady_clock::now() >= deadline) return false;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+}
+
+std::uint32_t QueueLevelNow(AudioOut2ContextHandle handle) {
+    std::uint32_t level = 99;
+    std::uint32_t available = 99;
+    Require(sceAudioOut2ContextGetQueueLevel(handle, &level, &available) == 0);
+    Require(level + available == queueDepth);
+    return level;
+}
+
+void TestBlockingPushStaysBlockedUntilPlaybackFreesASlot() {
+    const auto handle = CreateContextOnATestClock();
+    for (std::uint32_t push = 0; push + 1 < queueDepth; push++) Require(sceAudioOut2ContextPush(handle, 1) == 0);
+    Require(QueueLevelNow(handle) == queueDepth - 1);
+    auto push = std::async(std::launch::async, [handle] { return sceAudioOut2ContextPush(handle, 1); });
+    std::uint64_t pushesOnceQueued = 0;
+    Require(ContextReaches(handle, std::chrono::seconds(10), [&](const AudioOut2Context& context) {
+        pushesOnceQueued = context.pushes;
+        return context.queued == queueDepth;
+    }));
+    Require(pushesOnceQueued == queueDepth - 1);
+    Require(push.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    Require(QueueLevelNow(handle) == queueDepth);
+    PlayOneGrainOnTheTestClock(handle);
+    Require(push.get() == 0);
+    Require(QueueLevelNow(handle) == queueDepth - 1);
+    Require(sceAudioOut2ContextDestroy(handle) == 0);
+}
+
+void TestBlockingPushOnAFullQueueQueuesOnlyOnceASlotIsFree() {
+    const auto handle = CreateContextOnATestClock();
+    for (std::uint32_t push = 0; push < queueDepth; push++) Require(sceAudioOut2ContextPush(handle, 0) == 0);
+    Require(sceAudioOut2ContextPush(handle, 0) == queueFull);
+    auto push = std::async(std::launch::async, [handle] { return sceAudioOut2ContextPush(handle, 1); });
+    Require(!ContextReaches(handle, std::chrono::seconds(1), [](const AudioOut2Context& context) { return context.queued > queueDepth; }));
+    Require(push.wait_for(std::chrono::seconds(0)) == std::future_status::timeout);
+    PlayOneGrainOnTheTestClock(handle);
+    PlayOneGrainOnTheTestClock(handle);
+    Require(push.get() == 0);
+    Require(QueueLevelNow(handle) == queueDepth - 1);
+    Require(sceAudioOut2ContextDestroy(handle) == 0);
+}
+
 void TestPrimingAfterRunningDry() {
     Session session("anyps5_audio_out2_priming.raw");
     session.Fill(0.5f);
@@ -186,23 +347,36 @@ void TestPrimingAfterRunningDry() {
 void TestLowLatencyCallsRejectBadArguments() {
     AudioOut2ContextParam params{};
     Require(sceAudioOut2ContextResetParam(&params) == 0);
+    errno = 73;
+    Require(sceAudioOut2ContextResetParam(reinterpret_cast<AudioOut2ContextParam*>(0x10)) == static_cast<int>(0x80260502));
+    Require(errno == 73);
     params.num_grains = grain;
     params.queue_depth = queueDepth;
+    constexpr int errorInvalidParam = static_cast<int>(0x80268001);
     const std::size_t sizeSentinel = 0x1234;
     std::size_t size = sizeSentinel;
-    Require(sceAudioOut2LoContextQueryMemory(nullptr, &size) == errorInvalidArgument);
-    Require(sceAudioOut2LoContextQueryMemory(&params, nullptr) == errorInvalidArgument);
+    Require(sceAudioOut2LoContextQueryMemory(nullptr, &size) == errorInvalidParam);
+    Require(sceAudioOut2LoContextQueryMemory(&params, nullptr) == 0);
     Require(size == sizeSentinel);
     Require(sceAudioOut2LoContextQueryMemory(&params, &size) == 0);
+    errno = 73;
+    Require(sceAudioOut2LoContextQueryMemory(&params, reinterpret_cast<std::size_t*>(0x10)) == errorInvalidParam);
+    Require(sceAudioOut2LoContextQueryMemoryEx(&params, nullptr, reinterpret_cast<std::size_t*>(0x10)) == errorInvalidParam);
+    Require(errno == 73);
     std::size_t standardSize = sizeSentinel;
     Require(sceAudioOut2ContextQueryMemory(&params, &standardSize) == 0);
-    Require(size == standardSize && size != sizeSentinel);
+    Require(size == 0x5b1c && standardSize == 61196 + 2912 * static_cast<std::size_t>(params.max_ports));
+    errno = 73;
+    Require(sceAudioOut2ContextQueryMemory(&params, reinterpret_cast<std::size_t*>(0x10)) == static_cast<int>(0x80260502));
+    Require(errno == 73);
 
     const AudioOut2ContextHandle contextSentinel = 0x5A5A;
     AudioOut2ContextHandle context = contextSentinel;
-    Require(sceAudioOut2LoContextCreate(nullptr, nullptr, 0, &context) == errorInvalidArgument);
+    Require(sceAudioOut2LoContextCreate(nullptr, nullptr, 0, &context) == errorInvalidParam);
     Require(context == contextSentinel);
-    Require(sceAudioOut2LoContextCreate(&params, nullptr, 0, nullptr) == errorInvalidArgument);
+    Require(sceAudioOut2LoContextCreate(&params, nullptr, 0, nullptr) == errorInvalidParam);
+    Require(sceAudioOut2LoContextCreate(&params, nullptr, 0, &context) == errorInvalidParam);
+    Require(context == contextSentinel);
 
     Require(sceAudioOut2LoContextDestroy(0) == errorInvalidHandle);
     Require(sceAudioOut2LoContextAdvance(0) == errorInvalidHandle);
@@ -227,25 +401,46 @@ void TestLowLatencyCallsRejectBadArguments() {
     Require(sceAudioOut2LoPortSetAttributes(0, &attribute, 1) == errorInvalidHandle);
     AudioOut2PortState state;
     Require(sceAudioOut2LoPortGetState(0, &state) == errorInvalidHandle);
+    uint8_t extra = 0xAA;
+    Require(sceAudioOut2LoPortGetStateEx(0, nullptr, &extra) == errorInvalidParam);
+    Require(extra == 0xAA);
+    Require(sceAudioOut2LoPortGetStateEx(0, &state, &extra) == errorInvalidHandle);
+    Require(extra == 0xAA);
 
     Session session("anyps5_audio_out2_low_arguments.raw", true);
     Require(sceAudioOut2LoPortCreate(session.context, nullptr, &port) == errorInvalidArgument);
     Require(port == portSentinel);
     Require(sceAudioOut2LoPortCreate(session.context, &portParams, nullptr) == errorInvalidArgument);
-    Require(sceAudioOut2LoContextSetAttributes(session.context, nullptr, 1) == errorInvalidArgument);
-    Require(sceAudioOut2LoContextSetAttributes(session.context, nullptr, 0) == 0);
-    Require(sceAudioOut2LoContextSetAttributes(session.context, &attribute, 1) == 0);
+    Require(sceAudioOut2LoContextSetAttributes(session.context, nullptr, 1) == static_cast<int>(0x80268001));
+    Require(sceAudioOut2LoContextSetAttributes(session.context, nullptr, 0) == static_cast<int>(0x80268001));
+    Require(sceAudioOut2LoContextSetAttributes(session.context, &attribute, 1) == static_cast<int>(0x80268001));
+    const std::uint32_t measuredValue = 1;
+    const AudioOut2Attribute measured{2, 0, &measuredValue, sizeof(measuredValue)};
+    Require(sceAudioOut2LoContextSetAttributes(session.context, &measured, 1) == 0);
     Require(sceAudioOut2LoPortSetAttributes(session.port, nullptr, 1) == errorInvalidArgument);
     Require(sceAudioOut2LoPortSetAttributes(session.port, nullptr, 0) == 0);
     Require(sceAudioOut2LoPortGetState(session.port, nullptr) == errorInvalidArgument);
+    Require(sceAudioOut2LoPortGetStateEx(session.port, nullptr, &extra) == errorInvalidParam);
+    Require(extra == 0xAA);
     Require(sceAudioOut2LoContextGetQueueLevel(session.context, nullptr, nullptr) == 0);
     std::memset(&state, 0xAB, sizeof(state));
     Require(sceAudioOut2LoPortGetState(session.port, &state) == 0);
     Require(state.output == 1 && state.num_channels == 2 && state.volume == 127 && state.reroute_counter == 0 && state.flags == 0);
+    std::memset(&state, 0xAB, sizeof(state));
+    Require(sceAudioOut2LoPortGetStateEx(session.port, &state, nullptr) == 0);
+    Require(state.output == 1 && state.num_channels == 2 && state.volume == 127 && state.reroute_counter == 0 && state.flags == 0);
+    std::memset(&state, 0xAB, sizeof(state));
+    extra = 0x55;
+    Require(sceAudioOut2LoPortGetStateEx(session.port, &state, &extra) == 0);
+    Require(state.output == 1 && state.num_channels == 2 && state.volume == 127 && state.reroute_counter == 0 && state.flags == 0);
+    Require(extra == 0);
     const auto destroyed = session.port;
     Require(sceAudioOut2LoPortDestroy(destroyed) == 0);
     Require(sceAudioOut2LoPortDestroy(destroyed) == errorInvalidHandle);
     Require(sceAudioOut2LoPortGetState(destroyed, &state) == errorInvalidHandle);
+    extra = 0xBB;
+    Require(sceAudioOut2LoPortGetStateEx(destroyed, &state, &extra) == errorInvalidHandle);
+    Require(extra == 0xBB);
     Require(sceAudioOut2LoPortSetAttributes(destroyed, &attribute, 1) == errorInvalidHandle);
     Require(sceAudioOut2LoContextDestroy(session.context) == 0);
     std::filesystem::remove(session.path);
@@ -312,10 +507,17 @@ void TestLowLatencyQueueLevelFillsToTheDepth() {
 }
 
 int main() {
+    UnsetEnvironment(AUDIO_PAD_SPEAKER_FALLBACK_ENV);
     SetEnvironment("SDL_AUDIODRIVER", "disk");
     TestReadAtNextPush();
     TestRecreatedPort();
     TestLevelExcludesCushion();
+    TestDeviceLevelDoesNotWaitForTheContext(false);
+    TestDeviceLevelDoesNotWaitForTheContext(true);
+    TestLevelWithoutADeviceUsesThePlaybackClock();
+    TestBlockingPushStaysBlockedUntilPlaybackFreesASlot();
+    TestBlockingPushOnAFullQueueQueuesOnlyOnceASlotIsFree();
+    TestBlockingPushWaitsForRoomWithoutADevice();
     TestPrimingAfterRunningDry();
     TestLowLatencyCallsRejectBadArguments();
     TestLowLatencyReadsAtNextPush();

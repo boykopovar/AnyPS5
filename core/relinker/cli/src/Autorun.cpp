@@ -5,10 +5,14 @@
 #include <iostream>
 #include <limits>
 #include <string>
+#include <string_view>
 #include <cstdlib>
 #include <cerrno>
 
 #ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -26,12 +30,15 @@ int Autorun(const std::string& absPath, bool toWindows) {
     int exitCode = 0;
 
 #ifdef _WIN32
-    std::wstring command = L"\"" + Io::NativePath(absPath).wstring() + L"\"";
+    const auto path = Io::NativePath(absPath);
+    std::wstring command = L"\"" + path.native() + L"\"";
     STARTUPINFOW startup{};
     startup.cb = sizeof(startup);
     PROCESS_INFORMATION process{};
-    if (!CreateProcessW(nullptr, command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process))
-        throw Domain::RelinkerException("Cannot run the output executable: " + absPath);
+    if (!CreateProcessW(path.c_str(), command.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &startup, &process)) {
+        const unsigned long runError = GetLastError();
+        throw Domain::RelinkerException("Cannot run the output executable: " + absPath + " (error " + std::to_string(runError) + ")");
+    }
     if (WaitForSingleObject(process.hProcess, INFINITE) != WAIT_OBJECT_0) {
         const unsigned long waitError = GetLastError();
         CloseHandle(process.hThread);
@@ -68,8 +75,11 @@ int Autorun(const std::string& absPath, bool toWindows) {
     std::cout << "\nRaw exit code: " << rawCode << "; Unpacked: " << exitCode << '\n';
 #endif
 
-    std::cout << "\nPress Enter to exit...\n";
-    std::cin.ignore(std::numeric_limits<std::streamsize>::max(), '\n');
+    const char* noPause = std::getenv("ANYPS5_AUTORUN_NO_PAUSE");
+    if (!noPause || std::string_view(noPause) != "1") {
+        std::cout << "\nPress Enter to exit...\n";
+        std::cin.ignore((std::numeric_limits<std::streamsize>::max)(), '\n');
+    }
 
     return exitCode;
 }

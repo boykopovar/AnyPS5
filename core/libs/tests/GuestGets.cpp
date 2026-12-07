@@ -1,6 +1,8 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
+#include "tests/TemporaryFile.hpp"
+#include "tests/CommandLineArgument.hpp"
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -38,7 +40,7 @@ class Input {
 
 public:
     explicit Input(std::FILE* handle) : stream(handle) { __stdinp_nid_postfix = &stream; }
-    Input(const void* bytes, std::size_t size) : stream(std::tmpfile()) {
+    Input(const void* bytes, std::size_t size) : stream(TemporaryFile::Open()) {
         Require(std::fwrite(bytes, 1, size, stream.GetHandle()) == size, "seed input");
         std::rewind(stream.GetHandle());
         __stdinp_nid_postfix = &stream;
@@ -138,7 +140,7 @@ void CheckThreads() {
 int main(int argc, char** argv) {
     Require(argc == 3, "expected libc path and scratch file");
 #ifdef _WIN32
-    const auto library = LoadLibraryA(argv[1]);
+    const auto library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
     Require(library != nullptr, "load libc");
     readLine = reinterpret_cast<Gets>(GetProcAddress(library, "gets_nid_postfix"));
 #else

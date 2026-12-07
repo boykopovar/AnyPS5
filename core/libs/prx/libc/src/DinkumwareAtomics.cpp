@@ -34,19 +34,29 @@ int CompareExchange(volatile TValue* target, TValue* expected, TValue desired) {
 }
 
 void LockFlag(volatile unsigned char* flag) {
+    if (flag == nullptr) APS5_INVALID_ARG_EX;
     while (__atomic_exchange_n(flag, static_cast<unsigned char>(1), __ATOMIC_ACQUIRE) != 0) {
     }
 }
 
 void UnlockFlag(volatile unsigned char* flag) {
+    if (flag == nullptr) APS5_INVALID_ARG_EX;
     __atomic_store_n(flag, static_cast<unsigned char>(0), __ATOMIC_SEQ_CST);
 }
 
 void CopyBytes(volatile void* destination, const volatile void* source, std::size_t size) {
-    std::memcpy(const_cast<void*>(destination), const_cast<const void*>(source), size);
+    if (size == 0) return;
+    std::memmove(const_cast<void*>(destination), const_cast<const void*>(source), size);
 }
 
 int LockedCompareExchange(volatile unsigned char* flag, std::size_t size, volatile void* target, void* expected, const void* desired) {
+    if (flag == nullptr) APS5_INVALID_ARG_EX;
+    if (size == 0) {
+        LockFlag(flag);
+        UnlockFlag(flag);
+        return 1;
+    }
+    if (target == nullptr || expected == nullptr || desired == nullptr) APS5_INVALID_ARG_EX;
     LockFlag(flag);
     void* object = const_cast<void*>(target);
     const bool equal = std::memcmp(object, expected, size) == 0;
@@ -74,6 +84,11 @@ std::uint32_t APS5_VABI _Fetch_or_seq_cst_4_nid_postfix(volatile std::uint32_t* 
 std::uint8_t APS5_VABI _Fetch_xor_seq_cst_1_nid_postfix(volatile std::uint8_t* target, std::uint8_t value) { return __atomic_fetch_xor(target, value, __ATOMIC_SEQ_CST); }
 std::uint16_t APS5_VABI _Fetch_xor_seq_cst_2_nid_postfix(volatile std::uint16_t* target, std::uint16_t value) { return __atomic_fetch_xor(target, value, __ATOMIC_SEQ_CST); }
 std::uint32_t APS5_VABI _Fetch_xor_seq_cst_4_nid_postfix(volatile std::uint32_t* target, std::uint32_t value) { return __atomic_fetch_xor(target, value, __ATOMIC_SEQ_CST); }
+
+std::uint64_t APS5_VABI _Fetch_add_8_nid_postfix(volatile std::uint64_t* target, std::uint64_t value) { return __atomic_fetch_add(target, value, __ATOMIC_SEQ_CST); }
+std::uint64_t APS5_VABI _Fetch_and_8_nid_postfix(volatile std::uint64_t* target, std::uint64_t value) { return __atomic_fetch_and(target, value, __ATOMIC_SEQ_CST); }
+std::uint64_t APS5_VABI _Fetch_or_8_nid_postfix(volatile std::uint64_t* target, std::uint64_t value) { return __atomic_fetch_or(target, value, __ATOMIC_SEQ_CST); }
+std::uint64_t APS5_VABI _Fetch_xor_8_nid_postfix(volatile std::uint64_t* target, std::uint64_t value) { return __atomic_fetch_xor(target, value, __ATOMIC_SEQ_CST); }
 
 void APS5_VABI _Atomic_store_1_nid_postfix(volatile std::uint8_t* target, std::uint8_t value, int) { Store(target, value); }
 void APS5_VABI _Atomic_store_2_nid_postfix(volatile std::uint16_t* target, std::uint16_t value, int) { Store(target, value); }
@@ -159,13 +174,33 @@ void APS5_VABI _Atomic_thread_fence_nid_postfix(int order) {
 void APS5_VABI _Atomic_signal_fence_nid_postfix(int) {
 }
 
+static volatile unsigned char SharedPtrSpinLock = 0;
+
+void APS5_VABI _Lock_shared_ptr_spin_lock_nid_postfix() { LockFlag(&SharedPtrSpinLock); }
+
+void APS5_VABI _Unlock_shared_ptr_spin_lock_nid_postfix() { UnlockFlag(&SharedPtrSpinLock); }
+
 void APS5_VABI _Atomic_copy_nid_postfix(volatile unsigned char* flag, std::size_t size, volatile void* target, const volatile void* source, int) {
+    if (flag == nullptr) APS5_INVALID_ARG_EX;
+    if (size == 0) {
+        LockFlag(flag);
+        UnlockFlag(flag);
+        return;
+    }
+    if (target == nullptr || source == nullptr) APS5_INVALID_ARG_EX;
     LockFlag(flag);
     CopyBytes(target, source, size);
     UnlockFlag(flag);
 }
 
 void APS5_VABI _Atomic_exchange_nid_postfix(volatile unsigned char* flag, std::size_t size, volatile void* target, volatile void* value, int) {
+    if (flag == nullptr) APS5_INVALID_ARG_EX;
+    if (size == 0) {
+        LockFlag(flag);
+        UnlockFlag(flag);
+        return;
+    }
+    if (target == nullptr || value == nullptr) APS5_INVALID_ARG_EX;
     LockFlag(flag);
     auto* object = static_cast<unsigned char*>(const_cast<void*>(target));
     auto* other = static_cast<unsigned char*>(const_cast<void*>(value));

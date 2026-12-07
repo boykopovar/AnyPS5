@@ -7,6 +7,7 @@
 namespace {
 
 constexpr std::int32_t SCE_KERNEL_ERROR_EOPNOTSUPP = static_cast<std::int32_t>(0x8002002D);
+constexpr std::int32_t SCE_TEXT_TO_SPEECH2_ERROR_NOT_INITIALIZED = static_cast<std::int32_t>(0x81A10004);
 
 }
 
@@ -48,6 +49,30 @@ int APS5_VABI sceTextToSpeech2Speak(const TextToSpeechSpeakParameter* parameter)
 
 int APS5_VABI sceTextToSpeech2Terminate() {
     return SCE_KERNEL_ERROR_EOPNOTSUPP;
+}
+
+int APS5_VABI sceTextToSpeech2ConvertTextInt() {
+    return SCE_TEXT_TO_SPEECH2_ERROR_NOT_INITIALIZED;
+}
+
+int APS5_VABI sceTextToSpeech2GetAudioInt() {
+    return SCE_TEXT_TO_SPEECH2_ERROR_NOT_INITIALIZED;
+}
+
+int APS5_VABI sceTextToSpeech2InitializeInt() {
+    return SCE_KERNEL_ERROR_EOPNOTSUPP;
+}
+
+int APS5_VABI sceTextToSpeech2OpenInt() {
+    return SCE_TEXT_TO_SPEECH2_ERROR_NOT_INITIALIZED;
+}
+
+int APS5_VABI sceTextToSpeech2RegisterTextConversionItem() {
+    return SCE_TEXT_TO_SPEECH2_ERROR_NOT_INITIALIZED;
+}
+
+int APS5_VABI sceTextToSpeech2SynthesizeInt() {
+    return SCE_TEXT_TO_SPEECH2_ERROR_NOT_INITIALIZED;
 }
 
 }

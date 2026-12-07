@@ -5,6 +5,7 @@
 #include "SceTypes.hpp"
 
 int ValidateVideoOutOutputMode_nid_no_patch(uint64_t mode, const VideoOutOutputOptions* options, int displayRefreshRate);
+int VideoOutOutputSupport_nid_no_patch(uint64_t mode, const VideoOutOutputOptions* options, int displayRefreshRate);
 
 extern "C" {
 
@@ -38,5 +39,7 @@ int APS5_VABI sceVideoOutVrrPegToFixedRate(int handle, uint64_t arg1, uint64_t a
 int APS5_VABI sceVideoOutVrrUnpegFromFixedRate(int handle);
 
 }
+
+int ConfiguredFlipRate(int requested);
 
 #endif

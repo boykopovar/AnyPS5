@@ -6,17 +6,27 @@
 #include "prx/libSceAgc/DcbState/include/Marker.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VideoOutput.hpp"
 #include "prx/libSceAgcDriver/Resource/include/Registration.hpp"
+#include <array>
 #include <cstdint>
 #include <cstddef>
+#include <cstring>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
 namespace {
 
-std::uint32_t* RejectUnregisteredWorkloadStream(CommandBuffer* buf, std::uint32_t streamId, const char* function) {
-    if (buf == nullptr || !AgcDriverWorkloadStreamRegistered_nid_postfix(streamId)) return nullptr;
-    NotImplemented_nid_no_patch(function);
-    return nullptr;
+constexpr std::uint32_t OpcodeNop = 0x10;
+constexpr std::uint32_t ActivePacketWords = 18;
+constexpr std::uint32_t CompletePacketWords = 12;
+constexpr std::uint32_t InactivePacketWords = 9;
+constexpr std::uint32_t MaxWorkloadId = 63;
+constexpr std::uint32_t MaxActiveCount = 63;
+
+std::uint32_t* NewWorkloadPacket(CommandBuffer* buf, std::uint32_t words, const char* function) {
+    auto* packet = Agc::Command::Allocate(buf, words, function);
+    std::memset(packet, 0, words * sizeof(std::uint32_t));
+    packet[0] = Agc::Command::Header(OpcodeNop, words, 0);
+    return packet;
 }
 
 }
@@ -35,7 +45,7 @@ std::uint32_t* APS5_VABI sceAgcAcbAtomicGds_0900(CommandBuffer* buf, std::uint32
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbJump(CommandBuffer* buf, std::uint8_t cachePolicy, const std::uint32_t* target, std::uint32_t sizeInDwords) {
-    return Agc::Command::WriteJump(buf, 1, cachePolicy, target, sizeInDwords, __func__);
+    return Agc::Command::WriteJump(buf, true, 1, cachePolicy, target, sizeInDwords, __func__);
 }
 
 uint32_t APS5_VABI sceAgcAcbJumpGetSize(void) {
@@ -63,6 +73,7 @@ std::uint32_t APS5_VABI sceAgcAcbRewindGetSize() {
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbWaitUntilSafeForRendering(CommandBuffer* buf, std::uint32_t videoOutHandle, std::uint32_t displayBufferIndex) {
+    if (buf != nullptr && !AgcDriverVideoOutputRegistered_nid_postfix(videoOutHandle)) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::RenderingWaitPacketWords, __func__);
     packet[0] = AgcDriver::RenderingWaitPacketHeader;
     packet[1] = videoOutHandle;
@@ -72,6 +83,7 @@ std::uint32_t* APS5_VABI sceAgcAcbWaitUntilSafeForRendering(CommandBuffer* buf, 
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbSetFlip(CommandBuffer* buf, std::uint32_t videoOutHandle, std::int32_t displayBufferIndex, std::uint32_t flipMode, std::int64_t flipArg) {
+    if (buf != nullptr && !AgcDriverVideoOutputRegistered_nid_postfix(videoOutHandle)) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::FlipPacketWords, __func__);
     packet[0] = AgcDriver::FlipPacketHeader;
     packet[1] = videoOutHandle;
@@ -83,18 +95,40 @@ std::uint32_t* APS5_VABI sceAgcAcbSetFlip(CommandBuffer* buf, std::uint32_t vide
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbSetWorkloadsActive(CommandBuffer* buf, std::uint32_t streamId, const std::uint32_t* workloadIds, std::uint32_t workloadCount) {
-    (void)workloadIds;
-    (void)workloadCount;
-    return RejectUnregisteredWorkloadStream(buf, streamId, __func__);
+    if (buf == nullptr || workloadIds == nullptr || workloadCount == 0 || workloadCount > MaxActiveCount || !AgcDriverWorkloadStreamRegistered_nid_postfix(streamId)) return nullptr;
+    std::array<std::uint32_t, MaxActiveCount> ids{};
+    if (!GuestCopyIn_nid_no_patch(ids.data(), workloadIds, workloadCount * sizeof(ids[0]))) return nullptr;
+    std::uint64_t mask = 0;
+    for (std::uint32_t index = 0; index < workloadCount; ++index) {
+        const auto id = ids[index];
+        if (id > MaxWorkloadId) return nullptr;
+        const std::uint64_t bit = std::uint64_t{1} << id;
+        if ((mask & bit) != 0) return nullptr;
+        mask |= bit;
+    }
+    auto* packet = NewWorkloadPacket(buf, ActivePacketWords, __func__);
+    packet[1] = streamId;
+    packet[2] = static_cast<std::uint32_t>(mask);
+    packet[3] = static_cast<std::uint32_t>(mask >> 32u);
+    return packet;
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbSetWorkloadComplete(CommandBuffer* buf, std::uint32_t streamId, std::uint32_t workloadId) {
-    (void)workloadId;
-    return RejectUnregisteredWorkloadStream(buf, streamId, __func__);
+    if (buf == nullptr || workloadId > MaxWorkloadId || !AgcDriverWorkloadStreamRegistered_nid_postfix(streamId)) return nullptr;
+    const std::uint64_t clearMask = ~(std::uint64_t{1} << workloadId);
+    auto* packet = NewWorkloadPacket(buf, CompletePacketWords, __func__);
+    packet[1] = streamId;
+    packet[2] = workloadId;
+    packet[3] = static_cast<std::uint32_t>(clearMask);
+    packet[4] = static_cast<std::uint32_t>(clearMask >> 32u);
+    return packet;
 }
 
 std::uint32_t* APS5_VABI sceAgcAcbSetWorkloadStreamInactive(CommandBuffer* buf, std::uint32_t streamId) {
-    return RejectUnregisteredWorkloadStream(buf, streamId, __func__);
+    if (buf == nullptr || !AgcDriverWorkloadStreamRegistered_nid_postfix(streamId)) return nullptr;
+    auto* packet = NewWorkloadPacket(buf, InactivePacketWords, __func__);
+    packet[1] = streamId;
+    return packet;
 }
 
 uint32_t* APS5_VABI sceAgcAcbPushMarker(CommandBuffer* buf, const char* str, uint32_t color) {
@@ -115,7 +149,7 @@ uint32_t* APS5_VABI sceAgcAcbSetMarkerSpan(CommandBuffer* buf, const char* str, 
 }
 
 uint32_t* APS5_VABI sceAgcAcbPopMarker(CommandBuffer* buf) {
-    return Agc::Marker::Pop(buf, __func__);
+    return Agc::Marker::PopTag(buf, 0u, __func__);
 }
 
 uint32_t* APS5_VABI sceAgcAcbSetMarker(CommandBuffer* buf, const char* str, uint32_t color) {
@@ -123,6 +157,10 @@ uint32_t* APS5_VABI sceAgcAcbSetMarker(CommandBuffer* buf, const char* str, uint
     auto* packet = Agc::Marker::Push(buf, str, __func__);
     Agc::Marker::Pop(buf, __func__);
     return packet;
+}
+
+std::uint32_t* APS5_VABI sceAgcAcbAtomicGds(CommandBuffer* buf, std::uint32_t control, std::uint32_t mode, std::uint32_t gdsOp, std::uint32_t src, std::uint16_t offset, std::uint16_t index, std::uint32_t mask, std::uint32_t data, std::uint64_t compareData, std::uint64_t extraData) {
+    return sceAgcAcbAtomicGds_0900(buf, control & ~0x80u, mode, gdsOp, src, offset, index, mask, data, compareData, extraData);
 }
 
 }

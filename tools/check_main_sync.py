@@ -1,15 +1,41 @@
 import argparse
+import json
 import re
 import subprocess
 import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import base_ref
+
 PULL_REQUEST = re.compile(r"Merge pull request #(\d+)|\(#(\d+)\)$")
-BASES = ("upstream/main", "origin/main", "main")
+BASES = base_ref.CANDIDATES
+PATHSPEC_CHUNK = 200
+PATHSPEC_CHARS = 24000
+
+
+def command_units(command):
+    return len(subprocess.list2cmdline(command).encode("utf-16-le")) // 2
+
+
+def pathspec_chunks(paths, fixed=()):
+    base = command_units(fixed) + 1
+    chunk, size = [], base
+    for path in paths:
+        units = command_units([path]) + 1
+        if chunk and (len(chunk) >= PATHSPEC_CHUNK or size + units > PATHSPEC_CHARS):
+            yield chunk
+            chunk, size = [], base
+        chunk.append(path)
+        size += units
+    if chunk:
+        yield chunk
 
 
 def git(repo, *args, check=True):
-    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
+    result = subprocess.run(["git", "-C", str(repo), *args], capture_output=True)
+    result.stdout = result.stdout.decode("utf-8", errors="replace")
+    result.stderr = result.stderr.decode("utf-8", errors="replace")
     if check and result.returncode:
         raise RuntimeError(f"git {' '.join(args[:2])} failed: {result.stderr.strip()}")
     return result
@@ -25,14 +51,22 @@ def names(repo, *args):
 
 def resolve_base(repo, name):
     for candidate in (name,) if name else BASES:
-        if git(repo, "rev-parse", "--verify", "--quiet", f"{candidate}^{{commit}}", check=False).returncode == 0:
+        if git(repo, "rev-parse", "--verify", "--quiet", f"{candidate}^0", check=False).returncode == 0:
             return candidate
     raise RuntimeError(f"no base ref found ({name or ', '.join(BASES)}); fetch the upstream remote first")
+
+
+def git_version(repo):
+    match = re.match(r"git version (\d+)\.(\d+)", git(repo, "version", check=False).stdout)
+    return (int(match.group(1)), int(match.group(2))) if match else None
 
 
 def conflicts(repo, base, head):
     result = git(repo, "merge-tree", "-z", "--write-tree", "--name-only", "--no-messages", base, head, check=False)
     if result.returncode not in (0, 1):
+        version = git_version(repo)
+        if version and version < (2, 38):
+            raise RuntimeError(f"git merge-tree --write-tree needs git 2.38 or newer; this git is {version[0]}.{version[1]}")
         raise RuntimeError(f"git merge-tree failed: {result.stderr.strip()}")
     if result.returncode == 0:
         return []
@@ -44,15 +78,19 @@ def merged_pull_requests(repo, mergebase, base, paths):
     found = {}
     if not paths:
         return found
-    for line in lines(repo, "-c", "core.quotepath=off", "log", "--first-parent", "--format=%h %s", f"{mergebase}..{base}", "--", *paths):
+    log = ("--literal-pathspecs", "-c", "core.quotepath=off", "log", "--first-parent", "--no-renames", "--format=%h %s", f"{mergebase}..{base}", "--")
+    touched = set()
+    for chunk in pathspec_chunks(paths, ["git", "-C", str(repo), *log]):
+        touched.update(lines(repo, *log, *chunk))
+    for line in lines(repo, *log):
         match = PULL_REQUEST.search(line)
-        if match:
+        if match and line in touched:
             found[int(match.group(1) or match.group(2))] = line.split(" ", 1)[0]
     return found
 
 
 def report(repo, base, head):
-    repo = git(repo, "rev-parse", "--show-toplevel").stdout.strip()
+    repo = git(repo, "rev-parse", "--show-toplevel").stdout.removesuffix("\n")
     found = git(repo, "merge-base", base, head, check=False)
     if found.returncode == 1:
         raise RuntimeError(f"{head} and {base} have no common ancestor")
@@ -61,8 +99,8 @@ def report(repo, base, head):
     mergebase = found.stdout.strip()
     behind = int(git(repo, "rev-list", "--count", f"{head}..{base}", "--").stdout)
     ahead = int(git(repo, "rev-list", "--count", f"{base}..{head}", "--").stdout)
-    mine = set(names(repo, "diff", "-z", "--name-only", mergebase, head, "--"))
-    theirs = set(names(repo, "diff", "-z", "--name-only", mergebase, base, "--"))
+    mine = set(names(repo, "diff", "-z", "--name-only", "--no-renames", mergebase, head, "--"))
+    theirs = set(names(repo, "diff", "-z", "--name-only", "--no-renames", mergebase, base, "--"))
     shared = sorted(mine & theirs)
     return {
         "base": base,
@@ -101,13 +139,16 @@ def main(argv=None):
     parser.add_argument("--repo", type=Path, default=Path("."), help="the repository to check (default: the current directory)")
     parser.add_argument("--fetch", action="store_true", help="fetch the base's remote first")
     parser.add_argument("--strict", action="store_true", help="also fail when the branch is behind the base")
+    parser.add_argument("--json", action="store_true", help="write the report as JSON instead of text")
     args = parser.parse_args(argv)
     try:
         def fetch(ref):
+            ref = ref.removeprefix("refs/remotes/")
             remote, _, branch = ref.partition("/")
             if not branch:
                 parser.error("--fetch needs a remote-tracking base such as upstream/main")
-            git(args.repo, "fetch", "--quiet", remote, branch)
+            git(args.repo, "fetch", "--quiet", "--no-recurse-submodules", "--refmap=", "--", remote,
+                f"+refs/heads/{branch}:refs/remotes/{ref}")
 
         if args.fetch:
             if args.base:
@@ -115,15 +156,17 @@ def main(argv=None):
             else:
                 remotes = set(lines(args.repo, "remote"))
                 for candidate in BASES:
-                    remote, _, branch = candidate.partition("/")
+                    if not candidate.startswith("refs/remotes/"):
+                        continue
+                    remote, _, branch = candidate.removeprefix("refs/remotes/").partition("/")
                     if branch and remote in remotes:
                         fetch(candidate)
                         break
         base = resolve_base(args.repo, args.base)
         data = report(args.repo, base, args.head)
-    except RuntimeError as error:
+    except (RuntimeError, OSError) as error:
         parser.error(str(error))
-    print(render(data))
+    print(json.dumps(data, ensure_ascii=True) if args.json else render(data))
     if data["conflicts"] or (args.strict and data["behind"]):
         return 1
     return 0
