@@ -473,7 +473,7 @@ void SummaryCpuTime() {
     };
     const auto without = TraceFormat::Summary(summary, threads, presents);
     Check(without.find("process_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote process_cpu_ms_per_present");
-    Check(without.find("thread_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote thread_cpu_ms_per_present");
+    Check(without.find("thread_cpu_ms_per_present") == std::string::npos, "a summary without process or thread CPU time wrote thread_cpu_ms_per_present");
     threads[0].cpu = microseconds(1000);
     threads[1].cpu = milliseconds(3);
     threads[2].cpu = milliseconds(5);
@@ -483,6 +483,12 @@ void SummaryCpuTime() {
     Check(line.find("\"gpu_busy_ms_per_present\":2.000,\"process_cpu_ms_per_present\":12.500,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.250,\"shader prepare\":2.000},\"worker_busy_pct\":{\"queue worker 0x0\":50.000}") != std::string::npos,
           "the CPU times per present were not written after gpu_busy_ms_per_present, per thread name, with shared names summed and threads without a time left out");
     Check(line.find("\"title\"") == std::string::npos, "a thread without a CPU time was listed");
+    auto processFailed = summary;
+    processFailed.processCpu.reset();
+    const auto threadsOnly = TraceFormat::Summary(processFailed, threads, presents);
+    Check(threadsOnly.find("\"gpu_busy_ms_per_present\":2.000,\"thread_cpu_ms_per_present\":{\"presenter\":0.000,\"queue worker 0x0\":0.250,\"shader prepare\":2.000},\"worker_busy_pct\":") != std::string::npos,
+          "a summary without process CPU time dropped the thread CPU times it had");
+    Check(threadsOnly.find("process_cpu_ms_per_present") == std::string::npos, "a summary without process CPU time wrote process_cpu_ms_per_present");
     auto empty = summary;
     empty.processCpu = Clock::duration{};
     std::vector<TraceThread::Snapshot> none{{"presenter", {}, {}, false}};
