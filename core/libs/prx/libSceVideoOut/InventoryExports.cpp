@@ -38,11 +38,11 @@ int APS5_VABI sceVideoOutAddBuffer() {
 }
 
 int APS5_VABI sceVideoOutAddBuffer4k2kPrivilege() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutAddBufferAnisoPrivilege() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutAddBufferHdrPrivilege() {
@@ -50,7 +50,7 @@ int APS5_VABI sceVideoOutAddBufferHdrPrivilege() {
 }
 
 int APS5_VABI sceVideoOutAddBufferYccPrivilege() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutAddDisplayPositionEvent(KernelEqueue eq, int handle, void* udata) {
@@ -66,7 +66,7 @@ int APS5_VABI sceVideoOutAddDriver() {
 }
 
 int APS5_VABI sceVideoOutAddS3dHmdPrivilege() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutAddStereoBuffer() {
@@ -138,7 +138,7 @@ int APS5_VABI sceVideoOutCurveSamplePointsCalc_() {
 }
 
 int APS5_VABI sceVideoOutDebugAddVrrPrivilege() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutDebugBlankPipe() {
