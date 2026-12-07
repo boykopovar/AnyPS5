@@ -827,6 +827,7 @@ void VideoOutDriver::processFlip(FlipRequest& req) {
         AgcDriverStoreGuestLabel_nid_postfix(&label, 0);
     }
     req.cfg->flipStatus.currentBuffer = req.index;
+    req.cfg->shownBufferUnregistered = false;
     req.cfg->width = req.width;
     req.cfg->height = req.height;
     --req.cfg->flipStatus.flipPendingNum;
@@ -857,7 +858,7 @@ std::optional<AgcDriver::DisplayBuffer> VideoOutDriver::overlayPlane() {
     if (!overlay) return std::nullopt;
     std::lock_guard lock(overlay->mutex);
     const auto index = overlay->flipStatus.currentBuffer;
-    if (overlay->Closed() || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX || !overlay->buffers[index].Occupied()) return std::nullopt;
+    if (overlay->Closed() || overlay->shownBufferUnregistered || index < 0 || index >= VIDEO_OUT_BUFFER_NUM_MAX || !overlay->buffers[index].Occupied()) return std::nullopt;
     const auto& buffer = overlay->buffers[index];
     return DescribeVideoOutBuffer(buffer, overlay->groups[buffer.groupIndex]);
 }
