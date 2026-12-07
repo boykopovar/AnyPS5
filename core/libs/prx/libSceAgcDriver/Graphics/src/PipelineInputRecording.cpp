@@ -4,6 +4,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Shaders.hpp"
 #include "ControlFlow/RequestSerializer.hpp"
 #include "Optimization/ResourceProgram.hpp"
+#include "ShaderCacheDirectory.hpp"
 #include "ShaderCacheSourceVersion.hpp"
 #include "ShaderDiskCache.hpp"
 #include <algorithm>
