@@ -475,6 +475,8 @@ std::uint32_t PositionExportLayout(const ShaderSnapshot* snapshot, std::size_t c
             return instruction.family == ShaderRecompiler::RdnaInstructionFamily::EXP && instruction.exportTarget >= 0x0du && instruction.exportTarget <= 0x0fu && instruction.exportEnableMask != 0;
         });
     } catch (const std::invalid_argument&) {
+    } catch (const ShaderRecompiler::UnsupportedInstructionError& error) {
+        if (std::strstr(error.what(), "opcode is not implemented") == nullptr) throw;
     }
     if (cached) snapshot->positionVectorUse->store(used ? Used : Unused, std::memory_order_release);
     return used ? bits : 0;
