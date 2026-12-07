@@ -3432,11 +3432,22 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
     auto outputsOnly = pipelineState;
     outputsOnly.colors.clear();
-    const auto outputs = Graphics::ValidateShaders(shaders, outputsOnly, context.subgroup, context.fragmentShaderBarycentric,
-        context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading,
-        context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer,
-        context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader,
-        context.shaderResourceMinLod, context.fmaFloat16);
+    const bool heapProgram = std::ranges::any_of(shaders, [](const auto& shader) { return shader.program->bindlessHeap; });
+    auto heapDeferral = heapProgram ? heapRefusal(heap) : std::string{};
+    std::set<std::uint32_t> outputs;
+    if (heapDeferral.empty()) {
+        outputs = Graphics::ValidateShaders(shaders, outputsOnly, context.subgroup, context.fragmentShaderBarycentric,
+            context.descriptorIndexing, context.imageInt64Atomics, context.geometryShader, context.sampleRateShading,
+            context.bufferInt64Atomics, context.shaderClipDistance, context.shaderCullDistance, context.viewportIndexLayer,
+            context.runtimeDescriptorArray, context.demoteToHelperInvocation, context.shaderTerminateInvocation, context.meshShader,
+            context.shaderResourceMinLod, context.fmaFloat16);
+    } else {
+        auto anySubgroup = context.subgroup;
+        anySubgroup.supportedStages = VK_SHADER_STAGE_ALL;
+        anySubgroup.supportedOperations = ~VkSubgroupFeatureFlags{0};
+        anySubgroup.quadOperationsInAllStages = VK_TRUE;
+        outputs = Graphics::ValidateShaders(shaders, outputsOnly, anySubgroup, true, true, true, true, true, true, true, true, true, true, true, true, true, true, true);
+    }
     auto masked = pipelineState;
     for (std::size_t index = 0; index < masked.blends.size(); ++index) {
         if (!outputs.contains(static_cast<std::uint32_t>(index))) {
@@ -3450,11 +3461,9 @@ VulkanDevice::RetranslatedBuild VulkanDevice::BuildRetranslatedGraphics(const Gr
     }
     const auto recipe = Graphics::MakeGraphicsPipelineRecipe(masked, vertexInput, layouts.View(), shaders, attachmentLayout);
     auto encoded = Graphics::EncodeGraphicsPipelineRecipe(recipe);
-    if (std::ranges::any_of(shaders, [](const auto& shader) { return shader.program->bindlessHeap; })) {
-        if (auto refusal = heapRefusal(heap); !refusal.empty()) {
-            Graphics::RecordGraphicsPipeline(recipe, shaders);
-            return {Outcome::Journaled, std::move(refusal), 0, std::move(encoded)};
-        }
+    if (!heapDeferral.empty()) {
+        Graphics::RecordGraphicsPipeline(recipe, shaders);
+        return {Outcome::Journaled, std::move(heapDeferral), 0, std::move(encoded)};
     }
     if (std::ranges::any_of(shaders, [](const auto& shader) { return NeedsLivePipelineAddress(*shader.program); })) {
         Graphics::RecordGraphicsPipeline(recipe, shaders);
