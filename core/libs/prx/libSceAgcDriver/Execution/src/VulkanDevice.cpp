@@ -3169,7 +3169,7 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
         const auto context = graphicsContext();
         const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
         const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
-        objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay);
+        objects = createComputePipeline(context, shader, layouts.layouts.main, layouts.mainKey, layouts.mainBindingFlags, pushConstants ? VK_SHADER_STAGE_COMPUTE_BIT : 0u, 0, ComputeBuildOrigin::JournalReplay);
     } catch (...) {
         error = std::current_exception();
     }
@@ -3255,7 +3255,7 @@ void VulkanDevice::PrebuildComputePipeline(const ShaderRecompiler::RecompileResu
         buildingAhead = true;
         std::shared_ptr<ComputePipelineObjects> built;
         try {
-            built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, pushStages, programAddress);
+            built = computePipeline(context, shader, layouts.layouts.main, layouts.mainKey, layouts.mainBindingFlags, pushStages, programAddress);
         } catch (...) {
             buildingAhead = false;
             throw;
@@ -6342,11 +6342,11 @@ std::shared_ptr<PreparedDispatch> VulkanDevice::PrepareDispatch(const ShaderReco
     if (pushStages != 0 && state->properties.limits.maxPushConstantsSize < Graphics::ComputePushConstantBytes) return prepared;
     if (built.Layout() != VK_NULL_HANDLE) {
         const auto layouts = built.SetLayouts();
-        prepared->objects = computePipeline(context, shader, layouts.main, layouts.mainKey, pushStages, programAddress);
+        prepared->objects = computePipeline(context, shader, layouts.main, layouts.mainKey, built.LayoutBindingFlags(), pushStages, programAddress);
     } else if (context.descriptorCache != nullptr) {
         const auto described = Graphics::DescribeSetLayouts(context, shaders);
         prepared->describedLayoutKey = described.mainKey;
-        prepared->objects = computePipeline(context, shader, described.layouts.main, described.mainKey, pushStages, programAddress);
+        prepared->objects = computePipeline(context, shader, described.layouts.main, described.mainKey, described.mainBindingFlags, pushStages, programAddress);
     }
     return prepared;
 }
@@ -6923,7 +6923,7 @@ void VulkanDevice::recordDispatch(RecordedDispatch& record) {
 // The module, pipeline layout and pipeline of a compute result over `setLayout` (the set layout
 // its bindings describe): what a dispatch or its preparation builds at the first use of a module,
 // and what the journal replay builds on its own threads before that use.
-std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin) {
+std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, std::span<const VkDescriptorBindingFlags> layoutBindingFlags, VkShaderStageFlags pushStages, std::uint64_t programAddress, ComputeBuildOrigin origin) {
     PerformanceTimer timing("Vulkan.ComputePipeline");
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto start = std::chrono::steady_clock::now();
@@ -6969,9 +6969,11 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::createComputePipeline(cons
         ComputeDescriptorSetLayout resourcesLayout;
         const bool updateAfterBind = layoutKey.size() % 4u == 1u;
         resourcesLayout.flags = updateAfterBind ? VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT : 0;
-        for (std::size_t index = 0; index + 4u <= layoutKey.size(); index += 4u) {
+        require(layoutBindingFlags.size() == layoutKey.size() / 4u, "the capture's set layout and binding flags differ");
+        for (std::size_t binding = 0; binding < layoutBindingFlags.size(); ++binding) {
+            const auto index = binding * 4u;
             const auto type = static_cast<VkDescriptorType>(layoutKey[index + 1u]);
-            resourcesLayout.bindings.push_back({layoutKey[index], type, layoutKey[index + 2u], layoutKey[index + 3u], updateAfterBind && type == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER ? VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT : 0u});
+            resourcesLayout.bindings.push_back({layoutKey[index], type, layoutKey[index + 2u], layoutKey[index + 3u], layoutBindingFlags[binding]});
         }
         capture.sets.push_back(std::move(resourcesLayout));
         if (shader.bindlessHeap) {
@@ -7052,7 +7054,7 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
     return pipeline;
 }
 
-std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress) {
+std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, std::span<const VkDescriptorBindingFlags> layoutBindingFlags, VkShaderStageFlags pushStages, std::uint64_t programAddress) {
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
     std::shared_future<std::shared_ptr<ComputePipelineObjects>> other;
@@ -7077,7 +7079,7 @@ std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Grap
     };
     std::shared_ptr<ComputePipelineObjects> objects;
     try {
-        objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse);
+        objects = createComputePipeline(context, shader, setLayout, layoutKey, layoutBindingFlags, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse);
         if (Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
     } catch (...) {
         finish(nullptr, std::current_exception());
@@ -7340,7 +7342,7 @@ VulkanDevice::IndirectOutcome VulkanDevice::dispatch(const ShaderRecompiler::Rec
             require(described.layouts.main == resources->Layout() && !described.layouts.split, "the set layout described from the compute shader differs from the dispatch's");
         }
         const auto layouts = resources->SetLayouts();
-        objects = computePipeline(context, shader, layouts.main, layouts.mainKey, pushStages, programAddress);
+        objects = computePipeline(context, shader, layouts.main, layouts.mainKey, resources->LayoutBindingFlags(), pushStages, programAddress);
         timing.Mark("pipeline_create");
         timer.phase(PhasePipeline);
     }

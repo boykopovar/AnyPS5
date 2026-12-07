@@ -1,5 +1,6 @@
 #include "../tools/ComputePipelineFixture.hpp"
 #include "BindlessImageAbi.hpp"
+#include "RuntimeAbi.hpp"
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include <spirv/unified1/spirv.hpp>
 #include <array>
@@ -46,6 +47,7 @@ void CheckLiveBindlessCaptures(AgcDriver::VulkanDevice& device, const std::files
         {Abi::HeaderBinding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0},
     }};
     std::size_t replayed = 0;
+    std::size_t replayedWithStorageTable = 0;
     for (const auto& entry : std::filesystem::directory_iterator(directory)) {
         const auto record = entry.path() / "capture.aps5cp";
         if (!std::filesystem::is_regular_file(record)) continue;
@@ -62,12 +64,18 @@ void CheckLiveBindlessCaptures(AgcDriver::VulkanDevice& device, const std::files
             const auto& wanted = expected[index];
             Require(actual.binding == wanted.binding && actual.type == wanted.type && actual.count == wanted.count && actual.stages == wanted.stages && actual.flags == wanted.flags, "captured heap binding differs from the live layout");
         }
+        for (const auto& binding : capture.sets.front().bindings) {
+            if (binding.binding != ShaderRecompiler::RuntimeAbi::ImageStorageTableBinding) continue;
+            Require(binding.type == VK_DESCRIPTOR_TYPE_STORAGE_IMAGE && binding.flags == VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT, "captured set-0 storage image table lost its partially-bound flag");
+            ++replayedWithStorageTable;
+        }
         const auto replay = device.ReplayComputePipeline(capture);
         CheckResult(replay);
         Require(replay.deviceId == capture.deviceId && replay.driverVersion == capture.driverVersion && replay.initialCacheBytes == 0, "replay target or cache policy changed");
         ++replayed;
     }
     Require(replayed != 0, "no live compute capture referenced bindless descriptor set 4");
+    Require(replayedWithStorageTable != 0, "no live heap capture included a set-0 storage image table");
     std::printf("compute pipeline replay: %zu live bindless captures preserved set 4 and its binding flags and capacities (%u samplers, %u sampled images, %u storage images)\n", replayed, capacities[0], capacities[1], capacities[2]);
 }
 
