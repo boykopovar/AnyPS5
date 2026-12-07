@@ -159,6 +159,25 @@ static void CheckTiltCorrection(int handle) {
     PadPublishInput_nid_postfix(PadInputState{});
 }
 
+static void CheckResetOrientationStartsFromReset(int handle) {
+    Require(scePadSetTiltCorrectionState(handle, false) == PAD_OK);
+    Require(scePadSetAngularVelocityBiasCorrectionState(handle, false) == PAD_OK);
+    PadInputState turning;
+    turning.hasMotion = true;
+    turning.accel = {0.0f, 9.80665f, 0.0f};
+    turning.gyro = {0.0f, 0.0f, 2.0f};
+    PadPublishInput_nid_postfix(turning);
+    PadData data{};
+    Require(scePadReadState(handle, &data) == PAD_OK);
+    std::this_thread::sleep_for(std::chrono::milliseconds(50));
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    Require(scePadReadState(handle, &data) == PAD_OK);
+    Require(std::fabs(data.orientation_z) < 0.025f && data.orientation_w > 0.999f);
+    PadPublishInput_nid_postfix(PadInputState{});
+    Require(scePadResetOrientation(handle) == PAD_OK);
+    Require(scePadSetTiltCorrectionState(handle, true) == PAD_OK);
+}
+
 static void CheckAngularVelocityDeadband(int handle) {
     PadInputState moving;
     moving.hasMotion = true;
@@ -1864,6 +1883,7 @@ int main() {
     CheckSpecialPort(user, handle);
     CheckTiltCorrection(handle);
     CheckAngularVelocityDeadband(handle);
+    CheckResetOrientationStartsFromReset(handle);
     CheckTouchContact(handle);
     CheckTouchpadBoundsAndGyroClampingAudit(handle);
     CheckHandleQueries(user, handle);
