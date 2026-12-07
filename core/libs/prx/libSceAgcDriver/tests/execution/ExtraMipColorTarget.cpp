@@ -51,7 +51,7 @@ namespace {
 
 using namespace AgcDriver::Graphics;
 
-void SetEnvironmentVariable(const char* name, const char* value) {
+void SetProcessEnvVar(const char* name, const char* value) {
 #ifdef _WIN32
     if (_putenv_s(name, value) != 0) throw std::runtime_error(std::string("cannot set ") + name);
 #else
@@ -756,8 +756,8 @@ int main(int argc, char** argv) {
         const bool singlePass = mode == "--single-pass";
         Require(argc == 1 || mode == "--recorded" || mode == "--immediate" || mode == "--readback" || mode == "--clearmip" || mode == "--mirror" || mode == "--layer-borrow" || singlePass, "unknown extra-mip fixture mode");
         if (mode == "--recorded" || mode == "--immediate") {
-            SetEnvironmentVariable("APS5_PROFILE_DRAW", "1");
-            SetEnvironmentVariable("APS5_SYNC_DRAWS", mode == "--immediate" ? "1" : "");
+            SetProcessEnvVar("APS5_PROFILE_DRAW", "1");
+            SetProcessEnvVar("APS5_SYNC_DRAWS", mode == "--immediate" ? "1" : "");
         }
         const auto device = OpenVulkanTestDevice();
         if (!device) return VulkanTestSkipped;
