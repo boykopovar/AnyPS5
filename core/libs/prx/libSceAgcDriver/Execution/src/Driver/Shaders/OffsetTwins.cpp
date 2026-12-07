@@ -75,7 +75,15 @@ OffsetMaskedCode MaskImmediateOffsets(std::span<const std::uint32_t> code) {
     return result;
 }
 
-std::optional<std::string> OffsetTwinTable::Note(std::uint64_t address, std::span<const std::uint32_t> code) {
+std::optional<std::string> OffsetTwinTable::Note(std::uint64_t address, std::span<const std::uint32_t> code) noexcept {
+    try {
+        return Record(address, code);
+    } catch (...) {
+        return std::nullopt;
+    }
+}
+
+std::optional<std::string> OffsetTwinTable::Record(std::uint64_t address, std::span<const std::uint32_t> code) {
     auto masked = MaskImmediateOffsets(code);
     std::vector<std::uint32_t> values;
     values.reserve(masked.offsets.size());
