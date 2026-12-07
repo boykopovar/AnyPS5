@@ -26,6 +26,9 @@ class HeadingAnchorTests(unittest.TestCase):
         text = "## `ANYPS5_LOG_FILE` ##\n\n## a/b\n"
         self.assertEqual(feature("heading_anchors")(text), {"anyps5_log_file", "ab"})
 
+    def test_closing_hashes_are_dropped_from_crlf_lines(self):
+        self.assertEqual(feature("heading_anchors")("## Foo ##\r\n\r\n## Bar\r\n"), {"foo", "bar"})
+
     def test_link_text_is_used_not_the_destination(self):
         self.assertEqual(feature("heading_anchors")("## See [the usage guide](USAGE.md)\n"), {"see-the-usage-guide"})
 
@@ -35,6 +38,37 @@ class HeadingAnchorTests(unittest.TestCase):
     def test_headings_inside_code_blocks_are_not_headings(self):
         text = "```\n# Not a heading\n```\n\n## Real\n"
         self.assertEqual(feature("heading_anchors")(text), {"real"})
+
+    def test_headings_inside_a_longer_code_fence_are_not_headings(self):
+        text = "````markdown\n```\n# Not a heading\n```\n````\n\n## Real\n"
+        self.assertEqual(feature("heading_anchors")(text), {"real"})
+
+    def test_setext_headings_become_fragments(self):
+        text = "Setup\n-----\n\nTitle\n=====\n"
+        self.assertEqual(feature("heading_anchors")(text), {"setup", "title"})
+
+    def test_a_thematic_break_is_not_a_setext_heading(self):
+        self.assertEqual(feature("heading_anchors")("## Foo\n---\n"), {"foo"})
+        self.assertEqual(feature("heading_anchors")("Text\n\n---\n"), set())
+
+    def test_headings_inside_indented_code_blocks_are_not_headings(self):
+        text = "# Real\n\n    # Not a heading\n\n    Setup\n    -----\n"
+        self.assertEqual(feature("heading_anchors")(text), {"real"})
+
+    def test_an_emphasized_setext_title_is_a_heading(self):
+        self.assertEqual(feature("heading_anchors")("*Setup*\n-----\n"), {"setup"})
+
+    def test_a_multiline_setext_heading_uses_the_whole_paragraph(self):
+        text = "First line\nsecond line\n============\n"
+        self.assertEqual(feature("heading_anchors")(text), {"first-line-second-line"})
+
+    def test_a_nested_list_paragraph_is_prose_not_code(self):
+        text = "- outer\n\n    - inner\n\n      [setup](docs/guide.md#setup)\n"
+        self.assertNotIn(5, feature("indented_code_lines")(text))
+
+    def test_a_deeply_indented_block_after_a_list_is_still_code(self):
+        text = "- outer\n\n    - inner\n\n          [setup](docs/guide.md#setup)\n"
+        self.assertIn(5, feature("indented_code_lines")(text))
 
 
 class FragmentLinkTests(unittest.TestCase):
@@ -50,6 +84,11 @@ class FragmentLinkTests(unittest.TestCase):
 
     def test_the_fragment_is_decoded(self):
         self.assertEqual(feature("fragment_links")("docs/x.md", "[a](guide.md#Upper%20Case)"), [("guide.md#Upper%20Case", "docs/guide.md", "Upper Case")])
+
+    def test_angle_brackets_and_query_parameters_are_stripped(self):
+        self.assertEqual(feature("fragment_links")("docs/x.md", "[a](<guide.md#setup>) [b](guide.md?v=1#setup)"),
+                         [("guide.md#setup", "docs/guide.md", "setup"),
+                          ("guide.md?v=1#setup", "docs/guide.md", "setup")])
 
 
 class DocAnchorCommandTests(unittest.TestCase):
@@ -80,6 +119,82 @@ class DocAnchorCommandTests(unittest.TestCase):
             repository(root, base, head)
             result = self.run_checker(root)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_removed_heading_that_an_unchanged_document_links_to_fails_the_check(self):
+        base = {"README.md": "Readme [setup](docs/guide.md#setup)\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
+        head = {"docs/guide.md": "# Guide\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("doc-anchor", result.stdout + result.stderr)
+        self.assertIn("docs/guide.md#setup", result.stdout + result.stderr)
+
+    def test_a_removed_heading_that_nothing_links_to_passes(self):
+        base = {"README.md": "Readme\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
+        head = {"docs/guide.md": "# Guide\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_renamed_heading_with_an_updated_link_passes(self):
+        base = {"README.md": "Readme [setup](docs/guide.md#setup)\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
+        head = {"README.md": "Readme [install](docs/guide.md#installation)\n", "docs/guide.md": "# Guide\n\n## Installation\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_removed_heading_linked_only_inside_a_code_block_passes(self):
+        base = {"README.md": "```\n[setup](docs/guide.md#setup)\n```\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
+        head = {"docs/guide.md": "# Guide\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_removed_heading_linked_inside_a_longer_code_fence_passes(self):
+        base = {"README.md": "````markdown\n```\n[setup](docs/guide.md#setup)\n```\n````\n",
+                "docs/guide.md": "# Guide\n\n## Setup\n"}
+        head = {"docs/guide.md": "# Guide\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_setext_heading_rewritten_as_atx_keeps_its_fragment(self):
+        base = {"README.md": "Readme [ok](docs/guide.md#setup)\n", "docs/guide.md": "# Guide\n\nSetup\n-----\n"}
+        head = {"docs/guide.md": "# Guide\n\n## Setup\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_removed_heading_linked_inside_an_indented_code_block_passes(self):
+        base = {"README.md": "Intro\n\n    [setup](docs/guide.md#setup)\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
+        head = {"docs/guide.md": "# Guide\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_a_removed_heading_linked_in_prose_still_fails(self):
+        base = {"README.md": "Intro\n\n[setup](docs/guide.md#setup)\n", "docs/guide.md": "# Guide\n\n## Setup\n"}
+        head = {"docs/guide.md": "# Guide\n"}
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository(root, base, head)
+            result = self.run_checker(root)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("docs/guide.md#setup", result.stdout + result.stderr)
 
 
 if __name__ == "__main__":
