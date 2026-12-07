@@ -836,6 +836,11 @@ int main(int argc, char** argv) {
             std::puts("skipped, the stencil-writing color test needs sampleRateShading");
             return VulkanTestSkipped;
         }
+        const bool aliased = argc == 2 && (std::string_view(argv[1]) == "--aliased-target-locations" || std::string_view(argv[1]) == "--aliased-target-locations-discarded");
+        if (aliased && (!SampleRateShading || !Placed(0xa66au, 2u))) {
+            std::puts("skipped, the aliased target case needs sampleRateShading and VK_EXT_sample_locations for two samples");
+            return VulkanTestSkipped;
+        }
         Registered(VertexHeader, VertexCode.data(), sizeof(VertexCode), 2);
         Registered(PixelHeader, WhitePixelCode.data(), sizeof(WhitePixelCode), 1);
         const std::array<ShaderRegister, 3> pixelContext{{{0x203, 0x800}, {0x1c4, 9}, {0x1b6, 0}}};
@@ -886,12 +891,8 @@ int main(int argc, char** argv) {
             std::puts("color draws that write the stencil of a two-sample target under a four-sample rasterizer wrote stored sample i from coverage sample i and left the stored depth as drawn, indirect draws with an empty record, two-sample and four-sample, kept the stored sample locations, and a later stencil-EQUAL color draw read the written stencil back");
             return 0;
         }
-        for (const bool discarded : {false, true}) {
-            if (argc != 2 || std::string_view(argv[1]) != (discarded ? "--aliased-target-locations-discarded" : "--aliased-target-locations")) continue;
-            if (!SampleRateShading || !Placed(0xa66au, 2u)) {
-                std::puts("skipped, the aliased target case needs sampleRateShading and VK_EXT_sample_locations for two samples");
-                return VulkanTestSkipped;
-            }
+        if (aliased) {
+            const bool discarded = std::string_view(argv[1]) == "--aliased-target-locations-discarded";
             AliasedTallerTargetRefusedThenShutdown(discarded);
             std::puts(discarded ? "a color draw over a two-sample target whose same-address alias was drawn under rasterizer discard after it was refused for its unrecorded sample locations" : "a color draw over a two-sample target whose same-address alias was drawn after it was refused for its unrecorded sample locations");
             return 0;
