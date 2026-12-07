@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
 #include <system_error>
@@ -243,6 +244,9 @@ void TestBootFeatureManifest() {
     Check(hashOf(AgcDriver::FormatBootFeatureManifest({}, retyped, {})) != hashOf(AgcDriver::FormatBootFeatureManifest({}, fewer, {})), "the known switch hash did not change with a kind");
     Check(Line({"ANYPS5_SHADER_CACHE_DIR=123456"}) == "[features] ANYPS5_SHADER_CACHE_DIR=<set> length=6\n", "a numeric shader cache path was printed");
     Check(Line({"APS5_EBOOT=123456"}) == "[features] APS5_EBOOT=<set> length=6\n", "a numeric executable path was printed");
+    for (const std::string name : {"APS5_TRACE_DIR", "APS5_FRAME_CAPTURE", "APS5_DUMP_SUBMITS", "APS5_PAD_SCRIPT", "ANYPS5_INPUT_CONFIG", "ANYPS5_LOG_FILE"}) {
+        Check(Line({name + "=12345"}) == "[features] " + name + "=<set> length=5\n", "a numeric value of a path-valued switch was printed");
+    }
 #ifdef __linux__
     SetVariable("APS5_BOOT_MANIFEST_SCAN", "changed");
     SetVariable("ANYPS5_BOOT_MANIFEST_GONE", "1");
