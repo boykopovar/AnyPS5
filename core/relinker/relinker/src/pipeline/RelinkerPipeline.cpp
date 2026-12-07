@@ -1,9 +1,9 @@
 #include <relinker/pipeline/RelinkerPipeline.hpp>
 #include <elfpatcher/general/ElfConstants.hpp>
+#include <relinker/analysis/PathconfImport.hpp>
 #include <relinker/analysis/UnusedNidFilter/PltCompactor.hpp>
 #include <relinker/analysis/UnusedNidFilter/EhFrameReader.hpp>
 #include <relinker/analysis/SceCodeExtent.hpp>
-#include <relinker/analysis/RelativeJumpTables.hpp>
 #include <relinker/analysis/ReplacedPltStubs.hpp>
 #include <algorithm>
 #include <iterator>
@@ -30,9 +30,23 @@ constexpr std::uint16_t kEtCore = 4;
 constexpr std::uint16_t kEtSceDynExec = 0xfe10;
 constexpr std::uint16_t kEtSceDynamic = 0xfe18;
 
+const NidReference* FindPathconfImport(const std::vector<NidReference>& nidRefs) {
+    const NidReference* candidate = nullptr;
+    for (const auto& ref : nidRefs) {
+        if (ref.Addend != 0 || !IsPathconfImportLibrary(ref.Library) || !IsPathconfImportSymbolType(ref.SymbolType) || !IsPathconfImportName(ref.Nid))
+            continue;
+        const unsigned rank = PathconfRelocationRank(ref.RelocationTypeValue);
+        if (rank == 0)
+            continue;
+        if (!candidate || rank > PathconfRelocationRank(candidate->RelocationTypeValue))
+            candidate = &ref;
+    }
+    return candidate;
 }
 
-RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots)
+}
+
+RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::shared_ptr<ISyscallScanner> syscallScanner, std::shared_ptr<ICallSiteResolver> callSiteResolver, std::shared_ptr<IValidationPolicy> validationPolicy, std::shared_ptr<ISysVDynamicSectionBuilder> dynamicSectionBuilder, std::shared_ptr<IUnusedNidFilter> unusedNidFilter, std::uint32_t unusedFilterLevel, Domain::IProgress& progress, const bool functionSymbolRoots, const bool lazyBinding, std::optional<std::vector<CodeRange>> dataTables)
     : elfReader(std::move(elfReader))
     , syscallScanner(std::move(syscallScanner))
     , callSiteResolver(std::move(callSiteResolver))
@@ -42,6 +56,8 @@ RelinkerPipeline::RelinkerPipeline(std::shared_ptr<IElfReader> elfReader, std::s
     , unusedFilterLevel(unusedFilterLevel)
     , progress(progress)
     , functionSymbolRoots(functionSymbolRoots)
+    , lazyBinding(lazyBinding)
+    , knownDataTables(std::move(dataTables))
 {
     if (!this->elfReader || !this->syscallScanner || !this->callSiteResolver || !this->validationPolicy || !this->dynamicSectionBuilder || !this->unusedNidFilter) throw RelinkerException("Missing relinker pipeline dependency");
     if (unusedFilterLevel > 2) throw RelinkerException("Unused NID filter level must be 0, 1 or 2");
@@ -302,6 +318,47 @@ RelinkResult RelinkerPipeline::Relink() {
         if (!dynSymTabBound || sceSymTabSize < *dynSymTabBound)
             dynSymTabBound = sceSymTabSize;
     }
+    if (!dynSymTabBound && (hasTag(DT_HASH) || hasTag(DT_GNU_HASH))) {
+        const auto readHashWord = [&](const FileByteOffset offset) {
+            if (offset > raw.size() || raw.size() - offset < 4)
+                throw RelinkerException("Dynamic symbol table: unmapped address", offset);
+            std::uint32_t word = 0;
+            std::memcpy(&word, raw.data() + offset, sizeof(word));
+            return word;
+        };
+        std::uint64_t symbolCount = 0;
+        if (hasTag(DT_HASH)) {
+            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_HASH));
+            const auto bucketCount = readHashWord(table);
+            symbolCount = readHashWord(table + 4);
+            if (bucketCount == 0 || symbolCount == 0)
+                throw RelinkerException("Dynamic symbol table: invalid SysV hash header", table);
+        } else {
+            const FileByteOffset table = elfReader->TranslateVirtualAddress(getTagValue(DT_GNU_HASH));
+            const auto bucketCount = readHashWord(table);
+            const auto firstSymbol = readHashWord(table + 4);
+            const auto bloomCount = readHashWord(table + 8);
+            if (bucketCount == 0 || bloomCount == 0 || firstSymbol == 0)
+                throw RelinkerException("Dynamic symbol table: invalid GNU hash header", table);
+            const std::uint64_t buckets = table + 16 + static_cast<std::uint64_t>(bloomCount) * 8;
+            std::uint64_t lastBucket = 0;
+            for (std::uint64_t index = 0; index < bucketCount; ++index) {
+                const auto bucket = readHashWord(buckets + index * 4);
+                if (bucket != 0 && bucket < firstSymbol)
+                    throw RelinkerException("Dynamic symbol table: invalid GNU hash bucket", table);
+                lastBucket = std::max<std::uint64_t>(lastBucket, bucket);
+            }
+            symbolCount = firstSymbol;
+            if (lastBucket != 0) {
+                const std::uint64_t chains = buckets + static_cast<std::uint64_t>(bucketCount) * 4;
+                symbolCount = lastBucket;
+                while ((readHashWord(chains + (symbolCount - firstSymbol) * 4) & 1) == 0)
+                    ++symbolCount;
+                ++symbolCount;
+            }
+        }
+        dynSymTabBound = symbolCount * symEntSize;
+    }
     validateSceTableRange(DT_OS_SYMTAB, dynSymTabOffset, dynSymTabSize.value_or(0), "Dynamic symbol table");
 
     if (dynStrTabOffset > raw.size() || dynStrTabSize > raw.size() - dynStrTabOffset)
@@ -340,13 +397,20 @@ RelinkResult RelinkerPipeline::Relink() {
         neededLibraries.push_back(snd);
     }
 
-    std::map<std::uint64_t, std::string> importModules;
+    std::vector<std::uint64_t> moduleImports;
+    std::vector<std::uint64_t> ps4ModuleImports;
     std::set<std::uint64_t> ownModules;
     for (const auto& tag : dynTags) {
         if (tag.Tag == 0x61000043 || tag.Tag == 0x6100000d) ownModules.insert(tag.Value >> 48);
-        if (tag.Tag == 0x61000045 && !importModules.emplace(tag.Value >> 48, readCStr(tag.Value & 0xffffffffu)).second)
-            throw RelinkerException("Duplicate import module ID");
+        else if (tag.Tag == 0x61000045) moduleImports.push_back(tag.Value);
+        else if (tag.Tag == 0x6100000f) ps4ModuleImports.push_back(tag.Value);
     }
+    if (!moduleImports.empty() && !ps4ModuleImports.empty())
+        throw RelinkerException("Executable mixes PS4 and PS5 needed-module tags");
+    std::map<std::uint64_t, std::string> importModules;
+    for (const auto value : moduleImports.empty() ? ps4ModuleImports : moduleImports)
+        if (!importModules.emplace(value >> 48, readCStr(value & 0xffffffffu)).second)
+            throw RelinkerException("Duplicate import module ID");
 
     auto relaEntryPos = [&](const FileByteOffset relaOff, const ByteCount off) -> FileByteOffset {
         if (relaOff > raw.size() || off > raw.size() - relaOff || relaEntSize > raw.size() - relaOff - off)
@@ -406,6 +470,19 @@ RelinkResult RelinkerPipeline::Relink() {
         return definedTlsSymbolValue(symIdx, pos).has_value();
     };
 
+    std::uint64_t ignoredGlobDatAddends = 0;
+    struct LocalRelativeRelocation {
+        std::uint64_t Target;
+        std::int64_t Addend;
+    };
+    struct LocalAbsoluteRelocation {
+        std::uint64_t Target;
+        FileByteOffset FileOffset;
+        std::uint64_t Value;
+    };
+    std::vector<LocalRelativeRelocation> localRelativeRelocations;
+    std::vector<LocalAbsoluteRelocation> localAbsoluteRelocations;
+    std::uint32_t localPltRelocationCount = 0;
     auto extractRela = [&](const FileByteOffset relaOff, const ByteCount relaSize, const bool plt) {
         for (ByteCount off = 0; relaSize >= relaEntSize && off <= relaSize - relaEntSize; off += relaEntSize) {
             const FileByteOffset pos = relaEntryPos(relaOff, off);
@@ -455,39 +532,107 @@ RelinkResult RelinkerPipeline::Relink() {
             const auto name = readCStr(nameOff);
             std::uint16_t section = 0;
             std::memcpy(&section, raw.data() + symOff + 6, sizeof(section));
-            if (section == SHN_UNDEF && (raw[symOff + 4] >> 4) != STB_WEAK && (raw[symOff + 5] & 3) != 0)
-                throw RelinkerException("Undefined non-weak symbol has non-default visibility: " + name, symOff);
+            const auto binding = static_cast<std::uint8_t>(raw[symOff + 4] >> 4);
+            const auto symbolType = static_cast<std::uint8_t>(raw[symOff + 4] & 15);
+            const auto visibility = static_cast<std::uint8_t>(raw[symOff + 5] & 3);
+            if (section == SHN_UNDEF && binding == STB_LOCAL && visibility != STV_DEFAULT)
+                throw RelinkerException("Undefined local symbol has non-default visibility: " + name, symOff);
+            if (section != SHN_UNDEF && (binding < STB_GLOBAL || visibility == STV_INTERNAL || visibility == STV_HIDDEN)) {
+                if (binding > STB_WEAK || (raw[symOff + 5] & ~3) != 0)
+                    throw RelinkerException("Unsupported defined local, hidden or internal symbol attributes: " + name, symOff);
+                if (symbolType != STT_NOTYPE && symbolType != STT_OBJECT && symbolType != STT_FUNC && symbolType != STT_SECTION)
+                    throw RelinkerException("Unsupported defined local, hidden or internal symbol type: " + name, symOff);
+                if (section >= SHN_LORESERVE && section != SHN_ABS)
+                    throw RelinkerException("Unsupported defined symbol section: " + name, symOff);
+                if (relType != R_X86_64_64 && relType != R_X86_64_GLOB_DAT && relType != R_X86_64_JUMP_SLOT)
+                    throw RelinkerException("Unsupported relocation type for defined local, hidden or internal symbol: " + name, pos);
+                if (relType == R_X86_64_JUMP_SLOT && rAddend != 0)
+                    throw RelinkerException("JUMP_SLOT relocation has a nonzero addend", pos);
+                if (relType == R_X86_64_GLOB_DAT && rAddend != 0)
+                    ++ignoredGlobDatAddends;
+                const std::int64_t effectiveAddend = relType == R_X86_64_64 ? rAddend : 0;
+                std::uint64_t value = 0;
+                std::memcpy(&value, raw.data() + symOff + 8, sizeof(value));
+                std::uint64_t resolved = value;
+                if (effectiveAddend >= 0) {
+                    const auto add = static_cast<std::uint64_t>(effectiveAddend);
+                    if (add > std::numeric_limits<std::uint64_t>::max() - value)
+                        throw RelinkerException("Defined symbol relocation address overflow", pos);
+                    resolved = value + add;
+                } else {
+                    const auto sub = static_cast<std::uint64_t>(-(effectiveAddend + 1)) + 1;
+                    if (sub > value)
+                        throw RelinkerException("Defined symbol relocation address underflow", pos);
+                    resolved = value - sub;
+                }
+                if (rOffset > std::numeric_limits<std::uint64_t>::max() - 8)
+                    throw RelinkerException("Relocation target address overflow", pos);
+                if (section == SHN_ABS) {
+                    std::optional<FileByteOffset> targetFileOffset;
+                    for (const auto& ph : programHeaders) {
+                        if (ph.Type != PT_LOAD || (ph.Flags & PF_W) == 0) continue;
+                        if (rOffset < ph.MappedAddress || rOffset - ph.MappedAddress >= ph.FileSize) continue;
+                        if (ph.FileSize - (rOffset - ph.MappedAddress) < 8) continue;
+                        if (ph.Offset > raw.size() || ph.FileSize > raw.size() - ph.Offset) continue;
+                        targetFileOffset = ph.Offset + (rOffset - ph.MappedAddress);
+                        break;
+                    }
+                    if (!targetFileOffset)
+                        throw RelinkerException("Absolute defined symbol relocation target is not inside a writable file-backed PT_LOAD segment", pos);
+                    localAbsoluteRelocations.push_back({rOffset, *targetFileOffset, resolved});
+                } else {
+                    const std::uint32_t flags = symbolType == STT_FUNC ? PF_X : 0;
+                    const bool functionRoot = functionSymbolRoots && symbolType == STT_FUNC;
+                    const bool mapped = std::any_of(programHeaders.begin(), programHeaders.end(), [&](const ProgramHeader& ph) {
+                        const auto limit = functionRoot ? ph.FileSize : ph.MemorySize;
+                        return ph.Type == PT_LOAD && (ph.Flags & flags) == flags && value >= ph.MappedAddress && value - ph.MappedAddress < limit;
+                    });
+                    if (!mapped)
+                        throw RelinkerException("Defined local, hidden or internal symbol is not inside a matching PT_LOAD segment: " + name, symOff);
+                    if (resolved > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                        throw RelinkerException("Defined symbol relocation address exceeds signed 64-bit range", pos);
+                    localRelativeRelocations.push_back({rOffset, static_cast<std::int64_t>(resolved)});
+                }
+                if (plt) ++localPltRelocationCount;
+                continue;
+            }
             if (name.empty() && (raw.size() - symOff < symEntSize
                                  || std::any_of(raw.begin() + static_cast<std::ptrdiff_t>(symOff), raw.begin() + static_cast<std::ptrdiff_t>(symOff + symEntSize),
                                                 [](const std::uint8_t byte) { return byte != 0; })))
                 throw RelinkerException("Unnamed import symbol is not a null symbol entry", symOff);
-            if (section != SHN_UNDEF && ((raw[symOff + 4] >> 4) < STB_GLOBAL || (raw[symOff + 5] & 3) == 1 || (raw[symOff + 5] & 3) == 2))
-                throw RelinkerException("Relocation names a defined symbol that is local, hidden or internal: " + name, symOff);
-            const bool weak = (raw[symOff + 4] >> 4) == STB_WEAK;
-            const auto symbolType = static_cast<std::uint8_t>(raw[symOff + 4] & 15);
+            const bool weak = binding == STB_WEAK;
             const bool function = symbolType == STT_FUNC;
-            nidRefs.push_back({name, Domain::ImportModule(name, importModules, neededLibraries, ownModules), relType, pos, rOffset, rAddend, weak, function, symbolType});
+            if (relType == R_X86_64_JUMP_SLOT && rAddend != 0)
+                throw RelinkerException("JUMP_SLOT relocation has a nonzero addend", pos);
+            if (relType == R_X86_64_GLOB_DAT && rAddend != 0)
+                ++ignoredGlobDatAddends;
+            nidRefs.push_back({name, Domain::ImportModule(name, importModules, neededLibraries, ownModules), relType, pos, rOffset, relType == R_X86_64_GLOB_DAT ? 0 : rAddend, weak, function, symbolType});
         }
     };
 
     extractRela(dynRelaOffset, dynRelaSize, false);
     extractRela(dynJmpRelOffset, dynJmpRelSize, true);
+    if (ignoredGlobDatAddends != 0) {
+        std::ostringstream message;
+        message << "GLOB_DAT addends ignored per the x86-64 psABI: " << ignoredGlobDatAddends << "\n";
+        progress.Message(message.str());
+    }
 
-    std::vector<std::pair<VirtualAddress, VirtualAddress>> unwindRanges;
+    auto dataTables = knownDataTables.value_or(std::vector<CodeRange>{});
     std::vector<std::vector<CodeRange>> segmentUnwindRanges(executableSegments.size());
     const bool sceImage = std::any_of(programHeaders.begin(), programHeaders.end(), [](const ProgramHeader& ph) { return ph.Type == PT_SCE_DYNLIBDATA; });
     const bool hasEhFrame = sceImage || std::any_of(programHeaders.begin(), programHeaders.end(), [](const ProgramHeader& ph) { return ph.Type == PT_GNU_EH_FRAME; });
+    std::vector<UnusedNidFilter::StrictCodeRegion> unwindFunctions;
     if (hasEhFrame) {
-        const auto functions = UnusedNidFilter::ReadExceptionFunctions(raw, programHeaders, {}, {});
-        for (const auto& function : functions) unwindRanges.emplace_back(function.Begin, function.End);
-        std::sort(unwindRanges.begin(), unwindRanges.end());
+        unwindFunctions = UnusedNidFilter::ReadExceptionFunctions(raw, programHeaders, {}, {});
+        if (!knownDataTables) dataTables = DataTableRanges(raw, programHeaders, unwindFunctions, gotVAddr, dynJmpRelSize);
         if (sceImage)
             for (std::size_t index = 0; index < executableSegments.size(); ++index) {
                 auto& [segment, segmentVAddr, segmentFileOffset] = executableSegments[index];
                 static_cast<void>(segmentFileOffset);
-                if (const auto codeEnd = FindSceCodeEnd(segment, segmentVAddr, functions, gotVAddr, dynJmpRelSize))
+                if (const auto codeEnd = FindSceCodeEnd(segment, segmentVAddr, unwindFunctions, gotVAddr, dynJmpRelSize))
                     segment.resize(*codeEnd - segmentVAddr);
-                segmentUnwindRanges[index] = SceUnwindRanges(segment, segmentVAddr, functions);
+                segmentUnwindRanges[index] = SceUnwindRanges(segment, segmentVAddr, unwindFunctions);
             }
     }
 
@@ -505,18 +650,21 @@ RelinkResult RelinkerPipeline::Relink() {
     for (const auto& [segment, segmentVAddr, segmentFileOffset] : executableSegments) {
         static_cast<void>(segmentFileOffset);
         auto& scanSegment = scanSegments.emplace_back(segment);
-        for (const auto& table : FindRelativeJumpTables(segment, segmentVAddr, unwindRanges))
-            std::fill(scanSegment.begin() + static_cast<std::ptrdiff_t>(table.Begin - segmentVAddr), scanSegment.begin() + static_cast<std::ptrdiff_t>(table.End - segmentVAddr), std::uint8_t{0x90});
+        for (const auto& table : dataTables)
+            if (table.Begin >= segmentVAddr && table.End <= segmentVAddr + scanSegment.size())
+                std::fill(scanSegment.begin() + static_cast<std::ptrdiff_t>(table.Begin - segmentVAddr), scanSegment.begin() + static_cast<std::ptrdiff_t>(table.End - segmentVAddr), std::uint8_t{0x90});
     }
 
     std::vector<RelinkPatch> syscallPatches;
     for (std::size_t index = 0; index < executableSegments.size(); ++index) {
         auto& [segment, segmentVAddr, segmentFileOffset] = executableSegments[index];
         auto& scanSegment = scanSegments[index];
+        std::vector<RoutedSyscallStub> segmentRoutedStubs;
         std::vector<std::size_t> syscallTraps;
         try {
-            syscallTraps = syscallScanner->ScanCodeSectionForSyscalls(scanSegment, segmentVAddr, scanSegment.size(), {}, segmentUnwindRanges[index]);
+            syscallTraps = syscallScanner->ScanCodeSectionForSyscalls(scanSegment, segmentVAddr, scanSegment.size(), {}, segmentUnwindRanges[index], &segmentRoutedStubs);
         } catch (const RelinkerException& error) {
+            if (!error.HasFailureOffset) throw;
             const auto cause = DescribeReplacedPltStubReaching(replacedStubs[index], segment, segmentVAddr, error.FailureOffset);
             if (cause.empty()) throw;
             RelinkerException explained(error.what() + cause, error.FailureOffset);
@@ -529,6 +677,55 @@ RelinkResult RelinkerPipeline::Relink() {
             segment[offset] = scanSegment[offset] = 0x0F;
             segment[offset + 1] = scanSegment[offset + 1] = 0x0B;
             syscallPatches.push_back({segmentFileOffset + offset, {0x0F, 0x0B}});
+        }
+
+        for (const auto& routed : segmentRoutedStubs) {
+            if (routed.SyscallNumber == 191) {
+                const auto* pathconfRef = FindPathconfImport(nidRefs);
+                if (pathconfRef != nullptr) {
+                    const VirtualAddress stubVAddr = segmentVAddr + routed.StubOffset;
+                    if (routed.StubOffset + routed.StubLength > segment.size())
+                        throw RelinkerException("Syscall route patch exceeds executable segment", stubVAddr);
+                    const VirtualAddress targetAddr = pathconfRef->RelocationAddress;
+                    const VirtualAddress ripAfterDisp = stubVAddr + 6;
+                    const std::int64_t disp = static_cast<std::int64_t>(targetAddr) - static_cast<std::int64_t>(ripAfterDisp);
+                    if (disp < std::numeric_limits<std::int32_t>::min() || disp > std::numeric_limits<std::int32_t>::max())
+                        throw RelinkerException("Syscall stub relocation distance exceeds 32-bit displacement", stubVAddr);
+                    const auto disp32 = static_cast<std::uint32_t>(static_cast<std::int32_t>(disp));
+                    std::vector<std::uint8_t> patchBytes = {
+                        0xFF, 0x25,
+                        static_cast<std::uint8_t>(disp32 & 0xFF),
+                        static_cast<std::uint8_t>((disp32 >> 8) & 0xFF),
+                        static_cast<std::uint8_t>((disp32 >> 16) & 0xFF),
+                        static_cast<std::uint8_t>((disp32 >> 24) & 0xFF),
+                        0x90, 0x90, 0x90, 0x90, 0x90, 0x90, 0x90
+                    };
+                    std::copy(patchBytes.begin(), patchBytes.end(), segment.begin() + static_cast<std::ptrdiff_t>(routed.StubOffset));
+                    std::copy(patchBytes.begin(), patchBytes.end(), scanSegment.begin() + static_cast<std::ptrdiff_t>(routed.StubOffset));
+                    if (index == 0 && !textSection.empty() && routed.StubOffset + patchBytes.size() <= textSection.size())
+                        std::copy(patchBytes.begin(), patchBytes.end(), textSection.begin() + static_cast<std::ptrdiff_t>(routed.StubOffset));
+                    syscallPatches.push_back({segmentFileOffset + routed.StubOffset, std::move(patchBytes)});
+                    std::ostringstream message;
+                    message << "Routing SDK syscall stub 191 at code offset 0x" << std::hex << stubVAddr << '\n';
+                    progress.Message(message.str());
+                } else if (syscallScanner->TrapsSdkStubs()) {
+                    const std::size_t opcodeOffset = routed.StubOffset + 10u;
+                    if (opcodeOffset > segment.size() || segment.size() - opcodeOffset < 2u)
+                        throw RelinkerException("Syscall trap patch exceeds executable segment", segmentVAddr + opcodeOffset);
+                    segment[opcodeOffset] = scanSegment[opcodeOffset] = 0x0F;
+                    segment[opcodeOffset + 1] = scanSegment[opcodeOffset + 1] = 0x0B;
+                    if (index == 0 && !textSection.empty() && opcodeOffset + 2u <= textSection.size()) {
+                        textSection[opcodeOffset] = 0x0F;
+                        textSection[opcodeOffset + 1] = 0x0B;
+                    }
+                    syscallPatches.push_back({segmentFileOffset + opcodeOffset, {0x0F, 0x0B}});
+                    std::ostringstream message;
+                    message << "Trapping SDK syscall instruction at code offset 0x" << std::hex << segmentVAddr + opcodeOffset << '\n';
+                    progress.Message(message.str());
+                } else {
+                    throw RelinkerException("Homebrew ps5-payload-dev syscall stub 191 cannot be routed: missing libkernel pathconf import; --trap-sdk-syscall-stubs replaces the stub's syscall with UD2", segmentVAddr + routed.StubOffset);
+                }
+            }
         }
     }
 
@@ -594,16 +791,33 @@ RelinkResult RelinkerPipeline::Relink() {
                 exportedFunctions.push_back(value);
         }
     }
+    for (const auto& function : unwindFunctions) {
+        for (const auto target : function.ExtraTargets) exportedFunctions.push_back(target);
+    }
 
     progress.Report({Domain::ProgressStage::Imports, {}, 0, 1});
     const std::size_t originalNidCount = nidRefs.size();
     const auto originalNidRefs = nidRefs;
     { std::ostringstream message; message << "NID input: " << originalNidCount << " references\n"; progress.Message(message.str()); }
 
+    std::map<VirtualAddress, VirtualAddress> localPointers;
+    for (const auto& relocation : localRelativeRelocations) {
+        if (relocation.Addend < 0) continue;
+        const auto target = static_cast<VirtualAddress>(relocation.Addend);
+        const auto [it, inserted] = localPointers.emplace(relocation.Target, target);
+        if (!inserted && it->second != target)
+            throw RelinkerException("Conflicting local defined relocation targets for slot", relocation.Target);
+    }
+    for (const auto& relocation : localAbsoluteRelocations) {
+        const auto [it, inserted] = localPointers.emplace(relocation.Target, relocation.Value);
+        if (!inserted && it->second != relocation.Value)
+            throw RelinkerException("Conflicting local defined relocation targets for slot", relocation.Target);
+    }
+
     if (unusedFilterLevel == 2) {
         if (executableSegments.size() > 1)
             throw RelinkerException("Strict NID filtering does not support multiple executable segments");
-        nidRefs = unusedNidFilter->Filter(nidRefs, raw, textSection, textVAddr);
+        nidRefs = unusedNidFilter->Filter(nidRefs, raw, textSection, textVAddr, {}, localPointers);
         if (nidRefs.size() > originalNidCount) throw RelinkerException("Strict NID filter increased the reference count");
         { std::ostringstream message; message << "Strict filtering total: " << originalNidCount << " -> " << nidRefs.size() << "; filtered=" << originalNidCount - nidRefs.size() << "\n"; progress.Message(message.str()); }
     } else if (unusedFilterLevel == 1) {
@@ -622,7 +836,7 @@ RelinkResult RelinkerPipeline::Relink() {
             { std::ostringstream message; message << "CFG/GOT filtering skipped: multiple executable segments are not modeled; "
                       << nonPltCount << " -> " << nonPltCount << "; filtered=0\n"; progress.Message(message.str()); }
         } else {
-            nonPltRefs = unusedNidFilter->Filter(nonPltRefs, raw, textSection, textVAddr, exportedFunctions);
+            nonPltRefs = unusedNidFilter->Filter(nonPltRefs, raw, textSection, textVAddr, exportedFunctions, localPointers);
             if (nonPltRefs.size() > nonPltCount) throw RelinkerException("Unused NID filter increased the reference count");
             { std::ostringstream message; message << "CFG/GOT filtering: " << nonPltCount << " -> " << nonPltRefs.size() << "; filtered=" << nonPltCount - nonPltRefs.size() << "\n"; progress.Message(message.str()); }
         }
@@ -646,6 +860,22 @@ RelinkResult RelinkerPipeline::Relink() {
         patches = std::move(compacted.Patches);
         { std::ostringstream message; message << "PLT compaction: " << pltCount << " -> " << compacted.SlotCount << "\n"; progress.Message(message.str()); }
         pltCount = compacted.SlotCount;
+    } else if (localPltRelocationCount != 0) {
+        std::uint32_t remainingPltCount = 0;
+        for (const auto& ref : dynamicRefs)
+            if (ref.RelocationTypeValue == R_X86_64_JUMP_SLOT) ++remainingPltCount;
+        if (remainingPltCount == 0) {
+            pltCount = 0;
+        } else if (lazyBinding) {
+            throw RelinkerException("Cannot mix local, hidden or internal JUMP_SLOT relocations with imported JUMP_SLOT relocations under --lazy-binding");
+        } else {
+            std::uint32_t slotIndex = 0;
+            for (auto& ref : dynamicRefs) {
+                if (ref.RelocationTypeValue != R_X86_64_JUMP_SLOT) continue;
+                ref.RelocationTableOffset = dynJmpRelOffset + static_cast<std::uint64_t>(slotIndex++) * relaEntSize;
+            }
+            pltCount = remainingPltCount;
+        }
     }
     auto dynSection = dynamicSectionBuilder->BuildDynamicSection(dynamicRefs, neededLibraries, dynJmpRelOffset, pltCount);
     for (const auto& ref : dynamicRefs) {
@@ -700,7 +930,14 @@ RelinkResult RelinkerPipeline::Relink() {
                 throw RelinkerException("TLS relocation in an executable without a non-empty PT_TLS segment", pos);
             if (relType == R_X86_64_DTPMOD64 && rAddend != 0)
                 throw RelinkerException("DTPMOD64 relocation has a nonzero addend", pos);
-            const auto addend = relType == R_X86_64_DTPMOD64 ? 0 : static_cast<std::int64_t>(offset + static_cast<std::uint64_t>(rAddend));
+            std::int64_t addend = 0;
+            if (relType != R_X86_64_DTPMOD64) {
+                if (offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()))
+                    throw RelinkerException("TLS addend overflow", pos);
+                if (rAddend > 0 && offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max() - rAddend))
+                    throw RelinkerException("TLS addend overflow", pos);
+                addend = static_cast<std::int64_t>(offset) + rAddend;
+            }
             appendRela(dynSection.RelaData, rOffset, static_cast<std::uint64_t>(relType), addend);
         }
     };
@@ -709,6 +946,83 @@ RelinkResult RelinkerPipeline::Relink() {
     extractLocal(dynJmpRelOffset, dynJmpRelSize, true);
     for (const auto& [target, addend] : relrRelocations)
         appendRela(dynSection.RelaData, target, R_X86_64_RELATIVE, static_cast<std::int64_t>(addend));
+    if (!localRelativeRelocations.empty() || !localAbsoluteRelocations.empty()) {
+        std::map<std::uint64_t, std::uint64_t> relocatedRanges;
+        const auto insertRange = [](std::map<std::uint64_t, std::uint64_t>& ranges, std::uint64_t start, std::uint64_t finish) {
+            auto next = ranges.lower_bound(start);
+            if (next != ranges.begin()) {
+                const auto prev = std::prev(next);
+                if (prev->second >= start) {
+                    start = prev->first;
+                    finish = std::max(finish, prev->second);
+                    next = ranges.erase(prev);
+                }
+            }
+            while (next != ranges.end() && next->first <= finish) {
+                finish = std::max(finish, next->second);
+                next = ranges.erase(next);
+            }
+            ranges.emplace(start, finish);
+        };
+        const auto insertRelocation = [&insertRange, &relocatedRanges](const std::uint64_t target, const std::uint32_t type) {
+            if (type == R_X86_64_NONE) return;
+            const std::uint64_t width = (type == R_X86_64_PC32 || type == R_X86_64_32) ? 4 : 8;
+            const auto end = target <= std::numeric_limits<std::uint64_t>::max() - width
+                ? target + width
+                : std::numeric_limits<std::uint64_t>::max();
+            if (target < end)
+                insertRange(relocatedRanges, target, end);
+        };
+        const auto overlaps = [](const std::map<std::uint64_t, std::uint64_t>& ranges, const std::uint64_t start, const std::uint64_t finish) {
+            const auto next = ranges.lower_bound(start);
+            return (next != ranges.end() && next->first < finish)
+                || (next != ranges.begin() && std::prev(next)->second > start);
+        };
+        for (const auto& ref : originalNidRefs)
+            insertRelocation(ref.RelocationAddress, ref.RelocationTypeValue);
+        for (const auto* table : {&dynSection.RelaData, &dynSection.RelaPltData}) {
+            for (std::size_t entry = 0; entry + 24 <= table->size(); entry += 24) {
+                std::uint64_t target = 0;
+                std::uint64_t info = 0;
+                std::memcpy(&target, table->data() + entry, sizeof(target));
+                std::memcpy(&info, table->data() + entry + 8, sizeof(info));
+                insertRelocation(target, static_cast<std::uint32_t>(info));
+            }
+        }
+        for (const auto& relocation : localRelativeRelocations) {
+            if (overlaps(relocatedRanges, relocation.Target, relocation.Target + 8))
+                throw RelinkerException("Overlapping relocation target for defined symbol", relocation.Target);
+            insertRange(relocatedRanges, relocation.Target, relocation.Target + 8);
+            appendRela(dynSection.RelaData, relocation.Target, R_X86_64_RELATIVE, relocation.Addend);
+        }
+        std::map<std::uint64_t, std::uint64_t> patchedFileRanges;
+        if (!localAbsoluteRelocations.empty()) {
+            const auto insertPatchRanges = [&insertRange, &patchedFileRanges](const std::vector<RelinkPatch>& existing) {
+                for (const auto& patch : existing) {
+                    if (patch.Bytes.empty()) continue;
+                    const auto size = static_cast<std::uint64_t>(patch.Bytes.size());
+                    const auto end = patch.Offset <= std::numeric_limits<std::uint64_t>::max() - size
+                        ? patch.Offset + size
+                        : std::numeric_limits<std::uint64_t>::max();
+                    if (patch.Offset < end)
+                        insertRange(patchedFileRanges, patch.Offset, end);
+                }
+            };
+            insertPatchRanges(patches);
+            insertPatchRanges(syscallPatches);
+        }
+        for (const auto& relocation : localAbsoluteRelocations) {
+            if (overlaps(relocatedRanges, relocation.Target, relocation.Target + 8))
+                throw RelinkerException("Overlapping relocation target for absolute defined symbol", relocation.Target);
+            if (overlaps(patchedFileRanges, relocation.FileOffset, relocation.FileOffset + 8))
+                throw RelinkerException("Absolute defined symbol relocation overlaps a relinker patch", relocation.Target);
+            insertRange(relocatedRanges, relocation.Target, relocation.Target + 8);
+            insertRange(patchedFileRanges, relocation.FileOffset, relocation.FileOffset + 8);
+            std::vector<std::uint8_t> bytes(8);
+            std::memcpy(bytes.data(), &relocation.Value, sizeof(relocation.Value));
+            patches.push_back({relocation.FileOffset, std::move(bytes)});
+        }
+    }
 
     std::vector<CallRegistryEntry> entries;
     entries.reserve(nidRefs.size());

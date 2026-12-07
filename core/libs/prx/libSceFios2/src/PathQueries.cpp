@@ -3,8 +3,9 @@
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
-#include <filesystem>
 #include <limits>
+#include <string_view>
+#include <vector>
 
 namespace {
 
@@ -16,7 +17,7 @@ SceFiosOp QueryExists(const SceFiosOpAttr* attr, const char* path, bool* outExis
     const std::string target = info.path;
     return Fios::Submit(attr, std::move(info), [target, outExists, kind](Fios::Completion& completion) {
         SceFiosStat stat{};
-        const std::int32_t error = Fios::StatPath(target, stat);
+        const std::int32_t error = Fios::StatPath(Fios::ResolveOverlay(target, 0), stat);
         bool exists = false;
         if (error == SCE_FIOS_OK) {
             const bool directory = (stat.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0;
@@ -52,6 +53,29 @@ int ComparePaths(const char* left, const char* right, std::size_t count, bool li
     return 0;
 }
 
+std::string NormalizeGuestPath(std::string_view path) {
+    std::vector<std::string_view> parts;
+    const bool absolute = !path.empty() && path.front() == '/';
+    std::size_t start = 0;
+    while (start < path.size()) {
+        const std::size_t end = std::min(path.find('/', start), path.size());
+        const std::string_view part = path.substr(start, end - start);
+        if (part == "..") {
+            if (!parts.empty() && parts.back() != "..") parts.pop_back();
+            else if (!absolute) parts.push_back(part);
+        } else if (!part.empty() && part != ".") {
+            parts.push_back(part);
+        }
+        start = end + 1;
+    }
+    std::string normalized = absolute ? "/" : "";
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+        if (i != 0) normalized += '/';
+        normalized += parts[i];
+    }
+    return normalized;
+}
+
 }
 
 extern "C" {
@@ -63,7 +87,7 @@ std::size_t APS5_VABI sceFiosPathNormalize(char* output, const char* path, std::
     if (copyError == 14) return static_cast<std::size_t>(SCE_FIOS_ERROR_BAD_PTR);
     if (copyError != 0) return static_cast<std::size_t>(SCE_FIOS_ERROR_PATH_TOO_LONG);
     std::replace(input.begin(), input.end(), '\\', '/');
-    std::string normalized = std::filesystem::path(input).lexically_normal().generic_string();
+    std::string normalized = NormalizeGuestPath(input);
     if (normalized.empty()) normalized = ".";
     while (normalized.size() > 1 && normalized.back() == '/') normalized.pop_back();
     if (normalized.size() + 1 > capacity) {
@@ -113,7 +137,7 @@ static SceFiosOp QuerySize(const SceFiosOpAttr* attr, const char* path) {
     const std::string target = info.path;
     return Fios::Submit(attr, std::move(info), [target](Fios::Completion& completion) {
         SceFiosStat stat{};
-        if (const std::int32_t error = Fios::StatPath(target, stat)) {
+        if (const std::int32_t error = Fios::StatPath(Fios::ResolveOverlay(target, 0), stat)) {
             completion.error = error;
         } else if ((stat.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0) {
             completion.error = SCE_FIOS_ERROR_NOT_A_FILE;
@@ -137,7 +161,7 @@ static SceFiosOp QueryStat(const SceFiosOpAttr* attr, const char* path, SceFiosS
     const std::string target = info.path;
     return Fios::Submit(attr, std::move(info), [target, outStatus](Fios::Completion& completion) {
         SceFiosStat stat{};
-        if (const std::int32_t error = Fios::StatPath(target, stat)) {
+        if (const std::int32_t error = Fios::StatPath(Fios::ResolveOverlay(target, 0), stat)) {
             completion.error = error;
         } else if (outStatus == nullptr || !Fios::CopyOut(outStatus, &stat, sizeof(stat))) {
             completion.error = SCE_FIOS_ERROR_BAD_PTR;
