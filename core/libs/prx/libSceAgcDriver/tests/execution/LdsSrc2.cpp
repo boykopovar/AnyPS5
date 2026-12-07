@@ -289,6 +289,13 @@ std::uint32_t ExpectedOpResult(std::uint32_t op, std::uint32_t a, std::uint32_t 
     }
 }
 
+void SpreadInactiveLanes(bool secondAddress) {
+    for (std::uint32_t tid = 1; tid < Threads; ++tid) {
+        Input[tid * Inputs] = 0x400u + tid * 0x10u;
+        if (secondAddress) Input[tid * Inputs + 2] = 0x408u + tid * 0x10u;
+    }
+}
+
 void CheckAddressOffsetAllOpsPass(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, const std::string& label, bool misalign) {
     constexpr std::array<const char*, Operations> names{
         "ds_add_src2_u32", "ds_sub_src2_u32", "ds_rsub_src2_u32", "ds_inc_src2_u32",
@@ -387,6 +394,7 @@ void CheckAddressOffsetEdges(AgcDriver::VulkanDevice& device) {
     const auto compiled8 = Compile(device, AddressEdgeCode, std::nullopt, 8192u);
     for (const auto& entry : cases) {
         Input.fill(0u);
+        SpreadInactiveLanes(true);
         Input[0] = entry.address;
         Input[1] = entry.valA;
         Input[2] = entry.addrB;
@@ -430,6 +438,7 @@ void CheckPlainMisalignedAndBounds(AgcDriver::VulkanDevice& device) {
     const auto compiled4 = Compile(device, PlainMisalignedCode, std::nullopt, 4096u);
     for (const auto& entry : cases) {
         Input.fill(0u);
+        SpreadInactiveLanes(false);
         Input[0] = entry.address;
         Input[1] = 0xbfc00000u;
         Input[2] = 0x40200000u;
