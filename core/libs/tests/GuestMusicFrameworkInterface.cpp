@@ -1,5 +1,4 @@
 #include "prx/libSceMusicFrameworkInterface/libSceMusicFrameworkInterface.hpp"
-#include "prx/libSceMediaFrameworkInterface/include/InventoryExports.hpp"
 
 #include <array>
 #include <cstddef>
@@ -84,8 +83,7 @@ int main() {
     Require(sceMusicFwUnregisterNotifyMessage(badHandle) == mediaNotInitialized);
     Require(sceMusicFwGetVolume2(out) == mediaNotInitialized);
 
-    std::uint64_t mediaParam = 0;
-    Require(sceMediaFwInitialize(&mediaParam) == 0);
+    Require(sceMusicFwInitialize2(initParam) == 0);
     std::int32_t newHandle = 0;
     Require(sceMusicFwAddSrc(out, out, &newHandle) == 0);
     Require(newHandle != 0);

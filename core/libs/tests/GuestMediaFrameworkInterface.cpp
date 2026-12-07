@@ -54,6 +54,12 @@ int main() {
     Require(sceMediaFwAddSrc(out, out, out) == notInitialized);
 
     std::uint64_t initParam = 0;
+    Require(libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch(nullptr, false) == invalidArgument);
+    Require(libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch(&initParam, true) == invalidArgument);
+    Require(sceMediaFwAddSrc(out, out, out) == notInitialized);
+    Require(libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch(&initParam, false) == 0);
+    Require(sceMediaFwFinalize() == 0);
+    Require(sceMediaFwAddSrc(out, out, out) == notInitialized);
     Require(sceMediaFwInitialize(&initParam) == 0);
 
     std::int32_t newHandle = 0;

@@ -6,7 +6,7 @@
 
 ## change X9GN6gWabWM, sceMusicFwGetVolume2 and sceMusicFwInitialize2
 
-- [all 37 sceMusicFw exports and the X9GN6gWabWM alias](../../../core/libs/prx/libSceMusicFrameworkInterface/Export.cpp) (libSceMusicFrameworkInterface) - argument counts, widths and validation follow the 12.70 `libSceMusicFrameworkInterface.sprx` disassembly (sha256 `6d7f951cf78c979bd12f0902d0001afb60258fc08c48674d8638dd38ff7c72c1`, read from disassembly, not measured on a console): null pointers and message sizes above `0x40000` return `0x81797001`, unknown 32-bit handles return `0x81797003`. Twenty-eight exports forward to the same-shaped `sceMediaFw*` export, returning real results now that the media backend implements its init gate, source registry and stored per-handle state; `GetLoop` replicates the firmware 4-byte temporary copy. Media results go through the firmware error table, whose 14 pairs were read from the module rodata (exact key match, `0x81790FFF` default). Seven exports throw past validation; `Initialize` and `Initialize2` reset the handle set and return 0.
+- [all 37 sceMusicFw exports and the X9GN6gWabWM alias](../../../core/libs/prx/libSceMusicFrameworkInterface/Export.cpp) (libSceMusicFrameworkInterface) - argument counts, widths and validation follow the 12.70 `libSceMusicFrameworkInterface.sprx` disassembly (sha256 `6d7f951cf78c979bd12f0902d0001afb60258fc08c48674d8638dd38ff7c72c1`, read from disassembly, not measured on a console): null pointers and message sizes above `0x40000` return `0x81797001`, unknown 32-bit handles return `0x81797003`. Twenty-eight exports forward to the same-shaped `sceMediaFw*` export; `GetLoop` replicates the firmware 4-byte temporary copy. Media results go through the firmware error table, whose 14 pairs were read from the module rodata (exact key match, `0x81790FFF` default). Seven exports throw past validation; `Initialize` and `Initialize2` pass `{0x18, 0x3F, 0x2BC}` or the caller's two values to the media `S8+GY2JSXnA` initializer, then reset the handle set.
 
 ## add Functional
 
@@ -14,6 +14,10 @@
 - [sceMusicFwAddSrc, sceMusicFwRegisterNotifyMessage, sceMusicFwSendMessageAsynchronously and sceMusicFwSendMessageSynchronously](../../../core/libs/prx/libSceMusicFrameworkInterface/Export.cpp) (libSceMusicFrameworkInterface) - only the positions the 12.70 disassembly checks are settled: three null-checked pointers for `AddSrc`; first- and third-pointer null checks for `RegisterNotifyMessage`; and for the two senders a 32-bit message formatted into the payload prefix, a data pointer with a `0x40000`-bounded size, a second bounded size and two trailing pointers for the synchronous form versus one trailing pointer and no second-size check for the asynchronous form. Roles beyond those checks are unverified; the remaining parameters are positional placeholders.
 
 # libSceMediaFrameworkInterface
+
+## add Functional
+
+- [libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch](../../../core/libs/prx/libSceMediaFrameworkInterface/Export.cpp) (libSceMediaFrameworkInterface) - from the 12.70 disassembly, not measured on a console: an `sceMediaFwInitialize` variant that runs the same internal initializer with a mode byte of 1 instead of 0, and returns `0x81790001` for a null parameter or a non-zero second argument. Like `sceMediaFwInitialize` it only opens the init gate: the parameter block and the mode byte are ignored, and failures of the initializer's sub-steps are not modelled. The name is unresolved.
 
 ## change [Additional callable exports]
 

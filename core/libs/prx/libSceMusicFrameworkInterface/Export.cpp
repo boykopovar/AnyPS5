@@ -7,6 +7,7 @@
 #include <cstddef>
 #include <mutex>
 #include <set>
+#include <stdexcept>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
 
@@ -16,6 +17,9 @@ constexpr int ErrorInvalidArgument = static_cast<int>(0x81797001u);
 constexpr int ErrorUnknownHandle = static_cast<int>(0x81797003u);
 constexpr std::size_t MessageSizeLimit = 0x40000;
 constexpr std::int32_t AllChannelsHandle = 0x200;
+constexpr std::uint64_t MediaParamSize = 0x18;
+constexpr std::uint64_t DefaultMediaParam1 = 0x3F;
+constexpr std::uint32_t DefaultMediaParam2 = 0x2BC;
 
 std::mutex g_mutex;
 std::set<std::int32_t> g_handles;
@@ -60,6 +64,18 @@ int TranslateMediaResult(std::int32_t result) {
 void ResetHandles() {
     std::lock_guard lock(g_mutex);
     g_handles.clear();
+}
+
+int InitializeMedia(std::uint64_t value1, std::uint32_t value2) {
+    struct {
+        std::uint64_t size;
+        std::uint64_t value1;
+        std::uint32_t value2;
+        std::uint32_t reserved;
+    } param{MediaParamSize, value1, value2, 0};
+    const int result = libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch(&param, false);
+    ResetHandles();
+    return TranslateMediaResult(result);
 }
 
 } // namespace
@@ -224,14 +240,18 @@ int APS5_VABI sceMusicFwGetVolume2(void* output) {
 }
 
 int APS5_VABI sceMusicFwInitialize() {
-    ResetHandles();
-    return 0;
+    return InitializeMedia(DefaultMediaParam1, DefaultMediaParam2);
 }
 
 int APS5_VABI sceMusicFwInitialize2(const void* param) {
     if (param == nullptr) return ErrorInvalidArgument;
-    ResetHandles();
-    return 0;
+    std::uint64_t value1 = 0;
+    std::uint32_t value2 = 0;
+    if (!GuestCopyIn_nid_no_patch(&value1, param, sizeof(value1)) ||
+        !GuestCopyIn_nid_no_patch(&value2, static_cast<const std::byte*>(param) + 8, sizeof(value2))) {
+        throw std::invalid_argument("sceMusicFwInitialize2: unreadable parameter");
+    }
+    return InitializeMedia(value1, value2);
 }
 
 int APS5_VABI sceMusicFwIsPaused(std::int32_t handle, void* output) {

@@ -163,7 +163,7 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_PLJs4B6fCk0_nid_no_patch();
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_PY205YKjtSc_nid_no_patch();
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_QiZr1yU3Cqw_nid_no_patch();
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_Qku1cx0MTv8_nid_no_patch();
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch();
+int APS5_VABI libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch(const void* param, bool reserved);
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_SGrk1zDc8vI_nid_no_patch();
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_WBBO8yQhDP4_nid_no_patch();
 int APS5_VABI libSceMediaFrameworkInterfaceUnknown_WK_minus_HN0qxt0o_nid_no_patch();

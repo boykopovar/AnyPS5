@@ -889,8 +889,10 @@ int APS5_VABI libSceMediaFrameworkInterfaceUnknown_Qku1cx0MTv8_nid_no_patch() {
 }
 APS5_EXPORT("Qku1cx0MTv8", libSceMediaFrameworkInterfaceUnknown_Qku1cx0MTv8_nid_no_patch);
 
-int APS5_VABI libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+int APS5_VABI libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch(const void* param, bool reserved) {
+    if (param == nullptr || reserved) return ErrorInvalidArgument;
+    SetInitialized(true);
+    return 0;
 }
 APS5_EXPORT("S8+GY2JSXnA", libSceMediaFrameworkInterfaceUnknown_S8_plus_GY2JSXnA_nid_no_patch);
 
