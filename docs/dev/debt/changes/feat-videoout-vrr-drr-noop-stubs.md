@@ -1,0 +1,5 @@
+# libSceVideoOut
+
+## add Silent stubs
+
+- [sceVideoOutClearVrrMaster, sceVideoOutSetVrrMaster, sceVideoOutSysSetVrrSetting, sceVideoOutSetDrrMonitorCapability, sceVideoOutSysSetDrrPeg, sceVideoOutSysSetDrrPegRefreshRate, sceVideoOutSysUpdatePrivilege, sceVideoOutSetBlankAfterResume, sceVideoOutSysResetAtGpuReset](../../../core/libs/prx/libSceVideoOut/InventoryExports.cpp) (libSceVideoOut) - return 0 without reading any argument. The VRR/DRR group (ClearVrrMaster, SetVrrMaster, SysSetVrrSetting, SetDrrMonitorCapability, SysSetDrrPeg, SysSetDrrPegRefreshRate) configures variable and dynamic refresh rate on the console display controller; the host display stack handles VRR/DRR natively, so acknowledging the request is harmless. SysUpdatePrivilege refreshes privilege state the host grants unconditionally. SetBlankAfterResume controls post-resume blanking, a console power-management feature absent on the host. SysResetAtGpuReset reinitialises video output after a GPU reset; the host GPU driver handles its own recovery. The console's answers are unmeasured

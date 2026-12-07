@@ -77,7 +77,7 @@ int APS5_VABI sceVideoOutAdjustColor2_() {
 }
 
 int APS5_VABI sceVideoOutClearVrrMaster() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutConfigureLayout() {
@@ -333,7 +333,7 @@ int APS5_VABI sceVideoOutSetAlphaControl() {
 }
 
 int APS5_VABI sceVideoOutSetBlankAfterResume() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 static bool ValidContentRecord(const std::uint8_t* record) {
@@ -372,7 +372,7 @@ int APS5_VABI sceVideoOutSetToneMap_() {
 }
 
 int APS5_VABI sceVideoOutSetVrrMaster() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutSysAddSetModeEvent() {
@@ -557,7 +557,7 @@ int APS5_VABI sceVideoOutSysReadCrc() {
 }
 
 int APS5_VABI sceVideoOutSysResetAtGpuReset() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutSysSetColorMode() {
@@ -593,7 +593,7 @@ int APS5_VABI sceVideoOutSysUpdateDisplayParameter() {
 }
 
 int APS5_VABI sceVideoOutSysUpdatePrivilege() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutSysUpdateRenderingMode() {
@@ -944,7 +944,7 @@ int APS5_VABI sceVideoOutLatencyMeasureSetStartPointAuto() {
 }
 
 int APS5_VABI sceVideoOutSetDrrMonitorCapability() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutSysAddFlipEvent() {
@@ -1008,15 +1008,15 @@ int APS5_VABI sceVideoOutSysOpenPostProcessor() {
 }
 
 int APS5_VABI sceVideoOutSysSetDrrPeg() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutSysSetDrrPegRefreshRate() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceVideoOutSysSetVrrSetting() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 }
