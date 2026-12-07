@@ -14,7 +14,6 @@
 namespace {
 
 constexpr std::size_t ParserInterfaceBytes = 0x38;
-constexpr std::size_t ParserInterfaceMinimumBytes = 0x30;
 constexpr std::size_t MetadataFieldsOffset = 0x28;
 constexpr std::size_t MetadataFieldCountOffset = 0x4;
 constexpr std::size_t ValueTypeOffset = 0x0;
@@ -40,7 +39,7 @@ std::size_t ParserInterfaceObjectBytes(const void* object) {
     try {
         return GuestAllocations::GuestAllocationsUsableSize_nid_no_patch(object);
     } catch (const std::exception&) {
-        return ParserInterfaceMinimumBytes;
+        return ParserInterfaceBytes;
     }
 }
 
