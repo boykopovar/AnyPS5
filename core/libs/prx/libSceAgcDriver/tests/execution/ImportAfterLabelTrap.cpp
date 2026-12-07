@@ -249,9 +249,9 @@ bool Run(AgcDriver::VulkanDevice& device) {
 
     Require(joined() == nullptr, Text("a second import over a trapped image was made"));
     block.RemoveUpper();
-    Require(HostImportFor(context, address, HalfBytes) != nullptr, Text("the image's own import was lost with the memory next to it"));
     label();
     Require(trapped(), Text("a label stored an image for an import of memory that was unmapped"));
+    Require(HostImportFor(context, address, HalfBytes) != nullptr, Text("the image's own import was lost with the memory next to it"));
     block.AddUpper();
 
     Require(joined() == nullptr, Text("a third import over a trapped image was made"));

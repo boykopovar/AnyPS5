@@ -5769,6 +5769,10 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> HostImportsRefusedOverReadT
     auto& state = Imports();
     if (state.trapRefusalCount.load(std::memory_order_acquire) == 0) return {};
     std::lock_guard lock(state.mutex);
+    if (state.refreshedGeneration != GuestAllocations::GuestAllocationsGeneration_nid_postfix()) {
+        forgetTrapRefusals(state);
+        return {};
+    }
     std::vector<std::pair<std::uint64_t, std::uint64_t>> refused;
     refused.reserve(state.trapRefusals.size());
     for (const auto& [run, frame] : state.trapRefusals) refused.push_back(run);
