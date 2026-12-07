@@ -1277,6 +1277,7 @@ struct VulkanDevice::State {
         if (compileOnly && device != VK_NULL_HANDLE) {
             descriptorCache.reset();
             atomicLockTable.reset();
+            context.bufferPool.reset();
             bufferPool.reset();
             reinterpret_cast<PFN_vkDestroyDevice>(deviceProc(device, "vkDestroyDevice"))(device, nullptr);
             device = VK_NULL_HANDLE;
