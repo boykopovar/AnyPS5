@@ -186,6 +186,10 @@ int main(int argc, char** argv) {
         Require(queueWaitIdleCalls == 0, "f32 exp2 probe: the timed-out wait waited for the queue");
         Require(context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus")(context.device, fence) == VK_NOT_READY, "f32 exp2 probe: the timed-out wait released or signaled the fence");
         context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
+        if (argc == 2 && std::string_view(argv[1]) == "--f32-exp2") {
+            std::puts("f32 exp2 probe tests passed");
+            return 0;
+        }
         if (!supports(spv::CapabilityFloat16) || !supports(spv::CapabilityRoundingModeRTE) || !supports(spv::CapabilityDenormPreserve)) {
             std::puts("f16 NaN probe: skipped, the device has no native f16 with RTE rounding and kept denormals");
             return VulkanTestSkipped;
