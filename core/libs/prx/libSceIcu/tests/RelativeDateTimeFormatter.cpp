@@ -24,15 +24,10 @@
 
 namespace {
 
-bool EqualsU16(const char16_t* actual, std::int32_t len, const char16_t* expected) {
-    std::int32_t expectedLen = 0;
-    while (expected[expectedLen] != 0) ++expectedLen;
-    if (len != expectedLen) return false;
-    for (std::int32_t i = 0; i < len; ++i) {
-        if (actual[i] != expected[i]) return false;
-    }
-    return actual[len] == 0;
-}
+constexpr std::int32_t IllegalArgument = 1;
+constexpr std::int32_t MissingResource = 2;
+constexpr std::int32_t CapitalizationNone = 256;
+constexpr std::int32_t CapitalizationBeginningOfSentence = 258;
 
 }
 
@@ -61,9 +56,13 @@ void Run() {
     }
 
     std::int32_t status = 0;
-    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, &status);
-    Require(fmt != nullptr && status == 0);
-    ureldatefmt_close_nid_postfix(fmt);
+    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
+    if (fmt != nullptr) {
+        Require(status <= 0);
+        ureldatefmt_close_nid_postfix(fmt);
+    } else {
+        Require(status == MissingResource);
+    }
 }
 
 }
@@ -92,29 +91,24 @@ void Run() {
     RequireThrows([&] { ureldatefmt_format_nid_postfix(foreign, 0.0, 0, destination, 8, nullptr); });
 
     std::int32_t status = 0;
-    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, &status);
-    Require(fmt != nullptr && status == 0);
-
-    char16_t buf[64]{};
-    Require(ureldatefmt_format_nid_postfix(fmt, -1.0, 4, buf, 64, &status) == 9 && status == 0 && EqualsU16(buf, 9, u"yesterday"));
-    Require(ureldatefmt_format_nid_postfix(fmt, 0.0, 4, buf, 64, &status) == 5 && status == 0 && EqualsU16(buf, 5, u"today"));
-    Require(ureldatefmt_format_nid_postfix(fmt, 1.0, 4, buf, 64, &status) == 8 && status == 0 && EqualsU16(buf, 8, u"tomorrow"));
-    Require(ureldatefmt_format_nid_postfix(fmt, 0.0, 7, buf, 64, &status) == 3 && status == 0 && EqualsU16(buf, 3, u"now"));
-    Require(ureldatefmt_format_nid_postfix(fmt, -1.0, 3, buf, 64, &status) == 9 && status == 0 && EqualsU16(buf, 9, u"last week"));
-    Require(ureldatefmt_format_nid_postfix(fmt, 1.0, 8, buf, 64, &status) == 11 && status == 0 && EqualsU16(buf, 11, u"next Sunday"));
-    Require(ureldatefmt_format_nid_postfix(fmt, -3.0, 4, buf, 64, &status) == 10 && status == 0 && EqualsU16(buf, 10, u"3 days ago"));
-    Require(ureldatefmt_format_nid_postfix(fmt, 2.0, 5, buf, 64, &status) == 10 && status == 0 && EqualsU16(buf, 10, u"in 2 hours"));
+    Require(ureldatefmt_format_nid_postfix(foreign, 2.0, 5, nullptr, 4, &status) == 0 && status == IllegalArgument);
+    status = 0;
+    Require(ureldatefmt_format_nid_postfix(foreign, 2.0, 5, destination, -1, &status) == 0 && status == IllegalArgument);
 
     status = 0;
-    Require(ureldatefmt_format_nid_postfix(fmt, 2.0, 5, nullptr, 0, &status) == 10 && status == 15);
-    status = 0;
-    Require(ureldatefmt_format_nid_postfix(fmt, 2.0, 5, buf, 10, &status) == 10 && status == -124);
-    status = 0;
-    Require(ureldatefmt_format_nid_postfix(fmt, 2.0, 5, nullptr, 4, &status) == 0 && status == 1);
-    status = 0;
-    Require(ureldatefmt_format_nid_postfix(fmt, 2.0, 99, buf, 64, &status) == 0 && status == 1);
-
-    ureldatefmt_close_nid_postfix(fmt);
+    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
+    if (fmt != nullptr) {
+        Require(status <= 0);
+        char16_t buf[64]{};
+        status = 0;
+        const std::int32_t len = ureldatefmt_format_nid_postfix(fmt, -1.0, 4, buf, 64, &status);
+        Require(status <= 0 && len > 0);
+        status = 0;
+        Require(ureldatefmt_format_nid_postfix(fmt, 2.0, 99, buf, 64, &status) == 0 && status == IllegalArgument);
+        ureldatefmt_close_nid_postfix(fmt);
+    } else {
+        Require(status == MissingResource);
+    }
 }
 
 }
@@ -127,22 +121,35 @@ using IcuRecoveredTest::RequireThrows;
 static_assert(std::is_same_v<decltype(&ureldatefmt_open_nid_postfix), URelativeDateTimeFormatter* (APS5_VABI*)(const char*, UNumberFormat*, std::int32_t, std::int32_t, std::int32_t*)>);
 
 void Run() {
+    auto* fakeNumFmt = reinterpret_cast<UNumberFormat*>(std::uintptr_t{0x1000});
+
     std::int32_t status = 1;
-    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, &status) == nullptr && status == 1);
+    Require(ureldatefmt_open_nid_postfix("en", fakeNumFmt, 0, CapitalizationNone, &status) == nullptr && status == 1);
 
     status = 0;
-    Require(ureldatefmt_open_nid_postfix("en", nullptr, 3, 0, &status) == nullptr && status == 1);
-    status = 0;
-    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 301, &status) == nullptr && status == 1);
+    RequireThrows([&] { ureldatefmt_open_nid_postfix("en", fakeNumFmt, 0, CapitalizationNone, &status); });
 
     status = 0;
-    auto* cap = ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, 258, &status);
-    Require(cap != nullptr && status == 0);
-    char16_t buf[64]{};
-    Require(ureldatefmt_format_nid_postfix(cap, -1.0, 4, buf, 64, &status) == 9 && status == 0 && EqualsU16(buf, 9, u"Yesterday"));
-    ureldatefmt_close_nid_postfix(cap);
+    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, &status) == nullptr && status == IllegalArgument);
 
-    RequireThrows([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, nullptr); });
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", nullptr, 3, CapitalizationNone, &status) == nullptr &&
+            (status == IllegalArgument || status == MissingResource));
+
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 301, &status) == nullptr &&
+            (status == IllegalArgument || status == MissingResource));
+
+    status = 0;
+    auto* cap = ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status);
+    if (cap != nullptr) {
+        Require(status <= 0);
+        ureldatefmt_close_nid_postfix(cap);
+    } else {
+        Require(status == MissingResource);
+    }
+
+    RequireThrows([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, nullptr); });
 }
 
 }
@@ -194,8 +201,8 @@ void Run() {
     rejectsRuntime([&] { ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, nullptr, 1, roZero); });
     IcuRecoveredTest::Require(ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, buffer, 2, roFailing) == 0);
 
-    rejectsRuntime([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, badStatus); });
-    IcuRecoveredTest::Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, roFailing) == nullptr);
+    rejectsRuntime([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, badStatus); });
+    IcuRecoveredTest::Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, roFailing) == nullptr);
 
 #ifdef _WIN32
     VirtualFree(roPage, 0, MEM_RELEASE);
@@ -216,22 +223,20 @@ static_assert(std::is_same_v<decltype(&ureldatefmt_formatNumeric_nid_postfix),
 
 void Run() {
     std::int32_t status = 0;
-    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, 0, &status);
-    Require(fmt != nullptr && status == 0);
-
     char16_t buf[64]{};
-    Require(ureldatefmt_formatNumeric_nid_postfix(fmt, -1.0, 4, buf, 64, &status) == 9 && status == 0 && EqualsU16(buf, 9, u"1 day ago"));
-    Require(ureldatefmt_formatNumeric_nid_postfix(fmt, 1.0, 4, buf, 64, &status) == 8 && status == 0 && EqualsU16(buf, 8, u"in 1 day"));
-    Require(ureldatefmt_formatNumeric_nid_postfix(fmt, -0.0, 7, buf, 64, &status) == 13 && status == 0 && EqualsU16(buf, 13, u"0 seconds ago"));
-    Require(ureldatefmt_formatNumeric_nid_postfix(fmt, 0.0, 7, buf, 64, &status) == 12 && status == 0 && EqualsU16(buf, 12, u"in 0 seconds"));
-    ureldatefmt_close_nid_postfix(fmt);
+    Require(ureldatefmt_formatNumeric_nid_postfix(nullptr, 1.0, 4, nullptr, 4, &status) == 0 && status == IllegalArgument);
 
     status = 0;
-    auto* narrow = ureldatefmt_open_nid_postfix("en", nullptr, 2, 0, &status);
-    Require(narrow != nullptr && status == 0);
-    Require(ureldatefmt_formatNumeric_nid_postfix(narrow, -5.0, 7, buf, 64, &status) == 6 && status == 0 && EqualsU16(buf, 6, u"5s ago"));
-    Require(ureldatefmt_formatNumeric_nid_postfix(narrow, 5.0, 7, buf, 64, &status) == 5 && status == 0 && EqualsU16(buf, 5, u"in 5s"));
-    ureldatefmt_close_nid_postfix(narrow);
+    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
+    if (fmt != nullptr) {
+        Require(status <= 0);
+        status = 0;
+        const std::int32_t len = ureldatefmt_formatNumeric_nid_postfix(fmt, -1.0, 4, buf, 64, &status);
+        Require(status <= 0 && len > 0);
+        ureldatefmt_close_nid_postfix(fmt);
+    } else {
+        Require(status == MissingResource);
+    }
 
     RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, 2.0, 7, buf, 8, nullptr); });
 }

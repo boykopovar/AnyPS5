@@ -1,0 +1,41 @@
+#include "prx/libSceIcu/RelativeDateTimeFormatterBackend.hpp"
+#include "unicode/ureldatefmt.h"
+#include <cstdint>
+
+namespace Icu::RelativeDateTimeFormatterBackend {
+
+void* Open(const char* locale, void* nfToAdopt, std::int32_t width, std::int32_t capitalizationContext,
+           std::int32_t* status) {
+    auto local = static_cast<UErrorCode>(*status);
+    URelativeDateTimeFormatter* fmt = ureldatefmt_open(
+        locale, static_cast<UNumberFormat*>(nfToAdopt), static_cast<UDateRelativeDateTimeFormatterStyle>(width),
+        static_cast<UDisplayContext>(capitalizationContext), &local);
+    *status = static_cast<std::int32_t>(local);
+    return fmt;
+}
+
+void Close(void* formatter) {
+    ureldatefmt_close(static_cast<URelativeDateTimeFormatter*>(formatter));
+}
+
+std::int32_t Format(const void* formatter, double offset, std::int32_t unit, char16_t* result,
+                    std::int32_t resultCapacity, std::int32_t* status) {
+    auto local = static_cast<UErrorCode>(*status);
+    const std::int32_t len = ureldatefmt_format(
+        static_cast<const URelativeDateTimeFormatter*>(formatter), offset, static_cast<URelativeDateTimeUnit>(unit),
+        result, resultCapacity, &local);
+    *status = static_cast<std::int32_t>(local);
+    return len;
+}
+
+std::int32_t FormatNumeric(const void* formatter, double offset, std::int32_t unit, char16_t* result,
+                           std::int32_t resultCapacity, std::int32_t* status) {
+    auto local = static_cast<UErrorCode>(*status);
+    const std::int32_t len = ureldatefmt_formatNumeric(
+        static_cast<const URelativeDateTimeFormatter*>(formatter), offset, static_cast<URelativeDateTimeUnit>(unit),
+        result, resultCapacity, &local);
+    *status = static_cast<std::int32_t>(local);
+    return len;
+}
+
+}

@@ -910,6 +910,7 @@ set(ICU_RECOVERED_SOURCES
     NumberingSystem.cpp
     PluralRules.cpp
     RelativeDateTimeFormatter.cpp
+    RelativeDateTimeFormatterBackend.cpp
     ResourceBundle.cpp
     ResourceUtf8.cpp
     StringSearch.cpp
