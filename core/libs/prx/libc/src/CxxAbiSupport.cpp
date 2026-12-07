@@ -153,7 +153,15 @@ int APS5_VABI _ZSt13_Execute_onceRSt9once_flagPFiPvS1_PS1_ES1__nid_postfix(
         throw;
     }
     lock.lock();
-    if (initialized) writeFlag(1);
+    if (initialized) {
+        try {
+            writeFlag(1);
+        } catch (...) {
+            running.erase(flag);
+            changed.notify_all();
+            throw;
+        }
+    }
     running.erase(flag);
     changed.notify_all();
     return initialized ? 1 : 0;
