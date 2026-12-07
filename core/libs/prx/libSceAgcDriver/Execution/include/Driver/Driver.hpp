@@ -236,6 +236,11 @@ private:
     static bool drawCacheIndirect();
     static bool drawCachePushWord();
     static bool verifyDrawPushWord();
+    void chargeDrawEntry(DrawEntry& entry);
+    void dischargeDrawEntry(DrawEntry& entry);
+    void replaceDrawEntry(std::shared_ptr<DrawEntry>& entry, std::shared_ptr<DrawEntry> replacement);
+    void promoteDrawEntry(std::shared_ptr<DrawEntry>& entry, std::span<const std::size_t> ranks, std::span<const std::shared_ptr<DispatchVariant>> matched);
+    void trimDrawCache();
     void accountDrawVariant(const DispatchVariant& variant, bool added);
     void insertDrawEntry(std::uint64_t key, std::vector<std::shared_ptr<DispatchVariant>>& fresh, std::shared_ptr<const DrawDecode> decode, std::uint64_t shape = 0, bool replaceShape = false);
     bool admitDrawKey(std::uint64_t key, std::uint64_t shape);
