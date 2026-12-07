@@ -7696,6 +7696,7 @@ void ShaderResources::resolveImageTables() {
                 if (reusable) record(element) = isCandidate(element) ? candidateEntry(element) : ReusedTableElement{{}, {}, {}, 0, false, true, error.what()};
                 continue;
             }
+            bool liveEntry = false;
             if (reusable && isCandidate(element)) {
                 record(element) = candidateEntry(element);
             } else if (reusable) {
@@ -7708,10 +7709,12 @@ void ShaderResources::resolveImageTables() {
                     fresh.shareable &= looked->resource.baseAddress == sampled.resource.baseAddress && looked->bytes == sampled.guestBytes;
                 } else {
                     record(element) = ReusedTableElement{{}, {}, {}, 0, firstLayer, false, {}, true};
+                    liveEntry = true;
                 }
             }
             if (!representativeNeeded.empty() && representativeNeeded[element]) representativeSources.emplace(element, sampled.resource);
             fresh.bound[element] = bind(element, sampled.words, std::move(texture), sampled.resource, sampled.guestBytes, firstLayer);
+            unresolvedLiveTableEntry |= liveEntry && !fresh.bound[element].empty();
         }
         for (const auto element : substitutes) {
             const auto representative = representatives[element];
