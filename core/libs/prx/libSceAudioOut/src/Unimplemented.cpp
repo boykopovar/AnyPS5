@@ -13,7 +13,6 @@ int APS5_VABI sceAudioOutOpenEx(void) {
 }
 
 int APS5_VABI sceAudioOutSetSystemDebugState(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -28,7 +27,6 @@ int APS5_VABI sceAudioOutGetSimulatedHandleStatusInfo2(void) {
 }
 
 int APS5_VABI sceAudioOutChangeAppModuleState(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -42,12 +40,10 @@ int APS5_VABI sceAudioOutGetSimulatedBusUsableStatusByBusType(void) {
 }
 
 int APS5_VABI sceAudioOutAttachToApplicationByPid(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutDetachFromApplicationByPid(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -100,112 +96,90 @@ int APS5_VABI sceAudioOutSetPadSpkVolume(std::int32_t, std::int32_t) {
 }
 
 int APS5_VABI sceAudioOutSetPadJackVolume(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutSetUsbVolume(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutSetCaesarVolume(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutSetHeadphoneOutMode(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutGetFocusEnablePid(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutSetVolumeDown(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutSetChatBalance(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutSetRecMode(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutSetAllMute(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutSetSparkEQ(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutArbitrationInitialize(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2ArbitrationInitialize(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutEnable3DAudioByArbitration(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutAssignHRTF(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutEnable3DAudioForUser(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutEnableMonoHpOutput(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutEnableTVVirtual(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutEnableTVCorrection(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutEnableVrControllerLowPowerMode(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutEnableCinematicVrRotation(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutCustomHrtfIsExist(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOutExConfigureOutputMode(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -225,7 +199,6 @@ int APS5_VABI sceAudioOutExGetOutputInfo(void) {
 }
 
 int APS5_VABI sceAudioOutSysConfigureOutputMode(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
@@ -250,57 +223,46 @@ int APS5_VABI sceAudioOutSysGetOutputInfo(void) {
 }
 
 int APS5_VABI sceAudioOut2MbusInit(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusSetPortConnections(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusSetConnections(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusSetPortStatuses(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusSetHeadphoneOutMode(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusUserLoginFor3DAudio(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusSetDeviceConnections(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusSetMorpheusParam(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusSetCaesarParam(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2MbusSetSparkParam(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 
 int APS5_VABI sceAudioOut2AllAudioMainToHeadphoneForDiag(void) {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
 }
 

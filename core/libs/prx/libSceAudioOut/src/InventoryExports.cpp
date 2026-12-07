@@ -6,19 +6,19 @@
 extern "C" {
 
 int APS5_VABI sceAudioOut2GetSystemDebugState() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2SetHrtfIdForCronos() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2SetSpeakerInfo() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2SetTvCorrectionInfo() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 }
@@ -63,7 +63,7 @@ int APS5_VABI sceAudioOut2GetLoContextHandle() {
 }
 
 int APS5_VABI sceAudioOut2SetDebugAudioMode() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI libSceAudioOutUnknown_DEpjrJh_minus_flc_nid_no_patch() {
@@ -130,7 +130,7 @@ int APS5_VABI libSceAudioOutUnknown_f3xQNbru2m8_nid_no_patch() {
 APS5_EXPORT("f3xQNbru2m8", libSceAudioOutUnknown_f3xQNbru2m8_nid_no_patch);
 
 int APS5_VABI sceAudioOut2EnableTVVirtual() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI libSceAudioOutUnknown_gaUU6uC15vs_nid_no_patch() {
@@ -158,7 +158,7 @@ int APS5_VABI libSceAudioOutUnknown_rSyeebu6wWI_nid_no_patch() {
 APS5_EXPORT("rSyeebu6wWI", libSceAudioOutUnknown_rSyeebu6wWI_nid_no_patch);
 
 int APS5_VABI sceAudioOut2AssignHRTF() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI libSceAudioOutUnknown_spvw78DsDzU_nid_no_patch() {
@@ -186,35 +186,35 @@ APS5_EXPORT("yt9g5kdJy1o", libSceAudioOutUnknown_yt9g5kdJy1o_nid_no_patch);
 extern "C" {
 
 int APS5_VABI sceAudioOut2CustomHrtfIsExist() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2Enable3DAudioForUserForCronos() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2EnableCinematicVrRotation() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2EnableMonoHpOutput() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2EnableTVCorrection() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2SetHearingAssist() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2SetSparkEQ() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 int APS5_VABI sceAudioOut2SetSpeakerInfoForCronos() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 
 }
