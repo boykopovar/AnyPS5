@@ -362,6 +362,8 @@ struct AddressStoreStats {
 AddressStoreStats AddressStoreCounters();
 // Bytes of writable GPU copies written back through a GPU readback since the process started.
 std::uint64_t CopyReadbackBytes();
+// Tests only: reads a writable copy back even when its buffer is already in cached host memory.
+void ForceCopyReadback(bool force);
 std::uint64_t SnapshotMismatches();
 struct HeapMirrorHold {
     std::uint64_t mirrors = 0;

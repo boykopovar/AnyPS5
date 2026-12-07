@@ -142,6 +142,8 @@ void ExecuteTests() {
         {"above 16 MiB", LargeGroups, LargeGroups * 64u, 0, 0, LargeGroups * 64u, LargeGroups * 64u, false},
     }};
     const bool hleEnabled = std::getenv("APS5_NO_COPY_HLE") == nullptr;
+    // The copy buffers are normally in cached host memory, where the driver reads them directly.
+    AgcDriver::Graphics::ForceCopyReadback(true);
     for (const auto& item : cases) {
         const bool hle = item.hle && hleEnabled;
         for (std::size_t i = 0; i < Source.size(); ++i) Source[i] = static_cast<std::uint32_t>(i) * 2654435761u + 1u;
