@@ -106,6 +106,7 @@ constexpr std::uint32_t endProgram = 0xbf810000;
 constexpr std::uint32_t getregMode = 0xb9141801;
 constexpr std::uint32_t vAddF32 = 0x06000300;
 constexpr std::uint32_t vMulF32 = 0x10000300;
+constexpr std::uint32_t vMulLegacyF32 = 0x0e000300;
 constexpr std::uint32_t vFractF32 = 0x7e004000;
 constexpr std::uint32_t vCvtF32I32 = 0x7e000b00;
 constexpr std::uint32_t vCvtF32U32 = 0x7e000d00;
@@ -367,7 +368,7 @@ void verifyUntouchedFieldsStayAccepted() {
 
 void verifyUnmodelledDirectedRounding() {
     for (std::uint32_t directed = 1; directed < 4; ++directed) {
-        const std::array<std::uint32_t, 3> f32{roundMode(directed), vFractF32, endProgram};
+        const std::array<std::uint32_t, 3> f32{roundMode(directed), vMulLegacyF32, endProgram};
         expectRejected(f32, ShaderFloatMode{0xc0}, "does not model directed rounding", 4);
     }
 }
