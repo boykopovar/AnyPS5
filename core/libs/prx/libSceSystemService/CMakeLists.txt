@@ -144,7 +144,7 @@ if(BUILD_TESTING)
     endif()
     add_test_executable(guest_system_service_language_tests ${LIBS_INCLUDE_DIR}/tests/GuestSystemServiceLanguage.cpp)
     target_include_directories(guest_system_service_language_tests PRIVATE ${LIBS_INCLUDE_DIR})
-    target_link_libraries(guest_system_service_language_tests PRIVATE libSceSystemService libc)
+    target_link_libraries(guest_system_service_language_tests PRIVATE libSceSystemService libc system_service_host_locale)
     configure_windows_unwind(guest_system_service_language_tests)
     add_test(NAME guest_system_service_language COMMAND guest_system_service_language_tests)
     if(WIN32)
@@ -184,7 +184,10 @@ if(BUILD_TESTING)
                 "1,-,-,de_DE.UTF-8,lt:C:fr,auto,1"
                 "1,-,-,de_DE.UTF-8,lt:POSIX:fr,auto,1"
                 "1,-,-,de_DE.UTF-8,lt:C.UTF-8:fr,auto,1"
-                "2,-,-,de_DE.UTF-8,fr:C:de,auto,0")
+                "2,-,-,de_DE.UTF-8,fr:C:de,auto,0"
+                "2,-,-,fr_FR.UTF-8,-,-,0"
+                "4,-,-,en_US.UTF-8,de,-,0"
+                "1,-,-,C,-,-,1")
             string(REPLACE "," ";" languageAutoArguments "${languageAutoCase}")
             add_test(NAME guest_system_service_language_auto_${languageAutoIndex} COMMAND guest_system_service_language_auto_tests ${languageAutoArguments})
             set_tests_properties(guest_system_service_language_auto_${languageAutoIndex} PROPERTIES TIMEOUT 20)
