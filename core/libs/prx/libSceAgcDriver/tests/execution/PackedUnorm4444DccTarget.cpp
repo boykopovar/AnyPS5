@@ -72,13 +72,33 @@ constexpr std::array<std::array<float, 4>, 3> Triangle{{
     {-1.0f, -1.0f, 0.5f, 1.0f}, {3.0f, -1.0f, 0.5f, 1.0f}, {-1.0f, 3.0f, 0.5f, 1.0f}
 }};
 
-alignas(256) std::array<std::array<std::uint32_t, 64>, 4> Programs{};
+alignas(256) std::array<std::array<std::uint32_t, 64>, 5> Programs{};
 std::size_t programCount = 0;
 
 std::span<const std::uint32_t> Float32Program(std::array<float, 4> rgba) {
     Require(programCount < Programs.size(), "too many test programs");
     auto& code = Programs[programCount++];
     std::size_t at = 0;
+    for (std::uint32_t vgpr = 0; vgpr < 4u; ++vgpr) {
+        code[at++] = 0x7e0002ffu | ((4u + vgpr) << 17u);
+        code[at++] = std::bit_cast<std::uint32_t>(rgba[vgpr]);
+    }
+    code[at++] = 0xf800180fu;
+    code[at++] = 0x07060504u;
+    code[at++] = 0xbf810000u;
+    return std::span<const std::uint32_t>(code.data(), at);
+}
+
+std::span<const std::uint32_t> StoringFloat32Program(std::array<float, 4> rgba) {
+    Require(programCount < Programs.size(), "too many test programs");
+    auto& code = Programs[programCount++];
+    std::size_t at = 0;
+    code[at++] = 0x7e000200u;
+    code[at++] = 0x7e020201u;
+    code[at++] = 0x7e0402ffu;
+    code[at++] = 0x0f0f0f0fu;
+    code[at++] = 0xdc708000u;
+    code[at++] = 0x007d0200u;
     for (std::uint32_t vgpr = 0; vgpr < 4u; ++vgpr) {
         code[at++] = 0x7e0002ffu | ((4u + vgpr) << 17u);
         code[at++] = std::bit_cast<std::uint32_t>(rgba[vgpr]);
@@ -171,7 +191,7 @@ AgcDriver::Graphics::ColorTarget DecodeTarget(const Block& block, const Block& k
     return color;
 }
 
-void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const std::function<void()>& beforeDraw = {}) {
+void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarget& color, std::uint32_t exportFormat, std::span<const std::uint32_t> pixelCode, const std::function<void()>& beforeDraw = {}, const std::vector<std::uint32_t>& pixelUserData = {}) {
     const auto target = device.Target();
     constexpr std::uint32_t waveSize = 64;
     std::vector<std::uint32_t> vertexUserData(4, 0u);
@@ -218,7 +238,7 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     const std::array<ShaderRecompiler::MemoryRegion, 1> pixelMemory{{{codeAddress, std::as_bytes(pixelCode)}}};
     ShaderRecompiler::RecompileRequest fragment{
         {ShaderStage::Fragment, codeAddress, pixelCode, 0, {}},
-        {waveSize, 0, {}, std::nullopt, AgcDriver::Graphics::DecodePixelStageInfo(context, {}), std::nullopt, pixelMemory},
+        {waveSize, 0, pixelUserData, std::nullopt, AgcDriver::Graphics::DecodePixelStageInfo(context, {}), std::nullopt, pixelMemory},
         target,
         PixelPushLayout(vertexPush, target)
     };
@@ -228,7 +248,8 @@ void Draw(AgcDriver::VulkanDevice& device, const AgcDriver::Graphics::ColorTarge
     fragment.shader.code = snapshot.code;
     fragment.context.pixel = AgcDriver::Graphics::DecodePixelStageInfo(context, AgcDriver::Graphics::ExportMappings(state));
     fragment.context.pixel->targetExportPacking = AgcDriver::Graphics::ExportPackings(state);
-    const ShaderRecompiler::SrtRuntime runtime{};
+    ShaderRecompiler::SrtRuntime runtime{};
+    runtime.userData = pixelUserData;
     const auto invocation = AgcDriver::DriverDetail::InvocationFor(snapshot, 0, fragment);
     const auto pixelResult = invocation.Materialize(*invocation.Capture(runtime));
     const std::array<AgcDriver::Graphics::CompiledShader, 2> shaders{{
@@ -396,6 +417,22 @@ void BlendTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std:
     }
 }
 
+void BlendStoreRefusalTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::uint32_t swap) {
+    auto color = DecodeTarget(block, keys, swap);
+    color.blendProxy = true;
+    std::memset(block.data, 0x5a, block.bytes);
+    std::memset(keys.data, 0x40, KeyBytes);
+    const auto storing = StoringFloat32Program({1.0f / 15.0f, 2.0f / 15.0f, 7.0f / 15.0f, 14.0f / 15.0f});
+    const std::vector<std::uint32_t> userData{static_cast<std::uint32_t>(block.Address()), static_cast<std::uint32_t>(block.Address() >> 32u)};
+    try {
+        Draw(device, color, Float32Export, storing, {}, userData);
+    } catch (const std::exception& error) {
+        Require(std::string(error.what()).find("through its proxy while the draw's shaders store into the same surface") != std::string::npos, std::string("a blend through the proxy with an address store into the target was refused for another reason: ") + error.what());
+        return;
+    }
+    throw std::runtime_error("a blend through the 4_4_4_4 proxy was accepted while the draw's shader stores through a guest address into the target");
+}
+
 bool PendingKeyFillTests(AgcDriver::VulkanDevice& device, Block& block, Block& keys, std::span<const std::pair<std::uint32_t, std::uint32_t>> swaps, std::span<const std::uint32_t> distinctChannels) {
     const ColorTargetLayout layout(Width, Height, ColorTileMode::RenderTarget, 2);
     std::uint32_t seed = 2000;
@@ -451,6 +488,7 @@ int main() {
         if (std::getenv("APS5_NO_RESIDENT_TARGETS") == nullptr) {
             BlendTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
             BlendTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
+            BlendStoreRefusalTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps.front().first);
         }
         MetadataPassTests(*device, alphaHigh, alphaHighKeys, alphaHighSwaps, distinctChannels);
         MetadataPassTests(*device, alphaLow, alphaLowKeys, alphaLowSwaps, distinctChannels);
