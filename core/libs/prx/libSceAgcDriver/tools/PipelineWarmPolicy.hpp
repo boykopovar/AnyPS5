@@ -112,6 +112,13 @@ inline bool MayStart(std::uint64_t availableBytes, const Options& options) {
     return availableBytes > options.reserveMiB * MiB;
 }
 
+enum class JournalOutcome { Done, Failed, Uncovered };
+
+inline JournalOutcome JudgeJournal(bool headerValid, std::uint64_t failed, std::uint64_t rejected) {
+    if (!headerValid || failed != 0) return JournalOutcome::Failed;
+    return rejected != 0 ? JournalOutcome::Uncovered : JournalOutcome::Done;
+}
+
 #ifndef _WIN32
 inline void LowerProcessPriority(int niceness) {
     errno = 0;
