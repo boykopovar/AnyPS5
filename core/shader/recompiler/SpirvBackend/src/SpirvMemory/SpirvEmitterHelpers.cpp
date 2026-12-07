@@ -54,11 +54,10 @@ const ShaderWorkgroupInputInfo* ShaderWorkgroupInput(const SpirvEmitterState& st
     }
 }
 
-std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool computeDerivatives, bool spannedWave, std::uint32_t laneCount) {
-    const std::uint32_t derivativeDefault = computeDerivatives ? 2u : 1u;
+std::array<std::uint32_t, 3> WorkgroupLocalSize(const ShaderWorkgroupInputInfo& workgroup, bool, bool spannedWave, std::uint32_t laneCount) {
     std::array<std::uint32_t, 3> size {
-        workgroup.threadsNum[0] != 0u ? workgroup.threadsNum[0] : derivativeDefault,
-        workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : derivativeDefault,
+        workgroup.threadsNum[0] != 0u ? workgroup.threadsNum[0] : 1u,
+        workgroup.threadsNum[1] != 0u ? workgroup.threadsNum[1] : 1u,
         workgroup.threadsNum[2] != 0u ? workgroup.threadsNum[2] : 1u};
     if (spannedWave) {
         size = {64u, 1u, 1u};

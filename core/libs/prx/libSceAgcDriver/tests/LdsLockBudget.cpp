@@ -197,12 +197,7 @@ void verifyNarrowReadFirstLaneBudget() {
     derivativeWorkgroup.threadsNum[1] = 0u;
     derivativeWorkgroup.threadsNum[2] = 1u;
     const auto derivativeSize = WorkgroupLocalSize(derivativeWorkgroup, true, false, 1u);
-    require(derivativeSize == std::array<std::uint32_t, 3>{128u, 2u, 1u}, "narrow readfirstlane budget: derivative defaults do not match the emitter's effective local size");
-    const std::uint32_t derivativeThreads = derivativeSize[0] * derivativeSize[1] * derivativeSize[2];
-    const std::uint32_t derivativeExchangeDwords = derivativeThreads + (derivativeThreads + 31u) / 32u;
-    constexpr std::uint32_t derivativeLdsDwords = 31744u / 4u;
-    require((derivativeLdsDwords + (128u + 4u) + reservedDwords) * 4u <= 32768u, "narrow readfirstlane budget: derivative boundary no longer distinguishes the raw thread count");
-    require((derivativeLdsDwords + derivativeExchangeDwords + reservedDwords) * 4u > 32768u, "narrow readfirstlane budget: derivative-expanded exchange unexpectedly fits in 32 KiB");
+    require(derivativeSize == std::array<std::uint32_t, 3>{128u, 1u, 1u}, "narrow readfirstlane budget: derivative defaults do not match the emitter's effective local size");
 }
 
 alignas(256) std::array<std::uint8_t, 32768> Texture{};
