@@ -185,6 +185,7 @@ public:
             VkPhysicalDeviceFeatures enabled{};
             enabled.shaderInt64 = VK_TRUE;
             enabled.shaderInt16 = supported.features.shaderInt16;
+            enabled.shaderSampledImageArrayDynamicIndexing = VK_TRUE;
             const float priority = 1;
             VkDeviceQueueCreateInfo queue{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
             queue.queueFamilyIndex = family;
@@ -647,6 +648,11 @@ public:
     }
     BindlessPrepared Prepare(const DeviceImageKeys::Key& key) override {
         ++prepares;
+        if (std::exchange(settleOnPrepare, false)) {
+            producer.reset();
+            producers.clear();
+            ++producerSerial;
+        }
         const auto image = key[0] & 0xffffu;
         Require(image < DistinctImages, "the test T# names no test image");
         if (key[2] == RefusedMode) throw std::runtime_error("AGC graphics: the test resolver refuses this T#");
@@ -685,7 +691,14 @@ public:
         return std::none_of(notCurrent.begin(), notCurrent.end(), [&](std::uint32_t image) { return resolution.owner == owners[image]; });
     }
     void ScanProducers(std::span<BindlessProducerQuery> queries) override {
-        for (auto& query : queries) query.pending = producer && query.begin <= *producer && *producer < query.end;
+        if (std::exchange(settleOnScan, false)) {
+            producer.reset();
+            ++producerSerial;
+        }
+        for (auto& query : queries) {
+            query.pending = (producer && query.begin <= *producer && *producer < query.end) ||
+                std::ranges::any_of(producers, [&](std::uint64_t address) { return query.begin <= address && address < query.end; });
+        }
     }
     std::optional<std::uint64_t> ProducerSerial() override { return producerSerial; }
     bool RefreshGeneration(BindlessPrepared& prepared) override {
@@ -707,10 +720,13 @@ public:
     std::set<std::uint32_t> reused;
     std::set<std::uint32_t> dcc;
     std::optional<std::uint64_t> producer;
+    std::set<std::uint64_t> producers;
     std::uint64_t producerSerial = 0;
     bool refuseWhilePending = false;
     std::set<std::uint32_t> notCurrent;
     bool moveInCurrent = false;
+    bool settleOnPrepare = false;
+    bool settleOnScan = false;
 
 private:
     const Images& images;
@@ -1041,7 +1057,7 @@ void stormTests(const Device& device) {
         const auto before = fixture.table->Totals();
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x800u);
-        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         fixture.Dispatch(recorder, 0x801u);
         Present(service, recorder);
         const auto ring = fixture.table->Totals();
@@ -1072,7 +1088,7 @@ void stormTests(const Device& device) {
         const auto createdBefore = service.Totals().created;
         service.Serve(served, recorder);
         fixture.Dispatch(recorder, 0x900u + frames * 2u);
-        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT);
+        AgcDriver::Graphics::RecordMemoryBarrier(fixture.context, recorder.Commands(), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
         fixture.Dispatch(recorder, 0x901u + frames * 2u);
         Present(service, recorder);
         const auto after = fixture.table->Totals();
@@ -1152,6 +1168,7 @@ void servingTests(const Device& device) {
         }
         for (auto record = begin; record < end; ++record) Require(pass.present.contains(record), "record " + std::to_string(record) + " of the table being served is missing from the key table");
         fixture.results = pass.results;
+        recorder.Keep(pass.results);
         fixture.Dispatch(recorder, 0xb00u + static_cast<std::uint32_t>(passes.size()));
         passes.push_back(std::move(pass));
     };
@@ -1299,6 +1316,11 @@ void pendingProducerTests(const Device& device) {
     const auto blocked = service.Find(key);
     Require(blocked && blocked->fault != 0u, "a pending producer with unchanged guest generation left the stale heap entry visible");
     Require(service.Find(control) == initialControl, "an unrelated heap entry changed when the producer was examined");
+    fixture.mask = 1u;
+    fixture.Dispatch(recorder, 0xc00u);
+    recorder.Sync();
+    Require(fixture.Check("pending producer lookup", [](std::uint32_t record) { return record == 1u; }) == 0u, "the GPU lookup after a pending-producer refusal did not read zero for the blocked key and the texel for the control");
+    fixture.mask = Fixture::Records - 1u;
 
     const auto commits = fixture.resolver->commits.load();
     service.Revalidate(recorder);
@@ -1328,8 +1350,44 @@ void pendingProducerTests(const Device& device) {
     Require(service.Find(laterKey).value().fault != 0u, "an initially blocked producer admitted a sampleable image");
     fixture.resolver->producer.reset();
     service.Revalidate(recorder);
-    Require(service.Find(laterKey).value().fault == 0u, "an initially blocked producer lost its retry range");
+    const auto laterValue = service.Find(laterKey).value();
+    Require(laterValue.fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, laterValue.slot), "an initially blocked producer lost its retry range");
+
+    const auto racedKey = fixture.Key(3u);
+    fixture.resolver->producer = fixture.resolver->Surface(3u);
+    fixture.resolver->refuseWhilePending = true;
+    fixture.resolver->settleOnScan = true;
+    const std::array raced{service.Register(fixture.Registration(3u, 1u))};
+    service.Serve(raced, recorder);
+    Require(!fixture.resolver->settleOnScan && service.Find(racedKey).has_value(), "the first refusal of a blocked producer did not scan the producers");
+    service.Revalidate(recorder);
+    const auto racedValue = service.Find(racedKey).value();
+    Require(racedValue.fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, racedValue.slot), "a producer change during the first refusal's scan lost the retry range");
     recorder.Sync();
+}
+
+void producerSettlesDuringServeTests(const Device& device) {
+    Fixture fixture(device);
+    Recorder recorder(fixture.context, device.Timeline());
+    recorder.Activate();
+    TextureService::Options options;
+    options.worker = false;
+    TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+    std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+    const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+    service.Serve(served, recorder);
+    const auto first = fixture.Key(0u);
+    const auto second = fixture.Key(1u);
+    const auto initialSecond = service.Find(second);
+    Require(service.Find(first).value().fault == 0u && initialSecond && initialSecond->fault == 0u, "both producer entries must initially resolve");
+    fixture.resolver->producers = {fixture.resolver->Surface(0u), fixture.resolver->Surface(1u)};
+    fixture.resolver->settleOnPrepare = true;
+    service.Serve(served, recorder);
+    Require(!fixture.resolver->settleOnPrepare && service.Find(first).value().fault != 0u, "the first key was not refused while its producer was pending at the scan");
+    const auto settled = service.Find(second);
+    Require(settled && settled->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, settled->slot), "a key whose producer settled during the serve was refused from the earlier scan");
+    recorder.Sync();
+    std::cout << "producer settled during a serve: a later key was rechecked instead of refused from the earlier scan\n";
 }
 
 void perUseTests(const Device& device) {
@@ -1878,17 +1936,17 @@ void r128Tests(const Device& device) {
     const std::uint64_t WideInterface = ResourceMaterializer::RegisterBindlessInterface(wide, wideModes);
     Require(Interface != WideInterface, "a 128-bit image interface shares its id with the 256-bit one");
     {
-        std::set<std::uint64_t> seen{WideInterface};
+        std::map<std::uint64_t, std::string> seen{{WideInterface, "the 256-bit image"}};
         const auto checkDistinct = [&](auto mutate, const char* label) {
             auto variant = wide;
             mutate(variant);
             const auto sameModesId = ResourceMaterializer::RegisterBindlessInterface(variant, wideModes);
-            Require(seen.insert(sameModesId).second, std::string("bindless interface id collided across ") + label + " with shared modes");
+            Require(seen.emplace(sameModesId, label).second, std::string("bindless interface id collided across ") + label + " with shared modes");
             const auto rebuiltModes = ResourceMaterializer::RuntimeImageModes(variant);
             if (!rebuiltModes.empty()) {
                 const auto rebuiltId = ResourceMaterializer::RegisterBindlessInterface(variant, rebuiltModes);
-                Require(rebuiltId != WideInterface, std::string("bindless interface id collided across ") + label + " with rebuilt modes");
-                seen.insert(rebuiltId);
+                const auto [owner, inserted] = seen.emplace(rebuiltId, label);
+                Require(inserted || owner->second == label, std::string("bindless interface id with rebuilt modes for ") + label + " collided with " + owner->second);
             }
         };
         checkDistinct([](ShaderRecompiler::ImageResource& v) { v.gathered = true; }, "gathered");
@@ -2030,7 +2088,9 @@ void stateConsistencyTests(const Device& device) {
             SetAllocationFailureCountdown_nid_no_patch(-1);
             Require(service.Find(key) == fixture.table->Find(key), "a failed bindless placement split host and shader keys");
             service.Serve(served, recorder);
-            Require(service.Find(key).has_value(), "a bindless entry could not retry failed placement");
+            const auto retried = service.Find(key);
+            Require(retried.has_value() && retried == fixture.table->Find(key), "a bindless entry could not retry failed placement");
+            Require(retried->fault == 0u && fixture.table->Heap().Live(DescriptorHeap::Array::SampledImages, retried->slot), "a retried bindless placement did not install a live sampled image");
             recorder.Sync();
         }
         Require(failed != 0u, "the fixture did not inject a bindless placement failure");
@@ -2270,6 +2330,32 @@ void stateConsistencyTests(const Device& device) {
         Require(service.Registrations().size() == options.maxIdleTables, "unserved primed tables could not be reclaimed");
         recorder.Sync();
     }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.lazy = true;
+        options.worker = false;
+        options.idleSubmits = 1u;
+        options.maxIdleTables = 2u;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        for (std::uint32_t index = 0u; index < 4u; ++index) static_cast<void>(service.Register(fixture.Registration(index, 1u)));
+        service.Revalidate(recorder);
+        Require(service.Registrations().size() == 4u, "the table limit reclaimed recent lazy registrations");
+        const auto recent = service.Register(fixture.Registration(4u, 1u));
+        Advance(recorder);
+        Advance(recorder);
+        const std::array<std::uint64_t, 1> served{recent};
+        service.Serve(served, recorder);
+        service.Revalidate(recorder);
+        const auto kept = service.Registrations();
+        Require(kept.size() == options.maxIdleTables, "unserved lazy registrations could not be reclaimed: " + std::to_string(kept.size()) + " kept");
+        Require(std::ranges::any_of(kept, [&](const AgcDriver::Graphics::BindlessTableRegistration& registration) { return registration == fixture.Registration(4u, 1u); }), "the table limit reclaimed a lazy registration served in the open batch");
+        Require(service.Register(fixture.Registration(0u, 1u)) != 0u && service.Registrations().size() == options.maxIdleTables + 1u, "a reclaimed lazy registration could not register again");
+        recorder.Sync();
+    }
     std::cout << "state consistency: resident-rewrite surface invalidation, lazy per-use refresh, replacement rollback, unmapped remap, prepared redecode, and idle table reclamation passed\n";
 }
 
@@ -2303,6 +2389,7 @@ int main(int argc, char** argv) {
         }
         if (mode == "--pending-producer") {
             pendingProducerTests(*device);
+            producerSettlesDuringServeTests(*device);
             return 0;
         }
         if (mode == "--committed") {

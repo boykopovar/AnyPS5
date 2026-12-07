@@ -326,6 +326,7 @@ int RunBindless(AgcDriver::VulkanDevice& device) {
         std::printf("split table call bindless run skipped, the device lacks %s\n", reason.c_str());
         return VulkanTestSkipped;
     }
+    std::uint32_t executed = 0;
     for (const auto [lanes, hostWave] : {std::pair{32u, 32u}, std::pair{64u, 32u}, std::pair{64u, 64u}}) {
         Lanes = lanes;
         Prepare();
@@ -345,8 +346,13 @@ int RunBindless(AgcDriver::VulkanDevice& device) {
         RunSplit(device, target, programs, false, false, 0, false, true);
         RunSplit(device, target, programs, true, false, 0, false, true);
         std::printf("bindless wave%u on host subgroup %u passed\n", lanes, target.subgroupSize);
+        ++executed;
     }
-    std::puts("split table call bindless run tests passed");
+    if (executed == 0u) {
+        std::printf("split table call bindless run skipped, the device runs neither a 32- nor a 64-lane host subgroup\n");
+        return VulkanTestSkipped;
+    }
+    std::printf("split table call bindless run tests passed, %u of 3 rows ran\n", executed);
     return 0;
 }
 

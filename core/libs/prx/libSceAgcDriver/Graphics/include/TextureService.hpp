@@ -285,6 +285,7 @@ private:
     BindlessResolution take(const DeviceImageKeys::Key& key);
     void replace(const DeviceImageKeys::Key& key, Recorder& recorder, Lock& lock, const BindlessPrepared* early = nullptr, bool producerPending = false);
     void scanProducers(std::span<const DeviceImageKeys::Key> keys);
+    bool pendingNow(const DeviceImageKeys::Key& key, bool pending, std::optional<std::uint64_t> scanned);
     BindlessResolution settle(const BindlessPrepared& prepared);
     void collectCommitted(BindlessPrepared& prepared);
     std::optional<BindlessStaleReason> memoryChange(std::uint64_t address, std::uint64_t bytes, std::uint64_t generation, const BindlessCommitted& committed);
@@ -350,6 +351,7 @@ private:
     std::uint64_t lastRecords = 0;
     std::uint64_t lastSeenClears = 0;
     std::uint64_t frame = 0;
+    std::uint64_t seenSerial = 0;
     Counts totals;
     Counts reported;
     std::uint64_t reportedOldPath = 0;
