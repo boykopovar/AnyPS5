@@ -810,7 +810,11 @@ struct VulkanDevice::State {
     // references to its objects.
     AgcDriver::Mutex computePipelinesMutex;
     std::map<ComputePipelineKey, std::shared_ptr<ComputePipelineObjects>> computePipelines;
-    std::map<ComputePipelineKey, std::shared_future<std::shared_ptr<ComputePipelineObjects>>> computePipelinesBuilding;
+    struct PendingComputeBuild {
+        std::shared_future<std::shared_ptr<ComputePipelineObjects>> result;
+        bool background;
+    };
+    std::map<ComputePipelineKey, PendingComputeBuild> computePipelinesBuilding;
     std::set<ComputePipelineKey> computePipelinesQueued;
     std::set<ComputePipelineKey> computePipelinesFailed;
     std::mutex prebuiltGraphicsKeysMutex;
@@ -3150,7 +3154,7 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
         if (state->computePipelines.contains(key) || state->computePipelinesBuilding.contains(key)) return false;
-        state->computePipelinesBuilding.emplace(key, building.get_future().share());
+        state->computePipelinesBuilding.emplace(key, State::PendingComputeBuild{building.get_future().share(), true});
     }
     std::shared_ptr<ComputePipelineObjects> objects;
     std::exception_ptr error;
@@ -3164,7 +3168,13 @@ bool VulkanDevice::ReplayComputePipeline(const ShaderRecompiler::RecompileResult
     }
     {
         std::lock_guard pipelines(state->computePipelinesMutex);
-        if (objects != nullptr) state->computePipelines.try_emplace(key, objects);
+        if (objects != nullptr) {
+            try {
+                state->computePipelines.try_emplace(key, objects);
+            } catch (...) {
+                error = std::current_exception();
+            }
+        }
         state->computePipelinesBuilding.erase(key);
     }
     if (error != nullptr) {
@@ -3275,7 +3285,7 @@ bool VulkanDevice::AwaitComputePipelineAhead(const ShaderRecompiler::RecompileRe
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
             if (state->computePipelines.contains(key) || state->computePipelinesFailed.contains(key)) return true;
-            if (const auto found = state->computePipelinesBuilding.find(key); found != state->computePipelinesBuilding.end()) building = found->second;
+            if (const auto found = state->computePipelinesBuilding.find(key); found != state->computePipelinesBuilding.end()) building = found->second.result;
             else if (!state->computePipelinesQueued.contains(key)) return true;
         }
         if (building.valid()) {
@@ -3962,6 +3972,9 @@ namespace {
 std::atomic<std::uint64_t> computePipelinesCreated{0};
 std::atomic<std::uint64_t> computePipelinesCreatedLocked{0};
 std::atomic<std::uint64_t> computePipelinesCreatedAhead{0};
+std::atomic<std::uint64_t> computePipelinesBackgroundFallbacks{0};
+std::atomic<std::uint64_t> computePipelinesJoined{0};
+std::atomic<void (*)(bool)> computeCreateHookForTest{nullptr};
 std::atomic<std::uint64_t> windowSelectDispatches{0};
 }
 
@@ -3970,7 +3983,11 @@ std::uint64_t VulkanDevice::WindowSelectDispatches() {
 }
 
 VulkanDevice::ComputePipelineCreation VulkanDevice::ComputePipelineCounts() {
-    return {computePipelinesCreated.load(std::memory_order_relaxed), computePipelinesCreatedLocked.load(std::memory_order_relaxed), computePipelinesCreatedAhead.load(std::memory_order_relaxed)};
+    return {computePipelinesCreated.load(std::memory_order_relaxed), computePipelinesCreatedLocked.load(std::memory_order_relaxed), computePipelinesCreatedAhead.load(std::memory_order_relaxed), computePipelinesBackgroundFallbacks.load(std::memory_order_relaxed), computePipelinesJoined.load(std::memory_order_relaxed)};
+}
+
+void VulkanDevice::SetComputeCreateHookForTest(void (*hook)(bool)) {
+    computeCreateHookForTest.store(hook, std::memory_order_release);
 }
 
 VulkanDevice::CopyAliasing VulkanDevice::CopyAliasCounts() {
@@ -7042,33 +7059,58 @@ VkPipeline VulkanDevice::specializedComputePipeline(const Graphics::Context& con
 std::shared_ptr<ComputePipelineObjects> VulkanDevice::computePipeline(const Graphics::Context& context, const ShaderRecompiler::RecompileResult& shader, VkDescriptorSetLayout setLayout, std::span<const std::uint32_t> layoutKey, VkShaderStageFlags pushStages, std::uint64_t programAddress) {
     const auto pipelineKey = ComputePipelineKey::Of(shader, pushStages != 0);
     std::promise<std::shared_ptr<ComputePipelineObjects>> building;
-    std::shared_future<std::shared_ptr<ComputePipelineObjects>> other;
-    if (!pipelineKey.identity.Empty()) {
-        std::lock_guard pipelines(state->computePipelinesMutex);
-        if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
-        if (const auto pending = state->computePipelinesBuilding.find(pipelineKey); pending != state->computePipelinesBuilding.end()) other = pending->second;
-        else state->computePipelinesBuilding.emplace(pipelineKey, building.get_future().share());
-    }
-    const PipelineWaitClockPause pause;
-    if (other.valid()) return other.get();
-    const auto finish = [&](std::shared_ptr<ComputePipelineObjects> built, std::exception_ptr error) {
-        if (pipelineKey.identity.Empty()) return built;
+    while (!pipelineKey.identity.Empty()) {
+        State::PendingComputeBuild other;
         {
             std::lock_guard pipelines(state->computePipelinesMutex);
-            if (built != nullptr) built = state->computePipelines.try_emplace(pipelineKey, built).first->second;
+            if (const auto found = state->computePipelines.find(pipelineKey); found != state->computePipelines.end()) return found->second;
+            const auto pending = state->computePipelinesBuilding.find(pipelineKey);
+            if (pending == state->computePipelinesBuilding.end()) {
+                state->computePipelinesBuilding.emplace(pipelineKey, State::PendingComputeBuild{building.get_future().share(), buildingAhead});
+                break;
+            }
+            other = pending->second;
+        }
+        computePipelinesJoined.fetch_add(1, std::memory_order_relaxed);
+        const PipelineWaitClockPause pause;
+        if (buildingAhead || !other.background) return other.result.get();
+        try {
+            return other.result.get();
+        } catch (...) {
+            computePipelinesBackgroundFallbacks.fetch_add(1, std::memory_order_relaxed);
+        }
+    }
+    const PipelineWaitClockPause pause;
+    const auto finish = [&](std::shared_ptr<ComputePipelineObjects> built, std::exception_ptr error) {
+        if (pipelineKey.identity.Empty()) {
+            if (error != nullptr) std::rethrow_exception(error);
+            return built;
+        }
+        {
+            std::lock_guard pipelines(state->computePipelinesMutex);
+            if (built != nullptr) {
+                try {
+                    built = state->computePipelines.try_emplace(pipelineKey, built).first->second;
+                } catch (...) {
+                    error = std::current_exception();
+                }
+            }
             state->computePipelinesBuilding.erase(pipelineKey);
         }
-        if (error != nullptr) building.set_exception(error);
-        else building.set_value(built);
+        if (error != nullptr) {
+            building.set_exception(error);
+            std::rethrow_exception(error);
+        }
+        building.set_value(built);
         return built;
     };
     std::shared_ptr<ComputePipelineObjects> objects;
     try {
+        if (const auto hook = computeCreateHookForTest.load(std::memory_order_acquire)) hook(buildingAhead);
         objects = createComputePipeline(context, shader, setLayout, layoutKey, pushStages, programAddress, buildingAhead ? ComputeBuildOrigin::Ahead : ComputeBuildOrigin::AtUse);
         if (Graphics::PipelineJournalEnabled() && !state->probingFloatControls) Graphics::RecordComputePipeline(shader, pushStages != 0);
     } catch (...) {
-        finish(nullptr, std::current_exception());
-        throw;
+        return finish(nullptr, std::current_exception());
     }
     return finish(std::move(objects), nullptr);
 }
