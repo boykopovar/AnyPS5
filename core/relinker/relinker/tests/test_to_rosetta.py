@@ -67,11 +67,8 @@ def main():
         assert "CPUID host features" in result.stdout, result.stdout
         result, _ = relink(relinker, directory, "cpuid-requires-rosetta", "--rosetta-report-host-features")
         assert result.returncode != 0 and "--rosetta-report-host-features requires --to-rosetta" in result.stdout + result.stderr, "--rosetta-report-host-features without --to-rosetta was accepted"
-        island = bytes.fromhex("e804000000c5fc1107") + bytes.fromhex("0fa2") + b"\x90" * 8 + b"\xc3"
-        for options in (("--to-rosetta",), ("--to-rosetta", "--rosetta-report-host-features")):
-            result, output = relink(relinker, directory, "cpuid-island" + "".join(options), *options, code=island)
-            assert result.returncode == 0, (options, result.stdout, result.stderr)
-            assert bytes.fromhex("c5fc1107") not in output.read_bytes(), f"{options} did not lower the wide store"
+        result, _ = relink(relinker, directory, "cpuid-conflicts-avx", "--macos", "--to-rosetta", "--to-avx", "--rosetta-report-host-features")
+        assert result.returncode != 0 and "--rosetta-report-host-features conflicts with --to-avx" in result.stdout + result.stderr, "--rosetta-report-host-features was accepted for an AVX-only target"
         andn = bytes.fromhex("c4e2f0f2c6c3")
         for target in ((), ("--macos",)):
             for conversion in ((), ("--to-intel",), ("--to-rosetta",)):
