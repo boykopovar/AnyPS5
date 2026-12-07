@@ -1339,11 +1339,19 @@ int APS5_VABI sceNgs2VoiceRunCommands(uintptr_t voice_handle, const Ngs2VoiceCom
             if (num_commands > voice.pendingControls.max_size() - voice.pendingControls.size()) throw std::length_error("NGS2: too many buffered voice commands");
             std::vector<Ngs2PendingControl> captured;
             captured.reserve(num_commands);
-            for (const auto& command : localCommands) captured.push_back(CaptureCommandControl(voice, command));
+            int result = SCE_NGS2_OK;
+            for (const auto& command : localCommands) {
+                try {
+                    captured.push_back(CaptureCommandControl(voice, command));
+                } catch (const Ngs2ReturnCode& code) {
+                    result = code.code;
+                    break;
+                }
+            }
             voice.pendingControls.reserve(voice.pendingControls.size() + captured.size());
             static_assert(std::is_nothrow_move_constructible_v<Ngs2PendingControl>);
             for (auto& control : captured) EnqueueControl(voice, std::move(control));
-            return SCE_NGS2_OK;
+            return result;
         }
         for (const auto& command : localCommands) {
             const std::uint32_t index = command.id >> 24;
