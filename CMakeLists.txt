@@ -814,8 +814,16 @@ if(BUILD_TESTING)
         endforeach()
         add_test(NAME debt_report COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_debt_report.py)
-        add_test(NAME agc_test_split COMMAND ${Python3_EXECUTABLE}
-            ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_agc_test_split.py)
+        foreach(shard RANGE 0 3)
+            if(shard EQUAL 0)
+                set(agc_test_split_test_name agc_test_split)
+            else()
+                set(agc_test_split_test_name agc_test_split_shard_${shard})
+            endif()
+            add_test(NAME ${agc_test_split_test_name} COMMAND ${Python3_EXECUTABLE}
+                ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_agc_test_split.py --shard ${shard}/4)
+            set_tests_properties(${agc_test_split_test_name} PROPERTIES TIMEOUT 30)
+        endforeach()
         add_test(NAME debt_fold COMMAND ${Python3_EXECUTABLE}
             ${CMAKE_CURRENT_SOURCE_DIR}/tools/tests/test_debt_fold.py)
         add_test(NAME stubgen_stdout_newlines COMMAND ${Python3_EXECUTABLE}
