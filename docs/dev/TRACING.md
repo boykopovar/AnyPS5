@@ -97,6 +97,8 @@ python tools/symbolize_samples.py later.collapsed.txt --libs path/to/runtime --s
 
 `--require-matching-window` requires matching module records in both snapshots and rejects decreasing sample counters.
 Take both snapshots from the same process because these checks cannot establish that the snapshots came from one run.
+Add `--out window.stacks.txt` to write the symbolized stack counts for that interval. This needs collapsed-stack
+input. Keep the output path separate from both sample snapshots and the runtime modules.
 
 ## Performance captures
 
