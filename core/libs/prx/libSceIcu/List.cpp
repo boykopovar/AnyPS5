@@ -201,14 +201,18 @@ void APS5_VABI ulist_addItemEndList_nid_postfix(UList* list, const void* data, s
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const CheckedWrite listWrite(list, sizeof(UList), __func__);
     UListNode tailCopy{};
+    UListNode originalTail{};
+    UListNode* oldTail = nullptr;
     std::optional<CheckedWrite> tailWrite;
     if (listCopy.size != 0) {
         if (!listCopy.tail) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        tailCopy = ReadObject(listCopy.tail, __func__);
-        tailWrite.emplace(listCopy.tail, sizeof(UListNode), __func__);
+        oldTail = listCopy.tail;
+        tailCopy = ReadObject(oldTail, __func__);
+        originalTail = tailCopy;
+        tailWrite.emplace(oldTail, sizeof(UListNode), __func__);
     }
     const CheckedWrite nodeWrite(node, sizeof(UListNode), __func__);
-    const UListNode nodeValue{const_cast<void*>(data), nullptr, listCopy.size == 0 ? nullptr : listCopy.tail, forceDelete};
+    const UListNode nodeValue{const_cast<void*>(data), nullptr, oldTail, forceDelete};
     nodeWrite.CopyOut(&nodeValue, __func__);
     if (listCopy.size == 0) {
         listCopy.head = node;
@@ -218,7 +222,18 @@ void APS5_VABI ulist_addItemEndList_nid_postfix(UList* list, const void* data, s
     }
     listCopy.tail = node;
     ++listCopy.size;
-    listWrite.CopyOut(&listCopy, __func__);
+    try {
+        listWrite.CopyOut(&listCopy, __func__);
+    } catch (...) {
+        if (oldTail) {
+            const ErrnoGuard savedErrno;
+            if (!GuestCopyOut_nid_no_patch(oldTail, &originalTail, sizeof(UListNode))) {
+                nodeGuard.Release();
+                dataGuard.Release();
+            }
+        }
+        throw;
+    }
     nodeGuard.Release();
     dataGuard.Release();
 }
@@ -255,14 +270,18 @@ void APS5_VABI ulist_addItemBeginList_nid_postfix(UList* list, const void* data,
         NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     const CheckedWrite listWrite(list, sizeof(UList), __func__);
     UListNode headCopy{};
+    UListNode originalHead{};
+    UListNode* oldHead = nullptr;
     std::optional<CheckedWrite> headWrite;
     if (listCopy.size != 0) {
         if (!listCopy.head) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-        headCopy = ReadObject(listCopy.head, __func__);
-        headWrite.emplace(listCopy.head, sizeof(UListNode), __func__);
+        oldHead = listCopy.head;
+        headCopy = ReadObject(oldHead, __func__);
+        originalHead = headCopy;
+        headWrite.emplace(oldHead, sizeof(UListNode), __func__);
     }
     const CheckedWrite nodeWrite(node, sizeof(UListNode), __func__);
-    const UListNode nodeValue{const_cast<void*>(data), listCopy.size == 0 ? nullptr : listCopy.head, nullptr, forceDelete};
+    const UListNode nodeValue{const_cast<void*>(data), oldHead, nullptr, forceDelete};
     nodeWrite.CopyOut(&nodeValue, __func__);
     if (listCopy.size == 0) {
         listCopy.tail = node;
@@ -272,7 +291,18 @@ void APS5_VABI ulist_addItemBeginList_nid_postfix(UList* list, const void* data,
     }
     listCopy.head = node;
     ++listCopy.size;
-    listWrite.CopyOut(&listCopy, __func__);
+    try {
+        listWrite.CopyOut(&listCopy, __func__);
+    } catch (...) {
+        if (oldHead) {
+            const ErrnoGuard savedErrno;
+            if (!GuestCopyOut_nid_no_patch(oldHead, &originalHead, sizeof(UListNode))) {
+                nodeGuard.Release();
+                dataGuard.Release();
+            }
+        }
+        throw;
+    }
     nodeGuard.Release();
     dataGuard.Release();
 }

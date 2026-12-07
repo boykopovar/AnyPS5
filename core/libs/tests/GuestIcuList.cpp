@@ -517,7 +517,6 @@ void GuestPointers() {
     UListNode triB{const_cast<char*>("mid"), nullptr, &triA, 0};
     UListNode triC{const_cast<char*>("end"), &triA, &triB, 0};
     triA.next = &triB;
-    triA.previous = &triC;
     triB.next = &triC;
     UList triCycleList{&triA, &triA, &triC, 3};
     const std::int32_t releasesBeforeTriCycle = heap.releases;
