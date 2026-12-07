@@ -8384,9 +8384,9 @@ std::atomic<bool> copyReadbackForced{false};
 
 constexpr VkMemoryPropertyFlags CachedStaging = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
 
-bool hasCachedStaging(const Context& context) {
+bool hasCachedStaging(const Context& context, VkDeviceSize bytes) {
     for (std::uint32_t type = 0; type < context.memory.memoryTypeCount; ++type) {
-        if ((context.memory.memoryTypes[type].propertyFlags & CachedStaging) == CachedStaging) return true;
+        if ((context.memory.memoryTypes[type].propertyFlags & CachedStaging) == CachedStaging) return context.ReportedHeap(context.memory.memoryTypes[type].heapIndex).Fits(bytes);
     }
     return false;
 }
@@ -8429,7 +8429,7 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
         const auto& region = *found;
         const bool heapMirror = region.mirror != nullptr && region.mirror->heap && region.mirror->writable && region.mirror->resident != nullptr;
         // Only a copy the CPU cannot read through its cache gains from a readback into cached staging.
-        const bool writableCopy = region.direct == nullptr && region.mirror == nullptr && !region.gpuCopy && region.buffer != nullptr && region.writable && hasCachedStaging(context) && (!region.buffer->HostCached() || copyReadbackForced.load(std::memory_order_relaxed));
+        const bool writableCopy = region.direct == nullptr && region.mirror == nullptr && !region.gpuCopy && region.buffer != nullptr && region.writable && (!region.buffer->HostCached() || copyReadbackForced.load(std::memory_order_relaxed));
         if (!heapMirror && !writableCopy) {
             continue;
         }
@@ -8440,6 +8440,10 @@ void GuestBufferMemory::RecordCopyBacks(Recorder& recorder) {
         }
         auto& readbacks = heapMirror ? heapReadbacks : copyReadbacks;
         if (std::any_of(readbacks.begin(), readbacks.end(), [&](const auto& entry) { return entry.first == from; })) {
+            continue;
+        }
+        // A full cached heap keeps the direct read: allocating the staging there anyway can throw.
+        if (writableCopy && !hasCachedStaging(context, to - from)) {
             continue;
         }
         if (!recording) {
