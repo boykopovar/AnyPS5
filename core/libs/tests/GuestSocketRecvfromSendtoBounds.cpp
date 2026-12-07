@@ -156,6 +156,12 @@ int main() {
     const int udpClient = socket_nid_postfix(Inet, Datagram, 0);
     Require(udpServer >= 0 && udpClient >= 0, "udp socket creation failed");
 
+    std::array<std::uint8_t, 16> clientBindAddr{16, Inet, 0, 0, 127, 0, 0, 1};
+    Require(bind_nid_postfix(udpClient, clientBindAddr.data(), clientBindAddr.size()) == 0, "bind udpClient failed");
+    std::uint32_t clientBindLen = clientBindAddr.size();
+    Require(getsockname_nid_postfix(udpClient, clientBindAddr.data(), &clientBindLen) == 0 && clientBindLen == 16,
+        "getsockname udpClient failed");
+
     *__error_nid_postfix() = 0;
     Require(sendto_nid_postfix(udpClient, sampleBuffer.data(), 4, 0, nullptr, 0) == -1 &&
         *__error_nid_postfix() == ErrorDestAddrReq, "sendto on unconnected UDP socket without address must fail with EDESTADDRREQ (39)");
@@ -165,12 +171,6 @@ int main() {
     std::uint32_t serverBindLen = serverBindAddr.size();
     Require(getsockname_nid_postfix(udpServer, serverBindAddr.data(), &serverBindLen) == 0 && serverBindLen == 16,
         "getsockname udpServer failed");
-
-    std::array<std::uint8_t, 16> clientBindAddr{16, Inet, 0, 0, 127, 0, 0, 1};
-    Require(bind_nid_postfix(udpClient, clientBindAddr.data(), clientBindAddr.size()) == 0, "bind udpClient failed");
-    std::uint32_t clientBindLen = clientBindAddr.size();
-    Require(getsockname_nid_postfix(udpClient, clientBindAddr.data(), &clientBindLen) == 0 && clientBindLen == 16,
-        "getsockname udpClient failed");
 
     const std::array<char, 4> packetData{'U', 'D', 'P', '1'};
     Require(sendto_nid_postfix(udpClient, packetData.data(), packetData.size(), 0, serverBindAddr.data(),
