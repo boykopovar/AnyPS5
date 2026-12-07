@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Synchronization/LabelLedger.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Diagnostics.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Queues/WorkerAffinity.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Execution/include/NanSpeculationCounters.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include <algorithm>
 #include "prx/libSceAgcDriver/Execution/include/TracyZone.hpp"
@@ -24,12 +26,21 @@ std::uint32_t Driver::ReserveEopFlipAt(const FlipInfo& info, std::uint32_t token
 std::uint32_t Driver::reserveEopFlip(const FlipInfo& info, std::uint32_t token) {
     rethrowFailure();
     checkStopping();
-    require(token >= EopFlipTokenBase && token <= EopFlipTokenLimit && !eopFlips.contains(token), "EOP flip token is not free");
+    require(token >= EopFlipTokenBase && token <= EopFlipTokenLimit, "EOP flip token is out of range");
     const auto output = outputs.find(info.handle);
     require(output != outputs.end(), "EOP flip references an unregistered video output");
+    if (const auto found = eopFlips.find(token); found != eopFlips.end()) {
+        const auto& reserved = found->second.info;
+        require(reserved.handle == info.handle && reserved.index == info.index && reserved.mode == info.mode && reserved.argument == info.argument, "EOP flip token is reserved for a different flip");
+        throw EopFlipAlreadyReserved{};
+    }
     auto request = output->second->TryReserve(info);
-    if (!request) return 0;
-    eopFlips.emplace(token, EopFlip{info.handle, std::move(request)});
+    if (!request) {
+        if (LabelLedgerEnabled()) LedgerFlip("eop flip refused by the video output (no room) handle %u index %d", info.handle, info.index);
+        return 0;
+    }
+    if (LabelLedgerEnabled()) LedgerFlip("eop flip reserved token 0x%x handle %u index %d mode %u", token, info.handle, info.index, info.mode);
+    eopFlips.emplace(token, EopFlip{info, std::move(request)});
     nextEopToken = std::max(nextEopToken, token + 1);
     return token;
 }
@@ -53,21 +64,34 @@ void Driver::UnregisterVideoOutput(std::uint32_t handle, const std::shared_ptr<I
     std::lock_guard lock(mutex);
     const auto it = outputs.find(handle);
     require(it != outputs.end() && it->second == output, "video output registration mismatch");
-    std::erase_if(eopFlips, [handle](const auto& entry) { return entry.second.handle == handle; });
+    std::erase_if(eopFlips, [handle](const auto& entry) { return entry.second.info.handle == handle; });
     outputs.erase(it);
+}
+
+bool Driver::VideoOutputRegistered(std::uint32_t handle) {
+    std::lock_guard lock(mutex);
+    return outputs.contains(handle);
 }
 
 void Driver::AttachWindow(const PresentationWindow& window) {
     CheckFailure();
     std::unique_lock replacing(deviceReplacement);
     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Present);
+    PerformanceTimer timing("Driver.AttachWindow");
     std::lock_guard lock(GuestMemory::GpuMutex());
+    timing.Mark("gpu_mutex_wait");
     if (device) {
         require(device->Window() == nullptr, "a window is already attached to the device");
         device->PrepareForReplacement();
         replacedDevices.push_back(device);
+        timing.Mark("device_replacement");
     }
     device = std::make_shared<VulkanDevice>(&window);
+    timing.Mark("vulkan_device_create");
+}
+
+void Driver::TracePresent(std::uint32_t width, std::uint32_t height) {
+    if (PerformanceTrace::Configured()) PerformanceTrace::Present(width, height, device.Load().get());
 }
 
 void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buffer, const DisplayBuffer* plane, bool opaque, void (*gpuReady)(void*), void* context) {
@@ -78,6 +102,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     if (!pinned) {
         pinned = true;
         PinWorkerThread("presenter");
+        NameDriverThread("presenter");
         GuestMemory::MarkPresenterThread();
     }
     CheckFailure();
@@ -90,6 +115,10 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
     std::shared_ptr<VulkanDevice> presenting;
     timing.Mark("validate");
     try {
+        if (const auto bindless = device.Load(); bindless != nullptr && bindless->Window() == window.context && bindless->TextureServiceRunning()) {
+            bindless->BindlessPresentWait();
+            timing.Mark("bindless_wait");
+        }
         bool submitted = false;
         bool presentable = false;
         bool trailing = false;
@@ -187,7 +216,7 @@ void Driver::Present(const PresentationWindow& window, const DisplayBuffer* buff
 }
 
 void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
-    static std::vector<double> waits;
+    static auto& waits = *new std::vector<double>;
     static VulkanDevice::PresentStatistics previous{};
     static std::uint64_t previousFlips = 0, windowSerial = 0, previousUnsignaled = 0;
     static auto lastReport = std::chrono::steady_clock::now();
@@ -196,6 +225,7 @@ void Driver::reportPresents(double waitedMs, std::size_t inFlight) {
     const auto now = std::chrono::steady_clock::now();
     if (now - lastReport < std::chrono::seconds(10)) return;
     lastReport = now;
+    ReportNanSpeculationCounters("boot");
     std::sort(waits.begin(), waits.end());
     const auto percentile = [&](double fraction) { return waits.empty() ? 0.0 : waits[std::min(waits.size() - 1, static_cast<std::size_t>(fraction * static_cast<double>(waits.size())))]; };
     const auto counts = VulkanDevice::PresentCounts();

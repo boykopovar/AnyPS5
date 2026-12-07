@@ -7,8 +7,10 @@
 
 #include <atomic>
 #include <cstddef>
+#include <cerrno>
 #include <cstring>
 #include <initializer_list>
+#include <stdexcept>
 #include <string>
 
 static_assert(sizeof(HmdCommandBuffer) == 16);
@@ -20,41 +22,52 @@ static_assert(sizeof(HmdAssemblyError) == 16);
 namespace {
 
 std::atomic<bool> initialized{false};
+std::atomic<bool> audio3dOpen{false};
+HmdEventCallback registeredEventCallback = nullptr;
 
 std::int32_t Initialize(const Hmd::InitializeParam* param) {
     if (initialized.load()) return Hmd::AlreadyInitialized;
     if (!param) return Hmd::ParameterNull;
-    if (param->reserved0) return Hmd::UnsupportedFeature;
+    Hmd::InitializeParam localParam{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&localParam, param, sizeof(localParam));
+    errno = savedErrno;
+    if (!copied) return Hmd::ParameterNull;
+    if (localParam.reserved0) return Hmd::UnsupportedFeature;
     return initialized.exchange(true) ? Hmd::AlreadyInitialized : 0;
 }
 
-std::uint32_t CompiledSdkVersion() {
-    static const auto* processParameters = static_cast<const std::byte*>(ApplicationProcessParameters_nid_no_patch());
-    std::uint32_t version;
-    std::memcpy(&version, processParameters + 0x10, sizeof(version));
-    return version;
+std::int32_t QueryHandleBeforeInitialize(std::int32_t handle, const char* query) {
+    if (handle != 0) return Hmd::InvalidHandle;
+    if (ApplicationCompiledSdkVersion() >= Hmd::StartupStateSdkVersion) throw std::runtime_error(std::string(query) + ": handle 0 before sceHmdInitialize from SDK 4.50 is not read");
+    return Hmd::NotInitialized;
 }
 
 std::int32_t CommandQueryHandle(std::int32_t handle, const char* query) {
     if (handle != 0) return Hmd::InvalidHandle;
     if (initialized.load()) NotImplemented_nid_no_patch((std::string(query) + " with handle 0 after sceHmdInitialize").c_str());
-    if (CompiledSdkVersion() >= Hmd::StartupStateSdkVersion) NotImplemented_nid_no_patch((std::string(query) + " with handle 0 before sceHmdInitialize from SDK 4.50").c_str());
+    if (ApplicationCompiledSdkVersion() >= Hmd::StartupStateSdkVersion) NotImplemented_nid_no_patch((std::string(query) + " with handle 0 before sceHmdInitialize from SDK 4.50").c_str());
     return Hmd::NotInitialized;
 }
 
 template <typename T>
-T ParameterWord(const Hmd2dVrCommandParameter* parameter, std::size_t offset) {
+T ParameterWord(const unsigned char* bytes, std::size_t offset) {
     T value;
-    std::memcpy(&value, reinterpret_cast<const unsigned char*>(parameter) + offset, sizeof(value));
+    std::memcpy(&value, bytes + offset, sizeof(value));
     return value;
 }
 
 std::int32_t Vr2dCommandArguments(const Hmd2dVrCommandParameter* parameter, const HmdCommandBuffer* commandBuffer) {
     if (!parameter || !commandBuffer) return Hmd::ParameterNull;
+    unsigned char bytes[0x40]{};
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(bytes, parameter, sizeof(bytes));
+    errno = savedErrno;
+    if (!copied) return Hmd::ParameterNull;
     for (const std::size_t offset : {0x00u, 0x08u, 0x20u}) {
-        if (ParameterWord<std::uint64_t>(parameter, offset) == 0) return Hmd::ParameterNull;
+        if (ParameterWord<std::uint64_t>(bytes, offset) == 0) return Hmd::ParameterNull;
     }
-    if (ParameterWord<std::uint32_t>(parameter, 0x34) != 0 || ParameterWord<std::uint64_t>(parameter, 0x38) != 0) return Hmd::ParameterInvalid;
+    if (ParameterWord<std::uint32_t>(bytes, 0x34) != 0 || ParameterWord<std::uint64_t>(bytes, 0x38) != 0) return Hmd::ParameterInvalid;
     return 0;
 }
 
@@ -106,22 +119,32 @@ std::int32_t APS5_VABI sceHmdClose(std::int32_t handle) {
 std::int32_t APS5_VABI sceHmdGetDeviceInformation(Hmd::DeviceInformation* info) {
     if (!info) return Hmd::ParameterNull;
     if (!initialized.load()) return Hmd::NotInitialized;
-    *info = {};
-    info->status = Hmd::DeviceStatus::NotDetected;
-    info->userId = -1;
+    Hmd::DeviceInformation result{};
+    result.status = Hmd::DeviceStatus::NotDetected;
+    result.userId = -1;
+    const int savedErrno = errno;
+    if (!GuestCopyOut_nid_no_patch(info, &result, sizeof(result))) {
+        errno = savedErrno;
+        return Hmd::ParameterNull;
+    }
     return 0;
 }
 
 std::int32_t APS5_VABI sceHmdGetDeviceInformationByHandle(std::int32_t handle,
                                                         Hmd::DeviceInformation* info) {
-    (void)handle;
-    (void)info;
-    return initialized.load() ? Hmd::InvalidHandle : Hmd::NotInitialized;
+    if (initialized.load()) return Hmd::InvalidHandle;
+    const std::int32_t result = QueryHandleBeforeInitialize(handle, __func__);
+    return result == Hmd::NotInitialized && !info ? Hmd::ParameterNull : result;
 }
 
 std::int32_t APS5_VABI sceHmdInternalGetDeviceStatus(Hmd::DeviceStatus* status) {
     if (!status) return Hmd::ParameterNull;
-    *status = Hmd::DeviceStatus::NotDetected;
+    constexpr Hmd::DeviceStatus deviceStatus = Hmd::DeviceStatus::NotDetected;
+    const int savedErrno = errno;
+    if (!GuestCopyOut_nid_no_patch(status, &deviceStatus, sizeof(deviceStatus))) {
+        errno = savedErrno;
+        return Hmd::ParameterNull;
+    }
     return 0;
 }
 
@@ -145,8 +168,7 @@ int APS5_VABI sceHmdInternalSetVirtualDisplaySize(std::uint8_t size) {
 }
 
 int APS5_VABI sceHmdInternalSocialScreenSetOutput(std::uint32_t output, const HmdScreenOutputParameter* parameter) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalGetVirtualDisplayDepth(std::uint8_t* depth) {
@@ -184,7 +206,7 @@ int APS5_VABI sceHmdDistortionGetWorkMemoryAlign(void) {
 }
 
 int APS5_VABI sceHmdInternalRegisterEventCallback(HmdEventCallback callback) {
-    NotImplemented_nid_no_patch(__func__);
+    registeredEventCallback = callback;
     return 0;
 }
 
@@ -228,8 +250,7 @@ int APS5_VABI sceHmdInternalDfuGetStatus(std::uint64_t* status) {
 }
 
 int APS5_VABI sceHmdInternalAnotherScreenSendVideo(const HmdScreenData* data) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalGetRequiredPUPVersion(std::uint32_t* firstVersion, std::uint32_t* secondVersion) {
@@ -307,8 +328,7 @@ int APS5_VABI sceHmdInternalGetVr2dData(HmdVr2dData* data) {
 }
 
 int APS5_VABI sceHmdInternalAnotherScreenSendAudio(const HmdScreenData* data) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalGetPuPositionParam(HmdPuPositionParameter* parameter) {
@@ -348,8 +368,7 @@ int APS5_VABI sceHmdReprojectionSetDisplayBuffers(std::int32_t videoOutHandle, s
 }
 
 int APS5_VABI sceHmdInternalAnotherScreenSetFadeAndSwitch(const HmdScreenFadeParameter* parameter) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalCreateSharedMemory(void) {
@@ -434,9 +453,9 @@ int APS5_VABI sceHmdInternalSetM2LedOn(std::int32_t handle, std::uint32_t ledMas
 }
 
 int APS5_VABI sceHmdGetFieldOfView(std::int32_t handle, HmdFieldOfView* fieldOfView) {
-    (void)handle;
     if (!fieldOfView) return Hmd::ParameterNull;
-    return initialized.load() ? Hmd::InvalidHandle : Hmd::NotInitialized;
+    if (initialized.load()) return Hmd::InvalidHandle;
+    return QueryHandleBeforeInitialize(handle, __func__);
 }
 
 int APS5_VABI sceHmdReprojectionAddDisplayBuffer(std::int32_t bufferIndex, const void* reserved) {
@@ -475,8 +494,7 @@ int APS5_VABI sceHmdReprojectionStopLiveCapture(void) {
 }
 
 int APS5_VABI sceHmdInternalAnotherScreenClose(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalCrashReportReadData(void* buffer, std::uint32_t* bytesRead, std::uint32_t bufferSize) {
@@ -490,8 +508,7 @@ int APS5_VABI sceHmdInternalGetDeviceInformation(HmdDeviceInformation* informati
 }
 
 int APS5_VABI sceHmdReprojectionStartCapture(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalGetDefaultLedData(std::int32_t handle, std::uint32_t* mask, HmdLedData* data) {
@@ -535,13 +552,11 @@ int APS5_VABI sceHmdInternalCheckS3dPassModeAvailable(bool* available) {
 }
 
 int APS5_VABI sceHmdInternalAnotherScreenGetAudioStatus(HmdScreenStatus* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalSeparateModeGetAudioStatus(HmdScreenStatus* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdReprojectionStartLiveCapture(const HmdLiveCaptureParameter* parameter) {
@@ -564,8 +579,7 @@ int APS5_VABI sceHmdReprojectionFinalize(void) {
 }
 
 int APS5_VABI sceHmdInternalSocialScreenSetFadeAndSwitch(const HmdScreenFadeParameter* parameter) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalDfuStart(void) {
@@ -599,8 +613,7 @@ int APS5_VABI sceHmdInternalDfuCheckPartialUpdateAvailable(bool* available) {
 }
 
 int APS5_VABI sceHmdInternalSeparateModeClose(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalSetDebugTextMode(std::uint8_t mode) {
@@ -649,8 +662,7 @@ int APS5_VABI sceHmdInternalCrashReportCancel(void) {
 }
 
 int APS5_VABI sceHmdInternalSeparateModeGetVideoStatus(HmdScreenStatus* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalCheckDeviceModelMk3(bool* isMk3) {
@@ -726,8 +738,7 @@ int APS5_VABI sceHmdInternalGetHmuOpticalParam(HmdOpticalParameter* parameter) {
 }
 
 int APS5_VABI sceHmdInternalSeparateModeSendVideo(const HmdScreenData* data) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalResetLedForVrTracker(void) {
@@ -832,7 +843,8 @@ int APS5_VABI sceHmdGetInertialSensorData(std::int32_t handle, HmdInertialSensor
 }
 
 int APS5_VABI sceHmdInternal3dAudioClose(std::int32_t port) {
-    NotImplemented_nid_no_patch(__func__);
+    if (port != 0) return Hmd::ParameterInvalid;
+    if (!audio3dOpen.exchange(false)) return Hmd::AudioNotOpened;
     return 0;
 }
 
@@ -842,13 +854,11 @@ int APS5_VABI sceHmdInternalSetBrightness(std::uint8_t brightness) {
 }
 
 int APS5_VABI sceHmdInternalSocialScreenGetFadeState(std::int32_t* state) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalSeparateModeSendAudio(const HmdScreenData* data) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalGetStatusReport(std::int32_t handle, HmdStatusReport* report) {
@@ -862,8 +872,7 @@ int APS5_VABI sceHmdInternalGetBrightness(std::uint8_t* brightness) {
 }
 
 int APS5_VABI sceHmdReprojectionFinalizeCapture(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalSetPortStatus(std::uint64_t status) {
@@ -877,8 +886,7 @@ int APS5_VABI sceHmdReprojectionStop(void) {
 }
 
 int APS5_VABI sceHmdInternalAnotherScreenGetVideoStatus(HmdScreenStatus* status) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternal3dAudioOpen(std::int32_t port) {
@@ -887,8 +895,7 @@ int APS5_VABI sceHmdInternal3dAudioOpen(std::int32_t port) {
 }
 
 int APS5_VABI sceHmdInternalAnotherScreenGetFadeState(std::int32_t* state) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    return Hmd::NotInitialized;
 }
 
 int APS5_VABI sceHmdInternalSetDebugGpo(std::uint32_t value) {
@@ -970,12 +977,12 @@ int APS5_VABI libSceHmdUnknown_mVIneDkja6c_nid_no_patch() {
 APS5_EXPORT("mVIneDkja6c", libSceHmdUnknown_mVIneDkja6c_nid_no_patch);
 
 int APS5_VABI libSceHmdUnknown_miduc55U7q8_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 APS5_EXPORT("miduc55U7q8", libSceHmdUnknown_miduc55U7q8_nid_no_patch);
 
 int APS5_VABI libSceHmdUnknown_nlAZlOKJy_plus_c_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 APS5_EXPORT("nlAZlOKJy+c", libSceHmdUnknown_nlAZlOKJy_plus_c_nid_no_patch);
 
@@ -995,7 +1002,7 @@ int APS5_VABI libSceHmdUnknown_qS18I6w2SZM_nid_no_patch() {
 APS5_EXPORT("qS18I6w2SZM", libSceHmdUnknown_qS18I6w2SZM_nid_no_patch);
 
 int APS5_VABI libSceHmdUnknown_rczCXLh2_minus_b4_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+    return 0;
 }
 APS5_EXPORT("rczCXLh2-b4", libSceHmdUnknown_rczCXLh2_minus_b4_nid_no_patch);
 
@@ -1005,7 +1012,7 @@ int APS5_VABI libSceHmdUnknown_sWZSZB_minus_mnw4_nid_no_patch() {
 APS5_EXPORT("sWZSZB-mnw4", libSceHmdUnknown_sWZSZB_minus_mnw4_nid_no_patch);
 
 int APS5_VABI libSceHmdUnknown_smQw6nT8PcA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+    return Hmd::ParameterInvalid;
 }
 APS5_EXPORT("smQw6nT8PcA", libSceHmdUnknown_smQw6nT8PcA_nid_no_patch);
 

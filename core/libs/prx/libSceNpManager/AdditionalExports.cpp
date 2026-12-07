@@ -1,6 +1,23 @@
 #include "prx/libSceNpManager/include/AdditionalExports.hpp"
 #include "prx/libc/include/General.hpp"
 
+namespace {
+
+template <typename TValue>
+TValue ReadAt(const void* object, std::size_t offset, const char* function) {
+    TValue value{};
+    if (!GuestCopyIn_nid_no_patch(&value, static_cast<const std::byte*>(object) + offset, sizeof(value))) NotImplemented_nid_no_patch(function);
+    return value;
+}
+
+}
+
+namespace {
+
+constexpr int AsmClientExtNotInitialized = static_cast<int>(0x8055CE07u);
+
+} // namespace
+
 extern "C" {
 
 int APS5_VABI libSceNpManagerUnknown_095ladq7hQ8_nid_no_patch() {
@@ -33,14 +50,7 @@ int APS5_VABI libSceNpManagerUnknown_397uJvLrlrM_nid_no_patch() {
 
 APS5_EXPORT("397uJvLrlrM", libSceNpManagerUnknown_397uJvLrlrM_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_3ikctjJYPtk_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("3ikctjJYPtk", libSceNpManagerUnknown_3ikctjJYPtk_nid_no_patch);
-
-int APS5_VABI libSceNpManagerUnknown_3sU9cWXBN98_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI libSceNpManagerUnknown_3sU9cWXBN98_nid_no_patch() {
 }
 
 APS5_EXPORT("3sU9cWXBN98", libSceNpManagerUnknown_3sU9cWXBN98_nid_no_patch);
@@ -75,14 +85,7 @@ int APS5_VABI libSceNpManagerUnknown_6Xm6QTvYTTg_nid_no_patch() {
 
 APS5_EXPORT("6Xm6QTvYTTg", libSceNpManagerUnknown_6Xm6QTvYTTg_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_6ijl2h7IowA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("6ijl2h7IowA", libSceNpManagerUnknown_6ijl2h7IowA_nid_no_patch);
-
-int APS5_VABI libSceNpManagerUnknown_7d3y0wXbeGY_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI libSceNpManagerUnknown_7d3y0wXbeGY_nid_no_patch() {
 }
 
 APS5_EXPORT("7d3y0wXbeGY", libSceNpManagerUnknown_7d3y0wXbeGY_nid_no_patch);
@@ -105,8 +108,8 @@ int APS5_VABI libSceNpManagerUnknown_AydqLDpvliU_nid_no_patch() {
 
 APS5_EXPORT("AydqLDpvliU", libSceNpManagerUnknown_AydqLDpvliU_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_BQA2KNZr2H0_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+bool APS5_VABI libSceNpManagerUnknown_BQA2KNZr2H0_nid_no_patch(const void* left, const void* right) {
+    return ReadAt<std::int32_t>(left, 0, __func__) != ReadAt<std::int32_t>(right, 8, __func__);
 }
 
 APS5_EXPORT("BQA2KNZr2H0", libSceNpManagerUnknown_BQA2KNZr2H0_nid_no_patch);
@@ -165,17 +168,11 @@ int APS5_VABI libSceNpManagerUnknown_GRp4UNp_minus_eCM_nid_no_patch() {
 
 APS5_EXPORT("GRp4UNp-eCM", libSceNpManagerUnknown_GRp4UNp_minus_eCM_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_Gv4cB8leZaU_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+bool APS5_VABI libSceNpManagerUnknown_Gv4cB8leZaU_nid_no_patch(const void* object, std::int32_t value) {
+    return ReadAt<std::int32_t>(object, 8, __func__) == value;
 }
 
 APS5_EXPORT("Gv4cB8leZaU", libSceNpManagerUnknown_Gv4cB8leZaU_nid_no_patch);
-
-int APS5_VABI libSceNpManagerUnknown_HZg8fgworHI_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("HZg8fgworHI", libSceNpManagerUnknown_HZg8fgworHI_nid_no_patch);
 
 int APS5_VABI libSceNpManagerUnknown_IIlDaVo7WP4_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -207,12 +204,6 @@ int APS5_VABI libSceNpManagerUnknown_JkRtteRXHYw_nid_no_patch() {
 
 APS5_EXPORT("JkRtteRXHYw", libSceNpManagerUnknown_JkRtteRXHYw_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_K2pL81xeJA0_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("K2pL81xeJA0", libSceNpManagerUnknown_K2pL81xeJA0_nid_no_patch);
-
 int APS5_VABI libSceNpManagerUnknown_K3B_minus__minus_gWssAk_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -230,12 +221,6 @@ int APS5_VABI libSceNpManagerUnknown_LOWrIw66_plus_LQ_nid_no_patch() {
 }
 
 APS5_EXPORT("LOWrIw66+LQ", libSceNpManagerUnknown_LOWrIw66_plus_LQ_nid_no_patch);
-
-int APS5_VABI libSceNpManagerUnknown_LpAjW2_minus_Kc14_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("LpAjW2-Kc14", libSceNpManagerUnknown_LpAjW2_minus_Kc14_nid_no_patch);
 
 int APS5_VABI libSceNpManagerUnknown_OCHXnB7YbzM_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -291,12 +276,6 @@ int APS5_VABI libSceNpManagerUnknown_VCYDmZygruk_nid_no_patch() {
 
 APS5_EXPORT("VCYDmZygruk", libSceNpManagerUnknown_VCYDmZygruk_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_VGkLQcESh5k_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("VGkLQcESh5k", libSceNpManagerUnknown_VGkLQcESh5k_nid_no_patch);
-
 int APS5_VABI libSceNpManagerUnknown_VisjSq4l_plus_Aw_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
@@ -351,8 +330,8 @@ int APS5_VABI libSceNpManagerUnknown__minus_5ZuQ1HlZNY_nid_no_patch() {
 
 APS5_EXPORT("-5ZuQ1HlZNY", libSceNpManagerUnknown__minus_5ZuQ1HlZNY_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+std::uint64_t APS5_VABI libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch(const void* object) {
+    return ReadAt<std::uint64_t>(object, 8, __func__);
 }
 
 APS5_EXPORT("-OrDVMqLIG4", libSceNpManagerUnknown__minus_OrDVMqLIG4_nid_no_patch);
@@ -363,29 +342,11 @@ int APS5_VABI libSceNpManagerUnknown__minus_QFXnlDhLNM_nid_no_patch() {
 
 APS5_EXPORT("-QFXnlDhLNM", libSceNpManagerUnknown__minus_QFXnlDhLNM_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown__plus_JmXFo3Jh6g_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("+JmXFo3Jh6g", libSceNpManagerUnknown__plus_JmXFo3Jh6g_nid_no_patch);
-
-int APS5_VABI libSceNpManagerUnknown__plus_RtbJcybMNk_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("+RtbJcybMNk", libSceNpManagerUnknown__plus_RtbJcybMNk_nid_no_patch);
-
 int APS5_VABI libSceNpManagerUnknown__plus_fUJ4QmdNxg_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
 }
 
 APS5_EXPORT("+fUJ4QmdNxg", libSceNpManagerUnknown__plus_fUJ4QmdNxg_nid_no_patch);
-
-int APS5_VABI libSceNpManagerUnknown__plus_pfQKES7Ghc_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("+pfQKES7Ghc", libSceNpManagerUnknown__plus_pfQKES7Ghc_nid_no_patch);
 
 int APS5_VABI libSceNpManagerUnknown_aQaOGIVChN4_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -399,8 +360,8 @@ int APS5_VABI libSceNpManagerUnknown_aqQDBO03Uw4_nid_no_patch() {
 
 APS5_EXPORT("aqQDBO03Uw4", libSceNpManagerUnknown_aqQDBO03Uw4_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_b1nDsAsD4Fo_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+bool APS5_VABI libSceNpManagerUnknown_b1nDsAsD4Fo_nid_no_patch(const void* left, const void* right) {
+    return ReadAt<std::int32_t>(left, 0, __func__) == ReadAt<std::int32_t>(right, 8, __func__);
 }
 
 APS5_EXPORT("b1nDsAsD4Fo", libSceNpManagerUnknown_b1nDsAsD4Fo_nid_no_patch);
@@ -446,12 +407,6 @@ int APS5_VABI libSceNpManagerUnknown_gg2CzDord9E_nid_no_patch() {
 }
 
 APS5_EXPORT("gg2CzDord9E", libSceNpManagerUnknown_gg2CzDord9E_nid_no_patch);
-
-int APS5_VABI libSceNpManagerUnknown_glO5Roao0_minus_0_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-APS5_EXPORT("glO5Roao0-0", libSceNpManagerUnknown_glO5Roao0_minus_0_nid_no_patch);
 
 int APS5_VABI libSceNpManagerUnknown_hABPod2fe5Y_nid_no_patch() {
     NotImplemented_nid_no_patch(__func__);
@@ -501,8 +456,8 @@ int APS5_VABI libSceNpManagerUnknown_j26eOWbUwwo_nid_no_patch() {
 
 APS5_EXPORT("j26eOWbUwwo", libSceNpManagerUnknown_j26eOWbUwwo_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_j6YmS_minus_P2zAA_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+bool APS5_VABI libSceNpManagerUnknown_j6YmS_minus_P2zAA_nid_no_patch(const void* left, const void* right) {
+    return ReadAt<std::int32_t>(left, 8, __func__) == ReadAt<std::int32_t>(right, 8, __func__);
 }
 
 APS5_EXPORT("j6YmS-P2zAA", libSceNpManagerUnknown_j6YmS_minus_P2zAA_nid_no_patch);
@@ -633,8 +588,7 @@ int APS5_VABI libSceNpManagerUnknown_uqHeyEjZlpA_nid_no_patch() {
 
 APS5_EXPORT("uqHeyEjZlpA", libSceNpManagerUnknown_uqHeyEjZlpA_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_vWxlv7_minus_lH78_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI libSceNpManagerUnknown_vWxlv7_minus_lH78_nid_no_patch() {
 }
 
 APS5_EXPORT("vWxlv7-lH78", libSceNpManagerUnknown_vWxlv7_minus_lH78_nid_no_patch);
@@ -681,32 +635,45 @@ int APS5_VABI libSceNpManagerUnknown_y2cDXtZoz2s_nid_no_patch() {
 
 APS5_EXPORT("y2cDXtZoz2s", libSceNpManagerUnknown_y2cDXtZoz2s_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_z8eiw8_plus_UfEo_nid_no_patch() {
-    NotImplemented_nid_no_patch(__func__);
+void APS5_VABI libSceNpManagerUnknown_z8eiw8_plus_UfEo_nid_no_patch() {
 }
 
 APS5_EXPORT("z8eiw8+UfEo", libSceNpManagerUnknown_z8eiw8_plus_UfEo_nid_no_patch);
 
-int APS5_VABI libSceNpManagerUnknown_zLktx8v2g_plus_Y_nid_no_patch() {
+int APS5_VABI _ZN3sce2np11NpHttpTransC1EP16SceNpAllocatorEx() {
     NotImplemented_nid_no_patch(__func__);
 }
 
-APS5_EXPORT("zLktx8v2g+Y", libSceNpManagerUnknown_zLktx8v2g_plus_Y_nid_no_patch);
+int APS5_VABI _ZN3sce2np12NpHttpClient23CloseAllIdleConnectionsEv() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN3sce2np3ipc14service_client13WaitEventFlagEijmjPmj() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN3sce2np8NpTicketC1EP16SceNpAllocatorEx() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI _ZN3sce2np8NpTicketC2EP16SceNpAllocatorEx() {
+    NotImplemented_nid_no_patch(__func__);
+}
 
 int APS5_VABI sceNpAsmClientExtAbortRequest() {
-    NotImplemented_nid_no_patch(__func__);
+    return AsmClientExtNotInitialized;
 }
 
 int APS5_VABI sceNpAsmClientExtCreateRequest() {
-    NotImplemented_nid_no_patch(__func__);
+    return AsmClientExtNotInitialized;
 }
 
 int APS5_VABI sceNpAsmClientExtDeleteRequest() {
-    NotImplemented_nid_no_patch(__func__);
+    return AsmClientExtNotInitialized;
 }
 
 int APS5_VABI sceNpAsmClientExtGetPlayingTitleNpTitleToken() {
-    NotImplemented_nid_no_patch(__func__);
+    return AsmClientExtNotInitialized;
 }
 
 int APS5_VABI sceNpAsmClientExtInitialize() {
@@ -714,7 +681,7 @@ int APS5_VABI sceNpAsmClientExtInitialize() {
 }
 
 int APS5_VABI sceNpAsmClientExtTerminate() {
-    NotImplemented_nid_no_patch(__func__);
+    return AsmClientExtNotInitialized;
 }
 
 int APS5_VABI sceNpAsmClientGetNpComInfo2WithHmac() {
@@ -789,7 +756,23 @@ int APS5_VABI sceNpManagerIntSignoutLocalSandboxAdmin() {
     NotImplemented_nid_no_patch(__func__);
 }
 
+int APS5_VABI sceNpManagerSdkUtilConvertOldAuthServerError() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
 int APS5_VABI sceNpPush2SetDataType() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI sceNpPush2SetPushContextId() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI sceNpPush2UnsetDataType() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI sceNpPush2UnsetPushContextId() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -798,10 +781,6 @@ int APS5_VABI sceNpPushSetNpCommunicationId() {
 }
 
 int APS5_VABI sceNpPushUnsetNpCommunicationId() {
-    NotImplemented_nid_no_patch(__func__);
-}
-
-int APS5_VABI sceNpRegisterGamePresenceCallbackA() {
     NotImplemented_nid_no_patch(__func__);
 }
 
@@ -822,6 +801,14 @@ int APS5_VABI sceNpSandboxIntGetStreamingSandboxSecret() {
 }
 
 int APS5_VABI sceNpSandboxIntSetStreamingSandboxSecret() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI sceNpTpipSetCommerceDialogPremiumResult() {
+    NotImplemented_nid_no_patch(__func__);
+}
+
+int APS5_VABI sceNpTpipSetPrimaryDeviceAccountIdList() {
     NotImplemented_nid_no_patch(__func__);
 }
 

@@ -3,19 +3,33 @@
 #include "prx/libSceFreeType/include/Api.hpp"
 
 extern "C" {
+int APS5_VABI FT_Attach_Stream_nid_postfix(FreeType::GuestFaceRec* face, const FreeType::GuestOpenArgs* parameters);
 void APS5_VABI sceFreeTypeOlDoneGlyphSlot_nid_postfix(FreeType::GuestGlyphSlotRec* slot);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatBdf_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatPcf_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatPfr_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportFormatWinFonts_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatCid_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenType_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenTypeOtf_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatOpenTypeTtf_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatTrueType_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatTrueTypeGx_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatType1_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportFormatType42_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportHinterAutoFitter_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportRendererRaster1_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaSupportRendererSmooth_nid_postfix(void* library);
+int APS5_VABI sceFreeTypeOlFtaSupportModules_nid_postfix(void* library);
 
 void APS5_VABI sceFreeTypeOlFtaAddModuleGxvalid_nid_postfix(void* library);
 void APS5_VABI sceFreeTypeOlFtaAddModuleOtvalid_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleGxvalid_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleOtvalid_nid_postfix(void* library);
+
+int APS5_VABI sceFreeTypeOlCMapNew_nid_no_patch(const FreeType::GuestCMapClass* clazz, void* initData,
+                                               const FreeType::GuestCharMapRec* charmap, FreeType::GuestCMap** output);
+void APS5_VABI sceFreeTypeOlCMapDone_nid_no_patch(FreeType::GuestCMap* cmap);
 
 int APS5_VABI sceFreeTypeOlAlloc_nid_postfix(FreeType::GuestMemoryRec* memory, std::int64_t size, void** output);
 void APS5_VABI sceFreeTypeOlFree_nid_postfix(FreeType::GuestMemoryRec* memory, void** block);
@@ -51,4 +65,25 @@ int APS5_VABI sceFreeTypeOlFtaRemoveModuleTruetype_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleType1_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleType42_nid_postfix(void* library);
 int APS5_VABI sceFreeTypeOlFtaRemoveModuleWinfonts_nid_postfix(void* library);
+
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleAutofitter_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleBdf_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleCff_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleGxvalid_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleOtvalid_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModulePcf_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModulePfr_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModulePsaux_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModulePshinter_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModulePsnames_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleRaster1_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleSfnt_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleSmooth_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleT1cid_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleTruetype_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleType1_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleType42_nid_postfix();
+const void* APS5_VABI sceFreeTypeOlFtaExportModuleWinfonts_nid_postfix();
+int APS5_VABI sceFreeTypeOlFtaAddModule_nid_postfix(void* library, const void* module);
+int APS5_VABI sceFreeTypeOlAddModule_nid_postfix(void* library, const void* module);
 }
