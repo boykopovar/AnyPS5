@@ -426,6 +426,27 @@ void TestArguments() {
     GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
 }
 
+void TestMetadataWrapper() {
+    const std::string path = Write(kDir + "/wrapper.png", Png(3, 2, 2, {International("Title", "wrapped")}));
+    const GuestString guestPath = MakePath(path);
+    FakeMetadata request;
+    FakeMetadata output;
+    g_fields.clear();
+    Require(_ZN23sceMetadataReaderWriter9pngParser21pngParserReadMetadataERKSsRKNS_8MetadataERS3_(
+        &guestPath, request.bytes.data(), output.bytes.data()) == 0);
+    Require(output.Status() == 0x2000Bu);
+    Require(TextOf("title") == "wrapped" && TextOf("embedded_title") == "wrapped");
+    Require(NumberOf("width") == 3 && NumberOf("height") == 2);
+    bool threw = false;
+    try {
+        static_cast<void>(_ZN23sceMetadataReaderWriter9pngParser21pngParserReadMetadataERKSsRKNS_8MetadataERS3_(
+            &guestPath, request.bytes.data(), nullptr));
+    } catch (const std::invalid_argument&) {
+        threw = true;
+    }
+    Require(threw);
+}
+
 }
 
 int main() {
@@ -469,6 +490,7 @@ int main() {
     TestBadFiles();
     TestFileNames();
     TestArguments();
+    TestMetadataWrapper();
     Require(_ZN23sceMetadataReaderWriter9pngParser17pngParserFinalizeEv() == 0);
     Require(Throws<std::logic_error>(plain));
     std::filesystem::remove_all(kDir);
