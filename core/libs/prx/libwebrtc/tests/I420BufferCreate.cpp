@@ -2,6 +2,7 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -15,6 +16,7 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 
 namespace {
@@ -223,8 +225,14 @@ void TestInvalid() {
     RequireThrows<std::invalid_argument>([] { _ZN6webrtc10I420Buffer6CreateEiiiii_nid_postfix(nullptr, 2, 2, 2, 1, 1); });
     {
         GuardedPage guarded;
+        errno = EAGAIN;
         RequireThrows<std::invalid_argument>([&] { _ZN6webrtc10I420Buffer6CreateEiiiii_nid_postfix(guarded.As<WebRtcRefCountedI420Buffer*>(), 2, 2, 2, 1, 1); });
-        Require(allocations.empty());
+        Require(allocations.empty() && errno == EAGAIN);
+        auto* valid = Create(2, 2, 2, 1, 1);
+        RequireThrows<std::invalid_argument>([&] { CallIndirect<WebRtcGuestString, 11>(valid, nullptr); });
+        RequireThrows<std::invalid_argument>([&] { CallIndirect<WebRtcGuestString, 11>(valid, guarded.As<WebRtcGuestString>()); });
+        Require(Call<std::int32_t, 1>(valid) == 0);
+        Require(allocations.empty() && errno == EAGAIN);
     }
     const int cases[][5] = {
         {0, 2, 2, 1, 1}, {-1, 2, 2, 1, 1}, {2, 0, 2, 1, 1}, {2, -3, 2, 1, 1}, {4, 2, 3, 2, 2},

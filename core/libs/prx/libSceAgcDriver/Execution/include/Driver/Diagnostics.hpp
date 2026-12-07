@@ -31,6 +31,7 @@ public:
 };
 
 bool SkipRefusedDraws();
+void ReportRejectedDraw(std::string_view reason);
 bool AsyncDrawCompile();
 std::size_t AsyncComputePipelineWords();
 std::chrono::milliseconds AsyncDispatchWait();
@@ -64,6 +65,17 @@ public:
     ~BackgroundWaitScope();
     BackgroundWaitScope(const BackgroundWaitScope&) = delete;
     BackgroundWaitScope& operator=(const BackgroundWaitScope&) = delete;
+
+private:
+    bool previous;
+};
+
+class SynchronousDrawCompileScope {
+public:
+    SynchronousDrawCompileScope();
+    ~SynchronousDrawCompileScope();
+    SynchronousDrawCompileScope(const SynchronousDrawCompileScope&) = delete;
+    SynchronousDrawCompileScope& operator=(const SynchronousDrawCompileScope&) = delete;
 
 private:
     bool previous;
