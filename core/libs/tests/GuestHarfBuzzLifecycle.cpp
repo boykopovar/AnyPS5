@@ -436,7 +436,7 @@ static void CheckCachedFace(const Api& api, const FreeTypeApi& ft) {
     Require(Faults(Rejection([&] { api.cachedFace(&foreign); })));
     foreign.stream = &stream;
     stream.base = unreadable;
-    for (const std::uint64_t size : {std::uint64_t{3}, std::uint64_t{1} << 32}) {
+    for (const std::uint64_t size : {std::uint64_t{3}, std::uint64_t{1} << 31, std::uint64_t{1} << 32}) {
         stream.size = size;
         Require(NotImplemented(Rejection([&] { api.cachedFace(&foreign); })));
     }

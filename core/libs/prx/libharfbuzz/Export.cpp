@@ -66,7 +66,8 @@ bool CreatingFromStreamFaults(const void* stream) {
         return true;
     }
     std::uint32_t tag = 0;
-    return base && static_cast<std::uint32_t>(size) >= sizeof(tag) && !GuestCopyInPreservingErrno(tag, base);
+    const auto length = static_cast<std::uint32_t>(size);
+    return base && length >= sizeof(tag) && length < (1u << 31) && !GuestCopyInPreservingErrno(tag, base);
 }
 
 void APS5_VABI FinalizeCachedFace(void* object) {
