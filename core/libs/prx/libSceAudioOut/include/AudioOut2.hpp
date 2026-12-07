@@ -63,7 +63,7 @@ int APS5_VABI sceAudioOut2MbusSetMorpheusParam(void);
 int APS5_VABI sceAudioOut2MbusSetCaesarParam(void);
 int APS5_VABI sceAudioOut2MbusSetSparkParam(void);
 int APS5_VABI sceAudioOut2AllAudioMainToHeadphoneForDiag(void);
-int APS5_VABI sceAudioOut2LoPortGetStateEx(void);
+int APS5_VABI sceAudioOut2LoPortGetStateEx(AudioOut2PortHandle port, AudioOut2PortState* state, uint8_t* extra);
 int APS5_VABI sceAudioOut2ReportRegisterHandler(void);
 int APS5_VABI sceAudioOut2ReportUnregisterHandler(void);
 int APS5_VABI sceAudioOut2GetTvCorrectionInfo(void);
@@ -76,7 +76,7 @@ int APS5_VABI sceAudioOut2PortCreateEx(AudioOut2ContextHandle ctx, const AudioOu
 int APS5_VABI sceAudioOut2Terminate(void);
 int APS5_VABI sceAudioOut2PortRegister(void);
 int APS5_VABI sceAudioOut2PortUnregister(void);
-int APS5_VABI sceAudioOut2GetAmbisonicsEncodeCoefficients(void);
+int APS5_VABI sceAudioOut2GetAmbisonicsEncodeCoefficients(const void* params, float* coefficients, AudioOut2Position direction);
 int APS5_VABI sceAudioOut2GetHrtfIdForCronos(void);
 
 }

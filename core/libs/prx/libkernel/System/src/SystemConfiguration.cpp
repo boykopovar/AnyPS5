@@ -6,6 +6,7 @@
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libkernel/DirectMemory/DirectMemory.hpp"
 #include "prx/libkernel/KernelErrors.hpp"
+#include "prx/libkernel/Pthread/include/Pthread.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "SceTypes.hpp"
 #include <algorithm>
@@ -78,6 +79,7 @@ constexpr SystemInteger SystemIntegers[] = {
     {{1, 8}, "kern.argmax", 262144},
     {{1, 18}, "kern.ngroups", 1023},
     {{1, 24}, "kern.osreldate", 900000},
+    {{1, 46}, "kern.sdk_version", 0x01000000},
 };
 
 const SystemString* FindSystemString(const int* name) {
@@ -203,11 +205,19 @@ struct GuestKinfoProc {
     std::int32_t parentPid;
     unsigned char reserved1[288];
     std::int64_t flag;
-    unsigned char reserved2[71];
+    unsigned char reserved2[18];
+    char threadName[17];
+    unsigned char reserved3[36];
     char command[20];
-    unsigned char reserved3[621];
+    unsigned char reserved4[35];
+    char moreThreadName[4];
+    unsigned char reserved5[90];
+    std::int32_t threadCount;
+    std::int32_t threadId;
+    unsigned char reserved6[492];
 };
-static_assert(offsetof(GuestKinfoProc, pid) == 72 && offsetof(GuestKinfoProc, parentPid) == 76 && offsetof(GuestKinfoProc, flag) == 368 && offsetof(GuestKinfoProc, command) == 447 && sizeof(GuestKinfoProc) == 1088);
+static_assert(offsetof(GuestKinfoProc, pid) == 72 && offsetof(GuestKinfoProc, parentPid) == 76 && offsetof(GuestKinfoProc, flag) == 368 && offsetof(GuestKinfoProc, command) == 447 && sizeof(GuestKinfoProc) == 1096);
+static_assert(offsetof(GuestKinfoProc, threadName) == 394 && offsetof(GuestKinfoProc, moreThreadName) == 502 && offsetof(GuestKinfoProc, threadCount) == 596 && offsetof(GuestKinfoProc, threadId) == 600);
 
 GuestKinfoProc GuestProcessRecord() {
     GuestKinfoProc process{};
@@ -216,6 +226,28 @@ GuestKinfoProc GuestProcessRecord() {
     process.parentPid = getppid_nid_postfix();
     std::memcpy(process.command, "eboot.bin", sizeof("eboot.bin"));
     return process;
+}
+
+bool CallingProcessId(int id) {
+    constexpr int PidMax = 99999;
+    if (id == getpid_nid_postfix()) return true;
+    return id > PidMax && (id == scePthreadGetthreadid() || LiveGuestThreadExists(id));
+}
+
+std::vector<GuestKinfoProc> GuestThreadRecords() {
+    const auto threads = LiveGuestThreadNames();
+    std::vector<GuestKinfoProc> records;
+    for (const auto& thread : threads) {
+        GuestKinfoProc record = GuestProcessRecord();
+        record.threadCount = static_cast<std::int32_t>(threads.size());
+        record.threadId = static_cast<std::int32_t>(thread.tid);
+        const std::size_t head = std::min(thread.name.size(), sizeof(record.threadName) - 1);
+        std::memcpy(record.threadName, thread.name.data(), head);
+        const std::size_t tail = std::min(thread.name.size() - head, sizeof(record.moreThreadName) - 1);
+        std::memcpy(record.moreThreadName, thread.name.data() + head, tail);
+        records.push_back(record);
+    }
+    return records;
 }
 
 std::vector<GuestVmEntry> GuestVmEntries() {
@@ -378,7 +410,6 @@ std::int64_t APS5_VABI sysconf_nid_postfix(int name) {
     return result;
 }
 int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void* oldValue, std::size_t* oldLength, const void* newValue, std::size_t newLength) {
-    (void)newLength;
     if (nameLength < 2 || nameLength > 24) {
         *__error_nid_postfix() = 22;
         return -1;
@@ -388,6 +419,22 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
     name = guestName;
     std::size_t capacity = 0;
     if (oldLength != nullptr && !GuestCopyIn_nid_no_patch(&capacity, oldLength, sizeof(capacity))) return Fault();
+    if (nameLength == 2 && name[0] == 0 && name[1] == 3) {
+        if (newValue == nullptr || newLength == 0) {
+            *__error_nid_postfix() = 2;
+            return -1;
+        }
+        if (newLength >= MaximumSysctlName) {
+            *__error_nid_postfix() = 63;
+            return -1;
+        }
+        std::string text(newLength, '\0');
+        if (!GuestCopyIn_nid_no_patch(text.data(), newValue, newLength)) return Fault();
+        int found[24];
+        std::size_t count = 24;
+        if (sysctlnametomib_nid_postfix(text.c_str(), found, &count) != 0) return -1;
+        return CopyOut(found, count * sizeof(int), oldValue, oldLength);
+    }
     if (IsMeasuredAbsentMib(name, nameLength)) {
         if (newValue != nullptr) throw std::runtime_error(std::string(__func__) + ": writing an unmeasured absent MIB");
         *__error_nid_postfix() = 2;
@@ -459,13 +506,8 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 22;
             return -1;
         }
-        const int pid = name[3];
-        if (pid != -1 && pid != getpid_nid_postfix()) {
-            *__error_nid_postfix() = 3;
-            return -1;
-        }
-        static constexpr char path[] = "/app0/eboot.bin";
-        return CopyOut(path, sizeof(path), oldValue, oldLength);
+        *__error_nid_postfix() = 2;
+        return -1;
     }
     if (nameLength >= 3 && name[0] == 1 && name[1] == 14 && name[2] == 8) {
         if (newValue != nullptr) {
@@ -475,6 +517,10 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
         if (nameLength > 4) {
             *__error_nid_postfix() = 22;
             return -1;
+        }
+        if (oldValue == nullptr) {
+            constexpr std::size_t EstimatedExtraProcesses = 5;
+            return CopyOut(nullptr, (EstimatedExtraProcesses + 1) * sizeof(GuestKinfoProc), nullptr, oldLength);
         }
         const GuestKinfoProc process = GuestProcessRecord();
         return CopyOut(&process, sizeof(process), oldValue, oldLength);
@@ -488,14 +534,14 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 22;
             return -1;
         }
-        if (name[3] != getpid_nid_postfix()) {
+        if (!CallingProcessId(name[3])) {
             *__error_nid_postfix() = 3;
             return -1;
         }
         const GuestKinfoProc process = GuestProcessRecord();
         return CopyOut(&process, sizeof(process), oldValue, oldLength);
     }
-    if (nameLength >= 3 && name[0] == 1 && name[1] == 14 && name[2] == 35) {
+    if (nameLength >= 3 && name[0] == 1 && name[1] == 14 && name[2] == 17) {
         if (newValue != nullptr) {
             *__error_nid_postfix() = 1;
             return -1;
@@ -504,7 +550,23 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 22;
             return -1;
         }
-        if (name[3] != getpid_nid_postfix()) {
+        if (!CallingProcessId(name[3])) {
+            *__error_nid_postfix() = 3;
+            return -1;
+        }
+        const auto records = GuestThreadRecords();
+        return CopyOut(records.data(), records.size() * sizeof(GuestKinfoProc), oldValue, oldLength);
+    }
+    if (nameLength >= 3 && name[0] == 1 && name[1] == 14 && name[2] == 35) {
+        if (newValue != nullptr) {
+            *__error_nid_postfix() = 1;
+            return -1;
+        }
+        if (nameLength != 4 || oldValue != nullptr) {
+            *__error_nid_postfix() = 22;
+            return -1;
+        }
+        if (!CallingProcessId(name[3])) {
             *__error_nid_postfix() = 3;
             return -1;
         }
@@ -519,7 +581,7 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
             *__error_nid_postfix() = 22;
             return -1;
         }
-        if (name[3] != getpid_nid_postfix()) {
+        if (!CallingProcessId(name[3])) {
             *__error_nid_postfix() = 3;
             return -1;
         }
@@ -551,7 +613,10 @@ int APS5_VABI sysctl_nid_postfix(const int* name, std::uint32_t nameLength, void
         return 0;
     }
     if (nameLength == 2 && name[0] == 1 && name[1] == 50) {
-        if (newValue != nullptr) throw std::runtime_error(std::string(__func__) + ": writing kern.rng_pseudo is unverified");
+        if (newValue != nullptr) {
+            *__error_nid_postfix() = 1;
+            return -1;
+        }
         std::array<std::uint8_t, 64> bytes{};
         if (oldValue != nullptr && oldLength != nullptr) {
             static std::random_device device;
@@ -609,6 +674,18 @@ int APS5_VABI sysctlbyname_nid_postfix(const char* name, void* oldValue, std::si
         static constexpr int mib[] = {1, 14, 8};
         return sysctl_nid_postfix(mib, 3, oldValue, oldLength, newValue, newLength);
     }
+    if (std::strcmp(name, "kern.proc.pid") == 0) {
+        static constexpr int mib[] = {1, 14, 1};
+        return sysctl_nid_postfix(mib, 3, oldValue, oldLength, newValue, newLength);
+    }
+    if (std::strcmp(name, "kern.proc.vmmap") == 0) {
+        static constexpr int mib[] = {1, 14, 32};
+        return sysctl_nid_postfix(mib, 3, oldValue, oldLength, newValue, newLength);
+    }
+    if (std::strcmp(name, "kern.proc.env") == 0) {
+        static constexpr int mib[] = {1, 14, 35};
+        return sysctl_nid_postfix(mib, 3, oldValue, oldLength, newValue, newLength);
+    }
     if (std::strcmp(name, "kern.boottime") == 0) {
         static constexpr int mib[] = {1, 21};
         return sysctl_nid_postfix(mib, 2, oldValue, oldLength, newValue, newLength);
@@ -622,31 +699,8 @@ int APS5_VABI sysctlbyname_nid_postfix(const char* name, void* oldValue, std::si
         return sysctl_nid_postfix(mib, 2, oldValue, oldLength, newValue, newLength);
     }
     if (std::strcmp(name, "kern.rng_pseudo") == 0) {
-        if (newValue != nullptr) {
-            *__error_nid_postfix() = 1;
-            return -1;
-        }
-        static std::random_device device;
-        std::uint8_t block[64]{};
-        if (oldValue != nullptr && oldLength != nullptr)
-            for (auto& byte : block) byte = static_cast<std::uint8_t>(device());
-        return CopyOut(block, sizeof(block), oldValue, oldLength);
-    }
-    if (std::strcmp(name, "vm.overcommit") == 0) {
-        if (newValue != nullptr) {
-            *__error_nid_postfix() = 1;
-            return -1;
-        }
-        static constexpr int overcommit = 0;
-        return CopyOut(&overcommit, sizeof(overcommit), oldValue, oldLength);
-    }
-    if (std::strcmp(name, "kern.sdk_version") == 0) {
-        if (newValue != nullptr) {
-            *__error_nid_postfix() = 1;
-            return -1;
-        }
-        static constexpr std::uint32_t sdkVersion = 0x01000000;
-        return CopyOut(&sdkVersion, sizeof(sdkVersion), oldValue, oldLength);
+        static constexpr int mib[] = {1, 50};
+        return sysctl_nid_postfix(mib, 2, oldValue, oldLength, newValue, newLength);
     }
     if (std::strcmp(name, "machdep.tsc_freq") == 0) {
         if (newValue != nullptr) {
@@ -813,8 +867,11 @@ int APS5_VABI sysctlnametomib_nid_postfix(const char* name, int* mib, std::size_
         {"kern.maxfiles", {1, 7}, 2},
         {"kern.maxfilesperproc", {1, 27}, 2},
         {"kern.maxproc", {1, 6}, 2},
+        {"kern.proc.env", {1, 14, 35}, 3},
         {"kern.proc.pathname", {1, 14, 12}, 3},
+        {"kern.proc.pid", {1, 14, 1}, 3},
         {"kern.proc.proc", {1, 14, 8}, 3},
+        {"kern.proc.vmmap", {1, 14, 32}, 3},
         {"kern.ps_strings", {1, 32}, 2},
         {"kern.rng_pseudo", {1, 50}, 2},
         {"vm.loadavg", {2, 2}, 2},

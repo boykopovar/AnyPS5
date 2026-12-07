@@ -6,54 +6,6 @@ int APS5_VABI WKAccessibilityCanUseSecondaryAXThread() {
     return 0;
 }
 
-int APS5_VABI WKBundleBackForwardListCopyItemAtIndex() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListGetBackListCount() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListGetForwardListCount() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemCopyChildren() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemCopyOriginalURL() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemCopyTarget() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemCopyTitle() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemCopyURL() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemHasCachedPageExpired() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemIsInBackForwardCache() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemIsSame() {
-    return 0;
-}
-
-int APS5_VABI WKBundleBackForwardListItemIsTargetItem() {
-    return 0;
-}
-
 int APS5_VABI WKBundleFileHandleCreateWithPath() {
     return 0;
 }
@@ -67,6 +19,42 @@ int APS5_VABI WKBundleFrameCopyWebArchiveFilteringSubframes() {
 }
 
 int APS5_VABI WKBundleFrameGetJavaScriptWrapperForFileForWorld() {
+    return 0;
+}
+
+int APS5_VABI WKBundleFrameHandlesPageScaleGesture() {
+    return 0;
+}
+
+int APS5_VABI WKBundleNavigationActionCopyDownloadAttribute() {
+    return 0;
+}
+
+int APS5_VABI WKBundleNavigationActionCopyFormElement() {
+    return 0;
+}
+
+int APS5_VABI WKBundleNavigationActionCopyHitTestResult() {
+    return 0;
+}
+
+int APS5_VABI WKBundleNavigationActionGetEventModifiers() {
+    return 0;
+}
+
+int APS5_VABI WKBundleNavigationActionGetEventMouseButton() {
+    return 0;
+}
+
+int APS5_VABI WKBundleNavigationActionGetNavigationType() {
+    return 0;
+}
+
+int APS5_VABI WKBundleNavigationActionGetShouldOpenExternalURLs() {
+    return 0;
+}
+
+int APS5_VABI WKBundleNavigationActionGetShouldTryAppLinks() {
     return 0;
 }
 
@@ -116,14 +104,6 @@ int APS5_VABI WKContextCopyPlugInAutoStartOriginHashes() {
 
 int APS5_VABI WKContextDownloadURLRequest() {
     return 0;
-}
-
-int APS5_VABI WKContextGetIconDatabase() {
-    return 0;
-}
-
-int APS5_VABI WKContextGetMaximumNumberOfProcesses() {
-    return static_cast<int>(0xffffffffu);
 }
 
 int APS5_VABI WKContextMenuCopySubmenuItems() {
@@ -178,18 +158,6 @@ int APS5_VABI WKFrameCreateFrameInfo() {
     return 0;
 }
 
-int APS5_VABI WKFrameIsFrameSet() {
-    return 0;
-}
-
-int APS5_VABI WKIconDatabaseCopyIconDataForPageURL() {
-    return 0;
-}
-
-int APS5_VABI WKIconDatabaseCopyIconURLForPageURL() {
-    return 0;
-}
-
 int APS5_VABI WKKeyValueStorageManagerDeleteAllEntries() {
     return 0;
 }
@@ -234,79 +202,9 @@ int APS5_VABI WKPageIsMockRealtimeMediaSourceCenterEnabled() {
     return 0;
 }
 
-int APS5_VABI WKPlugInInformationReplacementObscuredKey() {
-    return 0;
-}
 
-int APS5_VABI WKPluginInformationBundleIdentifierKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationBundleShortVersionKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationBundleVersionKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationDefaultLoadPolicyKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationDisplayNameKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationFrameURLKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationHasSandboxProfileKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationMIMETypeKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationPageURLKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationPathKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationPluginURLKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationPluginspageAttributeURLKey() {
-    return 0;
-}
-
-int APS5_VABI WKPluginInformationUpdatePastLastBlockedVersionIsKnownAvailableKey() {
-    return 0;
-}
-
-int APS5_VABI WKPreferencesGetAccelerated2DCanvasEnabled() {
-    return 0;
-}
-
-int APS5_VABI WKPreferencesGetApplicationChromeModeEnabled() {
-    return 0;
-}
 
 int APS5_VABI WKPreferencesGetQTKitEnabled() {
-    return 0;
-}
-
-int APS5_VABI WKPreferencesGetTypeID() {
-    return static_cast<int>(0x00000058u);
-}
-
-int APS5_VABI WKUserContentExtensionStoreCreate() {
     return 0;
 }
 
@@ -434,7 +332,35 @@ int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient31dispatchDidDispatchOnloadEven
     return 0;
 }
 
+int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient31dispatchDidStartProvisionalLoadEv() {
+    return 0;
+}
+
+int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient31prepareForDataSourceReplacementEv() {
+    return 0;
+}
+
+int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient31transitionToCommittedForNewPageEv() {
+    return 0;
+}
+
+int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient32updateGlobalHistoryRedirectLinksEv() {
+    return 0;
+}
+
+int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient33dispatchDidReplaceStateWithinPageEv() {
+    return 0;
+}
+
+int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient37dispatchDidReachVisuallyNonEmptyStateEv() {
+    return 0;
+}
+
 int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient38dispatchDidLoadResourceFromMemoryCacheEPNS_14DocumentLoaderERKNS_15ResourceRequestERKNS_16ResourceResponseEi() {
+    return 0;
+}
+
+int APS5_VABI _ZN7WebCore22EmptyFrameLoaderClient50dispatchDidReceiveServerRedirectForProvisionalLoadEv() {
     return 0;
 }
 

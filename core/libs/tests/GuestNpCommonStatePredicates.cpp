@@ -52,7 +52,13 @@ void CheckInaccessibleObjects() {
     _ZN3sce2np8JsonNull5ClearEv(const_cast<void*>(invalid));
 
     const auto overflow = reinterpret_cast<void*>(std::numeric_limits<std::uintptr_t>::max() - 0x20);
+    Require(!_ZNK3sce2np9EventFlag6IsInitEv(overflow), "overflowed event flag address fallback");
+    Require(!_ZNK3sce2np7RingBuf6IsFullEv(overflow), "overflowed ring buffer address fallback");
     Require(!_ZNK3sce2np10EventQueue6IsInitEv(overflow), "overflowed event queue address fallback");
+    Require(!_ZNK3sce2np5Mutex6IsInitEv(overflow), "overflowed mutex address fallback");
+    Require(!_ZN3sce2np3ipc10IpmiClient11IsConnectedEv(overflow), "overflowed IPMI client address fallback");
+    Require(!_ZN3sce2np7Callout10IsTimedoutEv(overflow), "overflowed callout address fallback");
+    Require(!_ZN3sce2np13RingBufMemory6IsInitEv(overflow), "overflowed ring buffer memory address fallback");
     _ZN3sce2np13NpTitleSecret5ClearEv(overflow);
 }
 
@@ -70,11 +76,15 @@ void CheckPartiallyAccessibleTitleSecret() {
     Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &previousProtection) != 0,
             "Windows page protection");
     _ZN3sce2np13NpTitleSecret5ClearEv(pages + pageSize - 0x48);
-    for (std::size_t i = 0; i < pageSize; ++i)
-        Require(pages[i] == std::byte{0x5a}, "Windows failed clear preserves accessible page");
+    for (std::size_t i = 0; i < pageSize - 0x40; ++i)
+        Require(pages[i] == std::byte{0x5a}, "Windows failed clear preserves bytes before the target");
+    for (std::size_t i = pageSize - 0x40; i < pageSize; ++i)
+        Require(pages[i] == std::byte{0}, "Windows failed clear writes the accessible prefix");
     DWORD restoredProtection = 0;
     Require(VirtualProtect(pages + pageSize, pageSize, PAGE_READWRITE, &restoredProtection) != 0,
             "Windows page protection restore");
+    for (std::size_t i = 0; i < pageSize; ++i)
+        Require(pages[pageSize + i] == std::byte{0x5a}, "Windows failed clear does not modify protected page");
     Require(VirtualFree(pages, 0, MEM_RELEASE) != 0, "Windows page release");
 #elif defined(__linux__)
     const long configuredPageSize = sysconf(_SC_PAGESIZE);
@@ -136,6 +146,12 @@ int main() {
     Require(_ZN3sce2np7Callout10IsTimedoutEv(callout.data()), "callout in positive state");
     WriteField(callout, 0x10, std::int32_t{-1});
     Require(!_ZN3sce2np7Callout10IsTimedoutEv(callout.data()), "callout in state -1");
+    WriteField(callout, 0x10, std::int32_t{-3});
+    Require(!_ZN3sce2np7Callout10IsTimedoutEv(callout.data()), "callout in state -3");
+    WriteField(callout, 0x10, std::numeric_limits<std::int32_t>::min());
+    Require(!_ZN3sce2np7Callout10IsTimedoutEv(callout.data()), "callout in state min");
+    WriteField(callout, 0x10, std::numeric_limits<std::int32_t>::max());
+    Require(_ZN3sce2np7Callout10IsTimedoutEv(callout.data()), "callout in state max");
 
     std::array<std::byte, 0x10> ringBufferMemory{};
     Require(!_ZN3sce2np13RingBufMemory6IsInitEv(ringBufferMemory.data()), "uninitialized ring buffer memory");

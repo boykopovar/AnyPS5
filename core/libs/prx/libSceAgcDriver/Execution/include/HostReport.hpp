@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_HOSTREPORT_HPP
 
 #include <cstdint>
+#include <filesystem>
 #include <functional>
 #include <optional>
 #include <string>
@@ -17,6 +18,14 @@ struct HostRequirement {
     bool present = false;
 };
 
+enum class HostDriverVersionScheme {
+    Unknown,
+    Vulkan,
+    Nvidia,
+    IntelWindows,
+    MoltenVk,
+};
+
 struct HostGpuFacts {
     std::string name;
     std::string type;
@@ -26,6 +35,7 @@ struct HostGpuFacts {
     std::uint32_t deviceId = 0;
     std::uint32_t apiVersion = 0;
     std::uint32_t driverVersion = 0;
+    HostDriverVersionScheme driverVersionScheme = HostDriverVersionScheme::Unknown;
     std::uint32_t subgroupSize = 0;
     std::uint64_t deviceLocalMiB = 0;
     std::vector<std::string> candidates;
@@ -71,6 +81,7 @@ struct HostSources {
 };
 
 HostFacts CollectHostFacts(const HostSources& sources);
+HostShaderCacheFacts MeasureShaderCache(const std::filesystem::path& directory);
 std::vector<std::pair<std::string, std::string>> FilterHostEnvironment(const std::vector<std::string>& entries);
 std::vector<std::string> HostRedactionNames(const std::string& user, const std::string& hostName, const std::string& homeDirectory);
 std::vector<HostRequirement> MissingRequirements(const HostGpuFacts& gpu);

@@ -96,6 +96,19 @@ void ConnectSendsEachPlayersPatternOnceAfterTheQuietWindow() {
     }
 }
 
+void LateTickKeepsPulsesDistinct() {
+    Pad::IdentifyScheduler scheduler;
+    const auto start = Clock::now();
+    scheduler.Bind(start, 3, Pad::IdentifyMode::Connect);
+    const auto tick = [&](int ms) {
+        return scheduler.Tick(start + std::chrono::milliseconds(ms), false, 100, [](auto, auto, auto) {});
+    };
+    Require(tick(500), "the first identify pulse starts after the quiet window");
+    Require(tick(1500), "a late tick sends the second pulse");
+    Require(!tick(1501) && !tick(1899), "the third pulse waits a full period after the delayed second pulse");
+    Require(tick(1900), "the third pulse starts when its period has elapsed");
+}
+
 void TitleRumbleDelaysTheStartAndCancelsThePattern() {
     Pad::IdentifyScheduler delayed;
     const auto start = Clock::now();
@@ -130,6 +143,26 @@ void ZeroPercentSendsNothing() {
     const auto start = Clock::now();
     scheduler.Bind(start, 2, Pad::IdentifyMode::Always);
     Require(Simulate(scheduler, start, 65000, 0, Never).empty(), "0 percent never sends a pulse, not even a stop");
+}
+
+void FocusedWindowKeepsTheIdentifyPattern() {
+    for (unsigned player = 1; player <= Pad::kIdentifyMaxPlayer; ++player) {
+        Pad::IdentifyScheduler scheduler;
+        const auto start = Clock::now();
+        scheduler.Bind(start, player, Pad::IdentifyMode::Connect);
+        const bool suppressed = Pad::RumbleSuppressed(true, true);
+        const auto calls = Simulate(scheduler, start, 65000, 100, [suppressed](std::int64_t) { return suppressed; });
+        Require(!suppressed && calls.size() == player, "a focused window sends the identify pattern for player N");
+    }
+}
+
+void UnfocusedWindowSuppressesTheIdentifyPattern() {
+    Pad::IdentifyScheduler scheduler;
+    const auto start = Clock::now();
+    scheduler.Bind(start, 1, Pad::IdentifyMode::Connect);
+    const bool suppressed = Pad::RumbleSuppressed(true, false);
+    const auto calls = Simulate(scheduler, start, 65000, 100, [suppressed](std::int64_t) { return suppressed; });
+    Require(suppressed && calls.empty(), "an unfocused window sends no identify pattern while focus pause is on");
 }
 
 void UserScaleAppliesToThePulse() {
@@ -174,8 +207,11 @@ int main() {
     OutOfRangePlayersGetNoPattern();
     ModeParserAcceptsOnlyTheThreeNames();
     ConnectSendsEachPlayersPatternOnceAfterTheQuietWindow();
+    LateTickKeepsPulsesDistinct();
     TitleRumbleDelaysTheStartAndCancelsThePattern();
     TitleRumbleIsNeverOverlapped();
+    FocusedWindowKeepsTheIdentifyPattern();
+    UnfocusedWindowSuppressesTheIdentifyPattern();
     AlwaysRepeatsThirtySecondsAfterTheLastPulse();
     ZeroPercentSendsNothing();
     UserScaleAppliesToThePulse();
