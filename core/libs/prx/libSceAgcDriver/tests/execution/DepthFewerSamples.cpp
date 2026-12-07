@@ -836,6 +836,12 @@ int main(int argc, char** argv) {
             std::puts("skipped, the stencil-writing color test needs sampleRateShading");
             return VulkanTestSkipped;
         }
+#ifndef _WIN32
+        if (stencilWriting && !GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            std::printf("skipped, the stencil-writing color test needs the guest write watch: %s\n", GuestWriteWatch::GuestWriteWatchUnavailableReason_nid_postfix());
+            return VulkanTestSkipped;
+        }
+#endif
         const bool aliased = argc == 2 && (std::string_view(argv[1]) == "--aliased-target-locations" || std::string_view(argv[1]) == "--aliased-target-locations-discarded");
         if (aliased && (!SampleRateShading || !Placed(0xa66au, 2u))) {
             std::puts("skipped, the aliased target case needs sampleRateShading and VK_EXT_sample_locations for two samples");
@@ -857,10 +863,6 @@ int main(int argc, char** argv) {
             GuestArena::GuestArenaCommit_nid_postfix(DepthMemory, PlaneBytes * 2, PAGE_READWRITE, PlaneBytes * 2);
             StencilMemory = DepthMemory + PlaneBytes;
 #else
-            if (!GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
-                std::printf("skipped, the stencil-writing color test needs the guest write watch: %s\n", GuestWriteWatch::GuestWriteWatchUnavailableReason_nid_postfix());
-                return VulkanTestSkipped;
-            }
             GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(DepthMemory, PlaneBytes * 2);
 #endif
             Require(AgcDriver::GuestMemory::Watched(reinterpret_cast<std::uintptr_t>(DepthMemory), PlaneBytes * 2), "the depth and stencil planes of the stencil-writing color test are not write-watched");
