@@ -196,13 +196,23 @@ const bool g_observerRegistered = [] {
     return true;
 }();
 
-int CheckName(const char* path, std::string_view& name) {
+struct QueueName {
+    std::array<char, NameBytes> storage{};
+    std::size_t length = 0;
+
+    std::string_view View() const {
+        return {storage.data(), length};
+    }
+};
+
+int CheckName(const char* path, QueueName& name) {
     if (path == nullptr) return GuestEfault;
     const std::size_t length = strnlen(path, NameBytes);
     if (length == NameBytes) return GuestEnametoolong;
-    const std::string_view view(path, length);
+    if (length > 0) std::memcpy(name.storage.data(), path, length);
+    name.length = length;
+    const std::string_view view = name.View();
     if (length < 2 || view[0] != '/' || view.find('/', 1) != std::string_view::npos) return GuestEinval;
-    name = view;
     return 0;
 }
 
@@ -249,8 +259,9 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
         if (localAttr.maxmsg <= 0 || localAttr.maxmsg > MaxMessages) return Fail(GuestEinval);
         if (localAttr.msgsize <= 0 || localAttr.msgsize > MaxMessageSize) return Fail(GuestEinval);
     }
-    std::string_view name;
-    if (const int error = CheckName(path, name)) return Fail(error);
+    QueueName nameBuffer;
+    if (const int error = CheckName(path, nameBuffer)) return Fail(error);
+    const std::string_view name = nameBuffer.View();
     std::lock_guard lock(g_mqueueLock);
     std::shared_ptr<Queue> queue;
     const auto found = FindQueueSlot(name);
@@ -278,8 +289,9 @@ int APS5_VABI kmq_open_nid_postfix(const char* path, int flags, unsigned int mod
 }
 
 int APS5_VABI kmq_unlink_nid_postfix(const char* path) {
-    std::string_view name;
-    if (const int error = CheckName(path, name)) return Fail(error);
+    QueueName nameBuffer;
+    if (const int error = CheckName(path, nameBuffer)) return Fail(error);
+    const std::string_view name = nameBuffer.View();
     std::lock_guard lock(g_mqueueLock);
     const auto found = FindQueueSlot(name);
     if (found == g_queues.end() || found->first != name) return Fail(GuestEnoent);
