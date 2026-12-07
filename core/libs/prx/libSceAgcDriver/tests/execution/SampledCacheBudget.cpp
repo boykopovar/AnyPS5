@@ -26,8 +26,10 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <io.h>
 #else
 #include <sys/mman.h>
+#include <unistd.h>
 #endif
 #include <algorithm>
 #include <array>
@@ -1440,6 +1442,7 @@ struct SampledBudgetProbe {
     std::uint64_t usage = 2 * GiB;
     VkDeviceMemory idle = VK_NULL_HANDLE;
     unsigned queriesAfterReclaim = 0;
+    bool zeroAfterReclaim = false;
 } sampledBudgetProbe;
 
 void VKAPI_PTR ReportSampledBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryProperties2* properties) {
@@ -1451,11 +1454,71 @@ void VKAPI_PTR ReportSampledBudget(VkPhysicalDevice, VkPhysicalDeviceMemoryPrope
     const auto recorded = MemoryAccounting::Read(probe.device);
     if (std::any_of(recorded.allocations.begin(), recorded.allocations.end(), [&](const auto& allocation) { return allocation.memory == probe.idle; })) return;
     ++probe.queriesAfterReclaim;
+    if (probe.zeroAfterReclaim) {
+        reported->heapBudget[probe.heap] = 0;
+        return;
+    }
     reported->heapBudget[probe.heap] += 64 * MiB;
     reported->heapUsage[probe.heap] -= IdleBufferBytes;
 }
 
-bool TestSampledBudgetPressure(Context context) {
+class StandardErrorCapture {
+public:
+    StandardErrorCapture() {
+        std::fflush(stderr);
+        file = std::tmpfile();
+        Require(file != nullptr, "could not open a file for the standard error capture");
+#ifdef _WIN32
+        saved = _dup(_fileno(stderr));
+        Require(saved >= 0 && _dup2(_fileno(file), _fileno(stderr)) == 0, "could not redirect the standard error");
+#else
+        saved = dup(fileno(stderr));
+        Require(saved >= 0 && dup2(fileno(file), fileno(stderr)) >= 0, "could not redirect the standard error");
+#endif
+    }
+
+    ~StandardErrorCapture() {
+        const auto text = Finish();
+        std::fputs(text.c_str(), stderr);
+    }
+
+    std::string Finish() {
+        std::string text;
+        if (file == nullptr) return text;
+        std::fflush(stderr);
+#ifdef _WIN32
+        _dup2(saved, _fileno(stderr));
+        _close(saved);
+#else
+        dup2(saved, fileno(stderr));
+        close(saved);
+#endif
+        std::rewind(file);
+        char buffer[4096];
+        for (std::size_t read = 0; (read = std::fread(buffer, 1, sizeof(buffer), file)) != 0;) text.append(buffer, read);
+        std::fclose(file);
+        file = nullptr;
+        return text;
+    }
+
+    StandardErrorCapture(const StandardErrorCapture&) = delete;
+    StandardErrorCapture& operator=(const StandardErrorCapture&) = delete;
+
+private:
+    std::FILE* file = nullptr;
+    int saved = -1;
+};
+
+std::optional<std::uint64_t> ReportedField(const std::string& text, std::string_view line, std::string_view field) {
+    const auto start = text.find(line);
+    if (start == std::string::npos) return std::nullopt;
+    const auto end = text.find('\n', start);
+    const auto at = text.find(std::string(" ") + std::string(field) + "=", start);
+    if (at == std::string::npos || (end != std::string::npos && at > end)) return std::nullopt;
+    return std::strtoull(text.c_str() + at + field.size() + 2, nullptr, 10);
+}
+
+bool TestSampledBudgetPressure(Context context, bool zeroReread) {
     const auto heap = LargestDeviceLocalHeap(context.memory);
     Require(heap.has_value(), "the pressure fixture needs a device-local heap");
     const auto* memoryTypes = context.memory.memoryTypes;
@@ -1498,9 +1561,23 @@ bool TestSampledBudgetPressure(Context context) {
     sampledBudgetProbe.usage = healthy + 4 * MiB;
     Require(ReadBudget(context) > 2 * GiB, "one marginal report drove admission to the floor");
     Require(findBuffer(IdleBufferBytes, true) == sampledBudgetProbe.idle, "one marginal report reclaimed a buffer");
-    const auto budget = ReadBudget(context);
+    sampledBudgetProbe.zeroAfterReclaim = zeroReread;
+    std::string report;
+    std::uint64_t budget = 0;
+    {
+        StandardErrorCapture capture;
+        budget = ReadBudget(context);
+        report = capture.Finish();
+    }
+    std::fputs(report.c_str(), stderr);
     Require(findBuffer(IdleBufferBytes, true) == VK_NULL_HANDLE, "sampled pressure reached the floor with an idle device buffer");
-    Require(sampledBudgetProbe.queriesAfterReclaim != 0 && budget == 2 * GiB + 64 * MiB, "sampled admission did not use the fresh heap report after reclaiming");
+    if (zeroReread) {
+        const auto hostBudget = ReportedField(report, "sampled-pressure=reclaim", "host_admission_budget_bytes");
+        Require(sampledBudgetProbe.queriesAfterReclaim != 0 && budget == TextureCacheBudget(context.BudgetMemory()), "a zero heap report after reclaiming did not fall back to the static budget");
+        Require(hostBudget == budget, "a zero heap report after reclaiming left host admission on the earlier heap report");
+    } else {
+        Require(sampledBudgetProbe.queriesAfterReclaim != 0 && budget == 2 * GiB + 64 * MiB, "sampled admission did not use the fresh heap report after reclaiming");
+    }
     Require(findBuffer(BusyBufferBytes) == busyMemory, "sampled pressure reclaimed a buffer with pending GPU use");
     Require(findBuffer(SpareBufferBytes, true) != VK_NULL_HANDLE, "sampled pressure reclaimed the oversized oldest buffer");
     recorder.Sync();
@@ -2094,7 +2171,7 @@ int main(int argc, char** argv) {
     try {
         const std::string mode = argc > 1 ? argv[1] : "";
         const bool memory = mode == "memory";
-        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-heap";
+        const bool dynamicBudget = memory || mode == "budget-report-age" || mode == "budget-pressure" || mode == "budget-pressure-zero" || mode == "budget-heap";
         if (mode == "collect-refusals" || mode == "pending-fail-count" || mode.starts_with("lookup-memo-proofs")) {
 #ifdef _WIN32
             _putenv_s("APS5_PROFILE_DRAW", "1");
@@ -2131,9 +2208,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         auto context = device->GetContext();
-        if (mode == "budget-pressure") {
+        if (mode == "budget-pressure" || mode == "budget-pressure-zero") {
             std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
-            return TestSampledBudgetPressure(context) ? 0 : VulkanTestSkipped;
+            return TestSampledBudgetPressure(context, mode == "budget-pressure-zero") ? 0 : VulkanTestSkipped;
         }
         if (mode == "budget-report-age") {
             try {

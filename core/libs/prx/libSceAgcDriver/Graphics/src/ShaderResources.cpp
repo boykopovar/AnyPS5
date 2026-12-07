@@ -958,7 +958,7 @@ std::uint64_t sampledBudget(const Context& context, TextureCache& cache) {
     cache.sampledPressure = state;
     const auto previousCredit = fresh || cache.budgetHeap != heap || !poolCanReclaim ? 0 : cache.sampledReclaimCredit;
     const auto retentionHeadroom = (previousCredit != 0 || reclaimed != 0) ? context.bufferPool->IdleDeviceRetentionHeadroom(*heap) : 0;
-    cache.hostAdmissionBudget = limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
+    cache.hostAdmissionBudget = granted == 0 ? budget : limit(initialBudget, addBudgetBytes(initialReserved, std::min(previousCredit, retentionHeadroom)));
     const auto reducedCharge = initialReserved - std::min(initialReserved, reserved);
     const auto increasedGrant = granted - std::min(granted, initialBudget);
     const auto credit = reclaimed == 0 ? 0 : std::max(reclaimed, addBudgetBytes(reducedCharge, increasedGrant));
