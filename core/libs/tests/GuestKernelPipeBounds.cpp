@@ -2,7 +2,6 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 
-#include <chrono>
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
@@ -189,7 +188,8 @@ void AuditWritevFailsWhenReaderClosesMidway() {
     std::vector<char> second(std::size_t{16} << 20, 'b');
     KernelIovec vectors[2] = {{&first, 1}, {second.data(), second.size()}};
     std::thread closer([reader = pipeEnds[0]] {
-        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        char received = 0;
+        Require(read_nid_postfix(reader, &received, 1) == 1 && received == 'a');
         Require(close_nid_postfix(reader) == 0);
     });
     *__error_nid_postfix() = 0;
