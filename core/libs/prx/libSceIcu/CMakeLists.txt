@@ -906,6 +906,7 @@ set(ICU_RECOVERED_SOURCES
     ListFormatterBackend.cpp
     LocaleDisplayNames.cpp
     NumberFormat.cpp
+    NumberFormatBackend.cpp
     NumberFormatter.cpp
     NumberingSystem.cpp
     PluralRules.cpp
