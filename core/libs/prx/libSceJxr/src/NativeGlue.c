@@ -495,3 +495,7 @@ int64_t JxrDecodeRelease_nid_no_patch(void** decoder) {
     if (pID->fStreamOwner) ((JxrGuestClose)pID->pStream->Close)(&pID->pStream);
     return PKFree(decoder);
 }
+
+int64_t JxrFormatConverterEnumConversions_nid_no_patch(const void* sourcePF, uint32_t index, const void** targetPF) {
+    return PKFormatConverter_EnumConversions((const PKPixelFormatGUID*)sourcePF, index, (const PKPixelFormatGUID**)targetPF);
+}

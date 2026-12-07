@@ -353,6 +353,7 @@
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <algorithm>
 #include <array>
 #include <cerrno>
@@ -360,6 +361,7 @@
 #include <cstdint>
 #include <cstring>
 #include <limits>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -438,24 +440,25 @@ bool ReadTlv(std::span<const unsigned char>& input, Tlv& value) {
     std::size_t offset = 2;
     std::size_t length = input[1];
     if (length & 0x80) {
-        const std::size_t count = length & 0x7f;
-        if (count == 0 || count > sizeof(std::size_t) || input.size() < 2 + count || input[2] == 0) {
+        std::size_t count = length & 0x7f;
+        if (count == 0 || input.size() - offset < count) {
+            PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+            return false;
+        }
+        while (count != 0 && input[offset] == 0) {
+            ++offset;
+            --count;
+        }
+        if (count > sizeof(std::size_t)) {
             PutError(ErrLibAsn1, Asn1RBadObjectHeader);
             return false;
         }
         length = 0;
-        for (std::size_t i = 0; i < count; ++i) {
-            if (length > (std::numeric_limits<std::size_t>::max() >> 8)) {
-                PutError(ErrLibAsn1, Asn1RBadObjectHeader);
-                return false;
-            }
-            length = (length << 8) | input[2 + i];
-        }
-        if (length < 128) {
+        for (; count != 0; --count) length = (length << 8) | input[offset++];
+        if (length > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) {
             PutError(ErrLibAsn1, Asn1RBadObjectHeader);
             return false;
         }
-        offset += count;
     }
     if (length > input.size() - offset) {
         PutError(ErrLibAsn1, Asn1RTooLong);
@@ -753,6 +756,24 @@ int CurveFromOid(std::span<const unsigned char> oid) {
     return 0;
 }
 
+constexpr int Asn1RInvalidObjectEncoding = 216;
+
+bool ValidObjectEncoding(std::span<const unsigned char> content) {
+    if (content.empty()) return false;
+    std::size_t position = 0;
+    while (position < content.size()) {
+        std::uint64_t arc = 0;
+        unsigned char value = 0;
+        do {
+            if (position == content.size()) return false;
+            value = content[position++];
+            if (arc == 0 && value == 0x80) return false;
+            arc = (arc << 7) | (value & 0x7f);
+        } while (value & 0x80);
+    }
+    return true;
+}
+
 bool ParseAlgorithm(std::span<const unsigned char> body, int& type, int& curve) {
     Tlv oid{};
     if (!Next(body, 0x06, oid)) {
@@ -763,8 +784,24 @@ bool ParseAlgorithm(std::span<const unsigned char> body, int& type, int& curve) 
         type = RsaType;
         curve = 0;
         if (!body.empty()) {
-            Tlv nullParameter{};
-            if (!Next(body, 0x05, nullParameter) || !nullParameter.content.empty()) {
+            Tlv parameter{};
+            if (!ReadTlv(body, parameter)) {
+                PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+                return false;
+            }
+            if (parameter.tag == 0x06) {
+                if (!ValidObjectEncoding(parameter.content)) {
+                    PutError(ErrLibAsn1, Asn1RInvalidObjectEncoding);
+                    PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+                    return false;
+                }
+            } else if (parameter.tag == 0x05) {
+                if (!parameter.content.empty()) {
+                    PutError(ErrLibAsn1, ErrRNestedAsn1Error);
+                    return false;
+                }
+            } else if (parameter.tag != 0x30) {
+                PutError(ErrLibAsn1, Asn1RWrongTag);
                 PutError(ErrLibAsn1, ErrRNestedAsn1Error);
                 return false;
             }
@@ -831,7 +868,7 @@ LibreSsl3EvpPkey* DecodeSpki(std::span<const unsigned char>& input) {
     }
     auto keyBits = bits.content.subspan(1);
     if (type == RsaType) {
-        auto* key = DecodeRsaPkey(keyBits, false, false);
+        auto* key = DecodeRsaPkey(keyBits, false, true);
         if (!key) {
             PutError(ErrLibRsa, ErrRRsaLib);
             PutError(ErrLibX509, X509RPublicKeyDecodeError);
@@ -1030,21 +1067,204 @@ Asn1Object_nid_no_patch* CreateOidObject(std::span<const unsigned char> oidBytes
     return obj;
 }
 
+bool ValidSpan(const void* pointer, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!pointer) return false;
+    const auto address = reinterpret_cast<std::uintptr_t>(pointer);
+    return bytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - address;
+}
+
+bool CopyGuestIn(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(source, bytes)) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+bool CopyGuestOut(void* destination, const void* source, std::size_t bytes) {
+    if (bytes == 0) return true;
+    if (!ValidSpan(destination, bytes)) return false;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+    errno = savedErrno;
+    return copied;
+}
+
+template<typename T>
+void CopyGuestStruct(const T* source, T& destination, const char* message) {
+    if (!CopyGuestIn(&destination, source, sizeof(T))) throw std::invalid_argument(message);
+}
+
+void CopyGuestBytes(const unsigned char* source, std::size_t bytes, std::vector<unsigned char>& destination, const char* message) {
+    destination.clear();
+    if (bytes == 0) return;
+    if (!ValidSpan(source, bytes)) throw std::invalid_argument(message);
+    bool readable = false;
+    {
+        const int savedErrno = errno;
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(source, bytes);
+        readable = GuestReadable_nid_no_patch(source, bytes);
+        errno = savedErrno;
+    }
+    if (!readable) throw std::invalid_argument(message);
+    destination.resize(bytes);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyInUnsynced_nid_no_patch(destination.data(), source, bytes);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(message);
+}
+
+void CopyGuestDerObject(
+    const unsigned char* source, std::size_t maxLength, std::vector<unsigned char>& destination, const char* message
+) {
+    destination.clear();
+    if (maxLength < 2) return;
+    unsigned char header[2]{};
+    if (!CopyGuestIn(header, source, sizeof(header))) throw std::invalid_argument(message);
+    destination.assign(header, header + sizeof(header));
+    std::size_t offset = 2;
+    std::size_t contentLength = header[1];
+    if (contentLength & 0x80) {
+        const std::size_t count = contentLength & 0x7f;
+        if (count == 0 || maxLength - offset < count) return;
+        std::array<unsigned char, 127> lengthBytes{};
+        if (!CopyGuestIn(lengthBytes.data(), source + offset, count)) throw std::invalid_argument(message);
+        destination.insert(destination.end(), lengthBytes.data(), lengthBytes.data() + count);
+        offset += count;
+        std::size_t index = 0;
+        while (index < count && lengthBytes[index] == 0) ++index;
+        if (count - index > sizeof(std::size_t)) return;
+        contentLength = 0;
+        for (; index < count; ++index) contentLength = (contentLength << 8) | lengthBytes[index];
+        if (contentLength > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max())) return;
+    }
+    if (contentLength > maxLength - offset) return;
+    if (contentLength == 0) return;
+    const unsigned char* const body = source + offset;
+    if (!ValidSpan(body, contentLength)) throw std::invalid_argument(message);
+    bool readable = false;
+    {
+        const int savedErrno = errno;
+        GuestArena::GuestArenaPrepareHostRead_nid_no_patch(body, contentLength);
+        readable = GuestReadable_nid_no_patch(body, contentLength);
+        errno = savedErrno;
+    }
+    if (!readable) throw std::invalid_argument(message);
+    destination.resize(offset + contentLength);
+    const int savedErrno = errno;
+    const bool copied = GuestCopyInUnsynced_nid_no_patch(destination.data() + offset, body, contentLength);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument(message);
+}
+
+bool ReadGuestAsn1StringBytes(const Asn1String* string, std::vector<unsigned char>& out, const char* message) {
+    Asn1String local{};
+    CopyGuestStruct(string, local, message);
+    if (local.length < 0 || (!local.data && local.length > 0)) return false;
+    CopyGuestBytes(local.data, static_cast<std::size_t>(local.length), out, message);
+    return true;
+}
+
+bool ReadGuestOidBytes(const void* objectPointer, std::vector<unsigned char>& out, const char* message) {
+    Asn1Object_nid_no_patch local{};
+    CopyGuestStruct(static_cast<const Asn1Object_nid_no_patch*>(objectPointer), local, message);
+    if (!local.data || local.length <= 0) return false;
+    CopyGuestBytes(local.data, static_cast<std::size_t>(local.length), out, message);
+    return true;
+}
+
+class CheckedWrite {
+public:
+    bool Open(void* target, std::size_t size) {
+        if (!ValidSpan(target, size)) return false;
+        const int savedErrno = errno;
+        writeGuard.emplace(target, size);
+        const bool ok = writeGuard->Open() && GuestWritable_nid_no_patch(target, size);
+        errno = savedErrno;
+        if (!ok) {
+            writeGuard.reset();
+            return false;
+        }
+        destination = target;
+        bytes = size;
+        return true;
+    }
+
+    bool Write(const void* source) const {
+        if (!destination) return false;
+        const int savedErrno = errno;
+        const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
+        errno = savedErrno;
+        return copied;
+    }
+
+private:
+    std::optional<GuestArena::HostWrite> writeGuard;
+    void* destination = nullptr;
+    std::size_t bytes = 0;
+};
+
+template<typename T>
+void CommitDecodedOutput(
+    T** output, T* decoded, void (APS5_VABI* freeValue)(T*),
+    const unsigned char** input, const unsigned char* advanced, const char* message
+) {
+    struct DecodedGuard {
+        T* value;
+        void (APS5_VABI* release)(T*);
+        ~DecodedGuard() {
+            if (value) release(value);
+        }
+    } guard{decoded, freeValue};
+
+    if (!output) {
+        if (input && !CopyGuestOut(input, &advanced, sizeof(advanced))) throw std::invalid_argument(message);
+        guard.value = nullptr;
+        return;
+    }
+    T* previous = nullptr;
+    if (!CopyGuestIn(&previous, output, sizeof(previous))) throw std::invalid_argument(message);
+    if (input) {
+        const unsigned char* previousInput = nullptr;
+        if (!CopyGuestIn(&previousInput, input, sizeof(previousInput))) throw std::invalid_argument(message);
+        CheckedWrite outputWrite;
+        CheckedWrite inputWrite;
+        if (!outputWrite.Open(output, sizeof(decoded)) || !inputWrite.Open(input, sizeof(advanced)))
+            throw std::invalid_argument(message);
+        if (!inputWrite.Write(&advanced)) throw std::invalid_argument(message);
+        if (!outputWrite.Write(&decoded)) {
+            inputWrite.Write(&previousInput);
+            throw std::invalid_argument(message);
+        }
+    } else {
+        if (!CopyGuestOut(output, &decoded, sizeof(decoded))) throw std::invalid_argument(message);
+    }
+    guard.value = nullptr;
+    if (previous) freeValue(previous);
+}
+
 void FreeAlgor(LibreSsl3X509Algor* algor) {
     if (!algor) return;
-    ASN1_OBJECT_free_nid_postfix(static_cast<Asn1Object_nid_no_patch*>(algor->algorithm));
-    ASN1_TYPE_free_nid_postfix(reinterpret_cast<Asn1Type*>(algor->parameter));
+    LibreSsl3X509Algor local{};
+    CopyGuestStruct(algor, local, "PKCS8_PRIV_KEY_INFO_free: unreadable algorithm");
+    ASN1_OBJECT_free_nid_postfix(static_cast<Asn1Object_nid_no_patch*>(local.algorithm));
+    ASN1_TYPE_free_nid_postfix(reinterpret_cast<Asn1Type*>(local.parameter));
     free_nid_postfix(algor);
 }
 
 void FreePkcs8(LibreSsl3Pkcs8PrivKeyInfo* info) {
     if (!info) return;
-    ASN1_INTEGER_free_nid_postfix(info->version);
-    FreeAlgor(info->algorithm);
-    ASN1_OCTET_STRING_free_nid_postfix(info->privateKey);
-    ASN1_OCTET_STRING_free_nid_postfix(static_cast<Asn1String*>(info->attributes));
-    auto* bytes = reinterpret_cast<volatile unsigned char*>(info);
-    for (std::size_t i = 0; i < sizeof(*info); ++i) bytes[i] = 0;
+    LibreSsl3Pkcs8PrivKeyInfo local{};
+    CopyGuestStruct(info, local, "PKCS8_PRIV_KEY_INFO_free: unreadable PKCS8_PRIV_KEY_INFO");
+    constexpr std::array<unsigned char, sizeof(LibreSsl3Pkcs8PrivKeyInfo)> zeros{};
+    if (!CopyGuestOut(info, zeros.data(), zeros.size()))
+        throw std::invalid_argument("PKCS8_PRIV_KEY_INFO_free: unwritable PKCS8_PRIV_KEY_INFO");
+    ASN1_INTEGER_free_nid_postfix(local.version);
+    FreeAlgor(local.algorithm);
+    ASN1_OCTET_STRING_free_nid_postfix(local.privateKey);
+    ASN1_OCTET_STRING_free_nid_postfix(static_cast<Asn1String*>(local.attributes));
     free_nid_postfix(info);
 }
 
@@ -1210,49 +1430,68 @@ LibreSsl3Pkcs8PrivKeyInfo* DecodePkcs8(std::span<const unsigned char>& input) {
 }
 
 std::vector<unsigned char> EncodePkcs8(const LibreSsl3Pkcs8PrivKeyInfo* info) {
-    if (!info || !info->version || !info->algorithm || !info->algorithm->algorithm || !info->privateKey) return {};
-    const auto* oidObj = static_cast<const Asn1Object_nid_no_patch*>(info->algorithm->algorithm);
-    if (!oidObj->data || oidObj->length <= 0) return {};
-    if (info->privateKey->length < 0 || (!info->privateKey->data && info->privateKey->length > 0)) return {};
+    if (!info) return {};
+    LibreSsl3Pkcs8PrivKeyInfo localInfo{};
+    CopyGuestStruct(info, localInfo, "i2d_PKCS8_PRIV_KEY_INFO: unreadable PKCS8_PRIV_KEY_INFO");
+    if (!localInfo.version || !localInfo.algorithm || !localInfo.privateKey) return {};
+    LibreSsl3X509Algor localAlgor{};
+    CopyGuestStruct(localInfo.algorithm, localAlgor, "i2d_PKCS8_PRIV_KEY_INFO: unreadable algorithm");
+    if (!localAlgor.algorithm) return {};
+
+    std::vector<unsigned char> oidBytes;
+    if (!ReadGuestOidBytes(localAlgor.algorithm, oidBytes, "i2d_PKCS8_PRIV_KEY_INFO: unreadable algorithm OID")) return {};
+    std::vector<unsigned char> keyBytes;
+    if (!ReadGuestAsn1StringBytes(localInfo.privateKey, keyBytes, "i2d_PKCS8_PRIV_KEY_INFO: unreadable private key")) return {};
+    Asn1String localVersion{};
+    CopyGuestStruct(localInfo.version, localVersion, "i2d_PKCS8_PRIV_KEY_INFO: unreadable version");
+    std::vector<unsigned char> verBytes;
+    if (localVersion.length > 0) {
+        if (!localVersion.data) return {};
+        CopyGuestBytes(localVersion.data, static_cast<std::size_t>(localVersion.length), verBytes,
+                       "i2d_PKCS8_PRIV_KEY_INFO: unreadable version bytes");
+    }
 
     std::vector<unsigned char> body;
-    std::span<const unsigned char> verBytes(
-        info->version->data, info->version->length > 0 ? static_cast<std::size_t>(info->version->length) : 0);
     Append(body, EncodeInteger(verBytes));
 
     std::vector<unsigned char> algorithm;
-    Append(algorithm, Wrap(0x06, std::span<const unsigned char>(
-        oidObj->data, static_cast<std::size_t>(oidObj->length))));
-    if (info->algorithm->parameter) {
-        if (info->algorithm->parameter->type == Asn1TypeNull) {
+    Append(algorithm, Wrap(0x06, oidBytes));
+    if (localAlgor.parameter) {
+        LibreSsl3Asn1Type localParam{};
+        CopyGuestStruct(localAlgor.parameter, localParam, "i2d_PKCS8_PRIV_KEY_INFO: unreadable algorithm parameter");
+        if (localParam.type == Asn1TypeNull) {
             Append(algorithm, Wrap(0x05, {}));
-        } else if (info->algorithm->parameter->type == Asn1TypeObject && info->algorithm->parameter->value) {
-            const auto* paramObj = static_cast<const Asn1Object_nid_no_patch*>(info->algorithm->parameter->value);
-            if (!paramObj->data || paramObj->length <= 0) return {};
-            Append(algorithm, Wrap(0x06, std::span<const unsigned char>(
-                paramObj->data, static_cast<std::size_t>(paramObj->length))));
+        } else if (localParam.type == Asn1TypeObject && localParam.value) {
+            std::vector<unsigned char> paramOidBytes;
+            if (!ReadGuestOidBytes(localParam.value, paramOidBytes,
+                                   "i2d_PKCS8_PRIV_KEY_INFO: unreadable parameter OID"))
+                return {};
+            Append(algorithm, Wrap(0x06, paramOidBytes));
         } else {
             return {};
         }
     }
     Append(body, Wrap(0x30, algorithm));
-    Append(body, Wrap(0x04, std::span<const unsigned char>(
-        info->privateKey->data, static_cast<std::size_t>(info->privateKey->length))));
-    if (info->attributes) {
-        const auto* attrs = static_cast<const Asn1String*>(info->attributes);
-        if (attrs->length < 0 || (!attrs->data && attrs->length > 0)) return {};
-        Append(body, Wrap(0xa0, std::span<const unsigned char>(
-            attrs->data, static_cast<std::size_t>(attrs->length))));
+    Append(body, Wrap(0x04, keyBytes));
+    if (localInfo.attributes) {
+        std::vector<unsigned char> attrsBytes;
+        if (!ReadGuestAsn1StringBytes(static_cast<const Asn1String*>(localInfo.attributes), attrsBytes,
+                                      "i2d_PKCS8_PRIV_KEY_INFO: unreadable attributes"))
+            return {};
+        Append(body, Wrap(0xa0, attrsBytes));
     }
     return Wrap(0x30, body);
 }
 
-bool ReadExactBytesFromBio(LibreSsl::Bio* bio, unsigned char* dst, std::size_t count) {
+bool ReadExactBytesFromBio(
+    LibreSsl::Bio* bio, int (APS5_VABI* readFn)(LibreSsl::Bio*, char*, int),
+    unsigned char* dst, std::size_t count
+) {
     std::size_t total = 0;
     while (total < count) {
         const int want = static_cast<int>(std::min<std::size_t>(
             count - total, static_cast<std::size_t>(std::numeric_limits<int>::max())));
-        const int got = bio->method->read(bio, reinterpret_cast<char*>(dst + total), want);
+        const int got = readFn(bio, reinterpret_cast<char*>(dst + total), want);
         if (got <= 0) return false;
         total += static_cast<std::size_t>(got);
     }
@@ -1262,12 +1501,24 @@ bool ReadExactBytesFromBio(LibreSsl::Bio* bio, unsigned char* dst, std::size_t c
 bool ReadSingleDerObjectFromBio(LibreSsl::Bio* bio, std::vector<unsigned char>& result) {
     ERR_clear_error_nid_postfix();
     result.clear();
-    if (!bio || !bio->method || !bio->method->read) {
+    if (!bio) {
+        PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+        return false;
+    }
+    LibreSsl::Bio localBio{};
+    CopyGuestStruct(bio, localBio, "d2i_bio: unreadable BIO");
+    if (!localBio.method) {
+        PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+        return false;
+    }
+    LibreSsl::BioMethod localMethod{};
+    CopyGuestStruct(localBio.method, localMethod, "d2i_bio: unreadable BIO method");
+    if (!localMethod.read) {
         PutError(ErrLibAsn1, Asn1RBadObjectHeader);
         return false;
     }
     unsigned char tag = 0;
-    const int tagRead = bio->method->read(bio, reinterpret_cast<char*>(&tag), 1);
+    const int tagRead = localMethod.read(bio, reinterpret_cast<char*>(&tag), 1);
     if (tagRead == 0) {
         PutError(ErrLibAsn1, Asn1RHeaderTooLong);
         return false;
@@ -1277,7 +1528,7 @@ bool ReadSingleDerObjectFromBio(LibreSsl::Bio* bio, std::vector<unsigned char>& 
         return false;
     }
     unsigned char lenByte = 0;
-    if (bio->method->read(bio, reinterpret_cast<char*>(&lenByte), 1) <= 0) {
+    if (localMethod.read(bio, reinterpret_cast<char*>(&lenByte), 1) <= 0) {
         PutError(ErrLibAsn1, Asn1RNotEnoughData);
         return false;
     }
@@ -1291,32 +1542,18 @@ bool ReadSingleDerObjectFromBio(LibreSsl::Bio* bio, std::vector<unsigned char>& 
             PutError(ErrLibAsn1, Asn1RBadObjectHeader);
             return false;
         }
-        if (count > sizeof(std::size_t)) {
+        std::array<unsigned char, 6> lenBytes{};
+        if (count > lenBytes.size()) {
             PutError(ErrLibAsn1, Asn1RHeaderTooLong);
             return false;
         }
-        std::array<unsigned char, sizeof(std::size_t)> lenBytes{};
-        if (!ReadExactBytesFromBio(bio, lenBytes.data(), count)) {
+        if (!ReadExactBytesFromBio(bio, localMethod.read, lenBytes.data(), count)) {
             PutError(ErrLibAsn1, Asn1RNotEnoughData);
             return false;
         }
         result.insert(result.end(), lenBytes.begin(), lenBytes.begin() + static_cast<std::ptrdiff_t>(count));
-        if (lenBytes[0] == 0) {
-            PutError(ErrLibAsn1, Asn1RBadObjectHeader);
-            return false;
-        }
         contentLength = 0;
-        for (std::size_t i = 0; i < count; ++i) {
-            if (contentLength > (std::numeric_limits<std::size_t>::max() >> 8)) {
-                PutError(ErrLibAsn1, Asn1RHeaderTooLong);
-                return false;
-            }
-            contentLength = (contentLength << 8) | lenBytes[i];
-        }
-        if (contentLength < 128) {
-            PutError(ErrLibAsn1, Asn1RBadObjectHeader);
-            return false;
-        }
+        for (std::size_t i = 0; i < count; ++i) contentLength = (contentLength << 8) | lenBytes[i];
     }
     const std::size_t headerSize = result.size();
     if (contentLength > static_cast<std::size_t>(std::numeric_limits<int>::max()) - headerSize) {
@@ -1333,7 +1570,7 @@ bool ReadSingleDerObjectFromBio(LibreSsl::Bio* bio, std::vector<unsigned char>& 
         result.resize(offset + chunk);
         remaining -= chunk;
         while (chunk > 0) {
-            const int got = bio->method->read(
+            const int got = localMethod.read(
                 bio, reinterpret_cast<char*>(result.data() + offset), static_cast<int>(chunk));
             if (got <= 0 || static_cast<std::size_t>(got) > chunk) {
                 result.clear();
@@ -1346,26 +1583,6 @@ bool ReadSingleDerObjectFromBio(LibreSsl::Bio* bio, std::vector<unsigned char>& 
         chunkMax = std::min(chunkMax * 2, MaxChunkSize);
     }
     return true;
-}
-
-template<typename T> void ReplaceOutput(T** output, T* decoded, void (APS5_VABI* freeValue)(T*)) {
-    if (!output) return;
-    if (*output) freeValue(*output);
-    *output = decoded;
-}
-
-bool CopyGuestIn(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyIn_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return copied;
-}
-
-bool CopyGuestOut(void* destination, const void* source, std::size_t bytes) {
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
-    errno = savedErrno;
-    return copied;
 }
 
 void FreePreservingErrno(void* pointer) {
@@ -1382,18 +1599,27 @@ bool ReadDerObjectFromBio_nid_no_patch(LibreSsl::Bio* bio, std::vector<unsigned 
 
 LibreSsl3EvpPkey* DecodeTraditionalPrivateKey_nid_no_patch(int type, LibreSsl3EvpPkey** output,
     const unsigned char** input, std::int64_t length) {
-    if (!input || !*input || length < 0) {
+    if (!input || length < 0) {
         PutError(ErrLibAsn1, Asn1RBadObjectHeader);
         return nullptr;
     }
-    const std::size_t available = static_cast<std::size_t>(length);
+    const unsigned char* cursor = nullptr;
+    if (!CopyGuestIn(&cursor, input, sizeof(cursor)))
+        throw std::invalid_argument("DecodeTraditionalPrivateKey: unreadable input pointer");
+    if (!cursor) {
+        PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+        return nullptr;
+    }
+    std::vector<unsigned char> der;
+    CopyGuestDerObject(cursor, static_cast<std::size_t>(length), der,
+                       "DecodeTraditionalPrivateKey: unreadable DER buffer");
     LibreSsl3EvpPkey* key = nullptr;
     if (type == RsaType) {
-        std::span<const unsigned char> remaining(*input, available);
+        std::span<const unsigned char> remaining(der);
         key = DecodeRsaPkey(remaining, true, true);
         if (!key) PutError(ErrLibRsa, ErrRRsaLib);
     } else if (type == EcType) {
-        std::span<const unsigned char> remaining(*input, available);
+        std::span<const unsigned char> remaining(der);
         EcKey* ec = DecodeEcPrivateKey(remaining, 0, true);
         if (!ec) PutError(ErrLibEc, ErrREcLib);
         if (ec) {
@@ -1406,15 +1632,19 @@ LibreSsl3EvpPkey* DecodeTraditionalPrivateKey_nid_no_patch(int type, LibreSsl3Ev
         }
     }
     if (key) {
-        ReplaceOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix);
+        CommitDecodedOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix, nullptr, nullptr,
+                            "DecodeTraditionalPrivateKey: unwritable output pointer");
         return key;
     }
-    std::span<const unsigned char> pkcs8Remaining(*input, available);
+    std::span<const unsigned char> pkcs8Remaining(der);
     auto* info = DecodePkcs8(pkcs8Remaining);
     if (!info) return nullptr;
     key = EVP_PKCS82PKEY_nid_postfix(info);
     FreePkcs8(info);
-    if (key) ReplaceOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix);
+    if (key) {
+        CommitDecodedOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix, nullptr, nullptr,
+                            "DecodeTraditionalPrivateKey: unwritable output pointer");
+    }
     return key;
 }
 
@@ -1422,15 +1652,25 @@ extern "C" {
 
 LibreSsl3EvpPkey* APS5_VABI d2i_PUBKEY_nid_postfix(
     LibreSsl3EvpPkey** output, const unsigned char** input, std::int64_t length) {
-    if (!input || !*input || length < 0) {
+    if (!input || length < 0) {
         PutError(ErrLibAsn1, Asn1RBadObjectHeader);
         return nullptr;
     }
-    std::span<const unsigned char> remaining(*input, static_cast<std::size_t>(length));
+    const unsigned char* cursor = nullptr;
+    if (!CopyGuestIn(&cursor, input, sizeof(cursor)))
+        throw std::invalid_argument("d2i_PUBKEY: unreadable input pointer");
+    if (!cursor) {
+        PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+        return nullptr;
+    }
+    std::vector<unsigned char> der;
+    CopyGuestDerObject(cursor, static_cast<std::size_t>(length), der, "d2i_PUBKEY: unreadable DER buffer");
+    std::span<const unsigned char> remaining(der);
     auto* key = DecodeSpki(remaining);
     if (!key) return nullptr;
-    ReplaceOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix);
-    *input += static_cast<std::size_t>(length) - remaining.size();
+    const unsigned char* advanced = cursor + (der.size() - remaining.size());
+    CommitDecodedOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix, input, advanced,
+                        "d2i_PUBKEY: unwritable output or input pointer");
     return key;
 }
 
@@ -1438,28 +1678,41 @@ LibreSsl3Rsa* APS5_VABI d2i_RSA_PUBKEY_nid_disambig1_nid_postfix(
     LibreSsl3Rsa** output, const unsigned char** input, std::int64_t length) {
     if (!input) APS5_INVALID_ARG_EX;
     if (length < 0) return nullptr;
-    const unsigned char* cursor = *input;
+    const unsigned char* cursor = nullptr;
+    if (!CopyGuestIn(&cursor, input, sizeof(cursor)))
+        throw std::invalid_argument("d2i_RSA_PUBKEY: unreadable input pointer");
     auto* key = d2i_PUBKEY_nid_postfix(nullptr, &cursor, length);
     if (!key) return nullptr;
     auto* rsa = EVP_PKEY_get1_RSA_nid_disambig1_nid_postfix(key);
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
     if (!rsa) return nullptr;
-    ReplaceOutput(output, rsa, RSA_free_nid_disambig1_nid_postfix);
-    *input = cursor;
+    CommitDecodedOutput(output, rsa, RSA_free_nid_disambig1_nid_postfix, input, cursor,
+                        "d2i_RSA_PUBKEY: unwritable output or input pointer");
     return rsa;
 }
 
 LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI d2i_PKCS8_PRIV_KEY_INFO_nid_postfix(
     LibreSsl3Pkcs8PrivKeyInfo** output, const unsigned char** input, std::int64_t length) {
-    if (!input || !*input || length < 0) {
+    if (!input || length < 0) {
         PutError(ErrLibAsn1, Asn1RBadObjectHeader);
         return nullptr;
     }
-    std::span<const unsigned char> remaining(*input, static_cast<std::size_t>(length));
+    const unsigned char* cursor = nullptr;
+    if (!CopyGuestIn(&cursor, input, sizeof(cursor)))
+        throw std::invalid_argument("d2i_PKCS8_PRIV_KEY_INFO: unreadable input pointer");
+    if (!cursor) {
+        PutError(ErrLibAsn1, Asn1RBadObjectHeader);
+        return nullptr;
+    }
+    std::vector<unsigned char> der;
+    CopyGuestDerObject(cursor, static_cast<std::size_t>(length), der,
+                       "d2i_PKCS8_PRIV_KEY_INFO: unreadable DER buffer");
+    std::span<const unsigned char> remaining(der);
     auto* info = DecodePkcs8(remaining);
     if (!info) return nullptr;
-    ReplaceOutput(output, info, PKCS8_PRIV_KEY_INFO_free_nid_postfix);
-    *input += static_cast<std::size_t>(length) - remaining.size();
+    const unsigned char* advanced = cursor + (der.size() - remaining.size());
+    CommitDecodedOutput(output, info, PKCS8_PRIV_KEY_INFO_free_nid_postfix, input, advanced,
+                        "d2i_PKCS8_PRIV_KEY_INFO: unwritable output or input pointer");
     return info;
 }
 
@@ -1502,7 +1755,8 @@ LibreSsl3EvpPkey* APS5_VABI d2i_PrivateKey_bio_nid_postfix(LibreSsl::Bio* bio, L
         FreePkcs8(info);
         if (!key) return nullptr;
         ERR_clear_error_nid_postfix();
-        ReplaceOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix);
+        CommitDecodedOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix, nullptr, nullptr,
+                            "d2i_PrivateKey_bio: unwritable output pointer");
         return key;
     };
 
@@ -1517,7 +1771,8 @@ LibreSsl3EvpPkey* APS5_VABI d2i_PrivateKey_bio_nid_postfix(LibreSsl::Bio* bio, L
                 EC_KEY_free_nid_postfix(ec);
                 return nullptr;
             }
-            ReplaceOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix);
+            CommitDecodedOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix, nullptr, nullptr,
+                                "d2i_PrivateKey_bio: unwritable output pointer");
             return key;
         }
         return tryPkcs8(false);
@@ -1525,7 +1780,8 @@ LibreSsl3EvpPkey* APS5_VABI d2i_PrivateKey_bio_nid_postfix(LibreSsl::Bio* bio, L
 
     std::span<const unsigned char> rsaSpan(bytes);
     if (auto* key = DecodeRsaPkey(rsaSpan, true, true)) {
-        ReplaceOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix);
+        CommitDecodedOutput(output, key, EVP_PKEY_free_nid_disambig1_nid_postfix, nullptr, nullptr,
+                            "d2i_PrivateKey_bio: unwritable output pointer");
         return key;
     }
     PutError(ErrLibRsa, ErrRRsaLib);
@@ -1574,43 +1830,51 @@ void APS5_VABI PKCS8_PRIV_KEY_INFO_free_nid_postfix(LibreSsl3Pkcs8PrivKeyInfo* i
 }
 
 LibreSsl3EvpPkey* APS5_VABI EVP_PKCS82PKEY_nid_postfix(const LibreSsl3Pkcs8PrivKeyInfo* info) {
-    if (!info || !info->algorithm || !info->algorithm->algorithm || !info->privateKey
-        || info->privateKey->length < 0 || (!info->privateKey->data && info->privateKey->length > 0)) {
+    if (!info) {
         PutError(ErrLibEvp, EvpRUnsupportedPrivateKeyAlgorithm);
         return nullptr;
     }
-    const auto* oidObj = static_cast<const Asn1Object_nid_no_patch*>(info->algorithm->algorithm);
-    if (!oidObj->data || oidObj->length <= 0) {
+    LibreSsl3Pkcs8PrivKeyInfo localInfo{};
+    CopyGuestStruct(info, localInfo, "EVP_PKCS82PKEY: unreadable PKCS8_PRIV_KEY_INFO");
+    if (!localInfo.algorithm || !localInfo.privateKey) {
+        PutError(ErrLibEvp, EvpRUnsupportedPrivateKeyAlgorithm);
+        return nullptr;
+    }
+    LibreSsl3X509Algor localAlgor{};
+    CopyGuestStruct(localInfo.algorithm, localAlgor, "EVP_PKCS82PKEY: unreadable algorithm");
+    if (!localAlgor.algorithm) {
+        PutError(ErrLibEvp, EvpRUnsupportedPrivateKeyAlgorithm);
+        return nullptr;
+    }
+    std::vector<unsigned char> keyVec;
+    if (!ReadGuestAsn1StringBytes(localInfo.privateKey, keyVec, "EVP_PKCS82PKEY: unreadable private key")) {
+        PutError(ErrLibEvp, EvpRUnsupportedPrivateKeyAlgorithm);
+        return nullptr;
+    }
+    std::vector<unsigned char> oidVec;
+    if (!ReadGuestOidBytes(localAlgor.algorithm, oidVec, "EVP_PKCS82PKEY: unreadable algorithm OID")) {
         PutError(ErrLibEvp, EvpRUnsupportedAlgorithm);
         PutError(ErrLibEvp, EvpRUnsupportedPrivateKeyAlgorithm);
         return nullptr;
     }
-    std::span<const unsigned char> oidSpan(oidObj->data, static_cast<std::size_t>(oidObj->length));
-    std::span<const unsigned char> keyBytes(
-        info->privateKey->data, static_cast<std::size_t>(info->privateKey->length));
+    std::span<const unsigned char> oidSpan(oidVec);
+    std::span<const unsigned char> keyBytes(keyVec);
 
     if (IsOid(oidSpan, RsaOid)) {
-        if (info->algorithm->parameter && info->algorithm->parameter->type != Asn1TypeNull) {
-            PutError(ErrLibRsa, ErrRRsaLib);
-            PutError(ErrLibEvp, EvpRPrivateKeyDecodeError);
-            return nullptr;
-        }
-        auto* key = DecodeRsaPkey(keyBytes, true, false);
-        if (!key) {
-            PutError(ErrLibRsa, ErrRRsaLib);
-            PutError(ErrLibEvp, EvpRPrivateKeyDecodeError);
-            return nullptr;
-        }
+        auto* key = DecodeRsaPkey(keyBytes, true, true);
+        if (!key) PutError(ErrLibEvp, EvpRPrivateKeyDecodeError);
         return key;
     }
     if (IsOid(oidSpan, EcPublicKeyOid)) {
         int curve = 0;
-        if (info->algorithm->parameter && info->algorithm->parameter->type == Asn1TypeObject
-            && info->algorithm->parameter->value) {
-            const auto* curveObj = static_cast<const Asn1Object_nid_no_patch*>(info->algorithm->parameter->value);
-            if (curveObj->data && curveObj->length > 0) {
-                curve = CurveFromOid(std::span<const unsigned char>(
-                    curveObj->data, static_cast<std::size_t>(curveObj->length)));
+        if (localAlgor.parameter) {
+            LibreSsl3Asn1Type localParam{};
+            CopyGuestStruct(localAlgor.parameter, localParam, "EVP_PKCS82PKEY: unreadable algorithm parameter");
+            if (localParam.type == Asn1TypeObject && localParam.value) {
+                std::vector<unsigned char> curveOidVec;
+                if (ReadGuestOidBytes(localParam.value, curveOidVec, "EVP_PKCS82PKEY: unreadable curve OID")) {
+                    curve = CurveFromOid(curveOidVec);
+                }
             }
         }
         if (curve == 0) {
@@ -1618,7 +1882,7 @@ LibreSsl3EvpPkey* APS5_VABI EVP_PKCS82PKEY_nid_postfix(const LibreSsl3Pkcs8PrivK
             PutError(ErrLibEvp, EvpRPrivateKeyDecodeError);
             return nullptr;
         }
-        auto* ec = DecodeEcPrivateKey(keyBytes, curve, false);
+        auto* ec = DecodeEcPrivateKey(keyBytes, curve, true);
         if (!ec) {
             PutError(ErrLibEc, EcRDecodeError);
             PutError(ErrLibEvp, EvpRPrivateKeyDecodeError);
@@ -1638,13 +1902,19 @@ LibreSsl3EvpPkey* APS5_VABI EVP_PKCS82PKEY_nid_postfix(const LibreSsl3Pkcs8PrivK
 }
 
 LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI EVP_PKEY2PKCS8_nid_postfix(const LibreSsl3EvpPkey* key) {
-    if (!key || !key->key || (!key->method && key->type != EcType)) {
+    if (!key) {
         PutError(ErrLibEvp, EvpRUnsupportedPrivateKeyAlgorithm);
         return nullptr;
     }
-    if (key->type == RsaType) {
+    LibreSsl3EvpPkey localKey{};
+    CopyGuestStruct(key, localKey, "EVP_PKEY2PKCS8: unreadable EVP_PKEY");
+    if (!localKey.key || (!localKey.method && localKey.type != EcType)) {
+        PutError(ErrLibEvp, EvpRUnsupportedPrivateKeyAlgorithm);
+        return nullptr;
+    }
+    if (localKey.type == RsaType) {
         std::vector<unsigned char> encoded;
-        if (!EncodeRsa(static_cast<const LibreSsl3Rsa*>(key->key), true, encoded)) {
+        if (!EncodeRsa(static_cast<const LibreSsl3Rsa*>(localKey.key), true, encoded)) {
             PutError(ErrLibEvp, EvpRPrivateKeyEncodeError);
             return nullptr;
         }
@@ -1653,10 +1923,10 @@ LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI EVP_PKEY2PKCS8_nid_postfix(const LibreSsl3E
         constexpr std::array<unsigned char, 1> version{0};
         return NewPkcs8(algor, version, encoded, {});
     }
-    if (key->type == EcType) {
+    if (localKey.type == EcType) {
         int curve = 0;
         std::vector<unsigned char> encoded;
-        if (!EncodeEcPrivateKey(static_cast<const EcKey*>(key->key), curve, encoded)) {
+        if (!EncodeEcPrivateKey(static_cast<const EcKey*>(localKey.key), curve, encoded)) {
             PutError(ErrLibEvp, EvpRPrivateKeyEncodeError);
             return nullptr;
         }
