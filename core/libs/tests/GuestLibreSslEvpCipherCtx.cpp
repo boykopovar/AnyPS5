@@ -1,6 +1,7 @@
 #include "prx/libSceLibreSsl/include/Api.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include <cerrno>
 #include <cstddef>
@@ -1472,7 +1473,26 @@ template<typename TCall> static void RejectsPreservingErrno(TCall call, std::sou
     Require(rejected, location);
 }
 
+static std::uintptr_t g_expectedHostWriteAddress = 0;
+static std::size_t g_expectedHostWriteSize = 0;
+static std::size_t g_expectedHostWriteHits = 0;
+
+static void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize) ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 static void TestGuestPointers() {
+    const ScopedHostWriteHook hostWriteHook;
     const auto* cbc = EvpCipher(EVP_aes_128_cbc_nid_postfix());
     const auto key = Hex(Sp80038aKey128);
     const auto iv = Hex("000102030405060708090a0b0c0d0e0f");
@@ -1483,9 +1503,15 @@ static void TestGuestPointers() {
     int outl = 0x1234;
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_init_nid_postfix(unmapped); });
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_set_padding_nid_postfix(unmapped, 0); });
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(unmapped);
+    g_expectedHostWriteSize = ContextBytes;
+    g_expectedHostWriteHits = 0;
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_cleanup_nid_postfix(unmapped); });
+    Require(g_expectedHostWriteHits == 1);
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_ctrl_nid_postfix(unmapped, 0, 0, nullptr); });
+    g_expectedHostWriteHits = 0;
     RejectsPreservingErrno([&] { EVP_CipherInit_ex_nid_postfix(unmapped, cbc, nullptr, key.data(), iv.data(), 1); });
+    Require(g_expectedHostWriteHits == 1);
     RejectsPreservingErrno([&] { EVP_CipherUpdate_nid_postfix(unmapped, out, &outl, key.data(), 16); });
     RejectsPreservingErrno([&] { EVP_CipherFinal_ex_nid_postfix(unmapped, out, &outl); });
     Require(outl == 0x1234);
@@ -1497,6 +1523,16 @@ static void TestGuestPointers() {
     Require(Load<const void*>(context, CipherOffset) == cbc);
     unsigned char zeroIv[16] {};
     Require(std::memcmp(context + OivOffset, zeroIv, sizeof(zeroIv)) == 0 && std::memcmp(context + IvOffset, zeroIv, sizeof(zeroIv)) == 0);
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(context);
+    g_expectedHostWriteSize = ContextBytes;
+    g_expectedHostWriteHits = 0;
+    errno = EBUSY;
+    Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
+    Require(errno == EBUSY && g_expectedHostWriteHits == 2);
+    g_expectedHostWriteHits = 0;
+    errno = EBUSY;
+    Require(EVP_CipherInit_ex_nid_postfix(Context(context), cbc, nullptr, key.data(), iv.data(), 1) == 1);
+    Require(errno == EBUSY && g_expectedHostWriteHits == 1);
     Require(EVP_CIPHER_CTX_cleanup_nid_postfix(Context(context)) == 1);
 
 #ifdef _WIN32
@@ -1522,8 +1558,14 @@ static void TestGuestPointers() {
 #endif
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_init_nid_postfix(Context(readOnly)); });
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_set_padding_nid_postfix(Context(readOnly), 0); });
+    g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(readOnly);
+    g_expectedHostWriteSize = ContextBytes;
+    g_expectedHostWriteHits = 0;
     RejectsPreservingErrno([&] { EVP_CIPHER_CTX_cleanup_nid_postfix(Context(readOnly)); });
+    Require(g_expectedHostWriteHits == 1);
+    g_expectedHostWriteHits = 0;
     RejectsPreservingErrno([&] { EVP_CipherInit_ex_nid_postfix(Context(readOnly), cbc, nullptr, key.data(), iv.data(), 0); });
+    Require(g_expectedHostWriteHits == 1);
     Require(std::memcmp(snapshot, readOnly, sizeof(snapshot)) == 0);
 #ifdef _WIN32
     Require(VirtualProtect(page, pageSize, PAGE_READWRITE, &previous) != 0);
