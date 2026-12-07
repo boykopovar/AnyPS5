@@ -448,31 +448,6 @@ static int CheckPackageChunkTableExplicit(const char* root) {
     return CheckPackageChunkTable(root);
 }
 
-static int CheckScenarioWithoutChunkTableExplicit(const char* root) {
-    constexpr int badChunkId = static_cast<int>(0x80B2000C);
-    SetUnlistedChunks("0,1");
-    std::filesystem::current_path(root);
-    PlayGoInitParams init{};
-    int handle = 0;
-    Require(scePlayGoInitialize(&init) == 0);
-    Require(scePlayGoOpen(&handle, nullptr) == 0);
-    const std::uint16_t listed[2] = {0, 999};
-    std::int8_t loci[2] = {0, 0};
-    Require(scePlayGoGetLocus(handle, listed, 2, loci) == 0 && loci[0] == 3 && loci[1] == 3);
-    std::uint32_t chunkCount = 0;
-    Require(scePlayGoGetChunkId(handle, nullptr, 0, &chunkCount) == 0 && chunkCount == 1000);
-    const std::uint16_t unlisted = 1000;
-    bool threw = false;
-    try {
-        scePlayGoGetLocus(handle, &unlisted, 1, loci);
-    } catch (const std::runtime_error& error) {
-        threw = std::string_view(error.what()).find("APS5_PLAYGO_UNLISTED_CHUNKS=installed or =absent") != std::string_view::npos;
-    }
-    Require(threw);
-    Require(scePlayGoClose(handle) == 0);
-    return 0;
-}
-
 static int CheckScenarioWithoutChunkTableAnswered(const char* root, const char* answer) {
     constexpr int badChunkId = static_cast<int>(0x80B2000C);
     SetUnlistedChunks(answer);
@@ -592,7 +567,6 @@ int main(int argc, char** argv) {
         if (mode == "--no-file-explicit-text") return CheckNoPlayGoFileExplicitInvalid(argv[2], "0,x");
         if (mode == "--package-chunk-table" || mode == "--scenario-with-chunk-table") return CheckPackageChunkTable(argv[2]);
         if (mode == "--package-chunk-table-explicit") return CheckPackageChunkTableExplicit(argv[2]);
-        if (mode == "--scenario-only-explicit") return CheckScenarioWithoutChunkTableExplicit(argv[2]);
         if (mode == "--scenario-only") return CheckScenarioWithoutChunkTable(argv[2]);
         if (mode == "--scenario-only-installed") return CheckScenarioWithoutChunkTableAnswered(argv[2], "installed");
         if (mode == "--scenario-only-absent") return CheckScenarioWithoutChunkTableAnswered(argv[2], "absent");
@@ -613,7 +587,9 @@ int main(int argc, char** argv) {
     RunLayout(argv[0], "--no-file-explicit-text", {});
     RunLayout(argv[0], "--package-chunk-table", {{"playgo-chunk.dat", ChunkTableFile()}});
     RunLayout(argv[0], "--package-chunk-table-explicit", {{"playgo-chunk.dat", ChunkTableFile()}});
-    RunLayout(argv[0], "--scenario-only-explicit", {{"playgo-scenario.json", "{}"}});
+    RunLayout(argv[0], "--no-file-explicit", {{"playgo-scenario.json", "{}"}});
+    RunLayout(argv[0], "--no-file-explicit", {{"playgo-ficm.dat", "x"}});
+    RunLayout(argv[0], "--no-file-explicit", {{"playgo-hash-table.dat", "x"}});
     RunLayout(argv[0], "--package-chunk-table", {{"playgo-chunk.dat", ChunkTableFile("plgo")}});
     RunLayout(argv[0], "--scenario-with-chunk-table", {{"playgo-chunk.dat", ChunkTableFile()}, {"playgo-scenario.json", "{}"}});
     RunLayout(argv[0], "--chunkdefs", {{"playgo-chunkdefs.xml", R"xml(
