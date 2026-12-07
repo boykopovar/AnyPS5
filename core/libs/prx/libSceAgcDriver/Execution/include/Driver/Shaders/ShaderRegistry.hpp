@@ -186,11 +186,13 @@ struct PreparedShaders : PreparedShaderState {
     std::vector<DeferredAbi> deferredAbis;
     std::size_t resolving = 0;
     bool deferredPreparing = false;
+    bool deferredWaited = false;
     std::mutex mutex;
     std::condition_variable settled;
     std::exception_ptr failure;
     std::atomic<bool> demanded{false};
     bool pending = false;
+    bool pendingWaited = false;
     std::vector<std::size_t> convertedSamples;
     std::vector<std::size_t> layerRowSamples;
 };

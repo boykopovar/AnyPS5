@@ -128,15 +128,19 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/locresdata.cpp
     ${ICU_SOURCE_DIR}/common/lsr.cpp
     ${ICU_SOURCE_DIR}/common/resource.cpp
+    ${ICU_SOURCE_DIR}/common/sharedobject.cpp
+    ${ICU_SOURCE_DIR}/common/static_unicode_sets.cpp
     ${ICU_SOURCE_DIR}/common/simpleformatter.cpp
     ${ICU_SOURCE_DIR}/common/static_unicode_sets.cpp
     ${ICU_SOURCE_DIR}/common/ucol_swp.cpp
     ${ICU_SOURCE_DIR}/common/uloc.cpp
     ${ICU_SOURCE_DIR}/common/uloc_keytype.cpp
     ${ICU_SOURCE_DIR}/common/uloc_tag.cpp
+    ${ICU_SOURCE_DIR}/common/unifiedcache.cpp
     ${ICU_SOURCE_DIR}/common/uresbund.cpp
     ${ICU_SOURCE_DIR}/common/uresdata.cpp
     ${ICU_SOURCE_DIR}/common/ustrenum.cpp
+    ${ICU_SOURCE_DIR}/common/util_props.cpp
     ${ICU_SOURCE_DIR}/common/utypes.cpp)
 if(WIN32)
     target_sources(icu_common PRIVATE ${ICU_SOURCE_DIR}/common/wintz.cpp)
@@ -188,7 +192,6 @@ target_sources(icu_common PRIVATE
     ${ICU_SOURCE_DIR}/common/ustack.cpp
     ${ICU_SOURCE_DIR}/common/ustr_titlecase_brkiter.cpp
     ${ICU_SOURCE_DIR}/common/ustrcase_locale.cpp
-    ${ICU_SOURCE_DIR}/common/util_props.cpp
     ${ICU_SOURCE_DIR}/common/uvectr64.cpp)
 set_target_properties(icu_common PROPERTIES POSITION_INDEPENDENT_CODE ON CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
 if(MINGW OR CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -284,6 +287,7 @@ target_sources(icu_i18n PRIVATE
     ${ICU_SOURCE_DIR}/i18n/numparse_scientific.cpp
     ${ICU_SOURCE_DIR}/i18n/numparse_symbols.cpp
     ${ICU_SOURCE_DIR}/i18n/numparse_validators.cpp
+    ${ICU_SOURCE_DIR}/i18n/numrange_fluent.cpp
     ${ICU_SOURCE_DIR}/i18n/numsys.cpp
     ${ICU_SOURCE_DIR}/i18n/pluralranges.cpp
     ${ICU_SOURCE_DIR}/i18n/plurfmt.cpp
