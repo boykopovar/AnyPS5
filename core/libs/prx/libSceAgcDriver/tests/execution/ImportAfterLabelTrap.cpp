@@ -18,6 +18,10 @@
 #include <windows.h>
 #else
 #include <sys/mman.h>
+#ifdef __linux__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 #endif
 #include <algorithm>
 #include <cstddef>
@@ -46,12 +50,66 @@ std::string Text(const char* what) {
     return std::string("import after label trap: ") + what;
 }
 
+#ifdef __linux__
+class SharedFixtureBacking {
+public:
+    SharedFixtureBacking() {
+        descriptor = memfd_create("anyps5-import-after-label-trap", MFD_CLOEXEC | MFD_ALLOW_SEALING);
+        Require(descriptor >= 0, Text("cannot allocate the shared backing"));
+        if (ftruncate(descriptor, BlockBytes + Unit) != 0 || fcntl(descriptor, F_ADD_SEALS, F_SEAL_SHRINK) != 0) {
+            close(descriptor);
+            Require(false, Text("cannot size and seal the shared backing"));
+        }
+        void* mapped = mmap(nullptr, BlockBytes + Unit, PROT_READ | PROT_WRITE, MAP_SHARED, descriptor, 0);
+        if (mapped == MAP_FAILED) {
+            close(descriptor);
+            Require(false, Text("cannot map the shared backing"));
+        }
+        const auto begin = reinterpret_cast<std::uintptr_t>(mapped);
+        const auto aligned = (begin + Unit - 1) & ~std::uintptr_t{Unit - 1};
+        offset = aligned - begin;
+        if (offset != 0) munmap(mapped, offset);
+        munmap(reinterpret_cast<void*>(aligned + BlockBytes), Unit - offset);
+        block = reinterpret_cast<std::uint8_t*>(aligned);
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(block, BlockBytes);
+        current = this;
+        GuestArena::GuestArenaSetSharedBacking_nid_postfix(resolve);
+    }
+
+    ~SharedFixtureBacking() {
+        GuestArena::GuestArenaSetSharedBacking_nid_postfix(nullptr);
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
+        munmap(block, BlockBytes);
+        close(descriptor);
+    }
+    SharedFixtureBacking(const SharedFixtureBacking&) = delete;
+    SharedFixtureBacking& operator=(const SharedFixtureBacking&) = delete;
+    std::uint8_t* Data() const { return block; }
+
+private:
+    static bool resolve(std::uintptr_t address, std::size_t bytes, int* file, std::uint64_t* fileOffset) {
+        const auto begin = reinterpret_cast<std::uintptr_t>(current->block);
+        if (address < begin || address - begin >= BlockBytes || bytes > BlockBytes - (address - begin)) return false;
+        *file = fcntl(current->descriptor, F_DUPFD_CLOEXEC, 0);
+        if (*file < 0) return false;
+        *fileOffset = current->offset + (address - begin);
+        return true;
+    }
+    inline static const SharedFixtureBacking* current = nullptr;
+    std::uint8_t* block = nullptr;
+    std::uint64_t offset = 0;
+    int descriptor = -1;
+};
+#endif
+
 class GuestBlock {
 public:
     GuestBlock() {
 #ifdef _WIN32
         block = static_cast<std::uint8_t*>(GuestArena::GuestArenaAllocate_nid_postfix(BlockBytes, Unit));
         if (block != nullptr) GuestArena::GuestArenaCommit_nid_postfix(block, BlockBytes, PAGE_READWRITE, BlockBytes);
+#elif defined(__linux__)
+        block = backing.Data();
 #else
         void* mapped = mmap(nullptr, BlockBytes + Unit, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (mapped != MAP_FAILED) {
@@ -74,7 +132,7 @@ public:
 #ifdef _WIN32
         GuestArena::GuestArenaReset_nid_postfix(block, BlockBytes);
         GuestArena::GuestArenaRelease_nid_postfix(block, BlockBytes);
-#else
+#elif !defined(__linux__)
         munmap(block, BlockBytes);
         GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(block, BlockBytes);
 #endif
@@ -99,6 +157,9 @@ public:
 private:
     std::uint8_t* block = nullptr;
     bool upper = false;
+#ifdef __linux__
+    SharedFixtureBacking backing;
+#endif
 };
 
 bool Trapped(std::uint64_t address, std::size_t bytes) {
