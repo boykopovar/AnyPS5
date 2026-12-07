@@ -1431,6 +1431,7 @@ bool testPassWork() {
     const auto idle = workCounters();
     check(!idle.batchStamps, "batch stamps were on before the replay requested them");
     check(workJson(workSince(idle)) == ",\"draws\":0,\"dispatches\":0,\"gpu_busy_ms\":null,\"timed_batches\":0", "a pass without batch stamps reported work or a GPU time");
+    check(drawProfileJson(drawProfileSince(drawProfileTotals())).empty(), "a pass without APS5_PROFILE_DRAW reported draw profile totals");
     std::unique_ptr<AgcDriver::VulkanDevice> device;
     try {
         device = std::make_unique<AgcDriver::VulkanDevice>();
@@ -1461,6 +1462,17 @@ bool testPassWork() {
     const auto json = workJson(work);
     check(json.starts_with(",\"draws\":2,\"dispatches\":1,\"gpu_busy_ms\":") && json.find("null") == std::string::npos && json.ends_with(",\"timed_batches\":" + std::to_string(work.stampedBatches)), "the pass did not report the GPU time of its timed batches");
     return true;
+}
+
+void testPassDrawProfile() {
+    const auto start = drawProfileTotals();
+    check(start.enabled, "APS5_PROFILE_DRAW did not enable the draw profile totals");
+    std::thread([] {
+        AgcDriver::PerformanceCounters::AddPacketNanoseconds(true, 2500000);
+        AgcDriver::PerformanceCounters::AddPacketNanoseconds(false, 1250000);
+    }).join();
+    const auto json = drawProfileJson(drawProfileSince(start));
+    check(json == ",\"profiled_draws\":0,\"draw_packet_ms\":2.500,\"dispatch_packet_ms\":1.250,\"draw_phase_totals_ms\":{\"validate\":0.000,\"vertex\":0.000,\"setup\":0.000,\"readTarget\":0.000,\"prepare\":0.000,\"lookup\":0.000,\"resources\":0.000,\"pipeline\":0.000,\"record\":0.000,\"keep\":0.000,\"sync\":0.000,\"writeBack\":0.000,\"describe\":0.000}", "a pass did not report the packet time its workers added and every draw phase");
 }
 
 void testBlockingSubmission(const std::filesystem::path& directory) {
@@ -1916,6 +1928,7 @@ int main(int argc, char** argv) {
         else if (mode == "calls_v1") testVersionOneRefused(directory);
         else if (mode == "trace_window") testTraceWindow(directory);
         else if (mode == "tokens") testEopTokens();
+        else if (mode == "pass_draw_profile") testPassDrawProfile();
         else if (mode == "pass_work") {
             if (!testPassWork()) return 77;
         }

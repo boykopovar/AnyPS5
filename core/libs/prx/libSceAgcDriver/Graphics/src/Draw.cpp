@@ -820,6 +820,8 @@ struct DrawProfile {
     std::uint64_t pagesWalked = 0;
     double lookupUs = 0;
     std::array<double, PhaseCount> totalsUs{};
+    std::array<double, PhaseCount> cumulativeUs{};
+    std::uint64_t cumulativeDraws = 0;
     // The longest single draw's time per phase, and the longest draw: the [lock] line's 'draw'
     // hold max (tens of ms against an average well under a millisecond) needs a phase name.
     std::array<double, PhaseCount> maxUs{};
@@ -923,6 +925,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
     double drawUs = 0;
     for (std::size_t i = 0; i < PhaseCount; ++i) {
         profile.totalsUs[i] += us[i];
+        profile.cumulativeUs[i] += us[i];
         profile.maxUs[i] = std::max(profile.maxUs[i], us[i]);
         drawUs += us[i];
     }
@@ -942,6 +945,7 @@ void reportDraw(const std::array<double, PhaseCount>& us, const ShaderResources:
         }
     }
     ++profile.draws;
+    ++profile.cumulativeDraws;
     if (outcome.recorded) ++(outcome.waited ? profile.waited : profile.recorded);
     if (outcome.completion) ++profile.completion;
     if (outcome.passBegun) ++profile.passesBegun;
@@ -1454,6 +1458,18 @@ std::array<std::uint64_t, PassBreakCount> DrawPassBreaks() {
     auto& stats = Profile();
     std::lock_guard lock(stats.mutex);
     return stats.passBreaks;
+}
+
+std::size_t DrawPhaseTotals(std::span<const char*> names, std::span<double> microseconds, std::uint64_t& draws) {
+    const auto phases = std::min<std::size_t>({PhaseCount, names.size(), microseconds.size()});
+    auto& profile = Profile();
+    std::lock_guard lock(profile.mutex);
+    for (std::size_t i = 0; i < phases; ++i) {
+        names[i] = DrawPhaseNames[i];
+        microseconds[i] = profile.cumulativeUs[i];
+    }
+    draws = profile.cumulativeDraws;
+    return phases;
 }
 
 void CountDrawSkip(DrawSkip kind, double us) {

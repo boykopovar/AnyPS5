@@ -1,6 +1,7 @@
 #ifndef CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_HPP
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_EXECUTION_INCLUDE_DRIVER_HPP
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -36,6 +37,17 @@ struct WorkCounters {
     std::uint64_t stampedBatches = 0;
     std::uint64_t stampedNanoseconds = 0;
     bool batchStamps = false;
+};
+
+struct DrawProfileTotals {
+    static constexpr std::size_t MaxPhases = 16;
+    bool enabled = false;
+    std::uint64_t draws = 0;
+    std::uint64_t drawPacketNanoseconds = 0;
+    std::uint64_t dispatchPacketNanoseconds = 0;
+    std::size_t phases = 0;
+    std::array<const char*, MaxPhases> phaseNames{};
+    std::array<double, MaxPhases> phaseMicroseconds{};
 };
 
 }
@@ -74,6 +86,7 @@ extern "C" std::uint64_t AgcDriverDispatchesAdoptedAhead_nid_postfix();
 extern "C" std::uint64_t AgcDriverDispatchesRejectedAhead_nid_postfix();
 extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* counters);
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix();
+extern "C" void AgcDriverDrawProfileTotals_nid_postfix(AgcDriver::DrawProfileTotals* totals);
 extern "C" void AgcDriverSetAheadAdoptHook_nid_postfix(void (*hook)());
 extern "C" void AgcDriverRegisterShader_nid_postfix(const Shader* shader);
 extern "C" std::uint32_t AgcDriverInstructionWords_nid_postfix(std::span<const std::uint32_t> code, std::uint32_t index);

@@ -1792,6 +1792,7 @@ struct Pass {
     std::size_t resetWorkers = 0;
     AgcDriver::RetiredOwners retired;
     AgcDriver::WorkCounters work;
+    AgcDriver::DrawProfileTotals drawProfile;
 };
 
 AgcDriver::WorkCounters workCounters() {
@@ -1811,6 +1812,35 @@ std::string workJson(const AgcDriver::WorkCounters& work) {
     char text[192];
     std::snprintf(text, sizeof(text), ",\"draws\":%llu,\"dispatches\":%llu,\"gpu_busy_ms\":%s,\"timed_batches\":%llu", static_cast<unsigned long long>(work.draws), static_cast<unsigned long long>(work.dispatches), gpu, static_cast<unsigned long long>(work.stampedBatches));
     return text;
+}
+
+AgcDriver::DrawProfileTotals drawProfileTotals() {
+    AgcDriver::DrawProfileTotals totals;
+    AgcDriverDrawProfileTotals_nid_postfix(&totals);
+    return totals;
+}
+
+AgcDriver::DrawProfileTotals drawProfileSince(const AgcDriver::DrawProfileTotals& start) {
+    auto totals = drawProfileTotals();
+    totals.enabled = start.enabled && totals.enabled && start.phases == totals.phases;
+    totals.draws -= start.draws;
+    totals.drawPacketNanoseconds -= start.drawPacketNanoseconds;
+    totals.dispatchPacketNanoseconds -= start.dispatchPacketNanoseconds;
+    for (std::size_t phase = 0; phase < totals.phases; ++phase) totals.phaseMicroseconds[phase] -= start.phaseMicroseconds[phase];
+    return totals;
+}
+
+std::string drawProfileJson(const AgcDriver::DrawProfileTotals& totals) {
+    if (!totals.enabled) return {};
+    char text[192];
+    std::snprintf(text, sizeof(text), ",\"profiled_draws\":%llu,\"draw_packet_ms\":%.3f,\"dispatch_packet_ms\":%.3f,\"draw_phase_totals_ms\":{", static_cast<unsigned long long>(totals.draws), static_cast<double>(totals.drawPacketNanoseconds) / 1e6, static_cast<double>(totals.dispatchPacketNanoseconds) / 1e6);
+    std::string json = text;
+    for (std::size_t phase = 0; phase < totals.phases; ++phase) {
+        std::snprintf(text, sizeof(text), "%s\"%s\":%.3f", phase == 0 ? "" : ",", totals.phaseNames[phase], totals.phaseMicroseconds[phase] / 1000.0);
+        json += text;
+    }
+    json += '}';
+    return json;
 }
 
 double percentile(std::vector<double> values, double fraction) {
@@ -1877,6 +1907,7 @@ int run(const Options& options) {
         Pass measured{replay.frames.Times().size(), 0, 0.0, replay.paceTimeouts.load(), replay.syntheticReleases.load(), reset.rewritten, reset.rewrittenOwned, reset.compared, reset.flushed, reset.rangeBytes, resetSeconds, reset.verifySeconds, reset.workers, reset.retired};
         replay.recording = true;
         const auto workStart = workCounters();
+        const auto drawStart = drawProfileTotals();
         replay.startedAt = Clock::now();
         if (frameStart != calls.end()) replay.runWindow(std::span(calls).subspan(static_cast<std::size_t>(frameStart - calls.begin()) + 1));
         else AgcDriverWaitIdle_nid_postfix();
@@ -1884,6 +1915,7 @@ int run(const Options& options) {
         if (const auto failure = replay.frames.Failure()) std::rethrow_exception(failure);
         if (workStart.batchStamps && replay.unfinished == 0) AgcDriverWaitIdle_nid_postfix();
         measured.work = workSince(workStart);
+        measured.drawProfile = drawProfileSince(drawStart);
         measured.frames = replay.frames.Times().size() - measured.firstFrame;
         measured.seconds = std::chrono::duration<double>(replay.endedAt - replay.startedAt).count();
         measured.paceTimeouts = replay.paceTimeouts.load() - measured.paceTimeouts;
@@ -1914,6 +1946,7 @@ int run(const Options& options) {
                       static_cast<unsigned long long>(measured.retired.color), static_cast<unsigned long long>(measured.retired.depthOwners), static_cast<unsigned long long>(measured.retired.depthSurfaces), static_cast<unsigned long long>(measured.retired.depthPlanes));
         passList += entry;
         passList += workJson(measured.work);
+        passList += drawProfileJson(measured.drawProfile);
         passList += '}';
         if (index < firstMeasured) continue;
         for (const auto value : passMs) frameList += (frameList.empty() ? "" : ",") + std::to_string(static_cast<long long>(value));

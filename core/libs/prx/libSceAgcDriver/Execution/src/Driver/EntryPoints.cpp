@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/PerformanceOverlay.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Screenshot.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/MultisampleTarget.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Texture.hpp"
@@ -245,6 +246,15 @@ extern "C" void AgcDriverWorkCounters_nid_postfix(AgcDriver::WorkCounters* count
     const auto packets = AgcDriver::PacketCounters::Sum();
     const auto [batches, nanoseconds] = AgcDriver::Graphics::Recorder::StampedBatches();
     *counters = {packets.draws, packets.dispatches, batches, nanoseconds, AgcDriver::Graphics::Recorder::BatchStampsEnabled()};
+}
+
+extern "C" void AgcDriverDrawProfileTotals_nid_postfix(AgcDriver::DrawProfileTotals* totals) {
+    *totals = {};
+    totals->enabled = AgcDriver::PerformanceCounters::DriverEnabled();
+    if (!totals->enabled) return;
+    totals->drawPacketNanoseconds = AgcDriver::PerformanceCounters::DrawPacketNanoseconds();
+    totals->dispatchPacketNanoseconds = AgcDriver::PerformanceCounters::DispatchPacketNanoseconds();
+    totals->phases = AgcDriver::Graphics::DrawPhaseTotals(totals->phaseNames, totals->phaseMicroseconds, totals->draws);
 }
 
 extern "C" void AgcDriverRequestBatchStamps_nid_postfix() {

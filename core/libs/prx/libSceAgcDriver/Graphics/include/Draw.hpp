@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace AgcDriver::Graphics {
@@ -200,6 +201,7 @@ const char* IndirectDrawPathName(IndirectDrawPath path);
 // Thrown (the decode or the build threw); `us` is the packet's time in the driver.
 enum class DrawSkip : std::uint8_t { Nothing, Prechecked, Thrown, Count };
 void CountDrawSkip(DrawSkip kind, double us);
+std::size_t DrawPhaseTotals(std::span<const char*> names, std::span<double> microseconds, std::uint64_t& draws);
 
 // Recorded draws whose written guest buffers were copied (their results reach guest memory by a CPU
 // write-back when their batch completes), listed until that write-back ran. It is the draw
