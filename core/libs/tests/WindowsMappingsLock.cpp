@@ -137,7 +137,7 @@ static void ExpectStoreWaits(GuestArena::WindowsMappings& mappings, std::uintptr
 static void CheckPointerImportsAgainstStores() {
     constexpr std::size_t bytes = 1024 * 1024;
     auto& mappings = GuestArena::WindowsMappings::Get();
-    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, bytes, nullptr);
+    const auto section = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_EXECUTE_READWRITE, 0, bytes, nullptr);
     Require(section != nullptr);
     {
         SharedView view(mappings, section, bytes, true);
