@@ -4286,8 +4286,8 @@ int APS5_VABI wait_nid_disambig1_nid_postfix(int* status) {
     return wait_nid_no_patch(status);
 }
 
-int APS5_VABI wait3_nid_disambig1_nid_postfix(void) {
-    return wait3_nid_no_patch();
+int APS5_VABI wait3_nid_disambig1_nid_postfix(int* status, int options, void* usage) {
+    return wait3_nid_no_patch(status, options, usage);
 }
 
 int APS5_VABI waitpid_nid_disambig1_nid_postfix(int pid, int* status, int options) {

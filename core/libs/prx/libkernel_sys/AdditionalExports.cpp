@@ -2213,8 +2213,8 @@ int APS5_VABI uuidgen_nid_no_patch(GuestUuid* store, int count) {
     return uuidgen_nid_postfix(store, count);
 }
 
-int APS5_VABI wait3_nid_no_patch(void) {
-    return wait3_nid_postfix(nullptr, 0, nullptr);
+int APS5_VABI wait3_nid_no_patch(int* status, int options, void* usage) {
+    return wait3_nid_postfix(status, options, usage);
 }
 
 

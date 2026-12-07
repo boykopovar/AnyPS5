@@ -399,7 +399,7 @@ int APS5_VABI sysc_m00_nid_no_patch(void);
 int APS5_VABI sysc_s00_nid_no_patch(void);
 int APS5_VABI tcsetsid_nid_no_patch(int fd, int pid);
 int APS5_VABI uuidgen_nid_no_patch(GuestUuid* store, int count);
-int APS5_VABI wait3_nid_no_patch(void);
+int APS5_VABI wait3_nid_no_patch(int* status, int options, void* usage);
 
 
 int APS5_VABI pthread_setschedother_np_nid_no_patch();

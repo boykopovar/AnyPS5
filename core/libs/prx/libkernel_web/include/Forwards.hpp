@@ -1090,7 +1090,7 @@ int APS5_VABI usleep_nid_disambig1_nid_postfix(KernelUseconds microseconds);
 int APS5_VABI utimes_nid_disambig1_nid_postfix(const char* path, const KernelTimeval* times);
 int APS5_VABI uuidgen_nid_disambig1_nid_postfix(GuestUuid* store, int count);
 int APS5_VABI wait_nid_disambig1_nid_postfix(int* status);
-int APS5_VABI wait3_nid_disambig1_nid_postfix(void);
+int APS5_VABI wait3_nid_disambig1_nid_postfix(int* status, int options, void* usage);
 int APS5_VABI waitpid_nid_disambig1_nid_postfix(int pid, int* status, int options);
 int64_t APS5_VABI write_nid_disambig1_nid_postfix(int d, const char* str, int64_t size);
 int64_t APS5_VABI writev_nid_disambig1_nid_postfix(int d, const KernelIovec* iov, int iovcnt);
