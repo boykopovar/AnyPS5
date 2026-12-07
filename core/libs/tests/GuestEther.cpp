@@ -4,6 +4,8 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+#include <string_view>
 #ifdef _WIN32
 #include <windows.h>
 #else
@@ -18,6 +20,17 @@ static void RequireAt(bool condition, int line) {
     }
 }
 #define Require(condition) RequireAt((condition), __LINE__)
+
+template<typename Action> static void RequireFaultAt(Action action, int line) {
+    bool faulted = false;
+    try {
+        action();
+    } catch (const std::runtime_error& error) {
+        faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+    }
+    RequireAt(faulted, line);
+}
+#define RequireFault(action) RequireFaultAt([&] { action; }, __LINE__)
 
 static std::size_t PageSize() {
 #ifdef _WIN32
@@ -99,11 +112,16 @@ int main() {
     const std::uint8_t prefixed[6] = {0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f};
     ExpectOctets(ether_aton_nid_postfix("  0x0a:0X0b:c:d:e:f"), prefixed);
 
+    const std::uint8_t negativeOne[6] = {0xff, 0x00, 0x00, 0x00, 0x00, 0x00};
+    ExpectOctets(ether_aton_nid_postfix("100000000:0:0:0:0:0"), truncated);
+    ExpectOctets(ether_aton_nid_postfix("-1:0:0:0:0:0"), negativeOne);
+    ExpectOctets(ether_aton_nid_postfix("-fffffffffffffffff:0:0:0:0:0"), negativeOne);
+
     MappedPages pages(2);
     pages.ProtectPage(1, false, false);
 
     *__error_nid_postfix() = 77;
-    Require(ether_ntoa_nid_postfix(reinterpret_cast<const EtherAddress*>(pages.base + pages.pageSize)) == nullptr);
+    RequireFault(ether_ntoa_nid_postfix(reinterpret_cast<const EtherAddress*>(pages.base + pages.pageSize)));
     Require(*__error_nid_postfix() == 77);
 
     auto* straddling = reinterpret_cast<EtherAddress*>(pages.base + pages.pageSize - 3);
@@ -111,7 +129,7 @@ int main() {
     straddling->octet[1] = 0x20;
     straddling->octet[2] = 0x30;
     *__error_nid_postfix() = 78;
-    Require(ether_ntoa_nid_postfix(straddling) == nullptr);
+    RequireFault(ether_ntoa_nid_postfix(straddling));
     Require(*__error_nid_postfix() == 78);
 
     auto* exactAddress = reinterpret_cast<EtherAddress*>(pages.base + pages.pageSize - sizeof(EtherAddress));
@@ -121,7 +139,7 @@ int main() {
     Require(*__error_nid_postfix() == 79);
 
     *__error_nid_postfix() = 80;
-    Require(ether_aton_nid_postfix(reinterpret_cast<const char*>(pages.base + pages.pageSize)) == nullptr);
+    RequireFault(ether_aton_nid_postfix(reinterpret_cast<const char*>(pages.base + pages.pageSize)));
     Require(*__error_nid_postfix() == 80);
 
     constexpr char sampleText[] = "00:11:22:aa:bb:cc";
@@ -142,13 +160,13 @@ int main() {
     std::memset(boundedPages.base, ' ', boundedPages.pageSize * 2);
     boundedPages.ProtectPage(2, false, false);
     *__error_nid_postfix() = 84;
-    Require(ether_aton_nid_postfix(reinterpret_cast<const char*>(boundedPages.base)) == nullptr);
+    RequireFault(ether_aton_nid_postfix(reinterpret_cast<const char*>(boundedPages.base)));
     Require(*__error_nid_postfix() == 84);
 
     auto* unterminated = reinterpret_cast<char*>(pages.base + pages.pageSize - (sizeof(sampleText) - 1));
     std::memcpy(unterminated, sampleText, sizeof(sampleText) - 1);
     *__error_nid_postfix() = 82;
-    Require(ether_aton_nid_postfix(unterminated) == nullptr);
+    RequireFault(ether_aton_nid_postfix(unterminated));
     Require(*__error_nid_postfix() == 82);
     return 0;
 }

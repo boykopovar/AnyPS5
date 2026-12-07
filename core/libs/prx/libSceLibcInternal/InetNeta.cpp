@@ -29,16 +29,25 @@
 
 namespace {
 
-constexpr int BadAddress = 14;
 constexpr int MessageTooLong = 40;
+
+bool WriteGuestOutput(char* destination, const char* source, std::size_t length) {
+    const int savedHostErrno = errno;
+    const int savedGuestErrno = *__error_nid_postfix();
+    bool copied = false;
+    {
+        const GuestArena::HostWrite write(destination, length);
+        copied = destination != nullptr && write.Open() && GuestWritable_nid_no_patch(destination, length) &&
+            GuestCopyOut_nid_no_patch(destination, source, length);
+    }
+    errno = savedHostErrno;
+    *__error_nid_postfix() = savedGuestErrno;
+    return copied;
+}
 
 }
 
 extern "C" char* APS5_VABI inet_neta_nid_postfix(std::uint32_t source, char* destination, std::size_t size) {
-    if (destination == nullptr) {
-        *__error_nid_postfix() = BadAddress;
-        return nullptr;
-    }
     char local[16]{};
     std::size_t pos = 0;
     std::size_t remaining = size;
@@ -47,17 +56,29 @@ extern "C" char* APS5_VABI inet_neta_nid_postfix(std::uint32_t source, char* des
         source <<= 8;
         if (octet == 0) continue;
         if (remaining < sizeof "255.") {
+            if (pos > 0) {
+                local[pos] = '\0';
+                if (!WriteGuestOutput(destination, local, pos + 1)) GuestFault_nid_no_patch(__func__);
+            }
             *__error_nid_postfix() = MessageTooLong;
             return nullptr;
         }
         const int written = std::snprintf(local + pos, sizeof(local) - pos, "%u", static_cast<unsigned int>(octet));
         if (written <= 0 || static_cast<std::size_t>(written) >= sizeof(local) - pos) {
+            if (pos > 0) {
+                local[pos] = '\0';
+                if (!WriteGuestOutput(destination, local, pos + 1)) GuestFault_nid_no_patch(__func__);
+            }
             *__error_nid_postfix() = MessageTooLong;
             return nullptr;
         }
         std::size_t step = static_cast<std::size_t>(written);
         if (source != 0) {
             if (pos + step + 1 >= sizeof(local)) {
+                if (pos > 0) {
+                    local[pos] = '\0';
+                    if (!WriteGuestOutput(destination, local, pos + 1)) GuestFault_nid_no_patch(__func__);
+                }
                 *__error_nid_postfix() = MessageTooLong;
                 return nullptr;
             }
@@ -77,19 +98,6 @@ extern "C" char* APS5_VABI inet_neta_nid_postfix(std::uint32_t source, char* des
         pos = sizeof(zeroAddress) - 1;
     }
     local[pos] = '\0';
-    const int savedHostErrno = errno;
-    const int savedGuestErrno = *__error_nid_postfix();
-    bool copied = false;
-    {
-        const GuestArena::HostWrite write(destination, pos + 1);
-        copied = write.Open() && GuestWritable_nid_no_patch(destination, pos + 1) &&
-            GuestCopyOut_nid_no_patch(destination, local, pos + 1);
-    }
-    errno = savedHostErrno;
-    if (!copied) {
-        *__error_nid_postfix() = BadAddress;
-        return nullptr;
-    }
-    *__error_nid_postfix() = savedGuestErrno;
+    if (!WriteGuestOutput(destination, local, pos + 1)) GuestFault_nid_no_patch(__func__);
     return destination;
 }

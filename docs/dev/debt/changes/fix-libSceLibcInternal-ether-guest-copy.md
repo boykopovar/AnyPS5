@@ -1,5 +1,5 @@
 # libSceLibcInternal
 
-## add Unknown function info
+## add Functional
 
-- [ether_aton and ether_ntoa](../../../core/libs/prx/libSceLibcInternal/Ether.cpp) (libSceLibcInternal) - read caller strings and address structures via `GuestCopyIn_nid_no_patch`, returning null without modifying `errno` on unreadable non-null pointers as a host-safety fallback where FreeBSD and the console fault.
+- [ether_aton and ether_ntoa](../../../core/libs/prx/libSceLibcInternal/Ether.cpp) (libSceLibcInternal) - read caller strings and address structures via `GuestCopyIn_nid_no_patch`, raising `GuestFault_nid_no_patch` on unreadable non-null guest pointers (and capping `ether_aton` scanning at 4096 bytes) while preserving `nullptr` return on null pointers.

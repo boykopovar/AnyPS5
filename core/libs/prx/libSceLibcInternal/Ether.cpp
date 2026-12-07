@@ -118,7 +118,7 @@ bool ParseHexOctet(GuestEtherReader& reader, bool requireColon, std::uint8_t& oc
         reader.Advance();
         if (!reader.Peek(ch)) return false;
     }
-    unsigned long value = 0;
+    std::uint64_t value = 0;
     bool overflow = false;
     bool hasDigit = false;
     if (ch == '0') {
@@ -140,16 +140,16 @@ bool ParseHexOctet(GuestEtherReader& reader, bool requireColon, std::uint8_t& oc
         const int digit = HexDigitValue(ch);
         if (digit < 0) break;
         hasDigit = true;
-        if (value > (std::numeric_limits<unsigned long>::max() - static_cast<unsigned long>(digit)) / 16ul) {
+        if (value > (std::numeric_limits<std::uint64_t>::max() - static_cast<std::uint64_t>(digit)) / 16ull) {
             overflow = true;
         } else {
-            value = value * 16ul + static_cast<unsigned long>(digit);
+            value = value * 16ull + static_cast<std::uint64_t>(digit);
         }
         reader.Advance();
     }
     if (!hasDigit) return false;
-    unsigned int result = overflow ? static_cast<unsigned int>(std::numeric_limits<unsigned long>::max()) : static_cast<unsigned int>(value);
-    if (negative) result = 0u - result;
+    unsigned int result = overflow ? std::numeric_limits<unsigned int>::max() : static_cast<unsigned int>(value);
+    if (negative && !overflow) result = 0u - result;
     octet = static_cast<std::uint8_t>(result);
     return true;
 }
@@ -160,19 +160,30 @@ extern "C" EtherAddress* APS5_VABI ether_aton_nid_postfix(const char* text) {
     static EtherAddress address;
     if (text == nullptr) return nullptr;
     EtherAddress parsed{};
+    bool faulted = false;
     {
         const SavedErrnos saved;
         GuestEtherReader reader{reinterpret_cast<std::uintptr_t>(text)};
+        bool ok = true;
         for (std::size_t i = 0; i < 6; ++i) {
             const bool needColon = (i < 5);
-            if (!ParseHexOctet(reader, needColon, parsed.octet[i])) return nullptr;
+            if (!ParseHexOctet(reader, needColon, parsed.octet[i])) {
+                ok = false;
+                break;
+            }
             if (needColon) {
                 char colon = '\0';
-                if (!reader.Peek(colon) || colon != ':') return nullptr;
+                if (!reader.Peek(colon) || colon != ':') {
+                    ok = false;
+                    break;
+                }
                 reader.Advance();
             }
         }
+        faulted = reader.faulted;
+        if (!ok && !faulted) return nullptr;
     }
+    if (faulted) GuestFault_nid_no_patch(__func__);
     address = parsed;
     return &address;
 }
@@ -187,7 +198,7 @@ extern "C" char* APS5_VABI ether_ntoa_nid_postfix(const EtherAddress* address) {
         GuestArena::GuestArenaPrepareHostRead_nid_no_patch(address, sizeof(local));
         copied = GuestCopyIn_nid_no_patch(&local, address, sizeof(local));
     }
-    if (!copied) return nullptr;
+    if (!copied) GuestFault_nid_no_patch(__func__);
     std::snprintf(text, sizeof(text), "%02x:%02x:%02x:%02x:%02x:%02x", static_cast<unsigned int>(local.octet[0]),
         static_cast<unsigned int>(local.octet[1]), static_cast<unsigned int>(local.octet[2]),
         static_cast<unsigned int>(local.octet[3]), static_cast<unsigned int>(local.octet[4]),
