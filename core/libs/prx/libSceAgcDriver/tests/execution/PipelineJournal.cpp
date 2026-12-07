@@ -5,6 +5,7 @@
 #include "prx/libSceAgcDriver/Execution/include/VulkanDevice.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Shaders/ShaderRegistry.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/ColorTargetLayout.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DescriptorHeap.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Draw.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Pipeline.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
@@ -18,6 +19,7 @@
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
 #include "../NarrowConstantStoreFixture.hpp"
+#include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
 #include "ShaderDiskCache.hpp"
 #include "Optimization/ResourceProgram.hpp"
@@ -1289,6 +1291,27 @@ void ComputeBenchTests() {
     const auto replay = device.ReplayComputePipeline(capture, {}, false, false);
     Require(replay.pipelineMilliseconds >= 0.0 && replay.totalMilliseconds >= replay.pipelineMilliseconds && replay.cache.empty(), "the described pipeline did not build without exporting its cache");
     Require(entries.front().device == device.JournalDeviceFingerprint(), "the journal reader does not report the device that wrote the journal");
+    auto heapModule = *module;
+    heapModule.bindlessHeap = true;
+    SetEnvironment("APS5_BINDLESS_IMAGES", "1");
+    AgcDriver::VulkanDevice heapDevice(AgcDriver::VulkanDevice::CompileOnly{});
+    SetEnvironment("APS5_BINDLESS_IMAGES", "");
+    if (heapDevice.BindlessUnsupportedReason().empty()) {
+        const auto heap = AgcDriver::ComputePipelineCapture::Decode(heapDevice.DescribeComputePipeline(heapModule, entries.front().pushConstants).Encode());
+        constexpr auto heapSet = ShaderRecompiler::BindlessImageAbi::HeapDescriptorSet;
+        Require(heap.sets.size() == heapSet + 1u && heap.sets.back().flags == AgcDriver::Graphics::DescriptorHeap::LayoutFlags, "the described heap pipeline does not carry the descriptor heap's set: " + std::to_string(heap.sets.size()) + " sets");
+        for (std::size_t set = 1; set < heapSet; ++set) Require(heap.sets[set].bindings.empty(), "the described heap pipeline fills a set below the heap");
+        const auto expected = AgcDriver::Graphics::DescriptorHeap::Bindings({2u, 2u, 2u}, VK_SHADER_STAGE_COMPUTE_BIT);
+        Require(heap.sets.back().bindings.size() == expected.size(), "the described heap set does not list every heap binding");
+        for (std::size_t index = 0; index < expected.size(); ++index) {
+            const auto& binding = heap.sets.back().bindings[index];
+            Require(binding.binding == expected[index].binding.binding && binding.type == expected[index].binding.descriptorType && binding.flags == expected[index].flags && binding.stages == VK_SHADER_STAGE_COMPUTE_BIT && binding.count >= expected[index].binding.descriptorCount, "the described heap set differs from the heap's layout at binding " + std::to_string(index));
+        }
+        const auto heapReplay = heapDevice.ReplayComputePipeline(heap, {}, false, false);
+        Require(heapReplay.totalMilliseconds >= heapReplay.pipelineMilliseconds, "the described heap pipeline did not build");
+    } else {
+        std::printf("pipeline journal compute bench heap capture skipped: %s\n", heapDevice.BindlessUnsupportedReason().c_str());
+    }
     const auto copy = path.parent_path() / "incomplete-compute.journal";
     std::filesystem::copy_file(path, copy);
     {
