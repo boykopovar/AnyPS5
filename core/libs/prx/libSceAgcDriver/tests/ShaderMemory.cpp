@@ -3753,6 +3753,44 @@ std::array<std::uint32_t, 2> TableUserData(const TableGuest& guest) {
     return {static_cast<std::uint32_t>(address), static_cast<std::uint32_t>(address >> 32u)};
 }
 
+void verifyTableRepeatCounter() {
+    using namespace ShaderRecompiler;
+    constexpr std::uint32_t Entries = 2048u;
+    alignas(4096) static std::array<std::array<std::uint32_t, 8>, Entries> heap{};
+    alignas(4096) static TableGuest guest;
+    const auto userData = TableUserData(guest);
+    const auto request = TableRequest(TableWholeCode, userData);
+    alignas(4096) static std::array<std::byte, 4096> texture{};
+    const auto first = TableT(texture.data(), TableFormat8888UNorm, TableType2D, 1u);
+    heap.fill(first);
+    const auto capture = [&](std::uint32_t keys, bool onHelper = false) {
+        FillTableSrt(guest, heap.data(), 32u, keys);
+        AgcDriver::ShaderMemory memory({});
+        const auto run = [&] { return memory.Capture(request); };
+        const auto result = onHelper ? std::async(std::launch::async, run).get() : run();
+        const auto& column = result->snapshot.tables.tables.at(0);
+        require(column.keys == keys, "table repeats: the test did not capture the expected shape");
+        require(column.words[column.codes[0]].dwords == heap[0], "table repeats: the test did not capture the changed record");
+    };
+    AgcDriver::GuestMemory::SetCurrentPacket(0u, 1u);
+    capture(Entries);
+    AgcDriver::GuestMemory::SetCurrentPacket(0u, 0u);
+    capture(Entries);
+    constexpr std::size_t trackerBlock = 65536u;
+    alignas(4096) static std::array<std::byte, 3u * trackerBlock> unrelated{};
+    {
+        GuestAllocations::Mutation mutation;
+        mutation.Add(unrelated.data() + trackerBlock, 4096u, true, true, false);
+    }
+    capture(Entries);
+    heap[0] = TableT(reinterpret_cast<const void*>(0x1000u), TableFormat8888UNorm, TableType2D, 2u);
+    capture(Entries);
+    capture(Entries / 2u);
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+    capture(Entries, true);
+    std::cout << "table repeat captures passed\n";
+}
+
 struct TableCompiled {
     std::shared_ptr<const ShaderRecompiler::ResourceCapture> capture;
     std::shared_ptr<const ShaderRecompiler::RecompileResult> result;
@@ -8903,6 +8941,15 @@ void verifyMeshConfiguration() {
         RecompileCacheKey::Build(other, key);
         require(key != first && RecompileCacheKey::ContextHash(request) != RecompileCacheKey::ContextHash(other), "the cache keys ignore the mesh output primitive size");
     }
+    for (const auto perPrimitive : {5u, 7u}) {
+        otherMesh = mesh;
+        otherMesh.verticesPerPrimitive = perPrimitive;
+        other.graphics = GraphicsCompileContext{0u, {}, otherMesh, std::nullopt, {}};
+        const auto amplifiedReplay = RequestSerializer{}.Deserialize(RequestSerializer{}.Serialize(other));
+        require(amplifiedReplay.request.graphics.has_value() && amplifiedReplay.request.graphics->mesh.has_value() && amplifiedReplay.request.graphics->mesh->verticesPerPrimitive == perPrimitive, "the mesh vertices per primitive limit was lost in serialization");
+        RecompileCacheKey::Build(other, key);
+        require(key != first && RecompileCacheKey::ContextHash(request) != RecompileCacheKey::ContextHash(other), "the cache keys ignore the mesh vertices per primitive limit");
+    }
     RecompileRequest hull{};
     hull.shader = {ShaderStage::TessellationControl, 0x10000u, code, 0, {}};
     hull.context.waveSize = 64;
@@ -9345,7 +9392,7 @@ void verifyPixelRequestSerialization() {
     minimal.context.pixel->layerExported = true;
     minimal.context.pixel->ditheredAlphaToCoverage = true;
     const auto encoded = serializer.Serialize(minimal);
-    require(requestPrefix(encoded, 8u) == "NVNQQUIAAAA=", "new requests did not use serialization version 66");
+    require(requestPrefix(encoded, 8u) == "NVNQQUMAAAA=", "new requests did not use serialization version 67");
     auto withBarycentric = minimal;
     withBarycentric.target.fragmentBarycentricBuiltins = true;
     require(serializer.Deserialize(serializer.Serialize(withBarycentric)).request.target.fragmentBarycentricBuiltins && !serializer.Deserialize(encoded).request.target.fragmentBarycentricBuiltins, "barycentric built-ins were lost in serialization");
@@ -9466,7 +9513,7 @@ void verifyPixelRequestSerialization() {
     for (std::size_t bytes = 0; bytes < 45u; ++bytes) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(requestPrefix(encoded, mappingOffset + bytes))); }, "truncated data", "a truncated pixel mapping, packing, dual-source, alpha-to-coverage, stencil reference export flag, primitive class, layer export, dither or front-face flag, quad pixel mask or quad sample mask was accepted");
     }
-    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUMAAAA="}) {
+    for (const auto unsupported : {"NVNQQQAAAAA=", "NVNQQTIAAAA=", "NVNQQToAAAA=", "NVNQQT0AAAA=", "NVNQQUQAAAA="}) {
         expectFailure([&] { static_cast<void>(serializer.Deserialize(unsupported)); }, "serialization version", "an unsupported request version was accepted");
     }
     static constexpr std::string_view version18Request{
@@ -9524,7 +9571,7 @@ std::vector<std::uint8_t> decodeBase64(std::string_view text) {
 }
 
 std::vector<std::uint8_t> version56Bytes(std::vector<std::uint8_t> bytes) {
-    require(bytes.size() > 34u && bytes[4] == 66u, "a legacy fixture did not start from serialization version 66");
+    require(bytes.size() > 34u && bytes[4] == 67u, "a legacy fixture did not start from serialization version 67");
     bytes.resize(bytes.size() - 26u);
     bytes[4] = 56u;
     return bytes;
@@ -9586,7 +9633,7 @@ void verifyEmulatedBarycentricRequests() {
     require(replay.request.graphics.has_value() && replay.request.graphics->emulateBarycentrics && serializer.Serialize(replay.request) == encoded, "emulated barycentrics were lost in serialization");
     auto bytes = decodeBase64(serializer.Serialize(request));
     auto flagged = decodeBase64(encoded);
-    require(bytes[4] == 66u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
+    require(bytes[4] == 67u && flagged.size() == bytes.size() + 1u && flagged.back() == 1u && std::equal(bytes.begin(), bytes.end(), flagged.begin()), "emulated barycentrics are not one trailing byte after an otherwise identical request");
     auto legacyBytes = bytes;
     legacyBytes.resize(legacyBytes.size() - 20u);
     legacyBytes[4] = 62u;
@@ -9597,7 +9644,7 @@ void verifyEmulatedBarycentricRequests() {
     require(legacyKey == native && serializer.Serialize(legacy.request) == serializer.Serialize(request), "a version 62 request changed its cache key or its upgraded bytes");
     flagged[4] = 62u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "unexpected trailing data", "a version 62 request accepted an emulated barycentrics flag");
-    flagged[4] = 66u;
+    flagged[4] = 67u;
     flagged.back() = 0u;
     expectFailure([&] { static_cast<void>(serializer.Deserialize(encodeBase64(flagged))); }, "flag is clear", "a written but clear emulated barycentrics flag was accepted");
     auto orphanBytes = decodeBase64(serializer.Serialize(unset));
@@ -14014,6 +14061,10 @@ int main(int argc, char** argv) {
         setenv("ANYPS5_NO_SHADER_CACHE", "1", 1);
 #endif
         using namespace ShaderRecompiler;
+        if (argc == 2 && std::string_view(argv[1]) == "--table-repeat-counter") {
+            verifyTableRepeatCounter();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-keep") {
             verifyTableKeep();
             std::cout << "A kept table is read as it was at the draw packet and listed with the capture's regions\n";

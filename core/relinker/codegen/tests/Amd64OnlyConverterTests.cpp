@@ -1106,12 +1106,18 @@ void converterWideStoreWindows() {
     require(relaxed.Trampolines.size() == 1 && relaxed.Trampolines[0].Length == 10 && body(relaxed.Trampolines[0]) == expected && relaxed.Trampolines[0].Relocations.size() == 2 && relaxed.Trampolines[0].Relocations[1].SiteTarget == 10 + 0x10, "A call with an address-size prefix was not moved like a call");
 
     const Bytes add = {0x48, 0x83, 0xC1, 0x01};
-    for (const auto& follower : {Bytes{0xFF, 0xD0}, Bytes{0xE3, 0x10}, Bytes{0x66, 0x75, 0x10}, Bytes{0x66, 0x0F, 0xAE, 0x37}}) {
+    for (const auto& follower : {Bytes{0xFF, 0xD0}, Bytes{0xE3, 0x10}, Bytes{0x66, 0x75, 0x10}}) {
         const auto preceded = convert(withStore(add, follower));
         expected = add;
         expected.insert(expected.end(), halves.begin(), halves.end());
         require(!preceded.Trampolines.empty() && preceded.Trampolines[0].Offset == 0x200 && preceded.Trampolines[0].Length == 8 && body(preceded.Trampolines[0]) == expected, "A 256-bit store moved a following instruction that cannot leave its place instead of the one before it");
     }
+    const auto flushed = convert(withStore(add, {0x66, 0x0F, 0xAE, 0x37}));
+    expected = halves;
+    expected.insert(expected.end(), {0x0F, 0x1F, 0x40, 0x00});
+    require(flushed.Trampolines.size() == 1 && flushed.ReplacedCount == 1 && flushed.Trampolines[0].Offset == 0x204 &&
+            flushed.Trampolines[0].Length == 8 && body(flushed.Trampolines[0]) == expected,
+            "A 256-bit store did not move its following CLWB as a NOP");
 
     const Bytes fsRead = {0x66, 0x66, 0x66, 0x64, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
     const Bytes gsRead = {0x65, 0x48, 0x8B, 0x04, 0x25, 0x00, 0x00, 0x00, 0x00};
@@ -1542,6 +1548,43 @@ void flushOnlySubstitutions() {
     require(!match(matcher, {0xF3, 0x0F, 0x2B, 0x07}).has_value(), "MOVNTSS was lowered in the flush-only lowering");
     require(!match(matcher, {0x48, 0x0F, 0xAE, 0x37}).has_value(), "XSAVEOPT was lowered in the flush-only lowering");
     require(!match(matcher, {0x0F, 0xC7, 0xF8}).has_value(), "RDSEED was lowered in the flush-only lowering");
+}
+
+void cacheFlushTrampolineNeighbours() {
+    const auto convert = [](Codegen::Amd64OnlyTarget target, const Bytes& text) {
+        Bytes file(0x200, 0xCC);
+        file.insert(file.end(), text.begin(), text.end());
+        return Codegen::MakeAmd64OnlyConverter(target)->Convert(file, {segmentHeader(text.size())});
+    };
+    const auto intel = convert(Codegen::Amd64OnlyTarget::Intel,
+                               {0x0F, 0x01, 0xFD, 0x50, 0x0F, 0xAE, 0x38, 0xC3});
+    require(intel.Trampolines.size() == 1 && intel.ReplacedCount == 1, "A short RDPRU cannot move a cache flush after a trailing instruction");
+    const auto& shortSite = intel.Trampolines.front();
+    require(shortSite.ReturnBranchOffset >= 4 && shortSite.ReturnBranchOffset < shortSite.Body.size(),
+            "The RDPRU trampoline has an invalid return branch offset");
+    const auto shortReturn = shortSite.Body.begin() + static_cast<std::ptrdiff_t>(shortSite.ReturnBranchOffset);
+    require(shortSite.OriginalBytes == Bytes{0x0F, 0x01, 0xFD, 0x50, 0x0F, 0x1F, 0x00} &&
+            Bytes(shortReturn - 4, shortReturn) == Bytes{0x50, 0x0F, 0x1F, 0x00},
+            "The RDPRU trampoline did not move the PUSH and cache-flush NOP in order");
+
+    const auto avx = convert(Codegen::Amd64OnlyTarget::Avx,
+                             {0x66, 0x0F, 0xAE, 0x38, 0xF3, 0x0F, 0xBC, 0xC1, 0xC3, 0xEB, 0xFD});
+    require(avx.Trampolines.size() == 1 && avx.ReplacedCount == 1, "A short TZCNT cannot move the preceding cache flush");
+    const auto& window = avx.Trampolines.front();
+    require(window.Offset == 0x200 && window.Length == 8 && window.Body.size() >= 4 &&
+            Bytes(window.Body.begin(), window.Body.begin() + 4) == Bytes{0x0F, 0x1F, 0x40, 0x00},
+            "The TZCNT trampoline did not begin with the cache-flush NOP");
+
+    const auto rosetta = convert(Codegen::Amd64OnlyTarget::Rosetta,
+        {0xE8, 0, 0, 0, 0, 0xC5, 0xFC, 0x11, 0x07, 0xC3, 0xEB, 0xFD,
+         0x0F, 0xAE, 0x3D, 0, 0, 0, 0, 0x66, 0x0F, 0xAE, 0x35, 0, 0, 0, 0});
+    require(rosetta.Trampolines.size() == 2 && rosetta.ReplacedCount == 2, "Cache flushes cannot make room for a nearby branch island");
+    const auto& moved = rosetta.Trampolines.front();
+    const Bytes nops = {0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0x0F, 0x1F, 0x80, 0, 0, 0, 0, 0x90};
+    require(moved.Offset == 0x20C && moved.Length == 7 && moved.Relocations.size() == 1 && moved.Body.size() >= nops.size() &&
+            moved.Relocations.front().SiteTarget == static_cast<std::int64_t>(nops.size()) &&
+            Bytes(moved.Body.begin(), moved.Body.begin() + static_cast<std::ptrdiff_t>(nops.size())) == nops,
+            "The branch island did not move whole NOPs and discard the cache flushes' RIP displacements");
 }
 
 void rosettaScalarCompares() {
@@ -3130,6 +3173,7 @@ int main() {
         converterRosetta();
         cacheFlushSubstitutions();
         flushOnlySubstitutions();
+        cacheFlushTrampolineNeighbours();
         converterAvxShortSites();
         rosettaScalarCompares();
         converterRosettaScalarCompare();
