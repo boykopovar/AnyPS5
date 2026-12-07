@@ -8,9 +8,11 @@
 #include <spirv/unified1/GLSL.std.450.h>
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <optional>
 #include <span>
@@ -155,6 +157,18 @@ int main(int argc, char** argv) {
         Require(exp2.mismatches == 0u, "f32 exp2 probe: range-reduced path changed an integer result");
         const auto hostExp2 = AgcDriver::ProbeFloat32HostExp2(*device, target, true);
         Require(target.float32HostExp2 == (hostExp2.mismatches == 0u) || std::getenv("APS5_NO_HOST_F32_EXP2") != nullptr, "f32 exp2 probe: the device target does not follow the host probe");
+        const auto context = device->graphicsContext();
+        const VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        VkFence fence = VK_NULL_HANDLE;
+        AgcDriver::Graphics::Check(context.Function<PFN_vkCreateFence>("vkCreateFence")(context.device, &fenceInfo, nullptr, &fence), "vkCreateFence f32 exp2 timeout");
+        auto timedWait = std::async(std::launch::async, [&] { return AgcDriver::WaitForFloat32Exp2Probe(context, fence, 0); });
+        if (timedWait.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+            std::fputs("f32 exp2 probe: the fence wait did not return after its timeout\n", stderr);
+            std::_Exit(1);
+        }
+        Require(!timedWait.get(), "f32 exp2 probe: an unsignaled fence counted as a finished probe");
+        Require(context.Function<PFN_vkGetFenceStatus>("vkGetFenceStatus")(context.device, fence) == VK_NOT_READY, "f32 exp2 probe: the timed-out wait released or signaled the fence");
+        context.Function<PFN_vkDestroyFence>("vkDestroyFence")(context.device, fence, nullptr);
         if (!supports(spv::CapabilityFloat16) || !supports(spv::CapabilityRoundingModeRTE) || !supports(spv::CapabilityDenormPreserve)) {
             std::puts("f16 NaN probe: skipped, the device has no native f16 with RTE rounding and kept denormals");
             return VulkanTestSkipped;

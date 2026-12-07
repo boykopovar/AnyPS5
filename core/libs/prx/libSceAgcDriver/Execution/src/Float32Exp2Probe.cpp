@@ -9,10 +9,12 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cstdio>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <span>
-#include <stdexcept>
+#include <exception>
 #include <vector>
 
 namespace AgcDriver {
@@ -22,7 +24,6 @@ constexpr std::uint32_t Threads = 256;
 constexpr std::uint32_t InputStride = 4;
 constexpr std::uint32_t OutputStride = 16;
 constexpr std::uint32_t Count = 254;
-constexpr std::uint64_t ProbeTimeoutNanos = 10'000'000'000;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> Code{
     0x34020084u, 0x34040086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
@@ -56,25 +57,49 @@ struct ProbeSubmission {
     }
 };
 
-void DispatchProbe(VulkanDevice& device, Graphics::Context context, const ShaderRecompiler::RecompileResult& shader, const std::array<std::uint32_t, 4>& input, const std::array<std::uint32_t, 4>& output, std::span<const std::byte> inputBytes, std::span<std::byte> outputBytes) {
+Graphics::Context WithProbeBufferPool(Graphics::Context context) {
+    context.bufferPool = std::make_shared<Graphics::BufferPool>(context);
+    return context;
+}
+
+struct ProbeResources {
+    Graphics::Context context;
+    Graphics::Buffer source;
+    Graphics::Buffer destination;
+    Graphics::DescriptorCache descriptors;
+    std::vector<std::unique_ptr<Graphics::Buffer>> inlineBuffers;
+    ProbeSubmission submission;
+
+    ProbeResources(Graphics::Context probeContext, std::size_t inputBytes, std::size_t outputBytes)
+        : context(WithProbeBufferPool(std::move(probeContext))),
+          source(context, inputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+          destination(context, outputBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT),
+          descriptors(context),
+          submission{context} {
+        context.descriptorCache = &descriptors;
+    }
+};
+
+bool DispatchProbe(VulkanDevice& device, Graphics::Context probeContext, const ShaderRecompiler::RecompileResult& shader, const std::array<std::uint32_t, 4>& input, const std::array<std::uint32_t, 4>& output, std::span<const std::byte> inputBytes, std::span<std::byte> outputBytes, std::uint64_t timeoutNanos) {
     using Graphics::Check;
     using Graphics::Require;
     using ShaderRecompiler::DescriptorRole;
     Require(shader.workgroupMemoryDwords == 0 && shader.scratchPoolSlotDwords == 0 && shader.splitStateLanes == 0, "f32 exp2 probe requires extra descriptor sets");
     std::unique_lock gpuLock(GuestMemory::GpuMutex(), std::defer_lock);
     if (!GuestMemory::GpuMutex().HeldByThisThread()) gpuLock.lock();
-    context.bufferPool = std::make_shared<Graphics::BufferPool>(context);
-    Graphics::Buffer source(context, inputBytes.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-    Graphics::Buffer destination(context, outputBytes.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+    auto resources = std::make_unique<ProbeResources>(std::move(probeContext), inputBytes.size(), outputBytes.size());
+    const auto& context = resources->context;
+    auto& source = resources->source;
+    auto& destination = resources->destination;
+    auto& descriptors = resources->descriptors;
+    auto& inlineBuffers = resources->inlineBuffers;
+    auto& submission = resources->submission;
     std::memcpy(source.Bytes().data(), inputBytes.data(), inputBytes.size());
     std::memcpy(destination.Bytes().data(), outputBytes.data(), outputBytes.size());
 
-    Graphics::DescriptorCache descriptors(context);
-    context.descriptorCache = &descriptors;
     const std::array<Graphics::CompiledShader, 1> shaders{{{ShaderRecompiler::ShaderStage::Compute, &shader, 0}}};
     const auto layouts = Graphics::DescribeSetLayouts(context, shaders);
     const auto setLayout = layouts.layouts.main;
-    std::vector<std::unique_ptr<Graphics::Buffer>> inlineBuffers;
     std::vector<std::vector<VkDescriptorBufferInfo>> infos;
     std::vector<VkWriteDescriptorSet> writes;
     std::uint32_t descriptorCount = 0;
@@ -105,7 +130,6 @@ void DispatchProbe(VulkanDevice& device, Graphics::Context context, const Shader
     for (auto& write : writes) write.dstSet = set;
     context.Function<PFN_vkUpdateDescriptorSets>("vkUpdateDescriptorSets")(context.device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
 
-    ProbeSubmission submission{context};
     submission.module = Graphics::CreateShaderModule(context, shader.spirv.data(), shader.spirv.size() * sizeof(std::uint32_t), "vkCreateShaderModule exp2 probe");
     const auto pushStages = Graphics::PushConstantStages(shaders);
     const VkPushConstantRange push{pushStages, 0, Graphics::ComputePushConstantBytes};
@@ -143,22 +167,33 @@ void DispatchProbe(VulkanDevice& device, Graphics::Context context, const Shader
     context.Function<PFN_vkCmdPipelineBarrier>("vkCmdPipelineBarrier")(commands, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &toHost, 0, nullptr, 0, nullptr);
     Check(context.Function<PFN_vkEndCommandBuffer>("vkEndCommandBuffer")(commands), "vkEndCommandBuffer exp2 probe");
     const VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO, nullptr, 0, nullptr, nullptr, 1, &commands, 0, nullptr};
-    const auto wait = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
-    const auto idle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle");
     Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submit, submission.fence), "vkQueueSubmit exp2 probe");
-    const auto waited = wait(context.device, 1, &submission.fence, VK_TRUE, ProbeTimeoutNanos);
+    if (!WaitForFloat32Exp2Probe(context, submission.fence, timeoutNanos)) {
+        // The GPU may still run the probe and write its buffers, and waiting for the queue can hang, so everything the submission uses is leaked on purpose.
+        static_cast<void>(resources.release());
+        return false;
+    }
+    std::memcpy(outputBytes.data(), destination.Bytes().data(), outputBytes.size());
+    return true;
+}
+
+}
+
+bool WaitForFloat32Exp2Probe(const Graphics::Context& context, VkFence fence, std::uint64_t timeoutNanos) {
+    const auto waited = context.Function<PFN_vkWaitForFences>("vkWaitForFences")(context.device, 1, &fence, VK_TRUE, timeoutNanos);
+    if (waited == VK_TIMEOUT) {
+        std::fprintf(stderr, "[float-controls] warning: f32 exp2 probe fence not signaled after %llu ns, using range-reduced exp2 and leaking the probe resources\n", static_cast<unsigned long long>(timeoutNanos));
+        return false;
+    }
     if (waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST) {
-        const auto drained = idle(context.queue);
+        const auto drained = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle")(context.queue);
         if (drained != VK_SUCCESS && drained != VK_ERROR_DEVICE_LOST) std::terminate();
     }
-    if (waited == VK_TIMEOUT) throw std::runtime_error("f32 exp2 startup probe fence timed out after 10 seconds");
-    Check(waited, "vkWaitForFences exp2 probe");
-    std::memcpy(outputBytes.data(), destination.Bytes().data(), outputBytes.size());
+    Graphics::Check(waited, "vkWaitForFences exp2 probe");
+    return true;
 }
 
-}
-
-Float32Exp2ProbeResult ProbeFloat32HostExp2(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& deviceTarget, bool host) {
+Float32Exp2ProbeResult ProbeFloat32HostExp2(VulkanDevice& device, const ShaderRecompiler::SpirvTarget& deviceTarget, bool host, std::uint64_t timeoutNanos) {
     Float32Exp2ProbeResult result;
     alignas(256) std::array<std::uint32_t, Threads * InputStride> Input{};
     alignas(256) std::array<std::uint32_t, Threads * OutputStride> Output;
@@ -181,7 +216,10 @@ Float32Exp2ProbeResult ProbeFloat32HostExp2(VulkanDevice& device, const ShaderRe
     };
     request.useCache = false;
     const auto shader = ShaderRecompiler::Recompile(request);
-    DispatchProbe(device, device.float32Exp2ProbeContext(), shader, input, output, std::as_bytes(std::span(Input)), std::as_writable_bytes(std::span(Output)));
+    if (!DispatchProbe(device, device.float32Exp2ProbeContext(), shader, input, output, std::as_bytes(std::span(Input)), std::as_writable_bytes(std::span(Output)), timeoutNanos)) {
+        result.timedOut = true;
+        return result;
+    }
     for (std::uint32_t index = 0; index < Count; ++index) {
         ++result.compared;
         if (Output[index * OutputStride] != ((index + 1u) << 23u)) ++result.mismatches;

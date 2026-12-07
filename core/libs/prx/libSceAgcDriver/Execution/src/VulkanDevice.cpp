@@ -3094,7 +3094,7 @@ VulkanDevice::VulkanDevice(const PresentationWindow* window, bool compileOnly) :
     if (std::getenv("APS5_NO_HOST_F32_EXP2") == nullptr) {
         const auto probeStart = std::chrono::steady_clock::now();
         const auto probe = ProbeFloat32HostExp2(*this, Target(), true);
-        state->float32HostExp2 = probe.mismatches == 0u;
+        state->float32HostExp2 = !probe.timedOut && probe.mismatches == 0u;
         std::fprintf(stderr, "[float-controls] f32 exp2: %s (%u of %u probe results not exact, %.0f ms)\n", state->float32HostExp2 ? "host" : "range-reduced", probe.mismatches, probe.compared, std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - probeStart).count());
     }
     rdnaProbeShaders.reset();
