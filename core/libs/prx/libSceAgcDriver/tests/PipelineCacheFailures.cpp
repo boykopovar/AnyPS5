@@ -291,6 +291,14 @@ int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const 
         }
     }
     Check(putOff, "a save that fell back to a buffer was not checked against the reserve for the whole cache");
+    for (std::uint64_t attempt = 0; attempt < PipelineCache::PutOffsBeforeForcedSave && !HoldsLarge(file, large); ++attempt) {
+        const auto free = FreeMebibytes();
+        Check(free > 64, "the host has too little free memory for this test");
+        _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", std::to_string(free - 8).c_str());
+        cache->SaveNow();
+        Check(PipelineCache::MappedSaves() == mappedBefore, "a save whose view could not be opened a window at a time was written through the mapping");
+    }
+    Check(HoldsLarge(file, large), "a save that fell back to a buffer was still put off after enough saves in a row were put off");
     _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
     cache->SaveNow();
     Check(PipelineCache::MappedSaves() == mappedBefore, "a save whose view could not be opened a window at a time was written through the mapping");
@@ -311,6 +319,35 @@ int RunUnthrottled(bool enrollment, std::unique_ptr<PipelineCache> cache, const 
     }
     Check(caches.empty(), "the unthrottled mapping test leaked Vulkan objects");
     std::printf("%s: the save was put off for the whole cache's size, then written from a buffer, and mapped again afterwards\n", enrollment ? "mapped-no-slot" : "mapped-no-protection");
+    return 0;
+}
+
+int RunStarved(std::unique_ptr<PipelineCache> cache, const std::filesystem::path& file) {
+    std::size_t large = (std::size_t{70} << 20u) + 12345u;
+    const auto small = Read(file);
+    FillLarge(cache->Handle(), large);
+    Check(FreeMebibytes() > 256, "the host has too little free memory for this test");
+    _putenv_s("APS5_PIPELINE_CACHE_MAPPED_SAVE_MB", "off");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "100000000");
+    const auto postponedBefore = PipelineCache::PostponedSaves();
+    for (std::uint64_t attempt = 0; attempt < PipelineCache::PutOffsBeforeForcedSave; ++attempt) {
+        cache->SaveNow();
+        Check(Read(file) == small, "a save under the reserve replaced the file before enough saves in a row were put off");
+    }
+    Check(PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave, "the saves under the reserve were not counted as put off");
+    cache->SaveNow();
+    Check(HoldsLarge(file, large), "the save after enough put off in a row does not hold the cache's bytes");
+    Check(PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave, "the save after enough put off in a row was counted as put off");
+    Check(!HasTemporary(file.parent_path()), "the save after enough put off in a row left a temporary file");
+    const auto saved = Read(file);
+    large += 4096;
+    FillLarge(cache->Handle(), large);
+    cache->SaveNow();
+    Check(Read(file) == saved && PipelineCache::PostponedSaves() == postponedBefore + PipelineCache::PutOffsBeforeForcedSave + 1, "the save after a written one was not put off again under the reserve");
+    _putenv_s("APS5_PIPELINE_CACHE_SAVE_FREE_MB", "0");
+    cache.reset();
+    Check(HoldsLarge(file, large), "the teardown save does not hold the cache's bytes");
+    std::puts("mapped-starved: saves under the reserve were put off, the next one was written, and the count started again");
     return 0;
 }
 
@@ -356,9 +393,20 @@ int RunMapped(bool lowMemory, std::unique_ptr<PipelineCache> cache, const std::f
 }
 
 int main(int argc, char** argv) {
-    Check(argc == 2, "expected startup, now, busy, destructor, worker, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress or setting");
+    Check(argc == 2, "expected startup, now, busy, destructor, worker, interval-on, interval-off, read-retry, first-save, external-merge, mapped, mapped-low-memory, mapped-default, mapped-no-slot, mapped-no-protection, mapped-no-helper, mapped-working-set, mapped-stress, mapped-starved, put-off or setting");
     const std::string_view mode(argv[1]);
-    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "setting", "unknown mode");
+    Check(mode == "startup" || mode == "now" || mode == "busy" || mode == "destructor" || mode == "worker" || mode == "interval-on" || mode == "interval-off" || mode == "read-retry" || mode == "first-save" || mode == "external-merge" || mode == "mapped" || mode == "mapped-low-memory" || mode == "mapped-default" || mode == "mapped-no-slot" || mode == "mapped-no-protection" || mode == "mapped-no-helper" || mode == "mapped-working-set" || mode == "mapped-stress" || mode == "mapped-starved" || mode == "put-off" || mode == "setting", "unknown mode");
+    if (mode == "put-off") {
+        const std::uint64_t mib = std::uint64_t{1} << 20u;
+        const auto limit = PipelineCache::PutOffsBeforeForcedSave;
+        Check(PipelineCache::AffordsSave(4096 * mib, 256 * mib, 2048 * mib, 0) && PipelineCache::AffordsSave(2304 * mib, 256 * mib, 2048 * mib, 0), "a save that leaves the reserve free was put off");
+        Check(PipelineCache::AffordsSave(100 * mib, 256 * mib, 0, 0) && PipelineCache::AffordsSave(0, 256 * mib, 2048 * mib, 0), "a save was put off with no reserve or no memory report");
+        for (std::uint64_t putOff = 0; putOff < limit; ++putOff) Check(!PipelineCache::AffordsSave(1500 * mib, 256 * mib, 2048 * mib, putOff), "a save under the reserve was written before enough saves in a row were put off");
+        Check(PipelineCache::AffordsSave(1500 * mib, 256 * mib, 2048 * mib, limit) && PipelineCache::AffordsSave(256 * mib, 256 * mib, 2048 * mib, limit + 3), "a save the free memory covers was still put off after enough saves in a row were");
+        Check(!PipelineCache::AffordsSave(255 * mib, 256 * mib, 2048 * mib, limit) && !PipelineCache::AffordsSave(100 * mib, 256 * mib, 2048 * mib, 1000), "a save the free memory does not cover was written");
+        std::puts("put-off: a save under the reserve is written after enough saves in a row were put off, and only when the free memory covers it");
+        return 0;
+    }
     if (mode == "setting") {
         using Value = std::optional<std::uint64_t>;
         Check(PipelineCache::ParseSetting("256", 20) == Value(std::uint64_t{256} << 20u) && PipelineCache::ParseSetting("0", 10) == Value(0), "a whole number was not read as a setting");
@@ -426,6 +474,24 @@ int main(int argc, char** argv) {
         return 0;
     }
     if (mode == "read-retry") initialBytes = 32768;
+    if (mode == "interval-on" || mode == "interval-off") {
+        const bool intervalOn = mode == "interval-on";
+        Check(PipelineCacheTestAccess::SaveInterval() == (intervalOn ? 1s : 0s), "the saver did not select the configured interval");
+        {
+            PipelineCache cache(context, properties);
+            if (intervalOn) {
+                const auto deadline = std::chrono::steady_clock::now() + 5s;
+                while (!PipelineCacheTestAccess::HasHeader(cache) && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(20ms);
+                Check(PipelineCacheTestAccess::HasHeader(cache), "the cache did not save at the shorter interval");
+            } else {
+                Check(!PipelineCacheTestAccess::HasHeader(cache), "the cache saved with the periodic timer disabled");
+            }
+        }
+        Check(caches.empty(), "the interval test leaked Vulkan objects");
+        PipelineCache reloaded(context, properties);
+        Check(PipelineCacheTestAccess::HasHeader(reloaded), "device teardown did not save the cache");
+        return 0;
+    }
     auto cache = std::make_unique<PipelineCache>(context, properties);
     cache->SaveNow();
     std::filesystem::path file;
@@ -487,6 +553,7 @@ int main(int argc, char** argv) {
         std::puts("mapped-default: without the switch a 257 MiB cache was saved from a buffer");
         return 0;
     }
+    if (mode == "mapped-starved") return RunStarved(std::move(cache), file);
     if (mode == "mapped" || mode == "mapped-low-memory") return RunMapped(mode == "mapped-low-memory", std::move(cache), file, context, properties);
     if (mode == "read-retry") {
         {
@@ -548,8 +615,14 @@ int main(int argc, char** argv) {
     armed = true;
     if (mode == "destructor") cache.reset();
     else if (mode == "worker") {
+        {
+            auto use = cache->Synchronization().LockForPipelineUse();
+            std::thread busy([&] { cache->SaveUnlessBusy(); });
+            busy.join();
+            Check(faults == 0, "a busy save reached the allocation failure before retrying");
+        }
         std::unique_lock lock(mutex);
-        Check(changed.wait_for(lock, 14s, [] { return faults == 1; }), "background save did not reach the allocation failure");
+        Check(changed.wait_for(lock, 5s, [] { return faults == 1 && caches.size() == 1; }), "background retry did not encounter the allocation failure and release its temporary cache");
     } else if (mode == "busy") cache->SaveUnlessBusy();
     else cache->SaveNow();
     Check(faults == 1 && !armed, "the snapshot allocation was not exercised");
@@ -557,7 +630,6 @@ int main(int argc, char** argv) {
     Check(Read(file) == original, "a failed snapshot replaced the previous cache file");
     {
         std::unique_lock lock(mutex);
-        if (mode == "worker") Check(changed.wait_for(lock, 2s, [] { return caches.size() == 1; }), "background snapshot did not release its temporary cache");
         Check(caches.size() == (cache ? 1u : 0u), "failed snapshot leaked its temporary merged cache");
     }
     if (!cache) {

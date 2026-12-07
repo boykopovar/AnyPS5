@@ -1,6 +1,8 @@
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libSceNKWebKit/libSceNKWebKit.hpp"
 
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -122,16 +124,85 @@ void DestroyStorage(StorageMap& storage) {
     storage.impl = nullptr;
 }
 
+template <typename T>
+class MappedObject {
+public:
+    MappedObject() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        const std::size_t page = info.dwPageSize;
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = VirtualAlloc(nullptr, size_, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(base_ != nullptr);
+#else
+        const std::size_t page = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        size_ = ((sizeof(T) + page - 1) / page) * page;
+        base_ = mmap(nullptr, size_, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(base_ != MAP_FAILED);
+#endif
+        new (base_) T{};
+    }
+    ~MappedObject() {
+        if (!base_)
+            return;
+        get()->~T();
+#ifdef _WIN32
+        VirtualFree(base_, 0, MEM_RELEASE);
+#else
+        munmap(base_, size_);
+#endif
+    }
+    MappedObject(const MappedObject&) = delete;
+    MappedObject& operator=(const MappedObject&) = delete;
+    T* get() const { return static_cast<T*>(base_); }
+    T& ref() const { return *get(); }
+
+private:
+    void* base_ = nullptr;
+    std::size_t size_ = 0;
+};
+
+std::uintptr_t g_expectedHostWriteAddress = 0;
+std::size_t g_expectedHostWriteSize = 0;
+std::size_t g_expectedHostWriteHits = 0;
+
+void ClobberErrnoHostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_expectedHostWriteAddress && bytes == g_expectedHostWriteSize)
+        ++g_expectedHostWriteHits;
+    errno = EIO;
+}
+
+struct ScopedHostWriteHook {
+    ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&ClobberErrnoHostWriteHook);
+    }
+    ~ScopedHostWriteHook() {
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    }
+};
+
 SetOutcome Set(StorageMap& storage, const String& key, const String& value) {
-    String oldValue = Make8("stale");
-    bool quotaException = true;
-    _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&storage, &key, &value, &oldValue, &quotaException);
-    return SetOutcome{oldValue.impl ? Read(oldValue.impl) : std::string(), oldValue.impl != nullptr, quotaException};
+    MappedObject<StorageMap> mappedStorage;
+    mappedStorage.ref() = storage;
+    MappedObject<String> oldValueObj;
+    oldValueObj.ref() = Make8("stale");
+    MappedObject<bool> quotaExceptionObj;
+    quotaExceptionObj.ref() = true;
+    _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(mappedStorage.get(), &key, &value, oldValueObj.get(), quotaExceptionObj.get());
+    storage = mappedStorage.ref();
+    auto& oldValue = oldValueObj.ref();
+    return SetOutcome{oldValue.impl ? Read(oldValue.impl) : std::string(), oldValue.impl != nullptr, quotaExceptionObj.ref()};
 }
 
 RemoveOutcome Remove(StorageMap& storage, const String& key) {
-    String oldValue = Make8("stale");
-    _ZN7WebCore10StorageMap10removeItemERKN3WTF6StringERS2_(&storage, &key, &oldValue);
+    MappedObject<StorageMap> mappedStorage;
+    mappedStorage.ref() = storage;
+    MappedObject<String> oldValueObj;
+    oldValueObj.ref() = Make8("stale");
+    _ZN7WebCore10StorageMap10removeItemERKN3WTF6StringERS2_(mappedStorage.get(), &key, oldValueObj.get());
+    storage = mappedStorage.ref();
+    auto& oldValue = oldValueObj.ref();
     return RemoveOutcome{oldValue.impl ? Read(oldValue.impl) : std::string(), oldValue.impl != nullptr};
 }
 
@@ -776,10 +847,14 @@ void TestOutputAliases() {
     String key = Make8("alias");
     String value = Make8("held");
     Set(storage, key, value);
-    String previous = Make8("previous");
+    MappedObject<String> previousObj;
+    auto& previous = previousObj.ref();
+    previous = Make8("previous");
     StringImpl* previousImpl = previous.impl;
     previousImpl->refCount += 2;
-    bool quotaException = true;
+    MappedObject<bool> quotaExceptionObj;
+    auto& quotaException = quotaExceptionObj.ref();
+    quotaException = true;
     String replacement = Make8("replacement");
     _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&storage, &key, &replacement, &previous, &quotaException);
     Require(!quotaException && previous.impl == value.impl && previousImpl->refCount == 2);
@@ -927,8 +1002,11 @@ void TestGuestPointersAndAliases() {
     String key = Make8("alpha");
     String value = Make8("first");
     String replacement = Make8("second");
-    String out;
-    bool quota = false;
+    MappedObject<String> outObj;
+    auto& out = outObj.ref();
+    MappedObject<bool> quotaObj;
+    auto& quota = quotaObj.ref();
+    quota = false;
 
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap3keyEj(badMap, 0); }));
     Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap7getItemERKN3WTF6StringE(badMap, &key); }));
@@ -993,7 +1071,15 @@ void TestGuestPointersAndAliases() {
     roCachedKeyImpl->hashAndFlags = key.impl->hashAndFlags;
     SetPageProtection(pages.readOnly, pages.pageSize, true, false);
 
-    Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&storage, &key, &replacement, roString, &quota); }));
+    {
+        const ScopedHostWriteHook hook;
+        g_expectedHostWriteAddress = reinterpret_cast<std::uintptr_t>(roString);
+        g_expectedHostWriteSize = sizeof(StringImpl*);
+        g_expectedHostWriteHits = 0;
+        errno = 0x48;
+        Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&storage, &key, &replacement, roString, &quota); }));
+        Require(g_expectedHostWriteHits == 1 && errno == 0x48);
+    }
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&storage, &key, &replacement, &out, roBool); }));
     Require(Throws<std::runtime_error>([&] { _ZN7WebCore10StorageMap10removeItemERKN3WTF6StringERS2_(&storage, &key, roString); }));
     Require(Get(storage, key).impl == value.impl);
@@ -1004,7 +1090,8 @@ void TestGuestPointersAndAliases() {
     Require(Throws<std::runtime_error>([&] { _ZNK7WebCore10StorageMap8containsERKN3WTF6StringE(&storage, &roKeyStr); }));
     roKeyStr.impl = nullptr;
 
-    String roCachedAlias;
+    MappedObject<String> roCachedAliasObj;
+    auto& roCachedAlias = roCachedAliasObj.ref();
     roCachedAlias.impl = roCachedKeyImpl;
     quota = false;
     Require(_ZNK7WebCore10StorageMap8containsERKN3WTF6StringE(&storage, &roCachedAlias));
@@ -1047,20 +1134,26 @@ void TestGuestPointersAndAliases() {
     Require(storage.impl->refCount == 2U && Get(storage, key).impl == value.impl && out.impl == nullptr);
     storage.impl->refCount = 1U;
 
-    String aliasKey = Make8("alpha");
+    MappedObject<String> aliasKeyObj;
+    auto& aliasKey = aliasKeyObj.ref();
+    aliasKey = Make8("alpha");
     _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&storage, &aliasKey, &replacement, &aliasKey, &quota);
     Require(!quota && aliasKey.impl == value.impl && Get(storage, key).impl == replacement.impl);
     aliasKey = String();
     Require(value.impl->refCount == 2);
 
-    String aliasVal = Make8("third");
+    MappedObject<String> aliasValObj;
+    auto& aliasVal = aliasValObj.ref();
+    aliasVal = Make8("third");
     StringImpl* thirdImpl = aliasVal.impl;
     _ZN7WebCore10StorageMap7setItemERKN3WTF6StringES4_RS2_Rb(&storage, &key, &aliasVal, &aliasVal, &quota);
     Require(!quota && aliasVal.impl == replacement.impl && Get(storage, key).impl == thirdImpl);
     aliasVal = String();
     Require(replacement.impl->refCount == 2);
 
-    String aliasRemoveKey = Make8("alpha");
+    MappedObject<String> aliasRemoveKeyObj;
+    auto& aliasRemoveKey = aliasRemoveKeyObj.ref();
+    aliasRemoveKey = Make8("alpha");
     _ZN7WebCore10StorageMap10removeItemERKN3WTF6StringERS2_(&storage, &aliasRemoveKey, &aliasRemoveKey);
     Require(aliasRemoveKey.impl == thirdImpl && !Contains(storage, key));
     aliasRemoveKey = String();
