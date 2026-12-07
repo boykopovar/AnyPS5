@@ -394,7 +394,7 @@ const std::vector<std::uint8_t>* ToAnnexB(Decoder& decoder, const std::uint8_t* 
         lengthPrefixed = shortStartCode ? !decoder.shortStartCodes : decoder.lengthPrefixed;
     } else {
         decoder.lengthPrefixed = tiles;
-        if (shortStartCode) decoder.shortStartCodes = true;
+        if (tiles || shortStartCode) decoder.shortStartCodes = shortStartCode;
     }
     if (lengthPrefixed) {
         decoder.annexB.clear();
