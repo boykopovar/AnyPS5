@@ -119,11 +119,25 @@ ShaderRecompiler::ShaderPixelStageInfo DefaultUnexportedInputs(ShaderRecompiler:
     return pixel;
 }
 
-ShaderRecompiler::ShaderPixelStageInfo DecodePixelStageInfo(const Registers& context, const std::array<std::uint8_t, 8>& exportMappings, bool nullProgram) {
+ShaderRecompiler::ShaderPixelStageInfo DecodePixelStageInfo(const Registers& context, const std::array<std::uint8_t, 8>& exportMappings, bool nullProgram, std::span<const std::byte> shaderHeader) {
     const auto inControl = nullProgram ? 0u : read(context, spiPsInControl, RegisterBank::Context);
-    const auto inputNum = inControl & 0x3Fu;
-    if (inputNum > 32u) {
+    const auto stateInputNum = inControl & 0x3Fu;
+    if (stateInputNum > 32u) {
         throw std::runtime_error("AGC graphics: SPI_PS_IN_CONTROL input count exceeds 32");
+    }
+    const auto primitiveInputNum = (inControl >> 9u) & 0x1Fu;
+    if (primitiveInputNum != 0) {
+        throw std::runtime_error("AGC graphics: SPI_PS_IN_CONTROL declares per-primitive pixel inputs");
+    }
+    std::uint32_t headerInputNum = 0;
+    if (!nullProgram && shaderHeader.size() >= sizeof(Shader)) {
+        Shader shader;
+        std::memcpy(&shader, shaderHeader.data(), sizeof(Shader));
+        headerInputNum = shader.num_input_semantics;
+    }
+    const auto inputNum = std::max(stateInputNum, headerInputNum);
+    if (inputNum > 32u) {
+        throw std::runtime_error("AGC graphics: pixel shader input count exceeds 32");
     }
     const auto ena = nullProgram ? defaultPixelInputs : read(context, spiPsInputEna, RegisterBank::Context);
     const auto addr = nullProgram ? defaultPixelInputs : read(context, spiPsInputAddr, RegisterBank::Context);
@@ -141,7 +155,13 @@ ShaderRecompiler::ShaderPixelStageInfo DecodePixelStageInfo(const Registers& con
     }
     std::array<std::uint32_t, 32> interpolatorSettings{};
     for (std::uint32_t i = 0; i < inputNum; ++i) {
-        interpolatorSettings[i] = read(context, spiPsInputCntl0 + i, RegisterBank::Context);
+        if (i < stateInputNum) {
+            interpolatorSettings[i] = read(context, spiPsInputCntl0 + i, RegisterBank::Context);
+            continue;
+        }
+        NoteRegisterRead(RegisterBank::Context, spiPsInputCntl0 + i);
+        const auto control = context.find(spiPsInputCntl0 + i);
+        interpolatorSettings[i] = control == context.end() ? i : control->second;
     }
     const auto shaderControl = nullProgram ? 0u : read(context, dbShaderControl, RegisterBank::Context);
     // Bits 9 and 11 are EXEC_ON_HIER_FAIL and ALPHA_TO_MASK_DISABLE on GFX10; neither changes what the
@@ -267,12 +287,13 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const st
     info.fetchEmbedded = true;
     info.fetchAttribReg = static_cast<std::uint32_t>(vertexAttribReg);
     info.fetchBufferReg = static_cast<std::uint32_t>(vertexBufferReg);
-    const auto record = [&](std::uint64_t address, std::span<const std::byte> bytes) {
+    const auto record = [&](std::uint64_t address, std::span<const std::byte> bytes, std::int32_t word = -1) {
         if (reads == nullptr) return;
         auto& read = reads->emplace_back();
         read.address = address;
         std::copy(bytes.begin(), bytes.end(), read.data.begin());
         read.size = static_cast<std::uint32_t>(bytes.size());
+        read.word = word;
     };
     if (reads != nullptr) reads->reserve(reads->size() + 2u * shader.num_input_semantics);
     std::array<std::uint32_t, ShaderRecompiler::ShaderVertexStageInfo::MaxResources> attribWords{};
@@ -330,17 +351,17 @@ ShaderRecompiler::ShaderVertexStageInfo DecodeVertexStageInfo(std::span<const st
         std::array<std::byte, 4> attribWordBytes{};
         const auto attribWordAddress = attribTableAddr + static_cast<std::uint64_t>(semantic.semantic) * 4u;
         std::memcpy(attribWordBytes.data(), &attribWords[i], 4);
-        record(attribWordAddress, attribWordBytes);
-        const std::uint32_t attribWord = attribWords[i];
-        const auto index = attribWord & 0x1fu;
-        const auto format = (attribWord >> 5u) & 0x1ffu;
-        const auto offset = (attribWord >> 14u) & 0xfffu;
-        const auto fetchIndex = (attribWord >> 26u) & 0x1u;
+        record(attribWordAddress, attribWordBytes, static_cast<std::int32_t>(attribWord));
+        const std::uint32_t attribEntry = attribWords[i];
+        const auto index = attribEntry & 0x1fu;
+        const auto format = (attribEntry >> 5u) & 0x1ffu;
+        const auto offset = (attribEntry >> 14u) & 0xfffu;
+        const auto fetchIndex = (attribEntry >> 26u) & 0x1u;
         if (index >= ShaderRecompiler::ShaderVertexStageInfo::MaxResources) throw std::runtime_error("AGC graphics: vertex buffer index exceeds the supported domain");
         std::array<std::byte, 16> sharpBytes{};
         const auto sharpAddress = bufferTableAddr + static_cast<std::uint64_t>(index) * 16u;
         std::memcpy(sharpBytes.data(), sharpWords[i].data(), 16);
-        record(sharpAddress, sharpBytes);
+        record(sharpAddress, sharpBytes, static_cast<std::int32_t>(bufferWord));
         std::array<std::uint32_t, 4> sharp{};
         std::memcpy(sharp.data(), sharpBytes.data(), 16);
         if (info.resourcesNum >= ShaderRecompiler::ShaderVertexStageInfo::MaxResources) throw std::runtime_error("AGC graphics: vertex resource count exceeds the supported domain");

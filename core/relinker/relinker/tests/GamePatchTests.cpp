@@ -1,4 +1,5 @@
 #include "TestProgress.hpp"
+#include <relinker/analysis/CodeInstructionCollector.hpp>
 #include <relinker/pipeline/Conversion.hpp>
 #include <relinker/patching/GamePatch.hpp>
 #include <relinker/parsing/ElfReader.hpp>
@@ -6,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <iostream>
+#include <set>
 #include <stdexcept>
 #include <string>
 
@@ -130,6 +132,9 @@ ConversionInput conversionInput(const std::vector<std::uint8_t>& executable) {
 }
 
 void grammarAccepted() {
+    const auto metadata = ParsePatchFile("\xef\xbb\xbf" "format = 1\nmain_target = \"sample.elf\"\n");
+    require(metadata.Entries.empty() && metadata.MainTarget == "sample.elf", "a leading UTF-8 BOM hid patch metadata");
+
     const auto file = ParsePatchFile(
         "# leading comment\n"
         "format = 1 # trailing comment\n"
@@ -200,6 +205,17 @@ void stringControlRoundTrip() {
         const auto reparsed = ParsePatchFile(WriteManifest({applied}, "main.elf", ""));
         require(reparsed.Entries.size() == 1 && reparsed.Entries.front().Description == description, "valid patch string did not round-trip through the manifest");
         require(reparsed.Entries.front().Expected == parsed.Expected && reparsed.Entries.front().Value == parsed.Value, "patch bytes changed during the string round trip");
+    }
+}
+
+void invalidUtf8() {
+    const std::vector<std::string> sequences{
+        "\x80", "\xc2", "\xc3(", "\xe0\x80\x80", "\xed\xa0\x80", "\xf4\x90\x80\x80"
+    };
+    for (const auto& sequence : sequences) {
+        rejects([&] { ParsePatchFile("format = 1\n# " + sequence + "\n"); }, "line 2: invalid UTF-8");
+        rejects([&] { ParsePatchFile("format = 1\nconfig = \"" + sequence + "\"\n"); }, "line 2: invalid UTF-8");
+        rejects([&] { ParsePatchFile(header("[[patch]]\ntarget = \"main.elf\"\nva = 0x1000\nexpected = \"00\"\nvalue = \"01\"\ndescription = \"" + sequence + "\"\n")); }, "line 7: invalid UTF-8");
     }
 }
 
@@ -476,6 +492,73 @@ std::vector<std::uint8_t> framedLeafFixture() {
     return bytes;
 }
 
+std::vector<std::uint8_t> unwindRangeFixture(const std::vector<std::pair<std::uint64_t, std::uint64_t>>& ranges) {
+    auto bytes = conversionFixture();
+    Io::WriteU64(bytes, 64 + 32, 0x400);
+    Io::WriteU64(bytes, 64 + 40, 0x400);
+    std::fill(bytes.begin() + 0x1000, bytes.begin() + 0x1400, 0xcc);
+    std::fill(bytes.begin() + 0x1040, bytes.begin() + 0x1100, 0x90);
+    bytes[0x1100] = 0xc3;
+    const std::vector<std::uint8_t> caller{0xe8, 0xfb, 0x01, 0x00, 0x00, 0xc3};
+    std::copy(caller.begin(), caller.end(), bytes.begin() + 0x1000);
+    const std::vector<std::uint8_t> shape{0x49, 0x83, 0xc4, 0x18, 0xe9, 0x64, 0xfe, 0xff, 0xff, 0x45, 0x31, 0xe4, 0x31, 0xed, 0xc3};
+    std::copy(shape.begin(), shape.end(), bytes.begin() + 0x1200);
+    const auto ehFrameHeader = 64 + 7 * 56;
+    Io::WriteU32(bytes, ehFrameHeader, 0x6474e550);
+    Io::WriteU32(bytes, ehFrameHeader + 4, 4);
+    for (const auto field : {8, 16, 24}) Io::WriteU64(bytes, ehFrameHeader + field, 0x2900);
+    Io::WriteU64(bytes, ehFrameHeader + 32, 16 + 16 * ranges.size());
+    Io::WriteU64(bytes, ehFrameHeader + 40, 16 + 16 * ranges.size());
+    Io::WriteU64(bytes, ehFrameHeader + 48, 4);
+    Io::WriteU32(bytes, 0x2800, 9);
+    const std::vector<std::uint8_t> cie{1, 0, 1, 0x78, 16};
+    std::copy(cie.begin(), cie.end(), bytes.begin() + 0x2808);
+    bytes[0x2900] = 1;
+    bytes[0x2902] = 3;
+    Io::WriteU64(bytes, 0x2904, 0x2800);
+    Io::WriteU32(bytes, 0x290c, static_cast<std::uint32_t>(ranges.size()));
+    for (std::size_t index = 0; index < ranges.size(); ++index) {
+        const auto fde = 0x2840 + 0x30 * index;
+        Io::WriteU32(bytes, fde, 20);
+        Io::WriteU32(bytes, fde + 4, static_cast<std::uint32_t>(fde + 4 - 0x2800));
+        Io::WriteU64(bytes, fde + 8, ranges[index].first);
+        Io::WriteU64(bytes, fde + 16, ranges[index].second - ranges[index].first);
+        Io::WriteU64(bytes, 0x2910 + 16 * index, ranges[index].first);
+        Io::WriteU64(bytes, 0x2918 + 16 * index, fde);
+    }
+    return bytes;
+}
+
+std::vector<std::uint8_t> withInitializer(std::vector<std::uint8_t> bytes, std::uint64_t target) {
+    const std::array<std::pair<std::uint64_t, std::uint64_t>, 3> tags{{{25, 0x2a00}, {27, 8}, {0, 0}}};
+    for (std::size_t index = 0; index < tags.size(); ++index) {
+        Io::WriteU64(bytes, 0x2000 + (8 + index) * 16, tags[index].first);
+        Io::WriteU64(bytes, 0x2008 + (8 + index) * 16, tags[index].second);
+    }
+    for (const auto field : {32, 40}) Io::WriteU64(bytes, 64 + 2 * 56 + field, 11 * 16);
+    Io::WriteU64(bytes, 0x2a00, target);
+    return bytes;
+}
+
+void unwindRangeInsideInstruction() {
+    TestProgress progress;
+    const Conversion converter(progress);
+    ConversionOptions options;
+    options.TargetName = "custom-name.bin";
+    options.Target = TargetSystem::Windows;
+    using Ranges = std::vector<std::pair<std::uint64_t, std::uint64_t>>;
+    for (const auto& ranges : {Ranges{{0x1200, 0x120f}, {0x1205, 0x1206}}, Ranges{{0x1200, 0x1209}, {0x1205, 0x1206}}, Ranges{{0x1200, 0x1209}, {0x1209, 0x120f}}})
+        converter.Convert(conversionInput(unwindRangeFixture(ranges)), options);
+    rejects([&] { converter.Convert(conversionInput(unwindRangeFixture({{0x1205, 0x1206}})), options); }, "Instruction truncated after prefixes");
+    rejects([&] { converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1205)), options); }, "Instruction truncated after prefixes");
+    converter.Convert(conversionInput(withInitializer(unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x1206}}), 0x1200)), options);
+    const auto bytes = unwindRangeFixture({{0x1200, 0x120f}, {0x1205, 0x120f}, {0x1209, 0x120f}});
+    std::set<Domain::VirtualAddress> roots;
+    CodeInstructionCollector().Collect(bytes, ElfReader(bytes).ReadProgramHeaders(), {}, &roots);
+    require(!roots.contains(0x1205), "an unwind entry inside an instruction was kept");
+    require(roots.contains(0x1209), "a valid unwind entry was lost to a dropped enclosing range");
+}
+
 void framedLeafPatches() {
     TestProgress progress;
     const Conversion converter(progress);
@@ -566,6 +649,91 @@ void rangeFailureInVerify() {
     const auto file = ParsePatchFile(header("[[patch]]\ntarget = \"main.elf\"\nva = 0x1200\nexpected = \"00\"\nvalue = \"01\"\n"));
     const auto results = VerifyPatches(file, {{"main.elf", twoSegmentFixture()}}, {}, false);
     require(results.front().Status == VerifyStatus::Mismatch && results.front().Detail.find("PT_LOAD") != std::string::npos, "range failure should be a mismatch");
+}
+
+std::vector<std::uint8_t> peFixture() {
+    std::vector<std::uint8_t> bytes(0x600);
+    Io::WriteU16(bytes, 0, 0x5a4d);
+    Io::WriteU32(bytes, 0x3c, 0x80);
+    Io::WriteU32(bytes, 0x80, 0x4550);
+    Io::WriteU16(bytes, 0x84, 0x8664);
+    Io::WriteU16(bytes, 0x86, 2);
+    Io::WriteU16(bytes, 0x94, 240);
+    Io::WriteU16(bytes, 0x98, 0x20b);
+    const auto section = [&](const std::size_t index, const std::uint32_t rva, const std::uint32_t virtualSize, const std::uint32_t rawSize, const std::uint32_t rawOffset) {
+        const auto at = 0x188 + index * 40;
+        Io::WriteU32(bytes, at + 8, virtualSize);
+        Io::WriteU32(bytes, at + 12, rva);
+        Io::WriteU32(bytes, at + 16, rawSize);
+        Io::WriteU32(bytes, at + 20, rawOffset);
+    };
+    section(0, 0x10000, 0x2000, 0x200, 0x400);
+    section(1, 0x12000, 0x1000, 0, 0);
+    bytes[0x400] = 9;
+    bytes[0x401] = 8;
+    bytes[0x5ff] = 7;
+    return bytes;
+}
+
+void verifyWindowsOutput() {
+    const auto patch = [](const std::string& rva, const std::string& expected, const std::string& value, const std::string& target = "main.elf") {
+        return "[[patch]]\ntarget = \"" + target + "\"\nva = 0x1000\n" + (rva.empty() ? "" : "output_rva = " + rva + "\n") + "expected = \"" + expected + "\"\nvalue = \"" + value + "\"\n";
+    };
+    const std::string top = "main_target = \"main.elf\"\n";
+    const auto pe = peFixture();
+    const auto file = ParsePatchFile(header(top + patch("0x10000", "0001", "0908") + patch("0x101ff", "0101", "0700") + patch("0x10300", "ff", "00") + patch("0x12001", "ff", "01")
+                                            + patch("0x13800", "00", "01") + patch("0x11fff", "ffff", "0000") + patch("0x10000", "00", "01", "sce_module/libc.prx") + patch("0x12fff", "ffff", "0000")));
+    require(file.Entries[0].OutputRva == 0x10000, "output_rva was not read");
+    const auto results = VerifyPatches(file, {{"main.elf", pe}}, {}, true);
+    require(results[0].Status == VerifyStatus::Applied && results[0].Offset == 0x400 && results[0].VirtualAddress == 0x1000 && results[0].Detail == "0908", "PE entry in file data: " + results[0].Detail);
+    require(results[1].Status == VerifyStatus::Applied && results[1].Offset == 0x5ff, "PE entry crossing the end of the file data: " + results[1].Detail);
+    require(results[2].Status == VerifyStatus::Applied && results[2].Detail.find("not stored in the file") != std::string::npos, "PE entry in zero fill: " + results[2].Detail);
+    require(results[3].Status == VerifyStatus::Mismatch && results[3].Detail.find("expected 01 found 00") != std::string::npos, "PE entry in a section without file data: " + results[3].Detail);
+    require(results[4].Status == VerifyStatus::Mismatch && results[4].Detail.find("not inside the sections") != std::string::npos, "PE entry outside every section: " + results[4].Detail);
+    require(results[5].Status == VerifyStatus::Applied && results[5].Detail.find("not stored in the file") != std::string::npos, "PE entry across two sections: " + results[5].Detail);
+    require(results[6].Status == VerifyStatus::NotChecked, "PE module entry");
+    require(results[7].Status == VerifyStatus::Mismatch && results[7].Detail.find("not inside the sections") != std::string::npos, "PE entry past the last section: " + results[7].Detail);
+
+    auto unpatched = pe;
+    unpatched[0x400] = 0;
+    unpatched[0x401] = 1;
+    const auto single = ParsePatchFile(header(top + patch("0x10000", "0001", "0908")));
+    const auto missing = VerifyPatches(single, {{"main.elf", unpatched}}, {}, true);
+    require(missing[0].Status == VerifyStatus::Mismatch && missing[0].Detail.find("not applied") != std::string::npos, "unpatched PE output: " + missing[0].Detail);
+    auto truncated = pe;
+    truncated.resize(0x500);
+    const auto cut = VerifyPatches(ParsePatchFile(header(top + patch("0x10100", "00", "01"))), {{"main.elf", truncated}}, {}, true);
+    require(cut[0].Status == VerifyStatus::Mismatch && cut[0].Detail.find("out of bounds") != std::string::npos, "PE section data past the end of the file: " + cut[0].Detail);
+
+    rejects([&] { VerifyPatches(ParsePatchFile(header(top + patch("", "0001", "0908"))), {{"main.elf", pe}}, {}, true); }, "has no output_rva");
+    rejects([&] { VerifyPatches(ParsePatchFile(header(top + "linux_base = 0x400000\n" + patch("0x10000", "0001", "0908"))), {{"main.elf", pe}}, {}, true); }, "has linux_base = 0x400000");
+    rejects([&] { VerifyPatches(ParsePatchFile(header(top + patch("0x10000", "0001", "0908") + patch("0x10001", "01", "08"))), {{"main.elf", pe}}, {}, true); }, "overlaps");
+    for (const char* bad : {"\"0x10000\"", "-1", "0x100000000"}) rejectsText(header(patch(bad, "00", "01")), 5, "output_rva must be an integer from 0 to 0xffffffff");
+    require(ParsePatchFile(header(patch("0xffffffff", "00", "01"))).Entries[0].OutputRva == 0xffffffff, "largest output_rva was not read");
+    auto notPe = pe;
+    Io::WriteU16(notPe, 0x98, 0x10b);
+    rejects([&] { VerifyPatches(single, {{"main.elf", notPe}}, {}, true); }, "verify the input instead");
+    notPe = pe;
+    Io::WriteU16(notPe, 0x86, 0x4000);
+    rejects([&] { VerifyPatches(single, {{"main.elf", notPe}}, {}, true); }, "verify the input instead");
+
+    TestProgress progress;
+    const Conversion converter(progress);
+    ConversionOptions options;
+    options.TargetName = "custom-name.bin";
+    options.Target = TargetSystem::Windows;
+    options.Patches = {entry("custom-name.bin", 0x1001, {0}, {0x90}, "nop"), entry("sce_module/plugin.prx", 0x1002, {0}, {0x41})};
+    const auto converted = converter.Convert(conversionInput(conversionFixture()), options);
+    require(converted.AppliedPatches.size() == 2 && converted.AppliedPatches[0].OutputRva == 0x10001 && !converted.AppliedPatches[1].OutputRva, "Windows conversion did not record the executable entry's output_rva");
+    const auto text = WriteManifest(converted.AppliedPatches, "custom-name.bin", "");
+    require(text.find("va = 0x1001\noutput_rva = 0x10001\n") != std::string::npos && text.find("va = 0x1002\nexpected") != std::string::npos, "manifest output_rva: " + text);
+    const auto verified = VerifyPatches(ParsePatchFile(text), {{"custom-name.bin", converted.Executable}}, {}, true);
+    require(verified[0].Status == VerifyStatus::Applied && verified[1].Status == VerifyStatus::NotChecked, "converted PE output was not verified: " + verified[0].Detail);
+    auto tampered = converted.Executable;
+    tampered[verified[0].Offset] = 0;
+    require(VerifyPatches(ParsePatchFile(text), {{"custom-name.bin", tampered}}, {}, true)[0].Status == VerifyStatus::Mismatch, "tampered PE output was accepted");
+    options.Target = TargetSystem::Linux;
+    require(!converter.Convert(conversionInput(conversionFixture()), options).AppliedPatches[0].OutputRva, "Linux conversion recorded an output_rva");
 }
 
 void manifest() {
@@ -671,6 +839,7 @@ int main() {
         stringControls();
         commentControls();
         stringControlRoundTrip();
+        invalidUtf8();
         integerRanges();
         boundsAndWidth();
         names();
@@ -686,9 +855,11 @@ int main() {
         overlapWithWriters();
         conversion();
         framedLeafPatches();
+        unwindRangeInsideInstruction();
         targets();
         verify();
         rangeFailureInVerify();
+        verifyWindowsOutput();
         manifest();
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

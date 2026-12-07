@@ -5,6 +5,7 @@
 #include "prx/libSceVdecCore/include/Decoder.hpp"
 #include <algorithm>
 #include <atomic>
+#include <cerrno>
 #include <condition_variable>
 #include <cstdint>
 #include <cstddef>
@@ -20,6 +21,7 @@
 #include <vector>
 #include "SceTypes.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -222,13 +224,13 @@ void RunWorker(std::stop_token stop, Decoder* decoder) {
     }
 }
 
-void RunCommand(Decoder& decoder, Command::Type type, std::uint32_t* count) {
+std::uint32_t RunCommand(Decoder& decoder, Command::Type type) {
     auto done = std::make_shared<std::atomic<bool>>(false);
     std::unique_lock lock(decoder.mutex);
     decoder.commands.push_back({type, nullptr, done});
     decoder.inputReady.notify_one();
     decoder.outputReady.wait(lock, [&] { return done->load(std::memory_order_acquire); });
-    if (count != nullptr) *count = static_cast<std::uint32_t>(decoder.frames.size());
+    return static_cast<std::uint32_t>(decoder.frames.size());
 }
 
 AVFrame* ConvertNv12(Decoder& decoder, const AVFrame& frame) {
@@ -300,25 +302,63 @@ int APS5_VABI sceVdecCoreQueryMemorySizeSvp() {
 }
 
 int APS5_VABI sceVdecCoreAnalyzeStream() {
-    NotImplemented_nid_no_patch(__func__);
     return 0;
+}
+
+static bool CopyGuestIn(void* dst, const void* src, std::size_t size) {
+    const int saved = errno;
+    const bool ok = GuestCopyIn_nid_no_patch(dst, src, size);
+    errno = saved;
+    return ok;
+}
+
+static bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
+    const int saved = errno;
+    const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
+    errno = saved;
+    return ok;
+}
+
+static bool GuestWritable(void* destination, std::size_t size) {
+    const int saved = errno;
+    bool ok = false;
+    {
+        const GuestArena::HostWrite write(destination, size);
+        ok = write.Open() && GuestWritable_nid_no_patch(destination, size);
+    }
+    errno = saved;
+    return ok;
 }
 
 int APS5_VABI sceVdecCoreCreateDecoder(const VdecCoreConfigInfo* config, const VdecCoreMemoryInfo*, void*, void** decoder) {
     if (config == nullptr || decoder == nullptr) return VdecCoreErrorInvalidArgument;
-    if (config->decoderType > MaxDecoderType) return VdecCoreErrorInvalidArgument;
-    if (config->codecType > MaxCodecType) return VdecCoreErrorInvalidCodecType;
+    VdecCoreConfigInfo localConfig{};
+    if (!CopyGuestIn(&localConfig, config, sizeof(localConfig))) return VdecCoreErrorInvalidArgument;
+    if (localConfig.decoderType > MaxDecoderType) return VdecCoreErrorInvalidArgument;
+    if (localConfig.codecType > MaxCodecType) return VdecCoreErrorInvalidCodecType;
     auto created = std::make_unique<Decoder>();
-    created->codecType = config->codecType;
-    created->geometry = FrameGeometry(*config);
+    created->codecType = localConfig.codecType;
+    created->geometry = FrameGeometry(localConfig);
     OpenCodec(*created);
     created->decodedFrame = av_frame_alloc();
     created->worker = std::jthread(RunWorker, created.get());
     void* handle = created.get();
-    auto& state = State();
-    std::lock_guard lock(state.mutex);
-    state.live.emplace(handle, std::move(created));
-    *decoder = handle;
+    {
+        auto& state = State();
+        std::lock_guard lock(state.mutex);
+        state.live.emplace(handle, std::move(created));
+    }
+    if (!CopyGuestOut(decoder, &handle, sizeof(handle))) {
+        std::unique_ptr<Decoder> removed;
+        auto& state = State();
+        std::lock_guard lock(state.mutex);
+        const auto found = state.live.find(handle);
+        if (found != state.live.end()) {
+            removed = std::move(found->second);
+            state.live.erase(found);
+        }
+        return VdecCoreErrorInvalidArgument;
+    }
     return 0;
 }
 
@@ -342,29 +382,35 @@ int APS5_VABI sceVdecCoreFinalizeComputeResource() {
 
 int APS5_VABI sceVdecCoreFlushDecodeOutput(void* decoder, std::uint32_t* count, void*) {
     if (decoder == nullptr) return VdecCoreErrorInvalidArgument;
-    RunCommand(Lookup(decoder, __func__), Command::Type::Flush, count);
+    const std::uint32_t frames = RunCommand(Lookup(decoder, __func__), Command::Type::Flush);
+    if (count != nullptr && !CopyGuestOut(count, &frames, sizeof(frames))) return VdecCoreErrorInvalidArgument;
     return 0;
 }
 
 int APS5_VABI sceVdecCoreGetDecodeOutput(void* decoder, VdecCoreFrameBuffer* frameBuffer, std::uint32_t, VdecCoreOutputInfo* output, void*) {
     if (decoder == nullptr || output == nullptr) return VdecCoreErrorInvalidArgument;
+    VdecCoreOutputInfo local{};
+    if (!GuestWritable(output, sizeof(local)) || !CopyGuestIn(&local, output, sizeof(local))) return VdecCoreErrorInvalidArgument;
+    VdecCoreFrameBuffer localFrameBuffer{};
+    if (frameBuffer != nullptr && !CopyGuestIn(&localFrameBuffer, frameBuffer, sizeof(localFrameBuffer))) return VdecCoreErrorInvalidArgument;
     auto& target = Lookup(decoder, __func__);
     std::lock_guard outputLock(target.outputMutex);
     AVFrame* frame = nullptr;
     {
         std::lock_guard lock(target.mutex);
         if (target.frames.empty()) {
-            output->frameWidth = target.geometry.width;
-            output->framePitch = AlignUp(target.geometry.width, OutputPitchAlign);
-            output->frameHeight = target.geometry.height;
-            output->pictureCount = 0;
-            output->frameBuffer = nullptr;
-            output->frameFormat = 0;
-            output->reserved0 = 0;
-            output->pictures[0].frameBuffer = nullptr;
-            output->pictures[1].frameBuffer = nullptr;
-            output->lumaBuffer = nullptr;
-            output->chromaBuffer = nullptr;
+            local.frameWidth = target.geometry.width;
+            local.framePitch = AlignUp(target.geometry.width, OutputPitchAlign);
+            local.frameHeight = target.geometry.height;
+            local.pictureCount = 0;
+            local.frameBuffer = nullptr;
+            local.frameFormat = 0;
+            local.reserved0 = 0;
+            local.pictures[0].frameBuffer = nullptr;
+            local.pictures[1].frameBuffer = nullptr;
+            local.lumaBuffer = nullptr;
+            local.chromaBuffer = nullptr;
+            if (!CopyGuestOut(output, &local, sizeof(local))) return VdecCoreErrorInvalidArgument;
             return VdecCoreErrorNoPicture;
         }
         frame = target.frames.front();
@@ -395,15 +441,15 @@ int APS5_VABI sceVdecCoreGetDecodeOutput(void* decoder, VdecCoreFrameBuffer* fra
         std::lock_guard lock(target.mutex);
         lastPts = target.lastPts;
         lastDts = target.lastDts;
-        if (frameBuffer != nullptr && frameBuffer->frameBuffer != nullptr) {
-            destination = static_cast<std::uint8_t*>(frameBuffer->frameBuffer);
-            capacity = frameBuffer->frameBufferSize > 0 ? frameBuffer->frameBufferSize : target.geometry.frameBufferSize;
+        if (frameBuffer != nullptr && localFrameBuffer.frameBuffer != nullptr) {
+            destination = static_cast<std::uint8_t*>(localFrameBuffer.frameBuffer);
+            capacity = localFrameBuffer.frameBufferSize > 0 ? localFrameBuffer.frameBufferSize : target.geometry.frameBufferSize;
         } else if (!target.frameBufferSlots.empty()) {
             destination = static_cast<std::uint8_t*>(target.frameBufferSlots[target.currentSlot % target.frameBufferSlots.size()]);
             ++target.currentSlot;
             capacity = target.geometry.frameBufferSize;
         } else {
-            const std::uint64_t requested = frameBuffer != nullptr && frameBuffer->frameBufferSize > 0 ? frameBuffer->frameBufferSize : target.geometry.frameBufferSize;
+            const std::uint64_t requested = frameBuffer != nullptr && localFrameBuffer.frameBufferSize > 0 ? localFrameBuffer.frameBufferSize : target.geometry.frameBufferSize;
             capacity = std::max<std::uint64_t>(std::uint64_t{pictureSize} + sizeof(VdecCoreHwPictureInfo), requested);
             if (target.fallbackFrameBuffer.size() < capacity) target.fallbackFrameBuffer.resize(static_cast<std::size_t>(capacity));
             destination = target.fallbackFrameBuffer.data();
@@ -433,34 +479,35 @@ int APS5_VABI sceVdecCoreGetDecodeOutput(void* decoder, VdecCoreFrameBuffer* fra
         info->flags = 0x01;
         if (info->cropRight > 0 || info->cropBottom > 0) info->flags |= 0x02;
     }
-    output->frameWidth = alignedWidth;
-    output->framePitch = pitch;
-    output->frameHeight = alignedHeight;
-    output->pictureCount = 1;
-    output->frameBuffer = destination;
-    output->frameFormat = 0;
-    output->reserved0 = 0;
-    output->pictures[0].flags = target.codecType;
-    output->pictures[0].reserved0 = 0;
-    output->pictures[0].pts = pts;
-    output->pictures[0].dts = dts;
-    output->pictures[0].userData = userData;
-    output->pictures[0].pictureInfo = nullptr;
-    output->pictures[0].frameBuffer = destination;
-    output->pictures[0].frameBufferSize = pictureSize;
-    output->pictures[0].framePitch = pitch;
-    output->pictures[0].reserved1 = 0;
-    output->pictures[1].frameBuffer = nullptr;
-    output->aspectRatio = 1;
-    output->sarWidth = sarWidth;
-    output->videoFormat = 5;
-    output->colourPrimaries = 1;
-    output->transferCharacteristics = 1;
-    output->framePitchInBytes = pitch;
-    output->lumaBuffer = destination;
-    output->chromaBuffer = destination + static_cast<std::size_t>(pitch) * alignedHeight;
-    output->videoFullRangeFlag = frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
-    output->colourDescriptionPresentFlag = 1;
+    local.frameWidth = alignedWidth;
+    local.framePitch = pitch;
+    local.frameHeight = alignedHeight;
+    local.pictureCount = 1;
+    local.frameBuffer = destination;
+    local.frameFormat = 0;
+    local.reserved0 = 0;
+    local.pictures[0].flags = target.codecType;
+    local.pictures[0].reserved0 = 0;
+    local.pictures[0].pts = pts;
+    local.pictures[0].dts = dts;
+    local.pictures[0].userData = userData;
+    local.pictures[0].pictureInfo = nullptr;
+    local.pictures[0].frameBuffer = destination;
+    local.pictures[0].frameBufferSize = pictureSize;
+    local.pictures[0].framePitch = pitch;
+    local.pictures[0].reserved1 = 0;
+    local.pictures[1].frameBuffer = nullptr;
+    local.aspectRatio = 1;
+    local.sarWidth = sarWidth;
+    local.videoFormat = 5;
+    local.colourPrimaries = 1;
+    local.transferCharacteristics = 1;
+    local.framePitchInBytes = pitch;
+    local.lumaBuffer = destination;
+    local.chromaBuffer = destination + static_cast<std::size_t>(pitch) * alignedHeight;
+    local.videoFullRangeFlag = frame->color_range == AVCOL_RANGE_JPEG ? 1 : 0;
+    local.colourDescriptionPresentFlag = 1;
+    if (!CopyGuestOut(output, &local, sizeof(local))) return VdecCoreErrorInvalidArgument;
     return 0;
 }
 
@@ -471,13 +518,22 @@ int APS5_VABI sceVdecCoreInitializeComputeResource() {
 
 int APS5_VABI sceVdecCoreMapMemoryBlock(void* decoder, const VdecCoreMemoryBlock* blocks, std::uint32_t count) {
     if (decoder == nullptr) return VdecCoreErrorInvalidArgument;
+    constexpr std::uint32_t MaxMappedBlocks = 4096;
+    if (blocks != nullptr && count > MaxMappedBlocks) return VdecCoreErrorInvalidArgument;
+    std::vector<VdecCoreMemoryBlock> localBlocks;
+    if (blocks != nullptr && count > 0) {
+        for (std::uint32_t i = 0; i < count; ++i) {
+            VdecCoreMemoryBlock block{};
+            if (!CopyGuestIn(&block, blocks + i, sizeof(block))) return VdecCoreErrorInvalidArgument;
+            localBlocks.push_back(block);
+        }
+    }
     auto& state = State();
     std::lock_guard lock(state.mutex);
     auto& target = *Find(state, decoder, __func__)->second;
-    if (blocks == nullptr || count == 0) return 0;
+    if (localBlocks.empty()) return 0;
     std::lock_guard decoderLock(target.mutex);
-    for (std::uint32_t index = 0; index < count; ++index) {
-        const VdecCoreMemoryBlock block = blocks[index];
+    for (const VdecCoreMemoryBlock& block : localBlocks) {
         target.mappedBlocks.push_back(block);
         auto* base = static_cast<std::uint8_t*>(block.address);
         const std::uint32_t slotSize = target.geometry.frameBufferSize;
@@ -490,68 +546,107 @@ int APS5_VABI sceVdecCoreMapMemoryBlock(void* decoder, const VdecCoreMemoryBlock
 
 int APS5_VABI sceVdecCoreQueryComputeResourceInfo(VdecCoreComputeResourceInfo* info) {
     if (info == nullptr) return VdecCoreErrorInvalidArgument;
-    info->memoryType = 0;
-    info->size = ComputeSize;
-    info->alignment = ComputeAlignment;
-    info->reserved = 0;
+    VdecCoreComputeResourceInfo localInfo{};
+    localInfo.memoryType = 0;
+    localInfo.size = ComputeSize;
+    localInfo.alignment = ComputeAlignment;
+    localInfo.reserved = 0;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
+    errno = savedErrno;
+    if (!copied) return VdecCoreErrorInvalidArgument;
     return 0;
 }
 
 int APS5_VABI sceVdecCoreQueryFrameBufferInfo(const VdecCoreConfigInfo* config, VdecCoreFrameBufferInfo* info) {
     if (info == nullptr || config == nullptr) return VdecCoreErrorInvalidArgument;
-    if (config->codecType > MaxCodecType) return VdecCoreErrorInvalidCodecType;
-    if (config->maxDpbFrameCount < -1 || config->maxDpbFrameCount > MaxDpbFrameCount) return VdecCoreErrorInvalidArgument;
-    const Geometry geometry = FrameGeometry(*config);
-    info->frameBufferSize = geometry.frameBufferSize;
-    info->frameBufferAlignment = FrameBufferAlignment;
-    info->minFrameBufferCount = geometry.dpb + 1;
-    info->horizontalAlignment = geometry.horizontalAlign;
-    info->frameWidth = geometry.width;
-    info->frameHeight = geometry.height;
+    VdecCoreConfigInfo localConfig{};
+    const int savedErrno = errno;
+    const bool readConfig = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig));
+    errno = savedErrno;
+    if (!readConfig) return VdecCoreErrorInvalidArgument;
+    if (localConfig.codecType > MaxCodecType) return VdecCoreErrorInvalidCodecType;
+    if (localConfig.maxDpbFrameCount < -1 || localConfig.maxDpbFrameCount > MaxDpbFrameCount) return VdecCoreErrorInvalidArgument;
+    const Geometry geometry = FrameGeometry(localConfig);
+    VdecCoreFrameBufferInfo localInfo{};
+    localInfo.frameBufferSize = geometry.frameBufferSize;
+    localInfo.frameBufferAlignment = FrameBufferAlignment;
+    localInfo.minFrameBufferCount = geometry.dpb + 1;
+    localInfo.horizontalAlignment = geometry.horizontalAlign;
+    localInfo.frameWidth = geometry.width;
+    localInfo.frameHeight = geometry.height;
+    const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
+    errno = savedErrno;
+    if (!copied) return VdecCoreErrorInvalidArgument;
     return 0;
 }
 
 int APS5_VABI sceVdecCoreQueryInstanceSize(const VdecCoreConfigInfo* config, std::uint64_t* instanceSize, std::uint64_t* computeSize, std::uint64_t* reservedSize) {
     if (config == nullptr) return VdecCoreErrorInvalidArgument;
-    if (config->codecType > MaxCodecType) return VdecCoreErrorInvalidCodecType;
-    if (instanceSize != nullptr) *instanceSize = InstanceSize;
-    if (computeSize != nullptr) *computeSize = ComputeSize;
-    if (reservedSize != nullptr) *reservedSize = 0;
+    VdecCoreConfigInfo localConfig{};
+    const int savedErrno = errno;
+    const bool readConfig = GuestCopyIn_nid_no_patch(&localConfig, config, sizeof(localConfig));
+    errno = savedErrno;
+    if (!readConfig) return VdecCoreErrorInvalidArgument;
+    if (localConfig.codecType > MaxCodecType) return VdecCoreErrorInvalidCodecType;
+    if (instanceSize != nullptr) {
+        const std::uint64_t value = InstanceSize;
+        const bool copied = GuestCopyOut_nid_no_patch(instanceSize, &value, sizeof(value));
+        errno = savedErrno;
+        if (!copied) return VdecCoreErrorInvalidArgument;
+    }
+    if (computeSize != nullptr) {
+        const std::uint64_t value = ComputeSize;
+        const bool copied = GuestCopyOut_nid_no_patch(computeSize, &value, sizeof(value));
+        errno = savedErrno;
+        if (!copied) return VdecCoreErrorInvalidArgument;
+    }
+    if (reservedSize != nullptr) {
+        const std::uint64_t value = 0;
+        const bool copied = GuestCopyOut_nid_no_patch(reservedSize, &value, sizeof(value));
+        errno = savedErrno;
+        if (!copied) return VdecCoreErrorInvalidArgument;
+    }
     return 0;
 }
 
 int APS5_VABI sceVdecCoreResetDecoder(void* decoder, void*) {
     if (decoder == nullptr) return VdecCoreErrorInvalidArgument;
-    RunCommand(Lookup(decoder, __func__), Command::Type::Reset, nullptr);
+    RunCommand(Lookup(decoder, __func__), Command::Type::Reset);
     return 0;
 }
 
 int APS5_VABI sceVdecCoreSetDecodeInput(void* decoder, const VdecCoreInputData* input, void*, std::uint32_t* status) {
     if (decoder == nullptr || input == nullptr) return VdecCoreErrorInvalidArgument;
+    VdecCoreInputData localInput{};
+    if (!CopyGuestIn(&localInput, input, sizeof(localInput))) return VdecCoreErrorInvalidArgument;
     auto& target = Lookup(decoder, __func__);
     if (status != nullptr) {
-        status[0] = 1;
-        status[1] = 1;
+        const std::uint32_t ready[2]{1, 1};
+        if (!CopyGuestOut(status, ready, sizeof(ready))) return VdecCoreErrorInvalidArgument;
     }
-    const std::int32_t length = VdecCoreAccessUnitLength_nid_no_patch(input->auSize);
-    if (input->auData == nullptr || length < 0) return VdecCoreErrorInvalidArgument;
-    const std::int64_t pts = input->pts == VdecCorePtsInvalid ? AV_NOPTS_VALUE : input->pts;
-    const std::int64_t dts = input->dts == VdecCorePtsInvalid ? AV_NOPTS_VALUE : input->dts;
+    const std::int32_t length = VdecCoreAccessUnitLength_nid_no_patch(localInput.auSize);
+    if (localInput.auData == nullptr || length < 0) return VdecCoreErrorInvalidArgument;
+    const std::int64_t pts = localInput.pts == VdecCorePtsInvalid ? AV_NOPTS_VALUE : localInput.pts;
+    const std::int64_t dts = localInput.dts == VdecCorePtsInvalid ? AV_NOPTS_VALUE : localInput.dts;
     AVPacket* packet = av_packet_alloc();
     if (packet == nullptr) return VdecCoreErrorFatal;
     if (av_new_packet(packet, length) < 0) {
         av_packet_free(&packet);
         return VdecCoreErrorFatal;
     }
-    std::memcpy(packet->data, input->auData, static_cast<std::size_t>(length));
+    if (length > 0 && !CopyGuestIn(packet->data, localInput.auData, static_cast<std::size_t>(length))) {
+        av_packet_free(&packet);
+        return VdecCoreErrorInvalidArgument;
+    }
     packet->pts = pts;
     packet->dts = dts;
-    packet->opaque = reinterpret_cast<void*>(static_cast<std::uintptr_t>(input->userData));
+    packet->opaque = reinterpret_cast<void*>(static_cast<std::uintptr_t>(localInput.userData));
     {
         std::lock_guard lock(target.mutex);
-        target.lastPts = input->pts;
-        target.lastDts = input->dts;
-        target.lastUserData = input->userData;
+        target.lastPts = localInput.pts;
+        target.lastDts = localInput.dts;
+        target.lastUserData = localInput.userData;
         target.commands.push_back({Command::Type::Packet, packet, nullptr});
         target.busy = true;
     }
@@ -569,7 +664,10 @@ int APS5_VABI sceVdecCoreSyncDecode(void* decoder, std::uint32_t* count) {
     auto& target = Lookup(decoder, __func__);
     std::unique_lock lock(target.mutex);
     target.outputReady.wait(lock, [&] { return !target.frames.empty() || (!target.busy && target.commands.empty()); });
-    if (count != nullptr) *count = static_cast<std::uint32_t>(target.frames.size());
+    if (count != nullptr) {
+        const auto frames = static_cast<std::uint32_t>(target.frames.size());
+        if (!CopyGuestOut(count, &frames, sizeof(frames))) return VdecCoreErrorInvalidArgument;
+    }
     return 0;
 }
 
@@ -587,10 +685,16 @@ int APS5_VABI sceVdecCoreTrySyncDecode(void* decoder, std::uint32_t* count) {
     auto& target = Lookup(decoder, __func__);
     std::lock_guard lock(target.mutex);
     if (!target.frames.empty()) {
-        if (count != nullptr) *count = static_cast<std::uint32_t>(target.frames.size());
+        if (count != nullptr) {
+            const auto frames = static_cast<std::uint32_t>(target.frames.size());
+            if (!CopyGuestOut(count, &frames, sizeof(frames))) return VdecCoreErrorInvalidArgument;
+        }
         return 0;
     }
-    if (count != nullptr) *count = 0;
+    if (count != nullptr) {
+        constexpr std::uint32_t zero = 0;
+        if (!CopyGuestOut(count, &zero, sizeof(zero))) return VdecCoreErrorInvalidArgument;
+    }
     if (target.busy || !target.commands.empty()) return VdecCoreErrorDecodeRunning;
     return 0;
 }

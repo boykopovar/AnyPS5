@@ -1,6 +1,9 @@
 #include "prx/libSceFreeTypeOt/include/Stream.hpp"
+#include "tests/CommandLineArgument.hpp"
 
 #include <array>
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -60,6 +63,18 @@ bool Throws(Call call) {
     return false;
 }
 
+template <class Call>
+bool Faults(Call call) {
+    errno = 71;
+    bool threw = false;
+    try {
+        call();
+    } catch (const std::runtime_error&) {
+        threw = true;
+    }
+    return threw && errno == 71;
+}
+
 std::uint8_t* At(std::uint64_t address) {
     return reinterpret_cast<std::uint8_t*>(static_cast<std::uintptr_t>(address));
 }
@@ -80,6 +95,8 @@ struct Device {
     std::vector<std::int64_t> allocations;
     std::vector<void*> releases;
     bool failAllocation = false;
+    bool throwRead = false;
+    bool throwClose = false;
     std::vector<char> order;
 };
 
@@ -87,6 +104,7 @@ Device device;
 
 std::uint64_t APS5_VABI DeviceRead(GuestStreamRec* stream, std::uint64_t offset, std::uint8_t* buffer, std::uint64_t count) {
     device.calls.push_back({stream, offset, buffer, count});
+    if (device.throwRead) throw std::runtime_error("device read failure");
     if (!buffer && count == 0) return device.seekResult;
     std::uint64_t available = offset < device.source.size() ? device.source.size() - offset : 0;
     if (available > count) available = count;
@@ -99,6 +117,7 @@ void APS5_VABI DeviceClose(GuestStreamRec* stream) {
     ++device.closes;
     device.order.push_back('c');
     stream->memory = nullptr;
+    if (device.throwClose) throw std::runtime_error("device close failure");
 }
 
 void* APS5_VABI DeviceAlloc(GuestMemoryRec*, std::int64_t size) {
@@ -276,13 +295,49 @@ void TestMemoryReaders() {
     Require(read(api.ReadUShort, 3) == 0 && error == InvalidStreamOperation && stream.pos == 3, "short past the end");
     std::array<std::uint8_t, 6> window{{0x11, 0x22, 0x33, 0x44, 0x55, 0x66}};
     stream = MemoryStream(window.data() + 1, 4);
-    Require(read(api.ReadUShort, Max) == 0x1122 && error == 0 && stream.pos == 1, "position plus size wraps as unsigned long");
+    Require(read(api.ReadUShort, Max) == 0 && error == InvalidStreamOperation && stream.pos == Max, "an overflowing position cannot read before the memory stream base");
     Require(read(api.ReadChar, Max) == 0 && error == InvalidStreamOperation, "char at the maximum position");
     stream = MemoryStream(nullptr, 4);
     Require(read(api.ReadUShort, 0) == 0 && error == 0 && stream.pos == 2, "null base at position 0 reads 0");
     Require(Throws([&] { read(api.ReadUShort, 2); }), "null base past position 0 is unsupported");
     Require(Throws([&] { read(api.ReadChar, 0); }), "null base char is unsupported");
     Require(Throws([&] { api.ReadULong(&stream, nullptr); }), "null error pointer is unsupported");
+}
+
+void TestReaderPositionBounds() {
+    std::array<std::uint8_t, 8> data{};
+    data.fill(1);
+    const auto check = [&](auto reader, std::uint64_t width) {
+        for (bool memory : {false, true}) {
+            for (std::uint64_t position : {Max, Max - 1, Max - 2, std::uint64_t{8}, std::uint64_t{9}, 9 - width}) {
+                auto stream = memory ? MemoryStream(data.data(), data.size()) : DeviceStream(std::vector<std::uint8_t>(8, 1), 8);
+                stream.pos = position;
+                int error = -1;
+                Require(reader(&stream, &error) == 0 && error == InvalidStreamOperation && stream.pos == position,
+                        "out-of-range and overflowing numeric reads fail without moving the position");
+                Require(memory || device.calls.empty(), "an invalid numeric position never reaches the device callback");
+            }
+            auto stream = memory ? MemoryStream(data.data(), data.size()) : DeviceStream(std::vector<std::uint8_t>(8, 1), 8);
+            stream.pos = 8 - width;
+            int error = -1;
+            std::uint64_t expected = 0;
+            for (std::uint64_t byte = 0; byte < width; ++byte) expected = (expected << 8) | 1;
+            Require(static_cast<std::uint64_t>(reader(&stream, &error)) == expected && error == 0 && stream.pos == 8,
+                    "numeric reads ending exactly at the limit still succeed");
+            Require(memory || (device.calls.size() == 1 && device.calls[0].offset == 8 - width && device.calls[0].count == width),
+                    "a boundary read calls the device once with the exact range");
+        }
+    };
+    check(api.ReadShort, 2);
+    check(api.ReadShortLE, 2);
+    check(api.ReadUShort, 2);
+    check(api.ReadUShortLE, 2);
+    check(api.ReadOffset, 3);
+    check(api.ReadUOffset, 3);
+    check(api.ReadLong, 4);
+    check(api.ReadLongLE, 4);
+    check(api.ReadULong, 4);
+    check(api.ReadULongLE, 4);
 }
 
 void TestDeviceStream() {
@@ -400,6 +455,36 @@ void TestCloseAndFree() {
     Require(device.closes == closes, "release without memory does not close the stream");
 }
 
+void TestThrowingClose() {
+    for (int mode = 0; mode < 3; ++mode) {
+        auto stream = DeviceStream({}, 0);
+        stream.close = DeviceClose;
+        device.throwClose = true;
+        auto* target = &stream;
+        if (mode == 0) {
+            target = static_cast<GuestStreamRec*>(DeviceAlloc(&memory, sizeof(GuestStreamRec)));
+            Require(target != nullptr, "allocate an owned stream");
+            *target = stream;
+        }
+        bool threw = false;
+        try {
+            if (mode == 2) api.Close(target);
+            else api.Free(target, mode);
+        } catch (const std::runtime_error& failure) {
+            Require(std::strcmp(failure.what(), "device close failure") == 0, "the original close exception propagates");
+            threw = true;
+        }
+        Require(threw && device.closes == 1, "close callback runs once before throwing");
+        if (mode == 0) {
+            Require(device.releases.size() == 1 && device.releases[0] == target, "throwing close releases an owned stream through the original allocator");
+            Require(device.order.size() == 2 && device.order[0] == 'c' && device.order[1] == 'f', "throwing close runs before release");
+        } else {
+            Require(device.allocations.empty() && device.releases.empty(), "throwing close does not release caller-owned streams");
+            Require(stream.memory == nullptr, "close callback's caller-owned stream changes are preserved");
+        }
+    }
+}
+
 void TestReadFields() {
     std::array<std::uint8_t, 24> data{{0x7F, 0xFF, 0xFE, 0x80, 0x01, 0x80, 0x00, 0x00, 0x01, 0x80, 0xFF, 0x80, 0x00,
                                        0xAA, 'A', 'B', 'C', 0x10, 0x20, 0x30, 0x40, 0x50, 0x60, 0x70}};
@@ -435,7 +520,8 @@ void TestReadFields() {
     const std::array<GuestFrameField, 2> late{{{4, 0, 1}, {0, 0, 0}}};
     Require(api.ReadFields(&stream, late.data(), target.data()) == InvalidStreamOperation && stream.pos == 24, "frame start past the end");
     Require(api.ReadFields(nullptr, nullptr, nullptr) == InvalidArgument, "null fields");
-    Require(Throws([&] { api.ReadFields(nullptr, fields.data(), target.data()); }), "null stream with fields is unsupported");
+    Require(api.ReadFields(nullptr, fields.data(), target.data()) == InvalidArgument, "null stream");
+    Require(api.ReadFields(nullptr, fields.data(), nullptr) == InvalidArgument, "null stream before the structure");
     const std::array<GuestFrameField, 2> noStructure{{{8, 1, 0}, {0, 0, 0}}};
     stream.cursor = data.data();
     stream.limit = data.data() + 1;
@@ -455,6 +541,50 @@ void TestReadFields() {
     Require(!stream.cursor && !stream.limit && stream.base == data.data() && stream.pos == 4, "refused fields leave no memory frame");
 }
 
+void TestThrowingFrameRead() {
+    for (int mode = 0; mode < 3; ++mode) {
+        auto stream = DeviceStream({1, 2, 3, 4, 5, 6, 7, 8}, 8);
+        stream.pos = 2;
+        device.throwRead = true;
+        auto* frame = At(0x99);
+        const std::array<GuestFrameField, 2> fields{{{4, 0, 4}, {0, 0, 0}}};
+        bool threw = false;
+        try {
+            if (mode == 0) api.EnterFrame(&stream, 4);
+            else if (mode == 1) api.ExtractFrame(&stream, 4, &frame);
+            else api.ReadFields(&stream, fields.data(), nullptr);
+        } catch (const std::runtime_error& failure) {
+            Require(std::strcmp(failure.what(), "device read failure") == 0, "the original read exception propagates");
+            threw = true;
+        }
+        Require(threw && device.calls.size() == 1, "frame entry calls the throwing reader");
+        Require(device.allocations.size() == 1 && device.releases.size() == 1, "a throwing reader releases the allocated frame");
+        Require(device.releases[0] == device.calls[0].buffer, "cleanup releases the reader's frame buffer");
+        Require(!stream.base && !stream.cursor && !stream.limit && stream.pos == 2, "a throwing reader leaves no frame or advanced position");
+        Require(frame == At(0x99), "a throwing reader does not publish an extracted frame");
+        api.ExitFrame(&stream);
+        Require(device.releases.size() == 1, "exit after the exception does not release the frame twice");
+        device.throwRead = false;
+        Require(api.EnterFrame(&stream, 2) == 0 && stream.pos == 4, "frame entry succeeds after the read exception");
+        Require(stream.cursor[0] == 3 && stream.cursor[1] == 4, "retried frame contains the requested bytes");
+        api.ExitFrame(&stream);
+        Require(device.allocations.size() == 2 && device.releases.size() == 2, "retry releases its own frame");
+    }
+}
+
+void TestReadFieldsLongBytes() {
+    std::array<std::uint8_t, 600> data{};
+    for (std::size_t i = 0; i < data.size(); ++i) data[i] = static_cast<std::uint8_t>(i * 7 + 3);
+    auto stream = MemoryStream(data.data(), data.size());
+    const std::array<GuestFrameField, 5> fields{{{4, 0, 511}, {24, 255, 0}, {24, 255, 255}, {24, 1, 510}, {0, 0, 0}}};
+    std::array<std::uint8_t, 520> target{};
+    target.fill(0xEE);
+    Require(api.ReadFields(&stream, fields.data(), target.data()) == 0, "longest byte sequence fields");
+    Require(std::memcmp(target.data(), data.data(), 511) == 0, "longest byte sequences copied in full");
+    Require(target[511] == 0xEE && target[519] == 0xEE, "longest byte sequences write nothing past their fields");
+    Require(!stream.cursor && !stream.limit && stream.pos == 511, "longest byte sequences close their frame");
+}
+
 void TestNullStream() {
     int error = 0;
     std::uint8_t* frame = nullptr;
@@ -467,15 +597,80 @@ void TestNullStream() {
     Require(Throws([&] { api.ReadChar(nullptr, &error); }) && Throws([&] { api.ReadLong(nullptr, &error); }), "readers");
 }
 
+void TestGuestPointers() {
+    static const std::uintptr_t readOnlyFrame = 0x99;
+    static const int readOnlyError = 7;
+    static const GuestStreamRec readOnlyStream{nullptr, 4};
+    auto* badStream = reinterpret_cast<GuestStreamRec*>(At(0x10));
+    auto** badFrame = reinterpret_cast<std::uint8_t**>(At(0x10));
+    auto** readOnly = reinterpret_cast<std::uint8_t**>(const_cast<std::uintptr_t*>(&readOnlyFrame));
+    auto* badFields = reinterpret_cast<const GuestFrameField*>(At(0x10));
+    auto* badMemory = reinterpret_cast<GuestMemoryRec*>(At(0x10));
+    std::array<std::uint8_t, 4> data{{0x81, 0x02, 0x03, 0x04}};
+    std::array<std::uint8_t, 8> target{};
+    int error = 5;
+    std::uint8_t* frame = At(0x99);
+
+    Require(Faults([&] { api.Close(badStream); }), "unreadable stream on close");
+    Require(Faults([&] { api.Free(badStream, 1); }), "unreadable stream on free");
+    auto stream = DeviceStream({}, 0);
+    stream.close = DeviceClose;
+    stream.memory = badMemory;
+    Require(Faults([&] { api.Free(&stream, 0); }) && device.closes == 0, "unreadable allocator on free does not close");
+
+    stream = MemoryStream(data.data(), data.size());
+    Require(Faults([&] { api.ExtractFrame(&stream, 2, badFrame); }), "unwritable frame pointer on extraction");
+    Require(Faults([&] { api.ExtractFrame(&stream, 2, readOnly); }) && readOnlyFrame == 0x99, "read-only frame pointer on extraction");
+    Require(stream.pos == 0 && !stream.cursor && !stream.limit, "refused extraction enters no frame");
+    Require(Faults([&] { api.ExtractFrame(badStream, 2, &frame); }) && frame == At(0x99), "unreadable stream on extraction");
+    Require(Faults([&] { api.ExtractFrame(const_cast<GuestStreamRec*>(&readOnlyStream), 2, &frame); }) && frame == At(0x99), "read-only stream on extraction");
+    Require(readOnlyStream.pos == 0 && !readOnlyStream.cursor, "read-only stream is unchanged");
+    Require(Faults([&] { api.ReleaseFrame(&stream, badFrame); }), "unwritable frame pointer on release");
+    Require(Faults([&] { api.ReleaseFrame(badStream, &frame); }) && frame == At(0x99), "unreadable stream on release");
+    auto deviceStream = DeviceStream({1, 2, 3}, 3);
+    Require(Faults([&] { api.ReleaseFrame(&deviceStream, readOnly); }) && device.releases.empty(), "read-only frame pointer is not released");
+
+    Require(Faults([&] { api.ReadChar(&stream, reinterpret_cast<int*>(At(0x10))); }), "unwritable error on read char");
+    Require(Faults([&] { api.ReadChar(&stream, const_cast<int*>(&readOnlyError)); }) && readOnlyError == 7, "read-only error on read char");
+    Require(Faults([&] { api.ReadChar(badStream, &error); }), "unreadable stream on read char");
+    Require(stream.pos == 0, "refused read char keeps the position");
+    auto unmapped = MemoryStream(At(0x10), 4);
+    Require(Faults([&] { api.ReadChar(&unmapped, &error); }) && error == 0 && unmapped.pos == 0, "unreadable memory base on read char");
+    Require(api.ReadChar(&stream, &error) == -127 && error == 0 && stream.pos == 1, "read char still reads");
+
+    const std::array<GuestFrameField, 3> byteField{{{4, 0, 2}, {8, 1, 0}, {0, 0, 0}}};
+    const std::array<GuestFrameField, 3> bytesField{{{4, 0, 2}, {24, 2, 0}, {0, 0, 0}}};
+    stream.pos = 0;
+    Require(Faults([&] { api.ReadFields(&stream, badFields, target.data()); }), "unreadable fields");
+    Require(Faults([&] { api.ReadFields(badStream, byteField.data(), target.data()); }), "unreadable stream on fields");
+    Require(Faults([&] { api.ReadFields(&stream, byteField.data(), At(0x10)); }), "unwritable structure for a value");
+    Require(!stream.cursor && !stream.limit && stream.pos == 2, "refused value leaves no frame");
+    stream.pos = 0;
+    Require(Faults([&] { api.ReadFields(&stream, bytesField.data(), At(0x10)); }), "unwritable structure for bytes");
+    Require(!stream.cursor && !stream.limit && stream.pos == 2, "refused bytes leave no frame");
+    Require(Faults([&] { api.ReadFields(&unmapped, byteField.data(), target.data()); }), "unreadable frame for a value");
+    Require(Faults([&] { api.ReadFields(&unmapped, bytesField.data(), target.data()); }), "unreadable frame for bytes");
+    Require(!unmapped.cursor && !unmapped.limit, "unreadable frames are left");
+    deviceStream = DeviceStream({1, 2, 3}, 3);
+    Require(Faults([&] { api.ReadFields(&deviceStream, byteField.data(), At(0x10)); }), "unwritable structure in a device frame");
+    Require(device.allocations.size() == 1 && device.releases.size() == 1 && !deviceStream.base && !deviceStream.cursor, "refused device fields release their frame");
+    Require(target == std::array<std::uint8_t, 8>{}, "refused fields write nothing");
+}
+
 void Run() {
     TestOpenMemoryAndPosition();
     TestMemoryReads();
     TestFrameGetters();
+    TestReaderPositionBounds();
     TestMemoryReaders();
     TestDeviceStream();
     TestCloseAndFree();
+    TestThrowingClose();
+    TestThrowingFrameRead();
     TestReadFields();
+    TestReadFieldsLongBytes();
     TestNullStream();
+    TestGuestPointers();
 }
 
 }
@@ -487,7 +682,7 @@ int main(int argc, char** argv) {
     Require(argc == 3, "expected library and export mode");
     const bool patched = std::strcmp(argv[2], "patched") == 0;
 #ifdef _WIN32
-    const auto library = LoadLibraryA(argv[1]);
+    const auto library = LoadLibraryW(ArgumentPath(argv, 1).c_str());
     const auto symbol = [&](const char* name) { return reinterpret_cast<void*>(GetProcAddress(library, name)); };
 #else
     const auto library = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);

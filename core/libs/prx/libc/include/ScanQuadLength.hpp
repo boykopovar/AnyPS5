@@ -10,10 +10,18 @@ inline const char* FindQuadScanDirective(const char* format) {
     while ((format = std::strchr(format, '%')) != nullptr) {
         const char* const directive = format++;
         if (*format == '%') { ++format; continue; }
-        if (*format == '*') ++format;
+        const char* pos = format;
+        while (*pos >= '0' && *pos <= '9') ++pos;
+        if (pos != format && *pos == '$') format = pos + 1;
+        while (*format == '*' || *format == '\'') ++format;
         while (*format >= '0' && *format <= '9') ++format;
-        if (*format == 'q') return directive;
+        if (*format == 'm') {
+            const char* afterM = format + 1;
+            while (*afterM && std::strchr("hljztL", *afterM)) ++afterM;
+            if (*afterM == '[' || *afterM == 's' || *afterM == 'c') format = afterM;
+        }
         while (*format && std::strchr("hljztL", *format)) ++format;
+        if (*format == 'q') return directive;
         if (*format == '[') {
             ++format;
             if (*format == '^') ++format;
