@@ -2,6 +2,7 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_TOOLS_PIPELINEWARMPOLICY_HPP
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cstdint>
 #include <filesystem>
@@ -10,6 +11,10 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#ifndef _WIN32
+#include <cstring>
+#include <sys/resource.h>
+#endif
 
 namespace AgcDriver::PipelineWarm {
 
@@ -96,6 +101,16 @@ inline std::uint64_t MemoryCapBytes(std::uint64_t availableBytes, const Options&
 inline bool MayStart(std::uint64_t availableBytes, const Options& options) {
     return availableBytes > options.reserveMiB * MiB;
 }
+
+#ifndef _WIN32
+inline void LowerProcessPriority(int niceness) {
+    errno = 0;
+    const int current = getpriority(PRIO_PROCESS, 0);
+    if (current == -1 && errno != 0) throw std::runtime_error(std::string("getpriority failed: ") + std::strerror(errno));
+    if (current >= niceness) return;
+    if (setpriority(PRIO_PROCESS, 0, niceness) != 0) throw std::runtime_error(std::string("setpriority failed: ") + std::strerror(errno));
+}
+#endif
 
 }
 
