@@ -261,6 +261,11 @@ Without file arguments the tool checks the `.c`, `.cpp`, `.cc` and `.cxx` files 
 For a header change, add `--headers` and use a Ninja build that has already compiled its consumers.
 The tool uses recorded dependencies to select translation units. Rebuild first if the dependency records are stale.
 Add `--dry-run` to inspect the planned commands as JSON without running the compiler.
+The checker expands supported `@response` files before printing or running the syntax command. Relative response
+paths resolve from the compile command's working directory, including nested response files. Keep those files
+available when using a saved compilation database. Use a build configured with a GCC-style driver such as
+GCC or Clang. Expanding a response file from a CL-mode compiler does not make its arguments compatible
+with this syntax checker.
 
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
