@@ -2738,6 +2738,52 @@ void CheckSeparateStencilTarget(Context context, std::uint32_t fragments, bool o
     std::printf("Native depth with a separate stencil plane samples=%u clear=%u fill=%u pipeAligned=%u: imported, stencil-tested and sampled with and without HTILE; other metadata and XOR refused\n", fragments, one, static_cast<std::uint32_t>(fill), pipeAligned);
 }
 
+void CheckStencilFillKeepsRenderedLocations(Context context, std::uint32_t fragments) {
+    const VkExtent2D extent{5u, 3u};
+    const auto bytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 4u, fragments));
+    const auto stencilBytes = static_cast<std::size_t>(MultisampledDepthBytes_nid_no_patch(extent, 1u, fragments));
+    TargetMemory memory(bytes), stencil(stencilBytes), metadata(65536u);
+    const auto metadataBytes = static_cast<std::size_t>(HtileMetadataBytes(extent));
+    const std::uint32_t clearWord = 0xfffffff0u;
+    for (std::size_t offset = 0u; offset + 4u <= metadataBytes; offset += 4u) std::memcpy(metadata.Data() + offset, &clearWord, 4u);
+    std::memset(stencil.Data(), 0x5a, stencilBytes);
+    DepthTarget target{memory.Address(), stencil.Address(), extent, VK_FORMAT_D32_SFLOAT_S8_UINT, 1.0f, 0x5au, metadata.Address(), false, fragments};
+    target.depthSwizzle = 24u;
+    target.pipeBankXor = 0x8c00u;
+    target.iterate256 = target.htilePipeAligned = false;
+    target.htileDepthOnly = true;
+    context.stencilShadowCopyProbes.emplace_back(std::pair{HostDepthFormat(context, target.format), fragments}, false);
+    Recorder recorder(context);
+    recorder.Activate();
+    struct Cleanup {
+        Recorder& recorder;
+        Context context;
+        ~Cleanup() { recorder.Sync(); ClearCachedTextures(context.device); ClearDepthSurfaces(context.device); }
+    } cleanup{recorder, context};
+    DepthSurfaceView(context, target);
+    auto texture = CachedSampledTexture(context, DepthSampleWords(target));
+    Require(texture != nullptr, "a native depth target with a separate stencil plane was not sampled");
+    RenderedSampleLocations drawn{fragments, true};
+    for (std::uint32_t sample = 0u; sample < fragments; ++sample) drawn.locations[sample] = {0.125f + 0.75f * static_cast<float>(sample % 2u), 0.875f - 0.75f * static_cast<float>(sample % 2u)};
+    const auto fill = [&](std::uint8_t value) {
+        NoteDepthMetadataFill(stencil.Address(), stencilBytes, value * 0x01010101u);
+        AgcDriver::GuestMemory::StoreOwnBytes(stencil.Address(), stencilBytes, [&] { std::memset(stencil.Data(), value, stencilBytes); });
+        Require(CachedSampledTexture(context, DepthSampleWords(target)) == texture, "a stencil plane fill replaced the sampled view of a target with a separate stencil plane");
+        recorder.Sync();
+        std::optional<RenderedSampleLocations> rendered;
+        DepthSurfaceAnchorSource(context, target, rendered);
+        return rendered;
+    };
+    NoteDepthSurfaceWrite(context, target);
+    NoteDepthSurfaceRendered(context, target, drawn);
+    const auto kept = fill(0x11u);
+    Require(kept.has_value() && kept->samples == drawn.samples && kept->located && std::ranges::equal(kept->locations, drawn.locations, [](const VkSampleLocationEXT& a, const VkSampleLocationEXT& b) { return a.x == b.x && a.y == b.y; }), "a stencil plane fill replaced the sample locations the stored depth samples were drawn at");
+    NoteDepthSurfaceWrite(context, target);
+    Require(!fill(0x22u).has_value(), "a stencil plane fill recorded sample locations for stored depth samples no draw had recorded them for");
+    texture.reset();
+    std::printf("Native depth with a separate stencil plane samples=%u: a stencil plane fill kept the recorded sample locations of the stored depth and left unknown ones unknown\n", fragments);
+}
+
 enum class GhostFill { Stored, QueuedAfterNote, QueuedBeforeNote, QueuedNotedTwice };
 enum class GhostFault { None, LaterStencilWrite, OtherHtileWord, PartialHtileFill, CreationRefused, RepeatedStencilNote, UnwrittenReach, WrittenReach };
 
@@ -6691,6 +6737,9 @@ int main(int argc, char** argv) {
             std::puts("Native depth with a separate stencil plane ignored a partial fill over its unmapped stencil plane");
             CheckSeparateStencilTarget(context, 4u, true, PlaneFill::None, PlaneFault::UnmappedPartialHtileFill, false);
             std::puts("Native depth with a separate stencil plane ignored a partial fill over its unmapped HTILE");
+            for (const auto samples : {2u, 4u}) {
+                if (supported(samples)) CheckStencilFillKeepsRenderedLocations(context, samples);
+            }
             for (const auto samples : {2u, 4u, 8u}) {
                 if (!supported(samples)) { unavailable += 4u; continue; }
                 for (const auto path : {GhostFill::Stored, GhostFill::QueuedAfterNote, GhostFill::QueuedBeforeNote, GhostFill::QueuedNotedTwice}) { CheckGhostSequence(context, samples, path); ++checked; }
