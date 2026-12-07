@@ -126,7 +126,11 @@ int APS5_VABI sceFontMemoryTerm(FontMemory* memory) {
     if (!CopyInGuest(record, memory) || !OutputWritable(memory)) return SCE_FONT_ERROR_INVALID_PARAMETER;
     if (record.mem_kind != MEMORY_MAGIC) return SCE_FONT_ERROR_INVALID_MEMORY;
     if (static_cast<std::int8_t>(record.attr_bits & 0xFF) < 0) {
-        if (record.iface && record.iface->mspace_destroy) record.iface->mspace_destroy(record.some_ctx2, record.mspace_handle);
+        if (record.iface) {
+            FontMemoryInterface iface{};
+            if (!CopyInGuest(iface, record.iface)) return SCE_FONT_ERROR_INVALID_MEMORY;
+            if (iface.mspace_destroy) iface.mspace_destroy(record.some_ctx2, record.mspace_handle);
+        }
         CopyOutGuest(memory, FontMemory{});
         return SCE_FONT_OK;
     }
@@ -234,7 +238,7 @@ int APS5_VABI sceFontCreateRendererWithEdition(const FontMemory* memory, const v
     if (CopyInGuest(record, memory) && record.mem_kind == MEMORY_MAGIC && record.iface && CopyInGuest(iface, record.iface) && iface.alloc && iface.dealloc) {
         rc = SCE_FONT_ERROR_INVALID_PARAMETER;
         RendererSelection selection{};
-        if (createParams && pRenderer && CopyInGuest(selection, static_cast<const RendererSelection*>(createParams))) {
+        if (createParams && pRenderer && CopyInGuest(selection, static_cast<const RendererSelection*>(createParams)) && selection.size >= sizeof(RendererNative)) {
             const auto allocFn = iface.alloc;
             const auto freeFn = iface.dealloc;
             void* rendererMemory = allocFn(record.mspace_handle, selection.size);

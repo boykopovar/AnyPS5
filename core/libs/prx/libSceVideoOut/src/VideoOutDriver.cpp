@@ -30,6 +30,7 @@
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libkernel/Time/include/SleepWake.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
+#include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libSceVideoOut/include/Telemetry.hpp"
 #if APS5_ENABLE_TIMING_LOG
 #include "prx/libSceVideoOut/include/FrameTimingLog.hpp"
@@ -360,8 +361,8 @@ VideoOutDriver::VideoOutDriver() {
         SDL_SetHint(SDL_HINT_VIDEODRIVER, "wayland,x11");
 #endif
         if (const char* keepAwake = std::getenv("ANYPS5_KEEP_AWAKE"); keepAwake != nullptr && std::strcmp(keepAwake, "0") == 0) SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
-        if (SDL_InitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) < 0) {
-            throw std::runtime_error(std::string("SDL_InitSubSystem(VIDEO | GAMECONTROLLER) failed: ") + SDL_GetError());
+        if (SDL_InitSubSystem(SDL_INIT_VIDEO) < 0) {
+            throw std::runtime_error(std::string("SDL_InitSubSystem(VIDEO) failed: ") + SDL_GetError());
         }
     });
     try {
@@ -391,7 +392,7 @@ VideoOutDriver::VideoOutDriver() {
             flipQueue->changed.NotifyAll();
             presentThread.join();
         }
-        OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER); });
+        OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO); });
         throw;
     }
 }
@@ -420,7 +421,7 @@ void VideoOutDriver::Shutdown() {
             if (outputs[handle]) close(handle);
         }
     }
-    OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER); });
+    OnMainThread([] { SDL_QuitSubSystem(SDL_INIT_VIDEO); });
     stopped = true;
     std::lock_guard lock(flipQueue->mutex);
     if (flipQueue->failure) std::rethrow_exception(flipQueue->failure);
@@ -458,6 +459,7 @@ int VideoOutDriver::Open(int busType) {
     cfg->generation = generation;
     cfg->busType = busType;
     cfg->opened = true;
+    cfg->flipRate = ConfiguredFlipRate(0);
     cfg->flipStatus.flipArg = -1;
     cfg->flipStatus.currentBuffer = -1;
     auto output = std::make_shared<VideoOutput>(cfg, flipQueue);

@@ -482,7 +482,7 @@ struct HostImports {
 };
 
 HostImports& Imports() {
-    static HostImports imports;
+    static auto& imports = *new HostImports;
     return imports;
 }
 
@@ -2689,6 +2689,8 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #else
     constexpr bool dmaBufOnly = false;
 #endif
+    static constexpr const char* readTrapped = "read-trapped pages";
+    if (!dmaBufOnly) step = readTrapped;
     if (!dmaBufOnly) GuestMemory::ImportWatched(base, bytes, [&] {
         step = watchedDmaBuf == watchedHostPointer ? createImport(context, entry, result, state.dmaBufImportsCoherent) : createHostPointerImport(context, entry, result);
 #ifdef _WIN32
@@ -2700,6 +2702,7 @@ const HostImport* importRunAt(const Context& context, HostImports& state, Import
 #endif
         return step == nullptr;
     }, watchedHostPointer);
+    if (step == readTrapped) return nullptr;
 #ifndef _WIN32
     if (dmaBufOnly) {
         const bool hostFallback = GuestArena::GuestArenaSharedBackingHostFallback_nid_no_patch(static_cast<std::uintptr_t>(base), static_cast<std::size_t>(bytes));
@@ -3407,7 +3410,7 @@ std::shared_ptr<Buffer> refreshSparseUpload(const Context& context, const Upload
         const auto found = copies.entries.find(key);
         if (found == copies.entries.end() || !found->second.sparseSpans || found->second.pieces != pieces) return nullptr;
         spans = *found->second.sparseSpans;
-        exclusive = found->second.buffer.use_count() == 1;
+        exclusive = (std::get<2>(key) & VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) == 0 && found->second.buffer.use_count() == 1;
         buffer = found->second.buffer;
         if (exclusive) {
             copies.bytes -= std::get<1>(key);
@@ -6566,6 +6569,10 @@ bool GuestBufferMemory::RetakeSpace() {
     }
     spaces.hits.fetch_add(1, std::memory_order_relaxed);
     space = std::move(current);
+    if (!space->base.empty()) {
+        const auto begin = space->base.front().begin;
+        StorageTexture::PublishShadowsOnly(begin, static_cast<std::size_t>(space->base.back().end - begin), PublishScope::Whole, "address-based heaps");
+    }
     std::vector<RefreshBlock> blocks;
     const auto epoch = GuestMemory::CollectEpoch();
     const auto proof = GuestMemory::ProofSerial();
@@ -7102,9 +7109,15 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
     prepared = true;
     resolveOverlays();
     servedInsideBase.clear();
-    std::vector<std::uint32_t> order(regions.size());
-    std::iota(order.begin(), order.end(), 0u);
-    std::sort(order.begin(), order.end(), [&](std::uint32_t left, std::uint32_t right) { return regions[left].begin < regions[right].begin; });
+    const bool orderedDisjoint = std::adjacent_find(regions.begin(), regions.end(), [](const Region& previous, const Region& next) {
+        return previous.begin >= next.begin || previous.end > next.begin;
+    }) == regions.end();
+    std::vector<std::uint32_t> order;
+    if (!orderedDisjoint) {
+        order.resize(regions.size());
+        std::iota(order.begin(), order.end(), 0u);
+        std::sort(order.begin(), order.end(), [&](std::uint32_t left, std::uint32_t right) { return regions[left].begin < regions[right].begin; });
+    }
     // Merged regions stay sparse when either part covered uncommitted pages.
     const auto mergeBacked = [](Region& into, const Region& from) {
         if (!into.sparse && !from.sparse) return;
@@ -7122,7 +7135,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
         if (!into.sparse) into.backed.clear();
     };
     std::vector<Region> merged;
-    merged.reserve(regions.size());
+    merged.reserve(order.size());
     for (const auto index : order) {
         auto& region = regions[index];
         if (!merged.empty() && region.begin < merged.back().end) {
@@ -7168,7 +7181,7 @@ void GuestBufferMemory::UploadPrepare(bool addressable) {
             merged.push_back(std::move(region));
         }
     }
-    regions = std::move(merged);
+    if (!orderedDisjoint) regions = std::move(merged);
     static const bool profile = std::getenv("APS5_PROFILE_DRAW") != nullptr;
     const auto started = std::chrono::steady_clock::now();
     for (auto& region : regions) {
@@ -7618,8 +7631,10 @@ void GuestBufferMemory::copyRegion(Region& region, bool addressable) {
         forgetUploaded(context, region.begin, static_cast<std::size_t>(allocated), usage);
     }
     static const bool compareSparse = std::getenv("APS5_COMPARE_SPARSE_UPLOADS") != nullptr;
+    const bool fullyBacked = region.backed.size() == 1 && region.backed.front().first == region.begin && region.backed.front().second == region.begin + allocated;
     std::shared_ptr<UploadCopies::Spans> sparseSpans;
-    if (compareSparse && cacheable && !addressable && region.sparse && !region.backed.empty() && !uploadGeneration && allocated <= uploadCacheBudget()) {
+    if (compareSparse && cacheable && region.sparse && !region.backed.empty() && !uploadGeneration && allocated <= uploadCacheBudget() &&
+        (!addressable || (!fullyBacked && !addressWritable(region) && !WritesOverlap(region.begin, static_cast<std::size_t>(bytes))))) {
         sparseSpans = std::make_shared<UploadCopies::Spans>();
         if (auto cached = refreshSparseUpload(context, {region.begin, allocated, usage}, region.backed, *sparseSpans)) {
             region.buffer = std::move(cached);

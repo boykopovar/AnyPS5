@@ -357,7 +357,12 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             if (final || size < CheckedSaveBytes) return true;
             const auto memory = hostMemory();
             const auto reserve = saveReserveBytes(memory);
-            if (reserve == 0 || memory.available == 0 || (memory.available >= held && memory.available - held >= reserve)) return true;
+            if (AffordsSave(memory.available, held, reserve, 0)) return true;
+            if (AffordsSave(memory.available, held, reserve, putOffInARow)) {
+                std::fprintf(stderr, "[pipeline-cache] saving %.1f KiB with %.0f MiB of host memory free, under the %.0f MiB that are to stay free (APS5_PIPELINE_CACHE_SAVE_FREE_MB): %llu saves in a row were put off\n", static_cast<double>(size) / 1024.0, static_cast<double>(memory.available) / 1048576.0, static_cast<double>(reserve) / 1048576.0, static_cast<unsigned long long>(putOffInARow));
+                return true;
+            }
+            ++putOffInARow;
             const auto postponed = postponedSaves.fetch_add(1, std::memory_order_relaxed) + 1;
             static std::atomic<std::int64_t> nextReport{0};
             const auto now = static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::seconds>(std::chrono::steady_clock::now().time_since_epoch()).count());
@@ -381,6 +386,7 @@ void PipelineCache::save(bool final, bool waitForPipelines) try {
             file.resize(sizeof(FileHeader) + size);
             contents = file.data();
         }
+        putOffInARow = 0;
         const auto result = getData(context.device, source, &size, contents + sizeof(FileHeader));
         if (result != VK_SUCCESS && result != VK_INCOMPLETE) return;
     }
@@ -440,6 +446,12 @@ std::optional<std::uint64_t> PipelineCache::ParseSetting(std::string_view text, 
 
 std::uint64_t PipelineCache::PostponedSaves() {
     return postponedSaves.load(std::memory_order_relaxed);
+}
+
+bool PipelineCache::AffordsSave(std::uint64_t available, std::uint64_t held, std::uint64_t reserve, std::uint64_t putOffInARow) {
+    if (reserve == 0 || available == 0) return true;
+    if (available < held) return false;
+    return available - held >= reserve || putOffInARow >= PutOffsBeforeForcedSave;
 }
 
 void PipelineCache::SaveNow() {

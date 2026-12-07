@@ -1,6 +1,8 @@
 #include "prx/libSceSystemService/include/SystemService.hpp"
 #include "prx/libSceSystemService/SystemService.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libkernel/include/Api.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 
 #include <atomic>
 #include <cerrno>
@@ -1096,14 +1098,12 @@ bool APS5_VABI sceShellCoreUtilIsPowerSaveAlertRequested() {
     return 0;
 }
 
-bool APS5_VABI sceShellCoreUtilIsRemotePlayCpuBudgetAcquired() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceShellCoreUtilIsRemotePlayCpuBudgetAcquired() {
+    return static_cast<int>(0x80020000u);
 }
 
-bool APS5_VABI sceShellCoreUtilIsSharePlayCpuBudgetAcquired() {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceShellCoreUtilIsSharePlayCpuBudgetAcquired() {
+    return static_cast<int>(0x80020000u);
 }
 
 int APS5_VABI sceShellCoreUtilIsShowCrashReport() {
@@ -1784,8 +1784,17 @@ int APS5_VABI sceSystemServiceGetPlatformPrivacyDefinitionVersion(const char* ke
 }
 
 int APS5_VABI sceSystemServiceGetPlatformPrivacySetting(std::uint32_t* setting) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+    constexpr std::uint32_t EventFlagWaitOr = 0x02;
+    if (sceKernelIsPs4Process() != 1) return SYSTEM_SERVICE_OK;
+    std::uint32_t value = 0;
+    KernelEventFlag flag{};
+    if (sceKernelOpenEventFlag(&flag, "SceUserServiceCommonEventFlag") == 0) {
+        const int polled = sceKernelPollEventFlag(flag, 1, EventFlagWaitOr, nullptr);
+        sceKernelCloseEventFlag(flag);
+        value = polled == 0 ? 1 : 0;
+    }
+    if (!GuestCopyOut_nid_no_patch(setting, &value, sizeof(value))) NotImplemented_nid_no_patch(__func__);
+    return SYSTEM_SERVICE_OK;
 }
 
 int APS5_VABI sceSystemServiceGetRecentLotusPushedButton(std::uint32_t timeout, std::int32_t* deviceId, std::uint32_t* buttons) {

@@ -119,8 +119,12 @@ bool sealsWriteOnly(std::span<const std::uint32_t> packet, std::uint32_t opcode)
     }
 }
 
-bool& drawnSinceSeal() {
-    static thread_local bool drawn = false;
+struct DrawnSinceSealTag {};
+using DrawnSinceSeal = HostThreadSlot<bool, DrawnSinceSealTag>;
+
+bool TakeDrawnSinceSeal() {
+    const bool drawn = DrawnSinceSeal::Get();
+    DrawnSinceSeal::Set(false);
     return drawn;
 }
 
@@ -554,7 +558,7 @@ void Driver::execute(Submission& submission) {
         } else if (drawPacket) {
             landPendingWaits(submission.queue);
             packetCounters.CountDraw();
-            drawnSinceSeal() = true;
+            DrawnSinceSeal::Set(true);
             bool drawn = false;
             timed(&WorkerProfile::drawMs, [&] {
                 static const bool traceDraws = std::getenv("APS5_TRACE_DRAWS") != nullptr;
@@ -567,7 +571,9 @@ void Driver::execute(Submission& submission) {
 
                 try {
                     std::string rejected;
-                    const auto verdict = draw(queue, packet, submission, cursor, rejected);
+                    DrawSplit split;
+                    auto verdict = draw(queue, packet, submission, cursor, rejected, split);
+                    if (verdict == DrawVerdict::Split) verdict = drawLateTestMergeSplit(queue, packet, submission, cursor, split, rejected);
                     drawn = verdict == DrawVerdict::Drawn;
                     CaptureTrace::Log("draw submission=%llu queue=%x offset=%zu target=%llx mask=%x verdict=%d reason=%.256s", static_cast<unsigned long long>(submission.serial), submission.queue, cursor, static_cast<unsigned long long>(color), readRegister(queue.context, 0x8e), static_cast<int>(verdict), rejected.c_str());
                     if (verdict == DrawVerdict::Rejected) {
@@ -604,14 +610,25 @@ void Driver::execute(Submission& submission) {
         } else if (sampleDump && !wroteOnGpu) {
             dumpSampleCounters(Pm4::SampleDumpAddress(packet), queue.sampleDumpBlocks);
         } else if (submission.queue == 0 && sealsWriteOnly(packet, opcode)) {
-            if (std::exchange(drawnSinceSeal(), false)) {
+            if (TakeDrawnSinceSeal()) {
                 const auto seal = [this] {
+                    if (!Graphics::Recorder::HasWriteOnlyHazards()) return;
                     GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Flush);
                     std::lock_guard gpuLock(GuestMemory::GpuMutex());
                     if (const auto localDevice = device.Load()) localDevice->SealPassWriteOnly();
                 };
-                if (pipelined && DrawPipeline::Queue0().Busy()) DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Seal, seal, {});
-                else seal();
+                if (pipelined && DrawPipeline::Queue0().Busy()) {
+                    auto enqueue = [seal] { DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::Seal, seal, {}); };
+                    if (DrawFinisher::Overlap() && DrawFinisher::Busy()) {
+                        DrawFinisher::Pending held;
+                        held.unknown = false;
+                        DrawFinisher::Get().Enqueue(std::move(enqueue), std::move(held));
+                    } else {
+                        enqueue();
+                    }
+                } else {
+                    seal();
+                }
             }
         } else if (opcode != 0x42 && (opcode != 0x46 || Pm4::SampleControl(packet)) && opcode != 0x58) {
             if (!wroteOnGpu) {

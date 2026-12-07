@@ -118,6 +118,7 @@ std::vector<std::uint8_t> WindowsPePatcher::Patch(std::vector<std::uint8_t> sour
             relocations.Imports.push_back({import.Name, import.TargetRva, import.Addend, static_cast<std::int32_t>(index), import.RelocationType, import.Library});
             relocations.Imports.back().Function = import.Function;
             relocations.Imports.back().Weak = import.Weak;
+            relocations.Imports.back().LegacyQualified = import.LegacyQualified;
         }
     }
     libraries.insert(libraries.begin(), guestPaths.begin(), guestPaths.end());

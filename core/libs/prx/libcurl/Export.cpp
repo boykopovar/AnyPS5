@@ -1027,6 +1027,17 @@ std::shared_ptr<ShareContext> FindShare(CURLSH* share) {
 
 extern "C" {
 
+#ifndef _WIN32
+char* CurlGuestGetenv_nid_no_patch(const char* variable) {
+    thread_local std::string value;
+    try {
+        return CopyGuestEnvironment_nid_no_patch(variable, value) ? value.data() : nullptr;
+    } catch (const std::bad_alloc&) {
+        return nullptr;
+    }
+}
+#endif
+
 int Push_nid_no_patch(CURL* parent, CURL* easy, size_t numHeaders, struct curl_pushheaders* headers, void* opaque) {
     auto* context = static_cast<MultiContext*>(opaque);
     std::shared_ptr<EasyContext> source;

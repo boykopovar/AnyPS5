@@ -726,6 +726,8 @@ FileStream* APS5_VABI fopen_nid_postfix(const char* filename, const char* mode) 
     std::filesystem::path fpath;
     if (const int error = ResolvePathError_nid_no_patch(filename, fpath, false, true)) { errno = error; return nullptr; }
     if (const auto archived = OpenArchivedStream(fpath, *parsed)) return *archived;
+    if (parsed->native.front() != 'r')
+        if (const int error = AppArchiveCreateError_nid_no_patch(fpath)) { errno = error; return nullptr; }
     std::unique_ptr<std::FILE, int (*)(std::FILE*)> handle(OpenNative(fpath, parsed->native), std::fclose);
     if (!handle) {
         const int hostError = errno;
@@ -1273,7 +1275,7 @@ void APS5_VABI rewind_nid_postfix(FileStream* stream) {
 int APS5_VABI fputs_nid_postfix(const char* str, FileStream* stream) {
     if (!str) throw std::runtime_error("fputs: null string");
     const FileStreamOperation_nid_no_patch operation(stream);
-    if (stream && !operation.Open()) { errno = 9; return -1; }
+    if (stream && !operation.Open()) return -1;
     auto* native = GetNativeStream(stream);
     stream->Orientation(-1);
     if (*str != '\0' && !stream->SwitchToWriting()) return -1;

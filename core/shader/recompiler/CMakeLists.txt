@@ -349,6 +349,8 @@ function(add_shader_recompiler target runtimeTarget)
             BuildSplitTableCallPrograms
             ContinueTableCall
             BuildTableCallContinuation
+            PrepareTableCallContinuation
+            BuildTableCallContinuationCallee
             SplitStateAbi::TotalSlots
             SplitStateAbi::TargetSlot
             SplitStateAbi::SlotCount

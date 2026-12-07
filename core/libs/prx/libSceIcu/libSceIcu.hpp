@@ -1,6 +1,8 @@
 #pragma once
 #include "prx/libSceIcu/include/LegacyExports.hpp"
 #include "prx/libSceIcu/include/StringPiece.hpp"
+#include "prx/libSceIcu/include/StringPieceInline.hpp"
+#include "prx/libSceIcu/include/Char16Ptr.hpp"
 #include "ConstrainedFieldPosition.hpp"
 #include "TerminateBuffer.hpp"
 #include "Mutex.hpp"

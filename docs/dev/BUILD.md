@@ -14,7 +14,7 @@ Python must be found during CMake configuration for Python tests to be registere
 
 This mode builds the conversion tool and its tests on Linux, Windows and macOS, including Apple Silicon. macOS uses AppleClang from the Xcode command-line tools (`xcode-select --install`); CMake and Ninja come from Homebrew (`brew install cmake ninja`). Windows uses MinGW-w64 GCC with C++20 support and accepts distributions with static or shared runtimes; the full build also requires the exception support described below. The executable is `build-relinker/core/relinker/relinker` (`relinker.exe` on Windows with Ninja).
 
-The output is x86-64: Linux ELF by default, Windows PE with `--windows` or Mach-O with `--macos` ([usage](../user/USAGE.md#input-and-conversion)). Converted games need system libraries built for the target OS and a compatible x86-64 host. This mode does not build those libraries, and releases ship them for Linux and Windows only. Tests inspect all three output formats; execution checks run only on their compatible hosts.
+The output is x86-64: Linux ELF by default, Windows PE with `--windows` or Mach-O with `--macos` ([usage](../user/USAGE.md#input-and-conversion)). Converted games need system libraries built for the target OS and a compatible x86-64 host. This mode does not build those libraries, and releases ship them for Linux and Windows only. Tests inspect all three output formats; execution checks run only on their compatible hosts. On Apple Silicon a native build compiles out the execution checks of the `*_lowering` tests, which then pass without running the lowered code; add `-DCMAKE_OSX_ARCHITECTURES=x86_64` to the configure command to run them through Rosetta, as the `x86_64` macOS relinker job does.
 
 Use a separate build directory for the full build.
 
@@ -32,6 +32,8 @@ build-fuzz/tests/relinker_conversion_fuzzer build-fuzz/fuzz-corpus -fork=2 -max_
 `relinker_fuzz_seeds.py` writes the executables built by the relinker's Python tests as seeds, one per target system. With `BUILD_TESTING=ON`, CTest runs 20000 inputs from an empty corpus as `relinker_conversion_fuzzer`. Findings are written to the working directory as `crash-*`, `timeout-*` or `oom-*`; reproduce one with `build-fuzz/tests/relinker_conversion_fuzzer <file>`.
 
 `tools/relinker_seed_manifest.py <corpus>` describes each file of a flat fuzz corpus as one JSON object: its name, its size, the SHA-256 of its content and its first byte, which selects the target system.
+The JSON has a `seeds` array in filename order. An empty seed has a null `selector`. The corpus must be a flat directory
+of regular files. Subdirectories and symbolic links are rejected.
 
 ## Full build
 
@@ -93,6 +95,9 @@ Changes to the converter or its frontend reach Pages through a release. Progress
 Run this command from a Git checkout that contains the commit recorded in the release's converter ZIP. If a shallow checkout is missing that commit, fetch the matching release tag from the upstream repository first.
 
 `tools/prepare_release_notes.py --input <notes> --body <body> --full <full>` prepares GitHub release notes that fit the release-body limit (`BODY_LIMIT` characters in the script): the short body goes to `--body` and the full notes to `--full`. With `--check` it writes nothing and exits with status 1 when either output is missing or stale.
+
+The input is the JSON response with the generated notes in its `body` string. If you specify `--marker`, it goes
+only in the short body and counts toward its limit. Supply the same marker in `--check` to verify those outputs.
 
 ## Commands
 
@@ -245,6 +250,10 @@ With a built Ninja tree, add `--headers` to check the compile commands of transl
 
 Real compile errors still fail. Syntax checks do not replace a full build and test run.
 
+For a header change, add `--headers` and use a Ninja build that has already compiled its consumers.
+The tool uses recorded dependencies to select translation units. Rebuild first if the dependency records are stale.
+Add `--dry-run` to inspect the planned commands as JSON without running the compiler.
+
 `tools/compile_database_inventory.py` reads a saved compilation database and prints JSON that groups its records by source directory and file, with the number of variants of each file. Each database entry counts as one variant, including identical commands.
 The JSON keeps each entry's `arguments` or `command` and its `output` field when present. It does not invoke a compiler or a build tool.
 
@@ -390,6 +399,9 @@ Six tests with the driver's Vulkan device set a REWIND control word only after t
 - `tools/frame_capture_minimize.py --capture C --replay R --filter F --output O --match-regex RE --expect-exit-code N` minimizes a frame capture while the replay failure that `--match-regex` identifies stays reproducible. `--max-trials`, `--confirm-runs`, `--replay-timeout` and `--temp-dir` bound the search.
 
 `tools/frame_capture_minimize.py` shrinks a frame capture from `--capture` while a replay failure stays reproducible. It runs `--replay` on the capture first, `--confirm-runs` times (at least 2), to make sure the failure reproduces, then tries removing calls and chunks of the capture with the `--filter` program and keeps a removal only when the replay still matches `--match-regex` in its output and exits with `--expect-exit-code`. It stops after `--max-trials` replays (default 1000); `--replay-arg` passes an extra argument to the replay (`{trial_dir}` expands to a fresh folder per run). The result is written to `--output`, which must not exist yet.
+
+Repeat `--replay-arg` once for each argument. Use the equals form for flags, for example
+`--replay-arg=--frames --replay-arg='{trial_dir}/frames'`. The placeholder keeps replay output in the current trial's directory.
 
 ## Pipeline statistics
 
@@ -582,6 +594,21 @@ Changed-test selection uses the configured CMake target sources. Windows CI repl
 - `tools/build_changed_guest_tests.py <build_dir> [changed_paths] [--output-log FILE]` builds and runs the changed guest and host-only `core/libs` tests.
 - `tools/build_mingw_host_only_tests.py <build_dir> [changed_paths] [--list-only]` builds the `core/libs` test executables that do not link guest libc. `--list-only` prints them without building.
 
+## CTest bundle comparison
+
+[`tools/ctest_bundle_compare.py`](../../tools/ctest_bundle_compare.py) reads two extracted `anyps5-ctest-bundle/1` artifact directories from the [CTest bundle publisher](https://github.com/boykopovar/AnyPS5/pull/22004). Point each directory at its collected `manifest.json` and allowlisted `ctest.xml` and `ctest.log`, rather than the publisher's prepared directory. The reader makes no network requests and runs no tests or commands from the reports.
+
+```sh
+python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle
+python tools/ctest_bundle_compare.py --baseline baseline-bundle --candidate candidate-bundle --json
+```
+
+`--expect-baseline-head` and `--expect-candidate-head` can be supplied together with full Git commit IDs. These refer to the manifest's actual checked-out source heads, which can differ from its PR, event and workflow SHAs. The requested identities must be recorded consistently with a clean, unchanged source. Without expected heads the report shows the bundle's recorded identities and their verification gaps.
+
+The reader checks the original report sizes and SHA-256 hashes before parsing available evidence. Missing or omitted reports remain gaps; malformed inputs, changed report bytes and failed expected-head checks return 2. Exit 0 means an observation report was produced, including any failures, skips or unknowns. It is not a test gate result.
+
+The report lists observed per-case outcomes, added and missing names, diagnostic and output changes, provenance differences and unavailable context. Original report hashes identify the file bytes; parsed-case fingerprints describe the retained XML content. Equal names or diagnostic fingerprints do not prove equal test semantics or the same failure cause. Different selections leave unobserved cases, not passing tests. The producer does not pin per-test commands, effective environments, fixture plans or runtime binaries, and repeated CTest runs can retain only their final JUnit result. These limits remain visible; the reader does not exonerate failures or change existing gates.
+
 ## Checker scripts
 
 - `tools/check_test_registration.py [build]` fails when a test executable is built but no ctest test runs it, or when a library source that defines exports is never compiled. `--list` and `--json` print the findings.
@@ -591,6 +618,8 @@ Changed-test selection uses the configured CMake target sources. Windows CI repl
   Use `--list` to inspect reported skip reasons without applying the job's policy. Use `--json` for policy decisions
   and the list of unexpected skips in machine-readable form.
 - `tools/compare_configure_checks.py <baseline> <candidate>` compares the recognized configure checks in two CMake caches without writing anything. It prints a JSON object with `added`, `removed` and `changed` lists. Exit status 0 means the recognized checks match, 1 means they differ, and 2 means the command could not read or compare the inputs.
+  Each record includes the check value and its CMake help text. A help-text-only difference also appears in `changed`,
+  with both the `before` and `after` records.
 - `tools/sanitizer_report.py <junit> --json` writes structured sanitizer triage to stdout. If you also pass
   `--summary FILE`, it appends Markdown to that file. Exit status 0 means there were no unexpected failures,
   1 means at least one unexpected failure, and 2 means the input or output could not be processed.

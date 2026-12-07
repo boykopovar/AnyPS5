@@ -15,8 +15,12 @@ if(NOT curlMbedDefinitions)
 endif()
 get_target_property(curlNgBinaryDir nghttp2_static BINARY_DIR)
 set(curlSocketDefinitions "include([=[${CMAKE_CURRENT_SOURCE_DIR}/src/SocketBackend.cmake]=])\n")
+set(curlEnvironmentDefinitions "")
+if(NOT WIN32)
+    set(curlEnvironmentDefinitions "add_compile_definitions(getenv=CurlGuestGetenv_nid_no_patch)\n")
+endif()
 file(GENERATE OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/BackendOptions.cmake CONTENT
-    "${curlSocketDefinitions}add_compile_definitions([=[${curlMbedDefinitions}]=] MBEDTLS_ALLOW_PRIVATE_ACCESS NGHTTP2_STATICLIB curl_strequal=host_curl_strequal curl_strnequal=host_curl_strnequal curl_slist_append=host_curl_slist_append curl_slist_free_all=host_curl_slist_free_all curl_easy_escape=host_curl_easy_escape curl_escape=host_curl_escape curl_unescape=host_curl_unescape curl_easy_unescape=host_curl_easy_unescape curl_free=host_curl_free)\ninclude_directories([=[${curlNgBinaryDir}/includes]=])\nset(CMAKE_POSITION_INDEPENDENT_CODE ON)\nif(CMAKE_C_COMPILER_ID MATCHES \"GNU|Clang\")\n    string(APPEND CMAKE_C_FLAGS \" -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration\")\nendif()\n")
+    "${curlSocketDefinitions}${curlEnvironmentDefinitions}add_compile_definitions([=[${curlMbedDefinitions}]=] MBEDTLS_ALLOW_PRIVATE_ACCESS NGHTTP2_STATICLIB curl_strequal=host_curl_strequal curl_strnequal=host_curl_strnequal curl_slist_append=host_curl_slist_append curl_slist_free_all=host_curl_slist_free_all curl_easy_escape=host_curl_easy_escape curl_escape=host_curl_escape curl_unescape=host_curl_unescape curl_easy_unescape=host_curl_easy_unescape curl_free=host_curl_free)\ninclude_directories([=[${curlNgBinaryDir}/includes]=])\nset(CMAKE_POSITION_INDEPENDENT_CODE ON)\nif(CMAKE_C_COMPILER_ID MATCHES \"GNU|Clang\")\n    string(APPEND CMAKE_C_FLAGS \" -Wno-error=incompatible-pointer-types -Wno-error=int-conversion -Wno-error=implicit-function-declaration\")\nendif()\n")
 
 set(curlBackendOptions
     -DCMAKE_C_COMPILER:FILEPATH=${CMAKE_C_COMPILER}
@@ -58,6 +62,10 @@ endforeach()
 if(CMAKE_TOOLCHAIN_FILE)
     list(APPEND curlBackendOptions -DCMAKE_TOOLCHAIN_FILE:FILEPATH=${CMAKE_TOOLCHAIN_FILE})
 endif()
+if(APPLE)
+    string(REPLACE ";" "|" curlBackendArchitectures "${CMAKE_OSX_ARCHITECTURES}")
+    list(APPEND curlBackendOptions -DCMAKE_OSX_ARCHITECTURES:STRING=${curlBackendArchitectures})
+endif()
 
 ExternalProject_Add(anyps5_curl_build
     SOURCE_DIR ${curlSourceDir}
@@ -66,6 +74,7 @@ ExternalProject_Add(anyps5_curl_build
     UPDATE_COMMAND ""
     PATCH_COMMAND ""
     INSTALL_COMMAND ""
+    LIST_SEPARATOR |
     CMAKE_ARGS ${curlBackendOptions}
     BUILD_ALWAYS TRUE
     BUILD_BYPRODUCTS ${curlBackendArchive}
@@ -82,6 +91,8 @@ if(WIN32)
     set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES ws2_32 winmm crypt32 bcrypt)
 elseif(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES pthread)
+elseif(APPLE)
+    set_property(TARGET anyps5_curl_backend APPEND PROPERTY INTERFACE_LINK_LIBRARIES "-framework CoreFoundation" "-framework SystemConfiguration")
 endif()
 
 add_library(libcurl SHARED EXCLUDE_FROM_ALL

@@ -112,16 +112,28 @@ inline std::optional<int> TimeFormatOfStrftime(std::string_view pattern) {
     return twelve ? TIME_FORMAT_12HOUR : TIME_FORMAT_24HOUR;
 }
 
-inline std::optional<int> DateFormatOfLdml(std::string_view pattern) {
+namespace Detail {
+
+inline std::optional<int> DateFormatOfLetters(std::string_view pattern, std::string_view yearLetters) {
     std::string order;
     bool unique = true;
-    Detail::VisitPatternLetters(pattern, [&](char letter, std::size_t run) {
-        if (letter == 'd' && run <= 2) unique = Detail::AppendField(order, Detail::DAY) && unique;
-        else if (letter == 'M' || letter == 'L') unique = Detail::AppendField(order, Detail::MONTH) && unique;
-        else if (letter == 'y' || letter == 'r') unique = Detail::AppendField(order, Detail::YEAR) && unique;
+    VisitPatternLetters(pattern, [&](char letter, std::size_t run) {
+        if (letter == 'd' && run <= 2) unique = AppendField(order, DAY) && unique;
+        else if (letter == 'M' || letter == 'L') unique = AppendField(order, MONTH) && unique;
+        else if (yearLetters.find(letter) != std::string_view::npos) unique = AppendField(order, YEAR) && unique;
     });
     if (!unique) return std::nullopt;
-    return Detail::DateFormatOfOrder(order);
+    return DateFormatOfOrder(order);
+}
+
+}
+
+inline std::optional<int> DateFormatOfLdml(std::string_view pattern) {
+    return Detail::DateFormatOfLetters(pattern, "yr");
+}
+
+inline std::optional<int> DateFormatOfIcu(std::string_view pattern) {
+    return Detail::DateFormatOfLetters(pattern, "yYurU");
 }
 
 inline std::optional<int> TimeFormatOfLdml(std::string_view pattern) {
@@ -135,7 +147,20 @@ inline std::optional<int> TimeFormatOfLdml(std::string_view pattern) {
     return twelve ? TIME_FORMAT_12HOUR : TIME_FORMAT_24HOUR;
 }
 
-enum class PatternSyntax { Strftime, Ldml };
+enum class PatternSyntax { Strftime, Ldml, Icu };
+
+inline std::optional<int> DateFormatOfPattern(PatternSyntax syntax, std::string_view pattern) {
+    switch (syntax) {
+        case PatternSyntax::Strftime: return DateFormatOfStrftime(pattern);
+        case PatternSyntax::Ldml: return DateFormatOfLdml(pattern);
+        case PatternSyntax::Icu: return DateFormatOfIcu(pattern);
+    }
+    return std::nullopt;
+}
+
+inline std::optional<int> TimeFormatOfPattern(PatternSyntax syntax, std::string_view pattern) {
+    return syntax == PatternSyntax::Strftime ? TimeFormatOfStrftime(pattern) : TimeFormatOfLdml(pattern);
+}
 
 struct HostPatterns {
     bool available = false;
@@ -154,7 +179,7 @@ inline int ResolveHostDateFormat(const HostPatterns& host, const Notice& notice)
         notice(prefix + host.source + "; using day, month, year (1)");
         return DATE_FORMAT_DDMMYYYY;
     }
-    const auto format = host.syntax == PatternSyntax::Strftime ? DateFormatOfStrftime(host.date) : DateFormatOfLdml(host.date);
+    const auto format = DateFormatOfPattern(host.syntax, host.date);
     if (format) return *format;
     notice(prefix + "the date pattern \"" + host.date + "\" of " + host.source + " has no console date format; using day, month, year (1)");
     return DATE_FORMAT_DDMMYYYY;
@@ -166,7 +191,7 @@ inline int ResolveHostTimeFormat(const HostPatterns& host, const Notice& notice)
         notice(prefix + host.source + "; using 24-hour (1)");
         return TIME_FORMAT_24HOUR;
     }
-    const auto format = host.syntax == PatternSyntax::Strftime ? TimeFormatOfStrftime(host.time) : TimeFormatOfLdml(host.time);
+    const auto format = TimeFormatOfPattern(host.syntax, host.time);
     if (format) return *format;
     notice(prefix + "the time pattern \"" + host.time + "\" of " + host.source + " has no console time format; using 24-hour (1)");
     return TIME_FORMAT_24HOUR;
@@ -260,23 +285,28 @@ inline std::string MacTemplatePattern(const char* text, CFLocaleRef locale) {
     CFStringRef pattern = CFDateFormatterCreateDateFormatFromTemplate(kCFAllocatorDefault, templateText, 0, locale);
     CFRelease(templateText);
     if (pattern == nullptr) return {};
-    char buffer[256];
-    const bool copied = CFStringGetCString(pattern, buffer, sizeof(buffer), kCFStringEncodingUTF8);
+    std::vector<char> buffer(static_cast<std::size_t>(CFStringGetMaximumSizeForEncoding(CFStringGetLength(pattern), kCFStringEncodingUTF8)) + 1);
+    const bool copied = CFStringGetCString(pattern, buffer.data(), static_cast<CFIndex>(buffer.size()), kCFStringEncodingUTF8);
     CFRelease(pattern);
-    return copied ? std::string(buffer) : std::string();
+    return copied ? std::string(buffer.data()) : std::string();
 }
 
-inline HostPatterns MacHostPatterns() {
+inline HostPatterns MacLocalePatterns(CFLocaleRef locale, const std::string& name) {
     HostPatterns host;
-    host.syntax = PatternSyntax::Ldml;
-    CFLocaleRef locale = CFLocaleCopyCurrent();
+    host.syntax = PatternSyntax::Icu;
     if (locale != nullptr) {
         host.date = MacTemplatePattern("yMd", locale);
         host.time = MacTemplatePattern("jms", locale);
-        CFRelease(locale);
     }
     host.available = !host.date.empty() && !host.time.empty();
-    host.source = host.available ? "the macOS current locale" : "CFDateFormatter gave no date or time pattern for the macOS current locale";
+    host.source = host.available ? name : "CFDateFormatter gave no date or time pattern for " + name;
+    return host;
+}
+
+inline HostPatterns MacHostPatterns() {
+    CFLocaleRef locale = CFLocaleCopyCurrent();
+    HostPatterns host = MacLocalePatterns(locale, "the macOS current locale");
+    if (locale != nullptr) CFRelease(locale);
     return host;
 }
 #endif

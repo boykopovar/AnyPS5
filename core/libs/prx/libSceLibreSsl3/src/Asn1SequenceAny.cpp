@@ -3,11 +3,13 @@
 #include "prx/libc/libc.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 namespace {
@@ -64,6 +66,38 @@ static_assert(offsetof(Asn1String, data) == 8);
 static_assert(offsetof(Asn1String, flags) == 16);
 static_assert(sizeof(LibreSslStack) == 32);
 
+template <typename T>
+T GuestLoad(const T* source) {
+    T value;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(&value, source, sizeof(T));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: unreadable guest pointer");
+    return value;
+}
+
+template <typename T>
+void GuestStore(T* destination, const T& value) {
+    const int savedErrno = errno;
+    const bool copied = GuestCopyOut_nid_no_patch(destination, &value, sizeof(T));
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: unwritable guest pointer");
+}
+
+void ProbeBytes(void* destination, const unsigned char* source, std::size_t count) {
+    if (count == 0) return;
+    const int savedErrno = errno;
+    const bool copied = GuestCopyIn_nid_no_patch(destination, source, count);
+    errno = savedErrno;
+    if (!copied) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: unreadable guest input");
+}
+
+unsigned char ProbeByte(const unsigned char* source) {
+    unsigned char byte;
+    ProbeBytes(&byte, source, 1);
+    return byte;
+}
+
 struct Reader {
     const unsigned char* data;
     std::size_t length;
@@ -82,7 +116,7 @@ struct Reader {
 
     bool Byte(unsigned char& byte) {
         if (length == 0) return false;
-        byte = *data;
+        byte = ProbeByte(data);
         return Skip(1);
     }
 
@@ -167,7 +201,7 @@ bool ReadLength(Reader& input, bool& indefinite, std::size_t& length) {
 }
 
 bool CheckEoc(Reader& input) {
-    if (input.length < 2 || input.data[0] != 0 || input.data[1] != 0) return false;
+    if (input.length < 2 || ProbeByte(input.data) != 0 || ProbeByte(input.data + 1) != 0) return false;
     return input.Skip(2);
 }
 
@@ -225,7 +259,9 @@ void Append(std::vector<unsigned char>& output, const unsigned char* data, std::
         Cleanse(output.data(), output.size());
         output.swap(grown);
     }
-    output.insert(output.end(), data, data + length);
+    const std::size_t offset = output.size();
+    output.resize(offset + length);
+    ProbeBytes(output.data() + offset, data, length);
 }
 
 bool Collect(std::vector<unsigned char>& output, Reader& input, bool indefinite, int depth) {
@@ -270,7 +306,13 @@ bool Stow(const Reader& content, unsigned char*& data) {
     if (content.length == 0) return true;
     data = static_cast<unsigned char*>(malloc_nid_postfix(content.length));
     if (!data) return false;
-    std::memcpy(data, content.data, content.length);
+    try {
+        ProbeBytes(data, content.data, content.length);
+    } catch (...) {
+        ClearAndFree(data, content.length);
+        data = nullptr;
+        throw;
+    }
     return true;
 }
 
@@ -337,14 +379,14 @@ bool ConvertBitString(void*& value, Reader content) {
 
 bool ConvertInteger(void*& value, Reader content, int type) {
     if (content.length == 0) return Fail(LengthMismatch);
-    const bool negative = (content.data[0] & 0x80) != 0;
+    const bool negative = (ProbeByte(content.data) & 0x80) != 0;
     const unsigned char padding = negative ? 0xff : 0;
-    if (content.length > 1 && content.data[0] == padding) {
+    if (content.length > 1 && ProbeByte(content.data) == padding) {
         bool keepPadding = negative;
-        for (std::size_t index = 1; index < content.length; ++index) keepPadding = keepPadding && content.data[index] == 0;
+        for (std::size_t index = 1; index < content.length; ++index) keepPadding = keepPadding && ProbeByte(content.data + index) == 0;
         if (!keepPadding) {
             content.Skip(1);
-            if (((content.data[0] & 0x80) != 0) == negative) return Fail(LengthMismatch);
+            if (((ProbeByte(content.data) & 0x80) != 0) == negative) return Fail(LengthMismatch);
         }
     }
     unsigned char* data;
@@ -437,7 +479,13 @@ bool ConvertString(void*& value, Reader content, int type) {
         return false;
     }
     string->length = static_cast<std::int32_t>(content.length);
-    if (content.length != 0) std::memcpy(string->data, content.data, content.length);
+    try {
+        ProbeBytes(string->data, content.data, content.length);
+    } catch (...) {
+        FreeString(string);
+        value = nullptr;
+        throw;
+    }
     value = string;
     return true;
 }
@@ -450,7 +498,7 @@ bool ConvertPrimitive(Asn1Type& any, Reader content, int type) {
         return content.length == 0 ? true : Fail(NullIsWrongLength);
     case BooleanType:
         if (content.length != 1) return Fail(BooleanIsWrongLength);
-        any.value.boolean = content.data[0];
+        any.value.boolean = ProbeByte(content.data);
         return true;
     case BitStringType:
         return ConvertBitString(any.value.pointer, content);
@@ -468,7 +516,14 @@ bool ConvertAny(Asn1Type*& value, Reader content, int type) {
     if (!any) return Fail(MallocFailure);
     any->value.pointer = nullptr;
     any->type = UndefinedType;
-    if (!ConvertPrimitive(*any, content, type)) {
+    bool converted = false;
+    try {
+        converted = ConvertPrimitive(*any, content, type);
+    } catch (...) {
+        ASN1_TYPE_free_nid_postfix(any);
+        throw;
+    }
+    if (!converted) {
         ASN1_TYPE_free_nid_postfix(any);
         return false;
     }
@@ -483,6 +538,10 @@ bool DecodeContent(Asn1Type*& value, Reader& input, Reader& object, int type, co
     if (MustBeConstructed(type) && !header.constructed) return Fail(TypeNotConstructed);
     if (MustBePrimitive(type) && header.constructed) return Fail(TypeNotPrimitive);
     std::vector<unsigned char> collected;
+    struct CleanseOnExit {
+        std::vector<unsigned char>& bytes;
+        ~CleanseOnExit() { Cleanse(bytes.data(), bytes.size()); }
+    } cleanse{collected};
     bool decoded = false;
     if (type == SequenceType || type == SetType || type == OtherType) {
         decoded = FindEnd(object, header.length, header.indefinite) && initial.Take(content, object.Offset());
@@ -493,7 +552,6 @@ bool DecodeContent(Asn1Type*& value, Reader& input, Reader& object, int type, co
         decoded = object.Take(content, header.length);
     }
     decoded = decoded && ConvertAny(value, content, type) && input.Skip(object.Offset());
-    Cleanse(collected.data(), collected.size());
     return decoded;
 }
 
@@ -505,9 +563,13 @@ bool DecodeAny(Asn1Type*& value, Reader& input) {
     return DecodeContent(value, input, object, type, header);
 }
 
+void ValidateStack(const LibreSslStack* stack) {
+    if (stack->num > 0 && !stack->data) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: stack without an element array");
+}
+
 void FreeStack(LibreSslStack* stack) {
     if (!stack) return;
-    if (stack->num > 0 && !stack->data) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: stack without an element array");
+    ValidateStack(stack);
     while (stack->num > 0) ASN1_TYPE_free_nid_postfix(reinterpret_cast<Asn1Type*>(stack->data[--stack->num]));
     sk_free_nid_postfix(stack);
 }
@@ -524,8 +586,19 @@ bool DecodeSequence(LibreSslStack*& value, Reader& input) {
     auto* stack = sk_new_nid_postfix(nullptr);
     if (!stack) return Fail(MallocFailure);
     Asn1Type* element = nullptr;
+    struct Owner {
+        LibreSslStack* stack;
+        Asn1Type** element;
+        bool settled = false;
+        ~Owner() {
+            if (settled) return;
+            FreeStack(stack);
+            ASN1_TYPE_free_nid_postfix(*element);
+        }
+    } owner{stack, &element};
     const auto fail = [&](int reason) {
         PutError(reason);
+        owner.settled = true;
         FreeStack(stack);
         ASN1_TYPE_free_nid_postfix(element);
         return false;
@@ -543,6 +616,7 @@ bool DecodeSequence(LibreSslStack*& value, Reader& input) {
     if (eocNeeded) return fail(MissingEoc);
     if (header.indefinite) object.Skip(content.Offset());
     input.Skip(object.Offset());
+    owner.settled = true;
     value = stack;
     return true;
 }
@@ -553,13 +627,38 @@ extern "C" {
 
 LibreSslStack* APS5_VABI d2i_ASN1_SEQUENCE_ANY_nid_postfix(LibreSslStack** output, const unsigned char** input, std::int64_t length) {
     if (length < 0) return nullptr;
-    if (!input || (!*input && length != 0)) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: null input");
-    LibreSslStack* local = nullptr;
-    auto*& value = output ? *output : local;
-    Reader reader(*input, static_cast<std::size_t>(length));
-    if (!DecodeSequence(value, reader)) return nullptr;
-    *input = reader.data;
-    return value;
+    if (!input) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: null input");
+    const unsigned char* const start = GuestLoad(input);
+    if (!start && length != 0) throw std::invalid_argument("d2i_ASN1_SEQUENCE_ANY: null input");
+    LibreSslStack* const previous = output ? GuestLoad(output) : nullptr;
+    if (output) GuestStore(output, previous);
+    GuestStore(input, start);
+    if (previous) ValidateStack(previous);
+    Reader reader(start, static_cast<std::size_t>(length));
+    LibreSslStack* decoded = nullptr;
+    bool complete = false;
+    try {
+        complete = DecodeSequence(decoded, reader);
+        const unsigned char* advanced = reader.data;
+        if (complete) {
+            if (output) GuestStore(output, decoded);
+            GuestStore(input, advanced);
+        } else if (output) {
+            GuestStore(output, static_cast<LibreSslStack*>(nullptr));
+        }
+    } catch (...) {
+        bool restored = true;
+        if (output) {
+            const int savedErrno = errno;
+            restored = GuestCopyOut_nid_no_patch(output, &previous, sizeof(previous));
+            errno = savedErrno;
+        }
+        if (!restored) throw std::runtime_error("d2i_ASN1_SEQUENCE_ANY: the output slot could not be restored");
+        if (decoded) FreeStack(decoded);
+        throw;
+    }
+    if (previous) FreeStack(previous);
+    return complete ? decoded : nullptr;
 }
 
 }
