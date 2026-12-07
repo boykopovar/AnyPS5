@@ -3447,6 +3447,11 @@ BindlessAccess EmitBindlessAccess(SpirvValueEmitContext& ctx, const IrValue& ins
     state.tableAccess.element = Binary(state, spv::OpBitwiseAnd, u32, first, ConstantU32(state, BindlessImageAbi::SlotMask));
     DecorateTableNonUniform(state, state.tableAccess.element);
     state.tableAccess.dword3 = BindlessExtract(state, result, 2u);
+    const bool swizzled = inst.Opcode() != IrOpcode::ImageQueryDimensions && inst.Opcode() != IrOpcode::ImageQueryLod && ImageOpcodeInfoOf(inst.Opcode()).access != ImageAccess::Atomic;
+    for (std::uint32_t component = 0u; swizzled && component < state.tableAccess.swizzle.size(); ++component) {
+        const auto selector = Binary(state, spv::OpBitwiseAnd, u32, Binary(state, spv::OpShiftRightLogical, u32, state.tableAccess.dword3, ConstantU32(state, component * 3u)), ConstantU32(state, 7u));
+        state.tableAccess.swizzle[component] = DecodeSwizzleSelector(state, selector);
+    }
     if (BindlessSamplerClass(state, memory, inst) != BindlessImageAbi::NoSamplerClass) {
         state.tableAccess.samplerElement = BindlessExtract(state, result, 3u);
         DecorateTableNonUniform(state, state.tableAccess.samplerElement);
@@ -4206,13 +4211,13 @@ void EmitImage(SpirvValueEmitContext& ctx, const IrValue& inst) {
         std::vector<std::uint32_t> phi{spv::OpPhi, TypeId(state, inst.Type()), resultId};
         phi.insert(phi.end(), incoming.begin(), incoming.end());
         state.module.AddFunction(phi);
-        if (quadValid != 0u) {
-            const auto mask = state.module.AllocateId();
-            state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, quadValid, quadValid, quadValid, quadValid);
-            state.module.AddFunction(spv::OpSelect, TypeId(state, inst.Type()), guardedId, mask, resultId, ConstantU32CompositeZero(state, 4u));
-        }
     }
     outline.End(returnsValue ? TypeId(state, inst.Type()) : TypeVoid(state), returnsValue ? resultId : 0u);
+    if (returnsValue && quadValid != 0u) {
+        const auto mask = state.module.AllocateId();
+        state.module.AddFunction(spv::OpCompositeConstruct, TypeBoolVector(state, 4u), mask, quadValid, quadValid, quadValid, quadValid);
+        state.module.AddFunction(spv::OpSelect, TypeId(state, inst.Type()), guardedId, mask, resultId, ConstantU32CompositeZero(state, 4u));
+    }
     const auto resultLabel = state.currentLabel;
     if (samplerGuard != 0u) {
         state.module.AddFunction(spv::OpBranch, guardMerge);
