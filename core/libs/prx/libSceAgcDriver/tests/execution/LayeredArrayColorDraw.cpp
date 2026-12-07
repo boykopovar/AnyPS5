@@ -418,9 +418,13 @@ void RunEliminateClear(AgcDriver::VulkanDevice& device, std::uint8_t* texels, st
     AgcDriver::GuestMemory::CollectWrites(surface, SurfaceBytes);
     AgcDriver::GuestMemory::BumpCollectEpoch();
     Draw(device, DecodeColor(surface, Slices - 1u, 1, 3), 0, false, VkRect2D{{0, static_cast<std::int32_t>(Side / 2u)}, {Side, Side / 2u}});
+    const AgcDriver::Graphics::ColorMetadataPass pass{AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {DecodeColor(surface, Slices - 1u, first, layers, true)}};
+    const auto cmask = AddressOf(Cmask.data());
+    const std::vector<std::pair<std::uint64_t, std::uint64_t>> viewRanges{{surface + first * SliceBytes, surface + (first + layers) * SliceBytes}, {cmask + first * CmaskSliceBytes, cmask + (first + layers) * CmaskSliceBytes}};
+    Require(AgcDriver::Graphics::PipelinedColorMetadataPassWrites(pass) == viewRanges, what + ": the pipelined writes of the pass are not the color and CMASK bytes of every layer of the view");
     {
         std::lock_guard lock(AgcDriver::GuestMemory::GpuMutex());
-        device.ColorMetadataPass({AgcDriver::Graphics::ColorMetadataPass::Mode::EliminateFastClear, {DecodeColor(surface, Slices - 1u, first, layers, true)}});
+        device.ColorMetadataPass(pass);
     }
     Draw(device, DecodeColor(surface, Slices - 1u, 1, 3), 0, false, VkRect2D{{0, static_cast<std::int32_t>(Side / 2u)}, {Side, Side / 2u}});
     AgcDriver::Graphics::StorageTexture::FlushPending(surface, SurfaceBytes, nullptr, "layered array eliminate test");
