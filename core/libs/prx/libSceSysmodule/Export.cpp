@@ -71,7 +71,8 @@ struct LoadedModuleState {
 
 std::mutex gMutex;
 std::array<LoadedModuleState, kModuleTableSlotCount> gModules{};
-std::vector<std::uint16_t> gLoadedSlots;
+std::array<std::uint16_t, kModuleTableSlotCount> gLoadedSlots{};
+std::size_t gLoadedSlotCount = 0;
 bool gLibcForLibkernelPreloaded = false;
 KernelModule (*gLibcForLibkernelLoader)(const char*) = nullptr;
 const char* (*gLibcForLibkernelSandbox)() = nullptr;
@@ -80,8 +81,8 @@ int (*gLibcForLibkernelPs4)() = nullptr;
 void incrementModuleLoadCount(const std::size_t slot) {
     auto& state = gModules[slot];
     if (state.count++ == 0) {
-        state.activeIndex = static_cast<std::uint16_t>(gLoadedSlots.size());
-        gLoadedSlots.push_back(static_cast<std::uint16_t>(slot));
+        state.activeIndex = static_cast<std::uint16_t>(gLoadedSlotCount);
+        gLoadedSlots[gLoadedSlotCount++] = static_cast<std::uint16_t>(slot);
     }
 }
 
@@ -92,10 +93,9 @@ bool decrementModuleLoadCount(const std::size_t slot) {
     }
     if (--state.count == 0) {
         const std::uint16_t index = state.activeIndex;
-        const std::uint16_t backSlot = gLoadedSlots.back();
+        const std::uint16_t backSlot = gLoadedSlots[--gLoadedSlotCount];
         gLoadedSlots[index] = backSlot;
         gModules[backSlot].activeIndex = index;
-        gLoadedSlots.pop_back();
         state.activeIndex = kInactiveModuleIndex;
     }
     return true;
@@ -494,7 +494,8 @@ int APS5_VABI sceSysmoduleIsCalledFromSysModule(const void* address) {
     if (!executable) return 0;
     const std::string_view module(info.name);
     std::lock_guard lock(gMutex);
-    for (const std::uint16_t slot : gLoadedSlots) {
+    for (std::size_t i = 0; i < gLoadedSlotCount; ++i) {
+        const std::uint16_t slot = gLoadedSlots[i];
         const char* name = kModuleTable.nameAtSlot(slot);
         if (name == nullptr) continue;
         const std::string_view expected(name);
