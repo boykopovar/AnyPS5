@@ -345,6 +345,47 @@ void CheckLoopHeaderDescriptorGuard(bool selfLoop) {
     require(replaced == 1u && phis == 3u, "refining a loop-header descriptor Phi took " + std::to_string(replaced) + " replacements and left " + std::to_string(phis) + " Phis in the header, expected 1 and 3");
 }
 
+void CheckLoopExitDescriptorGuard(bool header) {
+    Graph graph;
+    MakeBlocks(graph, 8u);
+    IrBlock* entry = graph.blocks[0];
+    IrBlock* first = graph.blocks[1];
+    IrBlock* skipped = graph.blocks[2];
+    IrBlock* junction = graph.blocks[3];
+    IrBlock* merge = graph.blocks[7];
+    IrBuilder builder(graph.program);
+    builder.SetInsertionPoint(*entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& split = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& freshValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(1u)});
+    auto& staleValue = builder.Emit(IrOpcode::IAdd32, IrType::U32, {&lane, &builder.Constant(3u)});
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    BranchIf(graph, 0u, split, 1u, 2u);
+    Branch(graph, 1u, 3u);
+    Branch(graph, 2u, 3u);
+    auto& guard = Phi(builder, *junction, IrType::Bool, {{first, &yes}, {skipped, &no}});
+    auto& dword = Phi(builder, *junction, IrType::U32, {{first, &freshValue}, {skipped, &staleValue}});
+    Branch(graph, 3u, 4u);
+    if (header) {
+        BranchIf(graph, 4u, guard, 7u, 5u);
+        Branch(graph, 5u, 6u);
+    } else {
+        Branch(graph, 4u, 5u);
+        BranchIf(graph, 5u, guard, 7u, 6u);
+    }
+    Branch(graph, 6u, 4u);
+    auto& loop = graph.program.Metadata().blockInfo[4].terminator;
+    loop.loopHeader = true;
+    loop.mergeBlock = 7u;
+    loop.continueBlock = 6u;
+    builder.SetInsertionPoint(*merge);
+    auto& zero = builder.Constant(0u);
+    auto& image = builder.Emit(IrOpcode::GetImageResource, IrType::ImageResource, {&dword, &zero, &zero, &zero, &zero, &zero, &zero, &zero});
+    Refine(graph);
+    require(image.Argument(0)->Resolve() == &dword, "a descriptor Phi arm used past a loop was dropped although the loop guard can take the loop exit");
+}
+
 }
 
 int main() {
@@ -364,6 +405,8 @@ int main() {
         {"descriptor Phi whose false guard still reaches the use", [] { CheckDescriptorPhiBehindGuard(Guard::ReachedAround); }},
         {"loop-header descriptor Phi behind a guard", [] { CheckLoopHeaderDescriptorGuard(false); }},
         {"self-looping descriptor Phi behind a guard", [] { CheckLoopHeaderDescriptorGuard(true); }},
+        {"descriptor Phi used past a loop-header exit", [] { CheckLoopExitDescriptorGuard(true); }},
+        {"descriptor Phi used past a loop-body exit", [] { CheckLoopExitDescriptorGuard(false); }},
     };
     int failures = 0;
     for (const auto& [name, check] : checks) {

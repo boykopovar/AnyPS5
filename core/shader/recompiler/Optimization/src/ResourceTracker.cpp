@@ -888,10 +888,10 @@ private:
             }
             std::uint32_t readAddend = 0;
             IrValue* readBase = SplitImmediateAddend(read->Argument(1), readAddend);
-            bool sameBase = dword == 0u || EquivalentValue(m_program.Resources(), base, readBase);
+            bool sameBase = dword == 0u || EquivalentValue(m_program.Resources(), base, readBase, RuntimeReadComparison::SameInstruction);
             if (!sameBase && laneBase) {
                 FirstLaneOffset lane;
-                if (ParseFirstLaneOffset(read->Argument(1)->Resolve(), nullptr, lane, phiSearchDepth) && SameFirstLaneOffset(baseLane, lane)) {
+                if (ParseFirstLaneOffset(read->Argument(1)->Resolve(), nullptr, lane, phiSearchDepth) && SameFirstLaneOffset(baseLane, lane, RuntimeReadComparison::SameInstruction)) {
                     readAddend = lane.addend;
                     sameBase = true;
                 }
@@ -944,6 +944,12 @@ private:
         const bool carried = !AvailableAt(offset, handle.Parent()) || !SharedOffset(*descriptor, *offset, web);
         if (carried && (address || !descriptor->IsPhi())) {
             return false;
+        }
+        for (std::uint32_t dword = 0; m_bindlessHandles && dword < heapHandle->ArgumentCount(); dword++) {
+            const IrValue* word = heapHandle->Argument(dword)->Resolve();
+            if (!word->HasImmediate() && word->Parent() != nullptr && !AvailableBefore(*word, handle)) {
+                return false;
+            }
         }
         for (std::uint32_t dword = 1; dword < words; dword++) {
             std::vector<std::pair<const IrValue*, const IrValue*>> pairs;

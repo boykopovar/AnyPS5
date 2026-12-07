@@ -5474,6 +5474,33 @@ void verifyGuardedTableOffset() {
         }
         check(refused, "guarded table offset: a T# whose dwords 0-3 are read this iteration and dwords 4-7 on the previous one was looked up as one table record at this iteration's offset");
     });
+
+    const auto reloaded = program({0x34060084u, 0x7e240503u, 0xf4200406u, 0x24000004u, 0xbf8cc07fu, 0x8f108510u, 0xf4280502u, 0x20000000u, 0x7e040280u, 0xe0701004u, 0x80030203u, 0xf4200446u, 0x24000004u, 0xbf8cc07fu, 0x8f118511u, 0xf4280602u, 0x22000010u, 0xbf8cc07fu, 0xf09c0f08u, 0x00450000u, 0xe0700000u, 0x80070000u, 0xbf810000u});
+    attempt("the reloaded key", [&] {
+        bool refused = false;
+        try {
+            const auto reloadedPlan = GetResourcePlan(TableRequest(reloaded, userData));
+            refused = reloadedPlan->info.images.size() != 1u || !reloadedPlan->descriptorSources.at(reloadedPlan->info.images[0].source).tableColumn.has_value();
+        } catch (const std::runtime_error& error) {
+            refused = std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos;
+            check(refused, std::string("guarded table offset: the reloaded key failed with an unexpected error: ") + error.what());
+        }
+        check(refused, "guarded table offset: a T# whose dwords 4-7 are read at a key loaded again after a store to it was looked up as one table record at the first key");
+    });
+
+    attempt("the reloaded heap", [&] {
+        auto reloadedHeap = loop(0xbf068180u);
+        const auto read = std::find(reloadedHeap.begin(), reloadedHeap.end(), 0x20000000u) - 1;
+        reloadedHeap.insert(read, {0xf4080100u, 0xfa000000u, 0xbf8cc07fu});
+        *std::find(reloadedHeap.begin(), reloadedHeap.end(), 0xbf85fff4u) = 0xbf85fff1u;
+        auto request = TableRequest(reloadedHeap, userData);
+        request.target.bindlessImages = true;
+        try {
+            check(!CompileTable(request).result->spirv.empty(), "guarded table offset: the bindless loop table with a heap V# read in the loop produced no SPIR-V");
+        } catch (const std::runtime_error& error) {
+            check(std::string_view(error.what()).find("is not a valid runtime value") != std::string_view::npos, std::string("guarded table offset: the bindless loop table with a heap V# read in the loop failed: ") + error.what());
+        }
+    });
     require(failures.empty(), failures.c_str());
 }
 

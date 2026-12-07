@@ -173,6 +173,7 @@ private:
             for (std::size_t index = 0; programOrder.size() == info.size() && index < info.size(); ++index) {
                 m_info.emplace(programOrder[index], &info[index]);
                 m_byId.emplace(info[index].id, programOrder[index]);
+                if (info[index].terminator.loopHeader) m_loopMerges.insert(info[index].terminator.mergeBlock);
             }
         }
         const IrBlock* start = m_order[junction];
@@ -286,7 +287,7 @@ private:
                     const auto successor = m_byId.find(target);
                     if (successor == m_byId.end()) {
                         for (const IrBlock* any : block->Successors()) follow(block, any, changed);
-                    } else if (condition == Lattice::Over || condition == taken) {
+                    } else if (condition == Lattice::Over || condition == taken || m_loopMerges.contains(target)) {
                         follow(block, successor->second, changed);
                     }
                 }
@@ -392,7 +393,11 @@ private:
         const auto& info = m_program.Metadata().blockInfo;
         if (programOrder.size() != info.size()) return facts;
         std::unordered_map<std::uint32_t, IrBlock*> byId;
-        for (std::size_t index = 0; index < programOrder.size(); ++index) byId.emplace(info[index].id, programOrder[index]);
+        std::set<std::uint32_t> loopMerges;
+        for (std::size_t index = 0; index < programOrder.size(); ++index) {
+            byId.emplace(info[index].id, programOrder[index]);
+            if (info[index].terminator.loopHeader) loopMerges.insert(info[index].terminator.mergeBlock);
+        }
         for (std::size_t index = 0; index < programOrder.size(); ++index) {
             const auto& terminator = info[index].terminator;
             if (terminator.kind != TerminatorKind::ConditionalBranch || terminator.loopHeader || info[index].condition == nullptr || terminator.trueBlock == terminator.falseBlock) continue;
@@ -400,7 +405,7 @@ private:
             if (!condition->IsPhi() || condition->Type() != IrType::Bool) continue;
             for (const auto& [target, value] : {std::pair{terminator.trueBlock, true}, std::pair{terminator.falseBlock, false}}) {
                 const auto block = byId.find(target);
-                if (block == byId.end() || block->second->Predecessors().size() != 1u || block->second->Predecessors().front() != programOrder[index]) continue;
+                if (block == byId.end() || loopMerges.contains(target) || block->second->Predecessors().size() != 1u || block->second->Predecessors().front() != programOrder[index]) continue;
                 const auto edge = m_index.find(block->second);
                 if (edge == m_index.end()) continue;
                 for (std::size_t position = 0; position < m_order.size(); ++position) {
@@ -516,6 +521,7 @@ private:
     std::map<std::pair<const IrValue*, std::vector<bool>>, IrValue*> m_restrictedPhis;
     std::unordered_map<const IrBlock*, const BlockInfo*> m_info;
     std::unordered_map<std::uint32_t, IrBlock*> m_byId;
+    std::set<std::uint32_t> m_loopMerges;
     std::map<IrOpcode, IrValue*> m_undefined;
 };
 
