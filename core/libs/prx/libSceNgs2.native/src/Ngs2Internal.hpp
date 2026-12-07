@@ -308,6 +308,8 @@ struct Ngs2Voice {
     std::uint32_t peakMeterCount = 0;
     std::uint32_t peakMeterCursor = 0;
     float peakHeight = 0.0f;
+    std::vector<float> masteringChannelPeaks;
+    std::vector<float> publishedMasteringChannelPeaks;
     bool rendering = false;
     bool rendered = false;
     bool hasSamples = false;
@@ -398,6 +400,7 @@ struct Ngs2System {
 std::string Ngs2Hex(std::uint32_t value);
 std::size_t Ngs2PcmSampleBytes(std::uint32_t waveformType);
 void Ngs2ReadPcmFrame(std::uint32_t waveformType, std::uint32_t channels, const std::uint8_t* frame, float* output);
+void Ngs2SetPeakMeter(Ngs2Voice& voice, std::uint32_t detectType);
 void Ngs2UpdatePeakMeter(Ngs2Voice& voice, std::uint32_t grain);
 std::recursive_mutex& Ngs2Mutex();
 

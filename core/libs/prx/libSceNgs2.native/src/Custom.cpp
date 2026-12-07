@@ -243,7 +243,7 @@ int Ngs2SetupUserFx(Ngs2Rack& rack, const Ngs2CustomRackOption& option) {
             const auto* data = reinterpret_cast<const std::uint8_t*>(info.option);
             rack.customModuleOptions[m].assign(data, data + info.option->size);
         }
-        rack.customModules[m] = {info.module_id, info.source_buffer_id, info.extra_buffer_id, info.dest_buffer_id, static_cast<std::uint16_t>(info.state_offset), info.state_size, 0, 0};
+        rack.customModules[m] = {info.module_id, info.source_buffer_id, info.extra_buffer_id, info.dest_buffer_id, info.state_offset, info.state_size, 0, 0};
         if (info.module_id == SCE_NGS2_CUSTOM_MODULE_ID_DELAY && info.option != nullptr) {
             Ngs2CustomDelayModuleOption delayOpt{};
             std::memcpy(&delayOpt, info.option, sizeof(delayOpt));
@@ -466,7 +466,7 @@ static void ApplyMasteringModuleParam(Ngs2Voice& voice, const Ngs2VoiceParamHead
             mixer.configured = true;
             return;
         }
-        case SCE_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER: voice.peakMeterMode = ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type; return;
+        case SCE_NGS2_CUSTOM_VOICE_PARAM_PEAK_METER: Ngs2SetPeakMeter(voice, ParamAs<Ngs2VoicePeakMeterParam>(param).detect_type); return;
         default: voice.outputId = ParamAs<Ngs2MasteringVoiceOutputParam>(param).output_id; return;
     }
 }
