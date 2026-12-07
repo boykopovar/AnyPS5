@@ -77,10 +77,12 @@ int main() {
     std::array<std::byte, 0x38> destination;
     destination.fill(std::byte{0xA5});
     _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(destination.data(), source.data());
-    Require(destination == source);
+    Require(std::memcmp(destination.data(), source.data(), 0x30) == 0);
+    for (std::size_t index = 0x30; index < destination.size(); ++index) Require(destination[index] == std::byte{0xA5});
     destination.fill(std::byte{0xA5});
     _ZN23sceMetadataReaderWriter15ParserInterfaceC2ERKS0_(destination.data(), source.data());
-    Require(destination == source);
+    Require(std::memcmp(destination.data(), source.data(), 0x30) == 0);
+    for (std::size_t index = 0x30; index < destination.size(); ++index) Require(destination[index] == std::byte{0xA5});
     _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(source.data(), source.data());
     Require(source[0] == std::byte{1});
     Require(ThrowsInvalidArgument([] { _ZN23sceMetadataReaderWriter15ParserInterfaceC1ERKS0_(nullptr, nullptr); }));
