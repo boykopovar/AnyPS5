@@ -229,6 +229,41 @@ def main():
                 fixture(**base_options), DT_GNU_HASH, struct.pack("<IIIIQI", 1, 0xFFFFFFFF, 1, 0, 0, 0))
             run(relinker, work, f"gnu-empty-first-oob-{output_target}", gnu_empty_first_oob,
                 "Dynamic symbol table: unmapped address", target=output_target)
+            gnu_empty_first_oob_bad_shoff = bytearray(gnu_empty_first_oob)
+            struct.pack_into("<Q", gnu_empty_first_oob_bad_shoff, 40, 0xFFFFFFFF)
+            struct.pack_into("<HHH", gnu_empty_first_oob_bad_shoff, 58, 64, 3, 0)
+            run(relinker, work, f"gnu-empty-first-oob-bad-shoff-{output_target}", gnu_empty_first_oob_bad_shoff,
+                "Dynamic symbol table: unmapped address", target=output_target)
+            if output_target == "linux":
+                gnu_empty_within_first_bad_shoff = with_hash(
+                    fixture(**base_options), DT_GNU_HASH, struct.pack("<IIIIQI", 1, 2, 1, 0, 0, 0))
+                struct.pack_into("<Q", gnu_empty_within_first_bad_shoff, 40, 0xFFFFFFFF)
+                struct.pack_into("<HHH", gnu_empty_within_first_bad_shoff, 58, 64, 3, 0)
+                run(relinker, work, f"gnu-empty-within-first-bad-shoff-{output_target}", gnu_empty_within_first_bad_shoff,
+                    target=output_target)
+                gnu_empty_dynsym_unrelated_bad_section = bytearray(
+                    with_empty_gnu_hash_and_dynsym(2, True))
+                struct.pack_into("<HHH", gnu_empty_dynsym_unrelated_bad_section, 58, 64, 3, 99)
+                struct.pack_into("<IIQQQQIIQQ", gnu_empty_dynsym_unrelated_bad_section, 0xE00 + 64,
+                                 0, 1, 0, 0, 0xFFFFFFFF, 0x100, 0, 0, 3, 0)
+                run(relinker, work, f"gnu-empty-dynsym-unrelated-bad-section-{output_target}",
+                    gnu_empty_dynsym_unrelated_bad_section, target=output_target)
+            gnu_empty_dynsym_extended_shnum = bytearray(
+                with_empty_gnu_hash_and_dynsym(2, output_target == "linux"))
+            struct.pack_into("<H", gnu_empty_dynsym_extended_shnum, 60, 0)
+            struct.pack_into("<Q", gnu_empty_dynsym_extended_shnum, 0xE00 + 32, 3)
+            run(relinker, work, f"gnu-empty-dynsym-extended-shnum-{output_target}",
+                gnu_empty_dynsym_extended_shnum, target=output_target)
+            gnu_empty_dynsym_past_load = with_load_file_size(
+                with_empty_gnu_hash_and_dynsym(2, output_target == "linux"), 0xA00)
+            struct.pack_into("<Q", gnu_empty_dynsym_past_load, 0xE00 + 128 + 32, 0x600)
+            run(relinker, work, f"gnu-empty-dynsym-past-load-{output_target}",
+                gnu_empty_dynsym_past_load, "Dynamic symbol table: unmapped address", target=output_target)
+            gnu_empty_dynsym_bad_entsize = bytearray(
+                with_empty_gnu_hash_and_dynsym(2, output_target == "linux"))
+            struct.pack_into("<Q", gnu_empty_dynsym_bad_entsize, 0xE00 + 128 + 56, 16)
+            run(relinker, work, f"gnu-empty-dynsym-bad-entsize-{output_target}",
+                gnu_empty_dynsym_bad_entsize, "Invalid symbol table entry size", target=output_target)
             sysv_table_split_load = with_second_load(
                 with_hash(fixture(**base_options), DT_HASH, struct.pack("<IIIII", 1, 2, 1, 0, 0), address=0x9F0),
                 0x9F8, 0x9F0, 0x9F0, 0x20)

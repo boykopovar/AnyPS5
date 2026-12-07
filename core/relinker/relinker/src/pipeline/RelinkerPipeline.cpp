@@ -82,7 +82,8 @@ std::string RelinkerPipeline::relocationTypeName(std::uint32_t type) {
 }
 
 RelinkResult RelinkerPipeline::Relink() {
-    const auto inputType = elfReader->ReadHeader().Type;
+    const ElfHeader elfHeader = elfReader->ReadHeader();
+    const auto inputType = elfHeader.Type;
     if (inputType == kEtRel)
         throw RelinkerException("ET_REL relocatable inputs are not supported");
     if (inputType == kEtNone)
@@ -311,6 +312,8 @@ RelinkResult RelinkerPipeline::Relink() {
     const std::optional<ByteCount> dynSymTabSize = hasTag(DT_OS_SYMTABSZ)
         ? std::optional<ByteCount>(getTagValue(DT_OS_SYMTABSZ)) : std::nullopt;
     std::optional<ByteCount> dynSymTabBound = dynSymTabSize;
+    std::optional<std::uint32_t> emptyGnuHashFirstSymbol;
+    std::optional<ByteCount> maxInferredSymTabBytes;
     if (hasSceDynlibData && hasTag(DT_OS_SYMTAB)) {
         if (dynSymTabOffset < sceTableBase || dynSymTabOffset - sceTableBase > sceTableSize)
             throw RelinkerException("Dynamic symbol table is outside PT_SCE_DYNLIBDATA", dynSymTabOffset);
@@ -344,6 +347,17 @@ RelinkResult RelinkerPipeline::Relink() {
             std::uint32_t word = 0;
             std::memcpy(&word, raw.data() + offset, sizeof(word));
             return word;
+        };
+        const auto computeMaxSymTabBytes = [&]() -> ByteCount {
+            if (hasTag(DT_SYMTAB)) {
+                const auto symSpan = mappedSpanFor(getTagValue(DT_SYMTAB));
+                if (symSpan.offset != dynSymTabOffset)
+                    throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
+                return symSpan.available;
+            }
+            if (dynSymTabOffset > raw.size())
+                throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
+            return raw.size() - dynSymTabOffset;
         };
         std::uint64_t symbolCount = 0;
         if (hasTag(DT_HASH)) {
@@ -412,22 +426,16 @@ RelinkResult RelinkerPipeline::Relink() {
                         break;
                 }
             } else {
-                symbolCount = elfReader->ReadDynamicSymbolCount(dynSymTabOffset, firstSymbol);
-                if (symbolCount < firstSymbol)
-                    throw RelinkerException("Invalid dynamic symbol count", dynSymTabOffset);
+                symbolCount = firstSymbol;
+                emptyGnuHashFirstSymbol = firstSymbol;
             }
         }
-        if (symbolCount > std::numeric_limits<std::uint32_t>::max() || symbolCount > raw.size() / symEntSize)
+        const ByteCount maxSymTabBytes = computeMaxSymTabBytes();
+        if (symbolCount > std::numeric_limits<std::uint32_t>::max() || symbolCount > maxSymTabBytes / symEntSize)
             throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
-        const ByteCount inferredSymTabSize = symbolCount * symEntSize;
-        if (hasTag(DT_SYMTAB)) {
-            const auto symSpan = mappedSpanFor(getTagValue(DT_SYMTAB));
-            if (symSpan.offset != dynSymTabOffset || inferredSymTabSize > symSpan.available)
-                throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
-        } else if (dynSymTabOffset > raw.size() || inferredSymTabSize > raw.size() - dynSymTabOffset) {
-            throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
-        }
-        dynSymTabBound = inferredSymTabSize;
+        dynSymTabBound = symbolCount * symEntSize;
+        if (emptyGnuHashFirstSymbol)
+            maxInferredSymTabBytes = maxSymTabBytes;
     }
     validateSceTableRange(DT_OS_SYMTAB, dynSymTabOffset, dynSymTabSize.value_or(0), "Dynamic symbol table");
 
@@ -488,12 +496,61 @@ RelinkResult RelinkerPipeline::Relink() {
         return relaOff + off;
     };
 
+    bool triedDynsymSectionFallback = false;
+    auto expandDynSymTabBoundFromDynsymSection = [&]() {
+        if (triedDynsymSectionFallback || !emptyGnuHashFirstSymbol || !maxInferredSymTabBytes)
+            return;
+        triedDynsymSectionFallback = true;
+        const FileByteOffset shoff = elfHeader.SectionHeaderOffset;
+        if (shoff == 0 || elfHeader.SectionHeaderEntrySize != kShdrEntrySize)
+            return;
+        std::uint64_t sectionCount = elfHeader.SectionHeaderCount;
+        if (sectionCount == 0) {
+            if (shoff > raw.size() || raw.size() - shoff < kShdrEntrySize)
+                return;
+            std::memcpy(&sectionCount, raw.data() + shoff + kShdrSizeOffset, sizeof(sectionCount));
+        }
+        if (sectionCount <= 1 || sectionCount > raw.size() / kShdrEntrySize)
+            return;
+        const ByteCount tableSize = sectionCount * kShdrEntrySize;
+        if (shoff > raw.size() || tableSize > raw.size() - shoff)
+            return;
+        for (std::uint64_t i = 1; i < sectionCount; ++i) {
+            const FileByteOffset entryOff = shoff + i * kShdrEntrySize;
+            std::uint32_t shType = 0;
+            std::memcpy(&shType, raw.data() + entryOff + kShdrTypeOffset, sizeof(shType));
+            if (shType != SHT_DYNSYM)
+                continue;
+            std::uint64_t shOffset = 0;
+            std::memcpy(&shOffset, raw.data() + entryOff + kShdrFileOffsetOffset, sizeof(shOffset));
+            if (shOffset != dynSymTabOffset)
+                continue;
+            std::uint64_t shEntSize = 0;
+            std::memcpy(&shEntSize, raw.data() + entryOff + kShdrEntSizeOffset, sizeof(shEntSize));
+            if (shEntSize != symEntSize)
+                throw RelinkerException("Invalid symbol table entry size", entryOff + kShdrEntSizeOffset);
+            std::uint64_t shSize = 0;
+            std::memcpy(&shSize, raw.data() + entryOff + kShdrSizeOffset, sizeof(shSize));
+            if (shSize % symEntSize != 0 || shSize / symEntSize < *emptyGnuHashFirstSymbol)
+                throw RelinkerException("Invalid dynamic symbol count", dynSymTabOffset);
+            const std::uint64_t count = shSize / symEntSize;
+            if (count > std::numeric_limits<std::uint32_t>::max() || count > *maxInferredSymTabBytes / symEntSize)
+                throw RelinkerException("Dynamic symbol table: unmapped address", dynSymTabOffset);
+            dynSymTabBound = count * symEntSize;
+            return;
+        }
+    };
+
     auto symbolEntryPos = [&](const std::uint32_t symIdx) -> FileByteOffset {
         const ByteCount off = static_cast<ByteCount>(symIdx) * symEntSize;
         const FileByteOffset symOff = dynSymTabOffset + off;
-        if (symOff < dynSymTabOffset || symOff > raw.size() || raw.size() - symOff < symEntSize
-            || (dynSymTabBound && (off > *dynSymTabBound || symEntSize > *dynSymTabBound - off)))
+        if (symOff < dynSymTabOffset || symOff > raw.size() || raw.size() - symOff < symEntSize)
             throw RelinkerException("Symbol table entry out of bounds", symOff);
+        if (dynSymTabBound && (off > *dynSymTabBound || symEntSize > *dynSymTabBound - off)) {
+            expandDynSymTabBoundFromDynsymSection();
+            if (off > *dynSymTabBound || symEntSize > *dynSymTabBound - off)
+                throw RelinkerException("Symbol table entry out of bounds", symOff);
+        }
         if (symIdx == 0 && std::any_of(raw.begin() + static_cast<std::ptrdiff_t>(symOff), raw.begin() + static_cast<std::ptrdiff_t>(symOff + symEntSize),
                                        [](const std::uint8_t byte) { return byte != 0; }))
             throw RelinkerException("Dynamic symbol table entry 0 is not a null symbol entry", symOff);
