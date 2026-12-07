@@ -1,0 +1,9 @@
+# shader
+
+## change [DIM 2D read of a 2D MSAA T#]
+
+- A [DIM 2D read of a 2D MSAA T#](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) returns sample 0, which is not measured on the console's gfx1013, at an implicit LOD above 0, at an explicit one for texels over 16 bits except formats 22 and 56 in SW_64KB_R_X, or for other formats and swizzle modes; 64- and 128-bit SW_64KB_Z_X texels are not covered: gfx1031 does not address their samples. Such a read is an `image_load` without a mip, `image_sample` or `image_gather4` with any of the `_l`, `_lz`, `_b`, `_d`, `_cd`, `_cl` (no gather), `_o` forms; other accesses (depth compares, `image_load_mip`, `image_get_resinfo`, `image_get_lod`, PCK, BY2/BY4, A16, G16, `image_gather4h`) throw, as does a depth-bits T# (16_UINT, 32_UINT or 32_SINT, Z swizzle). On gfx1031 (RX 6700 XT, HIP), such reads return sample 0 at 2x, 4x and 8x for 8- to 128-bit texels in SW_64KB_R_X and 8- to 32-bit ones in SW_64KB_Z_X (formats 1, 5, 7, 11, 13, 14, 18, 22, 29, 56, 60, 64, 71, 77, 133).
+
+## add Sample and gather forms
+
+- [Sample and gather forms of a DIM 2D read of a 2D MSAA T#](../../../core/shader/recompiler/Optimization/src/ResourceMaterializer.cpp) are measured on RDNA2 (gfx1036, driver 31.0.22044.1) with the hardware oracle, not on gfx1013: through a point sampler each returns the texels an `image_load` of the same T# returns at its position, offset by `_o`, or in its gathered 2x2 footprint, at wave32 and wave64, for formats 5, 56, 60 and 71 at 2x, 4x and 8x in SW_64KB_R_X (`_cd` and the combinations at one count per format), and for formats 56 and 60 at 4x in SW_64KB_Z_X. An `image_load_mip` through such a T# returns sample 0 at mip 0 and other memory at mip 1, and a depth compare of a color T# returns 0, so both stay refused. [SampleMultisampleTarget](../../../core/libs/prx/libSceAgcDriver/tests/execution/SampleMultisampleTarget.cpp) pins them through Vulkan.
