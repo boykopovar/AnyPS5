@@ -50,6 +50,7 @@ struct Http2Handle {
     std::shared_ptr<Http2::Capacity> capacity;
     bool webSocket = false;
     bool hasCompletion = false;
+    std::size_t ownerIndex = ~std::size_t{0};
     std::vector<int> children;
 };
 
@@ -68,19 +69,25 @@ static Http2Handle* FindAnyHandle(int id) {
 }
 
 static void AttachChild(int owner, int childId) {
-    if (auto* parent = FindAnyHandle(owner)) parent->children.push_back(childId);
+    if (auto* parent = FindAnyHandle(owner)) {
+        if (auto* child = FindAnyHandle(childId)) child->ownerIndex = parent->children.size();
+        parent->children.push_back(childId);
+    }
 }
 
 static void DetachChild(int owner, int childId) {
     auto* parent = FindAnyHandle(owner);
-    if (!parent) return;
-    for (std::size_t i = 0; i < parent->children.size(); ++i) {
-        if (parent->children[i] == childId) {
-            parent->children[i] = parent->children.back();
-            parent->children.pop_back();
-            return;
-        }
+    auto* child = FindAnyHandle(childId);
+    if (!parent || !child) return;
+    const std::size_t i = child->ownerIndex;
+    if (i >= parent->children.size() || parent->children[i] != childId) return;
+    const int swappedId = parent->children.back();
+    parent->children[i] = swappedId;
+    parent->children.pop_back();
+    if (swappedId != childId) {
+        if (auto* swapped = FindAnyHandle(swappedId)) swapped->ownerIndex = i;
     }
+    child->ownerIndex = ~std::size_t{0};
 }
 
 static void ReleaseOwnedHandles(int owner, bool terminated) {
@@ -271,8 +278,8 @@ int APS5_VABI sceHttp2DeleteRequest(int req_id) {
         std::lock_guard completionsLock(g_completionsMutex);
         g_completions.erase(req_id);
     }
-    g_handles.erase(req_id);
     DetachChild(owner, req_id);
+    g_handles.erase(req_id);
     return 0;
 }
 
@@ -282,8 +289,8 @@ int APS5_VABI sceHttp2DeleteTemplate(int tmpl_id) {
     if (!tmpl) return ERROR_INVALID_ID;
     const int owner = tmpl->owner;
     ReleaseOwnedHandles(tmpl_id, false);
-    g_handles.erase(tmpl_id);
     DetachChild(owner, tmpl_id);
+    g_handles.erase(tmpl_id);
     return 0;
 }
 
