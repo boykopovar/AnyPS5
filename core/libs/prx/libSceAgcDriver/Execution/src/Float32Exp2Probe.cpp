@@ -10,9 +10,9 @@
 #include <array>
 #include <bit>
 #include <cstring>
-#include <limits>
 #include <mutex>
 #include <span>
+#include <stdexcept>
 #include <vector>
 
 namespace AgcDriver {
@@ -22,6 +22,7 @@ constexpr std::uint32_t Threads = 256;
 constexpr std::uint32_t InputStride = 4;
 constexpr std::uint32_t OutputStride = 16;
 constexpr std::uint32_t Count = 254;
+constexpr std::uint64_t ProbeTimeoutNanos = 10'000'000'000;
 
 alignas(256) constexpr std::array<std::uint32_t, 9> Code{
     0x34020084u, 0x34040086u, 0xe0381000u, 0x80000401u, 0xbf8c3f70u,
@@ -145,11 +146,12 @@ void DispatchProbe(VulkanDevice& device, Graphics::Context context, const Shader
     const auto wait = context.Function<PFN_vkWaitForFences>("vkWaitForFences");
     const auto idle = context.Function<PFN_vkQueueWaitIdle>("vkQueueWaitIdle");
     Check(context.Function<PFN_vkQueueSubmit>("vkQueueSubmit")(context.queue, 1, &submit, submission.fence), "vkQueueSubmit exp2 probe");
-    const auto waited = wait(context.device, 1, &submission.fence, VK_TRUE, std::numeric_limits<std::uint64_t>::max());
+    const auto waited = wait(context.device, 1, &submission.fence, VK_TRUE, ProbeTimeoutNanos);
     if (waited != VK_SUCCESS && waited != VK_ERROR_DEVICE_LOST) {
         const auto drained = idle(context.queue);
         if (drained != VK_SUCCESS && drained != VK_ERROR_DEVICE_LOST) std::terminate();
     }
+    if (waited == VK_TIMEOUT) throw std::runtime_error("f32 exp2 startup probe fence timed out after 10 seconds");
     Check(waited, "vkWaitForFences exp2 probe");
     std::memcpy(outputBytes.data(), destination.Bytes().data(), outputBytes.size());
 }
