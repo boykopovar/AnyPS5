@@ -77,6 +77,23 @@ class FrameTimingReportTest(unittest.TestCase):
                     self.assertIn(str(path), error.getvalue())
                     self.assertEqual(output.getvalue(), '')
 
+    def test_cli_json_and_match(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'frame-timing.log'
+            path.write_text(''.join(LOG))
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = frame_timing_report.main([str(path), '--to', '1', '--match', 'Async.', '--json'])
+            self.assertEqual(status, 0)
+            report = json.loads(output.getvalue())
+            self.assertEqual(report['frames'], 2)
+            self.assertEqual([row['stage'] for row in report['stages']], ['Async.Graphics.Draw.total'])
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                status = frame_timing_report.main([str(path), '--from', '10'])
+            self.assertEqual(status, 1)
+            self.assertIn('0 frames', output.getvalue())
+
     def test_cli_rejects_truncated_frame_records(self):
         complete = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)')])
         broken = frame(1016.0, [('Driver.Draw.total', '(10,7.000,2.000)'),
@@ -97,23 +114,6 @@ class FrameTimingReportTest(unittest.TestCase):
                     self.assertEqual(status.exception.code, 2)
                     self.assertIn(f'line 3: {message}', error.getvalue())
                     self.assertEqual(output.getvalue(), '')
-
-    def test_cli_json_and_match(self):
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / 'frame-timing.log'
-            path.write_text(''.join(LOG))
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                status = frame_timing_report.main([str(path), '--to', '1', '--match', 'Async.', '--json'])
-            self.assertEqual(status, 0)
-            report = json.loads(output.getvalue())
-            self.assertEqual(report['frames'], 2)
-            self.assertEqual([row['stage'] for row in report['stages']], ['Async.Graphics.Draw.total'])
-            output = io.StringIO()
-            with contextlib.redirect_stdout(output):
-                status = frame_timing_report.main([str(path), '--from', '10'])
-            self.assertEqual(status, 1)
-            self.assertIn('0 frames', output.getvalue())
 
 
 if __name__ == '__main__':
