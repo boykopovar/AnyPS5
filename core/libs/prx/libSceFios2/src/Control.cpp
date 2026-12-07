@@ -8,6 +8,7 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -134,6 +135,27 @@ bool OverlayTakesSource(std::uint8_t type, std::int32_t flag, const std::string&
     return !originalStat.modificationDate || sourceStat.modificationDate > originalStat.modificationDate;
 }
 
+std::optional<std::string> OverlayTarget(const std::string& path, std::int32_t flag) {
+    const auto overlays = OverlaySnapshot();
+    const std::string normalized = NormalizeOverlayPath(path);
+    for (const auto& overlay : *overlays) {
+        const std::string& destination = overlay.destination;
+        if (!normalized.starts_with(destination)) continue;
+        std::string_view suffix = std::string_view(normalized).substr(destination.size());
+        if (!suffix.empty() && destination != "/") {
+            if (suffix.front() != '/') continue;
+            suffix.remove_prefix(1);
+        }
+        std::string candidate = overlay.source;
+        if (!suffix.empty()) {
+            if (candidate != "/") candidate += '/';
+            candidate += suffix;
+        }
+        if (OverlayTakesSource(overlay.type, flag, candidate, normalized)) return candidate;
+    }
+    return std::nullopt;
+}
+
 struct PsarcDescriptor {
     std::uint64_t size;
     std::uint64_t workBufferSize;
@@ -173,6 +195,13 @@ void ClearIOFilters() {
     g_ioFilters.fill({});
     const std::lock_guard cacheLock(g_cacheFiltersMutex);
     g_cacheFilters.clear();
+}
+}
+
+namespace Fios {
+std::string ResolveOverlay(const std::string& path, std::int32_t flag) {
+    auto target = OverlayTarget(path, flag);
+    return target ? std::move(*target) : path;
 }
 }
 
@@ -474,7 +503,7 @@ std::int64_t APS5_VABI sceFiosCacheContainsFileSync(const char* path, std::uint6
     Fios::OpInfo info;
     if (const std::int32_t error = Fios::CopyPath(path, info.path)) return error;
     SceFiosStat stat{};
-    if (const std::int32_t error = Fios::StatPath(info.path, stat)) return error;
+    if (const std::int32_t error = Fios::StatPath(Fios::ResolveOverlay(info.path, 0), stat)) return error;
     if ((stat.statFlags & SCE_FIOS_STAT_DIRECTORY) != 0) return SCE_FIOS_ERROR_NOT_A_FILE;
     return SCE_FIOS_OK;
 }
@@ -559,25 +588,9 @@ int APS5_VABI sceFiosOverlayResolveSync(std::int32_t flag, const char* path, cha
     if (copyError != 0) return SCE_FIOS_ERROR_PATH_TOO_LONG;
     if (!Fios::CopyOut(result, input.c_str(), input.size() + 1)) return SCE_FIOS_ERROR_BAD_PTR;
     if (flag != 0 && flag != 1) return SCE_FIOS_ERROR_BAD_RESOLVE_FLAG;
-    const auto overlays = OverlaySnapshot();
-    const std::string normalized = NormalizeOverlayPath(input);
-    for (const auto& overlay : *overlays) {
-        const std::string& destination = overlay.destination;
-        if (!normalized.starts_with(destination)) continue;
-        std::string_view suffix = std::string_view(normalized).substr(destination.size());
-        if (!suffix.empty() && destination != "/") {
-            if (suffix.front() != '/') continue;
-            suffix.remove_prefix(1);
-        }
-        std::string candidate = overlay.source;
-        if (!suffix.empty()) {
-            if (candidate != "/") candidate += '/';
-            candidate += suffix;
-        }
-        if (!OverlayTakesSource(overlay.type, flag, candidate, normalized)) continue;
-        if (candidate.size() + 1 > capacity) return SCE_FIOS_ERROR_PATH_TOO_LONG;
-        if (!Fios::CopyOut(result, candidate.c_str(), candidate.size() + 1)) return SCE_FIOS_ERROR_BAD_PTR;
-        break;
+    if (const auto candidate = OverlayTarget(input, flag)) {
+        if (candidate->size() + 1 > capacity) return SCE_FIOS_ERROR_PATH_TOO_LONG;
+        if (!Fios::CopyOut(result, candidate->c_str(), candidate->size() + 1)) return SCE_FIOS_ERROR_BAD_PTR;
     }
     return SCE_FIOS_OK;
 }

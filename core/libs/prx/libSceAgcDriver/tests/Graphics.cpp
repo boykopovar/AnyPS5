@@ -1294,7 +1294,7 @@ void ShaderStageTests() {
         const auto state = AgcDriver::Graphics::DecodeState(fast);
         Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.vertexWaveSize == 32 && state.stages.mesh, "a fast-launch draw did not decode as wave32 geometry");
         const auto& mesh = *state.stages.mesh;
-        Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 1 && mesh.verticesPerGroup == 1 && mesh.maxVertices == 32 && mesh.maxPrimitives == 64 && mesh.threadsPerGroup == 64 && mesh.ldsSizeDwords == 128, "a fast-launch subgroup did not decode as one point amplified by PRIM_AMP_FACTOR");
+        Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 1 && mesh.verticesPerGroup == 1 && mesh.maxVertices == 32 && mesh.maxPrimitives == 64 && mesh.threadsPerGroup == 64 && mesh.ldsSizeDwords == 128 && mesh.verticesPerPrimitive == 32, "a fast-launch subgroup did not decode as one point amplified by PRIM_AMP_FACTOR");
         fast.context[0x29b] = 1;
         const auto fastLines = AgcDriver::Graphics::DecodeState(fast);
         Require(fastLines.stages.mesh->outputPrimitiveSize == 2 && fastLines.stages.mesh->maxPrimitives == 64 && AgcDriver::Graphics::RasterPrimitiveOf(fastLines) == ShaderRecompiler::RasterPrimitive::Line, "a fast-launch line strip did not take its line count from PRIM_AMP_FACTOR");
@@ -1329,11 +1329,11 @@ void ShaderStageTests() {
         auto state = AgcDriver::Graphics::DecodeState(lines);
         Require(state.stages.path == AgcDriver::Graphics::ShaderPath::Geometry && state.stages.mesh && AgcDriver::Graphics::RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Line, "a geometry program that outputs line strips did not decode as geometry rasterized as lines");
         auto mesh = *state.stages.mesh;
-        Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 51 && mesh.verticesPerGroup == 51 && mesh.maxVertices == 255 && mesh.maxPrimitives == 255 && mesh.threadsPerGroup == 256 && mesh.outputPrimitiveSize == 2, "a line-strip subgroup did not decode as 51 points with a line slot per output vertex");
+        Require(mesh.inputPrimitive == 1 && mesh.primitivesPerGroup == 51 && mesh.verticesPerGroup == 51 && mesh.maxVertices == 255 && mesh.maxPrimitives == 255 && mesh.threadsPerGroup == 256 && mesh.outputPrimitiveSize == 2 && mesh.verticesPerPrimitive == 5, "a line-strip subgroup did not decode as 51 points with a line slot per output vertex");
         lines.context[0x29b] = 2;
         state = AgcDriver::Graphics::DecodeState(lines);
         mesh = *state.stages.mesh;
-        Require(mesh.maxPrimitives == 153 && mesh.threadsPerGroup == 256 && mesh.outputPrimitiveSize == 3 && AgcDriver::Graphics::RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Triangle, "the triangle-strip subgroup of the same draw changed");
+        Require(mesh.maxPrimitives == 153 && mesh.threadsPerGroup == 256 && mesh.outputPrimitiveSize == 3 && mesh.verticesPerPrimitive == 5 && AgcDriver::Graphics::RasterPrimitiveOf(state) == ShaderRecompiler::RasterPrimitive::Triangle, "the triangle-strip subgroup of the same draw changed");
         Require(mesh.provokingVertex == 0, "a first-vertex geometry draw does not take its flat inputs and layer from the first vertex of each output primitive");
         const auto raster = lines.context.at(0x205);
         lines.context[0x205] = raster | (1u << 19u);
@@ -2872,6 +2872,43 @@ void DepthStencilTests() {
         Require(AgcDriver::Graphics::HtileMetadataBytes({512, 512}) == 0x4000u && AgcDriver::Graphics::HtileMetadataBytes({256, 256}) == 0x4000u && AgcDriver::Graphics::HtileMetadataBytes({2048, 1152}) == 0x30000u && AgcDriver::Graphics::HtileMetadataBytes({4096, 4096}) == 0x100000u, "a PS4 HTILE is 16 KiB per 512x512 block");
         Require(HtileFillCovers(0x10000, {512, 512}, 0x10000, 0x4000) && !HtileFillCovers(0x10000, {512, 512}, 0x10000, 0x3ffc), "a 16 KiB fill covers the HTILE of a 512x512 PS4 depth target");
         ShaderRecompiler::SetGcnGuestShaders(false);
+    }
+    {
+        auto ps4 = queue;
+        ps4.context[0x08e] = 0u;
+        ps4.context[0x010] = 0xa0102007u;
+        ps4.context[0x011] = 0x00306001u;
+        for (const auto offset : {0x012u, 0x014u}) ps4.context[offset] = 0x10080u;
+        for (const auto offset : {0x013u, 0x015u}) ps4.context[offset] = 0x20080u;
+        ps4.context[0x016] = (239u << 11u) | 223u;
+        ps4.context[0x017] = 1792u * 2048u / 64u - 1u;
+        ShaderRecompiler::SetGcnGuestShaders(true);
+        struct Restore {
+            ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
+        } restore;
+        std::vector<AgcDriver::Graphics::RegisterRead> reads;
+        const auto decoded = [&] {
+            const AgcDriver::Graphics::RegisterReadLogScope logScope(&reads);
+            return AgcDriver::Graphics::DecodeState(ps4);
+        }();
+        for (const auto read : reads) Require(AgcDriver::Graphics::DrawKeyCovers(read), "DrawKeyRegisters lacks a PS4 depth register the decoder reads: " + std::to_string(read.offset));
+        Require(std::ranges::any_of(reads, [](const auto& read) { return read.offset == 0x017u; }), "the PS4 depth decoder did not read DB_DEPTH_SLICE");
+        const auto& depth = decoded.depth;
+        Require(depth && depth->gcn && depth->samples == 2u && depth->extent.width == 1792u && depth->extent.height == 1920u, "a 2-sample PS4 depth target lost its sample count or DB_DEPTH_SIZE extent");
+        Require(depth->address == 0x1008000u && depth->stencilAddress == 0x2008000u && depth->pipeBankXor == 0u, "a multisampled PS4 depth target lost the low bits of its 256-byte bases to a PS5 pipe and bank XOR");
+        Require(depth->gcnSliceTiles == 1792u * 2048u / 64u, "a PS4 depth target did not take its slice size from DB_DEPTH_SLICE");
+        Require(depth->gcnDepthTileIndex == 1u && depth->gcnStencilTileIndex == 3u, "a PS4 depth target did not take its tile mode indices from DB_Z_INFO and DB_STENCIL_INFO");
+        Require(depth->gcnDepthTileSplit == 1u && depth->gcnStencilTileSplit == 3u, "a PS4 depth target did not take its tile splits from DB_Z_INFO and DB_STENCIL_INFO");
+        Require(AgcDriver::Graphics::DepthPlaneBytes(*depth, 4u) == 1792ull * 2048u * 4u * 2u && AgcDriver::Graphics::DepthPlaneBytes(*depth, 1u) == 1792ull * 2048u * 2u, "a PS4 multisampled plane is not sized from DB_DEPTH_SLICE");
+        ps4.context.erase(0x017);
+        const auto fallback = *AgcDriver::Graphics::DecodeState(ps4).depth;
+        Require(fallback.gcnSliceTiles == 1792u / 8u * (1920u / 8u), "a PS4 depth target without DB_DEPTH_SLICE did not fall back to its DB_DEPTH_SIZE tiles");
+        Require(AgcDriver::Graphics::DepthPlaneBytes(fallback, 1u) == 1792ull * 1920u * 2u && AgcDriver::Graphics::MultisampledDepthBytes_nid_no_patch(fallback.extent, 1u, 2u) != AgcDriver::Graphics::DepthPlaneBytes(fallback, 1u), "a PS4 multisampled stencil plane without DB_DEPTH_SLICE is not sized from its DB_DEPTH_SIZE tiles");
+        auto ps5 = fallback;
+        ps5.gcn = false;
+        Require(AgcDriver::Graphics::DepthPlaneBytes(ps5, 4u) == AgcDriver::Graphics::MultisampledDepthBytes_nid_no_patch(ps5.extent, 4u, 2u), "a multisampled PS5 plane is not sized as before");
+        ps5.samples = 1u;
+        Require(AgcDriver::Graphics::DepthPlaneBytes(ps5, 4u) == AgcDriver::Graphics::DepthSliceBytes(ps5.extent, 4u), "a one-sample plane is not sized as before");
     }
     Require(state.renderExtent.width == 4 && state.renderExtent.height == 2, "render extent ignores the depth surface");
     Require(!state.depthTest && !state.depthWrite && state.stencilTest, "depth/stencil enables changed");
@@ -11422,7 +11459,60 @@ void registeredReadableCoverTests() {
     Require(RegisteredReadableEnd(base) == base + block, "RegisteredReadableEnd missed a gpu-only allocation");
     remove(0);
     remove(1);
+    add(0, true);
+    const std::weak_ptr<const GuestAllocations::Range> held = GuestAllocations::GuestAllocationsLookup_nid_postfix(base, false);
+    Require(RegisteredReadableCovers(base, block, &pieces) && pieces.size() == 1 && RegisteredReadableEnd(base) == base + block, "a registered allocation must be covered");
+    Require(held.use_count() == 1, "a registered query kept a reference to the range it answered for");
+    remove(0);
     ::operator delete(memory, std::align_val_t{block});
+}
+
+struct RetiringCover {
+    std::uint64_t base = 0;
+    std::size_t bytes = 0;
+    std::shared_ptr<const GuestAllocations::Range> pin;
+    bool waited = false;
+    bool retired = false;
+    bool covered = false;
+};
+
+RetiringCover retiringCover;
+
+bool coverWhileRetiring(std::uintptr_t address, std::size_t) {
+    using namespace AgcDriver::Graphics;
+    if (address != retiringCover.base || retiringCover.pin == nullptr) return false;
+    retiringCover.waited = true;
+    {
+        const auto lease = GuestAllocations::GuestAllocationsAcquire_nid_postfix();
+        retiringCover.retired = std::none_of(lease.begin(), lease.end(), [](const auto& range) { return range->address == retiringCover.base; });
+    }
+    std::vector<RegisteredPiece> pieces;
+    retiringCover.covered = RegisteredReadableCovers(retiringCover.base, retiringCover.bytes, &pieces) && pieces.size() == 1 && pieces[0].address == retiringCover.base && RegisteredReadableEnd(retiringCover.base) == retiringCover.base + retiringCover.bytes;
+    retiringCover.pin.reset();
+    return true;
+}
+
+void registeredReadableRetiringTests() {
+    using namespace AgcDriver::Graphics;
+    constexpr std::size_t block = 65536;
+    auto* memory = static_cast<std::byte*>(::operator new(block, std::align_val_t{block}));
+    const auto base = reinterpret_cast<std::uint64_t>(memory);
+    auto* adding = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+    GuestAllocations::GuestAllocationsAdd_nid_postfix(adding, memory, block, true, true, true);
+    GuestAllocations::GuestAllocationsEnd_nid_postfix(adding);
+    retiringCover = {base, block, GuestAllocations::GuestAllocationsLookup_nid_postfix(base, false)};
+    Require(retiringCover.pin != nullptr && retiringCover.pin->address == base, "a registered allocation must be found");
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(&coverWhileRetiring);
+    auto* removing = GuestAllocations::GuestAllocationsBegin_nid_postfix();
+    GuestAllocations::GuestAllocationsRemove_nid_postfix(removing, memory);
+    GuestAllocations::GuestAllocationsEnd_nid_postfix(removing);
+    GuestAllocations::GuestAllocationsSetPinWaiter_nid_postfix(nullptr);
+    Require(retiringCover.waited, "a removal of a pinned allocation did not wait for the pin");
+    Require(retiringCover.retired, "a pinned allocation being removed must leave new leases");
+    Require(retiringCover.covered, "an allocation a removal waits on must stay covered for registered queries");
+    Require(!RegisteredReadableCovers(base, block), "a removed allocation must not be covered once its pin is gone");
+    ::operator delete(memory, std::align_val_t{block});
+    std::puts("registered readable retiring tests passed");
 }
 
 std::size_t VariableBuiltIns(const ShaderRecompiler::RecompileResult& result, spv::BuiltIn builtin) {
@@ -13167,15 +13257,30 @@ void unorm10_11_11TargetTests() {
     for (const auto replace : {0x40010001u, 0x60050001u}) {
         changed.context[0x1e0] = replace;
         const auto replaced = AgcDriver::Graphics::DecodeState(changed);
-        Require(replaced.blends.size() == 1 && !replaced.blends[0].blendEnable && replaced.color.packing == ColorExportPacking::Unorm10_11_11, "a blend that writes the source color into a 10_11_11 unorm target was refused or kept blending");
+        Require(replaced.blends.size() == 1 && !replaced.blends[0].blendEnable && replaced.color.packing == ColorExportPacking::Unorm10_11_11 && replaced.color.mergeBlend == 0u && replaced.color.partialWriteMask == 0u && replaced.blends[0].colorWriteMask == state.blends[0].colorWriteMask, "a blend that writes the source color into a 10_11_11 unorm target was refused or kept blending");
     }
-    changed.context[0x1e0] = 0x40010101u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into a 10_11_11 unorm color target");
-    changed.context[0x1e0] = 0x40010005u;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "blending into a 10_11_11 unorm color target");
+    changed.context[0x1e0] = 0x40050504u;
+    for (std::uint32_t i = 0; i < 4; ++i) changed.context[0x105 + i] = 0;
+    const auto blended = AgcDriver::Graphics::DecodeState(changed);
+    Require(blended.color.mergeBlend == 0x40000504u && blended.color.partialWriteMask == 0xffffffffu && !blended.blends[0].blendEnable && blended.blends[0].colorWriteMask == 0u, "a source-over blend into a 10_11_11 unorm target did not decode as a blending merge of the whole word");
+    const auto blendedMerges = AgcDriver::Graphics::ExportTargetMerges(blended);
+    Require(blendedMerges.size() == 1u, "the 10_11_11 unorm blend did not produce one target merge");
+    const auto& blendedMerge = blendedMerges.front();
+    Require(blendedMerge.mask == 0xffffffffu && blendedMerge.packing == ColorExportPacking::Unorm10_11_11 && blendedMerge.blendControl == 0x40000504u, "the 10_11_11 unorm blend did not reach the pixel shader's target merge");
+    for (const auto control : {0x40010101u, 0x40010005u}) {
+        auto acceptedQueue = queue;
+        for (std::uint32_t i = 0; i < 4; ++i) acceptedQueue.context[0x105 + i] = 0;
+        acceptedQueue.context[0x1e0] = control;
+        const auto accepted = AgcDriver::Graphics::DecodeState(acceptedQueue);
+        const auto equation = control == 0x40010101u ? 0x40000101u : 0x40000005u;
+        const auto merges = AgcDriver::Graphics::ExportTargetMerges(accepted);
+        Require(accepted.color.mergeBlend == equation && accepted.color.partialWriteMask == 0xffffffffu && !accepted.blends[0].blendEnable && accepted.blends[0].colorWriteMask == 0u && merges.size() == 1u && merges[0].packing == ColorExportPacking::Unorm10_11_11 && merges[0].blendControl == equation && merges[0].mask == 0xffffffffu, "an additive or inverse-source-alpha 10_11_11 unorm blend lost its exact packed merge equation");
+    }
     changed = queue;
     changed.context[0x8e] = 3;
-    expectFailure([&] { AgcDriver::Graphics::DecodeState(changed); }, "partial writes of a 10_11_11 unorm color target");
+    const auto partial = AgcDriver::Graphics::DecodeState(changed);
+    Require(partial.color.partialWriteMask == 0x003fffffu && partial.color.mergeBlend == 0u && partial.blends[0].colorWriteMask == 0u, "a red and green write of a 10_11_11 unorm target did not merge into the word's low 22 bits");
+    Require(AgcDriver::Graphics::PackedWriteMask(ColorExportPacking::Unorm10_11_11, 0xe4u, 4u) == 0xffc00000u, "blue of a 10_11_11 unorm target is not the word's top 10 bits");
     changed.context[0x8e] = 7;
     Require(AgcDriver::Graphics::DecodeState(changed).color.packing == ColorExportPacking::Unorm10_11_11, "an RGB write of a 10_11_11 unorm target was refused");
     for (const auto format : {5u, 6u}) {
@@ -16574,6 +16679,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::string_view(argv[1]) == "--descriptor-cache") {
             descriptorCacheTests();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--registered-readable-retiring") {
+            registeredReadableRetiringTests();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--unused-viewport-depth") {
