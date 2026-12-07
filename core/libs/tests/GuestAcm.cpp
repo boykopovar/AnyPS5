@@ -53,6 +53,321 @@ static void TestRingAdvance() {
 
 constexpr int BadContext = static_cast<int>(0x81940002);
 constexpr int BadPointer = static_cast<int>(0x81940006);
+constexpr int BatchFull = static_cast<int>(0x81940009);
+constexpr int BadAlignment = static_cast<int>(0x8194000A);
+
+static void TestAudio3dChainEncoders() {
+    const auto qword = [](const std::byte* base, std::size_t pos) {
+        std::uint64_t val = 0;
+        std::memcpy(&val, base + pos, sizeof(val));
+        return val;
+    };
+    const auto dword = [](const std::byte* base, std::size_t pos) {
+        std::uint32_t val = 0;
+        std::memcpy(&val, base + pos, sizeof(val));
+        return val;
+    };
+    const auto single = [](const std::byte* base, std::size_t pos) {
+        float val = 0.0f;
+        std::memcpy(&val, base + pos, sizeof(val));
+        return val;
+    };
+    const auto address = [](const void* ptr) {
+        return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(ptr));
+    };
+
+    alignas(128) std::byte commands[512]{};
+    alignas(128) std::byte activateBuf[256]{};
+    alignas(128) std::byte inputBuf[256]{};
+    alignas(128) std::byte outputBuf[256]{};
+    alignas(128) std::byte delayBuf0[128]{};
+    alignas(128) std::byte delayBuf1[128]{};
+    alignas(128) std::byte state[0x80]{};
+    const void* delayBuffers[2]{delayBuf0, delayBuf1};
+
+    alignas(16) std::byte chain[0x80]{};
+    const std::int32_t maxChannels = 4;
+    const std::uint32_t chain0c = 0x11223344u;
+    const std::uint64_t chain20 = address(activateBuf);
+    const std::uint64_t chain30 = 0xAABBCCDDEEFF0011ull;
+    const std::uint16_t chain50 = 0x100u;
+    const std::uint16_t chain58 = 0x18u;
+    const std::uint32_t chain5c = 0x00556677u;
+    const std::uint32_t chain60 = 0x008899AAu;
+    std::memcpy(chain + 0x08, &maxChannels, sizeof(maxChannels));
+    std::memcpy(chain + 0x0c, &chain0c, sizeof(chain0c));
+    std::memcpy(chain + 0x20, &chain20, sizeof(chain20));
+    std::memcpy(chain + 0x30, &chain30, sizeof(chain30));
+    chain[0x40] = std::byte{1};
+    chain[0x41] = std::byte{0x21};
+    chain[0x42] = std::byte{0x22};
+    chain[0x44] = std::byte{0x44};
+    chain[0x45] = std::byte{0x45};
+    chain[0x46] = std::byte{0x31};
+    chain[0x47] = std::byte{0x32};
+    chain[0x48] = std::byte{0x51};
+    chain[0x49] = std::byte{0x52};
+    chain[0x4a] = std::byte{0x61};
+    chain[0x4b] = std::byte{0x62};
+    chain[0x4c] = std::byte{0x4c};
+    std::memcpy(chain + 0x50, &chain50, sizeof(chain50));
+    std::memcpy(chain + 0x58, &chain58, sizeof(chain58));
+    std::memcpy(chain + 0x5c, &chain5c, sizeof(chain5c));
+    std::memcpy(chain + 0x60, &chain60, sizeof(chain60));
+
+    auto* const badBatch = reinterpret_cast<AcmBatchInfo*>(0x10);
+    const void* const badPtr = reinterpret_cast<const void*>(0x10);
+    AcmBatchInfo batch{commands, 0, sizeof(commands)};
+
+    std::memset(commands, 0xCC, sizeof(commands));
+    Require(sceAcmChain_Audio3dPO1_Clear(nullptr, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Clear(&batch, 0, nullptr) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Clear(&batch, 2, chain) == BadPointer);
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO1_Clear(badBatch, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Clear(&batch, 0, badPtr) == BadPointer);
+    Require(errno == 71);
+    batch = {commands, 0, 15};
+    Require(sceAcmChain_Audio3dPO1_Clear(&batch, 0, chain) == BatchFull && batch.offset == 0);
+    Require(commands[0] == std::byte{0xCC});
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_Clear(&batch, 0, chain) == 0 && batch.offset == 16);
+    Require(qword(commands, 0) == 0x210Aull && qword(commands, 8) == 0x0100210Aull);
+    Require(sceAcmChain_Audio3dPO1_Clear(&batch, 1, chain) == 0 && batch.offset == 32);
+    Require(qword(commands, 16) == 0x220Aull && qword(commands, 24) == 0x0100220Aull);
+
+    std::memset(commands, 0xCC, sizeof(commands));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_Activate(nullptr, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, nullptr) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 2, chain) == BadPointer);
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO1_Activate(badBatch, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, badPtr) == BadPointer);
+    Require(errno == 71);
+    std::uint64_t zero64 = 0;
+    std::memcpy(chain + 0x20, &zero64, sizeof(zero64));
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, chain) == BadPointer);
+    const std::uint64_t unalignedPtr = chain20 + 4;
+    std::memcpy(chain + 0x20, &unalignedPtr, sizeof(unalignedPtr));
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, chain) == BadAlignment);
+    std::memcpy(chain + 0x20, &chain20, sizeof(chain20));
+    const std::uint16_t unalignedSize = 0x40u;
+    std::memcpy(chain + 0x50, &unalignedSize, sizeof(unalignedSize));
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, chain) == BadAlignment);
+    const std::uint64_t wrapPtr = (~std::uint64_t{0}) - 0x7full;
+    const std::uint16_t wrapSize = 0x80u;
+    std::memcpy(chain + 0x20, &wrapPtr, sizeof(wrapPtr));
+    std::memcpy(chain + 0x50, &wrapSize, sizeof(wrapSize));
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, chain) == BadPointer && batch.offset == 0 && commands[0] == std::byte{0xCC});
+    const std::uint16_t wrapSizeNonZero = 0x100u;
+    std::memcpy(chain + 0x50, &wrapSizeNonZero, sizeof(wrapSizeNonZero));
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, chain) == BadPointer && batch.offset == 0 && commands[0] == std::byte{0xCC});
+    std::memcpy(chain + 0x20, &chain20, sizeof(chain20));
+    std::memcpy(chain + 0x50, &chain50, sizeof(chain50));
+    for (const std::size_t shortSize : {std::size_t{16}, std::size_t{24}, std::size_t{48}, std::size_t{55}}) {
+        batch = {commands, 0, shortSize};
+        Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, chain) == BatchFull && batch.offset == 0);
+        Require(commands[0] == std::byte{0xCC});
+    }
+    for (const std::size_t shortSize : {std::size_t{8}, std::size_t{16}, std::size_t{23}}) {
+        batch = {commands, 0, shortSize};
+        Require(sceAcmChain_Audio3dPO1_Activate(&batch, 1, chain) == BatchFull && batch.offset == 0);
+        Require(commands[0] == std::byte{0xCC});
+    }
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, chain) == 0 && batch.offset == 56);
+    Require(qword(commands, 0) == 0x200ull && qword(commands, 8) == 0x510Full);
+    Require(qword(commands, 16) == 0x4C00010002ull && qword(commands, 24) == chain20);
+    Require(qword(commands, 32) == 0x4C01010002ull && qword(commands, 40) == chain20 + 0x100);
+    Require(qword(commands, 48) == 0x80Aull);
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 1, chain) == 0 && batch.offset == 24);
+    Require(qword(commands, 0) == 0x200ull && qword(commands, 8) == 0x520Full && qword(commands, 16) == 0x80Aull);
+    const std::uint16_t zero16 = 0;
+    std::memcpy(chain + 0x50, &zero16, sizeof(zero16));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_Activate(&batch, 0, chain) == 0 && batch.offset == 24);
+    Require(qword(commands, 0) == 0x200ull && qword(commands, 8) == 0x510Full && qword(commands, 16) == 0x80Aull);
+    std::memcpy(chain + 0x50, &chain50, sizeof(chain50));
+
+    std::memset(commands, 0xCC, sizeof(commands));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_Output(nullptr, outputBuf, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, nullptr, 0, chain) == BadPointer && batch.offset == 0 && commands[0] == std::byte{0xCC});
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, nullptr, 1, chain) == BadPointer && batch.offset == 0 && commands[0] == std::byte{0xCC});
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, outputBuf, 0, nullptr) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, outputBuf, 2, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, outputBuf + 4, 0, chain) == BadAlignment);
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, reinterpret_cast<void*>((~std::uintptr_t{0}) - 0xfffu), 0, chain) == BadPointer && batch.offset == 0 && commands[0] == std::byte{0xCC});
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, reinterpret_cast<void*>((~std::uintptr_t{0}) - 0x7ffu), 0, chain) == BadPointer && batch.offset == 0 && commands[0] == std::byte{0xCC});
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO1_Output(badBatch, outputBuf, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, outputBuf, 0, badPtr) == BadPointer);
+    Require(errno == 71);
+    batch = {commands, 0, 31};
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, outputBuf, 0, chain) == BatchFull && batch.offset == 0);
+    Require(commands[0] == std::byte{0xCC});
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, outputBuf, 0, chain) == 0 && batch.offset == 32);
+    Require(qword(commands, 0) == 0x6100000004ull && qword(commands, 8) == address(outputBuf));
+    Require(qword(commands, 16) == 0x6101000004ull && qword(commands, 24) == address(outputBuf) + 0x1000);
+    Require(sceAcmChain_Audio3dPO1_Output(&batch, outputBuf, 1, chain) == 0 && batch.offset == 64);
+    Require(qword(commands, 32) == 0x6200000004ull && qword(commands, 48) == 0x6201000004ull);
+
+    std::memset(commands, 0xCC, sizeof(commands));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO2_Activate(nullptr, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_Activate(&batch, 0, nullptr) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_Activate(&batch, 2, chain) == BadPointer);
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO2_Activate(badBatch, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_Activate(&batch, 0, badPtr) == BadPointer);
+    Require(errno == 71);
+    batch = {commands, 0, 15};
+    Require(sceAcmChain_Audio3dPO2_Activate(&batch, 0, chain) == BatchFull && batch.offset == 0);
+    Require(commands[0] == std::byte{0xCC});
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO2_Activate(&batch, 0, chain) == 0 && batch.offset == 16);
+    Require(qword(commands, 0) == 0x300ull && qword(commands, 8) == 0x310Full);
+    Require(sceAcmChain_Audio3dPO2_Activate(&batch, 1, chain) == 0 && batch.offset == 32);
+    Require(qword(commands, 16) == 0x300ull && qword(commands, 24) == 0x320Full);
+
+    std::memset(commands, 0xCC, sizeof(commands));
+    std::memset(state, 0x5A, sizeof(state));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(nullptr, 0, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, -1, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 4, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 0, nullptr, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 0, inputBuf, nullptr, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0, nullptr) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 2, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 3, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 1, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0x40, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 0, inputBuf + 4, state, 1.0f, 0, chain) == BadAlignment);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 0, inputBuf, state + 4, 1.0f, 0, chain) == BadAlignment);
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(badBatch, 0, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0, badPtr) == BadPointer);
+    Require(errno == 71);
+    batch = {commands, 0, 23};
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0, chain) == BatchFull && batch.offset == 0);
+    Require(commands[0] == std::byte{0xCC} && state[0] == std::byte{0x5A});
+    float prevGain = 1.0f;
+    std::memcpy(state + 0x28, &prevGain, sizeof(prevGain));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 1, 2, 3, inputBuf, state, 3.0f, 2, chain) == 0 && batch.offset == 24);
+    Require(dword(state, 0x00) == 144u && single(state, 0x24) == 0.0078125f && single(state, 0x28) == 3.0f);
+    Require(qword(state, 0x50) == address(inputBuf) && qword(state, 0x60) == chain30 && dword(state, 0x68) == ((2u << 16) | chain0c));
+    Require(qword(commands, 0) == 0x0000000100000006ull && qword(commands, 8) == address(state) && qword(commands, 16) == 0x450Aull);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&batch, 0, 1, 1, inputBuf, state, 2.0f, 1, chain) == 0 && batch.offset == 48);
+    Require(dword(state, 0x00) == 48u && single(state, 0x24) == 0.0f && single(state, 0x28) == 2.0f);
+    Require(dword(state, 0x68) == ((1u << 16) | chain0c));
+
+    std::memset(commands, 0xCC, sizeof(commands));
+    std::memset(state, 0x5A, sizeof(state));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(nullptr, 0, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 2, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, nullptr, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, nullptr, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0, nullptr) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 2, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 3, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 1, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0x40, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf + 4, state, 1.0f, 0, chain) == BadAlignment);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, state + 4, 1.0f, 0, chain) == BadAlignment);
+    chain[0x40] = std::byte{0};
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    chain[0x40] = std::byte{1};
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(badBatch, 0, 0, 0, inputBuf, state, 1.0f, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0, badPtr) == BadPointer);
+    Require(errno == 71);
+    batch = {commands, 0, 23};
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, state, 1.0f, 0, chain) == BatchFull && batch.offset == 0);
+    Require(commands[0] == std::byte{0xCC} && state[0] == std::byte{0x5A});
+    std::memcpy(state + 0x28, &prevGain, sizeof(prevGain));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 1, 1, 1, inputBuf, state, 5.0f, 0, chain) == 0 && batch.offset == 24);
+    Require(dword(state, 0x00) == 1u && single(state, 0x24) == 0.015625f && single(state, 0x28) == 5.0f);
+    Require(qword(state, 0x50) == address(inputBuf) && dword(state, 0x68) == ((1u << 31) | (chain5c ^ chain0c)));
+    Require(qword(commands, 0) == 0x0000000100000006ull && qword(commands, 8) == address(state) && qword(commands, 16) == 0x440Aull);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 0, 0, inputBuf, state, 2.0f, 1, chain) == 0 && batch.offset == 48);
+    Require(dword(state, 0x00) == 0u && single(state, 0x24) == 0.0f && single(state, 0x28) == 2.0f);
+    Require(dword(state, 0x68) == ((1u << 16) | (chain5c ^ chain0c)));
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 1, 0, inputBuf, state, 2.0f, 0, chain) == 0 && batch.offset == 72);
+    Require(dword(state, 0x68) == (chain5c ^ chain0c));
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 0, 2, 0, inputBuf, state, 2.0f, 0, chain) == 0 && batch.offset == 96);
+    Require(dword(state, 0x68) == (chain5c ^ chain0c));
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&batch, 1, 2, 1, inputBuf, state, 2.0f, 0, chain) == 0 && batch.offset == 120);
+    Require(dword(state, 0x68) == ((1u << 31) | (chain5c ^ chain0c)));
+
+    std::memset(commands, 0xCC, sizeof(commands));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(nullptr, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, nullptr, outputBuf, delayBuffers, 0, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, nullptr, delayBuffers, 0, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, nullptr, 0, 0, chain) == BadPointer);
+    const void* nullDelay0[2]{nullptr, delayBuf1};
+    const void* nullDelay1[2]{delayBuf0, nullptr};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, nullDelay0, 0, 0, chain) == BadPointer && batch.offset == 0 && batch.buffer_size == sizeof(commands) && commands[0] == std::byte{0xCC});
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, nullDelay1, 0, 0, chain) == BadPointer && batch.offset == 0 && batch.buffer_size == sizeof(commands) && commands[0] == std::byte{0xCC});
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, nullptr) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 2, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 3, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 1, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, delayBuffers, 2, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0x80, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf + 4, outputBuf, delayBuffers, 0, 0, chain) == BadAlignment);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf + 4, delayBuffers, 0, 0, chain) == BadAlignment);
+    const void* badAlignDelay0[2]{delayBuf0 + 4, delayBuf1};
+    const void* badAlignDelay1[2]{delayBuf0, delayBuf1 + 4};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, badAlignDelay0, 0, 0, chain) == BadAlignment);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, badAlignDelay1, 0, 0, chain) == BadAlignment);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, reinterpret_cast<const void*>((~std::uintptr_t{0}) - 0xfffu), outputBuf, delayBuffers, 0, 0, chain) == BadPointer && batch.offset == 0 && batch.buffer_size == sizeof(commands) && commands[0] == std::byte{0xCC});
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(badBatch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, reinterpret_cast<const void* const*>(0x10), 0, 0, chain) == BadPointer);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, badPtr) == BadPointer);
+    Require(errno == 71);
+    batch = {commands, 0, 0x97};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BatchFull && batch.offset == 0 && batch.buffer_size == 0x97);
+    Require(commands[0] == std::byte{0xCC});
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, delayBuffers, 1, 0x7f, chain) == 0);
+    Require(batch.offset == 24 && batch.buffer_size == sizeof(commands) - 0x80);
+    const std::byte* const delayDesc0 = commands + sizeof(commands) - 0x80;
+    Require(qword(commands, 0) == 0x008000000000000Dull && qword(commands, 8) == address(delayDesc0) && qword(commands, 16) == 0x0Aull);
+    Require(qword(delayDesc0, 0x00) == address(outputBuf) && qword(delayDesc0, 0x08) == address(inputBuf));
+    Require(qword(delayDesc0, 0x10) == address(delayBuf0) && qword(delayDesc0, 0x18) == address(delayBuf1));
+    Require(qword(delayDesc0, 0x20) == address(inputBuf) + 0x1800);
+    Require(dword(delayDesc0, 0x28) == 0x80u && dword(delayDesc0, 0x2c) == ((0x7fu << 16) | (chain60 ^ chain0c)));
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 1, 2, inputBuf, outputBuf, delayBuffers, 0, 0x03, chain) == 0);
+    Require(batch.offset == 48 && batch.buffer_size == sizeof(commands) - 0x100);
+    const std::byte* const delayDesc1 = commands + sizeof(commands) - 0x100;
+    Require(qword(commands, 24) == 0x008000000000000Dull && qword(commands, 32) == address(delayDesc1) && qword(commands, 40) == 0x0Aull);
+    Require(dword(delayDesc1, 0x28) == 0x60u && dword(delayDesc1, 0x2c) == ((0x03u << 16) | (chain5c ^ chain0c)));
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x80, 0x28) == 0u);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 1, inputBuf, outputBuf, delayBuffers, 1, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x100, 0x28) == 0u);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 1, 1, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x180, 0x28) == 0x60u);
+    batch = {commands, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 1, 2, inputBuf, outputBuf, delayBuffers, 1, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x80, 0x28) == 0u);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&batch, 0, 2, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == 0);
+    Require(dword(commands + sizeof(commands) - 0x100, 0x28) == 0u);
+    AcmBatchInfo nullBufBatch{nullptr, 0, sizeof(commands)};
+    Require(sceAcmChain_Audio3dPO1_Clear(&nullBufBatch, 0, chain) == BadPointer && nullBufBatch.offset == 0);
+    Require(sceAcmChain_Audio3dPO1_Output(&nullBufBatch, outputBuf, 0, chain) == BadPointer && nullBufBatch.offset == 0);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&nullBufBatch, 0, 0, inputBuf, outputBuf, delayBuffers, 0, 0, chain) == BadPointer && nullBufBatch.offset == 0 && nullBufBatch.buffer_size == sizeof(commands));
+}
 
 int main() {
     auto* badContext = reinterpret_cast<AcmContextId*>(static_cast<std::uintptr_t>(0x10));
@@ -93,17 +408,21 @@ int main() {
     Require(sceAcmBatchWait(context1, batch1, 0) == 0);
 
     std::uint32_t batch2 = 0;
-    Require(sceAcmBatchStartBuffers(0, 0, nullptr, nullptr, &batch2) == BadContext);
-    Require(sceAcmBatchStartBuffers(999999, 0, nullptr, nullptr, &batch2) == BadContext);
-    Require(sceAcmBatchStartBuffers(context2, 0, nullptr, nullptr, nullptr) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, nullptr, badError, &batch2) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, nullptr, &validError, &batch2) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, nullptr, nullptr, badBatch) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, nullptr, nullptr, &batch2) == 0 && batch2 != 0);
+    const AcmBatchInfo* const noInfos[1] = {nullptr};
+    Require(sceAcmBatchStartBuffers(0, 0, nullptr, nullptr, &batch2) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context2, 0, nullptr, nullptr, &batch2) == BadPointer && batch2 == 0);
+    Require(sceAcmBatchStartBuffers(context2, 1, nullptr, nullptr, &batch2) == BadPointer && batch2 == 0);
+    Require(sceAcmBatchStartBuffers(0, 0, noInfos, nullptr, &batch2) == BadContext);
+    Require(sceAcmBatchStartBuffers(999999, 0, noInfos, nullptr, &batch2) == BadContext);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, nullptr) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, badError, &batch2) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, &validError, &batch2) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, badBatch) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 != 0);
     errno = 0;
-    Require(sceAcmBatchStartBuffers(context2, 0, nullptr, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
     Require(errno == 0);
-    Require(sceAcmBatchStartBuffers(context2, 0, nullptr, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchWait(context2, batch2, 0) == 0);
 
@@ -124,6 +443,7 @@ int main() {
     Require(sceAcm_Panner(&commandBatch, 1, sources, 2, 1, 1, sources, sources, nullptr, outputs) == 0);
     Require(commandBatch.offset == 32 && commandBatch.buffer_size == 128);
     TestRingAdvance();
+    TestAudio3dChainEncoders();
     std::uint64_t commandWords[4];
     std::memcpy(commandWords, commands, sizeof(commandWords));
     Require(commandWords[0] == ((std::uint64_t{1} << 34) | (std::uint64_t{1} << 36) | 0x01010300));
@@ -152,6 +472,29 @@ int main() {
     Require(fftWords[2] == 0x800000006 && fftWords[3] == reinterpret_cast<std::uintptr_t>(sourceData));
     Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
     Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
+    AcmBatchId submitted = 0;
+    Require(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
+    Require(sceAcmBatchWait(context1, submitted, 0) == 0);
+    const AcmBatchInfo emptyDescriptor{};
+    const AcmBatchInfo* const validDescriptors[]{&commandBatch, &emptyDescriptor};
+    submitted = 0;
+    Require(sceAcmBatchStartBuffers(context1, 2, validDescriptors, nullptr, &submitted) == 0 && submitted != 0);
+    Require(sceAcmBatchWait(context1, submitted, 0) == 0);
+    Require(commandBatch.offset == sizeof(fftWords) && commandBatch.buffer_size == sizeof(commands));
+    Require(std::memcmp(fftWords, commands, sizeof(fftWords)) == 0);
+
+    const AcmBatchId validSubmission = submitted;
+    const AcmBatchInfo shortDescriptor{commands, sizeof(fftWords), sizeof(fftWords) - 1};
+    const AcmBatchInfo* const shortDescriptors[]{&commandBatch, &shortDescriptor};
+    const AcmBatchInfo* const missingDescriptors[]{&commandBatch, nullptr};
+    const AcmBatchInfo* const unreadableDescriptors[]{reinterpret_cast<const AcmBatchInfo*>(0x10)};
+    errno = 71;
+    Require(sceAcmBatchStartBuffer(context1, nullptr, sizeof(fftWords), nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffer(context1, reinterpret_cast<const void*>(0x10), sizeof(fftWords), nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 2, shortDescriptors, nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 2, missingDescriptors, nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 1, unreadableDescriptors, nullptr, &submitted) == BadPointer);
+    Require(submitted == validSubmission && errno == 71);
     commandBatch = {commands, 0, 71};
     Require(sceAcm_FFT(&commandBatch, 512, 1, 0, sources, 0, outputs, 0) == static_cast<int>(0x81940009));
     Require(commandBatch.offset == 0);
@@ -505,6 +848,28 @@ int main() {
     Require(sceAcm_Panner(&readOnlyCommands, 1, sources, 0, 0, 1, sources, sources, nullptr, outputs) == BadPointer);
     Require(errno == 71 && readOnlyCommands.offset == 0 && readOnlyCommands.buffer_size == acmPageSize);
     std::memset(commands, 0xCC, sizeof(commands));
+    alignas(16) std::byte roChain[0x80]{};
+    const std::int32_t roMaxCh = 4;
+    std::memcpy(roChain + 0x08, &roMaxCh, sizeof(roMaxCh));
+    roChain[0x40] = std::byte{1};
+    const void* roDelays[2]{memory, memory + 0x80};
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO1_Clear(readOnlyBatch, 0, roChain) == BadPointer && errno == 71 && readOnlyBatch->offset == 0);
+    Require(sceAcmChain_Audio3dPO1_Activate(readOnlyBatch, 1, roChain) == BadPointer && errno == 71 && readOnlyBatch->offset == 0);
+    Require(sceAcmChain_Audio3dPO1_Output(readOnlyBatch, memory, 0, roChain) == BadPointer && errno == 71 && readOnlyBatch->offset == 0);
+    Require(sceAcmChain_Audio3dPO2_Activate(readOnlyBatch, 0, roChain) == BadPointer && errno == 71 && readOnlyBatch->offset == 0);
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(readOnlyBatch, 0, 0, 0, memory, memory + 0x100, 1.0f, 0, roChain) == BadPointer && errno == 71 && readOnlyBatch->offset == 0);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(readOnlyBatch, 0, 0, 0, memory, memory + 0x100, 1.0f, 0, roChain) == BadPointer && errno == 71 && readOnlyBatch->offset == 0);
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(readOnlyBatch, 0, 0, memory, memory + 0x100, roDelays, 0, 0, roChain) == BadPointer && errno == 71 && readOnlyBatch->offset == 0);
+    AcmBatchInfo roDelayCommands{acmReadOnlyMem, 0, acmPageSize};
+    errno = 71;
+    Require(sceAcmChain_Audio3dPO2_RenderDelay(&roDelayCommands, 0, 0, memory, memory + 0x100, roDelays, 0, 0, roChain) == BadPointer && errno == 71 && roDelayCommands.offset == 0 && roDelayCommands.buffer_size == acmPageSize);
+    AcmBatchInfo roStateBatch{commands, 0, sizeof(commands)};
+    void* const readOnlyState = acmReadOnlyMem + 0x100;
+    Require(sceAcmChain_Audio3dPO1_RenderAmbisonicsChannel(&roStateBatch, 0, 0, 0, memory, readOnlyState, 1.0f, 0, roChain) == BadPointer && errno == 71 && roStateBatch.offset == 0);
+    Require(sceAcmChain_Audio3dPO1_RenderPassthroughObject(&roStateBatch, 0, 0, 0, memory, readOnlyState, 1.0f, 0, roChain) == BadPointer && errno == 71 && roStateBatch.offset == 0);
+    Require(commands[0] == std::byte{0xCC});
+    std::memset(commands, 0xCC, sizeof(commands));
 #ifdef _WIN32
     VirtualFree(acmReadOnlyMem, 0, MEM_RELEASE);
 #else
@@ -562,10 +927,200 @@ int main() {
     Require(notificationWords[0] == 0xE && notificationWords[1] == reinterpret_cast<std::uintptr_t>(notification + 128));
     Require(notification[128] == std::byte{0} && notification[255] == std::byte{0});
 
+    alignas(128) std::byte guardedBuffer[1024];
+    std::memset(guardedBuffer, 0xCC, sizeof(guardedBuffer));
+    errno = 71;
+    Require(sceAcm_FFT(reinterpret_cast<AcmBatchInfo*>(0x10), 512, 1, 0, sources, 0, outputs, 0) == BadPointer);
+    Require(errno == 71);
+    errno = 71;
+    Require(sceAcm_IFFT(reinterpret_cast<AcmBatchInfo*>(0x10), 512, 1, 0, sources, 0, outputs, 0) == BadPointer);
+    Require(errno == 71);
+    AcmBatchInfo unmappedBufferBatch{reinterpret_cast<void*>(0x10), 0, sizeof(guardedBuffer)};
+    errno = 71;
+    Require(sceAcm_FFT(&unmappedBufferBatch, 512, 1, 0, sources, 0, outputs, 0) == BadPointer && unmappedBufferBatch.offset == 0 && unmappedBufferBatch.buffer_size == sizeof(guardedBuffer));
+    Require(errno == 71);
+    errno = 71;
+    Require(sceAcm_IFFT(&unmappedBufferBatch, 1024, 1, 1, sources, 0, outputs, 1) == BadPointer && unmappedBufferBatch.offset == 0);
+    Require(errno == 71);
+    commandBatch = {guardedBuffer, 0, sizeof(guardedBuffer)};
+    errno = 71;
+    Require(sceAcm_FFT(&commandBatch, 512, 1, 0, reinterpret_cast<const void* const*>(0x1000), 0, outputs, 0) == BadPointer && commandBatch.offset == 0);
+    Require(errno == 71);
+    commandBatch = {guardedBuffer, 0, sizeof(guardedBuffer)};
+    errno = 71;
+    Require(sceAcm_FFT(&commandBatch, 512, 1, 0, sources, 0, reinterpret_cast<void* const*>(0x1000), 0) == BadPointer && commandBatch.offset == 0);
+    Require(errno == 71);
+#ifdef _WIN32
+    auto* const entryArrayMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(entryArrayMem != nullptr);
+    DWORD entryOldProtect = 0;
+    Require(VirtualProtect(entryArrayMem + acmPageSize, acmPageSize, PAGE_NOACCESS, &entryOldProtect) != 0);
+#else
+    auto* const entryArrayMem = static_cast<std::byte*>(mmap(nullptr, 2 * acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(entryArrayMem != MAP_FAILED);
+    Require(mprotect(entryArrayMem + acmPageSize, acmPageSize, PROT_NONE) == 0);
+#endif
+    auto* const endOfReadablePage = entryArrayMem + acmPageSize;
+    const AcmBatchInfo* const singleDescriptor = &commandBatch;
+    auto* const splitDescriptors = endOfReadablePage - sizeof(singleDescriptor);
+    std::memcpy(splitDescriptors, &singleDescriptor, sizeof(singleDescriptor));
+    const AcmBatchInfo splitCommandBuffer{splitDescriptors, 2 * sizeof(singleDescriptor), 2 * sizeof(singleDescriptor)};
+    const AcmBatchInfo* const splitCommandDescriptors[]{&splitCommandBuffer};
+    Require(sceAcmBatchStartBuffer(context1, splitCommandBuffer.buffer, splitCommandBuffer.offset, nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 1, splitCommandDescriptors, nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 2, reinterpret_cast<const AcmBatchInfo* const*>(splitDescriptors), nullptr, &submitted) == BadPointer);
+    Require(submitted == validSubmission);
+    auto* const splitSources = reinterpret_cast<const void**>(entryArrayMem + acmPageSize - 8);
+    splitSources[0] = sourceData;
+    commandBatch = {guardedBuffer, 0, sizeof(guardedBuffer)};
+    errno = 71;
+    Require(sceAcm_FFT(&commandBatch, 512, 1, 0, splitSources, 0, outputs, 2) == BadPointer && commandBatch.offset == 0);
+    Require(errno == 71);
+    auto* const splitOutputs = reinterpret_cast<void**>(entryArrayMem + acmPageSize - 8);
+    splitOutputs[0] = sourceData;
+    commandBatch = {guardedBuffer, 0, sizeof(guardedBuffer)};
+    errno = 71;
+    Require(sceAcm_FFT(&commandBatch, 512, 1, 0, sources, 0, splitOutputs, 4) == BadPointer && commandBatch.offset == 0);
+    Require(errno == 71);
+#ifdef _WIN32
+    auto* const fftReadOnlyMem = static_cast<std::byte*>(VirtualAlloc(nullptr, acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(fftReadOnlyMem != nullptr);
+    std::memset(fftReadOnlyMem, 0xCC, acmPageSize);
+    DWORD fftOldProtect = 0;
+    Require(VirtualProtect(fftReadOnlyMem, acmPageSize, PAGE_READONLY, &fftOldProtect) != 0);
+#else
+    auto* const fftReadOnlyMem = static_cast<std::byte*>(mmap(nullptr, acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(fftReadOnlyMem != MAP_FAILED);
+    std::memset(fftReadOnlyMem, 0xCC, acmPageSize);
+    Require(mprotect(fftReadOnlyMem, acmPageSize, PROT_READ) == 0);
+#endif
+    commandBatch = {fftReadOnlyMem, 0, acmPageSize};
+    errno = 71;
+    Require(sceAcm_FFT(&commandBatch, 512, 1, 0, sources, 0, outputs, 0) == BadPointer && commandBatch.offset == 0);
+    Require(errno == 71);
+    for (std::size_t index = 0; index < 72; ++index) Require(fftReadOnlyMem[index] == std::byte{0xCC});
+    commandBatch = {fftReadOnlyMem, 0, acmPageSize};
+    errno = 71;
+    Require(sceAcm_IFFT(&commandBatch, 1024, 1, 1, sources, 0, outputs, 1) == BadPointer && commandBatch.offset == 0);
+    Require(errno == 71);
+    AcmReverbInput probeReverbInput{512, 4, 1, 0, 0, 0, roHistory, roInputChannels, 0};
+    AcmBatchInfo fftFailBatch{fftReadOnlyMem, 0, acmPageSize};
+    errno = 71;
+    Require(sceAcm_ConvReverb_SharedInput(&fftFailBatch, 1, &probeReverbInput, 1, roFilters, nullptr, roOutputs) == BadPointer && fftFailBatch.offset == 0);
+    Require(errno == 71 && probeReverbInput.currentBlock == 3 && probeReverbInput.availableBlocks == 1);
+    for (std::size_t index = 0; index < 120; ++index) Require(fftReadOnlyMem[index] == std::byte{0xCC});
+#ifdef _WIN32
+    auto* const commitGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(commitGuardMem != nullptr);
+#else
+    auto* const commitGuardMem = static_cast<std::byte*>(mmap(nullptr, acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(commitGuardMem != MAP_FAILED);
+#endif
+    auto* const readOnlyFftBatch = reinterpret_cast<AcmBatchInfo*>(commitGuardMem);
+    readOnlyFftBatch->buffer = commands;
+    readOnlyFftBatch->offset = 0;
+    readOnlyFftBatch->buffer_size = sizeof(commands);
+    auto* const readOnlyOffsetBatch = reinterpret_cast<AcmBatchInfo*>(commitGuardMem + 48);
+    readOnlyOffsetBatch->buffer = commands;
+    readOnlyOffsetBatch->offset = 40;
+    readOnlyOffsetBatch->buffer_size = sizeof(commands);
+    std::memset(commands, 0xCC, sizeof(commands));
+#ifdef _WIN32
+    DWORD commitOldProtect = 0;
+    Require(VirtualProtect(commitGuardMem, acmPageSize, PAGE_READONLY, &commitOldProtect) != 0);
+#else
+    Require(mprotect(commitGuardMem, acmPageSize, PROT_READ) == 0);
+#endif
+    errno = 71;
+    Require(sceAcm_FFT(readOnlyFftBatch, 512, 1, 0, sources, 0, outputs, 0) == BadPointer);
+    Require(errno == 71 && readOnlyFftBatch->offset == 0 && readOnlyFftBatch->buffer_size == sizeof(commands));
+    std::memcpy(fftWords, commands, sizeof(fftWords));
+    Require(fftWords[0] == 0x38050800 && fftWords[1] == 0xD0A);
+    Require(fftWords[2] == 0x800000006 && fftWords[3] == reinterpret_cast<std::uintptr_t>(sourceData));
+    Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
+    Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
+    errno = 71;
+    Require(sceAcm_IFFT(readOnlyFftBatch, 1024, 1, 1, sources, 0, outputs, 1) == BadPointer);
+    Require(errno == 71 && readOnlyFftBatch->offset == 0 && readOnlyFftBatch->buffer_size == sizeof(commands));
+    std::memcpy(ifftWords, commands, sizeof(ifftWords));
+    Require(ifftWords[0] == 0x32880900 && ifftWords[1] == 0xD0A && ifftWords[2] == 0x800000006 && ifftWords[3] == reinterpret_cast<std::uintptr_t>(sourceData));
+    Require(ifftWords[4] == 0x50A && ifftWords[5] == 0xC0A && ifftWords[6] == 0x60A);
+    Require(ifftWords[7] == 0x0800001000000009 && ifftWords[8] == 0 && ifftWords[9] == reinterpret_cast<std::uintptr_t>(sourceData));
+    errno = 71;
+    Require(sceAcm_FFT(readOnlyOffsetBatch, 512, 1, 0, sources, 0, outputs, 0) == BadPointer);
+    Require(errno == 71 && readOnlyOffsetBatch->offset == 40 && readOnlyOffsetBatch->buffer_size == sizeof(commands));
+    std::memcpy(fftWords, commands + 40, sizeof(fftWords));
+    Require(fftWords[0] == 0x38050800 && fftWords[1] == 0xD0A);
+    Require(fftWords[2] == 0x800000006 && fftWords[3] == reinterpret_cast<std::uintptr_t>(sourceData));
+    Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
+    Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
+#ifdef _WIN32
+    auto* const reverbHeaderGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 3 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(reverbHeaderGuardMem != nullptr);
+#else
+    auto* const reverbHeaderGuardMem = static_cast<std::byte*>(mmap(nullptr, 3 * acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(reverbHeaderGuardMem != MAP_FAILED);
+#endif
+    std::memset(reverbHeaderGuardMem, 0xCC, 3 * acmPageSize);
+#ifdef _WIN32
+    DWORD headerOldProtect = 0;
+    Require(VirtualProtect(reverbHeaderGuardMem + acmPageSize, acmPageSize, PAGE_READONLY, &headerOldProtect) != 0);
+#else
+    Require(mprotect(reverbHeaderGuardMem + acmPageSize, acmPageSize, PROT_READ) == 0);
+#endif
+    AcmBatchInfo reverbHeaderGuardBatch{reverbHeaderGuardMem + 2 * acmPageSize - 8, 0, acmPageSize + 8};
+    AcmReverbInput headerGuardInput = probeReverbInput;
+    headerGuardInput.currentBlock = 0;
+    headerGuardInput.availableBlocks = 0;
+    errno = 71;
+    Require(sceAcm_ConvReverb_SharedInput(&reverbHeaderGuardBatch, 1, &headerGuardInput, 1, roFilters, nullptr, roOutputs) == BadPointer);
+    Require(errno == 71 && reverbHeaderGuardBatch.offset == 0 && reverbHeaderGuardBatch.buffer_size == acmPageSize + 8);
+    Require(headerGuardInput.currentBlock == 3 && headerGuardInput.availableBlocks == 1);
+    for (std::size_t index = acmPageSize; index < 3 * acmPageSize; ++index) Require(reverbHeaderGuardMem[index] == std::byte{0xCC});
+#ifdef _WIN32
+    auto* const reverbGuardMem = static_cast<std::byte*>(VirtualAlloc(nullptr, 2 * acmPageSize, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(reverbGuardMem != nullptr);
+#else
+    auto* const reverbGuardMem = static_cast<std::byte*>(mmap(nullptr, 2 * acmPageSize, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(reverbGuardMem != MAP_FAILED);
+#endif
+    std::memset(reverbGuardMem, 0xCC, 2 * acmPageSize);
+    const std::size_t reverbGuardCapacity = acmPageSize + 0x280;
+    AcmBatchInfo reverbGuardBatch{reverbGuardMem, 0, reverbGuardCapacity};
+    Require(sceAcm_ConvReverb_SharedInput(&reverbGuardBatch, 1, &probeReverbInput, 1, roFilters, nullptr, roOutputs) == 0 && reverbGuardBatch.offset == 120);
+    probeReverbInput.currentBlock = 0;
+    probeReverbInput.availableBlocks = 0;
+    reverbGuardBatch = {reverbGuardMem, 0, reverbGuardCapacity};
+    std::memset(reverbGuardMem + acmPageSize, 0xCC, acmPageSize);
+#ifdef _WIN32
+    DWORD reverbOldProtect = 0;
+    Require(VirtualProtect(reverbGuardMem + acmPageSize, acmPageSize, PAGE_READONLY, &reverbOldProtect) != 0);
+#else
+    Require(mprotect(reverbGuardMem + acmPageSize, acmPageSize, PROT_READ) == 0);
+#endif
+    errno = 71;
+    Require(sceAcm_ConvReverb_SharedInput(&reverbGuardBatch, 1, &probeReverbInput, 1, roFilters, nullptr, roOutputs) == BadPointer && reverbGuardBatch.offset == 0);
+    Require(errno == 71 && probeReverbInput.currentBlock == 3 && probeReverbInput.availableBlocks == 1);
+    for (std::size_t index = acmPageSize; index < reverbGuardCapacity; ++index) Require(reverbGuardMem[index] == std::byte{0xCC});
+#ifdef _WIN32
+    VirtualFree(fftReadOnlyMem, 0, MEM_RELEASE);
+    VirtualFree(reverbGuardMem, 0, MEM_RELEASE);
+    VirtualFree(entryArrayMem, 0, MEM_RELEASE);
+    VirtualFree(commitGuardMem, 0, MEM_RELEASE);
+    VirtualFree(reverbHeaderGuardMem, 0, MEM_RELEASE);
+#else
+    munmap(fftReadOnlyMem, acmPageSize);
+    munmap(reverbGuardMem, 2 * acmPageSize);
+    munmap(entryArrayMem, 2 * acmPageSize);
+    munmap(commitGuardMem, acmPageSize);
+    munmap(reverbHeaderGuardMem, 3 * acmPageSize);
+#endif
+
     Require(sceAcmContextDestroy(context1) == 0);
     Require(sceAcmContextDestroy(context1) == BadContext);
     Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &batch1) == BadContext);
-    Require(sceAcmBatchStartBuffers(context1, 0, nullptr, nullptr, &batch1) == BadContext);
+    const AcmBatchInfo* const noInfosAfter[1] = {nullptr};
+    Require(sceAcmBatchStartBuffers(context1, 0, noInfosAfter, nullptr, &batch1) == BadContext);
     Require(sceAcmBatchWait(context1, batch1, 0) == BadContext);
 
     Require(sceAcmContextDestroy(context2) == 0);
