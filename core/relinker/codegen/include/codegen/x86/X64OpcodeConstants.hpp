@@ -1,6 +1,7 @@
 #ifndef CODEGEN_X86_X64OPCODECONSTANTS_HPP
 #define CODEGEN_X86_X64OPCODECONSTANTS_HPP
 
+#include <cstddef>
 #include <cstdint>
 
 namespace Codegen::X64OpcodeConstants {
