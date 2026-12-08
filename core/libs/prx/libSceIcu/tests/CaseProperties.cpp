@@ -1,9 +1,11 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 
 namespace {
 
@@ -31,14 +33,17 @@ void ExpectInt(std::int64_t actual, std::int64_t expected, const char* what) {
     std::abort();
 }
 
-template <typename Exception, typename Function>
-void ExpectThrow(Function function, const char* what) {
+template <typename Function>
+void ExpectFault(Function function, std::string_view exportName, const char* what) {
+    errno = 71;
+    bool faulted = false;
     try {
         function();
-    } catch (const Exception&) {
-        return;
+    } catch (const std::runtime_error& error) {
+        const std::string_view message = error.what();
+        faulted = message.starts_with(exportName) && message.find("faults on") != std::string_view::npos;
     }
-    Expect(false, what);
+    Expect(faulted && errno == 71, what);
 }
 
 struct Context {
@@ -137,10 +142,10 @@ void TestFullMapping() {
     Expect(!string, "ucase_toFullFolding(U+0130, Turkic) string");
     ExpectInt(ucase_toFullFolding_nid_postfix(u'a', &string, FoldDefault), ~std::int32_t{u'a'}, "ucase_toFullFolding(a)");
 
-    ExpectThrow<std::invalid_argument>([] { ucase_toFullLower_nid_postfix(u'A', nullptr, nullptr, nullptr, RootLocale); }, "ucase_toFullLower null string");
-    ExpectThrow<std::invalid_argument>([] { ucase_toFullUpper_nid_postfix(u'a', nullptr, nullptr, nullptr, RootLocale); }, "ucase_toFullUpper null string");
-    ExpectThrow<std::invalid_argument>([] { ucase_toFullTitle_nid_postfix(u'a', nullptr, nullptr, nullptr, RootLocale); }, "ucase_toFullTitle null string");
-    ExpectThrow<std::invalid_argument>([] { ucase_toFullFolding_nid_postfix(u'A', nullptr, FoldDefault); }, "ucase_toFullFolding null string");
+    ExpectFault([] { ucase_toFullLower_nid_postfix(u'A', nullptr, nullptr, nullptr, RootLocale); }, "ucase_toFullLower_nid_postfix", "ucase_toFullLower null string");
+    ExpectFault([] { ucase_toFullUpper_nid_postfix(u'a', nullptr, nullptr, nullptr, RootLocale); }, "ucase_toFullUpper_nid_postfix", "ucase_toFullUpper null string");
+    ExpectFault([] { ucase_toFullTitle_nid_postfix(u'a', nullptr, nullptr, nullptr, RootLocale); }, "ucase_toFullTitle_nid_postfix", "ucase_toFullTitle null string");
+    ExpectFault([] { ucase_toFullFolding_nid_postfix(u'A', nullptr, FoldDefault); }, "ucase_toFullFolding_nid_postfix", "ucase_toFullFolding null string");
 }
 
 std::int32_t LowerSigma(const std::u16string& text, std::int32_t position, std::int32_t& calls) {
