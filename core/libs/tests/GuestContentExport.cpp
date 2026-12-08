@@ -129,6 +129,45 @@ std::int32_t APS5_VABI RestartSession(const void** data, std::size_t* size, void
     return 1;
 }
 
+struct NestedExport {
+    std::int32_t expId = 0;
+    int restarts = 0;
+    int result = -1;
+    std::string content;
+    ContentExportParam param{};
+    char path[256]{};
+};
+
+std::int32_t APS5_VABI RestartTwiceAndExport(const void** data, std::size_t* size, void* userData) {
+    auto* nested = static_cast<NestedExport*>(userData);
+    for (int restart = 0; restart < 2; ++restart) {
+        if (sceContentExportFinish(nested->expId) == 0 && sceContentExportStart() == nested->expId) ++nested->restarts;
+    }
+    nested->result = sceContentExportFromData(nested->expId, &nested->param, nested->content.size(), SingleChunk, &nested->content, nested->path, sizeof(nested->path));
+    *data = "r";
+    *size = 1;
+    return 1;
+}
+
+struct DeepExport {
+    std::int32_t expId = 0;
+    int depth = 0;
+    int refused = 0;
+    ContentExportParam param{};
+};
+
+std::int32_t APS5_VABI ExportDeeper(const void** data, std::size_t* size, void* userData) {
+    auto* deep = static_cast<DeepExport*>(userData);
+    if (deep->refused == 0) {
+        ++deep->depth;
+        const int result = sceContentExportFromData(deep->expId, &deep->param, 1, ExportDeeper, deep, nullptr, 0);
+        if (result != 0 && deep->refused == 0) deep->refused = result;
+    }
+    *data = "d";
+    *size = 1;
+    return 1;
+}
+
 std::string ReadGuestFile(const std::string& guestPath) {
     std::ifstream file(ResolveDiskPath_nid_no_patch(guestPath.c_str()), std::ios::binary);
     return std::string((std::istreambuf_iterator<char>(file)), std::istreambuf_iterator<char>());
@@ -377,6 +416,56 @@ int main() {
     Require(sceContentExportFromDataWithThumbnail(1, &png, &restartData, "image/jpeg", &thumbnailData, nullptr, 0) == 0);
     Require(restart.finished == 0 && restart.restarted == 1);
     Require(sceContentExportGetProgress(1) == 0);
+    DataChunks plainChunks;
+    Require(sceContentExportFromData(1, &png, 11, ProvideChunks, &plainChunks, nullptr, 0) == 0);
+    Require(sceContentExportGetProgress(1) == 100);
+    setSdk(0x05000000);
+    Require(sceContentExportGetProgress(1) == InvalidState);
+    setSdk(sdkVersion);
+    Require(sceContentExportFinish(1) == 0);
+    Require(sceContentExportStart() == 1);
+    Require(sceContentExportGetProgress(1) == 0);
+    plainChunks = DataChunks{};
+    Require(sceContentExportFromData(1, &png, 10, ProvideChunks, &plainChunks, nullptr, 0) == InvalidArgument);
+    Require(sceContentExportGetProgress(1) == 100);
+    Require(sceContentExportFinish(1) == 0);
+    Require(sceContentExportStart() == 1);
+    ProgressProbe plainProbe{1};
+    Require(sceContentExportFromData(1, &png, 1, ProbeProgress, &plainProbe, nullptr, 0) == 0);
+    Require(plainProbe.progress == 0);
+    Require(sceContentExportGetProgress(1) == 100);
+    Require(sceContentExportFinish(1) == 0);
+    Require(sceContentExportStart() == 1);
+    RestartProbe plainRestart{1};
+    char oldPath[256]{};
+    Require(sceContentExportFromData(1, &png, 1, RestartSession, &plainRestart, oldPath, sizeof(oldPath)) == 0);
+    Require(plainRestart.finished == 0 && plainRestart.restarted == 1);
+    Require(sceContentExportGetProgress(1) == 0);
+    Require(sceContentExportFinish(1) == 0);
+    Require(sceContentExportStart() == 1);
+    NestedExport nested;
+    nested.expId = 1;
+    nested.content = "nested";
+    nested.param = png;
+    char outerPath[256]{};
+    Require(sceContentExportFromData(1, &png, 1, RestartTwiceAndExport, &nested, outerPath, sizeof(outerPath)) == 0);
+    Require(nested.restarts == 2 && nested.result == 0);
+    Require(std::strcmp(outerPath, nested.path) != 0);
+    Require(ReadGuestFile(outerPath) == "r" && ReadGuestFile(nested.path) == "nested");
+    Require(sceContentExportGetProgress(1) == 100);
+    char laterPath[256]{};
+    plainChunks = DataChunks{};
+    Require(sceContentExportFromData(1, &png, 11, ProvideChunks, &plainChunks, laterPath, sizeof(laterPath)) == 0);
+    Require(std::strcmp(laterPath, outerPath) == 0);
+    DeepExport deep;
+    deep.expId = 1;
+    deep.param = png;
+    Require(sceContentExportFromData(1, &png, 1, ExportDeeper, &deep, nullptr, 0) == 0);
+    Require(deep.depth == 64 && deep.refused == static_cast<int>(0x809D3006u));
+    char afterDeep[256]{};
+    plainChunks = DataChunks{};
+    Require(sceContentExportFromData(1, &png, 11, ProvideChunks, &plainChunks, afterDeep, sizeof(afterDeep)) == 0);
+    Require(std::strcmp(afterDeep, outerPath) == 0);
     Require(ExportTitleIds(9, &plain, "/x", "/y", "[\"CUSA04934\"]") == InvalidContentType);
     Require(sceContentExportGetProgress(9) == 100);
     Require(ExportTitleIds(3, &plain, "/x", longestThumbnail.c_str(), longestList.c_str()) == InvalidContentType);

@@ -1,4 +1,5 @@
 import argparse
+import io
 import json
 import os
 import subprocess
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import ab_split
@@ -114,6 +116,20 @@ class AbSplitTests(unittest.TestCase):
                     else:
                         self.assertRegex(run.stdout, r"GPU busy ms/frame +105\.00 +130\.00 +\+25\.00 +\+23\.8% +-")
                         self.assertNotIn("(n 1)", run.stdout)
+
+    def test_missing_phase_boundary_omits_unverified_present_rate(self):
+        lines = log()
+        missing_begin = next(i for i, line in enumerate(lines) if line.startswith("[ab] phase B 1 begins"))
+        next_begin = next(i for i, line in enumerate(lines) if line.startswith("[ab] phase A 2 begins"))
+        complete = ab_split.split(lines)["phases"]
+        incomplete = ab_split.split(lines[:missing_begin] + lines[next_begin:])["phases"]
+
+        self.assertEqual(complete[0]["end_present"], 140)
+        self.assertIsNone(incomplete[0]["end_present"])
+        self.assertNotIn("presents/10s", incomplete[0]["metrics"])
+        self.assertNotIn("frame ms", incomplete[0]["metrics"])
+        self.assertEqual(incomplete[0]["metrics"]["GPU busy ms/frame"], complete[0]["metrics"]["GPU busy ms/frame"])
+        self.assertEqual(incomplete[1], complete[2])
 
     def test_concatenated_runs_cannot_mix_phase_statistics(self):
         lines = log() + log()
@@ -534,6 +550,14 @@ class TextReportTests(unittest.TestCase):
         self.assertTrue(text.startswith("[ab] configuration line missing"))
         self.assertIn("unfinished", text)
 class ReadLogRefusalTests(unittest.TestCase):
+    def test_encoding_check_and_log_read_use_the_same_open_stream(self):
+        first = io.BufferedReader(io.BytesIO(b"\xef\xbb\xbf[ab] original\n"))
+        with patch.object(Path, "open", side_effect=[first, io.StringIO("[ab] replacement\n")]) as opened:
+            with ab_split.open_log("run.log") as stream:
+                self.assertEqual(stream.read(), "[ab] original\n")
+        opened.assert_called_once_with("rb")
+        self.assertTrue(first.closed)
+
     def test_read_log_refuses_two_runs_in_one_log(self):
         with self.assertRaisesRegex(ValueError, 'multiple A/B runs in one log'):
             ab_split.read_log(['[ab] in-run A/B: first', '[ab] in-run A/B: second'])

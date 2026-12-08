@@ -1,7 +1,9 @@
 #include "prx/libSceNKWebKit/include/DoubleConversionExports.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 
 #include <algorithm>
+#include <cerrno>
 #include <charconv>
 #include <cmath>
 #include <cstdint>
@@ -74,10 +76,21 @@ SymbolRead CopySymbol(const char* source, std::size_t limit, std::string& destin
     return SymbolRead::TooLong;
 }
 
+struct ErrnoGuard {
+    int saved = errno;
+    ~ErrnoGuard() { errno = saved; }
+};
+
+bool IsGuestWritable(void* address, std::size_t size) {
+    const ErrnoGuard errnoGuard;
+    const GuestArena::HostWrite guard(address, size);
+    return guard.Open() && GuestWritable_nid_no_patch(address, size);
+}
+
 bool StoreBuilder(DoubleConversionStringBuilder* destination, const HostBuilder& host, int position) {
     if (host.text.empty())
         return true;
-    return GuestWritable_nid_no_patch(destination, sizeof(host.builder))
+    return IsGuestWritable(destination, sizeof(host.builder))
         && GuestCopyOut_nid_no_patch(host.builder.buffer.start + position, host.text.data(), host.text.size())
         && GuestCopyOut_nid_no_patch(destination, &host.builder, sizeof(host.builder));
 }
