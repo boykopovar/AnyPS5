@@ -3,6 +3,7 @@
 
 #include <charconv>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <type_traits>
 
@@ -12,7 +13,6 @@
 #include <cmath>
 #include <cstdlib>
 #include <locale.h>
-#include <string>
 #ifdef __APPLE__
 #include <xlocale.h>
 #else
@@ -22,8 +22,9 @@
 
 namespace DecimalFloat {
 
-#ifndef _WIN32
 namespace Detail {
+
+#ifndef _WIN32
 
 struct NumericEnvironment {
     int savedErrno = errno;
@@ -65,33 +66,25 @@ std::errc ParseFallback(std::string_view text, T& value) {
 #endif
     if (std::fesetenv(FE_DFL_ENV) != 0) return std::errc::not_supported;
 
-    const std::string terminated(text);
     char* end = nullptr;
     T parsed;
     if constexpr (std::is_same_v<T, float>) {
-        parsed = strtof_l(terminated.c_str(), &end, locale);
+        parsed = strtof_l(text.data(), &end, locale);
     } else {
-        parsed = strtod_l(terminated.c_str(), &end, locale);
+        parsed = strtod_l(text.data(), &end, locale);
     }
-    if (end != terminated.c_str() + terminated.size()) return std::errc::invalid_argument;
+    if (end != text.data() + text.size()) return std::errc::invalid_argument;
     const auto mantissa = text.substr(0, text.find_first_of("eE"));
     if (!std::isfinite(parsed) || (parsed == 0 && mantissa.find_first_of("123456789") != std::string_view::npos))
         return std::errc::result_out_of_range;
     value = parsed;
     return {};
 }
-
-}
 #endif
-
-inline void ThrowIfSetupFailed(std::errc error) {
-    if (error == std::errc::not_supported)
-        throw std::runtime_error("DecimalFloat: could not prepare the C numeric locale and floating-point environment");
-}
 
 template <typename T>
 requires (std::is_same_v<T, float> || std::is_same_v<T, double>)
-std::errc Parse(std::string_view text, T& value) {
+std::errc ParseTerminatedView(std::string_view text, T& value) {
     const auto magnitude = text.starts_with('-') ? text.substr(1) : text;
     if (magnitude.empty() || (magnitude.front() != '.' && (magnitude.front() < '0' || magnitude.front() > '9'))
         || magnitude.starts_with("0x") || magnitude.starts_with("0X"))
@@ -99,7 +92,7 @@ std::errc Parse(std::string_view text, T& value) {
 
 #ifndef _WIN32
     if constexpr (!requires(T& parsed) { std::from_chars(text.data(), text.data() + text.size(), parsed); }) {
-        return Detail::ParseFallback(text, value);
+        return ParseFallback(text, value);
     } else
 #endif
     {
@@ -110,6 +103,25 @@ std::errc Parse(std::string_view text, T& value) {
         if (result.ec == std::errc{}) value = parsed;
         return result.ec;
     }
+}
+
+}
+
+inline void ThrowIfSetupFailed(std::errc error) {
+    if (error == std::errc::not_supported)
+        throw std::runtime_error("DecimalFloat: could not prepare the C numeric locale and floating-point environment");
+}
+
+template <typename T>
+requires (std::is_same_v<T, float> || std::is_same_v<T, double>)
+std::errc ParseTerminated(const std::string& text, T& value) {
+    return Detail::ParseTerminatedView(text, value);
+}
+
+template <typename T>
+requires (std::is_same_v<T, float> || std::is_same_v<T, double>)
+std::errc ParseTerminated(const char* text, T& value) {
+    return Detail::ParseTerminatedView(text, value);
 }
 
 }

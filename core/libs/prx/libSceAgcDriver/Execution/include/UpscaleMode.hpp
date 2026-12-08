@@ -20,9 +20,8 @@ inline UpscaleMode SelectUpscaleMode(const char* upscale, const char* sharpness)
         mode.fsr = true;
     }
     if (sharpness != nullptr && *sharpness != '\0') {
-        const std::string_view text(sharpness);
         float value = 0.0f;
-        const auto error = DecimalFloat::Parse(text, value);
+        const auto error = DecimalFloat::ParseTerminated(sharpness, value);
         if (mode.fsr || error != std::errc::not_supported) {
             DecimalFloat::ThrowIfSetupFailed(error);
             if (error != std::errc{} || !std::isfinite(value) || value < 0.0f || value > 2.0f) throw std::runtime_error("Vulkan presentation: ANYPS5_FSR_SHARPNESS must be a number from 0.0 to 2.0");

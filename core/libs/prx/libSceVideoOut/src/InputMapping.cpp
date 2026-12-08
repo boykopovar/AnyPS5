@@ -12,7 +12,6 @@
 #include <istream>
 #include <memory>
 #include <mutex>
-#include <new>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -312,9 +311,9 @@ int parseTurboRate(std::string_view value) {
     return parsed;
 }
 
-double parseMouseSensitivity(std::string_view value) {
+double parseMouseSensitivity(const std::string& value) {
     double parsed = 0.0;
-    const auto error = DecimalFloat::Parse(value, parsed);
+    const auto error = DecimalFloat::ParseTerminated(value, parsed);
     DecimalFloat::ThrowIfSetupFailed(error);
     if (error != std::errc{} || !(parsed > 0.0) || parsed > Pad::MaxMouseSensitivity) {
         throw std::runtime_error("mouse sensitivity must be a number greater than 0 and at most 10");
@@ -328,9 +327,9 @@ std::string formatNumber(double value) {
     return std::string(buffer.data(), result.ptr);
 }
 
-double parseNumber(std::string_view value, std::string_view name, double minimum, double maximum) {
+double parseNumber(const std::string& value, std::string_view name, double minimum, double maximum) {
     double parsed = 0.0;
-    const auto error = DecimalFloat::Parse(value, parsed);
+    const auto error = DecimalFloat::ParseTerminated(value, parsed);
     DecimalFloat::ThrowIfSetupFailed(error);
     if (error != std::errc{} || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
         throw std::runtime_error(std::string(name) + " must be a number from " + formatNumber(minimum) + " to " + formatNumber(maximum));
@@ -345,7 +344,7 @@ int parseStickId(std::string_view value) {
     throw std::runtime_error("mouse target stick must be LEFT or RIGHT");
 }
 
-void applySetting(Pad::InputSettings& settings, InputSetting setting, std::string_view value) {
+void applySetting(Pad::InputSettings& settings, InputSetting setting, const std::string& value) {
     switch (setting) {
         case InputSetting::LeftStickDeadzone: settings.leftStickDeadzonePercent = parseDeadzonePercent(value); break;
         case InputSetting::RightStickDeadzone: settings.rightStickDeadzonePercent = parseDeadzonePercent(value); break;
@@ -446,7 +445,10 @@ void applyInputStream(Pad::InputConfiguration& configuration, std::istream& file
             if (configured) invalidLine(source, lineNumber, std::string(setting->name) + " is set more than once");
             configured = true;
             try {
-                applySetting(configuration.settings, setting->setting, value);
+                const auto offset = static_cast<std::size_t>(value.data() - line.data());
+                line.erase(offset + value.size());
+                line.erase(0, offset);
+                applySetting(configuration.settings, setting->setting, line);
             } catch (const std::runtime_error& error) {
                 invalidLine(source, lineNumber, error.what());
             }
@@ -549,9 +551,6 @@ void Pad::InputMappingStore::Publish(InputConfiguration configuration) {
 bool Pad::TryLoadInputMapping(std::string_view titleId, InputConfiguration& configuration, std::string& error) {
     try {
         configuration = LoadInputMapping(titleId);
-    } catch (const std::bad_alloc&) {
-        error = "out of memory";
-        return false;
     } catch (const std::runtime_error& failure) {
         error = failure.what();
         return false;

@@ -101,7 +101,7 @@ TFloat Convert(std::string digits, std::int64_t exponent) {
     digits += 'e';
     digits += std::to_string(exponent);
     TFloat value = 0;
-    const auto error = DecimalFloat::Parse(digits, value);
+    const auto error = DecimalFloat::ParseTerminated(digits, value);
     DecimalFloat::ThrowIfSetupFailed(error);
     if (error == std::errc::result_out_of_range) return exponent + count > 0 ? std::numeric_limits<TFloat>::infinity() : 0;
     if (error != std::errc()) throw std::logic_error("WTF::parseDouble: decimal conversion rejected its digits");
