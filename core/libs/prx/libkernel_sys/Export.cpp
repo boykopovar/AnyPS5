@@ -50,6 +50,7 @@
 #include <io.h>
 #include <sys/stat.h>
 #include "prx/libkernel/File/include/WindowsSymbolicLink.hpp"
+#include "prx/libkernel/File/include/WindowsPermissions.hpp"
 #ifndef SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE
 #define SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE 0x2
 #endif
@@ -272,7 +273,7 @@ bool ReadSymbolicLinkTarget(const std::filesystem::path& native, std::filesystem
 #endif
 }
 
-int SymbolicLinkLimitError(const std::filesystem::path& native, bool followLast) {
+int SymbolicLinkLimitError(const std::filesystem::path& native, bool followLast, std::filesystem::path* resolved = nullptr) {
     constexpr int MaxSymbolicLinks = 32;
     std::vector<std::filesystem::path> pending;
     const auto push = [&pending](const std::filesystem::path& path) {
@@ -302,29 +303,36 @@ int SymbolicLinkLimitError(const std::filesystem::path& native, bool followLast)
         }
         current = next;
     }
+    if (resolved != nullptr) {
+        const bool trailingSeparator = !native.has_filename();
+        *resolved = current;
+        if (trailingSeparator) *resolved /= "";
+    }
     return 0;
 }
 
 std::int64_t ReadNativeLink(const std::filesystem::path& requested, char* buffer, std::size_t size) {
-    if (const int error = SymbolicLinkLimitError(requested, false)) return Fail(error);
+    auto resolved = requested;
+    if (const int error = SymbolicLinkLimitError(requested, false, &resolved)) return Fail(error);
     const auto native = HostLongPath(requested);
+    resolved = HostLongPath(resolved);
 #ifdef _WIN32
-    const DWORD attributes = GetFileAttributesW(native.wstring().c_str());
+    const DWORD attributes = GetFileAttributesW(resolved.wstring().c_str());
     if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
         std::string target;
-        if (!File::WindowsSymbolicLink::Read(native, target, "readlink") && !File::WindowsSymbolicLink::ReadJunction(native, target, "readlink"))
+        if (!File::WindowsSymbolicLink::Read(resolved, target, "readlink") && !File::WindowsSymbolicLink::ReadJunction(resolved, target, "readlink"))
             return Fail(GuestEinval);
         return CopyLinkTarget(target, buffer, size);
     }
 #endif
     std::error_code error;
-    const auto status = std::filesystem::symlink_status(native, error);
+    const auto status = std::filesystem::symlink_status(resolved, error);
     if (error)
         return Fail(error == std::errc::no_such_file_or_directory && HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestError(error));
     if (status.type() == std::filesystem::file_type::not_found)
         return Fail(HasNonDirectoryPrefix(native) ? GuestEnotdir : GuestEnoent);
     if (!std::filesystem::is_symlink(status)) return Fail(GuestEinval);
-    const auto target = std::filesystem::read_symlink(native, error).generic_string();
+    const auto target = std::filesystem::read_symlink(resolved, error).generic_string();
     if (error) return Fail(GuestError(error));
     return CopyLinkTarget(target, buffer, size);
 }
@@ -432,7 +440,14 @@ int RenamePath(const std::filesystem::path& source, const std::filesystem::path&
 #endif
 
     error.clear();
+#ifdef __APPLE__
+    error = RenameNative_nid_no_patch(source, destination, destinationExists && !sameFile);
+#else
     fs::rename(source, destination, error);
+#endif
+#ifndef _WIN32
+    if (error == std::errc::file_exists) return GuestEnotempty;
+#endif
     return error ? FilesystemError(error) : 0;
 }
 }
@@ -786,11 +801,11 @@ int APS5_VABI link_nid_postfix(const char* existing, const char* created) {
     if (const int error = CopyPath(existing, existingCopy)) return static_cast<int>(Fail(error));
     std::filesystem::path source, destination;
     if (const int error = ResolvePathError_nid_no_patch(existing, source)) return static_cast<int>(Fail(error));
-    if (const int error = SymbolicLinkLimitError(source, true)) return static_cast<int>(Fail(error));
+    if (const int error = SymbolicLinkLimitError(source, true, &source)) return static_cast<int>(Fail(error));
     if (const int error = LinkSourceError(source)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(created, createdCopy)) return static_cast<int>(Fail(error));
     if (const int error = ResolvePathError_nid_no_patch(created, destination)) return static_cast<int>(Fail(error));
-    if (const int error = SymbolicLinkLimitError(destination, false)) return static_cast<int>(Fail(error));
+    if (const int error = SymbolicLinkLimitError(destination, false, &destination)) return static_cast<int>(Fail(error));
     return LinkNative(source, destination);
 }
 
@@ -810,13 +825,13 @@ int APS5_VABI linkat_nid_postfix(int fd1, const char* path1, int fd2, const char
     if (const int error = CopyPath(path1, copy1)) return static_cast<int>(Fail(error));
     std::filesystem::path source, destination;
     if (const int error = ResolveAtPath(fd1, path1, source)) return static_cast<int>(Fail(error));
-    if (const int error = SymbolicLinkLimitError(source, flag != 0)) return static_cast<int>(Fail(error));
+    if (const int error = SymbolicLinkLimitError(source, flag != 0, &source)) return static_cast<int>(Fail(error));
     const bool linkItself = flag == 0 && IsSymbolicLink(source);
     if (!linkItself)
         if (const int error = LinkSourceError(source)) return static_cast<int>(Fail(error));
     if (const int error = CopyPath(path2, copy2)) return static_cast<int>(Fail(error));
     if (const int error = ResolveAtPath(fd2, path2, destination)) return static_cast<int>(Fail(error));
-    if (const int error = SymbolicLinkLimitError(destination, false)) return static_cast<int>(Fail(error));
+    if (const int error = SymbolicLinkLimitError(destination, false, &destination)) return static_cast<int>(Fail(error));
     if (linkItself) return LinkSymbolicLinkItself(source, destination);
     return LinkNative(source, destination);
 }
@@ -924,6 +939,23 @@ int APS5_VABI swapon_nid_postfix(const char* name) {
         throw std::runtime_error("swapon: adding the device " + copy + " as swap space is not supported");
     }
     return static_cast<int>(Fail(GuestEnotblk));
+}
+
+int APS5_VABI mount_nid_postfix(const char* type, const char* path, int flags, void* data) {
+    constexpr std::size_t MaxFileSystemName = 16;
+    (void)path;
+    (void)flags;
+    (void)data;
+    std::string copy;
+    if (const int error = CopyGuestString_nid_no_patch(type, MaxFileSystemName, copy)) return static_cast<int>(Fail(error));
+    if (copy.empty()) return static_cast<int>(Fail(GuestEnoent));
+    throw std::runtime_error("mount: mounting the file system " + copy + " is not supported");
+}
+
+int APS5_VABI unmount_nid_postfix(const char* path, int flags) {
+    (void)path;
+    (void)flags;
+    return static_cast<int>(Fail(GuestEperm));
 }
 
 static int CreateSymlinkAt(const char* target, int dirfd, const char* created) {
@@ -1054,6 +1086,11 @@ int APS5_VABI mkdirat_nid_postfix(int fd, const char* path, std::uint16_t mode) 
             return static_cast<int>(Fail(GuestEnoent));
         }
         return static_cast<int>(Fail(GuestEio));
+    }
+    const auto permissions = static_cast<std::uint16_t>((mode & 0777) & ~File::GetCreationMask_nid_no_patch());
+    if (const DWORD code = File::WindowsPermissions::Store(host, permissions); code != ERROR_SUCCESS) {
+        RemoveDirectoryW(host.wstring().c_str());
+        return static_cast<int>(Fail(GuestError(std::error_code(static_cast<int>(code), std::system_category()))));
     }
 #else
     if (::mkdir(native.c_str(), static_cast<mode_t>(mode & 0777)) != 0) {

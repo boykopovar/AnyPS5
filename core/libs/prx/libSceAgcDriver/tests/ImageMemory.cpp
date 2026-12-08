@@ -77,6 +77,7 @@ struct MockState {
     VkDeviceSize deviceLimit = 0;
     VkDeviceSize reportedBudget = 8ull << 30u;
     VkDeviceSize reportedUsage = 0;
+    VkDeviceSize reportedBarUsage = 0;
     VkResult refusedDevice = VK_SUCCESS;
     bool failHostAfterAllocate = false;
 };
@@ -215,6 +216,8 @@ VKAPI_ATTR void VKAPI_CALL MemoryProperties2(VkPhysicalDevice, VkPhysicalDeviceM
     budget->heapBudget[0] = mock.reportedBudget;
     budget->heapUsage[0] = mock.reportedUsage;
     budget->heapBudget[1] = 8ull << 30u;
+    budget->heapBudget[2] = 36 * MiB;
+    budget->heapUsage[2] = mock.reportedBarUsage;
 }
 
 VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL DeviceProc(VkDevice, const char* name) {
@@ -827,6 +830,216 @@ void HostFailuresPreserveLiveSiblings() {
     }
 }
 
+void QuarantineUntilFinished() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        const auto pool = GetBufferPool(context);
+        constexpr std::uint64_t recorder = 7;
+        pool->AttachRecorder(recorder);
+        pool->NoteSubmitted(recorder, 4);
+        pool->NoteFinished(recorder, 3);
+        std::array<ImageSpec, 8> images{};
+        std::array<ImageAllocation, 8> allocations{};
+        for (std::size_t index = 0; index < images.size(); ++index) {
+            images[index] = NewImage(MiB, MiB);
+            allocations[index] = Take(context, images[index]);
+            Bind(images[index], allocations[index]);
+        }
+        Expect(mock.allocations == 2, "eight aligned 1 MiB images did not fill two 4 MiB blocks");
+        const auto releasedMemory = MemoryOf(allocations[1]);
+        const auto releasedOffset = OffsetOf(allocations[1]);
+        Drop(images[1], allocations[1]);
+        Expect(pool->QuarantinedImageRanges() == 1, "a range released while batch 4 was in flight was not held");
+        const auto replacement = NewImage(MiB, MiB);
+        auto replacementAllocation = Take(context, replacement);
+        Bind(replacement, replacementAllocation);
+        Expect(MemoryOf(replacementAllocation) != releasedMemory || OffsetOf(replacementAllocation) != releasedOffset, "a range released while batch 4 was in flight was reused before it completed");
+        Expect(mock.allocations == 3, "the image taken while the released range was held did not get a block of its own");
+        for (std::size_t index = 0; index < images.size(); ++index) {
+            if (index != 1) Drop(images[index], allocations[index]);
+        }
+        Expect(mock.frees == 0 && pool->ImageSlabBlocks() == 3, "a block emptied while batch 4 was in flight was freed before it completed");
+        pool->NoteFinished(recorder, 4);
+        const auto early = NewImage(MiB, MiB);
+        auto earlyAllocation = Take(context, early);
+        Bind(early, earlyAllocation);
+        Expect(pool->QuarantinedImageRanges() == 8 && mock.frees == 0 && pool->ImageSlabBlocks() == 3, "ranges released while batch 5 was open were reused or freed once batch 4 completed");
+        pool->NoteFinished(recorder, 5);
+        const auto late = NewImage(MiB, MiB);
+        auto lateAllocation = Take(context, late);
+        Bind(late, lateAllocation);
+        Expect(pool->QuarantinedImageRanges() == 0, "held ranges were not released once the batches open at their release completed");
+        Expect(mock.frees == 1 && pool->ImageSlabBlocks() == 2 && mock.allocations == 3, "the emptied blocks were not retained once and freed once, or the released ranges were not reused");
+        pool->NoteSubmitted(recorder, 6);
+        Drop(replacement, replacementAllocation);
+        Drop(early, earlyAllocation);
+        Drop(late, lateAllocation);
+        Expect(pool->QuarantinedImageRanges() == 3, "ranges released while batch 7 could be open were not held");
+        pool->DetachRecorder(recorder);
+        Expect(pool->QuarantinedImageRanges() == 0, "detaching the recorder did not release the held ranges");
+    }
+    Clean();
+}
+
+void QuarantineBound() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        const auto pool = GetBufferPool(context);
+        constexpr std::uint64_t recorder = 9;
+        pool->AttachRecorder(recorder);
+        pool->NoteSubmitted(recorder, 10);
+        constexpr auto held = static_cast<std::size_t>(BufferPool::ImageQuarantineBytes / MiB);
+        constexpr std::size_t count = held + 4;
+        std::vector<ImageSpec> images;
+        std::vector<ImageAllocation> allocations;
+        images.reserve(count + 1);
+        allocations.reserve(count + 1);
+        for (std::size_t index = 0; index < count; ++index) {
+            images.push_back(NewImage(MiB, MiB));
+            allocations.push_back(Take(context, images.back()));
+            Bind(images.back(), allocations.back());
+        }
+        const auto blocks = mock.allocations;
+        const auto oldestMemory = MemoryOf(allocations.front());
+        const auto overflows = BufferPool::ImageQuarantineOverflows();
+        for (std::size_t index = 0; index < held; ++index) Drop(images[index], allocations[index]);
+        Expect(pool->QuarantinedImageRanges() == held && BufferPool::ImageQuarantineOverflows() == overflows && mock.frees == 0, "ranges up to the quarantine bound were not all held");
+        for (std::size_t index = held; index < count; ++index) Drop(images[index], allocations[index]);
+        Expect(pool->QuarantinedImageRanges() == held && BufferPool::ImageQuarantineOverflows() == overflows + 4, "releases past the quarantine bound did not release the oldest held ranges");
+        images.push_back(NewImage(MiB, MiB));
+        allocations.push_back(Take(context, images.back()));
+        Bind(images.back(), allocations.back());
+        Expect(mock.allocations == blocks && MemoryOf(allocations.back()) == oldestMemory, "the oldest ranges released at the quarantine bound were not reused");
+        Drop(images.back(), allocations.back());
+        pool->DetachRecorder(recorder);
+        Expect(pool->QuarantinedImageRanges() == 0, "detaching the recorder did not release the held ranges");
+    }
+    Clean();
+}
+
+void QuarantinePressure() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        context.physical = Handle<VkPhysicalDevice>(1);
+        context.memoryProperties2 = MemoryProperties2;
+        const auto pool = GetBufferPool(context);
+        constexpr std::uint64_t recorder = 11;
+        pool->AttachRecorder(recorder);
+        pool->NoteSubmitted(recorder, 4);
+        std::array<ImageSpec, 8> images{};
+        std::array<ImageAllocation, 8> allocations{};
+        for (std::size_t index = 0; index < images.size(); ++index) {
+            images[index] = NewImage(MiB, MiB);
+            allocations[index] = Take(context, images[index]);
+            Bind(images[index], allocations[index]);
+        }
+        Expect(mock.allocations == 2, "eight aligned 1 MiB images did not fill two 4 MiB blocks");
+        mock.reportedUsage = mock.reportedBudget + MiB;
+        const auto releasedBefore = ImageMemoryReleasedBytes();
+        for (std::size_t index = 0; index < 3; ++index) Drop(images[index], allocations[index]);
+        Expect(ImageMemoryReleasedBytes() == releasedBefore, "a block with live images was counted as released");
+        Drop(images[3], allocations[3]);
+        Expect(ImageMemoryReleasedBytes() - releasedBefore == 4 * MiB, "a block whose ranges are all held was not counted as released for the texture cache eviction");
+        for (std::size_t index = 4; index < images.size(); ++index) Drop(images[index], allocations[index]);
+        Expect(ImageMemoryReleasedBytes() - releasedBefore == 8 * MiB && pool->QuarantinedImageRanges() == 8 && mock.frees == 0, "the held ranges of two blocks were not counted once each while they were held");
+        pool->NoteFinished(recorder, 5);
+        VkMemoryAllocateInfo request{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        request.allocationSize = 3 * MiB;
+        request.memoryTypeIndex = 0;
+        mock.results[0] = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        mock.resultCount = 1;
+        mock.resultCursor = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        try {
+            memory = context.bufferPool->AllocateMemory(request, "test quarantine trim");
+        } catch (const std::runtime_error&) {
+        }
+        Expect(memory != VK_NULL_HANDLE, "the blocks the trim freed from held ranges were not counted, so the allocation was not retried");
+        Expect(pool->QuarantinedImageRanges() == 0 && pool->ImageSlabBlocks() == 0 && mock.frees == 2, "the trim did not free the blocks of the completed held ranges");
+        Expect(ImageMemoryReleasedBytes() - releasedBefore == 8 * MiB, "blocks counted while their ranges were held were counted again when they were freed");
+        FreeMemory(VK_NULL_HANDLE, memory, nullptr);
+        pool->DetachRecorder(recorder);
+    }
+    Clean();
+    ResetMock();
+    {
+        auto context = NewContext();
+        const auto pool = GetBufferPool(context);
+        constexpr std::uint64_t recorder = 12;
+        pool->AttachRecorder(recorder);
+        pool->NoteSubmitted(recorder, 4);
+        std::array<ImageSpec, 4> images{};
+        std::array<ImageAllocation, 4> allocations{};
+        for (std::size_t index = 0; index < images.size(); ++index) {
+            images[index] = NewImage(MiB, MiB);
+            allocations[index] = Take(context, images[index]);
+            Bind(images[index], allocations[index]);
+        }
+        Expect(mock.allocations == 1, "four aligned 1 MiB images did not fill one 4 MiB block");
+        const auto block = MemoryOf(allocations[0]);
+        for (std::size_t index = 0; index < images.size(); ++index) Drop(images[index], allocations[index]);
+        Expect(pool->QuarantinedImageRanges() == 4, "ranges released while batch 4 was in flight were not held");
+        mock.deviceLimit = mock.liveBytes;
+        const auto next = NewImage(MiB, MiB);
+        ImageAllocation allocation;
+        try {
+            allocation = Take(context, next);
+        } catch (const std::runtime_error&) {
+        }
+        Expect(allocation.Size() != 0, "an image allocation failed while released ranges were still held");
+        Bind(next, allocation);
+        Expect(MemoryOf(allocation) == block && mock.allocations == 1 && pool->QuarantinedImageRanges() == 0, "device memory exhaustion did not reuse the held ranges before failing");
+        Drop(next, allocation);
+        pool->DetachRecorder(recorder);
+    }
+    Clean();
+}
+
+std::uint64_t ReclaimOneMiB(std::uint64_t, bool) {
+    return MiB;
+}
+
+void QuarantineKeptWhenReclaimSuffices() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        const auto pool = GetBufferPool(context);
+        constexpr std::uint64_t recorder = 13;
+        pool->AttachRecorder(recorder);
+        pool->NoteSubmitted(recorder, 4);
+        std::array<ImageSpec, 4> images{};
+        std::array<ImageAllocation, 4> allocations{};
+        for (std::size_t index = 0; index < images.size(); ++index) {
+            images[index] = NewImage(MiB, MiB);
+            allocations[index] = Take(context, images[index]);
+            Bind(images[index], allocations[index]);
+        }
+        Drop(images[0], allocations[0]);
+        Expect(pool->QuarantinedImageRanges() == 1, "a range released while batch 4 was in flight was not held");
+        reclaimAction = ReclaimOneMiB;
+        VkMemoryAllocateInfo request{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+        request.allocationSize = MiB;
+        request.memoryTypeIndex = 0;
+        mock.results[0] = VK_ERROR_OUT_OF_DEVICE_MEMORY;
+        mock.resultCount = 1;
+        mock.resultCursor = 0;
+        VkDeviceMemory memory = VK_NULL_HANDLE;
+        try {
+            memory = context.bufferPool->AllocateMemory(request, "test reclaim before held ranges");
+        } catch (const std::runtime_error&) {
+        }
+        Expect(memory != VK_NULL_HANDLE && reclaimCalls == 1, "the allocation was not retried after the cache reclaimed memory");
+        Expect(pool->QuarantinedImageRanges() == 1, "a held range of an unfinished batch was released although the memory the cache reclaimed was enough");
+        FreeMemory(VK_NULL_HANDLE, memory, nullptr);
+        for (std::size_t index = 1; index < images.size(); ++index) Drop(images[index], allocations[index]);
+        pool->DetachRecorder(recorder);
+    }
+    Clean();
+}
+
 void EmptyBlockReclamation() {
     ResetMock();
     {
@@ -857,6 +1070,55 @@ void EmptyBlockReclamation() {
         mock.reportedUsage = mock.reportedBudget + MiB;
         Drop(image, allocation);
         Expect(context.bufferPool->ImageSlabBlocks() == 0 && mock.live == 0, "over-budget device memory retained an empty image block");
+    }
+    Clean();
+    ResetMock();
+    {
+        auto context = NewContext();
+        context.memory.memoryHeapCount = 3;
+        context.memory.memoryHeaps[2] = {214 * MiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        context.physical = Handle<VkPhysicalDevice>(1);
+        context.memoryProperties2 = MemoryProperties2;
+        mock.reportedBarUsage = 178 * MiB;
+        const auto image = NewImage();
+        auto allocation = Take(context, image);
+        Bind(image, allocation);
+        Drop(image, allocation);
+        Expect(context.bufferPool->ImageSlabBlocks() == 1, "another device-local heap over its budget stopped an empty image block being retained");
+    }
+    Clean();
+}
+
+void StandaloneHeapPressure() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        context.memory.memoryHeapCount = 3;
+        context.memory.memoryHeaps[2] = {214 * MiB, VK_MEMORY_HEAP_DEVICE_LOCAL_BIT};
+        context.memory.memoryTypes[2].heapIndex = 2;
+        context.physical = Handle<VkPhysicalDevice>(1);
+        context.memoryProperties2 = MemoryProperties2;
+        mock.reportedBarUsage = 178 * MiB;
+        const auto healthyImage = NewImage(2 * MiB);
+        auto healthy = Take(context, healthyImage);
+        Bind(healthyImage, healthy);
+        const auto healthyMemory = MemoryOf(healthy);
+        Drop(healthyImage, healthy);
+        Expect(context.bufferPool->RetainedImages() == 1, "pressure on another heap stopped standalone image retention");
+
+        const auto otherImage = NewImage(2 * MiB, 256, 1u << 2u);
+        auto other = Take(context, otherImage);
+        Bind(otherImage, other);
+        const auto otherMemory = MemoryOf(other);
+        Drop(otherImage, other);
+        Expect(!mock.memories[Index(otherMemory)].active, "standalone image memory was retained on its over-budget heap");
+        Expect(context.bufferPool->RetainedImages() == 1, "returning memory to an over-budget heap evicted another heap's image");
+
+        const auto reuseImage = NewImage(2 * MiB);
+        auto reused = Take(context, reuseImage);
+        Bind(reuseImage, reused);
+        Expect(MemoryOf(reused) == healthyMemory, "a healthy heap lost its reusable standalone image memory");
+        Drop(reuseImage, reused);
     }
     Clean();
 }
@@ -1083,8 +1345,30 @@ void MemoryAccountingRanges() {
     Clean();
 }
 
+void SlabsOff() {
+    ResetMock();
+    {
+        auto context = NewContext();
+        const auto first = NewImage();
+        const auto second = NewImage();
+        auto firstAllocation = Take(context, first);
+        Bind(first, firstAllocation);
+        auto secondAllocation = Take(context, second);
+        Bind(second, secondAllocation);
+        Expect(MemoryOf(firstAllocation) != MemoryOf(secondAllocation) && mock.allocations == 2, "two small images shared one driver allocation with image slabs switched off");
+        Drop(first, firstAllocation);
+        Drop(second, secondAllocation);
+    }
+    Clean();
+}
+
 int main(int argc, char** argv) {
     try {
+        if (argc == 2 && std::strcmp(argv[1], "--slabs-off") == 0) {
+            SlabsOff();
+            std::puts("image allocation: small images take driver allocations of their own with image slabs switched off");
+            return 0;
+        }
         if (argc == 2 && std::strcmp(argv[1], "--memory-accounting") == 0) {
             Expect(MemoryAccounting::Enabled(), "memory accounting is not enabled");
             MemoryAccountingRanges();
@@ -1114,6 +1398,12 @@ int main(int argc, char** argv) {
         HostAllocationFailures();
         HostFailuresPreserveLiveSiblings();
         EmptyBlockReclamation();
+        std::puts("image allocation: released ranges held until their batches completed");
+        QuarantineUntilFinished();
+        QuarantineBound();
+        QuarantinePressure();
+        QuarantineKeptWhenReclaimSuffices();
+        StandaloneHeapPressure();
         std::puts("image allocation: Vulkan failures and reclamation");
         VulkanFailures();
         SmallHeapFallback();
