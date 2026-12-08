@@ -1062,7 +1062,7 @@ private:
             try {
                 if (pending.input) {
                     std::filesystem::create_directories(path.parent_path());
-                    FileLock lock(lockPath);
+                    CacheFileLock lock(lockPath);
                     if (!lock.Held()) throw std::runtime_error("could not lock the pipeline input store");
                     pending.input();
                 } else {
