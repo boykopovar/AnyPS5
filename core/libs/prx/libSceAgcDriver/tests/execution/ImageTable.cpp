@@ -387,6 +387,13 @@ alignas(256) constexpr std::array<std::uint32_t, 32> IndirectRecordCode{
     0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 32> IndirectRecordBackCode{
+    0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
+    0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf40c0916u, 0xfa1fffe0u,
+    0x360200bfu, 0x7e020d01u, 0x060202f0u, 0x100202ffu, 0x3c800000u, 0x7e0402ffu, 0x3e000000u, 0xf09c0f08u,
+    0x01090401u, 0x7e120202u, 0x34101286u, 0x4a101100u, 0x34101084u, 0xe0781000u, 0x80070408u, 0xbf810000u,
+};
+
 alignas(256) constexpr std::array<std::uint32_t, 34> PointerChainRecordCode{
     0xf4080100u, 0xfa000000u, 0xf4080200u, 0xfa000010u, 0xf4080700u, 0xfa000020u, 0xf4080800u, 0xfa000030u,
     0x8f108202u, 0xf4200444u, 0x20000000u, 0x9312b011u, 0xf4240b02u, 0x24000008u, 0xf4040b96u, 0xfa000010u,
@@ -2019,6 +2026,32 @@ void RunPointerRecordTests(AgcDriver::VulkanDevice& device) {
     std::copy(floatImage.begin(), floatImage.end(), entry + 8u);
     const auto changed = RunIndirectRecords(device, IndirectRecordCode, 3);
     RequireRed(changed, 1, Lanes, texels[0], "float texels after the T# behind record 1's pointer changed");
+}
+
+void RunPointerRecordBackTests(AgcDriver::VulkanDevice& device) {
+    Fill();
+    const std::array<std::array<std::uint32_t, 4>, 3> images{Image(FloatTexels.data(), Format32Float), Image(UintTexels.data(), Format32UInt), Image(SintTexels.data(), Format32SInt)};
+    const std::array<std::function<std::uint32_t(std::uint32_t)>, 3> texels{
+        [](std::uint32_t x) { return std::bit_cast<std::uint32_t>(FloatTexels[x]); },
+        [](std::uint32_t x) { return UintTexels[x]; },
+        [](std::uint32_t x) { return static_cast<std::uint32_t>(SintTexels[x]); },
+    };
+    Table = {};
+    Indirect = {};
+    Keys = {};
+    for (std::uint32_t group = 0; group < 3; ++group) Keys[group] = 2u - group;
+    for (std::uint32_t record = 0; record < 3; ++record) {
+        const std::uint32_t entry = 2u - record;
+        std::copy(images[record].begin(), images[record].end(), Indirect.data() + entry * 16u + 8u);
+        const auto pointer = static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(Indirect.data() + entry * 16u + 16u));
+        Table[record * (Stride / 4u) + 2u] = static_cast<std::uint32_t>(pointer);
+        Table[record * (Stride / 4u) + 3u] = static_cast<std::uint32_t>(pointer >> 32u);
+    }
+    const auto indirect = RunIndirectRecords(device, IndirectRecordBackCode, 3);
+    Require(!BindlessHeap() || indirect.bindlessHeap, "image table: a T# below the pointer in its record was not read through the bindless heap");
+    Require(!Faulted(indirect) && indirect.log.find("BDA access failed") == std::string::npos, "image table: a T# 0x20 bytes below the pointer in its record faulted:\n" + indirect.log);
+    for (std::uint32_t group = 0; group < 3; ++group) RequireRed(indirect, group, Lanes, texels[2u - group], "texels of a T# 0x20 bytes below the pointer in its record");
+    std::puts("image table: a T# read at a negative offset from the pointer in its record samples its image");
 }
 
 enum class NestedCase { Basic, Large, Budget, SharedScan };
@@ -4662,6 +4695,10 @@ int main(int argc, char** argv) {
         }
         if (argc == 2 && std::strcmp(argv[1], "--nested-shared-scan") == 0) {
             RunNestedRecordTests(*device, NestedCase::SharedScan);
+            return 0;
+        }
+        if (argc == 2 && std::strcmp(argv[1], "--pointer-record-back") == 0) {
+            RunPointerRecordBackTests(*device);
             return 0;
         }
         if (argc == 2 && std::strcmp(argv[1], "--runtime-address") == 0) {

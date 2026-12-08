@@ -123,6 +123,7 @@ public:
         std::uint64_t keptRefusals = 0;
         std::uint64_t misses = 0;
         std::uint64_t missesResolved = 0;
+        std::uint64_t deferredKeys = 0;
         std::uint64_t pagesChanged = 0;
         std::uint64_t recordsRead = 0;
         std::uint64_t recordsChanged = 0;
@@ -245,7 +246,7 @@ private:
     void workerLoop();
     TableReadJob beginRead(Tracked& tracked);
     bool readTable(TableReadJob& job);
-    void failRead(const TableReadJob& job);
+    bool failRead(const TableReadJob& job);
     std::vector<DeviceImageKeys::Key> recordKeys(const Tracked& table, std::uint32_t record) const;
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void prepareServedTable(Tracked& table, Lock& lock);
