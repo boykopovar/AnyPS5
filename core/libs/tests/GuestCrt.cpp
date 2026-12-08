@@ -364,8 +364,10 @@ int main() {
     for (const auto byte : initialLocale->chars) Require(byte == CHAR_MAX);
     for (const auto* pointer : initialLocale->monetary) Require(pointer != nullptr && std::strcmp(pointer, "") == 0);
 
-    const unsigned int firstRandom = _ZSt14_Random_devicev_nid_postfix();
-    bool randomChanged = false;
-    for (int draw = 0; draw < 8; ++draw) randomChanged |= _ZSt14_Random_devicev_nid_postfix() != firstRandom;
-    Require(randomChanged);
+    for (const auto random : {_ZSt14_Random_devicev_nid_postfix, _ZNSt8__sce_v214_Random_deviceEv_nid_postfix}) {
+        const unsigned int firstRandom = random();
+        bool randomChanged = false;
+        for (int draw = 0; draw < 8; ++draw) randomChanged |= random() != firstRandom;
+        Require(randomChanged);
+    }
 }
