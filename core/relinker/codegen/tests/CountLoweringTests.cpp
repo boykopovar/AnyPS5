@@ -1,4 +1,7 @@
 #include "LoweringExecution.hpp"
+#if defined(__x86_64__)
+#include <cpuid.h>
+#endif
 #include <codegen/x86/CountLowering.hpp>
 #include <codegen/x86/IAmd64OnlyInstructionMatcher.hpp>
 #include <codegen/CodegenException.hpp>
@@ -158,8 +161,13 @@ void check(const State& state, const Codegen::CountOperands& operands, std::uint
     for (const auto value : state.RedZone) require(value == LoweringExecution::kSentinel, std::string(name) + " overwrote the caller's red zone");
 }
 
+bool hostHasLzcnt() {
+    unsigned eax = 0, ebx = 0, ecx = 0, edx = 0;
+    return __get_cpuid(0x80000001u, &eax, &ebx, &ecx, &edx) != 0 && (ecx & (1u << 5)) != 0;
+}
+
 bool hostHasExtension(const Codegen::CountOperands& operands) {
-    if (operands.Operation == CountOperation::LeadingZeros) return __builtin_cpu_supports("lzcnt") != 0;
+    if (operands.Operation == CountOperation::LeadingZeros) return hostHasLzcnt();
     return __builtin_cpu_supports("bmi") != 0;
 }
 
