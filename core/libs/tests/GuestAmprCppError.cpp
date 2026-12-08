@@ -44,10 +44,6 @@ extern const unsigned char _ZTISt11logic_error_nid_postfix[];
 extern const unsigned char _ZTISt13runtime_error_nid_postfix[];
 extern const unsigned char _ZTISt12system_error_nid_postfix[];
 
-int APS5_VABI __cxa_guard_acquire_nid_postfix(std::uint64_t* guardObject);
-void APS5_VABI __cxa_guard_release_nid_postfix(std::uint64_t* guardObject);
-void APS5_VABI __cxa_guard_abort_nid_postfix(std::uint64_t* guardObject);
-
 void APS5_VABI GuestCatch(int code);
 
 void (APS5_VABI *FixtureThrow)(int) = nullptr;
