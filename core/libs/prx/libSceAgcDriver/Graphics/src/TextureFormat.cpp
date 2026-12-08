@@ -220,9 +220,9 @@ bool SampledDepth24S8(const Context& context) {
 
 VkFormat SampledTextureFormat(const Context& context, std::uint32_t guestFormat) {
     const auto scaled = ScaledSampledBit(guestFormat);
-    Require(scaled == 0u || (context.scaledSampledFormats & scaled) != 0u, "unsupported guest texture format " + std::to_string(guestFormat));
+    if (scaled != 0u && (context.scaledSampledFormats & scaled) == 0u) Require(false, "unsupported guest texture format " + std::to_string(guestFormat));
     const auto optional = OptionalSampledBit(guestFormat);
-    Require(optional == 0u || (context.optionalSampledFormats & optional) != 0u, "unsupported guest texture format " + std::to_string(guestFormat));
+    if (optional != 0u && (context.optionalSampledFormats & optional) == 0u) Require(false, "unsupported guest texture format " + std::to_string(guestFormat));
     if (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format10_11_11Float) || guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format11_11_10Float)) return VK_FORMAT_B10G11R11_UFLOAT_PACK32;
     if (guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format1_5_5_5UNorm)) return VK_FORMAT_A1R5G5B5_UNORM_PACK16;
     const auto format = static_cast<ShaderRecompiler::IrBufferFormat>(guestFormat);
@@ -330,7 +330,7 @@ bool IsRepackedTextureFormat(std::uint32_t guestFormat) {
 }
 
 TextureRepack TextureRepackFor(std::uint32_t guestFormat) {
-    Require(IsRepackedTextureFormat(guestFormat), "guest texture format " + std::to_string(guestFormat) + " is not sampled through a repacked copy");
+    if (!IsRepackedTextureFormat(guestFormat)) Require(false, "guest texture format " + std::to_string(guestFormat) + " is not sampled through a repacked copy");
     return guestFormat == static_cast<std::uint32_t>(ShaderRecompiler::IrBufferFormat::Format1_5_5_5UNorm) ? TextureRepack::Rotate1_5_5_5 : TextureRepack::Float10_11_11;
 }
 
