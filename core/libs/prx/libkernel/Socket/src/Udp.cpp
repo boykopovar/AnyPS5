@@ -2154,20 +2154,24 @@ int APS5_VABI fcntl_nid_no_patch(int descriptor, int command, std::uint64_t v0, 
     return Fail(22);
 }
 int APS5_VABI fcntl_nid_postfix(int descriptor, int command, ...) {
+    std::uint64_t v0 = 0;
+    const File::FcntlArgument argumentType = File::FcntlArgumentOf(command);
+    if (argumentType != File::FcntlArgument::None) {
 #ifdef _WIN32
-    __builtin_sysv_va_list arguments;
-    __builtin_sysv_va_start(arguments, command);
-    const std::uint64_t v0 = __builtin_va_arg(arguments, std::uint64_t);
-    const std::uint64_t v1 = __builtin_va_arg(arguments, std::uint64_t);
-    __builtin_sysv_va_end(arguments);
+        __builtin_sysv_va_list arguments;
+        __builtin_sysv_va_start(arguments, command);
+        v0 = argumentType == File::FcntlArgument::Int ? static_cast<std::uint64_t>(__builtin_va_arg(arguments, int))
+                                                      : reinterpret_cast<std::uint64_t>(__builtin_va_arg(arguments, void*));
+        __builtin_sysv_va_end(arguments);
 #else
-    std::va_list arguments;
-    va_start(arguments, command);
-    const std::uint64_t v0 = va_arg(arguments, std::uint64_t);
-    const std::uint64_t v1 = va_arg(arguments, std::uint64_t);
-    va_end(arguments);
+        std::va_list arguments;
+        va_start(arguments, command);
+        v0 = argumentType == File::FcntlArgument::Int ? static_cast<std::uint64_t>(va_arg(arguments, int))
+                                                      : reinterpret_cast<std::uint64_t>(va_arg(arguments, void*));
+        va_end(arguments);
 #endif
-    return fcntl_nid_no_patch(descriptor, command, v0, v1);
+    }
+    return fcntl_nid_no_patch(descriptor, command, v0, 0);
 }
 
 int APS5_VABI _fcntl_nid_no_patch(int descriptor, int command, std::uint64_t v0, std::uint64_t v1) {
