@@ -51,7 +51,7 @@ VKAPI_ATTR VkResult VKAPI_CALL CreatePipelines(VkDevice, VkPipelineCache, std::u
         changed.notify_all();
         changed.wait(lock, [] { return released; });
         if (throwFirst) throw std::runtime_error("injected pipeline build exception");
-        if (failFirst) return VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (failFirst) return VK_ERROR_OUT_OF_DEVICE_MEMORY;
     }
     *result = MakeHandle<VkPipeline>();
     return VK_SUCCESS;
