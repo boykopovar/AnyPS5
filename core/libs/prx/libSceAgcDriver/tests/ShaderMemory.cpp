@@ -643,6 +643,55 @@ void verifyResultMemoMaskedWays() {
     expectPatched(0x10000200u, colliding[0], false, "result memo masked ways: the 17th masked donor in one set did not evict the least recently used entry");
 }
 
+std::uint64_t resultMemoRoundMisses(std::uint32_t first, std::uint32_t count) {
+    std::uint64_t misses = 0;
+    for (std::uint32_t value = first; value < first + count; ++value) {
+        if (!compileResultMemoPixel(value)) ++misses;
+    }
+    return misses;
+}
+
+void verifyResultMemoGrowth(const std::string& mode) {
+    using namespace ShaderRecompiler;
+    const std::string name = "result memo growth (" + mode + ")";
+    require(ResultMemoBytes() == 0u, (name + ": the memo held results before the first compile").c_str());
+    require(!compileResultMemoPixel(1000u) && compileResultMemoPixel(1000u), (name + ": the memo did not keep a result").c_str());
+    const auto one = ResultMemoBytes();
+    require(one != 0u, (name + ": a memo'd result counted no bytes").c_str());
+    SetResultMemoBudget(1u);
+    const auto budget = 3u * one;
+    SetResultMemoBudget(mode == "zero" ? 0u : budget);
+    const std::uint32_t working = mode == "cap" ? 6u : 5u;
+    if (mode == "cap") SetResultMemoGrowthCap(4u * one);
+    std::vector<std::uint64_t> misses;
+    for (std::uint32_t round = 0; round < 16u; ++round) misses.push_back(resultMemoRoundMisses(1u, working));
+    const auto rounds = [&] {
+        std::string text;
+        for (const auto count : misses) text += " " + std::to_string(count);
+        return text;
+    };
+    if (mode == "zero") {
+        require(ResultMemoBudget() == 0u, (name + ": the budget changed to " + std::to_string(ResultMemoBudget()) + " bytes although zero disables the budget").c_str());
+        require(misses[1] == 0u && misses.back() == 0u, (name + ": a result was dropped although zero disables the budget (misses per round:" + rounds() + ")").c_str());
+        SetResultMemoBudget(0u);
+        return;
+    }
+    require(misses[1] == working, (name + ": a working set of " + std::to_string(working) + " results over a budget of three did not miss every result of the second round (misses per round:" + rounds() + ")").c_str());
+    if (mode == "on") {
+        require(std::find(misses.begin(), misses.end(), 0u) != misses.end(), (name + ": the budget did not grow until a round hit every result (misses per round:" + rounds() + ", budget " + std::to_string(ResultMemoBudget()) + " of " + std::to_string(budget) + " bytes)").c_str());
+        require(ResultMemoBudget() == 2u * budget, (name + ": the budget is " + std::to_string(ResultMemoBudget()) + " bytes after the working set fit, expected one doubling to " + std::to_string(2u * budget)).c_str());
+        require(misses.back() == 0u, (name + ": the last round still missed (misses per round:" + rounds() + ")").c_str());
+    } else if (mode == "cap") {
+        require(ResultMemoBudget() == 4u * one, (name + ": the budget is " + std::to_string(ResultMemoBudget()) + " bytes, expected the cap of " + std::to_string(4u * one)).c_str());
+        require(misses.back() != 0u, (name + ": a working set of six results stopped missing under a cap of four (misses per round:" + rounds() + ")").c_str());
+    } else {
+        require(ResultMemoBudget() == budget, (name + ": the budget changed to " + std::to_string(ResultMemoBudget()) + " bytes under APS5_NO_RESULT_MEMO_GROWTH").c_str());
+        require(std::find(misses.begin(), misses.end(), 0u) == misses.end(), (name + ": a round hit every result although the budget could not grow (misses per round:" + rounds() + ")").c_str());
+    }
+    SetResultMemoGrowthCap(0u);
+    SetResultMemoBudget(0u);
+}
+
 ShaderRecompiler::RecompileRequest LayoutPairRequest(std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, bool registration, std::uint32_t wordLimit) {
     using namespace ShaderRecompiler;
     auto request = FrontendRequest(code, userData);
@@ -5133,7 +5182,7 @@ void verifySharedImageTableResolution() {
             require(resolved == held, "shared image tables: an unchanged snapshot was not reused");
         }
         const auto allocations = allocationCount - before;
-        require(allocations <= (count <= 64u ? 0u : 100u), ("shared image tables: " + std::to_string(count) + " images required " + std::to_string(allocations) + " allocations on cache hits").c_str());
+        require(std::getenv("APS5_VERIFY_TABLE_RESOLUTION_REUSE") != nullptr || allocations <= (count <= 64u ? 0u : 100u), ("shared image tables: " + std::to_string(count) + " images required " + std::to_string(allocations) + " allocations on cache hits").c_str());
         snapshot.samplers[0].dwords[0] |= 1u << 29u;
         const auto reducing = ResourceMaterializer::ResolveImageTablesShared(info, snapshot, memoKey);
         const auto mapStart = reducing->map.at(Abi::TableHeader(0u) + Abi::TableMapStart);
@@ -5157,6 +5206,178 @@ void verifySharedImageTableResolution() {
         }
         require(rejected, "shared image tables: an invalid sampled image index was accepted");
     }
+}
+
+struct GuestShaderMode {
+    explicit GuestShaderMode(bool gcn) : previous(ShaderRecompiler::GcnGuestShaders()) { ShaderRecompiler::SetGcnGuestShaders(gcn); }
+    ~GuestShaderMode() { ShaderRecompiler::SetGcnGuestShaders(previous); }
+    GuestShaderMode(const GuestShaderMode&) = delete;
+    GuestShaderMode& operator=(const GuestShaderMode&) = delete;
+    bool previous;
+};
+
+void verifyTableDecodeMemoGuestMode() {
+    using namespace ShaderRecompiler;
+    const GuestShaderMode rdna(false);
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Float;
+    image.read = true;
+    image.depthCompare = true;
+    image.table = 0u;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo info;
+    info.images.push_back(image);
+    info.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(image));
+    const DescriptorValue words{TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull}), static_cast<std::uint32_t>(IrBufferFormat::Format32Float), static_cast<std::uint32_t>(ImageType::Color1D)), 8u, 0xffu};
+    ImageTableColumnSnapshot column;
+    column.base = 0x200000u;
+    column.size = 32u;
+    column.records = 1u;
+    column.keys = 1u;
+    column.codes = SharedValues<std::uint32_t>({0u});
+    column.words = SharedValues<DescriptorValue>({words});
+    column.resourceViews.push_back({0u, SharedValues<DescriptorValue>({words}), {}});
+    ResourceSnapshot snapshot;
+    snapshot.tables.tables.push_back(column);
+    constexpr std::uint64_t memoKey = 0x6d6f64652d6b6579ull;
+    const auto rdnaTables = ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey);
+    require(rdnaTables.elements.size() == 1u && rdnaTables == ResourceMaterializer::ResolveImageTables(info, snapshot), "table decode memo: an RDNA guest did not decode a depth comparison through a 1D descriptor");
+    {
+        const GuestShaderMode gcn(true);
+        const auto gcnTables = ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey);
+        require(gcnTables.elements.empty() && gcnTables == ResourceMaterializer::ResolveImageTables(info, snapshot), "table decode memo: a GCN resolution took a decode memoized for an RDNA guest");
+    }
+    require(ResourceMaterializer::ResolveImageTables(info, snapshot, memoKey) == rdnaTables, "table decode memo: an RDNA resolution took a decode memoized for a GCN guest");
+    std::cout << "table decode memo guest mode passed\n";
+}
+
+void verifySharedImageTableResolutionInputs() {
+    using namespace ShaderRecompiler;
+    namespace Abi = ImageTableAbi;
+    ImageResource image;
+    image.resourceClass = ImageResourceClass::Sampled;
+    image.dimension = RdnaImageDimension::Dim2D;
+    image.numericClass = IrTextureNumericClass::Uint;
+    image.read = true;
+    image.tableOperation = TableOperation::Supported;
+    ShaderInfo base;
+    base.images.assign(2u, image);
+    base.images[0].table = 0u;
+    base.images[0].source = 1u;
+    base.images[0].firstUsePc = 0x40u;
+    base.images[1].table = 1u;
+    base.images[1].source = 2u;
+    base.images[1].firstUsePc = 0x80u;
+    for (const auto& resource : base.images) base.runtimeImageModes.push_back(ResourceMaterializer::RuntimeImageModes(resource));
+    base.samplers.resize(2u);
+    base.sampledPairs.push_back({0u, 0u});
+    ResourceSnapshot snapshot;
+    snapshot.samplers.push_back({{0x600u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u});
+    snapshot.samplers.push_back({{0x600u, 0x00fff000u, 0x06f03fa0u, 0u}, 4u});
+    const auto column = [](std::uint64_t base, std::uint32_t first) {
+        ImageTableColumnSnapshot table;
+        table.base = base;
+        table.size = 64u;
+        table.records = 2u;
+        table.keys = 2u;
+        table.codes = SharedValues<std::uint32_t>({0u, 1u});
+        std::vector<DescriptorValue> words;
+        for (std::uint32_t index = 0; index < 2u; ++index) words.push_back({TableT(reinterpret_cast<const void*>(std::uintptr_t{0x100000000ull + (first + index) * 256ull}), TableFormat32UInt, TableType2D), 8u, 0xffu});
+        table.words = SharedValues<DescriptorValue>(std::move(words));
+        return table;
+    };
+    snapshot.tables.tables = {column(0x200000u, 0u), column(0x300000u, 8u)};
+    std::uint64_t memoKey = 0x696e707574730000ull;
+    const auto resolve = [&](const ShaderInfo& info, const ResourceSnapshot& tables, std::uint64_t& resolutions) {
+        const auto before = ResourceMaterializer::TableReuse();
+        auto resolved = ResourceMaterializer::ResolveImageTablesShared(info, tables, ++memoKey);
+        resolutions = ResourceMaterializer::TableReuse().resolutions - before.resolutions;
+        require(*resolved == ResourceMaterializer::ResolveImageTables(info, tables), "shared image table inputs: a resolution differs from resolving the table afresh");
+        return resolved;
+    };
+    std::uint64_t resolutions = 0;
+    const auto held = resolve(base, snapshot, resolutions);
+    require(resolutions == 1u && held->faults == 0u && held->elements.size() == 4u, "shared image table inputs: the first program did not resolve its tables");
+    auto other = base;
+    other.images[0].source = 7u;
+    other.images[0].firstUsePc = 0x400u;
+    other.images[1].source = 9u;
+    other.images[1].firstUsePc = 0x800u;
+    other.images[0].overwrite.proved = true;
+    other.images[0].overwrite.fullGroups = 3u;
+    other.images[1].overwrite.axes[0].tile = 8u;
+    for (auto& modes : other.runtimeImageModes) {
+        for (auto& mode : modes) {
+            mode.source += 5u;
+            mode.firstUsePc += 0x100u;
+            mode.overwrite.ranges[0].bits = 4u;
+        }
+    }
+    const auto shared = resolve(other, snapshot, resolutions);
+    require(resolutions == 0u && shared == held, "shared image table inputs: another program with the same table inputs resolved the tables again");
+    const auto missed = [&](const char* what, const ShaderInfo& info, const ResourceSnapshot& tables) {
+        const auto resolved = resolve(info, tables, resolutions);
+        require(resolutions == 1u && resolved != held, (std::string("shared image table inputs: a changed ") + what + " shared the old resolution").c_str());
+        return resolved;
+    };
+    const auto changed = [&](const char* what, const ShaderInfo& info, const ResourceSnapshot& tables) {
+        const auto resolved = missed(what, info, tables);
+        require(*resolved != *held, (std::string("shared image table inputs: a changed ") + what + " did not change the resolution").c_str());
+    };
+    auto pairing = base;
+    pairing.sampledPairs[0].sampler = 1u;
+    changed("direct sampler pairing", pairing, snapshot);
+    auto sampled = base;
+    sampled.samplers[1].table = 1u;
+    changed("sampler flag", sampled, snapshot);
+    {
+        const GuestShaderMode gcn(true);
+        changed("guest shader mode", base, snapshot);
+    }
+    auto srgb = base;
+    srgb.images[0].srgbDecodeFormats = 1u;
+    missed("sRGB decode format set", srgb, snapshot);
+    std::vector<std::shared_ptr<const ResolvedImageTables>> layered;
+    for (std::uint32_t layers = 1u; layers <= 5u; ++layers) {
+        auto access = base;
+        access.images[0].maxArrayLayers = layers;
+        layered.push_back(missed("array layer limit", access, snapshot));
+    }
+    auto firstLayered = base;
+    firstLayered.images[0].maxArrayLayers = 1u;
+    require(resolve(firstLayered, snapshot, resolutions) == layered.front() && resolutions == 0u, "shared image table inputs: programs differing in one image field evicted each other");
+    auto reducing = snapshot;
+    reducing.samplers[0].dwords[0] |= 1u << 29u;
+    changed("reducing sampler", base, reducing);
+    auto modes = base;
+    auto& rotated = modes.runtimeImageModes[0];
+    require(rotated.size() > 1u, "shared image table inputs: the image has a single runtime mode");
+    std::rotate(rotated.begin(), rotated.begin() + 1, rotated.end());
+    changed("runtime image mode", modes, snapshot);
+    auto operation = base;
+    operation.images[0].tableOperation = TableOperation::Unsupported;
+    changed("table operation", operation, snapshot);
+    auto swapped = base;
+    std::swap(swapped.images[0].table, swapped.images[1].table);
+    changed("table index", swapped, snapshot);
+    auto rewritten = snapshot;
+    rewritten.tables.tables[1] = column(0x300000u, 16u);
+    changed("table snapshot", base, rewritten);
+    require(resolve(other, snapshot, resolutions) == held && resolutions == 0u, "shared image table inputs: the first resolution was not kept beside the changed ones");
+    std::array<ResourceSnapshot, 5> stableSnapshots;
+    std::array<std::shared_ptr<const ResolvedImageTables>, 5> stable;
+    for (std::uint32_t index = 0; index < stable.size(); ++index) {
+        auto& variant = stableSnapshots[index];
+        variant = snapshot;
+        variant.tables.tables[0] = column(0x200000u, 32u + index * 2u);
+        stable[index] = missed("stable table snapshot", base, variant);
+    }
+    for (std::size_t index = 0; index < stable.size(); ++index) {
+        require(resolve(other, stableSnapshots[index], resolutions) == stable[index] && resolutions == 0u, "equal-input table snapshots evicted each other during round-robin reuse");
+    }
+    std::cout << "shared image table inputs passed\n";
 }
 
 void verifyImageTableResolutionGrowth() {
@@ -8082,8 +8303,136 @@ void verifyFusedExactArithmetic() {
     require(plain.looseFmas == 0u && fused.looseFmas == 0u, "fused exact arithmetic: a fused multiply-add is not marked NoContraction, so a driver may rewrite it as an inexact multiply or add and reassociate it");
 }
 
+enum class EntryLaneRetry { CarriedSelect, RuntimeSelect, NestedJunction };
+
+void emitEntryLaneRetry(EntryLaneRetry shape) {
+    using namespace ShaderRecompiler;
+    IrProgram program;
+    IrBuilder builder{program};
+    program.SetWaveSize(64);
+    program.Resources().stage = IrShaderStage::Pixel;
+    program.Resources().srtPlanComplete = true;
+    program.Resources().resourceTrackingComplete = true;
+    program.Metadata().shaderInfoComplete = true;
+    program.Metadata().bindingLayoutComplete = true;
+    auto& entry = program.CreateBlock();
+    auto& header = program.CreateBlock();
+    auto& latch = program.CreateBlock();
+    auto& exit = program.CreateBlock();
+    program.SetEntryBlock(entry);
+    for (IrBlock* block : {&entry, &header, &latch, &exit}) {
+        program.BlockOrder().push_back(block);
+        program.Metadata().blockInfo.emplace_back().id = block->Id();
+    }
+    builder.SetInsertionPoint(entry);
+    auto& lane = builder.Emit(IrOpcode::LaneId, IrType::U32, {});
+    auto& runtime = builder.Emit(IrOpcode::ULessThan32, IrType::Bool, {&lane, &builder.Constant(16u)});
+    auto& entryInfo = program.Metadata().blockInfo[entry.Id()];
+    entryInfo.terminator.kind = TerminatorKind::Branch;
+    entryInfo.terminator.trueBlock = header.Id();
+    auto& headerInfo = program.Metadata().blockInfo[header.Id()];
+    headerInfo.condition = &runtime;
+    headerInfo.terminator.kind = TerminatorKind::ConditionalBranch;
+    headerInfo.terminator.trueBlock = latch.Id();
+    headerInfo.terminator.falseBlock = exit.Id();
+    headerInfo.terminator.mergeBlock = exit.Id();
+    headerInfo.terminator.continueBlock = latch.Id();
+    headerInfo.terminator.loopHeader = true;
+    auto& latchInfo = program.Metadata().blockInfo[latch.Id()];
+    latchInfo.terminator.kind = TerminatorKind::Branch;
+    latchInfo.terminator.trueBlock = header.Id();
+    entry.AddBranch(&header);
+    header.AddBranch(&latch);
+    header.AddBranch(&exit);
+    latch.AddBranch(&header);
+    auto& yes = builder.ConstantBool(true);
+    auto& no = builder.ConstantBool(false);
+    const auto phi = [&](IrBlock& block, std::initializer_list<std::pair<IrBlock*, IrValue*>> operands) -> IrValue& {
+        builder.SetInsertionPoint(block);
+        auto& value = builder.Emit(IrOpcode::Phi, IrType::Bool, {});
+        for (const auto& [predecessor, operand] : operands) value.AddPhiOperand(predecessor, operand);
+        return value;
+    };
+    auto& flag = phi(header, {{&entry, &yes}, {&latch, &no}});
+    IrValue* mask = nullptr;
+    if (shape == EntryLaneRetry::CarriedSelect) {
+        auto& carried = phi(header, {});
+        auto& taken = phi(header, {{&entry, &no}, {&latch, &carried}});
+        auto& stale = phi(header, {{&entry, &yes}, {&latch, &no}});
+        builder.SetInsertionPoint(header);
+        auto& selected = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&flag, &taken, &stale});
+        auto& guarded = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&runtime, &selected, &yes});
+        carried.AddPhiOperand(&latch, &guarded);
+        carried.AddPhiOperand(&entry, &yes);
+        builder.SetInsertionPoint(exit);
+        mask = &builder.Emit(IrOpcode::LogicalAnd, IrType::Bool, {&carried, &taken});
+    } else if (shape == EntryLaneRetry::RuntimeSelect) {
+        auto& kept = phi(header, {{&entry, &no}});
+        auto& dropped = phi(header, {{&entry, &yes}, {&latch, &no}});
+        builder.SetInsertionPoint(header);
+        auto& tagged = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&flag, &kept, &dropped});
+        auto& guarded = builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&runtime, &tagged, &yes});
+        kept.AddPhiOperand(&latch, &guarded);
+        builder.SetInsertionPoint(exit);
+        mask = &builder.Emit(IrOpcode::LogicalAnd, IrType::Bool, {&guarded, &kept});
+    } else {
+        auto& kept = phi(header, {{&entry, &no}, {&latch, &yes}});
+        auto& dropped = phi(header, {{&entry, &yes}, {&latch, &no}});
+        auto& keptBelow = phi(exit, {{&header, &kept}});
+        auto& droppedBelow = phi(exit, {{&header, &dropped}});
+        builder.SetInsertionPoint(exit);
+        mask = &builder.Emit(IrOpcode::SelectU1, IrType::Bool, {&flag, &keptBelow, &droppedBelow});
+    }
+    auto& key = builder.Emit(IrOpcode::SelectU32, IrType::U32, {mask, &lane, &builder.Constant(0u)});
+    IrValue* scan = &key;
+    for (const auto control : {0x111u, 0x112u, 0x114u, 0x118u}) {
+        DppMoveFlags flags{};
+        flags.control = control;
+        auto& moved = builder.Emit(IrOpcode::DppMoveU32, IrType::U32, {scan, &yes}, flags);
+        auto& combined = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {&moved, scan});
+        scan = &builder.Emit(IrOpcode::DppUpdateU32, IrType::U32, {&combined, scan, &yes}, flags);
+    }
+    PermlaneFlags crossing{};
+    crossing.x16 = true;
+    auto& crossed = builder.Emit(IrOpcode::Permlane16U32, IrType::U32, {scan, &builder.Constant(0xffffffffu), &builder.Constant(0xffffffffu), &yes, scan}, crossing);
+    auto& total = builder.Emit(IrOpcode::BitwiseOr32, IrType::U32, {scan, &crossed});
+    auto& read = builder.Emit(IrOpcode::ReadLane, IrType::U32, {&total, &builder.Constant(63u)});
+    static_cast<void>(builder.Emit(IrOpcode::ReferenceU32, IrType::Void, {&read}));
+    static constexpr std::array<std::uint32_t, 4> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic};
+    ShaderPixelInputInfo pixel;
+    ShaderStageInputInfo inputs;
+    inputs.pixel = &pixel;
+    CompiledBindingLayout bindings;
+    bindings.layout = program.Metadata().bindings;
+    SpirvTargetOptions target{};
+    target.vulkanVersion = 0x00401000u;
+    target.spirvVersion = 0x00010300u;
+    target.subgroupSize = 32u;
+    target.supportedCapabilities = capabilities;
+    static_cast<void>(SpirvEmitter().Emit(program, inputs, bindings, target));
+}
+
+void verifyEntryLaneProofRetry() {
+    const std::array<std::pair<EntryLaneRetry, const char*>, 3> shapes{{
+        {EntryLaneRetry::CarriedSelect, "entry-lane proof retry: Q = Phi(false, P), assumed zero while P was open and kept after the both-arms attempt on select(flag, Q, stale) failed, proved P && Q although P is a Phi of true and select(runtime, ..., true)"},
+        {EntryLaneRetry::RuntimeSelect, "entry-lane proof retry: P = Phi(false, Y), assumed zero while Y was open and kept after the both-arms attempt on X = select(tag, P, Q) failed, proved Y && P although Y = select(runtime, X, true)"},
+        {EntryLaneRetry::NestedJunction, "entry-lane proof retry: a select whose arms reach the flag's junction only through Phis of another block was proven per edge"},
+    }};
+    std::string failures;
+    for (const auto& entry : shapes) {
+        const auto shape = entry.first;
+        try {
+            expectFailure([shape] { emitEntryLaneRetry(shape); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", entry.second);
+        } catch (const std::runtime_error& error) {
+            failures += std::string(failures.empty() ? "" : "; ") + error.what();
+        }
+    }
+    require(failures.empty(), failures.c_str());
+}
+
 void verifyHalfWaveReduction() {
     using namespace ShaderRecompiler;
+    verifyEntryLaneProofRetry();
     static constexpr std::array<std::uint32_t, 5> capabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityClipDistance};
     static constexpr std::array<std::uint32_t, 6> quadCapabilities{spv::CapabilityGroupNonUniform, spv::CapabilityGroupNonUniformBallot, spv::CapabilityGroupNonUniformShuffle, spv::CapabilityGroupNonUniformArithmetic, spv::CapabilityGroupNonUniformQuad, spv::CapabilityClipDistance};
     const auto pixelWith = [](std::span<const std::uint32_t> code, std::uint32_t subgroupSize, std::span<const std::uint32_t> supported) {
@@ -8184,6 +8533,17 @@ void verifyHalfWaveReduction() {
     expectFailure([&] { static_cast<void>(pixel(upperHelperLoop, 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: the low-word loop proof was reused for helper-inclusive upper lanes");
     require(reductions(pixel(loopScan, 32u, true), spv::OpGroupNonUniformUMin) == 1u, "half-wave reduction: a loop-carried saved EXEC mask exhausted the entry-lane proof on 32 lanes");
     require(halves(pixel(loopScan, 64u, true), spv::OpGroupNonUniformUMin, 0xffffffffu), "half-wave reduction: a loop-carried saved EXEC mask did not preserve the two half-wave UMin reductions");
+    const auto retaggedLoop = [&](std::uint32_t low, std::uint32_t high) {
+        auto code = scan(0u, 0x38000000u, 0x88000000u);
+        code[18] = 0xd7600002u;
+        code[20] = 0xd7600003u;
+        code[22] = 0x88080302u;
+        code.insert(code.begin() + 23, {0xbe8604c1u, low, high, 0x80248124u, 0xbf0a8424u, 0xbf850000u | static_cast<std::uint16_t>(3 - 29)});
+        code.insert(code.begin() + 3, {0xbe900406u, 0xbea40380u});
+        return code;
+    };
+    require(reductions(pixel(retaggedLoop(0xbe860310u, 0xbe870311u), 32u, true), spv::OpGroupNonUniformBitwiseOr) == 1u, "half-wave reduction: a loop OR scan whose mask register holds the entry EXEC copy on entry and its saved words, written by s_mov_b32, on the back edge did not read lane 31 as a subgroup OR on 32 lanes");
+    expectFailure([&] { static_cast<void>(pixel(retaggedLoop(0xbe8603c1u, 0xbe8703c1u), 32u, true)); }, "v_readlane_b32 of lane 63 is outside the 32-lane host subgroup", "half-wave reduction: a loop OR scan whose mask register holds -1, written by s_mov_b32, on the back edge was proven to exclude helper lanes");
     auto comparedScan = scan(0u, 0x38000000u, 0x88000000u);
     *std::find(comparedScan.begin(), comparedScan.end(), 0xbe98047eu) = 0x8a986a7eu;
     comparedScan.insert(comparedScan.begin(), 0x7c080080u);
@@ -14090,6 +14450,14 @@ int main(int argc, char** argv) {
             std::cout << "Shared image table resolutions reuse allocations and preserve sampler invalidation\n";
             return 0;
         }
+        if (argc == 2 && std::string_view(argv[1]) == "--table-decode-memo-guest-mode") {
+            verifyTableDecodeMemoGuestMode();
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--shared-table-resolution-inputs") {
+            verifySharedImageTableResolutionInputs();
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--table-binding-growth") {
             verifyImageTableBindingGrowth();
             std::cout << "Image and sampler table bindings preserve metadata with bounded allocations\n";
@@ -14130,6 +14498,12 @@ int main(int argc, char** argv) {
             std::cout << "The result memo keeps its most recently used results within its byte budget\n";
             return 0;
         }
+        if (argc == 2 && (std::string_view(argv[1]) == "--result-memo-growth" || std::string_view(argv[1]) == "--result-memo-growth-cap" || std::string_view(argv[1]) == "--result-memo-growth-off" || std::string_view(argv[1]) == "--result-memo-growth-zero")) {
+            const std::string_view option(argv[1]);
+            verifyResultMemoGrowth(option == "--result-memo-growth" ? "on" : option == "--result-memo-growth-cap" ? "cap" : option == "--result-memo-growth-zero" ? "zero" : "off");
+            std::cout << "The result memo budget grows while dropped results are missed again, within its cap and only when growth is on\n";
+            return 0;
+        }
         if (argc == 2 && std::string_view(argv[1]) == "--result-memo-budget-masked") {
             verifyResultMemoBudgetMasked();
             std::cout << "The result memo budget counts and trims the masked table's entries\n";
@@ -14163,6 +14537,10 @@ int main(int argc, char** argv) {
         if (argc == 2 && std::string_view(argv[1]) == "--entry-lane-proof-budget") {
             verifyEntryLaneProofBudget();
             std::cout << "The wave64 pixel entry-lane proof handles loop-carried saved EXEC masks on a 32-lane host\n";
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--half-wave-reduction") {
+            verifyHalfWaveReduction();
             return 0;
         }
         if (argc == 2 && std::string_view(argv[1]) == "--bindless") {

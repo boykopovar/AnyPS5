@@ -244,6 +244,17 @@ static void CheckTitleChangesInWindow(std::uint64_t start, std::uint64_t page) {
     entry.protect.prot = 1;
     int done = -1;
     Require(NotImplemented([&] { sceKernelMemoryPoolBatch(&entry, 1, &done, 0); }), "a sceKernelMemoryPoolBatch protection inside the AMM window did not call NotImplemented");
+    Require(done == 0, "a refused first pool batch entry was counted as applied");
+    void* prefix = nullptr;
+    Require(sceKernelMapFlexibleMemory(&prefix, page, 1, 0) == 0, "the pool batch prefix page was not mapped");
+    std::array<KernelMemoryPoolBatchEntry, 2> batch{entry, entry};
+    batch[0].protect.addr = prefix;
+    batch[0].protect.prot = 3;
+    Require(NotImplemented([&] { sceKernelMemoryPoolBatch(batch.data(), static_cast<int>(batch.size()), &done, 0); }), "a pool batch did not refuse its second entry inside the AMM window");
+    Require(done == 1, "a refused pool batch did not report its completed prefix");
+    int protection = 0;
+    Require(sceKernelQueryMemoryProtection(prefix, nullptr, nullptr, &protection) == 0 && protection == 3, "the reported pool batch prefix was not applied");
+    Require(sceKernelMunmap(reinterpret_cast<std::uint64_t>(prefix), page) == 0, "the pool batch prefix page was not released");
     void* const untouched = reinterpret_cast<void*>(std::uintptr_t{0x1234});
     void* out = untouched;
     Require(NotImplemented([&] { sceKernelMemoryPoolReserve(inside, page, 0, Fixed, &out); }), "a fixed sceKernelMemoryPoolReserve inside the AMM window did not call NotImplemented");
@@ -427,7 +438,7 @@ static bool HostAccessible(std::uintptr_t address) {
         std::uintptr_t last = 0;
         char dash = 0;
         std::string permissions;
-        if (fields >> std::hex >> begin >> dash >> last >> permissions && dash == '-' && begin <= address && address < last) return permissions.size() >= 2 && (permissions[0] == 'r' || permissions[1] == 'w');
+        if (fields >> std::hex >> begin >> dash >> last >> permissions && dash == '-' && begin <= address && address < last) return permissions.size() >= 3 && (permissions[0] == 'r' || permissions[1] == 'w' || permissions[2] == 'x');
     }
     return false;
 #endif
