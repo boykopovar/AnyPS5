@@ -19,27 +19,43 @@ namespace {
 
 using GuestLocale::LibcxxIosBase;
 
-void Require(bool condition, std::source_location location = std::source_location::current()) {
-    if (condition) return;
-    std::fprintf(stderr, "check failed at line %u\n", location.line());
-    std::abort();
-}
-
 #ifdef _WIN32
 using ::_close;
 using ::_dup;
 using ::_dup2;
+using ::_fdopen;
 using ::_fileno;
 #else
 int _close(int fd) { return ::close(fd); }
 int _dup(int fd) { return ::dup(fd); }
 int _dup2(int from, int to) { return ::dup2(from, to); }
+std::FILE* _fdopen(int fd, const char* mode) { return ::fdopen(fd, mode); }
 int _fileno(std::FILE* file) { return ::fileno(file); }
 #endif
+
+std::FILE* DiagnosticStream() {
+    static std::FILE* const stream = []() -> std::FILE* {
+        const int fd = _dup(_fileno(stderr));
+        if (fd < 0) return stderr;
+        if (std::FILE* file = _fdopen(fd, "w")) return file;
+        _close(fd);
+        return stderr;
+    }();
+    return stream;
+}
+
+void Require(bool condition, std::source_location location = std::source_location::current()) {
+    if (condition) return;
+    std::FILE* const out = DiagnosticStream();
+    std::fprintf(out, "check failed at line %u\n", location.line());
+    std::fflush(out);
+    std::abort();
+}
 
 class Capture {
 public:
     explicit Capture(std::FILE* output) : output(output), file(std::tmpfile()) {
+        static_cast<void>(DiagnosticStream());
         Require(file != nullptr && std::fflush(output) == 0);
         const auto fd = _fileno(output);
         saved = _dup(fd);
