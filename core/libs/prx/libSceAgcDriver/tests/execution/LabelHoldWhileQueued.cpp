@@ -174,11 +174,12 @@ int Run(const std::string& mode) {
         OpenBatchWithPendingLabel(*device, block);
         if (mode == "expired") std::this_thread::sleep_for(std::chrono::milliseconds(20));
         else std::this_thread::sleep_for(std::chrono::milliseconds(2));
-        if (mode == "queued" || mode == "label") {
-            const auto behind = mode == "queued" ? DrawPipeline::CommitKind::Draw : DrawPipeline::CommitKind::EndOfPipe;
+        if (mode == "queued" || mode == "indirect" || mode == "label") {
+            const auto behind = mode == "queued" ? DrawPipeline::CommitKind::Draw : mode == "indirect" ? DrawPipeline::CommitKind::IndirectDraw : DrawPipeline::CommitKind::EndOfPipe;
+            const std::string what = std::string("a draw commit with ") + (mode == "indirect" ? "an indirect draw" : "a " + mode) + " commit queued behind it";
             const auto outcome = SubmitDueOnCommitter(*device, behind);
-            if (hold) ExpectHeld(outcome, "a draw commit with a " + mode + " commit queued behind it");
-            else ExpectSubmitted(outcome, "a draw commit with a " + mode + " commit queued behind it and the hold off");
+            if (hold) ExpectHeld(outcome, what);
+            else ExpectSubmitted(outcome, what + " and the hold off");
             if (hold) ExpectSubmitted(SubmitDueOnCommitter(*device, std::nullopt), "the last queued draw commit");
         } else if (mode == "nondraw") {
             ExpectSubmitted(SubmitDueOnCommitter(*device, DrawPipeline::CommitKind::DmaFill), "a draw commit with only a DMA fill queued behind it");
