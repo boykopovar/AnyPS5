@@ -1231,6 +1231,31 @@ void CheckThrowingPrivateRewatchKeepsStore() {
     CheckFailedPrivateRewatchKeepsStore(true);
 }
 
+void CheckUnwatchKeepsRewatchProofOfOtherPages() {
+    ImportFixture fixture(2 * Block, 2 * Block);
+    const auto import = fixture.Base();
+    const auto kept = import + 8192;
+    CollectWrites(import, Block);
+    const auto since = TrackerGeneration();
+    UnwatchImport(import, 4096);
+    UnwatchImport(kept, 4096);
+    Rewatch(PageSpan(import, 4096));
+    Rewatch(PageSpan(kept, 4096));
+    Require(OnlyRewatchedSince(kept, 4096, since) && Rewatched(kept, 4096), "a rewatched page does not read as only rewatched");
+    UnwatchImport(import, 4096);
+    Require(!OnlyRewatchedSince(import, 4096, since) && !Rewatched(import, 4096), "a page out of the watch reads as only rewatched");
+    Require(OnlyRewatchedSince(kept, 4096, since) && Rewatched(kept, 4096), "a page no longer reads as only rewatched after another page of its block left the watch");
+    *reinterpret_cast<volatile std::uint8_t*>(import) = 0x22;
+    Rewatch(PageSpan(import, 4096));
+    *reinterpret_cast<volatile std::uint8_t*>(kept) = 0x33;
+    CollectWrites(import, Block);
+    Require(!OnlyRewatchedSince(kept, 4096, since), "a page stored to after its rewatch still reads as only rewatched");
+    UnwatchImport(import, 4096);
+    UnwatchImport(kept, 4096);
+    Rewatch(PageSpan(kept, 4096));
+    Require(OnlyRewatchedSince(kept, 4096, TrackerGeneration() - 1), "a page rewatched after its whole block left the watch does not read as only rewatched");
+}
+
 void CheckRewatchImportPages() {
     CheckRewatchWholeBlockImport();
     CheckRewatchImportTail();
@@ -1238,7 +1263,7 @@ void CheckRewatchImportPages() {
     CheckRewatchImportBesideUnwatchedImport();
     CheckRewatchIsNotListedAsAStore();
     std::string failures;
-    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterRewatch, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore}) {
+    for (const auto check : {&CheckRewatchesOfOneBlockAreNotListed, &CheckRewatchBeforeSecondUnwatchIsListed, &CheckUnwatchKeepsRewatchOfOtherPages, &CheckStoreWhileUnwatchedIsListedAfterRewatch, &CheckStoreWhileUnwatchedIsListedAfterPrivateRewatch, &CheckRefusedPrivateRewatchKeepsStore, &CheckThrowingPrivateRewatchKeepsStore, &CheckUnwatchKeepsRewatchProofOfOtherPages}) {
         try {
             check();
         } catch (const std::exception& error) {
