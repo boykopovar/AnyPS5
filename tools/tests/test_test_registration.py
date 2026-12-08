@@ -594,6 +594,35 @@ class RegistrationTests(unittest.TestCase):
         self.assertNotIn("Traceback", result.stderr)
 
 class ScriptRegistrationTests(unittest.TestCase):
+    def test_script_audit_uses_files_present_in_worktree(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            workflows = root / ".github" / "workflows"
+            workflows.mkdir(parents=True)
+            for name in ("kept.yml", "removed.yml"):
+                (workflows / name).write_text("jobs:\n  tests:\n    steps:\n      - run: python3 test_kept.py\n", encoding="utf-8")
+            (root / "test_kept.py").touch()
+            removed_test = root / "test_removed.py"
+            removed_test.touch()
+            subprocess.run(["git", "-C", str(root), "add", "."], check=True)
+            (workflows / "removed.yml").unlink()
+            removed_test.unlink()
+
+            self.assertEqual(check_test_registration.unrun_scripts(root), (["test_kept.py"], []))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "requires Linux filename bytes")
+    def test_script_audit_keeps_undecodable_path_bytes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            test_dir = root / "non_utf8_\udcff"
+            test_dir.mkdir()
+            (test_dir / "test_unregistered.py").touch()
+
+            name = "non_utf8_\udcff/test_unregistered.py"
+            self.assertEqual(check_test_registration.unrun_scripts(root), ([name], [name]))
+
     def unrun(self, files):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

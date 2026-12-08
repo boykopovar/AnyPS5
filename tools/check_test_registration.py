@@ -411,8 +411,9 @@ def registered(build):
 
 def listed(root):
     output = subprocess.run(["git", "-c", "core.quotePath=false", "-C", str(root), "ls-files", "-z", "--cached", "--others",
-                             "--exclude-standard"], capture_output=True, check=True).stdout.decode("utf-8", errors="replace")
-    return sorted(set(filter(None, output.split("\0"))))
+                             "--exclude-standard"], capture_output=True, check=True).stdout.decode("utf-8", errors="surrogateescape")
+    root_path = Path(root)
+    return sorted(name for name in set(output.split("\0")) if name and (root_path / name).is_file())
 
 
 def folded_run_lines(lines, content_indent):
