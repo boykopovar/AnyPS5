@@ -765,7 +765,7 @@ def stage_inputs(package, entry, source):
         unwrap_or_copy(package / executable, source / executable)
 
 
-def stage_other_modules(package, entry, source, kept):
+def stage_other_modules(package, entry, source, kept, shipped=frozenset()):
     staged = {}
     if not scans_modules(entry):
         return staged
@@ -780,6 +780,8 @@ def stage_other_modules(package, entry, source, kept):
             module = Path(folder) / name
             target = source / relative / name
             if not name.lower().endswith(MODULE_SUFFIXES) or target.exists():
+                continue
+            if name.lower().endswith((".prx", ".sprx")) and Path(name).stem.lower() in shipped:
                 continue
             try:
                 if not module.is_file() or not is_module(module) or any(module.samefile(executable) for executable in executables):
@@ -1050,7 +1052,8 @@ def prepare(title_id, found, entry, platform, build, work):
     source = work / "input"
     stage_inputs(package, entry, source)
     kept = staged_folders(source)
-    others = stage_other_modules(package, entry, source, kept)
+    shipped = {library.stem.lower() for library in (build / "core/libs/libs").glob("*.prx")}
+    others = stage_other_modules(package, entry, source, kept, shipped)
     executable = work / (title_id + (".exe" if platform == "windows" else ""))
     relinker = build / "core/relinker" / ("relinker.exe" if platform == "windows" else "relinker")
     log_path = work / "relink.log"
