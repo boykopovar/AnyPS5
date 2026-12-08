@@ -39,7 +39,7 @@ class ProgressTests(unittest.TestCase):
                 patch.object(pr_overlap, "partial_clone_filter", return_value=""), \
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             _, lines = self.capture(pr_overlap.fetch, "main", prs)
-        self.assertEqual(len(calls), 4)
+        self.assertEqual(sum(call[0] == "fetch" for call in calls), 3)
         self.assertEqual(lines, [
             "pr_overlap: fetched 99/250 pull request heads",
             "pr_overlap: fetched 199/250 pull request heads",
@@ -116,7 +116,7 @@ class ProgressTests(unittest.TestCase):
                 patch.object(pr_overlap, "git", side_effect=lambda *args: calls.append(args) or ""), \
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             _, lines = self.capture(pr_overlap.fetch_heads, "f" * 40, prs, True)
-        self.assertEqual(calls, [])
+        self.assertEqual(calls, [("rev-parse", "--is-shallow-repository")])
         self.assertEqual(lines, [])
 
     def test_a_partial_clone_fetches_with_its_filter(self):
@@ -126,6 +126,8 @@ class ProgressTests(unittest.TestCase):
         fetches = []
 
         def git(*args):
+            if args[0] == "rev-parse":
+                return "false\n"
             if args in config:
                 return config[args]
             fetches.append(args)
@@ -146,6 +148,8 @@ class ProgressTests(unittest.TestCase):
         fetches = []
 
         def git(*args):
+            if args[0] == "rev-parse":
+                return "false\n"
             if args in config:
                 return config[args]
             if args[0] == "ls-remote":
@@ -167,6 +171,8 @@ class ProgressTests(unittest.TestCase):
         fetches = []
 
         def git(*args):
+            if args[0] == "rev-parse":
+                return "false\n"
             if args[0] == "config":
                 raise pr_overlap.subprocess.CalledProcessError(1, ["git", *args])
             fetches.append(args)
@@ -176,6 +182,19 @@ class ProgressTests(unittest.TestCase):
                 patch.object(pr_overlap, "REPO", "owner/project", create=True):
             self.capture(pr_overlap.fetch_heads, "f" * 40, prs)
         self.assertEqual(fetches, [("fetch", "--no-write-fetch-head", "--no-tags", "-q", "https://github.com/owner/project.git", "f" * 40, "1" * 40)])
+
+    def test_unshallow_keeps_the_partial_clone_filter_when_head_objects_are_cached(self):
+        base = "f" * 40
+        with patch.object(pr_overlap, "git", side_effect=["true\n", "", "false\n"]) as git, \
+                patch.object(pr_overlap, "partial_clone_filter", return_value="blob:none"), \
+                patch.object(pr_overlap, "missing_commits", return_value=[]), \
+                patch.object(pr_overlap, "REPO", "owner/project", create=True):
+            self.capture(pr_overlap.fetch_heads, base, {}, True)
+        self.assertEqual(git.call_args_list[1].args, (
+            "fetch", "--unshallow", "--no-recurse-submodules", "--no-write-fetch-head",
+            "--no-tags", "-q", "--filter=blob:none", "https://github.com/owner/project.git", base,
+        ))
+        self.assertEqual(git.call_args_list[-1].args, ("rev-parse", "--is-shallow-repository"))
 
     def test_detects_a_promisor_remote_without_the_partial_clone_extension(self):
         with tempfile.TemporaryDirectory() as directory:
