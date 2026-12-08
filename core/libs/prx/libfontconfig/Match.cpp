@@ -37,6 +37,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <new>
 #include <string>
 #include <string_view>
@@ -169,23 +170,23 @@ std::size_t MatchedPrefixWithDelims(std::string_view first, std::string_view sec
 }
 
 bool GlobMatch(std::string_view glob, std::string_view text) {
-    while (!glob.empty()) {
-        const char c = glob.front();
-        glob.remove_prefix(1);
-        if (c == '*') {
-            if (glob.empty()) return true;
-            if (glob.find('*') == std::string_view::npos) {
-                if (text.size() < glob.size()) return false;
-                text.remove_prefix(text.size() - glob.size());
-            }
-            for (; !text.empty(); text.remove_prefix(1))
-                if (GlobMatch(glob, text)) return true;
+    std::size_t gi = 0, ti = 0, star = std::string_view::npos, match = 0;
+    while (ti < text.size()) {
+        if (gi < glob.size() && (glob[gi] == '?' || glob[gi] == text[ti])) {
+            ++gi;
+            ++ti;
+        } else if (gi < glob.size() && glob[gi] == '*') {
+            star = gi++;
+            match = ti;
+        } else if (star != std::string_view::npos) {
+            gi = star + 1;
+            ti = ++match;
+        } else {
             return false;
         }
-        if (text.empty() || (c != '?' && text.front() != c)) return false;
-        text.remove_prefix(1);
     }
-    return text.empty();
+    while (gi < glob.size() && glob[gi] == '*') ++gi;
+    return gi == glob.size();
 }
 
 FcLangResult CompareLangTags(std::string_view first, std::string_view second) {
@@ -385,7 +386,7 @@ bool ScoreFont(const CompareContext& ctx, const FcPattern* font, std::array<doub
         if (prop.matcher->kind == MatcherKind::Family) {
             double strongValue = 1e99;
             for (const auto& fv : fontValues) {
-                if (fv.type != FcTypeString) return false;
+                if (fv.type != FcTypeString) continue;
                 const auto it = ctx.familyRanks.find(NormalizeIgnoringBlanksAndCase(StringView(fv.u.s)));
                 if (it != ctx.familyRanks.end() && it->second < strongValue) strongValue = it->second;
             }
@@ -419,21 +420,21 @@ extern "C" {
 
 FcPattern* APS5_VABI FcFontSetMatch(FcConfig* config, FcFontSet** sets, int count, FcPattern* pattern, FcResult* result) {
     if (!sets || !pattern || !result) NotImplemented_nid_no_patch(__func__);
-    const FcResult noMatch = FcResultNoMatch;
-    if (!CopyGuestOut(result, &noMatch, sizeof(noMatch))) NotImplemented_nid_no_patch(__func__);
+    const auto writeResult = [result](FcResult value) {
+        if (!CopyGuestOut(result, &value, sizeof(value))) NotImplemented_nid_no_patch(__func__);
+    };
+    writeResult(FcResultNoMatch);
     if (FcConfigReference(config)) NotImplemented_nid_no_patch(__func__);
     if (count <= 0) return nullptr;
-    const auto fonts = ReadFontSets(sets, count, __func__);
-    if (fonts.empty()) return nullptr;
     try {
+        const auto fonts = ReadFontSets(sets, count, __func__);
+        if (fonts.empty()) return nullptr;
         const auto ctx = BuildCompareContext(pattern);
         FcPattern* best = nullptr;
-        std::array<double, PriEnd> bestScore{};
-        std::array<double, PriEnd> score{};
+        std::array<double, PriEnd> bestScore{}, score{};
         for (FcPattern* font : fonts) {
             if (!ScoreFont(ctx, font, score)) {
-                const FcResult mismatch = FcResultTypeMismatch;
-                if (!CopyGuestOut(result, &mismatch, sizeof(mismatch))) NotImplemented_nid_no_patch(__func__);
+                writeResult(FcResultTypeMismatch);
                 return nullptr;
             }
             for (int i = 0; i < PriEnd; ++i) {
@@ -446,18 +447,14 @@ FcPattern* APS5_VABI FcFontSetMatch(FcConfig* config, FcFontSet** sets, int coun
             }
         }
         if (!best) return nullptr;
-        FcPattern* prepared = FcFontRenderPrepare(config, pattern, best);
+        std::unique_ptr<FcPattern, decltype(&FcPatternDestroy_nid_postfix)> prepared(
+            FcFontRenderPrepare(config, pattern, best), &FcPatternDestroy_nid_postfix);
         if (!prepared) {
-            const FcResult oom = FcResultOutOfMemory;
-            if (!CopyGuestOut(result, &oom, sizeof(oom))) NotImplemented_nid_no_patch(__func__);
+            writeResult(FcResultOutOfMemory);
             return nullptr;
         }
-        const FcResult matched = FcResultMatch;
-        if (!CopyGuestOut(result, &matched, sizeof(matched))) {
-            FcPatternDestroy_nid_postfix(prepared);
-            NotImplemented_nid_no_patch(__func__);
-        }
-        return prepared;
+        writeResult(FcResultMatch);
+        return prepared.release();
     } catch (const std::bad_alloc&) {
         const FcResult oom = FcResultOutOfMemory;
         CopyGuestOut(result, &oom, sizeof(oom));

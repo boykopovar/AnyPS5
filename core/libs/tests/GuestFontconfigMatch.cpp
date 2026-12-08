@@ -7,6 +7,7 @@
 #include <cstring>
 #include <initializer_list>
 #include <stdexcept>
+#include <string>
 
 #ifdef _WIN32
 #include <windows.h>
@@ -326,10 +327,57 @@ static void TestEmptyAndGuestPointers() {
     FcFontSetDestroy(empty);
 }
 
+static void TestGlobAndNonStringFamily() {
+    auto* set = FcFontSetCreate();
+    CHECK(set != nullptr);
+
+    std::string pathologicalGlob;
+    for (int i = 0; i < 32; ++i) pathologicalGlob += "*a";
+    pathologicalGlob += "*b";
+    const std::string mismatchFile = "/fonts/" + std::string(32, 'a');
+    const std::string matchFile = mismatchFile + 'b';
+
+    auto* fMismatch = MakeFont("GlobFont", "NoMatch", 80, 0, 100, "en", {'a'}, mismatchFile.c_str());
+    auto* fMatch = MakeFont("GlobFont", "Match", 80, 0, 100, "en", {'a'}, matchFile.c_str());
+    CHECK(FcFontSetAdd(set, fMismatch) && FcFontSetAdd(set, fMatch));
+    FcPatternDestroy_nid_postfix(fMismatch);
+    FcPatternDestroy_nid_postfix(fMatch);
+
+    auto* query = FcPatternCreate();
+    CHECK(query != nullptr && FcPatternAddString(query, "file", Text(pathologicalGlob.c_str())));
+    FcFontSet* sets[] = {set};
+    FcResult result = FcResultNoMatch;
+    auto* matched = FcFontSetMatch(nullptr, sets, 1, query, &result);
+    CHECK(matched != nullptr && result == FcResultMatch && StringIs(matched, "style", 0, "Match"));
+    FcPatternDestroy_nid_postfix(matched);
+    FcPatternDestroy_nid_postfix(query);
+    FcFontSetDestroy(set);
+
+    set = FcFontSetCreate();
+    CHECK(set != nullptr);
+    auto* fNonString = MakeFont("Other", "BadFamily", 80, 0, 100, "en", {'a'}, "/fonts/bad.ttf");
+    CHECK(!FcPatternAddInteger_nid_postfix(fNonString, "family", 42));
+    auto* fValid = MakeFont("Sans", "ValidFamily", 80, 0, 100, "en", {'a'}, "/fonts/valid.ttf");
+    CHECK(FcFontSetAdd(set, fNonString) && FcFontSetAdd(set, fValid));
+    FcPatternDestroy_nid_postfix(fNonString);
+    FcPatternDestroy_nid_postfix(fValid);
+
+    query = FcPatternCreate();
+    CHECK(query != nullptr && FcPatternAddString(query, "family", Text("Sans")));
+    FcFontSet* familySets[] = {set};
+    result = FcResultNoMatch;
+    matched = FcFontSetMatch(nullptr, familySets, 1, query, &result);
+    CHECK(matched != nullptr && result == FcResultMatch && StringIs(matched, "style", 0, "ValidFamily"));
+    FcPatternDestroy_nid_postfix(matched);
+    FcPatternDestroy_nid_postfix(query);
+    FcFontSetDestroy(set);
+}
+
 int main() {
     TestScoringAndFallbacks();
     TestLangAndTieBreaking();
     TestEmptyAndGuestPointers();
+    TestGlobAndNonStringFamily();
     std::puts("Fontconfig FcFontSetMatch tests passed");
     return 0;
 }
