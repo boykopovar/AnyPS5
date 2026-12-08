@@ -584,6 +584,8 @@ void CheckGuestPointers() {
     const LibreSsl3SslMethod tls{0, 0, 0x0304, 0x0301, 0x0304};
     const int quic = 1;
 
+    Rejects([&] { SSL_set_info_callback_nid_postfix(const_cast<LibreSsl3Ssl*>(unmappedSsl), InfoLine); },
+            "info callback on an unmapped SSL");
     Rejects([&] { SSL_set_alpn_protos_nid_postfix(const_cast<LibreSsl3Ssl*>(unmappedSsl), one, sizeof(one)); },
             "ALPN on an unmapped SSL");
     Rejects([&] { SSL_get_version_nid_postfix(unmappedSsl); }, "version of an unmapped SSL");
@@ -655,8 +657,9 @@ void CheckGuestPointers() {
         ReadOnlyPage page;
         LibreSsl3Ssl* readOnly = page.Set(ssl);
         page.Protect();
+        Rejects([&] { SSL_set_info_callback_nid_postfix(readOnly, InfoLine); }, "info callback on a read-only SSL");
         Rejects([&] { SSL_set_alpn_protos_nid_postfix(readOnly, one, sizeof(one)); }, "ALPN on a read-only SSL");
-        Require(std::memcmp(readOnly, &ssl, sizeof(ssl)) == 0, "rejected ALPN changed a read-only SSL");
+        Require(std::memcmp(readOnly, &ssl, sizeof(ssl)) == 0, "rejected SSL call changed a read-only SSL");
     }
 
     FencedPage fenced;

@@ -482,9 +482,13 @@ class FrameReplaySweepTests(unittest.TestCase):
                     "runs": runs, "recipe": recipe, "issues": [],
                     "inputs": {name: report.replay_tree_manifest(directory) for name, directory in staged.items()}}
         (root / "comparison.json").write_text(json.dumps(original), encoding="utf-8")
-        metadata = {"format": original["format"], "artifacts": report.replay_tree_manifest(root)}
-        (root / "report.json").write_text(json.dumps(metadata), encoding="utf-8")
+        self.seal(root)
         return root
+
+    def seal(self, bundle):
+        metadata = {"format": "aps5-frame-replay-comparison/1",
+                    "artifacts": report.replay_tree_manifest(bundle, exclude=("report.json", "report.md"))}
+        (bundle / "report.json").write_text(json.dumps(metadata), encoding="utf-8")
 
     def sweep(self, *cases):
         before = report.replay_tree_manifest(self.root)
@@ -499,14 +503,31 @@ class FrameReplaySweepTests(unittest.TestCase):
         passed = self.bundle("passed")
         failed = self.bundle("failed", candidate_exit=3)
         incomplete = self.bundle("incomplete", missing_candidate=True)
-        result = self.sweep(("Pass | and <tag>", passed), ("Stops", failed), ("Partial", incomplete))
+        result = self.sweep(("Pass | and <tag>", passed), ("*Stops* ~~early~~", failed), ("_Partial_", incomplete))
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn(r"Pass \| and &lt;tag&gt;", result.stdout)
+        self.assertIn(r"\*Stops\* \~\~early\~\~", result.stdout)
+        self.assertIn(r"\_Partial\_", result.stdout)
         self.assertIn("APS5_TEST_SETTING", result.stdout)
         self.assertNotIn("private setting value", result.stdout)
         self.assertNotIn(str(self.root), result.stdout)
         self.assertIn("1 / 1 | 0 / 1 | exit 3 (1) | complete", result.stdout)
         self.assertIn("1 / 1 | 0 / 0 | none recorded | incomplete", result.stdout)
+
+    def test_preserves_repeated_spaces_in_case_labels(self):
+        first, second = self.bundle("first"), self.bundle("second")
+        result = self.sweep(("Case A", first), ("Case  A", second))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("| Case A |", result.stdout)
+        self.assertIn("| Case &nbsp;A |", result.stdout)
+
+    def test_rejects_labels_that_only_differ_in_edge_spaces(self):
+        first = self.bundle("first")
+        second = self.bundle("second")
+        result = self.sweep(("padded case", first), (" padded case ", second))
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("distinct", result.stderr)
+        self.assertEqual(result.stdout, "")
 
     def test_refuses_different_capture_or_baseline_settings(self):
         matching = self.bundle("matching")
@@ -528,6 +549,34 @@ class FrameReplaySweepTests(unittest.TestCase):
         result = self.sweep(("First", first), ("Bad", second))
         self.assertEqual(result.returncode, 2)
         self.assertIn("Bad: bundle files differ from their pinned manifest", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_refuses_duplicate_runs_in_sealed_evidence(self):
+        first = self.bundle("first")
+        duplicate = self.bundle("duplicate")
+        comparison_path = duplicate / "comparison.json"
+        comparison = json.loads(comparison_path.read_text(encoding="utf-8"))
+        comparison["runs"].append(comparison["runs"][1].copy())
+        comparison_path.write_text(json.dumps(comparison), encoding="utf-8")
+        self.seal(duplicate)
+
+        result = self.sweep(("First", first), ("Duplicate", duplicate))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("Duplicate: duplicate run evidence path: runs/trial-01-candidate", result.stderr)
+        self.assertEqual(result.stdout, "")
+
+    def test_refuses_run_identity_in_process_evidence(self):
+        first = self.bundle("first")
+        conflicting = self.bundle("conflicting")
+        process_path = conflicting / "runs" / "trial-01-baseline" / "process.json"
+        process = json.loads(process_path.read_text(encoding="utf-8"))
+        process["arm"] = "candidate"
+        process_path.write_text(json.dumps(process), encoding="utf-8")
+        self.seal(conflicting)
+
+        result = self.sweep(("First", first), ("Conflicting", conflicting))
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("Conflicting: process evidence contains run identity: runs/trial-01-baseline", result.stderr)
         self.assertEqual(result.stdout, "")
 
     def test_escapes_multiline_and_carriage_return_values_in_table_cells(self):

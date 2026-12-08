@@ -595,13 +595,26 @@ std::vector<std::string> CommandLineArguments() {
     return arguments;
 }
 
+namespace {
+
+std::string UpperRecipeName(std::string_view name) {
+    std::string upper(name);
+    for (auto& character : upper) {
+        if (character >= 'a' && character <= 'z') character = static_cast<char>(character - 'a' + 'A');
+    }
+    return upper;
+}
+
+}
+
 bool RecipeVariableAllowed(std::string_view name) {
-    if (!name.starts_with("ANYPS5_")) return false;
-    const auto upper = [&](std::string_view text) {
-        std::string result(text);
-        for (auto& character : result) character = static_cast<char>(std::toupper(static_cast<unsigned char>(character)));
-        return result;
-    }(name);
+    const auto upper = UpperRecipeName(name);
+#ifdef _WIN32
+    const std::string_view matchingName = upper;
+#else
+    const std::string_view matchingName = name;
+#endif
+    if (!matchingName.starts_with("ANYPS5_")) return false;
     for (const char* secret : {"TOKEN", "KEY", "PASSWORD", "PASSCODE", "SECRET", "CREDENTIAL", "COOKIE", "AUTH", "SESSION", "LOGIN"}) {
         if (upper.find(secret) != std::string::npos) return false;
     }
@@ -652,7 +665,12 @@ EnvironmentVariables ProcessEnvironment() {
 std::vector<std::string> ConfigFileNames(const EnvironmentVariables& environment) {
     std::vector<std::string> names;
     for (const auto& [name, value] : environment) {
-        if (name != "ANYPS5_INPUT_CONFIG" || value.empty()) continue;
+#ifdef _WIN32
+        const bool inputConfig = UpperRecipeName(name) == "ANYPS5_INPUT_CONFIG";
+#else
+        const bool inputConfig = name == "ANYPS5_INPUT_CONFIG";
+#endif
+        if (!inputConfig || value.empty()) continue;
         const auto leaf = fs::path(value).filename().string();
         if (!leaf.empty()) names.push_back(leaf);
     }
