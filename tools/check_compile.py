@@ -46,6 +46,7 @@ FORWARDED_SAFE = ("-fno-spell-checking", "-fno-caret-diagnostics", "-fno-color-d
 FORWARDED_SAFE_JOINED = ("-D", "-U", "-I", "-F", "-W", "-include", "--include", "-imacros", "--imacros",
                          "-isystem", "-iquote", "-idirafter", "-isysroot")
 COMPILER_WRAPPERS = frozenset(("ccache", "sccache", "distcc"))
+COMPILER_RULES = ("C_COMPILER__", "CXX_COMPILER__")
 MAX_RESPONSE_FILE_DEPTH = 20
 
 
@@ -154,6 +155,22 @@ def ninja_for_build(build):
     return shutil.which("ninja")
 
 
+def normalized_output(directory, name):
+    return os.path.normcase(real(Path(directory) / name))
+
+
+def cmake_compiler_outputs(build, ninja, encoding):
+    result = capture([ninja, "-C", str(build), "-t", "targets", "all"], encoding=encoding)
+    if result.returncode != 0:
+        raise ValueError(f"ninja -t targets: {result.stderr.strip() or result.stdout.strip()}")
+    outputs = set()
+    for line in result.stdout.splitlines():
+        output, separator, rule = line.rpartition(": ")
+        if separator and output and "\0" not in output and rule.startswith(COMPILER_RULES):
+            outputs.add(normalized_output(build, output))
+    return outputs
+
+
 def entries(build):
     if not build.is_dir():
         raise ValueError(f"{build} is not a directory; configure the build first")
@@ -163,10 +180,17 @@ def entries(build):
     ninja = ninja_for_build(build)
     if ninja is None:
         raise ValueError(f"no {manifest} and ninja is not on PATH")
-    result = capture([ninja, "-C", str(build), "-t", "compdb", "-x"], encoding=ninja_encoding(ninja))
+    encoding = ninja_encoding(ninja)
+    result = capture([ninja, "-C", str(build), "-t", "compdb", "-x"], encoding=encoding)
     if result.returncode != 0:
         raise ValueError(f"ninja -t compdb: {result.stderr.strip()}")
-    return compilation_database(result.stdout, "ninja -t compdb", skip_empty_commands=True)
+    commands = compilation_database(result.stdout, "ninja -t compdb", skip_empty_commands=True)
+    if not (build / "CMakeFiles" / "rules.ninja").is_file():
+        return commands
+    outputs = cmake_compiler_outputs(build, ninja, encoding)
+    return [entry for entry in commands
+            if (output := compilation_output(entry)) is not None
+            and normalized_output(entry["directory"], output) in outputs]
 
 
 def entry_key(entry, root, resolve=real):
@@ -636,7 +660,7 @@ def ninja_header_owners(build, outputs, headers, normalize):
 def header_configurations(build, commands, headers):
     @cache
     def normalize(directory, name):
-        return os.path.normcase(real(Path(directory) / name))
+        return normalized_output(directory, name)
 
     wanted = {normalize(build, path): path for path in headers}
     configurations = []

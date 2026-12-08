@@ -890,6 +890,55 @@ class CheckCompileOutputTests(CheckCompileFixture):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("1 translation units compile", result.stdout)
 
+    def test_cmake_ninja_fallback_ignores_custom_commands(self):
+        cmake = shutil.which("cmake")
+        ninja = shutil.which("ninja")
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not all((cmake, ninja, compiler)):
+            self.skipTest("requires CMake, Ninja and GCC or Clang")
+        ninja, compiler = Path(ninja).as_posix(), Path(compiler).as_posix()
+        source = self.source("unit.c", "int x;\n")
+        custom_output = self.build / "custom.out"
+        self.source("CMakeLists.txt", """cmake_minimum_required(VERSION 3.15)
+project(CustomRuleFilter C)
+add_library(unit STATIC unit.c)
+add_custom_command(
+    OUTPUT "${CMAKE_CURRENT_BINARY_DIR}/custom.out"
+    COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_CURRENT_SOURCE_DIR}/unit.c" "${CMAKE_CURRENT_BINARY_DIR}/custom.out"
+    DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/unit.c"
+)
+add_custom_target(custom ALL DEPENDS "${CMAKE_CURRENT_BINARY_DIR}/custom.out")
+""")
+        subprocess.run([cmake, "-S", str(self.root), "-B", str(self.build), "-G", "Ninja",
+                        f"-DCMAKE_C_COMPILER={compiler}", f"-DCMAKE_MAKE_PROGRAM={ninja}",
+                        "-DCMAKE_EXPORT_COMPILE_COMMANDS=OFF"], check=True, capture_output=True)
+        self.assertFalse((self.build / "compile_commands.json").exists())
+        self.assertTrue((self.build / "CMakeFiles" / "rules.ninja").is_file())
+        self.assertFalse(custom_output.exists())
+
+        planned = self.tool("--dry-run", "unit.c")
+        self.assertEqual(planned.returncode, 0, planned.stdout + planned.stderr)
+        units = json.loads(planned.stdout)["translation_units"]
+        self.assertEqual(len(units), 1)
+        self.assertEqual(Path(units[0]["source"]), source)
+        self.assertEqual(len(units[0]["commands"]), 1)
+        arguments = units[0]["commands"][0]["arguments"]
+        self.assertIn("-fsyntax-only", arguments)
+        self.assertFalse(any("custom.out" in argument for argument in arguments))
+        self.assertFalse(custom_output.exists())
+
+        valid = self.tool("unit.c")
+        self.assertEqual(valid.returncode, 0, valid.stdout + valid.stderr)
+        self.assertIn("1 translation units compile", valid.stdout)
+        self.assertFalse(custom_output.exists())
+
+        self.source("unit.c", "#error cmake_custom_rule_regression\n")
+        invalid = self.tool("unit.c")
+        self.assertEqual(invalid.returncode, 1, invalid.stdout + invalid.stderr)
+        self.assertIn("cmake_custom_rule_regression", invalid.stderr)
+        self.assertIn("1 of 1 translation units did not compile", invalid.stderr)
+        self.assertFalse(custom_output.exists())
+
     def test_windows_ninja_output_is_decoded_in_its_declared_build_file_encoding(self):
         cases = (("Build file encoding: UTF-8\n", 0, "utf-8"), ("Build file encoding: ANSI\n", 0, "mbcs"),
                  ("Build file encoding: OEM\n", 0, None), ("", 1, None))
