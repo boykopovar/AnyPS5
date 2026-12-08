@@ -31,6 +31,7 @@ function(add_shader_recompiler target runtimeTarget)
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/StencilReplay.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderDiskCache.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/ShaderCachePack.cpp
+            ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/HostMemory.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/RectListShaders.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/BarycentricGeometryShader.cpp
             ${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/src/TessellationCaptureShader.cpp
@@ -280,6 +281,7 @@ function(add_shader_recompiler target runtimeTarget)
             ImageTableAbi::PoisonCode
             ImageTableAbi::PoisonReasonName
             ImageTableAbi::TableHeader
+            FindVertexLayerOutput
             FmaskLayoutOf
             IsFmaskTextureFormat
             PipelineSpecialization::IsAtomicLockTable
@@ -292,6 +294,7 @@ function(add_shader_recompiler target runtimeTarget)
             RayTracingStrict
             RayTracingMiss
             ReadWholeFile
+            RelocateVertexLayerOutput
             RetargetTableCallPointer
             SetDiagnosticSink
             Recompile
@@ -485,6 +488,7 @@ function(add_shader_recompiler target runtimeTarget)
         list(FILTER shaderCacheFinalStepCompiled INCLUDE REGEX "\\.cpp$")
         add_test_executable(shader_cache_final_step_closure_tests "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/tests/FinalStepClosure.cpp" ${shaderCacheFinalStepCompiled})
         target_include_directories(shader_cache_final_step_closure_tests PRIVATE
+            "${CMAKE_CURRENT_FUNCTION_LIST_DIR}"
             "${CMAKE_CURRENT_FUNCTION_LIST_DIR}/SpirvBackend/include"
             ${ANYPS5_SPIRV_HEADERS_INCLUDE_DIR})
         target_link_libraries(shader_cache_final_step_closure_tests PRIVATE SPIRV-Tools-opt SPIRV-Tools-static)
