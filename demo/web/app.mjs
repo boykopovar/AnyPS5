@@ -1,5 +1,5 @@
 import { abortAndDiscardOutput, OutputDirectoryTransaction } from "./output-directory.mjs";
-import { batchMemoryEstimate, MEMORY_LIMIT, memoryEstimate } from "./batch.mjs";
+import { batchMemoryEstimate, MEMORY_LIMIT, memoryEstimate, PATCH_LIMIT } from "./batch.mjs";
 import { failureReport } from "./failure-report.mjs";
 import { apply, current, locales, set as setLocale, translate } from "./i18n.mjs";
 
@@ -494,6 +494,11 @@ async function createZipSink(name, current) {
 }
 $("convert").onclick = async () => {
   if ($("convert").disabled) return;
+  const patchFile = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
+  if (patchFile && patchFile.size > PATCH_LIMIT) {
+    await fail(() => translate(locale, "patchTooLarge"), { keepInspection: true });
+    return;
+  }
   const currentWorker = worker;
   let preparingOutput = true;
   working = true;
@@ -526,7 +531,6 @@ $("convert").onclick = async () => {
     $("status").hidden = false;
     $("cancel").hidden = false;
     $("error").hidden = true;
-    const patchFile = selectedInputs.length === 1 ? $("patch").files?.[0] : undefined;
     currentWorker.postMessage({ type: "convert", target, toIntel: $("intel").checked, mode: $("save").value, patchFile, locale });
   } catch (error) {
     if (currentWorker === worker && preparingOutput && error.name !== "AbortError") {
