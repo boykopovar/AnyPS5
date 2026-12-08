@@ -1026,18 +1026,22 @@ void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Record
                 continue;
             }
             if (tracked.perUseEpoch != perUseEpoch) {
+                static_assert(Abi::SamplerWord + Abi::SamplerWords == Abi::KeyWords);
                 tracked.perUse.clear();
-                const auto imageUse = [](DeviceImageKeys::Key key) {
-                    if (key[Abi::SamplerClassWord] == Heap::TableSamplerClass)
-                        std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
-                    return key;
-                };
                 std::set<DeviceImageKeys::Key> selected;
+                std::set<DeviceImageKeys::Key> imageUses;
                 for (std::uint32_t record = 0; record < tracked.registration.records; ++record) {
-                    for (const auto& key : recordKeys(tracked, record)) selected.insert(imageUse(key));
-                }
-                for (const auto& key : perUseKeys) {
-                    if (selected.contains(imageUse(key))) tracked.perUse.push_back(key);
+                    for (auto key : recordKeys(tracked, record)) {
+                        if (key[Abi::SamplerClassWord] != Heap::TableSamplerClass) {
+                            if (perUseKeys.contains(key) && selected.insert(key).second) tracked.perUse.push_back(key);
+                            continue;
+                        }
+                        std::fill_n(key.begin() + Abi::SamplerWord, Abi::SamplerWords, 0u);
+                        if (!imageUses.insert(key).second) continue;
+                        for (auto found = perUseKeys.lower_bound(key); found != perUseKeys.end() && std::equal(key.begin(), key.begin() + Abi::SamplerWord, found->begin()); ++found) {
+                            if (selected.insert(*found).second) tracked.perUse.push_back(*found);
+                        }
+                    }
                 }
                 tracked.perUseEpoch = perUseEpoch;
             }
