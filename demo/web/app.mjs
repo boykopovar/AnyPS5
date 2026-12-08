@@ -438,6 +438,8 @@ $("choose").onclick = () => { $("file").value = ""; $("file").click(); };
 $("change").onclick = () => {
   if (working) return;
   const restoreFocus = document.activeElement === $("change");
+  releaseVersion++;
+  releaseRequest = null;
   worker?.terminate();
   worker = null;
   if (downloadUrl) { URL.revokeObjectURL(downloadUrl); downloadUrl = null; }

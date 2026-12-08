@@ -1133,3 +1133,34 @@ test("inspection warnings follow the selected language without losing their app 
   get("locale").onclick();
   assert.equal(get("warning-list").children[0].textContent, expected("ar"));
 });
+
+test("changing input does not let its old release request end the new inspection", async t => {
+  const old = deferred();
+  const replacement = deferred();
+  let calls = 0;
+  const { get, workers } = await setup(t, "release-change-input", { fetch: async () => {
+    calls++;
+    if (calls === 1) return validReleaseResponse();
+    return calls === 2 ? old.promise : replacement.promise;
+  } });
+  get("file").files = [{ name: "old.zip" }];
+  get("file").onchange();
+  await inspect(workers[0], 1);
+  assert.equal(get("selection").hidden, false);
+  get("change").onclick();
+  assert.equal(get("drop").hidden, false);
+  get("file").files = [{ name: "replacement.zip" }];
+  get("file").onchange();
+  const worker = workers[1];
+  old.reject(new TypeError("temporary network failure for old inspection"));
+  await setImmediate();
+  assert.equal(worker.terminated, false, "old request ended the replacement inspection");
+  assert.equal(get("error").hidden, true);
+  assert.equal(calls, 3);
+  replacement.resolve(validReleaseResponse());
+  await inspect(worker, 1);
+  get("acknowledge").checked = true;
+  get("acknowledge").listeners.get("change")();
+  await setImmediate();
+  assert.equal(get("convert").disabled, false);
+});
