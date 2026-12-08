@@ -11008,6 +11008,35 @@ void barycentricEmulationTests() {
     Require(fragment.barycentricEmulation.active && !fragment.barycentricEmulation.smooth && fragment.fragmentParameters.size() == 1u && fragment.fragmentParameters[0].perVertex, "v_interp_mov of P10 did not emulate per-vertex parameters");
     Require(decorations(fragment, spv::DecorationLocation) == std::vector<std::uint32_t>{0u} && decorations(fragment, spv::DecorationPerVertexKHR).empty() && !decorations(fragment, spv::DecorationFlat).empty() && !barycentricCapability(fragment), "the emulated per-vertex parameter was not a flat array at the first free location");
 
+    static constexpr std::array<std::uint32_t, 4> perspectiveAndLinear{0xc8100000u, 0xc8110001u, 0xc8140002u, 0xc8150003u};
+    static constexpr std::array<std::uint32_t, 2> otherInput{0xc8180400u, 0xc8190401u};
+    static constexpr std::array<std::uint32_t, 3> exportsAll{0xf800180fu, 0x06060504u, 0xbf810000u};
+    for (const bool conflictFirst : {true, false}) {
+        std::vector<std::uint32_t> code;
+        if (!conflictFirst) code.insert(code.end(), otherInput.begin(), otherInput.end());
+        code.insert(code.end(), perspectiveAndLinear.begin(), perspectiveAndLinear.end());
+        if (conflictFirst) code.insert(code.end(), otherInput.begin(), otherInput.end());
+        code.insert(code.end(), exportsAll.begin(), exportsAll.end());
+        auto queue = makeState();
+        queue.context[0x1b3] = 0x22u;
+        queue.context[0x1b4] = 0x22u;
+        queue.context[0x1b6] = 2u;
+        queue.context[0x191] = 0u;
+        queue.context[0x192] = 1u;
+        RecompileRequest request{};
+        request.shader = {ShaderStage::Fragment, 0x30000u, code, 0, {}};
+        request.context.waveSize = 64;
+        request.context.pixel = DecodePixelStageInfo(queue.context, IdentityExports);
+        request.target.vulkanVersion = 0x00401000u;
+        request.target.spirvVersion = 0x00010300u;
+        request.target.subgroupSize = 64;
+        request.layout.pushConstantSizeBytes = 128;
+        request.useCache = false;
+        const auto result = Recompile(request);
+        Require(result.barycentricEmulation.active && result.barycentricEmulation.smooth && result.barycentricEmulation.linear, "an input read through both a perspective and a linear pair did not emulate both barycentrics");
+        Require(result.fragmentParameters.size() == 2u && std::ranges::all_of(result.fragmentParameters, [](const FragmentParameter& parameter) { return parameter.perVertex == (parameter.location == 0u); }), "only the input read through both a perspective and a linear pair should be read per vertex");
+    }
+
     const auto compileInputs = [&](bool raw) {
         constexpr std::uint32_t count = 14u;
         std::vector<std::uint32_t> code;

@@ -183,14 +183,15 @@ bool HostInterpolationChecker::Lower(IrProgram& program, const ShaderPixelInputI
 
 std::uint32_t HostInterpolationChecker::HostInputs(const IrProgram& program, const ShaderPixelInputInfo& pixel) const {
     std::uint32_t interpolated = 0;
-    std::uint32_t perVertex = program.Metadata().pixelLinearInputs & program.Metadata().pixelPerspectiveInputs;
+    const auto bothPairs = program.Metadata().pixelLinearInputs & program.Metadata().pixelPerspectiveInputs;
+    std::uint32_t perVertex = bothPairs;
     std::vector<IrValue*> selects;
     for (const auto& block : program.Blocks()) {
         for (const IrValue* inst : block->Instructions()) {
             if (inst->Opcode() == IrOpcode::GetInterpolationParameter || inst->Opcode() == IrOpcode::GetInterpolationParameterF16) perVertex |= inputBit(*inst);
             if (!isHostInterpolation(*inst)) continue;
             interpolated |= inputBit(*inst);
-            if (exact(*inst, program, pixel, 0u, selects)) continue;
+            if ((bothPairs & inputBit(*inst)) == 0u && exact(*inst, program, pixel, 0u, selects)) continue;
             perVertex |= inputBit(*inst);
             if (inst->Opcode() != IrOpcode::InterpolateHostP2) continue;
             if (const auto* partial = partialOf(*inst); partial->Opcode() == IrOpcode::InterpolateHostP1) perVertex |= inputBit(*partial);
