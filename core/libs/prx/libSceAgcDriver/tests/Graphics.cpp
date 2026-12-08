@@ -7818,7 +7818,7 @@ void limitDescriptorRunTests() {
     Require(ps5.first == limit, "a PS5 title's V# of exactly the range limit was not bound by the limit as before");
     const auto flagsChange = bound(true, readOnly - 2048, limit);
     Require(flagsChange.first == 2048 && flagsChange.second, "a PS4 title's V# of the range limit was bound past the allocation holding its base into a touching one whose access flags differ");
-    {
+    for (const bool nullDescriptors : {true, false}) {
         ShaderRecompiler::SetGcnGuestShaders(true);
         struct Restore {
             ~Restore() { ShaderRecompiler::SetGcnGuestShaders(false); }
@@ -7828,14 +7828,17 @@ void limitDescriptorRunTests() {
         vertex.bindings.push_back(makeBinding(Role::GuestBuffers, 0, 1, vsharp(unreadable, limit)));
         mock = MockVulkan{};
         auto context = mockContext();
+        context.nullDescriptors = nullDescriptors;
         context.emptyBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x1000});
         context.oversizedBuffer = reinterpret_cast<VkBuffer>(std::uintptr_t{0x2000});
+        const VkDescriptorBufferInfo expected = nullDescriptors ? VkDescriptorBufferInfo{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE} : VkDescriptorBufferInfo{context.oversizedBuffer, 0, AgcDriver::Graphics::EmptyBufferBytes};
         {
             AgcDriver::Graphics::ShaderResources resources(context, vertex, fragment, color, 0, 0);
             const auto& write = findWrite(0);
-            Require(write.buffers.size() == 1 && write.buffers[0].buffer == context.oversizedBuffer, "a PS4 title's V# of the range limit whose base is not host readable did not get the placeholder buffer");
+            Require(write.buffers.size() == 1 && write.buffers[0].buffer == expected.buffer && write.buffers[0].offset == expected.offset && write.buffers[0].range == expected.range,
+                    std::string("a PS4 title's V# of the range limit whose base is not host readable was not bound as ") + (nullDescriptors ? "a null descriptor with nullDescriptor" : "the oversized placeholder without nullDescriptor"));
         }
-        Require(mock.live == 0, "a placeholder V# of the range limit leaked Vulkan objects");
+        Require(mock.live == 0, "a PS4 title's V# of the range limit whose base is not host readable leaked Vulkan objects");
     }
     {
         ShaderRecompiler::SetGcnGuestShaders(true);
