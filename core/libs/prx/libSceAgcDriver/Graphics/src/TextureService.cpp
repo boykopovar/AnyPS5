@@ -4,6 +4,7 @@
 #include "BindlessImageAbi.hpp"
 #include "Recompiler.hpp"
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cerrno>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string_view>
+#include <tuple>
 #include <utility>
 
 namespace AgcDriver::Graphics {
@@ -461,12 +463,29 @@ std::uint32_t TextureService::acquireSampler(VkSampler sampler) {
 }
 
 void TextureService::holdBackings(const BindlessResolution& resolution) {
-    for (const auto& backing : resolution.backings) {
-        if (backing.allocation == nullptr || backing.bytes == 0u) continue;
-        auto& held = backings[backing.allocation];
-        if (held.references++ == 0u) {
-            held.bytes = backing.bytes;
-            pinnedBytes += backing.bytes;
+    if (resolution.owner == nullptr) return;
+    constexpr auto count = std::tuple_size_v<decltype(BindlessResolution::backings)>;
+    std::array<BackingRef*, count> held{};
+    std::array<bool, count> inserted{};
+    try {
+        for (std::size_t index = 0; index < held.size(); ++index) {
+            const auto& backing = resolution.backings[index];
+            if (backing.allocation == nullptr || backing.bytes == 0u) continue;
+            const auto [found, added] = backings.try_emplace(backing.allocation);
+            held[index] = &found->second;
+            inserted[index] = added;
+        }
+    } catch (...) {
+        for (std::size_t index = 0; index < held.size(); ++index) {
+            if (inserted[index]) backings.erase(resolution.backings[index].allocation);
+        }
+        throw;
+    }
+    for (std::size_t index = 0; index < held.size(); ++index) {
+        if (held[index] == nullptr) continue;
+        if (held[index]->references++ == 0u) {
+            held[index]->bytes = resolution.backings[index].bytes;
+            pinnedBytes += resolution.backings[index].bytes;
         }
     }
 }
@@ -541,14 +560,19 @@ void TextureService::place(const DeviceImageKeys::Key& key, BindlessResolution r
         throw;
     }
     try {
-        insertValue(key, value, recorder);
+        holdBackings(resolution);
     } catch (...) {
         auto partial = resolution;
         partial.owner.reset();
         releaseResolution(partial, recorder);
         throw;
     }
-    holdBackings(resolution);
+    try {
+        insertValue(key, value, recorder);
+    } catch (...) {
+        releaseResolution(resolution, recorder);
+        throw;
+    }
     const bool perUse = resolution.perUse;
     entries[key] = Entry{value, std::move(resolution), lastUsed};
     ++surfaceEpoch;
@@ -641,17 +665,23 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
         throw;
     }
     try {
-        insertValue(key, value, recorder);
+        holdBackings(fresh);
     } catch (...) {
-        if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
+        found->second.lastUsed = lastUsed;
         auto partial = fresh;
         partial.owner.reset();
         releaseResolution(partial, recorder);
         throw;
     }
+    try {
+        insertValue(key, value, recorder);
+    } catch (...) {
+        if (const auto kept = entries.find(key); kept != entries.end()) kept->second.lastUsed = lastUsed;
+        releaseResolution(fresh, recorder);
+        throw;
+    }
     found = entries.find(key);
     Require(found != entries.end(), "the texture service lost the entry being replaced");
-    holdBackings(fresh);
     if (refusal.empty()) permanentRefusals.erase(key);
     auto old = std::move(found->second.resolution);
     const bool perUse = fresh.perUse;
