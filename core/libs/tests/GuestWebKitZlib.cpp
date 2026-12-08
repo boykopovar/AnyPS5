@@ -1,12 +1,20 @@
 #include "prx/libSceNKWebKitRequirements/libSceNKWebKitRequirements.hpp"
 #include <algorithm>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <initializer_list>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
 
 using NKWebKitRequirements::GuestZStream;
 
@@ -259,9 +267,49 @@ void Uncompress() {
     Require(uncompress_nid_postfix(output.data(), &length, compressed.data(), compressed.size() - 6) == Z_DATA_ERROR, "truncated");
     Require(length > 0 && length < data.size(), "truncated length");
 
-    bool threw = false;
-    try { uncompress_nid_postfix(output.data(), nullptr, compressed.data(), compressed.size()); } catch (const std::runtime_error&) { threw = true; }
-    Require(threw, "null length throws");
+    const auto faults = [&](std::uint64_t* lengthAddress) {
+        errno = 71;
+        bool faulted = false;
+        try {
+            uncompress_nid_postfix(output.data(), lengthAddress, compressed.data(), compressed.size());
+        } catch (const std::runtime_error& error) {
+            faulted = std::string_view(error.what()).find("faults on") != std::string_view::npos;
+        }
+        return faulted && errno == 71;
+    };
+    Require(faults(nullptr), "a null length faults and keeps errno");
+    Require(faults(reinterpret_cast<std::uint64_t*>(std::uintptr_t{0x10})), "an unreadable length faults and keeps errno");
+
+    for (const std::uint64_t initial : {std::uint64_t{output.size()}, std::uint64_t{0}}) {
+#ifdef _WIN32
+        void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        Require(page != nullptr, "map a length page");
+#else
+        void* page = mmap(nullptr, 4096, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED, "map a length page");
+#endif
+        auto* readOnlyLength = static_cast<std::uint64_t*>(page);
+        *readOnlyLength = initial;
+#ifdef _WIN32
+        DWORD previous = 0;
+        Require(VirtualProtect(page, 4096, PAGE_READONLY, &previous) != 0, "make the length page read-only");
+#else
+        Require(mprotect(page, 4096, PROT_READ) == 0, "make the length page read-only");
+#endif
+        std::fill(output.begin(), output.end(), std::uint8_t{0xA5});
+        if (initial) {
+            Require(faults(readOnlyLength), "a read-only nonzero length faults and keeps errno");
+            Require(std::all_of(output.begin(), output.end(), [](std::uint8_t byte) { return byte == 0xA5; }), "a faulting uncompress must not inflate");
+        } else {
+            Require(uncompress_nid_postfix(output.data(), readOnlyLength, compressed.data(), compressed.size()) == Z_DATA_ERROR, "a read-only zero length is never written");
+        }
+        Require(*readOnlyLength == initial, "a read-only length keeps its value");
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, 4096);
+#endif
+    }
 }
 
 void InflateAllocatorRetry() {

@@ -23,6 +23,7 @@
 
 extern "C" std::FILE* GuestStandardOutputFile_nid_no_patch();
 extern "C" std::FILE* GuestStandardOutputForWriting_nid_no_patch();
+extern "C" int GuestStandardOutputPrint_nid_no_patch(const char* format, const void* args);
 
 namespace LibcDetail {
 
