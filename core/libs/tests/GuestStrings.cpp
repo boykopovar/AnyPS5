@@ -346,7 +346,10 @@ static void CheckBasenameGuestPath() {
     std::memcpy(path, "a/b", 4);
     char buffer[1024];
     *__error_nid_postfix() = 71;
-    Require(basename_r_nid_postfix(path, buffer) == buffer && std::strcmp(buffer, "b") == 0 && *__error_nid_postfix() == 71);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+    const char* result = basename_r_nid_postfix(path, buffer);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(result == buffer && std::strcmp(buffer, "b") == 0 && *__error_nid_postfix() == 71);
     char* partial = memory + page - 2;
     std::memcpy(partial, "ke", 2);
     *__error_nid_postfix() = 0;

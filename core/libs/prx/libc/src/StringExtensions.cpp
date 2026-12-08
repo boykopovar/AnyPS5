@@ -47,6 +47,7 @@ long long APS5_VABI strtonum_nid_postfix(const char* text, long long minimum, lo
 
 char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     if (buffer == nullptr) throw std::invalid_argument("basename_r: null buffer");
+    const int savedError = errno;
     std::string component;
     std::string previous;
     bool componentTooLong = false;
@@ -116,10 +117,15 @@ char* APS5_VABI basename_r_nid_postfix(const char* path, char* buffer) {
     }
     if (name.size() >= 1024) { errno = 63; return nullptr; }
     const std::string text(name);
-    const GuestArena::HostWrite output(buffer, text.size() + 1);
-    if (!output.Open() || !GuestWritable_nid_no_patch(buffer, text.size() + 1) ||
-        !GuestCopyOut_nid_no_patch(buffer, text.c_str(), text.size() + 1)) { errno = 14; return nullptr; }
-    return buffer;
+    const auto bytes = text.size() + 1;
+    bool copied;
+    {
+        const GuestArena::HostWrite output(buffer, bytes);
+        copied = output.Open() && GuestWritable_nid_no_patch(buffer, bytes) &&
+            GuestCopyOut_nid_no_patch(buffer, text.c_str(), bytes);
+    }
+    errno = copied ? savedError : 14;
+    return copied ? buffer : nullptr;
 }
 
 char* APS5_VABI basename_nid_postfix(const char* path) {
