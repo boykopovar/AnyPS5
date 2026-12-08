@@ -247,7 +247,6 @@ void testIndexedIndirectDraws() {
     check(unaligned == console.words.data() && std::equal(expectedUnaligned.begin(), expectedUnaligned.end(), unaligned), "indexed indirect draw did not encode an unaligned offset and high modifier bits as the console does");
     const auto before = storage.words;
     expectFailure([&] { sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0, 1, 8, nullptr, 20, 0); });
-    expectFailure([&] { sceAgcDcbDrawIndexIndirectMulti(&storage.buffer, 0, 3, 8, &count, 20, 0); });
     check(storage.words == before, "invalid indexed indirect draw modified packet memory");
 }
 
@@ -273,10 +272,21 @@ void testMeasuredMultiDraws() {
     }
     Storage refused;
     const auto before = refused.words;
-    alignas(4) std::uint32_t count = 0;
     expectFailure([&] { sceAgcDcbDrawIndirectMulti(&refused.buffer, 0, 1, 8, nullptr, 16, 0); });
-    expectFailure([&] { sceAgcDcbDrawIndirectMulti(&refused.buffer, 0, 0x11111111u, 8, &count, 16, 0); });
     check(refused.words == before && refused.buffer.cursor_up == refused.words.data(), "refused indirect multi draw modified the buffer");
+}
+
+void testOddCountSelectors() {
+    alignas(4) std::uint32_t count = 0;
+    for (const std::uint32_t selector : {0x22222222u, 2u, 0x80000000u, 1u, 3u, 5u, 7u, 0x11111111u, 0x22222223u, 0x80000001u}) {
+        const std::uint32_t control = (selector & 1u) != 0 ? 0x40000280u : 0x280u;
+        Storage indexed;
+        const auto* indexedPacket = sceAgcDcbDrawIndexIndirectMulti(&indexed.buffer, 0x100, selector, 7, &count, 0x10, 0);
+        check(indexedPacket == indexed.words.data() && indexedPacket[7] == control, "indexed indirect multi draw did not set the count-indirect bit exactly for an odd count selector");
+        Storage plain;
+        const auto* plainPacket = sceAgcDcbDrawIndirectMulti(&plain.buffer, 0x100, selector, 7, &count, 0x10, 0);
+        check(plainPacket == plain.words.data() && plainPacket[7] == control, "indirect multi draw did not set the count-indirect bit exactly for an odd count selector");
+    }
 }
 
 void testTagHeaders() {
@@ -566,14 +576,16 @@ void testDrawPackets() {
     sceAgcDcbSetIndexSize(&size.buffer, 0x22, 0x44);
     const std::array<std::uint32_t, 12> sizeExpected{0xc0017a00u, 0x20000243u, 0x481u, 0xc0017a00u, 0x20000243u, 0x44c2u, 0xc0017a00u, 0x20000243u, 0x481u, 0xc0017a00u, 0x20000243u, 0x402u};
     check(std::equal(sizeExpected.begin(), sizeExpected.end(), size.words.begin()), "index size packet mismatch");
+    Storage sizeThree;
+    sceAgcDcbSetIndexSize(&sizeThree.buffer, 3, 0);
+    sceAgcDcbSetIndexSize(&sizeThree.buffer, 7, 0);
+    sceAgcDcbSetIndexSize(&sizeThree.buffer, 0x13, 0);
+    const std::array<std::uint32_t, 9> sizeThreeExpected{0xc0017a00u, 0x20000243u, 0x403u, 0xc0017a00u, 0x20000243u, 0x403u, 0xc0017a00u, 0x20000243u, 0x403u};
+    check(std::equal(sizeThreeExpected.begin(), sizeThreeExpected.end(), sizeThree.words.begin()), "an index size with its low two bits set was not written as the console writes it");
     Storage rejected;
     rejected.words.fill(0xa5a5a5a5u);
     const auto rejectedWords = rejected.words;
     const auto* rejectedCursor = rejected.buffer.cursor_up;
-    expectFailure([&] { sceAgcDcbSetIndexSize(&rejected.buffer, 3, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcDcbSetIndexSize(&rejected.buffer, 0x13, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
     expectFailure([&] { sceAgcDcbSetIndexSize_0600(&rejected.buffer, 0, 0, 2); });
     check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
     check(sceAgcDcbDrawIndirectGetSize() == 20 && sceAgcDcbDrawIndexOffsetGetSize() == 20 && sceAgcDcbSetNumInstancesGetSize() == 8 && sceAgcDcbSetIndexSizeGetSize() == 12, "draw packet sizes");
@@ -1417,14 +1429,12 @@ void testDispatchPackets() {
         check(packet == masked.words.data() && std::equal(expected.begin(), expected.end(), packet), "direct dispatch did not mask the modifier");
         check(masked.buffer.cursor_up == packet + 5 && masked.words[5] == 0xdeadbeefu, "masked dispatch cursor or sentinel differs");
     }
-    Storage rejected;
-    rejected.words.fill(0xa5a5a5a5u);
-    const auto rejectedWords = rejected.words;
-    const auto* rejectedCursor = rejected.buffer.cursor_up;
-    expectFailure([&] { sceAgcAcbDispatchIndirect(&rejected.buffer, reinterpret_cast<const volatile void*>(0x1002ull), 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
-    expectFailure([&] { sceAgcAcbDispatchIndirect(&rejected.buffer, nullptr, 0); });
-    check(rejected.words == rejectedWords && rejected.buffer.cursor_up == rejectedCursor, "a refused packet changed the command buffer");
+    Storage maskedIndirect;
+    const auto* maskedPacket = sceAgcAcbDispatchIndirect(&maskedIndirect.buffer, reinterpret_cast<const volatile void*>(0x1002ull), 0xffffffffu);
+    check(maskedPacket[1] == 0x1002u && maskedPacket[2] == 0u && maskedPacket[3] == 0xa079u, "compute DISPATCH_INDIRECT did not mask its modifier");
+    const auto* maskedGraphics = sceAgcDcbDispatchIndirect(&maskedIndirect.buffer, 0x6u, 0xffffffffu);
+    check(maskedGraphics[1] == 0x6u && maskedGraphics[2] == 0xa079u, "graphics DISPATCH_INDIRECT did not mask its modifier");
+    expectFailure([&] { sceAgcAcbDispatchIndirect(nullptr, nullptr, 0); });
     check(sceAgcDcbDispatchIndirectGetSize() == 12 && sceAgcAcbDispatchIndirectGetSize() == 16 && sceAgcCbDispatchGetSize() == 20, "dispatch packet sizes");
 }
 
@@ -1575,6 +1585,7 @@ int main(int argc, char** argv) {
         testClearState();
         testIndexedIndirectDraws();
     testMeasuredMultiDraws();
+    testOddCountSelectors();
         testTagHeaders();
         testWaitConsoleArguments();
         testMarkers();

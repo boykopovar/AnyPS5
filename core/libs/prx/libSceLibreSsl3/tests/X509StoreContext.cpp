@@ -1,6 +1,10 @@
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#ifndef _WIN32
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#endif
 
 #include <algorithm>
 #include <array>
@@ -86,6 +90,9 @@ public:
         std::memcpy(data, &value, sizeof(value));
         return static_cast<T*>(data);
     }
+
+    void* Data() const { return data; }
+    std::size_t Size() const { return bytes; }
 
     void Protect() {
 #ifdef _WIN32
@@ -258,6 +265,15 @@ void TestUpRefRace() {
     Require(shared.references == 1 + Threads * Increments);
 }
 
+std::uintptr_t g_hostWriteAddr = 0;
+std::size_t g_hostWriteBytes = 0;
+std::size_t g_hostWriteHits = 0;
+
+void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (address == g_hostWriteAddr && bytes == g_hostWriteBytes) ++g_hostWriteHits;
+    errno = EIO;
+}
+
 void TestGuestPointers() {
     auto* const unmappedContext = reinterpret_cast<LibreSslX509StoreContext*>(std::uintptr_t{0x10});
     auto* const unmappedStore = reinterpret_cast<LibreSslX509Store*>(std::uintptr_t{0x10});
@@ -281,7 +297,13 @@ void TestGuestPointers() {
     ReadOnlyPage contextPage;
     auto* const readOnlyContext = contextPage.Set(contextValue);
     contextPage.Protect();
+    g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(readOnlyContext);
+    g_hostWriteBytes = sizeof(LibreSslX509StoreContext);
+    g_hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
     Rejects([&] { X509_STORE_CTX_init_nid_postfix(readOnlyContext, nullptr, nullptr, nullptr); });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hostWriteHits == 1);
     Require(std::memcmp(readOnlyContext, &contextValue, sizeof(contextValue)) == 0);
     Require(X509_STORE_CTX_get0_param_nid_postfix(readOnlyContext) == contextValue.param);
 
@@ -290,8 +312,76 @@ void TestGuestPointers() {
     ReadOnlyPage storePage;
     auto* const readOnlyStore = storePage.Set(storeValue);
     storePage.Protect();
+    g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&readOnlyStore->references);
+    g_hostWriteBytes = sizeof(readOnlyStore->references);
+    g_hostWriteHits = 0;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
     Rejects([&] { X509_STORE_up_ref_nid_postfix(readOnlyStore); });
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    Require(g_hostWriteHits == 1);
     Require(readOnlyStore->references == 3);
+
+    {
+        ReadOnlyPage writableContextPage;
+        auto* const mappedContext = writableContextPage.Set(contextValue);
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(mappedContext);
+        g_hostWriteBytes = sizeof(LibreSslX509StoreContext);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        Require(X509_STORE_CTX_init_nid_postfix(mappedContext, nullptr, nullptr, nullptr) == 1);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 2);
+        auto* const param = static_cast<LibreSslX509VerifyParam*>(mappedContext->param);
+        Require(param != nullptr && param->id != nullptr);
+        free_nid_postfix(param->id);
+        free_nid_postfix(param);
+        mappedContext->param = nullptr;
+        Require(allocations.empty());
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(writableContextPage.Data(), writableContextPage.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(writableContextPage.Data()), writableContextPage.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writableContextPage.Data()), writableContextPage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writableContextPage.Data()), writableContextPage.Size(), ignore, nullptr);
+                Require(X509_STORE_CTX_init_nid_postfix(mappedContext, nullptr, nullptr, nullptr) == 1);
+                auto* const watchedParam = static_cast<LibreSslX509VerifyParam*>(mappedContext->param);
+                Require(watchedParam != nullptr && watchedParam->id != nullptr);
+                free_nid_postfix(watchedParam->id);
+                free_nid_postfix(watchedParam);
+                mappedContext->param = nullptr;
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(writableContextPage.Data(), writableContextPage.Size());
+        }
+#endif
+        Require(allocations.empty());
+    }
+
+    {
+        ReadOnlyPage writableStorePage;
+        auto* const mappedStore = writableStorePage.Set(storeValue);
+        g_hostWriteAddr = reinterpret_cast<std::uintptr_t>(&mappedStore->references);
+        g_hostWriteBytes = sizeof(mappedStore->references);
+        g_hostWriteHits = 0;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&HostWriteHook);
+        errno = EINVAL;
+        Require(X509_STORE_up_ref_nid_postfix(mappedStore) == 1);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        Require(errno == EINVAL && g_hostWriteHits == 1 && mappedStore->references == 4);
+#ifndef _WIN32
+        if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(writableStorePage.Data(), writableStorePage.Size());
+            if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(writableStorePage.Data()), writableStorePage.Size())) {
+                const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writableStorePage.Data()), writableStorePage.Size(), ignore, nullptr);
+                GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(writableStorePage.Data()), writableStorePage.Size(), ignore, nullptr);
+                Require(X509_STORE_up_ref_nid_postfix(mappedStore) == 1 && mappedStore->references == 5);
+            }
+            GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(writableStorePage.Data(), writableStorePage.Size());
+        }
+#endif
+    }
 
     Require(allocations.empty());
     ReadOnlyPage lateContextPage;

@@ -3,7 +3,9 @@
 #include "prx/libSceLibreSsl/include/Ec.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <array>
+#include <cerrno>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +14,19 @@
 #include <source_location>
 #include <stdexcept>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include "prx/libc/include/GuestWriteWatch.hpp"
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -270,27 +285,142 @@ void RequireNotImplemented(LibreSsl3EvpPkey* key) {
 }
 
 void TestGuestOutputPointers() {
+    auto rejectsKeepingErrno = [](auto&& fn) {
+        errno = ENOENT;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            return errno == ENOENT;
+        }
+        return false;
+    };
+
+    std::size_t pageSize = 0;
+#ifdef _WIN32
+    SYSTEM_INFO sysInfo{};
+    GetSystemInfo(&sysInfo);
+    pageSize = static_cast<std::size_t>(sysInfo.dwPageSize);
+    auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, pageSize * 4, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(pages != nullptr);
+    DWORD prev = 0;
+    Require(VirtualProtect(pages + pageSize, pageSize, PAGE_NOACCESS, &prev) != 0);
+#else
+    pageSize = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+    void* mapped = mmap(nullptr, pageSize * 4, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* pages = static_cast<unsigned char*>(mapped);
+    Require(mprotect(pages + pageSize, pageSize, PROT_NONE) == 0);
+#endif
+
+    auto* guard = pages + pageSize;
+    auto* readOnlyPage = pages + pageSize * 2;
+    auto* watchedPage = pages + pageSize * 3;
+
+    Require(rejectsKeepingErrno([&] {
+        i2d_PUBKEY_nid_postfix(reinterpret_cast<LibreSsl3EvpPkey*>(guard), nullptr);
+    }));
+
+    LibreSsl3EvpPkey badEcKey{};
+    badEcKey.type = EcType;
+    badEcKey.key = guard;
+    Require(rejectsKeepingErrno([&] { i2d_PUBKEY_nid_postfix(&badEcKey, nullptr); }));
+
+    LibreSsl3EvpPkey* ecKey = DecodeSpki(P256SpkiDer);
+    auto* ec = static_cast<EcKey*>(ecKey->key);
+    EcGroup* savedGroup = ec->group;
+    ec->group = reinterpret_cast<EcGroup*>(guard);
+    Require(rejectsKeepingErrno([&] { i2d_PUBKEY_nid_postfix(ecKey, nullptr); }));
+    ec->group = savedGroup;
+    EVP_PKEY_free_nid_disambig1_nid_postfix(ecKey);
+
     LibreSsl3EvpPkey* key = DecodeSpki(RsaSpkiDer);
     Require(key != nullptr);
 
-    bool threw = false;
-    try {
-        i2d_PUBKEY_nid_postfix(key, reinterpret_cast<unsigned char**>(0x10));
-    } catch (const std::invalid_argument&) {
-        threw = true;
-    }
-    Require(threw);
+    Require(rejectsKeepingErrno([&] {
+        i2d_PUBKEY_nid_postfix(key, reinterpret_cast<unsigned char**>(guard));
+    }));
 
-    unsigned char* unwritable = reinterpret_cast<unsigned char*>(0x10);
-    threw = false;
-    try {
-        i2d_PUBKEY_nid_postfix(key, &unwritable);
-    } catch (const std::invalid_argument&) {
-        threw = true;
+    unsigned char* unwritable = guard;
+    Require(rejectsKeepingErrno([&] { i2d_PUBKEY_nid_postfix(key, &unwritable); }));
+    Require(unwritable == guard);
+
+    std::vector<unsigned char> untouchedBuffer(RsaSpkiDer.size(), 0x5A);
+    auto** roOutput = reinterpret_cast<unsigned char**>(readOnlyPage);
+    *roOutput = untouchedBuffer.data();
+    auto** roNullOutput = reinterpret_cast<unsigned char**>(readOnlyPage + sizeof(void*));
+    *roNullOutput = nullptr;
+#ifdef _WIN32
+    Require(VirtualProtect(readOnlyPage, pageSize, PAGE_READONLY, &prev) != 0);
+#else
+    Require(mprotect(readOnlyPage, pageSize, PROT_READ) == 0);
+#endif
+    Require(rejectsKeepingErrno([&] { i2d_PUBKEY_nid_postfix(key, roOutput); }));
+    Require(untouchedBuffer == std::vector<unsigned char>(RsaSpkiDer.size(), 0x5A));
+    Require(rejectsKeepingErrno([&] { i2d_PUBKEY_nid_postfix(key, roNullOutput); }));
+    Require(*roNullOutput == nullptr);
+
+    auto** watchedOutPtr = reinterpret_cast<unsigned char**>(watchedPage);
+    unsigned char* watchedBuf = watchedPage + 16;
+    *watchedOutPtr = watchedBuf;
+#ifdef _WIN32
+    Require(VirtualProtect(watchedPage, pageSize, PAGE_READONLY, &prev) != 0);
+#else
+    Require(mprotect(watchedPage, pageSize, PROT_READ) == 0);
+#endif
+    struct HookState {
+        unsigned char* page = nullptr;
+        std::size_t size = 0;
+        int hits = 0;
+    };
+    static HookState* activeHook = nullptr;
+    HookState hook{watchedPage, pageSize, 0};
+    activeHook = &hook;
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
+        errno = EIO;
+        if (!activeHook || bytes == 0) return;
+        const auto start = reinterpret_cast<std::uintptr_t>(activeHook->page);
+        if (address < start + activeHook->size && address + bytes > start) {
+            ++activeHook->hits;
+#ifdef _WIN32
+            DWORD p = 0;
+            Require(VirtualProtect(activeHook->page, activeHook->size, PAGE_READWRITE, &p) != 0);
+#else
+            Require(mprotect(activeHook->page, activeHook->size, PROT_READ | PROT_WRITE) == 0);
+#endif
+        }
+    });
+    errno = ENOENT;
+    const int written = i2d_PUBKEY_nid_postfix(key, watchedOutPtr);
+    GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+    activeHook = nullptr;
+    Require(errno == ENOENT);
+    Require(written == static_cast<int>(RsaSpkiDer.size()) && hook.hits >= 1);
+    Require(*watchedOutPtr == watchedBuf + RsaSpkiDer.size());
+    Require(std::memcmp(watchedBuf, RsaSpkiDer.data(), RsaSpkiDer.size()) == 0);
+
+#ifndef _WIN32
+    if (GuestWriteWatch::GuestWriteWatchAvailable_nid_postfix()) {
+        GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(watchedPage, pageSize);
+        if (GuestWriteWatch::GuestWriteWatchCovers_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedPage), pageSize)) {
+            const auto ignore = [](void*, std::uintptr_t, std::uintptr_t) {};
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedPage), pageSize, ignore, nullptr);
+            GuestWriteWatch::GuestWriteWatchCollect_nid_postfix(reinterpret_cast<std::uintptr_t>(watchedPage), pageSize, ignore, nullptr);
+            *watchedOutPtr = watchedBuf;
+            std::memset(watchedBuf, 0, RsaSpkiDer.size());
+            Require(i2d_PUBKEY_nid_postfix(key, watchedOutPtr) == static_cast<int>(RsaSpkiDer.size()));
+            Require(*watchedOutPtr == watchedBuf + RsaSpkiDer.size());
+            Require(std::memcmp(watchedBuf, RsaSpkiDer.data(), RsaSpkiDer.size()) == 0);
+        }
+        GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(watchedPage, pageSize);
     }
-    Require(threw);
-    Require(unwritable == reinterpret_cast<unsigned char*>(0x10));
+#endif
+
     EVP_PKEY_free_nid_disambig1_nid_postfix(key);
+#ifdef _WIN32
+    VirtualFree(pages, 0, MEM_RELEASE);
+#else
+    munmap(pages, pageSize * 4);
+#endif
 }
 
 void TestHmacKeyWithoutPublicKeyEncoder() {
@@ -338,7 +468,7 @@ void TestEcWithoutPublicKey() {
 }
 
 void* APS5_VABI HeapAllocate(std::size_t size) { return std::malloc(size == 0 ? 1 : size); }
-void APS5_VABI HeapFree(void* pointer) { std::free(pointer); }
+void APS5_VABI TestHeapFree(void* pointer) { std::free(pointer); }
 void* APS5_VABI HeapCallocate(std::size_t count, std::size_t size) {
     return std::calloc(count == 0 ? 1 : count, size == 0 ? 1 : size);
 }
@@ -354,7 +484,7 @@ int APS5_VABI UnexpectedPosixAlign(void**, std::size_t, std::size_t) { std::abor
 int main() {
     std::array<void*, 10> heapApi{
         reinterpret_cast<void*>(HeapAllocate),
-        reinterpret_cast<void*>(HeapFree),
+        reinterpret_cast<void*>(TestHeapFree),
         reinterpret_cast<void*>(HeapCallocate),
         reinterpret_cast<void*>(HeapReallocate),
         reinterpret_cast<void*>(UnexpectedAlign),
