@@ -35,6 +35,10 @@ static void HostWriteHook(std::uintptr_t address, std::size_t bytes) {
     errno = EIO;
 }
 
+static void ThrowingHostReadHook(std::uintptr_t, std::size_t) {
+    throw std::runtime_error("host read hook failure");
+}
+
 static void Require(bool condition, std::source_location location = std::source_location::current()) {
     if (!condition) {
         std::fprintf(stderr, "%s:%u: guest string check failed in %s\n", location.file_name(), static_cast<unsigned>(location.line()), location.function_name());
@@ -349,6 +353,11 @@ static void CheckDirnameGuestPath() {
     const std::string deep = std::string(500, 'd') + "/leaf";
     Require(std::strcmp(dirname_nid_postfix(deep.c_str()), std::string(500, 'd').c_str()) == 0);
     const char* previousResult = dirname_nid_postfix("keep/value");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&ThrowingHostReadHook);
+    *__error_nid_postfix() = 0;
+    const char* failed = dirname_nid_postfix("throwing/read");
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(failed == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
     *__error_nid_postfix() = 0;
     Require(dirname_nid_postfix(reinterpret_cast<const char*>(0x10)) == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
 #ifdef _WIN32
