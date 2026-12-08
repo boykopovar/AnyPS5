@@ -230,6 +230,7 @@ bool touchesSgpr(const RdnaInstruction& inst, std::uint32_t sgpr) {
 bool killsSgpr(const RdnaInstruction& inst, std::uint32_t sgpr) {
     if (!isScalarOperand(inst.destination)) return false;
     const auto first = scalarSlot(inst.destination);
+    if (inst.family == RdnaInstructionFamily::SMEM && IsScalarMemoryAtomicOpcode(inst.op)) return inst.glc && sgpr >= first && sgpr < first + ScalarMemoryAtomicReturnDwords(inst.op);
     switch (inst.op) {
     case RdnaOpcode::SCmovB32:
     case RdnaOpcode::SCmovB64:
@@ -307,6 +308,10 @@ bool readsSgprRange(const RdnaInstruction& inst, std::uint32_t first, std::uint3
         if (!isScalarOperand(*sources[i])) continue;
         const auto slot = scalarSlot(*sources[i]);
         if (slot < first + count && first < slot + scalarOperandWidth(inst, i)) return true;
+    }
+    if (inst.family == RdnaInstructionFamily::SMEM && (IsScalarMemoryStoreOpcode(inst.op) || IsScalarMemoryAtomicOpcode(inst.op)) && isScalarOperand(inst.destination)) {
+        const auto slot = scalarSlot(inst.destination);
+        return slot < first + count && first < slot + inst.dataDwordCount;
     }
     return false;
 }
@@ -542,7 +547,11 @@ EmbeddedFetchPlan EmbeddedVertexFetchAnalyzer::Analyze(const RdnaProgram& progra
             }
             break;
         default:
-            if (isScalarLoad(inst.op)) {
+            if (inst.family == RdnaInstructionFamily::SMEM && IsScalarMemoryAtomicOpcode(inst.op)) {
+                if (inst.glc && isScalarOperand(inst.destination)) {
+                    clearScalarRange(sgprs, inst.destination, ScalarMemoryAtomicReturnDwords(inst.op));
+                }
+            } else if (isScalarLoad(inst.op)) {
                 if (isScalarOperand(inst.source0) && scalarSlot(inst.source0) < sgprs.size() && sgprs[scalarSlot(inst.source0)].kind == SgprValueKind::AttributeTable) {
                     std::uint32_t rawOffset = 0u;
                     if (trySmemOffset(sgprs, inst, rawOffset)) {
