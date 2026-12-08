@@ -318,7 +318,7 @@ void FrameCaptureWriter::WriteCall(const FrameCall& call) {
     requireCapture(calls.good(), "cannot write " + (directory / CallsName).string());
 }
 
-void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access) {
+std::streamoff FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, FrameRangeKind kind, std::uint32_t protection, std::uint32_t access, std::streamoff replace) {
     FrameMemoryChunk chunk;
     chunk.kind = FrameMemoryKind::Range;
     chunk.rangeKind = kind;
@@ -327,7 +327,11 @@ void FrameCaptureWriter::WriteRange(std::uint64_t address, std::uint64_t bytes, 
     chunk.address = address;
     chunk.bytes = bytes;
     std::lock_guard lock(mutex);
+    if (replace >= 0) memory.seekp(replace);
+    const std::streamoff offset = memory.tellp();
     writeChunk(chunk, {});
+    if (replace >= 0) memory.seekp(0, std::ios::end);
+    return offset;
 }
 
 std::uint64_t FrameCaptureWriter::WriteSnapshot(std::uint64_t address, std::span<const std::byte> bytes) {

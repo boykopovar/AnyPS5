@@ -393,6 +393,7 @@ int APS5_VABI sceVideoOutUnregisterBuffers(int handle, int setIndex) try {
     for (int i = 0; i < VIDEO_OUT_BUFFER_NUM_MAX; ++i) {
         if (cfg->buffers[i].groupIndex == setIndex && cfg->bufferPending[i] != 0) throw std::runtime_error("VideoOut: cannot unregister a buffer with a pending flip");
     }
+    if (shown >= 0 && shown < VIDEO_OUT_BUFFER_NUM_MAX && cfg->buffers[shown].groupIndex == setIndex) cfg->shownBufferUnregistered = true;
     cfg->groups[setIndex] = BufferAttributeGroup{};
     for (auto& buf : cfg->buffers) {
         if (buf.groupIndex == setIndex) {
