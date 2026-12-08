@@ -5,6 +5,7 @@
 #include "prx/libc/include/general/ExportMacros.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libSceHmd/Hmd.hpp"
 #include "prx/libkernel/Time/include/Time.hpp"
 #include "prx/libSceUserService/UserService.hpp"
@@ -96,20 +97,22 @@ std::int32_t BeforeInitialize(std::int32_t answer, const char* name) {
 
 bool CopyGuestOut(void* dst, const void* src, std::size_t size) {
     const auto preserved = errno;
-    const bool ok = GuestCopyOut_nid_no_patch(dst, src, size);
+    bool ok = false;
+    {
+        const GuestArena::HostWrite guard(dst, size);
+        ok = guard.Open() &&
+            GuestWritable_nid_no_patch(dst, size) &&
+            GuestCopyOut_nid_no_patch(dst, src, size);
+    }
     errno = preserved;
     return ok;
 }
 
 std::int32_t GetDeviceInformation(Hmd2::DeviceInformation* info) {
-    const int savedErrno = errno;
     if (!info) return Hmd2::ParameterNull;
     Hmd2::DeviceInformation localInfo{};
     if (!initialized) {
-        const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-        errno = savedErrno;
-        if (!copied) return Hmd2::ParameterNull;
-        return Hmd2::NotInitialized;
+        return CopyGuestOut(info, &localInfo, sizeof(localInfo)) ? Hmd2::NotInitialized : Hmd2::ParameterNull;
     }
     localInfo.status = Hmd2::DeviceStatus::NotDetected;
     if (ApplicationCompiledSdkVersion() < Hmd2::UserIdSdkVersion) localInfo.userId = -1;
@@ -118,10 +121,7 @@ std::int32_t GetDeviceInformation(Hmd2::DeviceInformation* info) {
     localInfo.latency90Hz = 5555;
     localInfo.latency120Hz = 4160;
     localInfo.virtualImageDistance = 2.0f;
-    const bool copied = GuestCopyOut_nid_no_patch(info, &localInfo, sizeof(localInfo));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(info, &localInfo, sizeof(localInfo)) ? 0 : Hmd2::ParameterNull;
 }
 
 }
@@ -140,11 +140,7 @@ int APS5_VABI sceHmd2ReprojectionGetStatus(Hmd2::ReprojectionStatus* status) {
         const std::uint64_t timestamp = now + index * step;
         std::memcpy(bytes + 0x28 + index * 8, &timestamp, sizeof(timestamp));
     }
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(status, bytes, localBytes.size());
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(status, bytes, localBytes.size()) ? 0 : Hmd2::ParameterNull;
 }
 
 Hmd2::SizeAlign APS5_VABI sceHmd2ReprojectionQuerySeeThroughBufferSizeAlign() {
@@ -161,11 +157,7 @@ std::int32_t APS5_VABI sceHmd2GetFieldOfView(std::int32_t handle, Hmd2::FieldOfV
     if (!fieldOfView) return Hmd2::ParameterNull;
     if (handle == 0 || handle != openHandle) return Hmd2::InvalidHandle;
     if (!initialized) return Hmd2::NotInitialized;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView)) ? 0 : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2GetDeviceInformationByHandle(std::int32_t handle, Hmd2::DeviceInformation* info) {
@@ -234,11 +226,7 @@ std::int32_t APS5_VABI sceHmd2GetFieldOfViewWithoutHandle(Hmd2::FieldOfView* fie
     std::lock_guard lock(stateMutex);
     if (!fieldOfView) return Hmd2::ParameterNull;
     if (!initialized) return Hmd2::NotInitialized;
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView));
-    errno = savedErrno;
-    if (!copied) return Hmd2::ParameterNull;
-    return 0;
+    return CopyGuestOut(fieldOfView, &DefaultFieldOfView, sizeof(DefaultFieldOfView)) ? 0 : Hmd2::ParameterNull;
 }
 
 std::int32_t APS5_VABI sceHmd2Open(std::int32_t userId, std::int32_t type, std::int32_t index, const void* param) {

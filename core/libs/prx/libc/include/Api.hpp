@@ -15,6 +15,8 @@
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include "prx/libc/include/LegacySignals.hpp"
 #include "SceTypes.hpp"
+#include <array>
+#include <cstddef>
 #include <future>
 #include <regex>
 #include <system_error>
@@ -31,6 +33,14 @@ using GuestExceptionPointerArgument = GuestExceptionPointer&;
 using GuestExceptionPointer = std::exception_ptr;
 using GuestExceptionPointerArgument = GuestExceptionPointer;
 #endif
+
+struct GuestLibcxxFilePosition {
+    alignas(std::uint64_t) std::array<std::byte, 0x80> conversion;
+    std::int64_t offset;
+};
+static_assert(offsetof(GuestLibcxxFilePosition, offset) == 0x80);
+static_assert(sizeof(GuestLibcxxFilePosition) == 0x88);
+static_assert(alignof(GuestLibcxxFilePosition) == 8);
 
 struct GuestLibcxxExceptionPointer {
     void* object;
@@ -362,12 +372,17 @@ int APS5_VABI fclose_nid_postfix(FileStream* stream);
 void APS5_VABI fcloseall_nid_postfix();
 void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE5closeEv_nid_postfix(void* self);
 FileStream* APS5_VABI _ZSt7_FiopenPKcNSt5_IosbIiE9_OpenmodeEi_nid_postfix(const char* filename, int mode, int protection);
+FileStream* APS5_VABI _ZNSt8__sce_v27_FiopenEPKcii_nid_postfix(const char* filename, int mode, int protection);
 size_t APS5_VABI fread_nid_postfix(void* buffer, size_t size, size_t count, FileStream* stream);
 size_t APS5_VABI fwrite_nid_postfix(const void* buffer, size_t size, size_t count, FileStream* stream);
 int APS5_VABI fpurge_nid_postfix(FileStream*);
 int APS5_VABI fseeko_nid_postfix(FileStream* stream, std::int64_t offset, int origin);
 std::int64_t APS5_VABI ftello_nid_postfix(FileStream* stream);
 int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE4syncEv_nid_postfix(void* self);
+GuestLibcxxFilePosition APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekoffExNS_8ios_base7seekdirEj_nid_postfix(
+    void* self, std::int64_t offset, std::uint32_t direction, std::uint32_t mode);
+GuestLibcxxFilePosition APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE7seekposENS_4fposI11__mbstate_tEEj_nid_postfix(
+    void* self, GuestLibcxxFilePosition position, std::uint32_t mode);
 int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE9underflowEv_nid_postfix(void* self);
 int APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE8overflowEi_nid_postfix(void* self, int character);
 void* APS5_VABI _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEE6setbufEPcl_nid_postfix(void* self, char* storage, std::int64_t size);
@@ -622,6 +637,7 @@ int APS5_VABI fwide_nid_postfix(FileStream* stream, int mode);
 int APS5_VABI chdir_nid_postfix(const char* path);
 char* APS5_VABI getcwd_nid_postfix(char* buffer, std::size_t size);
 char* APS5_VABI getwd_nid_postfix(char* buffer);
+const char* APS5_VABI fmtcheck_nid_postfix(const char* f1, const char* f2);
 std::int64_t APS5_VABI ftok_nid_postfix(const char* path, int id);
 void* APS5_VABI valloc_nid_postfix(std::size_t size);
 void APS5_VABI sceLibcInternalBacktraceForGame_nid_postfix(const char* heapName);
@@ -849,6 +865,7 @@ SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v213resetiosflagsEi_nid_postfix(std
 SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v211setiosflagsEi_nid_postfix(std::int32_t mask);
 SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v27setbaseEi_nid_postfix(std::int32_t base);
 SceV2StreamManipulator APS5_VABI _ZNSt8__sce_v212setprecisionEx_nid_postfix(std::int64_t precision);
+extern std::int64_t _ZNSt8__sce_v27_BADOFFE_nid_postfix;
 void APS5_VABI _ZNSt8__sce_v215_Facet_RegisterEPNS_11_Facet_baseE_nid_postfix(GuestLocale::Facet* facet);
 void APS5_VABI _ZNSt8__sce_v26locale7_Locimp12_Locimp_ctorEPS1_RKS1__nid_postfix(GuestLocale::Implementation* self, const GuestLocale::Implementation* source);
 void APS5_VABI _ZNSt8__sce_v26locale7_Locimp12_Locimp_dtorEPS1__nid_postfix(GuestLocale::Implementation* self);
@@ -1294,6 +1311,7 @@ unsigned int APS5_VABI _Atomic_load_4_nid_postfix(volatile unsigned int* target,
 std::intmax_t APS5_VABI strtoimax_nid_postfix(const char* str, char** endptr, int base);
 std::uintmax_t APS5_VABI strtoumax_nid_postfix(const char* str, char** endptr, int base);
 unsigned int APS5_VABI _ZSt14_Random_devicev_nid_postfix();
+unsigned int APS5_VABI _ZNSt8__sce_v214_Random_deviceEv_nid_postfix();
 void APS5_VABI _Lockfilelock_nid_postfix(FileStream* stream);
 void APS5_VABI _Unlockfilelock_nid_postfix(FileStream* stream);
 void APS5_VABI flockfile_nid_postfix(FileStream* stream);
@@ -1554,6 +1572,7 @@ int APS5_VABI _Cnd_timedwait_nid_postfix(void** conditionHandle, void** mutexHan
 int APS5_VABI _Cnd_broadcast_nid_postfix(void** handle);
 unsigned APS5_VABI _ZNSt6thread20hardware_concurrencyEv_nid_postfix();
 unsigned APS5_VABI _ZNSt3__16thread20hardware_concurrencyEv_nid_postfix();
+unsigned APS5_VABI _ZNSt8__sce_v226_Thrd_hardware_concurrencyEv_nid_postfix();
 int APS5_VABI _Thrd_sleep_nid_postfix(const Xtime* target, Xtime*);
 void APS5_VABI _ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE_nid_postfix(const std::int64_t* nanoseconds);
 int APS5_VABI _Thrd_yield_nid_postfix();
@@ -1588,6 +1607,11 @@ void APS5_VABI _ZNSt3__15mutex4lockEv_nid_postfix(PthreadMutex* self);
 void APS5_VABI _ZNSt3__15mutex6unlockEv_nid_postfix(PthreadMutex* self);
 bool APS5_VABI _ZNSt3__15mutex8try_lockEv_nid_postfix(PthreadMutex* self);
 void APS5_VABI _ZNSt3__15mutexD1Ev_nid_postfix(PthreadMutex* self);
+void APS5_VABI _ZNSt3__119__shared_mutex_baseC1Ev_nid_postfix(void* self);
+void APS5_VABI _ZNSt3__119__shared_mutex_base4lockEv_nid_postfix(void* self);
+void APS5_VABI _ZNSt3__119__shared_mutex_base6unlockEv_nid_postfix(void* self);
+void APS5_VABI _ZNSt3__119__shared_mutex_base11lock_sharedEv_nid_postfix(void* self);
+void APS5_VABI _ZNSt3__119__shared_mutex_base13unlock_sharedEv_nid_postfix(void* self);
 void APS5_VABI _ZNSt4_Pad7_LaunchEPP12pthread_attrPP7pthread_nid_postfix(GuestPad* pad, void** attrSlot, void** thread);
 void APS5_VABI _ZNSt4_Pad7_LaunchEPKcPP12pthread_attrPP7pthread_nid_postfix(GuestPad* pad, const char* name, void** attrSlot, void** thread);
 void APS5_VABI PadLaunchWithNameAttr_nid_no_patch(GuestPad* pad, const char* name, void** attrSlot, void** thread);
@@ -1647,6 +1671,7 @@ void APS5_VABI tzset_nid_postfix(void);
 int64_t APS5_VABI libc_time_nid_postfix(int64_t* timer);
 int64_t APS5_VABI time_nid_postfix(int64_t* timer);
 int64_t APS5_VABI _Xtime_get_ticks_nid_postfix();
+std::int64_t APS5_VABI _ZNSt8__sce_v26chrono12steady_clock13now_v1_compatEv_nid_postfix();
 int APS5_VABI timespec_get_nid_postfix(KernelTimespec* ts, int base);
 double APS5_VABI libc_difftime_nid_postfix(int64_t time1, int64_t time0);
 double APS5_VABI difftime_nid_postfix(int64_t time1, int64_t time0);
