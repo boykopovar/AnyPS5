@@ -355,6 +355,7 @@ bool TrySubmitComputePrebuild(std::function<void()> task);
 bool SkippedDispatchPrebuildEnabled();
 void StartSkippedDispatchPrebuilds();
 [[noreturn]] void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source);
+[[noreturn]] void LoadPlanSpeculatively(const ShaderRecompiler::PreparedShaderInvocation& invocation);
 class SpeculativePreparation {
 public:
     using Admit = std::function<std::shared_ptr<void>(std::size_t bytes)>;
@@ -368,6 +369,7 @@ private:
     std::function<void()> started;
     SpeculativePreparation* previous;
     friend void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source);
+    friend void LoadPlanSpeculatively(const ShaderRecompiler::PreparedShaderInvocation& invocation);
 };
 void AwaitLibraryPrebuilds();
 void CloseRegistrationPreparation();

@@ -1915,14 +1915,17 @@ std::shared_ptr<const ShaderRecompiler::ResourceCapture> CaptureInvocation(Shade
     const auto abandon = [&] { retry.Abandoned(); };
     while (true) {
         try {
+            if (GuestMemory::RefusingWaits() && invocation.PlanReleased()) LoadPlanSpeculatively(invocation);
             auto capture = memory.Capture(invocation);
             retry.Succeeded();
             return capture;
         } catch (const ShaderRecompiler::ConvertedSampleRequired&) {
             if (invocation.Request().context.convertedSamples) { abandon(); throw; }
+            if (GuestMemory::RefusingWaits()) { abandon(); GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation); }
             record(snapshot.prepared->convertedSamples);
         } catch (const ShaderRecompiler::LayerRowSamplesRequired&) {
             if (invocation.Request().context.layerRowSamples) { abandon(); throw; }
+            if (GuestMemory::RefusingWaits()) { abandon(); GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation); }
             record(snapshot.prepared->layerRowSamples);
         } catch (const ShaderRecompiler::NanSpeculationRetry&) {
             retry.Retried();
@@ -2923,13 +2926,21 @@ SpeculativePreparation::~SpeculativePreparation() {
     speculativePreparation = previous;
 }
 
+namespace {
+
+std::size_t SpeculativeBytes(const ShaderRecompiler::RecompileRequest& source) {
+    std::size_t bytes = source.shader.code.size() * sizeof(std::uint32_t) + source.shader.header.size() + source.context.userData.size() * sizeof(std::uint32_t) + source.context.linkedCallFallbacks.size() * sizeof(std::uint32_t);
+    for (const auto& region : source.context.memory) bytes += region.bytes.size();
+    return bytes;
+}
+
+}
+
 void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset, const ShaderRecompiler::RecompileRequest& source) {
     auto* speculative = speculativePreparation;
     auto* pool = RegistrationPreparePool::ExistingPrebuild();
     if (speculative == nullptr || pool == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
-    std::size_t bytes = source.shader.code.size() * sizeof(std::uint32_t) + source.shader.header.size() + source.context.userData.size() * sizeof(std::uint32_t) + source.context.linkedCallFallbacks.size() * sizeof(std::uint32_t);
-    for (const auto& region : source.context.memory) bytes += region.bytes.size();
-    auto ticket = speculative->admit(bytes);
+    auto ticket = speculative->admit(SpeculativeBytes(source));
     if (ticket == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     std::shared_ptr<const OwnedRecompileRequest> owned = OwnRecompileRequest(source, source.context.memory);
     std::function<void()> task = [prepared = snapshot.prepared, codeOffset, owned, ticket = std::move(ticket), started = speculative->started] {
@@ -2944,6 +2955,26 @@ void PrepareSpeculatively(const ShaderSnapshot& snapshot, std::size_t codeOffset
     };
     if (!pool->TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
     throw DrawCompilePending("the program is being prepared in the background for a speculative capture");
+}
+
+void LoadPlanSpeculatively(const ShaderRecompiler::PreparedShaderInvocation& invocation) {
+    auto* speculative = speculativePreparation;
+    auto* pool = RegistrationPreparePool::ExistingPrebuild();
+    if (speculative == nullptr || pool == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    const auto& source = invocation.Request();
+    auto ticket = speculative->admit(SpeculativeBytes(source));
+    if (ticket == nullptr) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    std::shared_ptr<const OwnedRecompileRequest> owned = OwnRecompileRequest(source, source.context.memory);
+    std::function<void()> task = [owned, rebound = invocation.Rebound(owned->request), ticket = std::move(ticket), started = speculative->started] {
+        try {
+            if (started) started();
+            rebound.LoadPlan();
+        } catch (...) {
+            return;
+        }
+    };
+    if (!pool->TrySubmit(task, false, source.shader.codeAddress)) GuestMemory::RefuseWait(GuestMemory::WaitRefusal::Preparation);
+    throw DrawCompilePending("the resource plan is being loaded in the background for a speculative capture");
 }
 
 void AwaitLibraryPrebuilds() {
