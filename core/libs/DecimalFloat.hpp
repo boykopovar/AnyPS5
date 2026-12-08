@@ -107,9 +107,13 @@ std::errc ParseTerminatedView(std::string_view text, T& value) {
 
 }
 
+struct SetupFailure : std::runtime_error {
+    using std::runtime_error::runtime_error;
+};
+
 inline void ThrowIfSetupFailed(std::errc error) {
     if (error == std::errc::not_supported)
-        throw std::runtime_error("DecimalFloat: could not prepare the C numeric locale and floating-point environment");
+        throw SetupFailure("DecimalFloat: could not prepare the C numeric locale and floating-point environment");
 }
 
 template <typename T>

@@ -712,11 +712,11 @@ void reloadErrorNamesLine() {
     auto configuration = defaultConfiguration();
     const auto before = configuration;
     std::string error;
-    require(!Pad::TryLoadInputMapping("", configuration, error), "a reload of an invalid file fails");
+    require(Pad::TryLoadInputMapping("", configuration, error) == Pad::InputMappingLoadResult::Rejected, "a reload of an invalid file fails");
     require(error.find("anyps5-input.ini:2") != std::string::npos && error.find("mouse curve") != std::string::npos, "a reload error names the file, the line and the reason");
     require(sameConfiguration(configuration, before), "a failed reload does not touch the target configuration");
     useConfig("Cross = KEY:F\n");
-    require(Pad::TryLoadInputMapping("", configuration, error) && crossOnKey(configuration, SDL_SCANCODE_F), "a valid file reloads");
+    require(Pad::TryLoadInputMapping("", configuration, error) == Pad::InputMappingLoadResult::Loaded && crossOnKey(configuration, SDL_SCANCODE_F), "a valid file reloads");
 }
 
 std::uint32_t padChordOf(const Pad::InputConfiguration& configuration, Pad::InputControl control) {
@@ -774,6 +774,10 @@ void watchStampsAndDebounce() {
     require(!watch.Poll(changed), "a change waits one poll before it is reloaded");
     require(watch.Poll(changed), "a settled change is reloaded once");
     require(!watch.Poll(changed), "a reloaded change is not reloaded again");
+    watch.RetryLast();
+    require(watch.Poll(changed), "a setup failure retries the same stamp");
+    require(!watch.Poll(changed), "a successful retry consumes the stamp");
+    watch.RetryLast();
     useConfig("Cross = KEY:H\n");
     const auto moving = Pad::InputMappingFileStamp("");
     require(!watch.Poll(moving), "a file still being written is not reloaded");

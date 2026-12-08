@@ -6,12 +6,14 @@
 #include <cstring>
 #include <string_view>
 #include <filesystem>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 #include "SDL.h"
+#include "DecimalFloat.hpp"
 #include "prx/libSceVideoOut/include/PadInput.hpp"
 #include "prx/libSceVideoOut/include/DualSenseStatus.hpp"
 #include "prx/libScePad/include/PadTriggerEffect.hpp"
@@ -64,15 +66,13 @@ void stopRumble(SDL_GameController* controller) {
     if (SDL_GameControllerHasRumbleTriggers(controller) == SDL_TRUE) SDL_GameControllerRumbleTriggers(controller, 0, 0, 0);
 }
 
-bool publishInputMapping(Pad::InputMappingStore& mappings, const std::string& titleId) {
+Pad::InputMappingLoadResult publishInputMapping(Pad::InputMappingStore& mappings, const std::string& titleId) {
     Pad::InputConfiguration configuration;
     std::string error;
-    if (!Pad::TryLoadInputMapping(titleId, configuration, error)) {
-        APS5_LOG_ERR("Pad: input mapping reload rejected, the previous mapping stays active: %s", error.c_str());
-        return false;
-    }
-    mappings.Publish(std::move(configuration));
-    return true;
+    const auto result = Pad::TryLoadInputMapping(titleId, configuration, error);
+    if (result == Pad::InputMappingLoadResult::Loaded) mappings.Publish(std::move(configuration));
+    else APS5_LOG_ERR("Pad: input mapping reload rejected, the previous mapping stays active: %s", error.c_str());
+    return result;
 }
 
 std::string appTitleId() {
@@ -83,9 +83,33 @@ std::string appTitleId() {
 
 }
 
-PadInput::PadInput() : PadInput(Pad::LoadInputMapping(appTitleId())) {
+struct PadInput::InitialInputMapping {
+    Pad::InputConfiguration configuration;
+    std::string titleId;
+    std::optional<Pad::InputMappingWatch> watch;
+};
+
+PadInput::InitialInputMapping PadInput::loadInitialInputMapping() {
+    InitialInputMapping initial;
+    initial.titleId = appTitleId();
+    const char* watchEnabled = std::getenv("ANYPS5_INPUT_WATCH");
+    if (watchEnabled != nullptr && std::string_view(watchEnabled) == "1")
+        initial.watch.emplace(Pad::InputMappingFileStamp(initial.titleId));
+    try {
+        initial.configuration = Pad::LoadInputMapping(initial.titleId);
+    } catch (const DecimalFloat::SetupFailure& failure) {
+        APS5_LOG_ERR("Pad: using built-in input mapping after decimal setup failed: %s", failure.what());
+        initial.configuration = Pad::DefaultInputConfiguration();
+        if (initial.watch) initial.watch->RetryLast();
+    }
+    return initial;
+}
+
+PadInput::PadInput() : PadInput(loadInitialInputMapping()) {}
+
+PadInput::PadInput(InitialInputMapping initial) : PadInput(std::move(initial.configuration)) {
     HostVolumeConfigureFromEnvironment_nid_no_patch();
-    startInputMappingWatch();
+    if (initial.watch) startInputMappingWatch(std::move(initial.titleId), std::move(*initial.watch));
 }
 
 static_assert(PAD_MAX_CONTROLLERS == AgcDriver::PadStatusSlots, "the pad status panel lists one line per controller slot");
@@ -425,16 +449,12 @@ bool PadInput::applyMappingSnapshot() {
 }
 
 void PadInput::reloadInputMapping() {
-    if (!publishInputMapping(mappings, appTitleId())) return;
+    if (publishInputMapping(mappings, appTitleId()) != Pad::InputMappingLoadResult::Loaded) return;
     applyMappingSnapshot();
     APS5_LOG_CHARS_OUT("Pad: input mapping reloaded");
 }
 
-void PadInput::startInputMappingWatch() {
-    const char* enabled = std::getenv("ANYPS5_INPUT_WATCH");
-    if (enabled == nullptr || std::string_view(enabled) != "1") return;
-    auto titleId = appTitleId();
-    auto watch = Pad::InputMappingWatch(Pad::InputMappingFileStamp(titleId));
+void PadInput::startInputMappingWatch(std::string titleId, Pad::InputMappingWatch watch) {
     mappingWatchThread = std::thread([this, titleId = std::move(titleId), watch = std::move(watch)]() mutable {
         watchInputMapping(titleId, std::move(watch));
     });
@@ -446,7 +466,9 @@ void PadInput::watchInputMapping(std::string titleId, Pad::InputMappingWatch wat
         for (int slice = 0; slice < 10 && !mappingWatchStop; ++slice) std::this_thread::sleep_for(std::chrono::milliseconds(100));
         if (mappingWatchStop) return;
         if (!watch.Poll(Pad::InputMappingFileStamp(titleId))) continue;
-        if (publishInputMapping(mappings, titleId)) APS5_LOG_CHARS_OUT("Pad: input mapping reloaded from a file change");
+        const auto result = publishInputMapping(mappings, titleId);
+        if (result == Pad::InputMappingLoadResult::SetupFailed) watch.RetryLast();
+        if (result == Pad::InputMappingLoadResult::Loaded) APS5_LOG_CHARS_OUT("Pad: input mapping reloaded from a file change");
     }
 }
 

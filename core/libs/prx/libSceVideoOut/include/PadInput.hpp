@@ -55,13 +55,17 @@ private:
         std::string name;
     };
 
+    struct InitialInputMapping;
+
+    explicit PadInput(InitialInputMapping initial);
     explicit PadInput(Pad::InputConfiguration configuration);
+    static InitialInputMapping loadInitialInputMapping();
     void publish(std::uint64_t frame);
     bool applyMappingSnapshot();
     void reloadInputMapping();
     void dispatchPadChords(DisplayWindow& window);
     void applyRequests(const Pad::InputRequests& requests, bool windowFocused, DisplayWindow& window);
-    void startInputMappingWatch();
+    void startInputMappingWatch(std::string titleId, Pad::InputMappingWatch watch);
     void watchInputMapping(std::string titleId, Pad::InputMappingWatch watch);
     void publish(std::uint64_t frame, int slot);
     void setMouseMode(bool enabled);
