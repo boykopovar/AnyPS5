@@ -80,10 +80,12 @@
 
 #include "prx/libwebrtc/libwebrtc.hpp"
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cerrno>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -344,6 +346,19 @@ void WriteFrame(WebRtcAudioFrame* frame, const WebRtcAudioFrame& host) {
         throw std::invalid_argument("FrameCombiner::Combine requires writable frames");
 }
 
+bool GuestWritableWithHostWrite(void* address, std::size_t size) {
+    if (!address)
+        return false;
+    const int savedErrno = errno;
+    bool writable = false;
+    {
+        const GuestArena::HostWrite guard(address, size);
+        writable = guard.Open() && GuestWritable_nid_no_patch(address, size);
+    }
+    errno = savedErrno;
+    return writable;
+}
+
 std::vector<StagedFrame> ReadFrames(WebRtcAudioFrameList mixList, const WebRtcAudioFrame* output) {
     if (mixList.size != 0 && !mixList.data)
         throw std::invalid_argument("FrameCombiner::Combine requires the mix list data");
@@ -389,7 +404,7 @@ MixTiming Validate(const WebRtcFrameCombiner& combiner, const std::vector<Staged
             throw std::invalid_argument("FrameCombiner::Combine: a mixed frame has no samples");
         if (numberOfStreams <= 1 && i == 0 && remixed != 0 && frame.samplesPerChannel > MaxDataSamples / remixed)
             throw std::invalid_argument("FrameCombiner::Combine: the first frame holds more samples than an AudioFrame");
-        if (remixed != frame.numChannels && !GuestWritable_nid_no_patch(frames[i].guest, sizeof(WebRtcAudioFrame)))
+        if (remixed != frame.numChannels && !GuestWritableWithHostWrite(frames[i].guest, sizeof(WebRtcAudioFrame)))
             throw std::invalid_argument("FrameCombiner::Combine requires writable frames");
         if (i == 0) {
             timing = {frame.timestamp, frame.elapsedTimeMs, frame.ntpTimeMs};
@@ -415,7 +430,7 @@ extern "C" {
 void APS5_VABI _ZN6webrtc13FrameCombinerC1Eb_nid_postfix(WebRtcFrameCombiner* combiner, bool useLimiter) {
     if (!combiner)
         throw std::invalid_argument("FrameCombiner constructor requires an object");
-    if (!GuestWritable_nid_no_patch(combiner, sizeof(*combiner)))
+    if (!GuestWritableWithHostWrite(combiner, sizeof(*combiner)))
         throw std::invalid_argument("FrameCombiner constructor requires a writable object");
     const auto host = std::make_unique<WebRtcFrameCombiner>();
     void* dataDumper = _Znwm_nid_postfix(1);
@@ -442,7 +457,7 @@ void APS5_VABI _ZN6webrtc13FrameCombinerD1Ev_nid_postfix(WebRtcFrameCombiner* co
     void* const address = DataDumperAddress(combiner);
     const GuestPtr<void*> field(address);
     void* dataDumper = nullptr;
-    if (!field.CopyIn(dataDumper) || !GuestWritable_nid_no_patch(address, sizeof(dataDumper)))
+    if (!field.CopyIn(dataDumper) || !GuestWritableWithHostWrite(address, sizeof(dataDumper)))
         throw std::invalid_argument("FrameCombiner destructor requires a writable object");
     if (dataDumper)
         _ZdlPv_nid_postfix(dataDumper);
@@ -460,11 +475,11 @@ void APS5_VABI _ZN6webrtc13FrameCombiner7CombineEN3rtc9ArrayViewIKPNS_10AudioFra
     const auto hostCombiner = std::make_unique<WebRtcFrameCombiner>();
     const auto hostOutput = std::make_unique<WebRtcAudioFrame>();
     if (!GuestPtr<WebRtcFrameCombiner>(combiner).CopyIn(*hostCombiner) || !GuestPtr<WebRtcAudioFrame>(output).CopyIn(*hostOutput) ||
-        !GuestWritable_nid_no_patch(output, sizeof(*output)))
+        !GuestWritableWithHostWrite(output, sizeof(*output)))
         throw std::invalid_argument(CombinerMessage);
     const std::vector<StagedFrame> frames = ReadFrames(mixList, output);
     const MixTiming timing = Validate(*hostCombiner, frames, numberOfChannels, sampleRate, numberOfStreams, *hostOutput);
-    if (numberOfStreams > 1 && !GuestWritable_nid_no_patch(combiner, sizeof(*combiner)))
+    if (numberOfStreams > 1 && !GuestWritableWithHostWrite(combiner, sizeof(*combiner)))
         throw std::invalid_argument(CombinerMessage);
     const std::size_t samplesPerChannel = static_cast<std::size_t>(sampleRate) / BuffersPerSecond;
     _ZN6webrtc10AudioFrame11UpdateFrameEjPKsmiNS0_10SpeechTypeENS0_11VADActivityEm_nid_postfix(
