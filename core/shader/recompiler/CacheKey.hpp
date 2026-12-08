@@ -416,6 +416,7 @@ private:
         append(key, value.spannedUnreachableVerify);
         append(key, value.bindlessImages);
         if (PipelineSpecialization::RuntimeDescriptorFields(true)) append(key, value.descriptorLimits);
+        append(key, value.twoLaneSpanReadInline);
     }
 };
 
