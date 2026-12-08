@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <exception>
 #include <initializer_list>
 #ifdef _WIN32
 #include <windows.h>
@@ -409,6 +410,8 @@ int main() {
 
     std::uint32_t batch2 = 0;
     const AcmBatchInfo* const noInfos[1] = {nullptr};
+    const AcmBatchInfo emptyInfo{};
+    const AcmBatchInfo* const emptyInfos[1] = {&emptyInfo};
     Require(sceAcmBatchStartBuffers(0, 0, nullptr, nullptr, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, nullptr, nullptr, &batch2) == BadPointer && batch2 == 0);
     Require(sceAcmBatchStartBuffers(context2, 1, nullptr, nullptr, &batch2) == BadPointer && batch2 == 0);
@@ -418,13 +421,24 @@ int main() {
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, badError, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, &validError, &batch2) == BadPointer);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, badBatch) == BadPointer);
-    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 != 0);
+    Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, &batch2) == 0 && batch2 == 1);
     errno = 0;
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, nullptr, reinterpret_cast<std::uint32_t*>(0x10)) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchStartBuffers(context2, 0, noInfos, reinterpret_cast<AcmBatchError*>(0x10), &batch2) == BadPointer);
     Require(errno == 0);
     Require(sceAcmBatchWait(context2, batch2, 0) == 0);
+    std::uint32_t nextBatch = 0;
+    Require(sceAcmBatchStartBuffer(context1, nullptr, 8, nullptr, &nextBatch) == BadPointer && nextBatch == 0);
+    Require(sceAcmBatchStartBuffer(context1, nullptr, 0, nullptr, &nextBatch) == 0 && nextBatch == batch1 + 1);
+    bool unknownBatch = false;
+    try {
+        static_cast<void>(sceAcmBatchWait(context2, nextBatch, 0));
+    } catch (const std::exception&) {
+        unknownBatch = true;
+    }
+    Require(unknownBatch);
+    Require(sceAcmBatchStartBuffers(context2, 0, emptyInfos, nullptr, &batch2) == 0 && batch2 == 2);
 
     Require(sceAcm_ConvReverb_SharedInput(nullptr, 0, nullptr, 0, nullptr, nullptr, nullptr) == BadPointer);
     Require(sceAcm_FFT(nullptr, 0, 0, 0, nullptr, 0, nullptr, 0) == BadPointer);
@@ -472,6 +486,29 @@ int main() {
     Require(fftWords[2] == 0x800000006 && fftWords[3] == reinterpret_cast<std::uintptr_t>(sourceData));
     Require(fftWords[4] == 0x20A && fftWords[5] == 0xB0A && fftWords[6] == 0x80A);
     Require(fftWords[7] == 0x800000008 && fftWords[8] == reinterpret_cast<std::uintptr_t>(sourceData));
+    AcmBatchId submitted = 0;
+    Require(sceAcmBatchStartBuffer(context1, commandBatch.buffer, commandBatch.offset, nullptr, &submitted) == 0 && submitted != 0);
+    Require(sceAcmBatchWait(context1, submitted, 0) == 0);
+    const AcmBatchInfo emptyDescriptor{};
+    const AcmBatchInfo* const validDescriptors[]{&commandBatch, &emptyDescriptor};
+    submitted = 0;
+    Require(sceAcmBatchStartBuffers(context1, 2, validDescriptors, nullptr, &submitted) == 0 && submitted != 0);
+    Require(sceAcmBatchWait(context1, submitted, 0) == 0);
+    Require(commandBatch.offset == sizeof(fftWords) && commandBatch.buffer_size == sizeof(commands));
+    Require(std::memcmp(fftWords, commands, sizeof(fftWords)) == 0);
+
+    const AcmBatchId validSubmission = submitted;
+    const AcmBatchInfo shortDescriptor{commands, sizeof(fftWords), sizeof(fftWords) - 1};
+    const AcmBatchInfo* const shortDescriptors[]{&commandBatch, &shortDescriptor};
+    const AcmBatchInfo* const missingDescriptors[]{&commandBatch, nullptr};
+    const AcmBatchInfo* const unreadableDescriptors[]{reinterpret_cast<const AcmBatchInfo*>(0x10)};
+    errno = 71;
+    Require(sceAcmBatchStartBuffer(context1, nullptr, sizeof(fftWords), nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffer(context1, reinterpret_cast<const void*>(0x10), sizeof(fftWords), nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 2, shortDescriptors, nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 2, missingDescriptors, nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 1, unreadableDescriptors, nullptr, &submitted) == BadPointer);
+    Require(submitted == validSubmission && errno == 71);
     commandBatch = {commands, 0, 71};
     Require(sceAcm_FFT(&commandBatch, 512, 1, 0, sources, 0, outputs, 0) == static_cast<int>(0x81940009));
     Require(commandBatch.offset == 0);
@@ -937,6 +974,16 @@ int main() {
     Require(entryArrayMem != MAP_FAILED);
     Require(mprotect(entryArrayMem + acmPageSize, acmPageSize, PROT_NONE) == 0);
 #endif
+    auto* const endOfReadablePage = entryArrayMem + acmPageSize;
+    const AcmBatchInfo* const singleDescriptor = &commandBatch;
+    auto* const splitDescriptors = endOfReadablePage - sizeof(singleDescriptor);
+    std::memcpy(splitDescriptors, &singleDescriptor, sizeof(singleDescriptor));
+    const AcmBatchInfo splitCommandBuffer{splitDescriptors, 2 * sizeof(singleDescriptor), 2 * sizeof(singleDescriptor)};
+    const AcmBatchInfo* const splitCommandDescriptors[]{&splitCommandBuffer};
+    Require(sceAcmBatchStartBuffer(context1, splitCommandBuffer.buffer, splitCommandBuffer.offset, nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 1, splitCommandDescriptors, nullptr, &submitted) == BadPointer);
+    Require(sceAcmBatchStartBuffers(context1, 2, reinterpret_cast<const AcmBatchInfo* const*>(splitDescriptors), nullptr, &submitted) == BadPointer);
+    Require(submitted == validSubmission);
     auto* const splitSources = reinterpret_cast<const void**>(entryArrayMem + acmPageSize - 8);
     splitSources[0] = sourceData;
     commandBatch = {guardedBuffer, 0, sizeof(guardedBuffer)};

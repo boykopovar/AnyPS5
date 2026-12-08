@@ -394,9 +394,210 @@ void TestNavigation() {
 
 }
 
+
+std::string AsString(XmlString value) {
+    if (value.buffer == nullptr || value.size == 0) return {};
+    return std::string(value.buffer, value.size);
+}
+
+XmlString MakeStr(const char* text) {
+    return XmlString{text, std::strlen(text)};
+}
+
+void TestTraversalAndOwnerDocument() {
+    Fixture f;
+    Require(f.Parse("<root a=\"1\" b=\"two\"><first/><mid>hello</mid><last/></root>") == 0, "parse traversal");
+    XmlHandle document{nullptr};
+    _ZN3sce3Xml3Dom15DocumentBuilder11getDocumentEv(&document, &f.builder);
+    const XmlNodeId rootId = Root(&document);
+
+    XmlNode root{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&root, rootId);
+
+    XmlString name{};
+    _ZNK3sce3Xml3Dom4Node11getNodeNameEv(&name, &root);
+    Require(AsString(name) == "root", "root getNodeName");
+    XmlString val{};
+    _ZNK3sce3Xml3Dom4Node12getNodeValueEv(&val, &root);
+    Require(val.buffer == nullptr && val.size == 0, "element getNodeValue is empty");
+
+    XmlNodeId firstId{};
+    _ZNK3sce3Xml3Dom4Node13getFirstChildEv(&firstId, &root);
+    XmlNodeId lastId{};
+    _ZNK3sce3Xml3Dom4Node12getLastChildEv(&lastId, &root);
+    XmlNode first{};
+    XmlNode last{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&first, firstId);
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&last, lastId);
+    _ZNK3sce3Xml3Dom4Node11getNodeNameEv(&name, &first);
+    Require(AsString(name) == "first", "first child name");
+    _ZNK3sce3Xml3Dom4Node11getNodeNameEv(&name, &last);
+    Require(AsString(name) == "last", "last child name");
+
+    XmlNodeId midId{};
+    _ZNK3sce3Xml3Dom4Node14getNextSiblingEv(&midId, &first);
+    XmlNode mid{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&mid, midId);
+    _ZNK3sce3Xml3Dom4Node11getNodeNameEv(&name, &mid);
+    Require(AsString(name) == "mid", "next sibling name");
+
+    XmlNodeId afterLast{};
+    _ZNK3sce3Xml3Dom4Node14getNextSiblingEv(&afterLast, &last);
+    Require(IdIsNull(afterLast), "last sibling has no next sibling");
+
+    XmlNodeId parentOfMid{};
+    _ZNK3sce3Xml3Dom4Node13getParentNodeEv(&parentOfMid, &mid);
+    Require(parentOfMid.first == rootId.first && parentOfMid.second == rootId.second, "getParentNode returns root");
+
+    XmlNodeId textId{};
+    _ZNK3sce3Xml3Dom4Node13getFirstChildEv(&textId, &mid);
+    XmlNode textNode{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&textNode, textId);
+    _ZNK3sce3Xml3Dom4Node12getNodeValueEv(&val, &textNode);
+    Require(AsString(val) == "hello", "text node getNodeValue");
+
+    XmlHandle children{nullptr};
+    _ZN3sce3Xml3Dom8NodeListC1Ev(&children);
+    Require(_ZN3sce3Xml3Dom8NodeList10initializeEPKNS0_11InitializerE(&children, &f.initializer) == 0, "init children list");
+    Require(_ZNK3sce3Xml3Dom4Node13getChildNodesEPNS1_8NodeListE(&root, &children) == 0, "Node::getChildNodes");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&children) == 3, "Node::getChildNodes length");
+
+    XmlHandle attrs{nullptr};
+    _ZN3sce3Xml3Dom8NodeListC1Ev(&attrs);
+    Require(_ZN3sce3Xml3Dom8NodeList10initializeEPKNS0_11InitializerE(&attrs, &f.initializer) == 0, "init attrs list");
+    Require(_ZNK3sce3Xml3Dom4Node13getAttributesEPNS1_8NodeListE(&root, &attrs) == 0, "Node::getAttributes");
+    Require(_ZNK3sce3Xml3Dom8NodeList9getLengthEv(&attrs) == 2, "Node::getAttributes length");
+
+    const XmlNodeId secondAttrId = _ZNK3sce3Xml3Dom8NodeList4itemEj(&attrs, 1);
+    XmlNode secondAttr{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&secondAttr, secondAttrId);
+    _ZNK3sce3Xml3Dom4Node11getNodeNameEv(&name, &secondAttr);
+    _ZNK3sce3Xml3Dom4Node12getNodeValueEv(&val, &secondAttr);
+    Require(AsString(name) == "b" && AsString(val) == "two", "attribute node name and value");
+
+    XmlHandle owner{nullptr};
+    _ZNK3sce3Xml3Dom4Node16getOwnerDocumentEv(&owner, &mid);
+    Require(_ZNK3sce3Xml3Dom8Document11isAvailableEv(&owner), "getOwnerDocument returns available document");
+    XmlNodeId ownerRoot{};
+    _ZNK3sce3Xml3Dom8Document7getRootEv(&ownerRoot, &owner);
+    Require(ownerRoot.first == rootId.first && ownerRoot.second == rootId.second, "owner document points to same tree");
+
+    XmlNodeId readOnlyAppend{};
+    _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(&readOnlyAppend, &root, firstId);
+    Require(IdIsNull(readOnlyAppend), "appendChild on read-only node fails");
+    Require(_ZNK3sce3Xml3Dom8Document9getStatusEv(&document) == static_cast<int>(0x80850202), "read-only error recorded on document");
+
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&owner);
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&attrs);
+    _ZN3sce3Xml3Dom8NodeListD1Ev(&children);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&secondAttr);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&textNode);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&mid);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&last);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&first);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&root);
+    _ZN3sce3Xml3Dom8Document9terminateEv(&document);
+}
+
+void TestWritableNodeMutations() {
+    Fixture f;
+    XmlHandle doc{nullptr};
+    _ZN3sce3Xml3Dom8DocumentC1Ev(&doc);
+    Require(_ZN3sce3Xml3Dom8Document10initializeEPKNS0_11InitializerE(&doc, &f.initializer) == 0, "init writable doc");
+
+    XmlNodeId docRootId{};
+    _ZNK3sce3Xml3Dom8Document10getDocRootEv(&docRootId, &doc);
+    XmlNode docRoot{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&docRoot, docRootId);
+
+    const XmlString rootName = MakeStr("items");
+    const XmlString aName = MakeStr("a");
+    const XmlString bName = MakeStr("b");
+    const XmlString cName = MakeStr("c");
+    const XmlString txtStr = MakeStr("42");
+
+    XmlNodeId rootId{};
+    _ZN3sce3Xml3Dom8Document13createElementEPKNS0_6StringEPKNS0_13AttributeListES5_(&rootId, &doc, &rootName, nullptr, nullptr);
+    XmlNodeId appendedRoot{};
+    _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(&appendedRoot, &docRoot, rootId);
+    Require(appendedRoot.second == rootId.second, "appendChild root onto docRoot");
+
+    XmlNode root{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&root, rootId);
+
+    XmlNodeId aId{};
+    XmlNodeId bId{};
+    XmlNodeId cId{};
+    XmlNodeId textId{};
+    _ZN3sce3Xml3Dom8Document13createElementEPKNS0_6StringEPKNS0_13AttributeListES5_(&aId, &doc, &aName, nullptr, nullptr);
+    _ZN3sce3Xml3Dom8Document13createElementEPKNS0_6StringEPKNS0_13AttributeListES5_(&bId, &doc, &bName, nullptr, nullptr);
+    _ZN3sce3Xml3Dom8Document13createElementEPKNS0_6StringEPKNS0_13AttributeListES5_(&cId, &doc, &cName, nullptr, nullptr);
+    _ZN3sce3Xml3Dom8Document14createTextNodeEPKNS0_6StringE(&textId, &doc, &txtStr);
+
+    XmlNodeId res{};
+    _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(&res, &root, aId);
+    Require(res.second == aId.second, "append a");
+    _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(&res, &root, cId, XmlNodeId{nullptr, nullptr, 0});
+    Require(res.second == cId.second, "insertBefore with null refChild appends c");
+    _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(&res, &root, bId, cId);
+    Require(res.second == bId.second, "insertBefore b before c");
+
+    XmlNode bNode{};
+    _ZN3sce3Xml3Dom4NodeC1ENS1_6NodeIdE(&bNode, bId);
+    _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(&res, &bNode, textId);
+    Require(res.second == textId.second, "append text to b");
+
+    XmlSerializeParameter param{0, 0, 0};
+    XmlString xml{};
+    Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after insertBefore");
+    Require(AsString(xml) == "<items><a/><b>42</b><c/></items>", "serialized order matches a, b, c");
+
+    _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(&res, &root, bId, bId);
+    Require(res.second == bId.second, "insertBefore self preserves node and succeeds");
+    Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after self insertBefore");
+    Require(AsString(xml) == "<items><a/><b>42</b><c/></items>", "serialized order unchanged after self insertBefore");
+
+    const XmlString attrName = MakeStr("k");
+    const XmlString attrVal = MakeStr("v");
+    Require(_ZN3sce3Xml3Dom8Document12setAttributeENS1_6NodeIdEPKNS0_6StringES6_(&doc, rootId, &attrName, &attrVal) == 0, "set attribute on root");
+    XmlNodeId attrId{};
+    _ZNK3sce3Xml3Dom8Document12getFirstAttrENS1_6NodeIdE(&attrId, &doc, rootId);
+    XmlNodeId attrRefRes{};
+    _ZN3sce3Xml3Dom4Node12insertBeforeENS1_6NodeIdES3_(&attrRefRes, &root, bId, attrId);
+    Require(IdIsNull(attrRefRes), "insertBefore attribute refChild fails");
+    Require(_ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850201), "attribute refChild sets DomNodeNotFound");
+    Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after failed attribute refChild");
+    Require(AsString(xml) == "<items k=\"v\"><a/><b>42</b><c/></items>", "failed attribute refChild leaves child attached");
+
+    XmlNodeId cycleRes{};
+    _ZN3sce3Xml3Dom4Node11appendChildENS1_6NodeIdE(&cycleRes, &bNode, rootId);
+    Require(IdIsNull(cycleRes), "cannot append ancestor as child");
+    Require(_ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850003), "cycle sets invalid parameter status");
+
+    XmlNodeId removed{};
+    _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(&removed, &root, bId);
+    Require(removed.second == bId.second, "removeChild returns removed node");
+    Require(_ZN3sce3Xml3Dom8Document9serializeEPKNS0_18SerializeParameterEPNS0_6StringE(&doc, &param, &xml) == 0, "serialize after removeChild");
+    Require(AsString(xml) == "<items k=\"v\"><a/><c/></items>", "serialized order after removing b");
+
+    XmlNodeId missingRemove{};
+    _ZN3sce3Xml3Dom4Node11removeChildENS1_6NodeIdE(&missingRemove, &root, bId);
+    Require(IdIsNull(missingRemove), "removing already detached child returns null");
+    Require(_ZNK3sce3Xml3Dom8Document9getStatusEv(&doc) == static_cast<int>(0x80850201), "missing child sets DomNodeNotFound");
+
+    _ZN3sce3Xml3Dom8Document13recurseDeleteENS1_6NodeIdE(&doc, bId);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&bNode);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&root);
+    _ZN3sce3Xml3Dom4NodeD1Ev(&docRoot);
+    _ZN3sce3Xml3Dom8DocumentD1Ev(&doc);
+}
+
 int main() {
     TestElement();
     TestUnavailable();
     TestNavigation();
+    TestTraversalAndOwnerDocument();
+    TestWritableNodeMutations();
+    std::puts("guest_xml_node: all checks passed");
     return 0;
 }
