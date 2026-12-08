@@ -314,6 +314,7 @@ int parseTurboRate(std::string_view value) {
 double parseMouseSensitivity(std::string_view value) {
     double parsed = 0.0;
     const auto error = DecimalFloat::Parse(value, parsed);
+    DecimalFloat::ThrowIfSetupFailed(error);
     if (error != std::errc{} || !(parsed > 0.0) || parsed > Pad::MaxMouseSensitivity) {
         throw std::runtime_error("mouse sensitivity must be a number greater than 0 and at most 10");
     }
@@ -329,6 +330,7 @@ std::string formatNumber(double value) {
 double parseNumber(std::string_view value, std::string_view name, double minimum, double maximum) {
     double parsed = 0.0;
     const auto error = DecimalFloat::Parse(value, parsed);
+    DecimalFloat::ThrowIfSetupFailed(error);
     if (error != std::errc{} || !std::isfinite(parsed) || parsed < minimum || parsed > maximum) {
         throw std::runtime_error(std::string(name) + " must be a number from " + formatNumber(minimum) + " to " + formatNumber(maximum));
     }

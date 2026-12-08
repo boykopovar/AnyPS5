@@ -2,6 +2,7 @@
 #define CORE_LIBS_DECIMALFLOAT_HPP
 
 #include <charconv>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 
@@ -34,17 +35,27 @@ struct NumericEnvironment {
     }
 };
 
+struct LocaleSetupFailure {};
+
 inline locale_t CLocale() {
-    static const std::unique_ptr<std::remove_pointer_t<locale_t>, decltype(&freelocale)> locale(
-        newlocale(LC_NUMERIC_MASK, "C", nullptr), freelocale);
-    return locale.get();
+    try {
+        static const std::unique_ptr<std::remove_pointer_t<locale_t>, decltype(&freelocale)> locale([] {
+            const auto created = newlocale(LC_NUMERIC_MASK, "C", nullptr);
+            if (!created) throw LocaleSetupFailure{};
+            return created;
+        }(), freelocale);
+        return locale.get();
+    } catch (const LocaleSetupFailure&) {
+        return nullptr;
+    }
 }
 
 template <typename T>
 std::errc ParseFallback(std::string_view text, T& value) {
     const NumericEnvironment environment;
+    if (!environment.valid) return std::errc::not_supported;
     const auto locale = CLocale();
-    if (!locale || !environment.valid || std::fesetenv(FE_DFL_ENV) != 0) return std::errc::not_supported;
+    if (!locale || std::fesetenv(FE_DFL_ENV) != 0) return std::errc::not_supported;
 
     const std::string terminated(text);
     char* end = nullptr;
@@ -64,6 +75,11 @@ std::errc ParseFallback(std::string_view text, T& value) {
 
 }
 #endif
+
+inline void ThrowIfSetupFailed(std::errc error) {
+    if (error == std::errc::not_supported)
+        throw std::runtime_error("DecimalFloat: could not prepare the C numeric locale and floating-point environment");
+}
 
 template <typename T>
 requires (std::is_same_v<T, float> || std::is_same_v<T, double>)
