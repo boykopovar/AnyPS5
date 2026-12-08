@@ -19,6 +19,7 @@ extern "C" {
 #include <atomic>
 #include <cerrno>
 #include <cmath>
+#include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -220,7 +221,14 @@ std::atomic<std::uint32_t> g_nextContext{1};
 std::atomic<std::uint32_t> g_nextInstance{1};
 std::atomic<std::uint32_t> g_nextBatch{1};
 std::mutex& g_batchLock = *new std::mutex();
-std::map<std::uint32_t, std::uint32_t>& g_batches = *new std::map<std::uint32_t, std::uint32_t>();
+struct BatchEntry {
+    std::uint32_t context = 0;
+    bool completed = false;
+    bool waiting = false;
+};
+std::condition_variable& g_batchCv = *new std::condition_variable();
+std::map<std::uint32_t, BatchEntry>& g_batches = *new std::map<std::uint32_t, BatchEntry>();
+std::atomic<void (*)(uint32_t)> g_batchWaitEnterHook{nullptr};
 
 enum class JobKind : std::uint32_t {
     Initialize = 1,
@@ -2132,16 +2140,93 @@ bool ValidateBatchOutputs(AjmBatchError* error, std::uint32_t* batch) {
     return true;
 }
 
-int RegisterBatch(std::uint32_t context, AjmBatchError* error, std::uint32_t* batch) {
-    if (!batch) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    if (error) {
+bool RangesOverlap(const void* a, std::size_t aBytes, const void* b, std::size_t bBytes) {
+    if (!a || !b || aBytes == 0 || bBytes == 0) return false;
+    const auto aStart = reinterpret_cast<std::uintptr_t>(a);
+    const auto bStart = reinterpret_cast<std::uintptr_t>(b);
+    const auto aEnd = aBytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - aStart ? aStart + (aBytes - 1) : std::numeric_limits<std::uintptr_t>::max();
+    const auto bEnd = bBytes - 1 <= std::numeric_limits<std::uintptr_t>::max() - bStart ? bStart + (bBytes - 1) : std::numeric_limits<std::uintptr_t>::max();
+    return aStart <= bEnd && bStart <= aEnd;
+}
+
+template <typename JobRange>
+bool OutputOverlapsJobs(const JobRange& jobs, const void* target, std::size_t bytes) {
+    if (!target || bytes == 0) return false;
+    for (const auto& item : jobs) {
+        if (item.header.sideband && item.header.sidebandSize != 0) {
+            const auto sidebandBytes = static_cast<std::size_t>(std::min<std::uint64_t>(item.header.sidebandSize, std::numeric_limits<std::size_t>::max()));
+            if (RangesOverlap(target, bytes, item.header.sideband, sidebandBytes)) return true;
+        }
+        for (std::size_t i = item.header.inputCount; i < item.buffers.size(); ++i) {
+            if (RangesOverlap(target, bytes, item.buffers[i].ptr, item.buffers[i].size)) return true;
+        }
+    }
+    return false;
+}
+
+struct RegisteredBatchGuard {
+    std::uint32_t id = 0;
+    bool active = false;
+    ~RegisteredBatchGuard() {
+        if (!active) return;
+        {
+            std::lock_guard lock(g_batchLock);
+            g_batches.erase(id);
+        }
+        g_batchCv.notify_all();
+    }
+};
+
+int RegisterBatch(std::uint32_t context, AjmBatchError* error, std::uint32_t* batch, bool writeError, bool writeBatch, RegisteredBatchGuard& guard) {
+    if (!ValidateBatchOutputs(error, batch)) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    if (error && writeError) {
         constexpr AjmBatchError cleared{};
         if (!CopyGuestOut(error, &cleared, sizeof(cleared))) return SCE_AJM_ERROR_INVALID_PARAMETER;
     }
-    const auto id = g_nextBatch.fetch_add(1, std::memory_order_relaxed);
-    if (!CopyGuestOut(batch, &id, sizeof(id))) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    std::lock_guard lock(g_batchLock);
-    g_batches.emplace(id, context);
+    std::uint32_t id = 0;
+    {
+        std::lock_guard lock(g_batchLock);
+        const std::uint32_t start = g_nextBatch.load(std::memory_order_relaxed);
+        std::uint32_t probe = start;
+        do {
+            const std::uint32_t candidate = probe++;
+            if (candidate != 0 && g_batches.emplace(candidate, BatchEntry{context, false}).second) {
+                id = candidate;
+                g_nextBatch.store(probe, std::memory_order_relaxed);
+                break;
+            }
+        } while (probe != start);
+    }
+    if (id == 0) return SCE_AJM_ERROR_OUT_OF_RESOURCES;
+    guard.id = id;
+    guard.active = true;
+    if (writeBatch && !CopyGuestOut(batch, &id, sizeof(id))) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    return 0;
+}
+
+template <typename JobRange>
+int RunRegisteredBatch(std::uint32_t context, AjmBatchError* error, std::uint32_t* batch, const JobRange& jobs) {
+    const bool overlapError = error && OutputOverlapsJobs(jobs, error, sizeof(*error));
+    const bool overlapBatch = OutputOverlapsJobs(jobs, batch, sizeof(*batch));
+    RegisteredBatchGuard guard{};
+    const int registered = RegisterBatch(context, error, batch, !overlapError, !overlapBatch, guard);
+    if (registered != 0) return registered;
+    for (const auto& item : jobs) {
+        Execute(item.header, item.buffers.data(), item.buffers.data() + item.header.inputCount);
+    }
+    if (overlapError) {
+        constexpr AjmBatchError cleared{};
+        if (!CopyGuestOut(error, &cleared, sizeof(cleared))) return SCE_AJM_ERROR_INVALID_PARAMETER;
+    }
+    if (overlapBatch && !CopyGuestOut(batch, &guard.id, sizeof(guard.id))) {
+        return SCE_AJM_ERROR_INVALID_PARAMETER;
+    }
+    {
+        std::lock_guard lock(g_batchLock);
+        if (const auto found = g_batches.find(guard.id); found != g_batches.end()) found->second.completed = true;
+    }
+    guard.active = false;
+    g_batchCv.notify_all();
     return 0;
 }
 
@@ -2642,7 +2727,7 @@ int APS5_VABI sceAjmBatchStart(uint32_t context, const AjmBatchInfo* info, int p
     std::vector<ParsedJob> jobs;
     while (remaining != 0) {
         if (remaining < sizeof(PackedJob)) NotImplemented_nid_no_patch("AJM batch contains a truncated private job header");
-        PackedJob record;
+        PackedJob record{};
         if (!CopyGuestIn(&record, cursor, sizeof(record))) return SCE_AJM_ERROR_INVALID_PARAMETER;
         const std::size_t bufferCount = static_cast<std::size_t>(record.inputCount) + record.outputCount;
         const std::size_t parameterBytes = (static_cast<std::size_t>(record.parameterSize) + 7u) & ~std::size_t{7};
@@ -2667,34 +2752,71 @@ int APS5_VABI sceAjmBatchStart(uint32_t context, const AjmBatchInfo* info, int p
         remaining -= record.bytes;
         if (remaining != 0) cursor += record.bytes;
     }
-    if (!ValidateBatchOutputs(error, batch)) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    for (const ParsedJob& entry : jobs) {
-        Execute(entry.header, entry.buffers.data(), entry.buffers.data() + entry.header.inputCount);
+    return RunRegisteredBatch(context, error, batch, jobs);
+}
+
+std::map<std::uint32_t, BatchEntry>::iterator WaitCompletedBatch(std::unique_lock<std::mutex>& lock, std::uint32_t context, std::uint32_t batch, bool waitForReservation) {
+    const auto pending = [&](const auto it) {
+        return it != g_batches.end() && it->second.context == context && (!it->second.completed || (waitForReservation && it->second.waiting));
+    };
+    if (const auto hook = g_batchWaitEnterHook.load(std::memory_order_acquire); hook && pending(g_batches.find(batch))) {
+        hook(batch);
     }
-    return RegisterBatch(context, error, batch);
+    g_batchCv.wait(lock, [&]() {
+        return !pending(g_batches.find(batch));
+    });
+    const auto found = g_batches.find(batch);
+    if (found == g_batches.end() || found->second.context != context) return g_batches.end();
+    return found;
 }
 
 int APS5_VABI sceAjmBatchWait(uint32_t context, uint32_t batch, uint32_t timeout, AjmBatchError* error) {
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
     (void)timeout;
-    {
-        std::lock_guard lock(g_batchLock);
-        const auto found = g_batches.find(batch);
-        if (found == g_batches.end() || found->second != context) return SCE_AJM_ERROR_INVALID_BATCH;
-        if (error) {
-            constexpr AjmBatchError cleared{};
-            if (!CopyGuestOut(error, &cleared, sizeof(cleared))) return SCE_AJM_ERROR_INVALID_PARAMETER;
-        }
+    std::unique_lock lock(g_batchLock);
+    const auto found = WaitCompletedBatch(lock, context, batch, true);
+    if (found == g_batches.end()) return SCE_AJM_ERROR_INVALID_BATCH;
+    if (!error) {
         g_batches.erase(found);
+        lock.unlock();
+        g_batchCv.notify_all();
+        return 0;
     }
+    struct WaitReservationGuard {
+        std::uint32_t batchId = 0;
+        bool reserved = false;
+        ~WaitReservationGuard() {
+            if (!reserved) return;
+            {
+                std::lock_guard guardLock(g_batchLock);
+                if (const auto it = g_batches.find(batchId); it != g_batches.end()) it->second.waiting = false;
+            }
+            g_batchCv.notify_all();
+        }
+    } reservation{batch, true};
+    found->second.waiting = true;
+    lock.unlock();
+    constexpr AjmBatchError cleared{};
+    const bool copied = CopyGuestOut(error, &cleared, sizeof(cleared));
+    lock.lock();
+    reservation.reserved = false;
+    if (!copied) {
+        if (const auto it = g_batches.find(batch); it != g_batches.end()) it->second.waiting = false;
+        lock.unlock();
+        g_batchCv.notify_all();
+        return SCE_AJM_ERROR_INVALID_PARAMETER;
+    }
+    g_batches.erase(batch);
+    lock.unlock();
+    g_batchCv.notify_all();
     return 0;
 }
 
 int APS5_VABI sceAjmBatchCancel(uint32_t context, uint32_t batch) {
     if (context == 0 || context >= g_nextContext.load(std::memory_order_relaxed)) return SCE_AJM_ERROR_INVALID_CONTEXT;
-    std::lock_guard lock(g_batchLock);
-    const auto found = g_batches.find(batch);
-    return found != g_batches.end() && found->second == context ? 0 : SCE_AJM_ERROR_INVALID_BATCH;
+    std::unique_lock lock(g_batchLock);
+    const auto found = WaitCompletedBatch(lock, context, batch, false);
+    return found != g_batches.end() ? 0 : SCE_AJM_ERROR_INVALID_BATCH;
 }
 
 int APS5_VABI sceAjmBatchErrorDump(const AjmBatchInfo* info, AjmBatchError* error) {
@@ -2796,9 +2918,11 @@ int APS5_VABI sceAjmBatchStartBuffer(uint32_t context, const uint8_t* batch, uin
         }
         return SCE_AJM_ERROR_MALFORMED_BATCH;
     }
-    if (!ValidateBatchOutputs(error, batch_id)) return SCE_AJM_ERROR_INVALID_PARAMETER;
-    for (const ConsoleJob& job : jobs) Execute(job.header, job.buffers.data(), job.buffers.data() + job.header.inputCount);
-    return RegisterBatch(context, error, batch_id);
+    return RunRegisteredBatch(context, error, batch_id, jobs);
 }
 
+}
+
+void AjmSetBatchWaitEnterHook_nid_no_patch(void (*hook)(uint32_t batch)) {
+    g_batchWaitEnterHook.store(hook, std::memory_order_release);
 }
