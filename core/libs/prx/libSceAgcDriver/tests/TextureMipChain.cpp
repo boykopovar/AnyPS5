@@ -494,8 +494,8 @@ void TestLevelsPastTheFullChain(const Context& context, TextureDetiler& detiler)
 
     auto pastChain = descriptor;
     pastChain.baseLevel = 7;
-    upload(context, detiler, pastChain, "a view of levels 7-9 of a 28x1 surface");
-    Require(mock.views.front().second.baseMipLevel == 4 && mock.views.front().second.levelCount == 1, "a view of levels past the image's last one must read its last level");
+    const auto trimmed = upload(context, detiler, pastChain, "a view of levels 7-9 of a 28x1 surface");
+    Require(trimmed.extent.width == 1u && trimmed.extent.height == 1u && trimmed.mipLevels == 1u && mock.views.front().second.baseMipLevel == 0u && mock.views.front().second.levelCount == 1u, "a view past the chain must retain the last physical mip in its trimmed image");
 
     const auto narrow = upload(context, detiler, arrayTexture(0x1021400000, FormatBc3Srgb, 4, 1, 2, 11), "4x1 BC3 with 11 levels");
     Require(narrow.mipLevels == 3, "a 4x1 texture of 11 guest levels must keep 3 levels");
@@ -607,7 +607,7 @@ void TestSrgbExpansionLevels(const Context& context, TextureDetiler& detiler) {
         Require(mock.images.size() == 2u, "sRGB expansion did not create an upload and expanded image");
         Require(!mock.readbacks.empty(), "sRGB expansion did not record a blit");
         for (const auto& [image, info] : mock.images) {
-            Require(info.mipLevels == 5u, "sRGB expansion recreated the overlong mip chain");
+            Require(info.mipLevels == (base == 0u ? 5u : 1u), "sRGB expansion did not retain the trimmed physical mip window");
             checkInsideImage(image, info, "sRGB sampled expansion");
         }
     }
@@ -1006,7 +1006,9 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
         const auto guestLevels = descriptor.lastLevel - descriptor.baseLevel + 1u;
         const auto past = ShaderRecompiler::ResourceMaterializer::LevelsPastChain(item.words);
         Require(past.levels == item.past && guestLevels - view.levelCount == item.past, std::string(item.what) + ": the shader adds " + std::to_string(past.levels) + " levels to the view's " + std::to_string(view.levelCount) + ", the T# names " + std::to_string(guestLevels));
-        Require(past.base == item.base && (view.baseMipLevel != descriptor.baseLevel) == item.base, std::string(item.what) + ": the shader and the view disagree on whether the base level lies past the chain");
+        const auto& physical = mock.images.at(mock.views.front().first);
+        const auto firstLevel = FullMipChainLevels(descriptor.width, descriptor.height, DescribeSurface(descriptor).imageDepth) - fullChain(physical.extent);
+        Require(past.base == item.base && (firstLevel + view.baseMipLevel != descriptor.baseLevel) == item.base, std::string(item.what) + ": the shader and the trimmed view disagree on whether the base level lies past the chain");
     }
 
     ShaderRecompiler::ImageResource image{};
@@ -1015,6 +1017,17 @@ void TestShaderLevelsPastTheView(const Context& context, TextureDetiler& detiler
     image.dimension = ShaderRecompiler::RdnaImageDimension::Dim2DArray;
     image.read = true;
     image.levelUses = ShaderRecompiler::ImageLevelUseQuery;
+    auto tableImage = image;
+    tableImage.table = 0u;
+    std::array tableModes{tableImage};
+    const auto queryInterface = ShaderRecompiler::ResourceMaterializer::RegisterBindlessInterface(tableImage, tableModes);
+    tableImage.levelUses = ShaderRecompiler::ImageLevelUseLoad;
+    const auto loadInterface = ShaderRecompiler::ResourceMaterializer::RegisterBindlessInterface(tableImage, tableModes);
+    tableImage.levelUses = ShaderRecompiler::ImageLevelUseQuery;
+    tableModes[0].levelUses = ShaderRecompiler::ImageLevelUseLoad;
+    const auto loadModeInterface = ShaderRecompiler::ResourceMaterializer::RegisterBindlessInterface(tableImage, tableModes);
+    Require(queryInterface != loadInterface && queryInterface != loadModeInterface && loadInterface != loadModeInterface, "bindless interfaces alias different root or mode mip uses");
+    Require(ShaderRecompiler::ResourceMaterializer::FindBindlessInterface(queryInterface)->image.levelUses == ShaderRecompiler::ImageLevelUseQuery && ShaderRecompiler::ResourceMaterializer::FindBindlessInterface(loadInterface)->image.levelUses == ShaderRecompiler::ImageLevelUseLoad && ShaderRecompiler::ResourceMaterializer::FindBindlessInterface(loadModeInterface)->modes[0].levelUses == ShaderRecompiler::ImageLevelUseLoad, "bindless registration lost a root or mode mip-use policy");
     ShaderRecompiler::ShaderInfo info;
     info.images = {image};
     info.runtimeImageModes = {ShaderRecompiler::ResourceMaterializer::RuntimeImageModes(image)};
