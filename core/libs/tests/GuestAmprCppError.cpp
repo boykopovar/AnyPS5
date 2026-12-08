@@ -3,6 +3,7 @@
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 #include <array>
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -12,6 +13,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <thread>
 
 struct TypeRecord { const void* vtable; const char* name; const TypeRecord* base; };
 
@@ -223,6 +225,33 @@ static void CheckGuardNesting() {
     Require(__cxa_guard_acquire_nid_postfix(&guardB) == 1, 65);
     __cxa_guard_release_nid_postfix(&guardB);
     Require(__cxa_guard_acquire_nid_postfix(&guardB) == 0, 66);
+
+    std::atomic<bool> teardownOk {false};
+    struct TeardownGuardProbe {
+        std::atomic<bool>* done;
+        bool armed {false};
+        ~TeardownGuardProbe() {
+            if (!armed) return;
+            std::array<std::uint64_t, 80> lateGuards {};
+            for (std::size_t i = 0; i < lateGuards.size(); ++i)
+                if (__cxa_guard_acquire_nid_postfix(&lateGuards[i]) != 1) return;
+            for (std::size_t i = lateGuards.size(); i > 0; --i)
+                __cxa_guard_release_nid_postfix(&lateGuards[i - 1]);
+            for (std::size_t i = 0; i < lateGuards.size(); ++i)
+                if (__cxa_guard_acquire_nid_postfix(&lateGuards[i]) != 0) return;
+            done->store(true, std::memory_order_release);
+        }
+    };
+    std::thread([&] {
+        thread_local TeardownGuardProbe probe {&teardownOk, false};
+        probe.armed = true;
+        std::array<std::uint64_t, 80> threadGuards {};
+        for (std::size_t i = 0; i < threadGuards.size(); ++i)
+            Require(__cxa_guard_acquire_nid_postfix(&threadGuards[i]) == 1, 67);
+        for (std::size_t i = threadGuards.size(); i > 0; --i)
+            __cxa_guard_release_nid_postfix(&threadGuards[i - 1]);
+    }).join();
+    Require(teardownOk.load(std::memory_order_acquire), 68);
 }
 
 static void CheckCErrorReturns(int code) {

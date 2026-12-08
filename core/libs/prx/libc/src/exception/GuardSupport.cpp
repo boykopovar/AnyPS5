@@ -15,6 +15,7 @@ class ActiveStack {
     std::uint64_t** overflow {};
     std::size_t depth {};
     std::size_t capacity {InlineCapacity};
+    bool destroyed {};
 
     std::uint64_t** Data() { return overflow ? overflow : inlineSlots; }
     std::uint64_t* const* Data() const { return overflow ? overflow : inlineSlots; }
@@ -23,7 +24,13 @@ public:
     ActiveStack() = default;
     ActiveStack(const ActiveStack&) = delete;
     ActiveStack& operator=(const ActiveStack&) = delete;
-    ~ActiveStack() { std::free(overflow); }
+    ~ActiveStack() {
+        std::free(overflow);
+        overflow = nullptr;
+        capacity = InlineCapacity;
+        depth = 0;
+        destroyed = true;
+    }
 
     bool Contains(const std::uint64_t* guardObject) const {
         std::uint64_t* const* items = Data();
@@ -52,6 +59,11 @@ public:
             const std::size_t idx = i - 1;
             if (items[idx] == guardObject) {
                 if (idx != --depth) items[idx] = items[depth];
+                if (destroyed && depth == 0 && overflow != nullptr) {
+                    std::free(overflow);
+                    overflow = nullptr;
+                    capacity = InlineCapacity;
+                }
                 return true;
             }
         }
