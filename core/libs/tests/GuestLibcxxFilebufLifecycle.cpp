@@ -225,9 +225,13 @@ void CheckDestructorOwnedAndBorrowedBuffers() {
     Require(ownedBoth->ownsExternal == 0 && ownedBoth->ownsInternal == 0,
             "destructor releases both owned external and owned internal buffers");
 
+    struct FilebufDeletingVtable {
+        void* destroy;
+        void (APS5_VABI* deleteObject)(void*);
+    };
     auto* const heapBuffer = static_cast<Filebuf*>(_Znwm_nid_postfix(sizeof(Filebuf)));
     _ZNSt3__113basic_filebufIcNS_11char_traitsIcEEEC1Ev_nid_postfix(heapBuffer);
-    heapBuffer->vtable->deleteObject(reinterpret_cast<LibcxxStreambuf*>(heapBuffer));
+    reinterpret_cast<const FilebufDeletingVtable*>(heapBuffer->vtable)->deleteObject(heapBuffer);
 }
 
 } // namespace
