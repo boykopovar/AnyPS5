@@ -168,6 +168,155 @@ class AccessTests(unittest.TestCase):
         )
         self.assertEqual(findings(source), [])
 
+    def test_an_addressed_member_is_not_reported(self):
+        source = (
+            "int APS5_VABI sceExampleUnchecked(Info* info) { StoreGuest(&info->size, 1, __func__); return 0; }\n"
+            "int APS5_VABI sceExampleLocal(Info* info) { void* p = &info->size; return p != nullptr; }\n"
+            "int APS5_VABI sceExampleReturn(Info* info) { return &info->size; }\n"
+            "int APS5_VABI sceExampleDot(Info* info) { Call(&info->nested.size); return 0; }\n"
+        )
+        self.assertEqual(findings(source), [])
+
+    def test_an_addressed_member_in_a_conditional_is_reported(self):
+        source = "int APS5_VABI sceExampleBranch(Info* info, bool flag) { return flag ? &info->a : nullptr; }\n"
+        self.assertEqual(findings(source), [("sceExampleBranch", "info", ["member"])])
+
+    def test_an_addressed_member_through_a_cast_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleCasts(Info* info) { Call((Info*)&info->a); return 0; }\n"
+            "int APS5_VABI sceExampleWrite(Info* info) { *static_cast<std::uint32_t*>(&info->a) = 1; return 0; }\n"
+            "int APS5_VABI sceExampleReinterpret(Info* info) { *reinterpret_cast<std::uint32_t*>(&info->a) = 1; return 0; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleCasts", "info", ["member"]),
+            ("sceExampleWrite", "info", ["member"]),
+            ("sceExampleReinterpret", "info", ["member"]),
+        ])
+
+    def test_a_dereference_of_a_conditional_address_is_reported(self):
+        source = "int APS5_VABI sceExampleConditional(Info* info, bool flag) { *(flag ? &info->a : &info->b) = 1; return 0; }\n"
+        self.assertEqual(findings(source), [("sceExampleConditional", "info", ["member"])])
+
+    def test_a_binary_and_of_the_operand_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleMasked(Info* info, unsigned mask) { return mask & info->size; }\n"
+            "int APS5_VABI sceExampleMaskedElement(std::uint32_t* values, unsigned mask) { return mask & values[1]; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleMasked", "info", ["member"]),
+            ("sceExampleMaskedElement", "values", ["index"]),
+        ])
+
+    def test_a_dot_chain_that_leads_to_a_pointer_read_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleDotArrow(Info* info) { return &info->nested.next->field; }\n"
+            "int APS5_VABI sceExampleDotIndex(Info* info) { return &info->nested.next[0]; }\n"
+            "int APS5_VABI sceExampleDotDeep(Info* info) { return &info->a.b.c->d; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleDotArrow", "info", ["member"]),
+            ("sceExampleDotIndex", "info", ["member"]),
+            ("sceExampleDotDeep", "info", ["member"]),
+        ])
+
+    def test_an_address_continuation_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleSum(Info* info) { return *(&info->a + 1); }\n"
+            "int APS5_VABI sceExampleCall(Info* info) { Call(&info->a + 1); return 0; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleSum", "info", ["member"]),
+            ("sceExampleCall", "info", ["member"]),
+        ])
+
+    def test_an_addressed_element_is_not_reported(self):
+        source = "int APS5_VABI sceExampleElement(std::uint32_t* values) { Call(&values[1]); return 0; }\n"
+        self.assertEqual(findings(source), [])
+
+    def test_an_addressed_operand_read_through_a_raw_call_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleSource(Info* info) { char dst[8]; std::memcpy(dst, &info->size, 4); return 0; }\n"
+            "int APS5_VABI sceExampleDest(Info* info) { const int v = 1; std::memcpy(&info->size, &v, 4); return 0; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleSource", "info", ["member"]),
+            ("sceExampleDest", "info", ["member"]),
+        ])
+
+    def test_a_pointer_valued_member_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleRead(Info* info) { return info->next != nullptr; }\n"
+            "int APS5_VABI sceExampleRaw(Info* info) { char dst[8]; std::memcpy(dst, info->next, 4); return 0; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleRead", "info", ["member"]),
+            ("sceExampleRaw", "info", ["library call", "member"]),
+        ])
+
+    def test_a_nested_pointer_dereference_is_reported(self):
+        source = "int APS5_VABI sceExampleNested(Info** info) { return (*info)->size; }\n"
+        self.assertEqual(findings(source), [("sceExampleNested", "info", ["dereference"])])
+
+    def test_an_addressed_element_computed_from_a_guest_read_is_reported(self):
+        source = "int APS5_VABI sceExampleComputed(std::uint32_t* values) { Call(&values[values[0]]); return 0; }\n"
+        self.assertEqual(findings(source), [("sceExampleComputed", "values", ["index"])])
+
+    def test_a_plain_access_after_an_addressed_one_is_reported(self):
+        source = "int APS5_VABI sceExampleLater(Info* info) { Call(&info->a); return info->b; }\n"
+        self.assertEqual(findings(source), [("sceExampleLater", "info", ["member"])])
+
+    def test_a_logical_and_before_the_operand_is_not_an_address(self):
+        source = "int APS5_VABI sceExampleAnd(Info* info, bool flag) { if (flag && info->size) return 1; return 0; }\n"
+        self.assertEqual(findings(source), [("sceExampleAnd", "info", ["member"])])
+
+    def test_an_address_that_is_dereferenced_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleWrite(Info* info) { *(&info->size) = 1; return 0; }\n"
+            "int APS5_VABI sceExampleCast(Info* info) { *(std::uint32_t*)&info->size = 1; return 0; }\n"
+            "int APS5_VABI sceExampleElement(std::uint32_t* values) { *(&values[1]) = 1; return 0; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleWrite", "info", ["member"]),
+            ("sceExampleCast", "info", ["member"]),
+            ("sceExampleElement", "values", ["index"]),
+        ])
+
+    def test_an_address_of_a_chain_that_dereferences_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleNextField(Info* info) { return &info->next->field; }\n"
+            "int APS5_VABI sceExampleNextIndex(Info* info) { return &info->next[0]; }\n"
+            "int APS5_VABI sceExampleParenthesizedIndex(Info* info) { return (&info->field)[0]; }\n"
+            "int APS5_VABI sceExampleParenthesizedMember(Info* info) { return (&info->field)->member; }\n"
+            "int APS5_VABI sceExampleDoubleIndex(std::uint32_t** values) { return &values[0][1]; }\n"
+            "int APS5_VABI sceExampleMemberIndex(Info* info) { return &info->values[0]; }\n"
+            "int APS5_VABI sceExampleDeepChain(Info* info) { return &info->a->b->c; }\n"
+            "int APS5_VABI sceExampleCast(Info* info) { return (void*)&info->next->field; }\n"
+            "int APS5_VABI sceExampleCastIndex(Info* info) { return ((char*)&info->field)[0]; }\n"
+            "int APS5_VABI sceExampleCastDouble(std::uint32_t** values) { return (void*)&values[0][1]; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleNextField", "info", ["member"]),
+            ("sceExampleNextIndex", "info", ["member"]),
+            ("sceExampleParenthesizedIndex", "info", ["member"]),
+            ("sceExampleParenthesizedMember", "info", ["member"]),
+            ("sceExampleDoubleIndex", "values", ["index"]),
+            ("sceExampleMemberIndex", "info", ["member"]),
+            ("sceExampleDeepChain", "info", ["member"]),
+            ("sceExampleCast", "info", ["member"]),
+            ("sceExampleCastIndex", "info", ["member"]),
+            ("sceExampleCastDouble", "values", ["index"]),
+        ])
+
+    def test_an_address_that_cannot_be_told_apart_is_reported(self):
+        source = (
+            "int APS5_VABI sceExampleAllocated(Info* info) { return &Allocate(&info->payload)->base; }\n"
+            "int APS5_VABI sceExampleMemberOfChain(Info* info) { return &info->values[0].field; }\n"
+        )
+        self.assertEqual(findings(source), [
+            ("sceExampleAllocated", "info", ["member"]),
+            ("sceExampleMemberOfChain", "info", ["member"]),
+        ])
+
     def test_a_dereference_used_to_compute_a_safe_wrapper_argument_is_reported(self):
         source = (
             "int APS5_VABI sceExampleWrite(int** table) { const int v = 1; return WriteGuest(*table, v); }\n"

@@ -187,6 +187,129 @@ def _scan_simple_pattern_for_names(body, kind, pattern, names, found_by_name):
         pos = match.start(1) if matched_name == "return" else match.end()
 
 
+_ADDRESS_KEYWORDS = {"return", "co_return", "throw", "case", "delete", "new"}
+
+
+def _preceding_word(body, index):
+    end = index + 1
+    while index >= 0 and (body[index].isalnum() or body[index] == "_"):
+        index -= 1
+    return body[index + 1:end]
+
+
+def _address_context_is_safe(body, position):
+    index = position - 1
+    while index >= 0 and body[index] in " \t\n":
+        index -= 1
+    if index < 0:
+        return True
+    character = body[index]
+    if character in "&)]?:":
+        return False
+    if character == "(":
+        index -= 1
+        while index >= 0 and body[index] in " \t\n":
+            index -= 1
+        if index >= 0 and body[index] in ">*":
+            return False
+        if index >= 0 and (body[index].isalnum() or body[index] == "_"):
+            return not _preceding_word(body, index).endswith("_cast")
+        return True
+    if character.isalnum() or character == "_":
+        return _preceding_word(body, index) in _ADDRESS_KEYWORDS
+    return True
+
+
+def _address_only_operand(body, position):
+    index = position + 1
+    while index < len(body) and body[index] in " \t\n":
+        index += 1
+    if index < len(body) and body[index] == "(":
+        return False
+    start = index
+    while index < len(body) and (body[index].isalnum() or body[index] == "_"):
+        index += 1
+    if start == index:
+        return False
+    arrows = 0
+    indexes = 0
+    while index < len(body):
+        if body.startswith("->", index):
+            index += 2
+            while index < len(body) and body[index] in " \t\n":
+                index += 1
+            start = index
+            while index < len(body) and (body[index].isalnum() or body[index] == "_"):
+                index += 1
+            if start == index:
+                return False
+            arrows += 1
+            continue
+        if body[index] == ".":
+            index += 1
+            while index < len(body) and body[index] in " \t\n":
+                index += 1
+            start = index
+            while index < len(body) and (body[index].isalnum() or body[index] == "_"):
+                index += 1
+            if start == index:
+                return False
+            continue
+        if body[index] == "[":
+            depth = 0
+            while index < len(body):
+                if body[index] == "[":
+                    depth += 1
+                elif body[index] == "]":
+                    depth -= 1
+                    if depth == 0:
+                        index += 1
+                        break
+                index += 1
+            else:
+                return False
+            indexes += 1
+            continue
+        break
+    if arrows > 1 or indexes > 1 or (arrows == 1 and indexes == 1):
+        return False
+    while index < len(body) and body[index] in " \t\n":
+        index += 1
+    while index < len(body) and body[index] == ")":
+        index += 1
+        while index < len(body) and body[index] in " \t\n":
+            index += 1
+    if index >= len(body):
+        return True
+    return body[index] in ",;}]"
+
+
+def _addressed_operand(body, name, index):
+    operand = body.rfind(name, 0, index + 1)
+    if operand < 0:
+        return False
+    position = operand - 1
+    while position >= 0 and body[position] in " \t\n":
+        position -= 1
+    if position < 0 or body[position] != "&":
+        return False
+    if not _address_context_is_safe(body, position):
+        return False
+    return _address_only_operand(body, position)
+
+
+def _drop_addressed_operands(body, found_by_name):
+    addressed = {(name, position) for name, hits in found_by_name.items() for position, _ in hits
+                 if _addressed_operand(body, name, position)}
+    if not addressed:
+        return
+    spans = [(match.end() - 1, closing(body, match.end() - 1)) for match in RAW_CALL.finditer(body)]
+    suppressed = {(name, position) for name, position in addressed
+                  if not any(open_paren < position < end for open_paren, end in spans)}
+    for name, hits in found_by_name.items():
+        found_by_name[name] = [(position, kind) for position, kind in hits if (name, position) not in suppressed]
+
+
 def _all_accesses(body, names):
     found_by_name = {name: [] for name in names}
     if "_cast" in body:
@@ -209,6 +332,7 @@ def _all_accesses(body, names):
                         hit_pos = open_paren + 1 + offset
                         for name in matched:
                             found_by_name[name].append((hit_pos, "library call"))
+    _drop_addressed_operands(body, found_by_name)
     return found_by_name
 
 
