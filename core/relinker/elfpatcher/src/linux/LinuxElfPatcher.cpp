@@ -127,11 +127,38 @@ void RequireFileRange(const std::vector<std::uint8_t>& buf, const Domain::Progra
 }
 
 void RequireLoaded(const std::vector<Domain::ProgramHeader>& headers, const std::uint64_t address, const std::uint64_t size, const std::uint32_t flags, const std::string& what) {
-    for (const auto& header : headers)
-        if (header.Type == PT_LOAD && (header.Flags == 0 || (header.Flags & flags) == flags) && address >= header.MappedAddress && address - header.MappedAddress < header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress))
-            return;
-    const auto range = size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : std::string(" is not inside ");
-    throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : (flags & PF_W) != 0 ? "a writable" : "a") + " PT_LOAD segment");
+    const auto reject = [&]() {
+        const auto range = size > 1 ? " (" + std::to_string(size) + " bytes) does not fit inside " : std::string(" is not inside ");
+        throw Domain::RelinkerException(what + " " + Hex(address) + range + ((flags & PF_X) != 0 ? "an executable" : (flags & PF_W) != 0 ? "a writable" : "a") + " PT_LOAD segment");
+    };
+    const auto owner = [&](const std::uint64_t vaddr) -> const Domain::ProgramHeader* {
+        const Domain::ProgramHeader* found = nullptr;
+        for (const auto& header : headers) {
+            if (header.Type != PT_LOAD || header.MemorySize == 0 || vaddr < header.MappedAddress || vaddr - header.MappedAddress >= header.MemorySize) continue;
+            if (!found || header.MappedAddress > found->MappedAddress) found = &header;
+        }
+        return found;
+    };
+    const auto nextStart = [&](const std::uint64_t vaddr) {
+        auto next = std::numeric_limits<std::uint64_t>::max();
+        for (const auto& header : headers)
+            if (header.Type == PT_LOAD && header.MemorySize != 0 && header.MappedAddress > vaddr)
+                next = std::min(next, header.MappedAddress);
+        return next;
+    };
+    const auto coveredUntil = [&](const std::uint64_t vaddr) {
+        const auto* segment = owner(vaddr);
+        if (!segment || (segment->Flags != 0 && (segment->Flags & flags) != flags)) reject();
+        if (segment->MappedAddress > std::numeric_limits<std::uint64_t>::max() - segment->MemorySize)
+            throw Domain::RelinkerException("PT_LOAD at " + Hex(segment->MappedAddress) + " has a memory range beyond the address space");
+        return std::min(segment->MappedAddress + segment->MemorySize, nextStart(vaddr));
+    };
+    if (size == 0) {
+        coveredUntil(address);
+        return;
+    }
+    if (address > std::numeric_limits<std::uint64_t>::max() - size) reject();
+    for (std::uint64_t covered = address; covered < address + size; covered = coveredUntil(covered)) {}
 }
 
 std::uint64_t RelocationWidth(const std::vector<std::uint8_t>& relocations, const std::size_t entry) {
@@ -193,7 +220,16 @@ std::uint64_t SeparateSharedLoadPages(std::vector<std::uint8_t>& buf, std::vecto
         auto& load = headers[loads[position]];
         const auto prefix = load.MappedAddress % kDefaultLoadAlignment;
         const bool congruent = load.Offset % kDefaultLoadAlignment == prefix;
-        if (load.FileSize == 0 || (congruent && prefix == 0))
+        const bool alignmentCongruent = load.Alignment <= 1 || load.Offset % load.Alignment == load.MappedAddress % load.Alignment;
+        if (load.FileSize == 0 && prefix == 0) {
+            if (!alignmentCongruent) {
+                if (load.Alignment > kDefaultLoadAlignment && (load.Alignment & (load.Alignment - 1)) == 0)
+                    lowered = std::max(lowered, load.Alignment);
+                load.Alignment = congruent ? kDefaultLoadAlignment : 1;
+            }
+            continue;
+        }
+        if (congruent && prefix == 0 && alignmentCongruent)
             continue;
         const auto pageStart = load.MappedAddress - prefix;
         std::vector<std::uint8_t> image(static_cast<std::size_t>(prefix), 0);
@@ -208,17 +244,19 @@ std::uint64_t SeparateSharedLoadPages(std::vector<std::uint8_t>& buf, std::vecto
             }
         }
         const auto mapped = load.Offset - prefix;
-        bool differs = !congruent;
+        bool differs = !congruent || !alignmentCongruent;
         for (std::size_t index = 0; index < image.size() && !differs; ++index)
-            differs = covered[index] && buf[static_cast<std::size_t>(mapped) + index] != image[index];
+            differs = covered[index] && (buf[static_cast<std::size_t>(mapped) + index] != image[index] || (load.FileSize == 0 && image[index] != 0));
         if (!differs)
             continue;
         Io::AlignBuffer(buf, static_cast<std::size_t>(kDefaultLoadAlignment));
         buf.insert(buf.end(), image.begin(), image.end());
         const auto offset = static_cast<std::uint64_t>(buf.size());
-        buf.resize(static_cast<std::size_t>(offset + load.FileSize));
+        const auto fileSize = load.FileSize == 0 ? std::min(load.MemorySize, kDefaultLoadAlignment - prefix) : load.FileSize;
+        buf.resize(static_cast<std::size_t>(offset + fileSize));
         std::copy_n(buf.begin() + static_cast<std::ptrdiff_t>(load.Offset), static_cast<std::size_t>(load.FileSize), buf.begin() + static_cast<std::ptrdiff_t>(offset));
         load.Offset = offset;
+        load.FileSize = fileSize;
         if (load.Alignment > kDefaultLoadAlignment && (load.Alignment & (load.Alignment - 1)) == 0)
             lowered = std::max(lowered, load.Alignment);
         load.Alignment = std::min(load.Alignment, kDefaultLoadAlignment);
@@ -280,6 +318,8 @@ Domain::SysVDynamicSection ImportsByNid(Domain::SysVDynamicSection dynSection) {
         if (offset >= dynSection.DynStrData.size())
             throw Domain::RelinkerException("DT_NEEDED string offset is out of bounds", offset);
         const auto name = ReadDynamicString(dynSection.DynStrData, static_cast<std::uint32_t>(offset));
+        if (!name.starts_with("$ORIGIN") && name.find('/') != std::string::npos)
+            throw Domain::RelinkerException("Unsupported dependency path: " + name);
         const auto library = Domain::NeededLibraryName(name);
         if (library == name)
             continue;

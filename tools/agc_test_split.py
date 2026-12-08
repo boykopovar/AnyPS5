@@ -723,7 +723,9 @@ def fragment_text(lines, members):
             stack.append(block)
         if out and separated and out[-1].strip() and not opener(out[-1]):
             out.append("")
-        out.extend(line for line in lines[first:atom.node.last + 1] if not line.lstrip().startswith("#"))
+        inside = {index for command in flatten(atom.node) for index in range(command.first + 1, command.last + 1)}
+        out.extend(line for index, line in enumerate(lines[first:atom.node.last + 1], first)
+                   if index in inside or not line.lstrip().startswith("#"))
     while stack:
         block = stack.pop()
         out.extend(lines[block.end.first:block.end.last + 1])
@@ -920,7 +922,7 @@ def main(argv=None):
                              "fragments and stage them")
     args = parser.parse_args(argv)
     try:
-        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").strip())
+        root = Path(git(Path.cwd(), "rev-parse", "--show-toplevel").removesuffix("\n"))
         if os.name == "nt" and not root.is_dir():
             root = (Path.cwd() / git(Path.cwd(), "rev-parse", "--show-cdup").strip()).resolve()
     except (OSError, subprocess.CalledProcessError) as error:
