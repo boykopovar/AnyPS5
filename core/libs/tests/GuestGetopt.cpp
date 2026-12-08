@@ -1,17 +1,37 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceLibcInternal/include/Api.hpp"
 #include "prx/libc/include/FileStream.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "tests/TemporaryFile.hpp"
+#include <array>
+#include <cerrno>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 extern "C" {
 
+extern const char* __progname_nid_postfix;
 extern int opterr_nid_postfix;
 extern int optind_nid_postfix;
 extern int optopt_nid_postfix;
@@ -178,6 +198,114 @@ void FreeBsdGetoptLongCases() {
     ArgumentVector arguments("foo --list");
     ExpectText(RunGetoptLong("fgl", lists, arguments), "-list|0", "exact match among prefixes");
     Expect(flags[0] == 0 && flags[1] == 0 && flags[2] == 'l', "flag set by an exact match");
+}
+
+class GuardedPages {
+public:
+    GuardedPages() {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        pageSize = info.dwPageSize;
+        memory = static_cast<std::byte*>(VirtualAlloc(nullptr, pageSize * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Expect(memory != nullptr, "guarded allocation succeeds");
+        DWORD previous = 0;
+        Expect(VirtualProtect(memory + pageSize, pageSize, PAGE_NOACCESS, &previous) != 0, "guard page protection succeeds");
+#else
+        const long size = sysconf(_SC_PAGESIZE);
+        Expect(size > 0, "host page size is available");
+        pageSize = static_cast<std::size_t>(size);
+        void* allocation = mmap(nullptr, pageSize * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Expect(allocation != MAP_FAILED, "guarded allocation succeeds");
+        memory = static_cast<std::byte*>(allocation);
+        Expect(mprotect(memory + pageSize, pageSize, PROT_NONE) == 0, "guard page protection succeeds");
+#endif
+    }
+
+    ~GuardedPages() {
+#ifdef _WIN32
+        VirtualFree(memory, 0, MEM_RELEASE);
+#else
+        munmap(memory, pageSize * 2);
+#endif
+    }
+
+    GuardedPages(const GuardedPages&) = delete;
+    GuardedPages& operator=(const GuardedPages&) = delete;
+
+    template<typename TElement>
+    TElement* Last(std::size_t count) { return reinterpret_cast<TElement*>(memory + pageSize) - count; }
+
+    void Revoke() {
+#ifdef _WIN32
+        DWORD previous = 0;
+        Expect(VirtualProtect(memory, pageSize, PAGE_NOACCESS, &previous) != 0, "page revocation succeeds");
+#else
+        Expect(mprotect(memory, pageSize, PROT_NONE) == 0, "page revocation succeeds");
+#endif
+    }
+
+private:
+    std::byte* memory = nullptr;
+    std::size_t pageSize = 0;
+};
+
+template<typename TCall>
+void ExpectInvalid(TCall call, const char* text, const std::string& what) {
+    bool threw = false;
+    errno = 71;
+    try {
+        call();
+    } catch (const std::invalid_argument& error) {
+        threw = std::strstr(error.what(), text) != nullptr;
+    }
+    Expect(threw && errno == 71, what);
+}
+
+char* Place(GuardedPages& pages, const char* text, std::size_t length) {
+    char* place = pages.Last<char>(length);
+    std::memcpy(place, text, length);
+    return place;
+}
+
+void GuardedMemory() {
+    GuardedPages optionPages;
+    ArgumentVector arguments("foo -b -x");
+    const char* options = Place(optionPages, "ab", 3);
+    Reset();
+    opterr_nid_postfix = 0;
+    Expect(getopt_nid_postfix(arguments.Count(), arguments.Values(), options) == 'b', "an option string ending at a guard page is read");
+    Expect(getopt_nid_postfix(arguments.Count(), arguments.Values(), options) == '?' && optopt_nid_postfix == 'x', "an unknown option scans to the terminator before a guard page");
+    const char* unterminated = Place(optionPages, "ab", 2);
+    Reset();
+    ExpectInvalid([&] { getopt_nid_postfix(arguments.Count(), arguments.Values(), unterminated); }, "getopt: unreadable string", "an option string running into a guard page throws");
+
+    GuardedPages argumentPages;
+    char* argument = Place(argumentPages, "-ab", 3);
+    char* vector[] = {arguments.Values()[0], argument, nullptr};
+    Reset();
+    Expect(getopt_nid_postfix(2, vector, "ab") == 'a', "an argument running into a guard page yields the options before it");
+    ExpectInvalid([&] { getopt_nid_postfix(2, vector, "ab"); }, "getopt: unreadable string", "an argument running into a guard page throws");
+    Place(argumentPages, "-a", 3);
+    Reset();
+    Expect(getopt_nid_postfix(2, vector, "ab") == 'a' && getopt_nid_postfix(2, vector, "ab") == -1 && optind_nid_postfix == 2, "a terminated argument before a guard page ends the parse");
+
+    GuardedPages stalePages;
+    char* stale[] = {arguments.Values()[0], Place(stalePages, "-ab", 4), nullptr};
+    Reset();
+    Expect(getopt_nid_postfix(2, stale, "ab") == 'a' && getopt_nid_postfix(2, stale, "ab") == 'b' && optind_nid_postfix == 2, "grouped options before an exhausted argument list");
+    stalePages.Revoke();
+    Expect(getopt_nid_postfix(2, stale, "ab") == -1 && optind_nid_postfix == 2, "an exhausted argument list returns -1 without reading the stale option position");
+
+    GuardedPages vectorPages;
+    char** guardedVector = vectorPages.Last<char*>(2);
+    guardedVector[0] = arguments.Values()[0];
+    guardedVector[1] = Place(argumentPages, "-c", 3);
+    Reset();
+    ExpectInvalid([&] { getopt_nid_postfix(3, guardedVector, "c:"); }, "getopt: unreadable argument vector", "an option argument past the end of the vector throws");
+    Reset();
+    ExpectInvalid([&] { getopt_nid_postfix(2, reinterpret_cast<char* const*>(std::uintptr_t{0x10}), "c"); }, "getopt: unreadable argument vector", "an unreadable argument vector throws");
+    Reset();
 }
 
 void ShortOptions() {
@@ -422,6 +550,320 @@ void LongOptions() {
     Expect(getopt_long_nid_postfix(gnu.Count(), gnu.Values(), nullptr, options, nullptr) == -1, "null option string");
 }
 
+std::size_t PageSize() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return static_cast<std::size_t>(info.dwPageSize);
+#else
+    return static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+#endif
+}
+
+struct ProtectedPages {
+    unsigned char* base = nullptr;
+    std::size_t pageSize = 0;
+    std::size_t pageCount = 0;
+
+    explicit ProtectedPages(std::size_t pages) : pageSize(PageSize()), pageCount(pages) {
+        const std::size_t total = pageSize * pageCount;
+#ifdef _WIN32
+        base = static_cast<unsigned char*>(VirtualAlloc(nullptr, total, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+        Expect(base != nullptr, "VirtualAlloc guarded pages");
+#else
+        void* mapped = mmap(nullptr, total, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Expect(mapped != MAP_FAILED, "mmap guarded pages");
+        base = static_cast<unsigned char*>(mapped);
+#endif
+    }
+
+    ~ProtectedPages() {
+        if (!base) return;
+#ifdef _WIN32
+        VirtualFree(base, 0, MEM_RELEASE);
+#else
+        munmap(base, pageSize * pageCount);
+#endif
+    }
+
+    unsigned char* Page(std::size_t index) const { return base + index * pageSize; }
+
+    void ProtectNoAccess(std::size_t index) const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Expect(VirtualProtect(Page(index), pageSize, PAGE_NOACCESS, &oldProtect) != 0, "VirtualProtect no access");
+#else
+        Expect(mprotect(Page(index), pageSize, PROT_NONE) == 0, "mprotect no access");
+#endif
+    }
+
+    void ProtectReadOnly(std::size_t index) const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Expect(VirtualProtect(Page(index), pageSize, PAGE_READONLY, &oldProtect) != 0, "VirtualProtect read only");
+#else
+        Expect(mprotect(Page(index), pageSize, PROT_READ) == 0, "mprotect read only");
+#endif
+    }
+
+    void ProtectReadWrite(std::size_t index) const {
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Expect(VirtualProtect(Page(index), pageSize, PAGE_READWRITE, &oldProtect) != 0, "VirtualProtect read write");
+#else
+        Expect(mprotect(Page(index), pageSize, PROT_READ | PROT_WRITE) == 0, "mprotect read write");
+#endif
+    }
+};
+
+struct AccessHookState {
+    std::uintptr_t start = 0;
+    std::uintptr_t end = 0;
+    void* page = nullptr;
+    std::size_t pageSize = 0;
+    int hits = 0;
+};
+
+std::span<AccessHookState> activeWriteHooks;
+
+void TestWriteHook(std::uintptr_t address, std::size_t bytes) {
+    if (bytes == 0) return;
+    const std::uintptr_t spanEnd = address + bytes;
+    for (auto& hook : activeWriteHooks) {
+        if (address >= hook.end || spanEnd <= hook.start) continue;
+        ++hook.hits;
+#ifdef _WIN32
+        DWORD oldProtect = 0;
+        Expect(VirtualProtect(hook.page, hook.pageSize, PAGE_READWRITE, &oldProtect) != 0, "write hook VirtualProtect");
+#else
+        Expect(mprotect(hook.page, hook.pageSize, PROT_READ | PROT_WRITE) == 0, "write hook mprotect");
+#endif
+    }
+}
+
+void GuestPointerHardening() {
+    ProtectedPages pages(9);
+    pages.ProtectNoAccess(1);
+    pages.ProtectReadOnly(2);
+
+    auto rejectsKeepingErrno = [](auto&& fn) {
+        errno = ENOENT;
+        try {
+            fn();
+        } catch (const std::invalid_argument&) {
+            return errno == ENOENT;
+        }
+        return false;
+    };
+
+    const char* const guardString = reinterpret_cast<const char*>(pages.Page(1));
+    char* const* const guardArgv = reinterpret_cast<char* const*>(pages.Page(1));
+    const GuestOption* const guardOptions = reinterpret_cast<const GuestOption*>(pages.Page(1));
+    int* const guardInt = reinterpret_cast<int*>(pages.Page(1));
+    int* const readOnlyInt = reinterpret_cast<int*>(pages.Page(2));
+
+    {
+        ArgumentVector args("foo -a");
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_nid_postfix(args.Count(), args.Values(), guardString); }),
+               "getopt rejects guard options");
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), guardString, nullptr, nullptr); }),
+               "getopt_long rejects guard options");
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_only_nid_postfix(args.Count(), args.Values(), guardString, nullptr, nullptr); }),
+               "getopt_long_only rejects guard options");
+
+        char* const straddlingOptions = reinterpret_cast<char*>(pages.Page(1) - 2);
+        straddlingOptions[0] = 'a';
+        straddlingOptions[1] = 'b';
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), straddlingOptions, nullptr, nullptr); }),
+               "getopt_long rejects straddling options");
+    }
+
+    {
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_nid_postfix(2, guardArgv, "a"); }),
+               "getopt rejects guard argv");
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(2, guardArgv, "a", nullptr, nullptr); }),
+               "getopt_long rejects guard argv");
+
+        char* badArgs[] = {const_cast<char*>("foo"), const_cast<char*>(guardString), nullptr};
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_nid_postfix(2, badArgs, "a"); }),
+               "getopt rejects guard argv[1]");
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(2, badArgs, "a", nullptr, nullptr); }),
+               "getopt_long rejects guard argv[1]");
+
+        char* const straddlingArg = reinterpret_cast<char*>(pages.Page(1) - 2);
+        straddlingArg[0] = '-';
+        straddlingArg[1] = 'a';
+        char* straddlingArgs[] = {const_cast<char*>("foo"), straddlingArg, nullptr};
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_nid_postfix(2, straddlingArgs, "a"); }),
+               "getopt rejects straddling argv[1]");
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(2, straddlingArgs, "a", nullptr, nullptr); }),
+               "getopt_long rejects straddling argv[1]");
+    }
+
+    {
+        ArgumentVector args("foo --alpha");
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), "", guardOptions, nullptr); }),
+               "getopt_long rejects guard longOptions");
+
+        const GuestOption badNameOptions[] = {
+            {guardString, 0, nullptr, 'a'},
+            {nullptr, 0, nullptr, 0},
+        };
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), "", badNameOptions, nullptr); }),
+               "getopt_long rejects guard longOptions[0].name");
+
+        int flag = 11;
+        const GuestOption flagOptions[] = {
+            {"alpha", 0, &flag, 42},
+            {nullptr, 0, nullptr, 0},
+        };
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), "", flagOptions, guardInt); }),
+               "getopt_long rejects guard index");
+        Expect(flag == 11, "guard index leaves flag untouched");
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), "", flagOptions, readOnlyInt); }),
+               "getopt_long rejects read-only index");
+        Expect(flag == 11, "read-only index leaves flag untouched");
+
+        const GuestOption guardFlagOptions[] = {
+            {"alpha", 0, guardInt, 42},
+            {nullptr, 0, nullptr, 0},
+        };
+        int outIndex = -5;
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), "", guardFlagOptions, &outIndex); }),
+               "getopt_long rejects guard option.flag");
+        Expect(outIndex == -5, "guard option.flag leaves index untouched");
+
+        const GuestOption roFlagOptions[] = {
+            {"alpha", 0, readOnlyInt, 42},
+            {nullptr, 0, nullptr, 0},
+        };
+        Reset();
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), "", roFlagOptions, &outIndex); }),
+               "getopt_long rejects read-only option.flag");
+        Expect(outIndex == -5, "read-only option.flag leaves index untouched");
+    }
+
+    {
+        char arg0[] = "foo";
+        char arg1[] = "operand";
+        char arg2[] = "-b";
+        auto** roArgv = reinterpret_cast<char**>(pages.Page(3));
+        roArgv[0] = arg0;
+        roArgv[1] = arg1;
+        roArgv[2] = arg2;
+        roArgv[3] = nullptr;
+        pages.ProtectReadOnly(3);
+        Reset();
+        Expect(getopt_long_nid_postfix(3, roArgv, "b", nullptr, nullptr) == 'b',
+               "getopt_long parses -b before permuting");
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(3, roArgv, "b", nullptr, nullptr); }),
+               "getopt_long rejects read-only argv permutation");
+        pages.ProtectReadWrite(3);
+    }
+
+    {
+        const char* savedProgname = __progname_nid_postfix;
+        __progname_nid_postfix = guardString;
+        ArgumentVector args("foo -z");
+        StderrCapture capture;
+        Reset();
+        const bool rejected = rejectsKeepingErrno([&] { getopt_nid_postfix(args.Count(), args.Values(), "a"); });
+        __progname_nid_postfix = savedProgname;
+        Expect(rejected, "getopt rejects guard __progname in Warn");
+    }
+
+    {
+        int* watchedFlag = reinterpret_cast<int*>(pages.Page(4));
+        int* watchedIndex = reinterpret_cast<int*>(pages.Page(5));
+        *watchedFlag = 0;
+        *watchedIndex = -1;
+        pages.ProtectReadOnly(4);
+        pages.ProtectReadOnly(5);
+        std::array<AccessHookState, 2> writeStates{{
+            {reinterpret_cast<std::uintptr_t>(watchedFlag), reinterpret_cast<std::uintptr_t>(watchedFlag + 1),
+             pages.Page(4), pages.pageSize, 0},
+            {reinterpret_cast<std::uintptr_t>(watchedIndex), reinterpret_cast<std::uintptr_t>(watchedIndex + 1),
+             pages.Page(5), pages.pageSize, 0},
+        }};
+        activeWriteHooks = writeStates;
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(&TestWriteHook);
+        const GuestOption watchedOptions[] = {
+            {"alpha", 0, watchedFlag, 77},
+            {nullptr, 0, nullptr, 0},
+        };
+        ArgumentVector args("foo --alpha");
+        Reset();
+        const int result = getopt_long_nid_postfix(args.Count(), args.Values(), "", watchedOptions, watchedIndex);
+        GuestArena::GuestArenaSetHostWriteHook_nid_no_patch(nullptr);
+        activeWriteHooks = {};
+        Expect(result == 0 && writeStates[0].hits >= 1 && writeStates[1].hits >= 1 && *watchedFlag == 77 &&
+               *watchedIndex == 0, "write-watched index and flag each notify the hook and succeed");
+    }
+
+    {
+        int* lockedFlag = reinterpret_cast<int*>(pages.Page(6));
+        *lockedFlag = 0;
+        pages.ProtectReadOnly(6);
+        const GuestOption retryOptions[] = {
+            {"required", 1, nullptr, 'r'},
+            {"alpha", 0, lockedFlag, 77},
+            {nullptr, 0, nullptr, 0},
+        };
+        ArgumentVector args("foo --required=one --alpha");
+        Reset();
+        Expect(getopt_long_nid_postfix(args.Count(), args.Values(), "", retryOptions, nullptr) == 'r',
+               "getopt_long parses the option before the locked flag");
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(args.Count(), args.Values(), "", retryOptions, nullptr); }),
+               "getopt_long rejects an unwritable flag output");
+        Expect(optind_nid_postfix == 2 && optarg_nid_postfix != nullptr && std::string(optarg_nid_postfix) == "one",
+               "a rejected flag output leaves the parser before the option");
+        pages.ProtectReadWrite(6);
+        Expect(getopt_long_nid_postfix(args.Count(), args.Values(), "", retryOptions, nullptr) == 0 &&
+                   *lockedFlag == 77 && optind_nid_postfix == 3,
+               "getopt_long retries the long option after the flag becomes writable");
+    }
+
+    {
+        char arg0[] = "foo";
+        char arg1[] = "operand";
+        char arg2[] = "-b";
+        char arg3[] = "--";
+        char arg4[] = "-c";
+        auto** roArgv = reinterpret_cast<char**>(pages.Page(7));
+        roArgv[0] = arg0;
+        roArgv[1] = arg1;
+        roArgv[2] = arg2;
+        roArgv[3] = arg3;
+        roArgv[4] = arg4;
+        roArgv[5] = nullptr;
+        pages.ProtectReadOnly(7);
+        Reset();
+        Expect(getopt_long_nid_postfix(5, roArgv, "bc", nullptr, nullptr) == 'b',
+               "getopt_long parses -b before the terminator");
+        Expect(rejectsKeepingErrno([&] { getopt_long_nid_postfix(5, roArgv, "bc", nullptr, nullptr); }),
+               "getopt_long rejects a read-only permutation at the terminator");
+        pages.ProtectReadWrite(7);
+        Expect(getopt_long_nid_postfix(5, roArgv, "bc", nullptr, nullptr) == -1 && optind_nid_postfix == 3 &&
+                   roArgv[3] == arg1 && roArgv[4] == arg4,
+               "getopt_long stops at the terminator after the retry permutes argv");
+    }
+}
+
 }
 
 int main() {
@@ -432,4 +874,6 @@ int main() {
     ShortOptions();
     LongOptions();
     LongOnlyOptions();
+    GuestPointerHardening();
+    GuardedMemory();
 }
