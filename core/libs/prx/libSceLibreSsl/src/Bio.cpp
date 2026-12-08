@@ -1,6 +1,70 @@
+// Adapted from the LibreSSL 2.5.4 release tarball (libressl-2.5.4.tar.gz, sha256 107a5b522fbb8318d4c3be668075e5e607296f0a9255d71674caa94571336efa),
+// the version identified in docs/dev/debt/libSceLibreSsl.md, which corresponds to the openbsd
+// mirror commit 2e2c612066aa993717528a0249c15c51128d61cb. Source file used:
+//   ssl/bio_ssl.c - ssl_read, ssl_write, ssl_puts, ssl_ctrl, ssl_free
+// The original copyright and licence notice of that file follows unchanged.
+/* $OpenBSD: bio_ssl.c,v 1.27 2017/02/07 02:08:38 beck Exp $ */
+/* Copyright (C) 1995-1998 Eric Young (eay@cryptsoft.com)
+ * All rights reserved.
+ *
+ * This package is an SSL implementation written
+ * by Eric Young (eay@cryptsoft.com).
+ * The implementation was written so as to conform with Netscapes SSL.
+ *
+ * This library is free for commercial and non-commercial use as long as
+ * the following conditions are aheared to.  The following conditions
+ * apply to all code found in this distribution, be it the RC4, RSA,
+ * lhash, DES, etc., code; not just the SSL code.  The SSL documentation
+ * included with this distribution is covered by the same copyright terms
+ * except that the holder is Tim Hudson (tjh@cryptsoft.com).
+ *
+ * Copyright remains Eric Young's, and as such any Copyright notices in
+ * the code are not to be removed.
+ * If this package is used in a product, Eric Young should be given attribution
+ * as the author of the parts of the library used.
+ * This can be in the form of a textual message at program startup or
+ * in documentation (online or textual) provided with the package.
+ *
+ * Redistribution and use in source and binary forms, with or without
+ * modification, are permitted provided that the following conditions
+ * are met:
+ * 1. Redistributions of source code must retain the copyright
+ *    notice, this list of conditions and the following disclaimer.
+ * 2. Redistributions in binary form must reproduce the above copyright
+ *    notice, this list of conditions and the following disclaimer in the
+ *    documentation and/or other materials provided with the distribution.
+ * 3. All advertising materials mentioning features or use of this software
+ *    must display the following acknowledgement:
+ *    "This product includes cryptographic software written by
+ *     Eric Young (eay@cryptsoft.com)"
+ *    The word 'cryptographic' can be left out if the rouines from the library
+ *    being used are not cryptographic related :-).
+ * 4. If you include any Windows specific code (or a derivative thereof) from
+ *    the apps directory (application code) you must include an acknowledgement:
+ *    "This product includes software written by Tim Hudson (tjh@cryptsoft.com)"
+ *
+ * THIS SOFTWARE IS PROVIDED BY ERIC YOUNG ``AS IS'' AND
+ * ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+ * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
+ * ARE DISCLAIMED.  IN NO EVENT SHALL THE AUTHOR OR CONTRIBUTORS BE LIABLE
+ * FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+ * DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS
+ * OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION)
+ * HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT
+ * LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY
+ * OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF
+ * SUCH DAMAGE.
+ *
+ * The licence and distribution terms for any publically available version or
+ * derivative of this code cannot be changed.  i.e. this code cannot simply be
+ * copied and put under another distribution licence
+ * [including the GNU Public Licence.]
+ */
+
 #include "prx/libSceLibreSsl/libSceLibreSsl.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libSceLibreSsl/ErrorQueue.hpp"
+#include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/General.hpp"
 #include <algorithm>
 #include <array>
@@ -41,6 +105,11 @@ constexpr int SslBioGetClose = 8;
 constexpr int SslBioSetClose = 9;
 constexpr int SslBioInfo = 3;
 constexpr int SslBioSetCallback = 14;
+constexpr int CtrlPending = 10;
+constexpr int CtrlFlush = 11;
+constexpr int CtrlWritePending = 13;
+constexpr int SslBioDoStateMachine = 101;
+constexpr int RetryX509Lookup = 0x01;
 
 struct BioSslData {
     void* ssl;
@@ -116,13 +185,21 @@ BioMethod ReadBioMethod(const BioMethod* method, const char* caller) {
 
 std::mutex referenceMutex;
 
-int DecrementReferences(Bio* bio, const char* caller) {
+int AddReferences(Bio* bio, int delta, const char* caller) {
     std::lock_guard<std::mutex> lock(referenceMutex);
     int references = 0;
     ReadGuestField(bio, offsetof(Bio, references), references, caller);
-    const int updated = static_cast<int>(static_cast<unsigned>(references) - 1u);
+    const int updated = static_cast<int>(static_cast<unsigned>(references) + static_cast<unsigned>(delta));
     WriteGuestField(bio, offsetof(Bio, references), updated, caller);
     return references;
+}
+
+int DecrementReferences(Bio* bio, const char* caller) {
+    return AddReferences(bio, -1, caller);
+}
+
+void IncrementReferences(Bio* bio, const char* caller) {
+    AddReferences(bio, 1, caller);
 }
 
 void AddBytesWritten(Bio* bio, std::uint64_t delta, const char* caller) {
@@ -132,18 +209,36 @@ void AddBytesWritten(Bio* bio, std::uint64_t delta, const char* caller) {
     WriteGuestField(bio, offsetof(Bio, bytesWritten), bytesWritten, caller);
 }
 
-bool CopyGuestStringPreservingErrno(const char* source, std::string& destination) {
+template <typename TConsume>
+bool ScanGuestStringPreservingErrno(const char* source, TConsume&& consume) {
     constexpr std::uintptr_t Chunk = 4096;
     char bytes[Chunk];
-    destination.clear();
     for (auto address = reinterpret_cast<std::uintptr_t>(source);;) {
         const std::size_t count = Chunk - address % Chunk;
         if (!GuestCopyIn_nid_no_patch(bytes, reinterpret_cast<const void*>(address), count)) return false;
         const auto* end = static_cast<const char*>(std::memchr(bytes, 0, count));
-        destination.append(bytes, end ? static_cast<std::size_t>(end - bytes) : count);
+        const std::size_t length = end ? static_cast<std::size_t>(end - bytes) : count;
+        if (!consume(bytes, length)) return false;
         if (end) return true;
         address += count;
     }
+}
+
+bool CopyGuestStringPreservingErrno(const char* source, std::string& destination) {
+    destination.clear();
+    return ScanGuestStringPreservingErrno(source, [&](const char* bytes, std::size_t length) {
+        destination.append(bytes, length);
+        return true;
+    });
+}
+
+bool GuestStringLengthPreservingErrno(const char* source, std::size_t& length) {
+    length = 0;
+    return ScanGuestStringPreservingErrno(source, [&](const char*, std::size_t count) {
+        if (length > std::numeric_limits<std::size_t>::max() - count) return false;
+        length += count;
+        return true;
+    });
 }
 
 void ZeroGuestBytes(void* destination, std::size_t bytes, const char* caller) {
@@ -222,35 +317,160 @@ int APS5_VABI destroyMemory(Bio* bio) {
     return 1;
 }
 
-int APS5_VABI readSsl(Bio*, char* destination, int) {
-    if (!destination) return 0;
-    NotImplemented_nid_no_patch(__func__);
+void requireNoRenegotiation(const BioSslData& state, int result, const char* function) {
+    if (result > 0 && (state.renegotiateCount || state.renegotiateTimeout)) NotImplemented_nid_no_patch(function);
 }
 
-int APS5_VABI writeSsl(Bio*, const char* source, int) {
-    if (!source) return 0;
-    NotImplemented_nid_no_patch(__func__);
+Bio ReadNextBio(const Bio& guestBio, const char* caller) {
+    if (!guestBio.next) throw std::invalid_argument("SSL BIO: missing read BIO");
+    Bio next{};
+    CopyGuestIn(next, guestBio.next, caller);
+    return next;
+}
+
+LibreSslSsl* ReadAttachedSsl(const BioSslData& state, LibreSslSsl& guestSsl, const char* caller) {
+    if (!state.ssl) return nullptr;
+    auto* const ssl = static_cast<LibreSslSsl*>(state.ssl);
+    CopyGuestIn(guestSsl, ssl, caller);
+    RequireGuestWritable(ssl, caller);
+    if (guestSsl.internal) {
+        LibreSslSslInternal internal{};
+        CopyGuestIn(internal, guestSsl.internal, caller);
+        RequireGuestWritable(guestSsl.internal, caller);
+    }
+    return ssl;
+}
+
+void WriteRetryFlags(Bio* bio, int retryFlags, const char* caller) {
+    int flags = 0;
+    ReadGuestField(bio, offsetof(Bio, flags), flags, caller);
+    flags |= retryFlags;
+    WriteGuestField(bio, offsetof(Bio, flags), flags, caller);
+}
+
+void WriteRetryState(Bio* bio, int retryFlags, int retryReason, const char* caller) {
+    WriteRetryFlags(bio, retryFlags, caller);
+    WriteGuestField(bio, offsetof(Bio, retryReason), retryReason, caller);
+}
+
+int applySslRetryFlags(Bio* bio, const BioSslData& state, LibreSslSsl* ssl, int result, bool handleAccept, const char* function) {
+    int retryFlags = 0;
+    int retryReason = 0;
+    switch (SSL_get_error_nid_postfix(ssl, result)) {
+    case SslLayout::SslErrorNone:
+        requireNoRenegotiation(state, result, function);
+        break;
+    case SslLayout::SslErrorWantRead:
+        retryFlags = SslLayout::BioFlagRead | SslLayout::BioFlagShouldRetry;
+        break;
+    case SslLayout::SslErrorWantWrite:
+        retryFlags = SslLayout::BioFlagWrite | SslLayout::BioFlagShouldRetry;
+        break;
+    case SslLayout::SslErrorWantX509Lookup:
+        retryFlags = SslLayout::BioFlagIoSpecial | SslLayout::BioFlagShouldRetry;
+        retryReason = RetryX509Lookup;
+        break;
+    case SslLayout::SslErrorWantAccept:
+        if (handleAccept) {
+            retryFlags = SslLayout::BioFlagIoSpecial | SslLayout::BioFlagShouldRetry;
+            retryReason = SslLayout::BioRetryAccept;
+        }
+        break;
+    case SslLayout::SslErrorWantConnect:
+        retryFlags = SslLayout::BioFlagIoSpecial | SslLayout::BioFlagShouldRetry;
+        retryReason = SslLayout::BioRetryConnect;
+        break;
+    default:
+        break;
+    }
+    WriteRetryState(bio, retryFlags, retryReason, function);
+    return result;
+}
+
+template <typename TOperation>
+int RunSslIo(Bio* bio, const void* buffer, bool handleAccept, TOperation operation, const char* caller) {
+    if (!buffer) return 0;
+    Bio guestBio{};
+    const auto state = ReadSslData(bio, guestBio, caller);
+    LibreSslSsl guestSsl{};
+    auto* const ssl = ReadAttachedSsl(state.value, guestSsl, caller);
+    if (!ssl) throw std::invalid_argument("SSL BIO: null SSL");
+    guestBio.flags &= ~RetryFlags;
+    WriteGuestField(bio, offsetof(Bio, flags), guestBio.flags, caller);
+    return applySslRetryFlags(bio, state.value, ssl, operation(ssl), handleAccept, caller);
+}
+
+int APS5_VABI readSsl(Bio* bio, char* destination, int size) {
+    return RunSslIo(bio, destination, true, [destination, size](LibreSslSsl* ssl) {
+        return SSL_read_nid_postfix(ssl, destination, size);
+    }, __func__);
+}
+
+int APS5_VABI writeSsl(Bio* bio, const char* source, int size) {
+    return RunSslIo(bio, source, false, [source, size](LibreSslSsl* ssl) {
+        return SSL_write_nid_postfix(ssl, source, size);
+    }, __func__);
 }
 
 int APS5_VABI putsSsl(Bio* bio, const char* source) {
     if (!source) throw std::invalid_argument("SSL BIO puts: null string");
-    std::string text;
-    if (!CopyGuestStringPreservingErrno(source, text)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
-    return writeSsl(bio, text.c_str(), static_cast<int>(text.size()));
+    std::size_t length = 0;
+    if (!GuestStringLengthPreservingErrno(source, length)) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    if (length > static_cast<std::size_t>(std::numeric_limits<int>::max())) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
+    return LibreSslBioWrite_nid_no_patch(bio, source, static_cast<int>(length));
 }
 
 std::int64_t APS5_VABI controlSsl(Bio* bio, int command, std::int64_t argument, void* pointer) {
     Bio guestBio{};
     const auto state = ReadSslData(bio, guestBio, __func__);
     if (!state.value.ssl && command != SslBioSetSsl) return 0;
+    auto* ssl = static_cast<LibreSslSsl*>(state.value.ssl);
     switch (command) {
-    case SslBioSetSsl:
-        if (state.value.ssl || pointer) NotImplemented_nid_no_patch(__func__);
+    case SslBioSetSsl: {
+        if (state.value.ssl || guestBio.next) NotImplemented_nid_no_patch(__func__);
+        if (!pointer) {
+            WriteGuestField(bio, offsetof(Bio, shutdown), static_cast<int>(argument), __func__);
+            WriteGuestField(state.address, offsetof(BioSslData, ssl), static_cast<void*>(nullptr), __func__);
+            throw std::invalid_argument("SSL BIO control: null SSL");
+        }
+        ssl = static_cast<LibreSslSsl*>(pointer);
+        LibreSslSsl guestSsl{};
+        CopyGuestIn(guestSsl, ssl, __func__);
+        auto* const readBio = static_cast<Bio*>(guestSsl.rbio);
+        if (readBio) {
+            ReadWritableBio(readBio, __func__);
+            IncrementReferences(readBio, __func__);
+        }
         WriteGuestField(bio, offsetof(Bio, shutdown), static_cast<int>(argument), __func__);
-        WriteGuestField(state.address, offsetof(BioSslData, ssl), static_cast<void*>(nullptr), __func__);
-        throw std::invalid_argument("SSL BIO control: null SSL");
+        WriteGuestField(state.address, offsetof(BioSslData, ssl), static_cast<void*>(ssl), __func__);
+        WriteGuestField(bio, offsetof(Bio, initialized), 1, __func__);
+        if (readBio) WriteGuestField(bio, offsetof(Bio, next), readBio, __func__);
+        return 1;
+    }
     case SslBioInfo:
         return 0;
+    case CtrlPending: {
+        LibreSslSsl guestSsl{};
+        CopyGuestIn(guestSsl, ssl, __func__);
+        const int pending = SSL_pending_nid_postfix(ssl);
+        if (pending) return pending;
+        return static_cast<int>(BIO_ctrl_nid_postfix(static_cast<Bio*>(guestSsl.rbio), CtrlPending, 0, nullptr));
+    }
+    case CtrlWritePending: {
+        LibreSslSsl guestSsl{};
+        CopyGuestIn(guestSsl, ssl, __func__);
+        return BIO_ctrl_nid_postfix(static_cast<Bio*>(guestSsl.wbio), command, argument, pointer);
+    }
+    case CtrlFlush: {
+        LibreSslSsl guestSsl{};
+        CopyGuestIn(guestSsl, ssl, __func__);
+        guestBio.flags &= ~RetryFlags;
+        WriteGuestField(bio, offsetof(Bio, flags), guestBio.flags, __func__);
+        const std::int64_t result = BIO_ctrl_nid_postfix(static_cast<Bio*>(guestSsl.wbio), command, argument, pointer);
+        const Bio next = ReadNextBio(ReadWritableBio(bio, __func__), __func__);
+        WriteRetryState(bio, next.flags & RetryFlags, next.retryReason, __func__);
+        return result;
+    }
     case SslBioGetSsl:
         if (!pointer) return 0;
         CopyGuestBytesOut(pointer, &state.value.ssl, sizeof(state.value.ssl), __func__);
@@ -262,6 +482,30 @@ std::int64_t APS5_VABI controlSsl(Bio* bio, int command, std::int64_t argument, 
         return 1;
     case SslBioGetRenegotiates:
         return state.value.renegotiates;
+    case SslBioDoStateMachine: {
+        LibreSslSsl guestSsl{};
+        ReadAttachedSsl(state.value, guestSsl, __func__);
+        guestBio.flags &= ~RetryFlags;
+        guestBio.retryReason = 0;
+        WriteGuestField(bio, offsetof(Bio, flags), guestBio.flags, __func__);
+        WriteGuestField(bio, offsetof(Bio, retryReason), guestBio.retryReason, __func__);
+        const int result = LibreSslDoHandshake_nid_no_patch(ssl);
+        switch (SSL_get_error_nid_postfix(ssl, result)) {
+        case SslLayout::SslErrorWantRead:
+            WriteRetryFlags(bio, SslLayout::BioFlagRead | SslLayout::BioFlagShouldRetry, __func__);
+            break;
+        case SslLayout::SslErrorWantWrite:
+            WriteRetryFlags(bio, SslLayout::BioFlagWrite | SslLayout::BioFlagShouldRetry, __func__);
+            break;
+        case SslLayout::SslErrorWantConnect:
+            WriteRetryState(bio, SslLayout::BioFlagIoSpecial | SslLayout::BioFlagShouldRetry,
+                ReadNextBio(ReadWritableBio(bio, __func__), __func__).retryReason, __func__);
+            break;
+        default:
+            break;
+        }
+        return result;
+    }
     default:
         NotImplemented_nid_no_patch(__func__);
     }
@@ -286,13 +530,27 @@ int APS5_VABI destroySsl(Bio* bio) {
     if (!bio) return 0;
     Bio guestBio{};
     const auto state = ReadSslData(bio, guestBio, __func__);
-    if (state.value.ssl) NotImplemented_nid_no_patch(__func__);
-    if (guestBio.shutdown) {
-        guestBio.initialized = 0;
-        guestBio.flags = 0;
-        CopyGuestOut(bio, guestBio, __func__);
+    LibreSslSsl guestSsl{};
+    auto* const ssl = ReadAttachedSsl(state.value, guestSsl, __func__);
+    auto releaseState = [&]() {
+        constexpr void* NullData = nullptr;
+        GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(bio) + offsetof(Bio, data), &NullData, sizeof(NullData));
+        free_nid_postfix(state.address);
+    };
+    try {
+        if (ssl) {
+            SSL_shutdown_nid_postfix(ssl);
+            if (guestBio.shutdown && guestBio.initialized) SSL_free_nid_postfix(ssl);
+        }
+        if (guestBio.shutdown) {
+            WriteGuestField(bio, offsetof(Bio, initialized), 0, __func__);
+            WriteGuestField(bio, offsetof(Bio, flags), 0, __func__);
+        }
+    } catch (...) {
+        releaseState();
+        throw;
     }
-    free_nid_postfix(state.address);
+    releaseState();
     return 1;
 }
 

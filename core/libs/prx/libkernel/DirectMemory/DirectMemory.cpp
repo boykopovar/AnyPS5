@@ -1060,6 +1060,15 @@ GuestAllocations::Spans FixedMapSpans(const GuestAllocations::Mutation& mutation
     return spans;
 }
 
+bool InMapperWindow(const void* addr, size_t len) {
+    std::uintptr_t base = 0;
+    std::size_t bytes = 0;
+    int error = 0;
+    GuestArena::GuestArenaMapperWindow_nid_no_patch(&base, &bytes, &error);
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    return base != 0 && start >= base && len <= bytes && start - base <= bytes - len;
+}
+
 bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, size_t len, int prot, int flags, int64_t physStart = -1, bool zero = false) {
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || (flags & GuestMapNoOverwrite) != 0 || !mutation.Covers(addr, len)) return false;
     ValidateRange(addr, len, PS5_PAGE_SIZE);
@@ -1092,8 +1101,14 @@ bool RemapFixedIntoRegistered(GuestAllocations::Mutation& mutation, void* addr, 
             GuestArena::GuestArenaReset_nid_postfix(addr, len);
             GuestArena::GuestArenaCommit_nid_postfix(addr, len, 0x04, PS5_PAGE_SIZE);
 #else
-            if (::mmap(addr, len, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "remap anonymous memory");
-            GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
+            const bool unwatched = nativeProtection == PROT_NONE && InMapperWindow(addr, len);
+            const bool watched = unwatched && GuestWriteWatch::GuestWriteWatchUnregister_nid_postfix(addr, len);
+            if (::mmap(addr, len, nativeProtection, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED, -1, 0) == MAP_FAILED) {
+                const int error = errno;
+                if (watched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
+                throw std::system_error(error, std::generic_category(), "remap anonymous memory");
+            }
+            if (!unwatched) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(addr, len);
 #if defined(__linux__)
             if (t_mapFlexible && !zero) BackFlexibleMapping(addr, len, prot);
 #endif
@@ -1150,6 +1165,7 @@ void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
     if ((flags & GuestMapFixedFlag) != 0) {
         ValidateRange(addr, len, PS5_PAGE_SIZE);
 #ifdef _WIN32
+        GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
         if ((flags & GuestMapNoOverwrite) != 0) {
             const auto start = reinterpret_cast<std::uintptr_t>(addr);
             auto cursor = start;
@@ -1176,7 +1192,7 @@ void* MapPlaced(void* addr, size_t len, int prot, int flags, size_t alignment) {
         }
 #endif
 #if defined(__linux__) || defined(__EMSCRIPTEN__) || defined(__APPLE__)
-        if (ArenaAvailable() && !GuestArena::GuestArenaContains_nid_postfix(addr, len))
+        if (ArenaAvailable() && !GuestArena::GuestArenaFixedTarget_nid_no_patch(addr, len))
             throw std::invalid_argument("fixed mapping is outside the guest address space arena");
         if (ArenaAvailable()) {
             GuestArena::GuestArenaMarkUsed_nid_postfix(addr, len);
@@ -1302,10 +1318,10 @@ void RecordProtection(const void* addr, size_t len, int prot) {
     if (prot >= 0) g_protections.emplace(start, ProtectedRange{start + len, ReportedProtection(prot)});
 }
 
-void* MapAligned(void* addr, size_t len, int prot, int flags, size_t alignment) {
+void* MapAligned(void* addr, size_t len, int prot, int flags, size_t alignment, [[maybe_unused]] bool watch = true) {
     void* mapped = MapPlaced(addr, len, prot, flags, alignment);
 #if defined(__linux__) || defined(__APPLE__)
-    GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapped, len);
+    if (watch) GuestWriteWatch::GuestWriteWatchRegister_nid_postfix(mapped, len);
 #endif
     return mapped;
 }
@@ -1356,9 +1372,32 @@ void ClearFixedTarget(GuestAllocations::Mutation& mutation, void* addr, size_t l
     mutation.RequireAvailable(addr, len);
 }
 
+void RequireFixedTarget(void* addr, size_t len, int flags, size_t alignment, int prot) {
+    if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || !GuestArena::GuestArenaMapperOnly_nid_no_patch(addr, len)) return;
+    ValidateAlignment(alignment);
+    ValidateRange(addr, len, PS5_PAGE_SIZE);
+    if ((flags & ~(GuestMapFixedFlag | GuestMapNoOverwrite | GuestMapNoCoalesce)) != 0) throw std::invalid_argument("Unsupported memory mapping flags");
+    LinuxProtFromSce(prot);
+    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+}
+
+bool FixedReserveValid(const void* addr, size_t len, size_t alignment) {
+    if (alignment == 0) alignment = PS5_PAGE_SIZE;
+    const auto start = reinterpret_cast<std::uintptr_t>(addr);
+    return alignment >= PS5_PAGE_SIZE && (alignment & (alignment - 1)) == 0 && (start & (alignment - 1)) == 0 && len <= std::numeric_limits<std::uintptr_t>::max() - start;
+}
+
+void RequireProtectTarget(const void* addr, size_t len, int prot) {
+    const auto address = reinterpret_cast<std::uintptr_t>(addr);
+    constexpr auto pageMask = static_cast<std::uintptr_t>(PS5_PAGE_SIZE - 1);
+    const auto limit = std::numeric_limits<std::uintptr_t>::max();
+    if (address == 0 || len == 0 || len > limit - address || address + len > limit - pageMask || (prot & ~0x3F7) != 0) return;
+    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
+}
+
 bool FixedNoOverwriteConflict(const GuestAllocations::Mutation& mutation, void* addr, size_t len, int flags) {
     if (addr == nullptr || (flags & GuestMapFixedFlag) == 0 || (flags & GuestMapNoOverwrite) == 0) return false;
-    return mutation.Overlaps(addr, len) && !Reserved(addr, len);
+    return mutation.Overlaps(addr, len);
 }
 
 int PlaceHintInReservation(void** addr, size_t len, int flags, size_t alignment) {
@@ -1368,7 +1407,7 @@ int PlaceHintInReservation(void** addr, size_t len, int flags, size_t alignment)
     const auto hint = reinterpret_cast<std::uintptr_t>(*addr);
     if (hint > top - (alignment - 1)) return flags;
     const auto placed = (hint + alignment - 1) & ~(alignment - 1);
-    if (len > top - placed || !Reserved(reinterpret_cast<void*>(placed), len)) return flags;
+    if (len > top - placed || GuestArena::GuestArenaMapperOnly_nid_no_patch(reinterpret_cast<void*>(placed), len) || !Reserved(reinterpret_cast<void*>(placed), len)) return flags;
     *addr = reinterpret_cast<void*>(placed);
     return flags | GuestMapFixedFlag;
 }
@@ -1383,9 +1422,9 @@ std::optional<Placement> PlaceMap(GuestAllocations::Mutation& mutation, void* hi
     Placement placement{};
     do {
         if (exclusive && mutation.Overlaps(hint, len)) return std::nullopt;
+        if (FixedNoOverwriteConflict(mutation, hint, len, flags)) return std::nullopt;
         placement.address = hint;
         placement.flags = PlaceHintInReservation(&placement.address, len, flags, alignment);
-        if (FixedNoOverwriteConflict(mutation, placement.address, len, placement.flags)) return std::nullopt;
     } while (mutation.WaitedForPins(FixedMapSpans(mutation, placement.address, len, placement.flags, physStart), deadline));
     return placement;
 }
@@ -1398,6 +1437,7 @@ int DoMapDirect(void** addr, size_t len, int prot, int flags, int64_t physStart,
         return SCE_KERNEL_ERROR_EINVAL;
     }
     if ((prot & ~0x3F7) == 0 && (prot & GuestProtCpuExecute) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    RequireFixedTarget(*addr, len, flags, alignment, prot);
     const DirectMapHold hold(static_cast<std::uint64_t>(physStart), static_cast<std::uint64_t>(physStart) + len);
     if (!hold) return SCE_KERNEL_ERROR_ENOMEM;
     GuestAllocations::Mutation mutation;
@@ -1488,6 +1528,7 @@ int DoMapFlexibleAnon(void** addr, size_t len, int prot, int flags) {
 int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bool exclusive, [[maybe_unused]] bool allowStackReplacement) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    RequireFixedTarget(*addr, len, flags, alignment, prot);
 #ifdef _WIN32
     if (allowStackReplacement && (flags & GuestMapFixedFlag) != 0 && !KernelArena::Get().Owns(*addr, len)) {
         if ((prot & ~7) != 0 || (flags & ~(GuestMapFixedFlag | GuestMapNoOverwrite)) != 0)
@@ -1540,6 +1581,7 @@ int DoMapAnon(void** addr, size_t len, int prot, int flags, size_t alignment, bo
 int DoMapZero(void** addr, size_t len, int prot, int flags) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0) return SCE_KERNEL_ERROR_EINVAL;
+    RequireFixedTarget(*addr, len, flags, PS5_PAGE_SIZE, prot);
 #ifdef _WIN32
     if (LinuxProtFromSce(prot) != PROT_READ) throw std::invalid_argument("Zero pages are only readable: " + std::to_string(prot));
 #endif
@@ -1549,6 +1591,7 @@ int DoMapZero(void** addr, size_t len, int prot, int flags) {
 int DoMapFileBacked_nid_no_patch(void** addr, size_t len, int prot, int flags, int descriptor, std::uint64_t offset, size_t alignment) {
     ValidateOutput(addr);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || (offset & (PS5_PAGE_SIZE - 1)) != 0 || len > static_cast<std::size_t>(std::numeric_limits<std::int64_t>::max()) || offset > static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max()) - len) return SCE_KERNEL_ERROR_EINVAL;
+    RequireFixedTarget(*addr, len, flags & ~3, alignment, prot);
 #if defined(__linux__) || defined(__APPLE__)
     const bool shared = (flags & 3) == 1;
     GuestAllocations::Mutation mutation;
@@ -1753,6 +1796,7 @@ int DoMprotect(const void* addr, size_t len, int prot, bool requireMappedStart) 
     auto bytes = static_cast<std::size_t>(end - first);
     const void* pointer = reinterpret_cast<const void*>(first);
     const auto nativeProtection = LinuxProtFromSce(prot);
+    RequireProtectTarget(addr, len, prot);
     if (GuestThreadStackHostRangeOverlaps(address, address + len))
         throw std::system_error(EACCES, std::generic_category(), "mprotect overlaps host-only guest thread stack pages");
     std::uintptr_t stackStart = 0;
@@ -1888,6 +1932,7 @@ int DoMtypeprotect(const void* addr, size_t len, int type, int prot, bool requir
 int DoMunmap(void* addr, size_t len) {
     Trace("unmap %p+0x%zx", addr, len);
     if (len == 0 || (len & (PS5_PAGE_SIZE - 1)) != 0 || !addr) return SCE_KERNEL_ERROR_EINVAL;
+    GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(addr, len);
     GuestAllocations::Mutation mutation;
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     do {
@@ -1927,7 +1972,11 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
     GuestAllocations::Mutation mutation;
     const bool fixed = *addr != nullptr && (flags & GuestMapFixedFlag) != 0;
     if (fixed) {
-        if (GuestArena::GuestArenaAvailable_nid_postfix() && !GuestArena::GuestArenaContains_nid_postfix(*addr, len)) return SCE_KERNEL_ERROR_EINVAL;
+        if (GuestArena::GuestArenaMapperOnly_nid_no_patch(*addr, len)) {
+            if (!FixedReserveValid(*addr, len, alignment)) return SCE_KERNEL_ERROR_EINVAL;
+            GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(*addr, len);
+        }
+        if (GuestArena::GuestArenaAvailable_nid_postfix() && !GuestArena::GuestArenaFixedTarget_nid_no_patch(*addr, len)) return SCE_KERNEL_ERROR_EINVAL;
         const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
         do {
             if (FixedNoOverwriteConflict(mutation, *addr, len, flags)) return SCE_KERNEL_ERROR_ENOMEM;
@@ -1951,7 +2000,7 @@ int DoReserveVirtual(void** addr, size_t len, int flags, size_t alignment) {
     void* mapped = nullptr;
     if (fixed) {
         try {
-            mapped = MapAligned(*addr, len, PROT_NONE, GuestMapFixedFlag | (flags & GuestMapNoCoalesce), alignment);
+            mapped = MapAligned(*addr, len, PROT_NONE, GuestMapFixedFlag | (flags & GuestMapNoCoalesce), alignment, !InMapperWindow(*addr, len));
         } catch (const std::invalid_argument&) {
             return SCE_KERNEL_ERROR_EINVAL;
         }
@@ -2091,6 +2140,42 @@ bool QueryDirectMapping(std::uintptr_t address, std::uintptr_t* start, std::uint
     return true;
 }
 
+bool DirectMemoryUse(const std::uintptr_t* bounds, std::size_t count, std::uint64_t* direct, std::uint64_t* mapped) {
+    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> pieces;
+    {
+        std::unique_lock lock(g_directLock, std::try_to_lock);
+        if (!lock.owns_lock()) return false;
+        for (std::size_t index = 0; index < count; ++index) {
+            const auto start = bounds[index * 2];
+            const auto end = bounds[index * 2 + 1];
+            auto it = g_directMappings.upper_bound(start);
+            if (it != g_directMappings.begin()) --it;
+            for (; it != g_directMappings.end() && it->first < end; ++it) {
+                const auto first = std::max<std::uintptr_t>(start, it->first);
+                const auto last = std::min<std::uintptr_t>(end, it->second.end);
+                if (first < last) pieces.emplace_back(first, last);
+            }
+        }
+    }
+    std::uint64_t directBytes = 0;
+    std::uint64_t mappedBytes = 0;
+    std::unique_lock lock(g_protectionLock, std::try_to_lock);
+    if (!lock.owns_lock()) return false;
+    for (const auto& [start, end] : pieces) {
+        directBytes += end - start;
+        auto it = g_protections.upper_bound(start);
+        if (it != g_protections.begin()) --it;
+        for (; it != g_protections.end() && it->first < end; ++it) {
+            const auto first = std::max<std::uintptr_t>(start, it->first);
+            const auto last = std::min<std::uintptr_t>(end, it->second.end);
+            if (it->second.prot != 0 && first < last) mappedBytes += last - first;
+        }
+    }
+    *direct = directBytes;
+    *mapped = mappedBytes;
+    return true;
+}
+
 bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
     const auto end = address + bytes;
     std::lock_guard lock(g_directLock);
@@ -2108,6 +2193,9 @@ bool DirectMemoryAliased(std::uintptr_t address, std::size_t bytes) {
 
 void UnmapDirectMemoryRange(int64_t start, size_t len) {
     const auto first = static_cast<std::uint64_t>(start);
+    const auto released = PhysicalViews(first, len);
+    const auto mapperOnly = std::find_if(released.begin(), released.end(), [](const auto& view) { return GuestArena::GuestArenaMapperOnly_nid_no_patch(reinterpret_cast<const void*>(view.first), view.second); });
+    if (mapperOnly != released.end()) GuestArena::GuestArenaRequireMapperAccess_nid_no_patch(reinterpret_cast<const void*>(mapperOnly->first), mapperOnly->second);
     GuestAllocations::Mutation mutation;
     const auto deadline = GuestAllocations::GuestAllocationsPinDeadline_nid_postfix();
     GuestAllocations::Spans views;
@@ -2141,6 +2229,11 @@ bool DirectMemoryTryAddReleaseClaim(std::uint64_t first, std::uint64_t last) {
     if (MapHeldLocked(first, last)) return false;
     g_releaseClaims.emplace(first, last);
     return true;
+}
+
+bool DirectMemoryMapHeld(std::uint64_t first, std::uint64_t last) {
+    std::lock_guard lock(g_directLock);
+    return MapHeldLocked(first, last);
 }
 
 void DirectMemoryRemoveReleaseClaim(std::uint64_t first) {

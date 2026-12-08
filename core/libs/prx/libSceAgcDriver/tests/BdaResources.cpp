@@ -3575,6 +3575,7 @@ void heapMirrorRetryTests(const Context& context) {
         std::cout << "write watch unavailable or the address space cache is off: heap mirror retries not tested\n";
         return;
     }
+    SetImportRetireCredit(false);
     constexpr std::size_t bytes = 1u << 20u;
     constexpr int builds = 70;
     auto importing = context;
