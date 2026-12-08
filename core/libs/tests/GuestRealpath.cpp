@@ -7,6 +7,7 @@
 #include <cctype>
 #include <chrono>
 #include <cstddef>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -22,6 +23,15 @@
 #endif
 
 static void Require(bool value) { if (!value) std::abort(); }
+
+static std::uintptr_t g_hostReadBegin = 0;
+static std::size_t g_hostReadHits = 0;
+static bool g_hostReadUnexpected = false;
+
+static void HostReadHook(std::uintptr_t address, std::size_t bytes) {
+    if (bytes != 1 || g_hostReadHits >= 2 || address != g_hostReadBegin + g_hostReadHits) g_hostReadUnexpected = true;
+    ++g_hostReadHits;
+}
 
 static void ThrowingHostReadHook(std::uintptr_t, std::size_t) {
     throw std::runtime_error("host read hook failure");
@@ -103,6 +113,16 @@ int main() {
 
     Require(Fails(nullptr, 22));
     char guardedOutput[1024];
+    std::memset(guardedOutput, 'x', sizeof(guardedOutput));
+    const char rootPath[16] = "/";
+    g_hostReadBegin = reinterpret_cast<std::uintptr_t>(rootPath);
+    g_hostReadHits = 0;
+    g_hostReadUnexpected = false;
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&HostReadHook);
+    char* rootResult = realpath_nid_postfix(rootPath, guardedOutput);
+    GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
+    Require(rootResult == guardedOutput && std::strcmp(guardedOutput, "/") == 0);
+    Require(g_hostReadHits == 2 && !g_hostReadUnexpected);
     std::memset(guardedOutput, 'x', sizeof(guardedOutput));
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(&ThrowingHostReadHook);
     *__error_nid_postfix() = 0;

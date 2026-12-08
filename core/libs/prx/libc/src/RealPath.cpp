@@ -9,6 +9,7 @@
 #include <array>
 #include <cerrno>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -31,6 +32,20 @@ constexpr int InvalidArgument = 22;
 constexpr int TooManyLinks = 62;
 constexpr int NameTooLong = 63;
 constexpr unsigned MaxSymbolicLinks = 32;
+
+int CopyPath(const char* path, std::string& copy) {
+    std::array<char, 4096> bytes;
+    const auto start = reinterpret_cast<std::uintptr_t>(path);
+    for (std::size_t offset = 0; offset < bytes.size(); ++offset) {
+        if (offset > UINTPTR_MAX - start) return 14;
+        if (!GuestCopyIn_nid_no_patch(&bytes[offset], reinterpret_cast<const void*>(start + offset), 1)) return 14;
+        if (bytes[offset] == '\0') {
+            copy.assign(bytes.data(), offset);
+            return 0;
+        }
+    }
+    return NameTooLong;
+}
 
 int StatusError(const std::error_code& error) {
     if (error == std::errc::no_such_file_or_directory) return NoEntry;
@@ -235,7 +250,7 @@ extern "C" char* APS5_VABI realpath_nid_postfix(const char* path, char* resolved
     std::string copy;
     int inputError = 0;
     try {
-        inputError = CopyGuestString_nid_no_patch(path, 4096, copy);
+        inputError = CopyPath(path, copy);
     } catch (const std::bad_alloc&) {
         errno = NoMemory;
         return nullptr;
