@@ -736,8 +736,15 @@ std::vector<std::pair<std::uint64_t, std::uint64_t>> LiveShadowedRanges(std::uin
             else ranges.emplace_back(unitBegin, unitEnd);
         }
     }
-    if (ranges.size() > 8) ranges.assign(1, {ranges.front().first, ranges.back().second});
-    return ranges;
+    std::ranges::sort(ranges);
+    std::vector<std::pair<std::uint64_t, std::uint64_t>> merged;
+    merged.reserve(ranges.size());
+    for (const auto& [begin, stop] : ranges) {
+        if (!merged.empty() && merged.back().second >= begin) merged.back().second = std::max(merged.back().second, stop);
+        else merged.emplace_back(begin, stop);
+    }
+    if (merged.size() > 8) merged.assign(1, {merged.front().first, merged.back().second});
+    return merged;
 }
 
 std::uint64_t SlabBoundary(const HostImport& import, std::uint64_t address) {
@@ -831,6 +838,17 @@ std::optional<ShadowDestination> ShadowDestinationFor(const Context& context, co
 std::vector<ShadowRun> ShadowSources(const Context& context, const HostImport& import, std::uint64_t surfaceBase, std::span<const std::pair<std::uint64_t, std::uint64_t>> runs, std::span<const std::pair<std::uint64_t, std::uint64_t>> tailBlocks, bool countReads) {
     std::vector<ShadowRun> result;
     if (runs.empty()) return result;
+    auto lowest = runs.front().first;
+    auto highest = runs.front().second;
+    for (const auto& [begin, end] : runs) {
+        lowest = std::min(lowest, begin);
+        highest = std::max(highest, end);
+    }
+    for (const auto& [begin, end] : tailBlocks) {
+        lowest = std::min(lowest, begin);
+        highest = std::max(highest, end);
+    }
+    if (highest > lowest) PublishResidentBufferShadows(surfaceBase + lowest, static_cast<std::size_t>(highest - lowest), PublishScope::Whole, PublishReason::Upload, false);
     const auto importPiece = [&](std::uint64_t begin, std::uint64_t end) {
         result.push_back({begin, end, import.buffer, HostImportOffset(import, surfaceBase + begin), false, nullptr});
         if (countReads) Stats().detiledImportBytes.fetch_add(end - begin, std::memory_order_relaxed);
