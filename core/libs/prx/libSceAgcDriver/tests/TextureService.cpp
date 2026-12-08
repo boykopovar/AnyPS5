@@ -596,8 +596,15 @@ public:
     }
     BindlessResolution Commit(const BindlessPrepared& prepared) override {
         ++commits;
-        if (std::exchange(failCommit, false)) Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
+        if (failCommits != 0u && image == failImage) {
+            --failCommits;
+            Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
+        }
+        if (std::exchange(remapDuringCommit, false)) {
+            memory.Remap();
+            throw std::runtime_error("AGC graphics: the test surface moved while it was committed");
+        }
         if (reused.contains(image)) image = (image + Remapped) % DistinctImages;
         BindlessResolution resolution;
         resolution.value = DeviceImageValue{0u, prepared.key[2] & 0xffu, 0u, 0u};
@@ -621,7 +628,9 @@ public:
     }
     std::uint64_t Surface(std::uint32_t image) const { return surfaces + static_cast<std::uint64_t>(image) * TextureService::PageBytes; }
 
-    bool failCommit = false;
+    std::uint32_t failCommits = 0;
+    std::uint32_t failImage = 0;
+    bool remapDuringCommit = false;
     std::atomic<std::uint64_t> prepares{0};
     std::atomic<std::uint64_t> commits{0};
     std::atomic<std::uint64_t> refreshes{0};
@@ -1633,19 +1642,31 @@ void stateConsistencyTests(const Device& device) {
         options.worker = false;
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
-        const auto key = fixture.Key(0u);
-        fixture.resolver->failCommit = true;
-        bool failed = false;
-        try {
-            service.Serve(served, recorder);
-        } catch (const AgcDriver::Graphics::VulkanCallError& error) {
-            failed = error.AllocationFailed();
-        }
-        Require(failed && !service.Find(key).has_value(), "a temporary allocation error was cached as a texture fault");
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+        fixture.resolver->failImage = fixture.records[0].image;
+        fixture.resolver->failCommits = 2u;
         service.Serve(served, recorder);
-        const auto resolved = service.Find(key);
-        Require(resolved && resolved->fault == 0u, "allocation recovery did not retry the pending texture");
+        const auto other = service.Find(fixture.Key(1u));
+        Require(!service.Find(fixture.Key(0u)).has_value() && other && other->fault == 0u, "a temporary allocation error on one table record failed the draw, was cached as a texture fault or kept the other record out");
+        Require(service.Totals().deferredKeys == 2u, "the record whose allocation failed was not kept for a retry: " + std::to_string(service.Totals().deferredKeys) + " deferred");
+        service.Serve(served, recorder);
+        const auto retried = service.Find(fixture.Key(0u));
+        Require(retried && retried->fault == 0u, "allocation recovery did not retry the pending texture");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        fixture.resolver->remapDuringCommit = true;
+        service.Serve(served, recorder);
+        const auto resolved = service.Find(fixture.Key(0u));
+        Require(resolved && resolved->fault == 0u && service.Totals().deferredKeys == 1u, "a refusal made while the mapping changed failed the draw or was cached instead of resolved again");
         recorder.Sync();
     }
     {

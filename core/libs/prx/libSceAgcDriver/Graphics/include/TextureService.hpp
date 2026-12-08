@@ -121,6 +121,7 @@ public:
         std::uint64_t keptRefusals = 0;
         std::uint64_t misses = 0;
         std::uint64_t missesResolved = 0;
+        std::uint64_t deferredKeys = 0;
         std::uint64_t pagesChanged = 0;
         std::uint64_t recordsRead = 0;
         std::uint64_t recordsChanged = 0;
@@ -246,7 +247,7 @@ private:
     BindlessPrepared prepare(const DeviceImageKeys::Key& key);
     void completeTable(Tracked& table, Recorder& recorder, Lock& lock);
     void commitTable(Tracked& table, Recorder& recorder, Lock& lock, std::size_t limit);
-    void commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock);
+    std::size_t commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock);
     void install(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder);
     void place(const DeviceImageKeys::Key& key, BindlessResolution resolution, Recorder& recorder, std::uint64_t lastUsed);
     BindlessResolution take(const DeviceImageKeys::Key& key);

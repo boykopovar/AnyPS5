@@ -394,8 +394,9 @@ void TextureService::workerLoop() {
                 if (!committed && !missPending.empty()) {
                     auto prepared = std::exchange(missPending, {});
                     const auto before = prepared.size();
+                    std::size_t deferred = 0;
                     try {
-                        commitPrepared(prepared, *recorder, lock);
+                        deferred = commitPrepared(prepared, *recorder, lock);
                     } catch (...) {
                         const auto done = before - prepared.size();
                         totals.missesResolved += done;
@@ -403,8 +404,8 @@ void TextureService::workerLoop() {
                         missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
                         throw;
                     }
-                    totals.missesResolved += before;
-                    totals.workerCommitted += before;
+                    totals.missesResolved += before - deferred;
+                    totals.workerCommitted += before - deferred;
                 }
                 lock.unlock();
             }
@@ -701,8 +702,14 @@ void TextureService::replace(const DeviceImageKeys::Key& key, Recorder& recorder
     releaseResolution(old, recorder);
 }
 
-void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock) {
+std::size_t TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Recorder& recorder, Lock& lock) {
     std::size_t index = 0;
+    std::vector<BindlessPrepared> deferred;
+    const auto keepDeferred = [&] {
+        missPending.insert(missPending.end(), std::make_move_iterator(deferred.begin()), std::make_move_iterator(deferred.end()));
+        totals.deferredKeys += deferred.size();
+        return deferred.size();
+    };
     try {
         for (; index < prepared.size(); ++index) {
             auto& item = prepared[index];
@@ -714,15 +721,13 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
             }
             BindlessResolution resolution;
             std::string refusal = item.refusal;
+            bool retry = false;
             if (refusal.empty()) {
                 try {
                     resolution = settle(item);
                 } catch (const VulkanCallError& error) {
-                    if (error.AllocationFailed()) {
-                        lock.lock();
-                        throw;
-                    }
-                    refusal = error.what();
+                    if (error.AllocationFailed()) retry = true;
+                    else refusal = error.what();
                 } catch (const std::runtime_error& error) {
                     refusal = error.what();
                     resolution = {};
@@ -733,17 +738,23 @@ void TextureService::commitPrepared(std::vector<BindlessPrepared>& prepared, Rec
                 resolution = {};
                 const bool permanent = item.permanent && refusal == item.refusal;
                 const auto refusalSerial = item.refusal.empty() ? serial : item.mappingSerial;
-                Require(permanent || refusalSerial == memory->MappingSerial(), "the texture mapping changed during bindless key resolution");
-                resolution.value.fault = refuse(item.key, refusal, permanent);
+                retry = !permanent && refusalSerial != memory->MappingSerial();
+                if (!retry) resolution.value.fault = refuse(item.key, refusal, permanent);
+            }
+            if (retry) {
+                deferred.push_back(std::move(item));
+                continue;
             }
             install(item.key, std::move(resolution), recorder);
         }
     } catch (...) {
         if (!lock.owns_lock()) lock.lock();
         prepared.erase(prepared.begin(), prepared.begin() + static_cast<std::ptrdiff_t>(index));
+        keepDeferred();
         throw;
     }
     prepared.clear();
+    return keepDeferred();
 }
 
 void TextureService::commitTable(Tracked& tracked, Recorder& recorder, Lock& lock, std::size_t limit) {
@@ -987,14 +998,15 @@ void TextureService::resolveMisses(Recorder& recorder, Lock& lock) {
     stageMisses(lock);
     auto prepared = std::exchange(missPending, {});
     const auto before = prepared.size();
+    std::size_t deferred = 0;
     try {
-        commitPrepared(prepared, recorder, lock);
+        deferred = commitPrepared(prepared, recorder, lock);
     } catch (...) {
         totals.missesResolved += before - prepared.size();
         missPending.insert(missPending.begin(), std::make_move_iterator(prepared.begin()), std::make_move_iterator(prepared.end()));
         throw;
     }
-    totals.missesResolved += before;
+    totals.missesResolved += before - deferred;
 }
 
 void TextureService::refreshPerUse(std::span<const std::uint64_t> served, Recorder& recorder, Lock& lock) {
