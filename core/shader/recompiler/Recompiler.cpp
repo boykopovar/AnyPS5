@@ -416,11 +416,17 @@ IrProgram PrepareResourceProgram(const RecompileRequest& request, ShaderPreparat
         simplify();
     }
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled) program.Metadata().barycentricBuiltinsUnnormalized = request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst;
+    const auto hostInputs = stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !hostInterpolationFirst ? HostInterpolationChecker{}.HostInputs(program, *inputInfo.pixel) : 0u;
     if (stageKind == ShaderStageKind::Pixel && !translateOptions.fragmentShaderBarycentricEnabled && !HostInterpolationChecker{}.Lower(program, *inputInfo.pixel, request.target.fragmentBarycentricBuiltins && !hostInterpolationFirst, !hostInterpolationFirst)) {
         translateOptions.fragmentShaderBarycentricEnabled = true;
-        program = translator.Translate(decoded, cfg, translateOptions);
-        program.Metadata().barycentricEmulation = !hostInterpolationFirst;
-        simplify();
+        const auto translatePerVertex = [&](std::uint32_t inputs) {
+            translateOptions.hostInterpolatedInputs = inputs;
+            program = translator.Translate(decoded, cfg, translateOptions);
+            program.Metadata().barycentricEmulation = !hostInterpolationFirst;
+            simplify();
+        };
+        translatePerVertex(hostInputs);
+        if (hostInputs != 0u && !HostInterpolationChecker{}.LowerHostInputs(program, *inputInfo.pixel)) translatePerVertex(0u);
     }
 
     if (NanSpeculation().enabled) {

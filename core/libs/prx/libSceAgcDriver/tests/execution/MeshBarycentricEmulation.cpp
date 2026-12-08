@@ -48,6 +48,10 @@ alignas(256) constexpr std::array<std::uint32_t, 6> VertexValuePixelCode{
     0xc80a0000, 0xc80e0001, 0xc8120002, 0xf800180f, 0x04040302, 0xbf810000,
 };
 
+alignas(256) constexpr std::array<std::uint32_t, 5> InterpolatedBarycentricPixelCode{
+    0xc8080000, 0xc8090001, 0xf800180f, 0x02020100, 0xbf810000,
+};
+
 struct Vertex {
     std::array<float, 4> position;
     std::array<float, 4> color;
@@ -247,6 +251,28 @@ std::uint32_t CheckVertexValues() {
     return checked;
 }
 
+void CheckInterpolated() {
+    std::uint32_t checked = 0;
+    for (std::uint32_t y = 0; y < Height; ++y) {
+        for (std::uint32_t x = 0; x < Width; ++x) {
+            const auto expected = Barycentrics(x, y, false);
+            if (!expected.inside) continue;
+            const auto snapped = Barycentrics(x, y, true);
+            std::array<float, 3> reference{expected.perspective[1], expected.perspective[2], 0.0f};
+            std::array<float, 3> snappedReference{snapped.perspective[1], snapped.perspective[2], 0.0f};
+            for (std::size_t i = 0; i < 3; ++i) {
+                reference[2] += expected.perspective[i] * VertexValues[i];
+                snappedReference[2] += snapped.perspective[i] * VertexValues[i];
+            }
+            for (std::uint32_t channel = 0; channel < 3; ++channel) {
+                Require(MatchesEither(Pixel(x, y, channel), reference[channel], snappedReference[channel]), "interpolated input beside raw I/J: pixel (" + std::to_string(x) + ", " + std::to_string(y) + ") channel " + std::to_string(channel) + " is " + std::to_string(Pixel(x, y, channel)) + ", expected " + std::to_string(reference[channel]));
+            }
+            ++checked;
+        }
+    }
+    Require(checked > 200u, "interpolated input beside raw I/J: too few interior pixels were checked");
+}
+
 std::uint32_t CheckBarycentrics(const std::string& what, bool perspective) {
     std::uint32_t checked = 0;
     for (std::uint32_t y = 0; y < Height; ++y) {
@@ -298,6 +324,9 @@ int main() {
         result = Draw(*device, VertexValuePixelCode, perspective);
         Require(result.barycentricEmulation.active && result.fragmentParameters.size() == 1 && result.fragmentParameters[0].perVertex, "v_interp_mov of P10 and P20 did not emulate per-vertex parameters");
         const auto vertexValues = CheckVertexValues();
+        result = Draw(*device, InterpolatedBarycentricPixelCode, perspective);
+        Require(result.fragmentParameters.size() == 1 && !result.fragmentParameters[0].perVertex, "an input read only with v_interp_p1/p2 beside raw I/J was read per vertex");
+        CheckInterpolated();
         std::printf("mesh barycentric emulation tests passed: %u perspective and %u linear I/J pixels, %u raw vertex value pixels\n", smooth, noPerspective, vertexValues);
         return 0;
     } catch (const std::exception& error) {
