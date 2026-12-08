@@ -224,8 +224,10 @@ void DisplayWindow::UpdateTitle() {
         fpsWindowClosed = true;
     }
     if (WindowTitleUpdate::ShouldPush(frameNum, fpsWindowClosed)) {
-        char text[160];
-        std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)", title.value, currentFps, static_cast<unsigned long long>(frameNum));
+        WindowTitleUpdate::Pipelines pipelines;
+        AgcDriverPipelineBuildProgress_nid_no_patch(&pipelines.building, &pipelines.built, &pipelines.replayDone, &pipelines.replayTotal);
+        char text[256];
+        std::snprintf(text, sizeof(text), "%s | FPS: %.2f (%llu)%s", title.value, currentFps, static_cast<unsigned long long>(frameNum), WindowTitleUpdate::PipelineSuffix(pipelines).c_str());
         SDL_SetWindowTitle(window, text);
     }
     if (fullscreen) fullscreen->Refresh(MouseIsOpen_nid_no_patch());
