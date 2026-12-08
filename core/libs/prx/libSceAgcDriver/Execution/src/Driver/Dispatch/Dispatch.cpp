@@ -405,15 +405,8 @@ bool LiftOffsetTwins() {
 
 struct OffsetLiftState {
     std::filesystem::path path = OffsetLiftRecordPath();
-    OffsetLiftRegistry registry{path.empty() ? OffsetLiftRecord{} : LoadOffsetLiftRecord(path)};
+    OffsetLiftPlanner planner{path.empty() ? OffsetLiftRecord{} : LoadOffsetLiftRecord(path)};
     std::mutex mutex;
-    struct Known {
-        std::weak_ptr<const ShaderSnapshot> snapshot;
-        std::size_t codeOffset = 0;
-        std::vector<std::uint32_t> plan;
-    };
-    std::unordered_map<std::uint64_t, Known> known;
-    std::size_t recorded = 0;
 };
 
 OffsetLiftState& offsetLift() {
@@ -421,39 +414,43 @@ OffsetLiftState& offsetLift() {
     return state;
 }
 
-void saveOffsetLiftRecord(OffsetLiftState& state) {
-    if (state.path.empty() || !state.registry.TakeChanged()) return;
-    std::lock_guard lock(state.mutex);
-    if (!SaveOffsetLiftRecord(state.path, state.registry.Record())) std::fprintf(stderr, "[offset-lift] could not write the family record %s\n", state.path.string().c_str());
+void saveOffsetLiftRecord(OffsetLiftState& state) noexcept {
+    try {
+        if (state.path.empty() || !state.planner.Registry().TakeChanged()) return;
+        std::lock_guard lock(state.mutex);
+        if (!SaveOffsetLiftRecord(state.path, state.planner.Registry().Record())) std::fprintf(stderr, "[offset-lift] could not write the family record %s\n", state.path.string().c_str());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] could not write the family record (%s)\n", error.what());
+    }
 }
 
 std::vector<std::uint32_t> offsetLiftPlan(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address) {
     if (!LiftOffsetTwins() || snapshot->type != 0) return {};
-    auto& state = offsetLift();
-    {
-        std::lock_guard lock(state.mutex);
-        const auto found = state.known.find(address);
-        if (found != state.known.end() && found->second.codeOffset == codeOffset && found->second.snapshot.lock() == snapshot) return found->second.plan;
+    try {
+        auto& state = offsetLift();
+        auto result = state.planner.Plan(address, snapshot, codeOffset, std::span(snapshot->code).subspan(codeOffset));
+        saveOffsetLiftRecord(state);
+        if (result.failure) std::fprintf(stderr, "[offset-lift] 0x%llx: planning failed (%s); building it literal\n", static_cast<unsigned long long>(address), result.failure->c_str());
+        if (result.announce) {
+            const auto totals = state.planner.Registry().Totals();
+            std::fprintf(stderr, "[offset-lift] 0x%llx: lifting %zu load offsets (families seen: %zu, from the record: %zu, widened: %zu)\n", static_cast<unsigned long long>(address), result.plan.size(), totals.families, totals.fromRecord, totals.widenings);
+        }
+        return std::move(result.plan);
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] 0x%llx: planning failed (%s); building it literal\n", static_cast<unsigned long long>(address), error.what());
+        return {};
     }
-    auto plan = state.registry.Plan(address, std::span(snapshot->code).subspan(codeOffset));
-    saveOffsetLiftRecord(state);
-    std::lock_guard lock(state.mutex);
-    auto& known = state.known[address];
-    if (!plan.empty() && known.plan != plan) {
-        const auto totals = state.registry.Totals();
-        std::fprintf(stderr, "[offset-lift] 0x%llx: lifting %zu load offsets (families seen: %zu, from the record: %zu, widened: %zu)\n", static_cast<unsigned long long>(address), plan.size(), totals.families, totals.fromRecord, totals.widenings);
-    }
-    known = {snapshot, codeOffset, std::move(plan)};
-    return known.plan;
 }
 
-void refuseOffsetLift(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address, const std::string& reason) {
-    auto& state = offsetLift();
-    state.registry.Refuse(std::span(snapshot->code).subspan(codeOffset), reason.find("lift") != std::string::npos);
-    saveOffsetLiftRecord(state);
-    std::lock_guard lock(state.mutex);
-    state.known.erase(address);
-    std::fprintf(stderr, "[offset-lift] 0x%llx: the lifted build failed (%s); building its family literal\n", static_cast<unsigned long long>(address), reason.c_str());
+void refuseOffsetLift(const std::shared_ptr<const ShaderSnapshot>& snapshot, std::size_t codeOffset, std::uint64_t address, const std::string& reason) noexcept {
+    try {
+        auto& state = offsetLift();
+        state.planner.Refuse(address, std::span(snapshot->code).subspan(codeOffset), reason.find("lift") != std::string::npos);
+        saveOffsetLiftRecord(state);
+        std::fprintf(stderr, "[offset-lift] 0x%llx: the lifted build failed (%s); building its family literal\n", static_cast<unsigned long long>(address), reason.c_str());
+    } catch (const std::exception& error) {
+        std::fprintf(stderr, "[offset-lift] 0x%llx: could not refuse its family (%s)\n", static_cast<unsigned long long>(address), error.what());
+    }
 }
 
 }

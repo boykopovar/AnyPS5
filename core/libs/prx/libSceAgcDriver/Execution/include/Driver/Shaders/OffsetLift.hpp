@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <span>
@@ -63,6 +64,30 @@ private:
     std::unordered_set<std::uint64_t> refused;
     bool changed = false;
     Counts counts;
+};
+
+class OffsetLiftPlanner {
+public:
+    struct Result {
+        std::vector<std::uint32_t> plan;
+        bool announce = false;
+        std::optional<std::string> failure;
+    };
+    explicit OffsetLiftPlanner(OffsetLiftRecord record = {});
+    Result Plan(std::uint64_t address, const std::shared_ptr<const void>& owner, std::size_t codeOffset, std::span<const std::uint32_t> code);
+    void Refuse(std::uint64_t address, std::span<const std::uint32_t> code, bool forget);
+    OffsetLiftRegistry& Registry() { return registry; }
+
+private:
+    struct Known {
+        std::weak_ptr<const void> owner;
+        std::size_t codeOffset = 0;
+        std::size_t refusals = 0;
+        std::vector<std::uint32_t> plan;
+    };
+    OffsetLiftRegistry registry;
+    std::mutex mutex;
+    std::unordered_map<std::uint64_t, Known> known;
 };
 
 }
