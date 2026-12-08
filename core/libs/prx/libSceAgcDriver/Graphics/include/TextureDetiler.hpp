@@ -2,8 +2,11 @@
 #define CORE_LIBS_PRX_LIBSCEAGCDRIVER_GRAPHICS_INCLUDE_TEXTUREDETILER_HPP
 
 #include <array>
+#include <atomic>
+#include <functional>
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureTiling.hpp"
 #include <cstddef>
 #include <cstdint>
@@ -45,6 +48,7 @@ namespace AgcDriver::Graphics {
         ~TextureDetiler();
         TextureDetiler(const TextureDetiler&) = delete;
         TextureDetiler& operator=(const TextureDetiler&) = delete;
+        void DispatchBc1Decode(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, const TileMipLayout& layout);
 
         // Detiles `source` (tiled) into `destination` (linear), or with `retile` writes linear `source`
         // into tiled `destination`; offsets always refer to the respective buffers, and `window`
@@ -52,16 +56,30 @@ namespace AgcDriver::Graphics {
         // leaving the other elements of both buffers alone.
         void Dispatch(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, bool thick = false, const DetileWindow& window = {});
         void DispatchImage(VkCommandBuffer commands, TextureTileMode tileMode, std::uint32_t elementBytes, VkBuffer tiled, std::uint64_t tiledOffset, VkImageView view, const TileMipLayout& layout, bool retile = false, std::uint32_t slice = 0, const DetileWindow& window = {});
-        void DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, bool depthToFloat = false);
+        void DispatchRepack(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint64_t bytes, TextureRepack repack = TextureRepack::Float10_11_11);
         static VkFormat ImageElementFormat(std::uint32_t elementBytes);
+        static bool UsesWordGroups(bool wordGroupsFaulty, std::uint32_t elementBytes, bool equation, bool retile, bool image);
+        struct WordGroupProbeResult {
+            std::uint32_t mismatches = 0;
+            std::uint32_t compared = 0;
+        };
+        static WordGroupProbeResult ProbeWordGroups(const Context& context);
         // Recycles the descriptor sets of the previous batch; call before recording a new command batch.
         void BeginBatch();
         void DispatchCmaskClear(VkCommandBuffer commands, VkBuffer cmask, std::uint64_t cmaskOffset, std::size_t cmaskBytes, VkImageView view, std::uint32_t width, std::uint32_t height, std::uint32_t elementBytes, const std::array<std::uint32_t, 2>& clearWords, bool write);
         std::uint32_t CmaskErrors();
         void DispatchMultisampleReadback(VkCommandBuffer commands, VkFormat format, VkBuffer destination, std::uint64_t offset, std::uint64_t bytes, VkImageView arrayView, std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::uint32_t fragments, std::uint32_t firstElement, std::uint32_t elements);
         void DispatchMultisampleImage(VkCommandBuffer commands, std::uint32_t elementBytes, VkBuffer source, std::uint64_t offset, std::uint64_t bytes, VkImageView arrayView, std::uint32_t width, std::uint32_t height, std::uint32_t layers, std::uint32_t fragments, std::uint32_t firstElement, std::uint32_t elements);
+        void DispatchDepthConvert(VkCommandBuffer commands, VkBuffer source, std::uint64_t sourceOffset, VkBuffer destination, std::uint64_t destinationOffset, std::uint32_t width, std::uint32_t rows, std::uint32_t sourceRowPitchBytes, std::uint32_t destinationRowPitchBytes, VkFormat depthFormat, bool toDepth, const std::function<void(std::function<void()>)>& registerValidation);
+        void BeginStandaloneBatch();
+        void EndStandaloneBatch();
 
     private:
+        friend struct TextureDetilerTestAccess;
+        struct Retired {};
+        TextureDetiler(const Context& context, Retired);
+        void adopt(TextureDetiler& other) noexcept;
+        bool retireToRecorders() noexcept;
         VkPipeline multisampleReadbackPipeline(std::uint32_t elementBytes, bool depth);
         VkPipeline multisampleUploadPipeline(std::uint32_t elementBytes);
         VkPipeline pipeline(TextureTileMode tileMode, std::uint32_t elementBytes, bool retile, bool thick, bool image = false);
@@ -69,6 +87,7 @@ namespace AgcDriver::Graphics {
         struct DescriptorRing {
             std::vector<VkDescriptorPool> pools;
             std::vector<std::uint64_t> serials;
+            std::vector<bool> standaloneUsers;
             std::size_t current = 0;
             std::uint32_t used = 0;
         };
@@ -81,6 +100,7 @@ namespace AgcDriver::Graphics {
         VkDescriptorSetLayout descriptorLayout = VK_NULL_HANDLE;
         VkPipelineLayout pipelineLayout = VK_NULL_HANDLE;
         VkShaderModule module = VK_NULL_HANDLE;
+        VkPipeline bc1DecodePipeline = VK_NULL_HANDLE;
         std::vector<std::pair<std::uint32_t, VkPipeline>> pipelines;
         std::vector<std::pair<std::uint32_t, GcnTileGeometry>> gcnGeometries;
         std::uint32_t layerBankXor(TextureTileMode tileMode, std::uint32_t elementBytes, const TileMipLayout& layout, std::uint32_t layer);
@@ -104,6 +124,13 @@ namespace AgcDriver::Graphics {
         std::vector<std::pair<std::uint32_t, VkPipeline>> readbackPipelines;
         DescriptorRing readbackDescriptorSets;
         VkShaderModule multisampleUploadModule = VK_NULL_HANDLE;
+        VkShaderModule depthConvertModule = VK_NULL_HANDLE;
+        VkPipeline depthConvertPipeline = VK_NULL_HANDLE;
+        VkDescriptorSetLayout depthConvertDescriptorLayout = VK_NULL_HANDLE;
+        VkPipelineLayout depthConvertPipelineLayout = VK_NULL_HANDLE;
+        DescriptorRing depthConvertDescriptorSets;
+        std::atomic<std::uint32_t> standaloneBatches{0};
+        std::vector<std::pair<Recorder*, std::uint64_t>> recorders;
     };
 
 }

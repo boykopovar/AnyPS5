@@ -15,18 +15,33 @@
 #include "spirv-tools/libspirv.hpp"
 #endif
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdint>
 #include <exception>
+#include <filesystem>
 #include <fstream>
 #include <sstream>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <vector>
+#ifdef _WIN32
+#include <windows.h>
+#include <shellapi.h>
+#endif
 
 namespace {
 
-std::string ReadText(const char* path) {
+std::string Display(const std::filesystem::path& path) {
+    try {
+        return path.string();
+    } catch (const std::exception&) {
+        return "(unprintable path)";
+    }
+}
+
+std::string ReadText(const std::filesystem::path& path) {
     std::ifstream file(path, std::ios::binary);
     std::ostringstream stream;
     stream << file.rdbuf();
@@ -58,20 +73,22 @@ bool g_ldsLockFences = false;
 bool g_deviceAtomicWorkgroupMemoryBarriers = false;
 bool g_shaderFma = false;
 bool g_f16HostNans = false;
+bool g_spannedShuffleThroughMemory = false;
+bool g_twoLaneSpanReadInline = false;
 bool g_shaderInt16 = false;
 bool g_code = false;
 bool g_float16WidenNans = false;
 bool g_float16NarrowNans = false;
 
-bool OutputSpirv(const char* path, std::span<const std::uint32_t> spirv) {
+bool OutputSpirv(const std::filesystem::path& path, std::span<const std::uint32_t> spirv) {
     if (g_spirv) {
-        std::string name(path);
-        name = name.substr(name.find_last_of("/\\") + 1) + ".spv";
+        auto name = path.filename();
+        name += ".spv";
         std::ofstream file(name, std::ios::binary);
         file.write(reinterpret_cast<const char*>(spirv.data()), static_cast<std::streamsize>(spirv.size_bytes()));
         file.close();
         if (!file) {
-            std::printf("  could not write %s\n", name.c_str());
+            std::printf("  could not write %s\n", Display(name).c_str());
             return false;
         }
     }
@@ -91,7 +108,7 @@ bool OutputSpirv(const char* path, std::span<const std::uint32_t> spirv) {
     return true;
 }
 
-bool Replay(const char* path) {
+bool Replay(const std::filesystem::path& path) {
     auto request = ShaderRecompiler::RequestSerializer{}.Deserialize(ReadText(path));
     if (g_maintenance8) request.request.target.nonConstantImageOffsets = true;
     if (g_robust2) request.request.target.robustBufferAccess2 = true;
@@ -100,6 +117,8 @@ bool Replay(const char* path) {
     if (g_ldsLockFences) request.request.target.ldsLockFences = true;
     if (g_deviceAtomicWorkgroupMemoryBarriers) request.request.target.deviceAtomicWorkgroupMemoryBarriers = true;
     if (g_f16HostNans) request.request.target.float16HostNans = true;
+    if (g_spannedShuffleThroughMemory) request.request.target.spannedShuffleThroughMemory = true;
+    if (g_twoLaneSpanReadInline) request.request.target.twoLaneSpanReadInline = true;
     if (g_shaderFma) {
         request.supportedCapabilities.push_back(spv::CapabilityFMAKHR);
         request.supportedExtensions.push_back("SPV_KHR_fma");
@@ -112,7 +131,7 @@ bool Replay(const char* path) {
     }
     if (g_float16WidenNans) request.request.target.float16WidenNans = true;
     if (g_float16NarrowNans) request.request.target.float16NarrowNans = true;
-    std::printf("%s: %zu code words, %zu user data, %zu memory regions, wave%u\n", path, request.request.shader.code.size(), request.request.context.userData.size(), request.request.context.memory.size(), request.request.context.waveSize);
+    std::printf("%s: %zu code words, %zu user data, %zu memory regions, wave%u\n", Display(path).c_str(), request.request.shader.code.size(), request.request.context.userData.size(), request.request.context.memory.size(), request.request.context.waveSize);
     if (request.request.context.compute.has_value()) {
         const auto& compute = *request.request.context.compute;
         std::printf("  compute: threads %ux%ux%u, lds %u dwords, group ids %d%d%d, tg size %d, thread id components %u\n", compute.numThreads[0], compute.numThreads[1], compute.numThreads[2], compute.ldsSizeDwords, compute.groupIdEnable[0], compute.groupIdEnable[1], compute.groupIdEnable[2], compute.tgSizeEnable, compute.threadIdComponentCount);
@@ -138,6 +157,21 @@ bool Replay(const char* path) {
                 for (std::size_t i = 0; i < linked[index].userData.size(); ++i) std::printf("    user[%zu] = 0x%08x\n", i, linked[index].userData[i]);
             }
         }
+        if (context.pixel.has_value()) {
+            const auto& pixel = *context.pixel;
+            std::printf("  pixel: %u interpolators, SPI_PS_INPUT_ADDR 0x%08x, front face %s\n", pixel.interpolatorCount, pixel.inputAddr, !pixel.frontFace ? "unused" : pixel.frontFaceAllBits ? "all bits" : "float");
+            for (std::uint32_t i = 0; i < std::min<std::uint32_t>(pixel.interpolatorCount, static_cast<std::uint32_t>(pixel.interpolatorSettings.size())); ++i) std::printf("    SPI_PS_INPUT_CNTL_%u = 0x%08x\n", i, pixel.interpolatorSettings[i]);
+        }
+        if (context.vertex.has_value()) {
+            const auto& vertex = *context.vertex;
+            const auto count = std::min<std::uint32_t>(vertex.resourcesNum, ShaderRecompiler::ShaderVertexStageInfo::MaxResources);
+            std::printf("  vertex: %u fetched resources, fetch embedded %s\n", vertex.resourcesNum, vertex.fetchEmbedded ? "yes" : "no");
+            for (std::uint32_t i = 0; i < count; ++i) {
+                const auto& words = vertex.resources[i].fields;
+                const auto& destination = vertex.resourcesDst[i];
+                std::printf("    resource %u: V# %08x %08x %08x %08x, attribute %d, VGPR %d count %d, fetch index %u\n", i, words[0], words[1], words[2], words[3], destination.attrId, destination.registerStart, destination.registersNum, destination.fetchIndex);
+            }
+        }
         for (const auto& region : context.memory) {
             char name[96];
             std::snprintf(name, sizeof(name), "mem_%llx_%llx.bin", static_cast<unsigned long long>(request.request.shader.codeAddress), static_cast<unsigned long long>(region.guestAddress));
@@ -149,28 +183,29 @@ bool Replay(const char* path) {
         }
     }
     if (g_code) {
-        std::string name(path);
-        name = name.substr(name.find_last_of("/\\") + 1) + ".code";
+        auto name = path.filename();
+        name += ".code";
         const auto& code = request.request.shader.code;
         std::ofstream file(name, std::ios::binary);
         file.write(reinterpret_cast<const char*>(code.data()), static_cast<std::streamsize>(code.size() * sizeof(code[0])));
         if (!file) {
-            std::printf("  could not write %s\n", name.c_str());
+            std::printf("  could not write %s\n", Display(name).c_str());
             return false;
         }
-        std::printf("  code -> %s\n", name.c_str());
+        std::printf("  code -> %s\n", Display(name).c_str());
         if (request.request.graphics.has_value()) {
             const auto& linked = request.request.graphics->linkedPrograms;
             for (std::size_t index = 0; index < linked.size(); ++index) {
-                const auto linkedName = name + ".linked" + std::to_string(index);
+                auto linkedName = name;
+                linkedName += ".linked" + std::to_string(index);
                 const auto& linkedCode = linked[index].binary.code;
                 std::ofstream linkedFile(linkedName, std::ios::binary);
                 linkedFile.write(reinterpret_cast<const char*>(linkedCode.data()), static_cast<std::streamsize>(linkedCode.size() * sizeof(linkedCode[0])));
                 if (!linkedFile) {
-                    std::printf("  could not write %s\n", linkedName.c_str());
+                    std::printf("  could not write %s\n", Display(linkedName).c_str());
                     return false;
                 }
-                std::printf("  linked program %zu (stage %u, 0x%llx) -> %s\n", index, static_cast<unsigned>(linked[index].binary.stage), static_cast<unsigned long long>(linked[index].binary.codeAddress), linkedName.c_str());
+                std::printf("  linked program %zu (stage %u, 0x%llx) -> %s\n", index, static_cast<unsigned>(linked[index].binary.stage), static_cast<unsigned long long>(linked[index].binary.codeAddress), Display(linkedName).c_str());
             }
         }
     }
@@ -203,7 +238,7 @@ bool Replay(const char* path) {
     }
     if (g_prepare || g_materialize) {
         const char* phase = "prepare";
-        try {
+        for (bool retried = false;; retried = true) try {
             const auto handle = ShaderRecompiler::PrepareShader(request.request);
             std::printf("  prepared: %zu SPIR-V words\n", ShaderRecompiler::GetPreparedArtifact(*handle).spirv.size());
             if (g_materialize) {
@@ -220,6 +255,12 @@ bool Replay(const char* path) {
                 return OutputSpirv(path, result->spirv);
             }
             return OutputSpirv(path, ShaderRecompiler::GetPreparedArtifact(*handle).spirv);
+        } catch (const ShaderRecompiler::NanSpeculationRetry& retry) {
+            if (retried) {
+                std::printf("  %s failed after the retry: %s\n", phase, FirstLine(retry.what()).c_str());
+                return false;
+            }
+            std::printf("  %s failed with speculation, preparing again without it\n", phase);
         } catch (const std::exception& error) {
             std::printf("  %s failed: %s\n", phase, FirstLine(error.what()).c_str());
             return false;
@@ -248,96 +289,119 @@ bool Replay(const char* path) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2) {
-        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
+#ifdef _WIN32
+    int wideCount = 0;
+    wchar_t** wide = CommandLineToArgvW(GetCommandLineW(), &wideCount);
+    if (wide == nullptr) return 2;
+    const std::vector<std::filesystem::path> paths(wide, wide + wideCount);
+    LocalFree(wide);
+#else
+    const std::vector<std::filesystem::path> paths(argv, argv + argc);
+#endif
+    std::vector<std::string> arguments;
+    for (const auto& path : paths) {
+        std::string argument;
+        for (const auto unit : path.native()) argument.push_back(static_cast<unsigned>(unit) < 0x80 ? static_cast<char>(unit) : '\x7f');
+        arguments.push_back(std::move(argument));
+    }
+    if (arguments.size() < 2) {
+        std::fprintf(stderr, "usage: agc_shader_replay [--dis] [--asm] [--cfg] [--mem] [--spv] [--prepare] [--materialize] [--code] [--maintenance8] [--robust2] [--wave-lds-memory-barriers] [--device-scope-lds-memory-barriers] [--lds-lock-fences] [--device-atomic-workgroup-memory-barriers] [--shader-fma] [--shader-int16] [--f16-widen-nans] [--f16-narrow-nans] [--f16-host-nans] [--spanned-shuffle-memory] [--two-lane-span-read-inline] <shader.req>...\n  the driver writes shader_<address>.req files when APS5_DUMP_SHADERS is set; shader_<address>.prepare.req holds a request whose preparation failed before any resource capture, so replay it with --prepare\n");
         return 2;
     }
     int failures = 0;
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) == "--gcn") {
+    for (std::size_t i = 1; i < arguments.size(); ++i) {
+        if (arguments[i] == "--gcn") {
             ShaderRecompiler::SetGcnGuestShaders(true);
             continue;
         }
-        if (std::string(argv[i]) == "--dis") {
+        if (arguments[i] == "--dis") {
             g_disassemble = true;
             continue;
         }
-        if (std::string(argv[i]) == "--asm") {
+        if (arguments[i] == "--asm") {
             g_assembly = true;
             continue;
         }
-        if (std::string(argv[i]) == "--cfg") {
+        if (arguments[i] == "--cfg") {
             g_graph = true;
             continue;
         }
-        if (std::string(argv[i]) == "--maintenance8") {
+        if (arguments[i] == "--maintenance8") {
             g_maintenance8 = true;
             continue;
         }
-        if (std::string(argv[i]) == "--robust2") {
+        if (arguments[i] == "--robust2") {
             g_robust2 = true;
             continue;
         }
-        if (std::string(argv[i]) == "--wave-lds-memory-barriers") {
+        if (arguments[i] == "--wave-lds-memory-barriers") {
             g_waveLdsMemoryBarriers = true;
             continue;
         }
-        if (std::string(argv[i]) == "--device-scope-lds-memory-barriers") {
+        if (arguments[i] == "--device-scope-lds-memory-barriers") {
             g_deviceScopeLdsMemoryBarriers = true;
             continue;
         }
-        if (std::string(argv[i]) == "--lds-lock-fences") {
+        if (arguments[i] == "--lds-lock-fences") {
             g_ldsLockFences = true;
             continue;
         }
-        if (std::string(argv[i]) == "--device-atomic-workgroup-memory-barriers") {
+        if (arguments[i] == "--device-atomic-workgroup-memory-barriers") {
             g_deviceAtomicWorkgroupMemoryBarriers = true;
             continue;
         }
-        if (std::string(argv[i]) == "--shader-fma") {
+        if (arguments[i] == "--shader-fma") {
             g_shaderFma = true;
             continue;
         }
-        if (std::string(argv[i]) == "--shader-int16") {
+        if (arguments[i] == "--shader-int16") {
             g_shaderInt16 = true;
             continue;
         }
-        if (std::string(argv[i]) == "--f16-widen-nans") {
+        if (arguments[i] == "--f16-widen-nans") {
             g_float16WidenNans = true;
             continue;
         }
-        if (std::string(argv[i]) == "--f16-narrow-nans") {
+        if (arguments[i] == "--f16-narrow-nans") {
             g_float16NarrowNans = true;
             continue;
         }
-        if (std::string(argv[i]) == "--f16-host-nans") {
+        if (arguments[i] == "--f16-host-nans") {
             g_f16HostNans = true;
             continue;
         }
-        if (std::string(argv[i]) == "--mem") {
+        if (arguments[i] == "--spanned-shuffle-memory") {
+            g_spannedShuffleThroughMemory = true;
+            continue;
+        }
+        if (arguments[i] == "--two-lane-span-read-inline") {
+            g_twoLaneSpanReadInline = true;
+            continue;
+        }
+        if (arguments[i] == "--mem") {
             g_memory = true;
             continue;
         }
-        if (std::string(argv[i]) == "--code") {
+        if (arguments[i] == "--code") {
             g_code = true;
             continue;
         }
-        if (std::string(argv[i]) == "--prepare") {
+        if (arguments[i] == "--prepare") {
             g_prepare = true;
             continue;
         }
-        if (std::string(argv[i]) == "--materialize") {
+        if (arguments[i] == "--materialize") {
             g_materialize = true;
             continue;
         }
-        if (std::string(argv[i]) == "--spv") {
+        if (arguments[i] == "--spv") {
             g_spirv = true;
             continue;
         }
         try {
-            if (!Replay(argv[i])) ++failures;
+            if (!Replay(paths[i])) ++failures;
         } catch (const std::exception& error) {
-            std::printf("%s: could not load request: %s\n", argv[i], FirstLine(error.what()).c_str());
+            std::printf("%s: could not load request: %s\n", Display(paths[i]).c_str(), FirstLine(error.what()).c_str());
             ++failures;
         }
     }
