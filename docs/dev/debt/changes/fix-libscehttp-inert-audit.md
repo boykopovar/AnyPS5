@@ -22,11 +22,9 @@
 
 ## change [sceHttpDbgEnableProfile](
 
-- [sceHttpDbgEnableProfile](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - correct as it is: in the 13.60 module (see The 13.60 libSceHttp module below) the body at `0xc190` is a single `ret`, so it reads no argument and sets no result; the 0 returned here is one value of that unset register.
+- [sceHttpDbgEnableProfile](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - returns 0. The 13.60 body at `0xc190` is a single `ret` that sets no result, so the console return value is not defined here. Its signature remains unverified.
 
-## change [sceHttpDbgSetPrintf](
-
-- [sceHttpDbgSetPrintf](../../../core/libs/prx/libSceHttp/Export.cpp) (libSceHttp) - correct as `return 0`: in the 13.60 module the body at `0xc1b0` is `xor eax, eax; ret`, so it reads no argument and keeps no callback.
+## remove [sceHttpDbgSetPrintf](
 
 ## remove [sceHttpSetConnectTimeOut](
 
