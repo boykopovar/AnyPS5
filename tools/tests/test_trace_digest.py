@@ -516,6 +516,8 @@ class TraceDigestTests(unittest.TestCase):
         invalid.append((dict(SUMMARY, transfer_bytes={"bus_copy": 1}), "unknown reasons: 'bus_copy'"))
         invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 1, "total": 2}), "total must equal"))
         invalid.append((dict(SUMMARY, transfer_bytes={"total": 1}), "total must equal"))
+        invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 1}), "transfer_bytes has no total"))
+        invalid.append((dict(SUMMARY, transfer_bytes={}), "transfer_bytes has no total"))
         invalid.append((dict(SUMMARY, transfer_bytes={"staging_copy_in": 10 ** 400}), "transfer_bytes must map"))
         cases = [(record, message, output) for record, message in invalid for output in ([], ["--json"])]
         cases.append((dict(SUMMARY, presents="4", transfer_bytes={"total": 0}), "presents must be", []))
@@ -1878,6 +1880,13 @@ class IntervalSchemaTests(unittest.TestCase):
         with self.assertRaises(ValueError) as caught:
             trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes={"\x1b[2Jbus\n": 1, "other": 1}))
         self.assertEqual(str(caught.exception), r"transfer_bytes has unknown reasons: '\x1b[2Jbus\n', 'other'")
+
+    def test_transfer_bytes_without_total_are_rejected(self):
+        for transfers in ({"staging_copy_in": 1}, dict.fromkeys(trace_digest.TRANSFER_REASONS, 0), {}):
+            with self.subTest(transfers=transfers):
+                with self.assertRaises(ValueError) as caught:
+                    trace_digest.validate_interval(interval_line(0, 1, 20, 1, transfer_bytes=transfers))
+                self.assertEqual(str(caught.exception), "transfer_bytes has no total")
 
     def test_invalid_percentile_values_are_rejected(self):
         for field in ("p50", "p90", "p99", "max"):

@@ -134,7 +134,9 @@ def validate_transfer_bytes(record):
     unknown = sorted(set(transfers) - {*TRANSFER_REASONS, "total"})
     if unknown:
         raise ValueError(f"transfer_bytes has unknown reasons: {', '.join(map(repr, unknown))}")
-    if "total" in transfers and transfers["total"] != sum(value for name, value in transfers.items() if name != "total"):
+    if "total" not in transfers:
+        raise ValueError("transfer_bytes has no total")
+    if transfers["total"] != sum(value for name, value in transfers.items() if name != "total"):
         raise ValueError("transfer_bytes total must equal the sum of its reasons")
 
 
