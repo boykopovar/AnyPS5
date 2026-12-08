@@ -355,6 +355,12 @@ def collect_docs(source, output, revision=None):
         if not source.is_relative_to(ROOT):
             raise ValueError("Documentation must be inside the checkout when using --revision")
         try:
+            checkout = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD"], encoding="ascii").strip()
+        except subprocess.CalledProcessError as error:
+            raise ValueError("Cannot read the documentation checkout's HEAD") from error
+        if checkout != revision:
+            raise ValueError("Documentation release revision must match the checkout's HEAD")
+        try:
             submodule_links = release_submodule_links(revision)
         except (configparser.Error, subprocess.CalledProcessError) as error:
             raise ValueError(f"Cannot read submodule links at {revision}: {error}") from error
@@ -433,7 +439,9 @@ def main(argv=None):
     parser.add_argument("--build", type=Path)
     parser.add_argument("--version")
     parser.add_argument("--revision", help="full commit SHA for web bundles or standalone documentation links")
-    parser.add_argument("--docs", type=Path)
+    parser.add_argument("--docs", type=Path,
+                        help="collect Markdown files from this directory. With --revision, use a clean checkout of "
+                        "that commit and set GITHUB_REPOSITORY to its GitHub repository when packaging a fork")
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:

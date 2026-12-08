@@ -2482,6 +2482,29 @@ class ReleaseMainTests(unittest.TestCase):
             actual = (output / "guide.md").read_text(encoding="utf-8").splitlines(keepends=True)
             self.assertEqual(actual, expected)
 
+    def test_release_docs_rejects_revision_from_another_checkout_commit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            docs = root / "docs"
+            docs.mkdir()
+            (docs / "guide.md").write_text("# Guide\n", encoding="utf-8")
+            git = ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+            subprocess.run([*git, "init", "--quiet"], check=True)
+            subprocess.run([*git, "add", "docs"], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "original guide"], check=True)
+            revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            (docs / "guide.md").write_text("[Usage](usage.md)\n", encoding="utf-8")
+            (docs / "usage.md").write_text("# Usage\n", encoding="utf-8")
+            subprocess.run([*git, "add", "docs"], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "link to usage"], check=True)
+            output = root / "out"
+            stderr = io.StringIO()
+            with patch.object(package_release, "ROOT", root), contextlib.redirect_stderr(stderr), self.assertRaises(SystemExit) as error:
+                package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision])
+            self.assertEqual(error.exception.code, 2)
+            self.assertIn("must match the checkout's HEAD", stderr.getvalue())
+            self.assertFalse(output.exists())
+
     def test_main_reports_packaging_error_via_parser_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"
