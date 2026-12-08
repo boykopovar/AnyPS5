@@ -62,8 +62,6 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
-#include <stdexcept>
-#include <string>
 
 namespace {
 
@@ -80,7 +78,7 @@ void SetStatus(std::uint32_t* status, std::uint32_t value) {
 constexpr std::size_t UuidBytes = 16;
 
 [[noreturn]] void InvalidUuidAddress(const char* function) {
-    throw std::invalid_argument(std::string(function) + ": invalid guest address");
+    GuestFault_nid_no_patch(function);
 }
 
 void ReadGuestUuid(GuestUuid* destination, const void* source, const char* function) {

@@ -36,8 +36,8 @@ template <typename Call>
 static bool Throws(Call call) {
     try {
         call();
-    } catch (const std::invalid_argument&) {
-        return true;
+    } catch (const std::runtime_error& error) {
+        return std::strstr(error.what(), "faults on") != nullptr;
     }
     return false;
 }
