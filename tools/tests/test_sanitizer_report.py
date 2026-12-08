@@ -515,7 +515,7 @@ class RepositoryKnownFailuresTests(unittest.TestCase):
         self.assertIsInstance(sanitizer_report.load_known(KNOWN_FAILURES, list(sanitizer_report.SANITIZERS)), dict)
 
     def test_entries_stay_sorted_by_test_name(self):
-        names = [line.split(None, 1)[0] for line in KNOWN_FAILURES.read_text(encoding="utf-8").splitlines() if line.strip()]
+        names = [line.split(None, 1)[0] for line in KNOWN_FAILURES.read_text(encoding="utf-8-sig").split("\n") if line.strip()]
         self.assertEqual(names, sorted(names))
 
 
