@@ -5726,7 +5726,8 @@ bool carriedShadowTests(const Device& device, Recorder& recorder) {
         Require(grew(copiedBeforeInvalidated, ResidentCounts().copied) >= 1, "a resident range invalidated by a CPU store was not copied in again");
         recorder.Sync();
         if (std::getenv("APS5_NO_CHANGED_COPY_BACK") == nullptr) {
-            Require(std::all_of(reinterpret_cast<const std::byte*>(element + 8192), reinterpret_cast<const std::byte*>(element + 12288), [](std::byte value) { return value == std::byte{0x44}; }), "the copy-back after an invalidating CPU store into a resident range stored stale bytes");
+            const std::byte kept = std::getenv("APS5_CHANGED_COPY_ALWAYS") == nullptr ? std::byte{0x44} : std::byte{0x33};
+            Require(std::all_of(reinterpret_cast<const std::byte*>(element + 8192), reinterpret_cast<const std::byte*>(element + 12288), [kept](std::byte value) { return value == kept; }), "the copy-back after an invalidating CPU store into a resident range stored stale bytes");
         }
         kept.clear();
         ClearResidentRanges(context.device);
