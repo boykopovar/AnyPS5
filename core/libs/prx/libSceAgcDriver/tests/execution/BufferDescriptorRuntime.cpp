@@ -101,7 +101,7 @@ void Run(AgcDriver::VulkanDevice& device, bool registrationModules, bool coheren
         device.WaitIdle();
         for (std::uint32_t lane = 0; lane < Lanes; ++lane) {
             std::uint32_t expected = 0;
-            if (test.present && lane * 4u + 4u <= test.records) std::memcpy(&expected, Input.data() + test.baseOffset + lane * 4u, sizeof(expected));
+            if (test.present && lane * 4u + 4u <= test.records) std::memcpy(&expected, Input.data() + (test.baseOffset & ~3u) + lane * 4u, sizeof(expected));
             Require(Output[lane] == expected, "buffer descriptor runtime, " + mode + ", " + test.name + ": lane " + std::to_string(lane) + " is " + Hex(Output[lane]) + ", expected " + Hex(expected));
         }
     }
@@ -265,6 +265,26 @@ void ScalarReads(AgcDriver::VulkanDevice& device) {
     device.Dispatch(nullResult, 1, 1, 1);
     device.WaitIdle();
     Require(std::all_of(Output.begin(), Output.end(), [](std::uint32_t word) { return word == 0u; }), "scalar read through a null V# after a store through an oversized V# returned " + Hex(Output[0]));
+    if (!device.graphicsContext().nullDescriptors) {
+        std::puts("nullDescriptor unavailable: oversized reads after an oversized store not tested");
+        GuestAllocations::Mutation().Remove(Input.data());
+        return;
+    }
+    auto otherOversized = BufferDescriptor(reinterpret_cast<const void*>(std::uintptr_t{0x20000000000u}), 0xffffffffu);
+    otherOversized[1] |= 2u << 16u;
+    for (const auto& [descriptor, which] : {std::pair{oversized, "the same"}, std::pair{otherOversized, "another"}}) {
+        std::copy(descriptor.begin(), descriptor.end(), userData.begin());
+        for (const auto& [code, path] : {std::pair{std::span<const std::uint32_t>(scalarCode), "scalar"}, std::pair{std::span<const std::uint32_t>(Code), "vector"}}) {
+            request.shader.code = code;
+            request.shader.codeAddress = reinterpret_cast<std::uintptr_t>(code.data());
+            Output.fill(Fill);
+            const auto readResult = ShaderRecompiler::Recompile(request);
+            device.Dispatch(readResult, 1, 1, 1);
+            device.WaitIdle();
+            const auto nonzero = std::find_if(Output.begin(), Output.end(), [](std::uint32_t word) { return word != 0u; });
+            if (nonzero != Output.end()) throw std::runtime_error(std::string(path) + " read through " + which + " oversized V# after a store through an oversized V# returned " + Hex(*nonzero));
+        }
+    }
     GuestAllocations::Mutation().Remove(Input.data());
 }
 
