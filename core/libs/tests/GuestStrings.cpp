@@ -323,6 +323,41 @@ static bool CheckDirnameLengths() {
     return passed;
 }
 
+static void CheckDirnameGuestPath() {
+    std::size_t page = 0;
+    char* memory = nullptr;
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    page = info.dwPageSize;
+    memory = static_cast<char*>(VirtualAlloc(nullptr, 2 * page, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
+    Require(memory != nullptr);
+    DWORD previous = 0;
+    Require(VirtualProtect(memory + page, page, PAGE_NOACCESS, &previous) != 0);
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    page = static_cast<std::size_t>(size);
+    memory = static_cast<char*>(mmap(nullptr, 2 * page, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
+    Require(memory != MAP_FAILED);
+    Require(mprotect(memory + page, page, PROT_NONE) == 0);
+#endif
+    char* path = memory + page - 4;
+    std::memcpy(path, "/a", 3);
+    *__error_nid_postfix() = 71;
+    Require(std::strcmp(dirname_nid_postfix(path), "/") == 0 && *__error_nid_postfix() == 71);
+    const std::string deep = std::string(500, 'd') + "/leaf";
+    Require(std::strcmp(dirname_nid_postfix(deep.c_str()), std::string(500, 'd').c_str()) == 0);
+    const char* previousResult = dirname_nid_postfix("keep/value");
+    *__error_nid_postfix() = 0;
+    Require(dirname_nid_postfix(reinterpret_cast<const char*>(0x10)) == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
+#ifdef _WIN32
+    VirtualFree(memory, 0, MEM_RELEASE);
+#else
+    munmap(memory, 2 * page);
+#endif
+}
+
 static void CheckBcopy() {
     constexpr std::array<unsigned char, 12> original = {0, 17, 34, 51, 68, 85, 102, 119, 136, 153, 170, 187};
     for (std::size_t source = 0; source < original.size(); ++source) {
@@ -456,6 +491,7 @@ int main() {
     CheckStrtonum();
     CheckBcopy();
     if (!CheckDirnameLengths()) return 1;
+    CheckDirnameGuestPath();
     CheckCharacterConversionInSearches();
     CheckStrnlenSBounds();
     CheckBoundsCheckedFunctions();
@@ -479,6 +515,8 @@ int main() {
     Require(std::strcmp(dirname_nid_postfix(absolute), "/one") == 0);
     char rootChild[] = "/file";
     Require(std::strcmp(dirname_nid_postfix(rootChild), "/") == 0);
+    const char* parent = dirname_nid_postfix("a/long/parent/child");
+    Require(std::strcmp(dirname_nid_postfix(parent + 2), "long") == 0);
     char onlySlashes[] = "////";
     Require(std::strcmp(dirname_nid_postfix(onlySlashes), "/") == 0);
     Require(std::strcmp(basename_nid_postfix(nullptr), ".") == 0);
