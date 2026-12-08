@@ -4154,26 +4154,89 @@ std::vector<CopyDestination>& evictedCopyDestinations() {
     return *ranges;
 }
 
-void compactEvictedCopies(std::vector<CopyDestination>& ranges, std::uint64_t holeFirst = 0u, std::uint64_t holeEnd = 0u) {
+struct CopyHole {
+    std::uint64_t first = 0u;
+    std::uint64_t second = 0u;
+    std::uint64_t age = 0u;
+};
+
+std::vector<CopyHole>& copyHoles() {
+    static auto* holes = new std::vector<CopyHole>();
+    return *holes;
+}
+
+void trimCopyHoles() {
+    auto& holes = copyHoles();
+    while (holes.size() > 64u) {
+        std::size_t closest = 0u;
+        for (std::size_t index = 1u; index + 1u < holes.size(); ++index) {
+            if (holes[index + 1u].first - holes[index].second < holes[closest + 1u].first - holes[closest].second) closest = index;
+        }
+        holes[closest].second = holes[closest + 1u].second;
+        holes[closest].age = std::max(holes[closest].age, holes[closest + 1u].age);
+        holes.erase(holes.begin() + static_cast<std::ptrdiff_t>(closest + 1u));
+    }
+}
+
+void addCopyHole(std::uint64_t first, std::uint64_t end) {
+    if (first >= end) return;
+    static std::uint64_t age = 0u;
+    auto& holes = copyHoles();
+    holes.push_back({first, end, ++age});
+    std::ranges::sort(holes, {}, &CopyHole::first);
+    std::size_t kept = 0u;
+    for (std::size_t index = 1u; index < holes.size(); ++index) {
+        if (holes[index].first <= holes[kept].second) {
+            holes[kept].second = std::max(holes[kept].second, holes[index].second);
+            holes[kept].age = std::max(holes[kept].age, holes[index].age);
+        } else {
+            holes[++kept] = holes[index];
+        }
+    }
+    holes.resize(kept + 1u);
+    trimCopyHoles();
+}
+
+void coverCopyHoles(std::uint64_t first, std::uint64_t end) {
+    auto& holes = copyHoles();
+    std::vector<CopyHole> kept;
+    for (const auto& hole : holes) {
+        if (hole.second <= first || end <= hole.first) {
+            kept.push_back(hole);
+            continue;
+        }
+        if (hole.first < first) kept.push_back({hole.first, first, hole.age});
+        if (end < hole.second) kept.push_back({end, hole.second, hole.age});
+    }
+    holes = std::move(kept);
+    trimCopyHoles();
+}
+
+void compactEvictedCopies(std::vector<CopyDestination>& ranges) {
     while (ranges.size() > 64u) {
-        std::optional<std::size_t> closest;
+        std::size_t closest = 0u;
         auto gap = std::numeric_limits<std::uint64_t>::max();
+        auto crossed = std::numeric_limits<std::uint64_t>::max();
         for (std::size_t index = 0u; index + 1u < ranges.size(); ++index) {
-            const auto next = ranges[index + 1u].first;
             const auto hullEnd = std::max(ranges[index].second, ranges[index + 1u].second);
-            if (holeFirst < holeEnd && ranges[index].first < holeEnd && holeFirst < hullEnd) continue;
+            std::uint64_t newest = 0u;
+            for (const auto& hole : copyHoles()) {
+                if (ranges[index].first < hole.second && hole.first < hullEnd) newest = std::max(newest, hole.age);
+            }
+            const auto next = ranges[index + 1u].first;
             const auto between = next > ranges[index].second ? next - ranges[index].second : 0u;
-            if (between < gap) {
+            if (newest < crossed || (newest == crossed && between < gap)) {
+                crossed = newest;
                 gap = between;
                 closest = index;
             }
         }
-        if (!closest) return;
-        auto& kept = ranges[*closest];
-        const auto& merged = ranges[*closest + 1u];
+        auto& kept = ranges[closest];
+        const auto& merged = ranges[closest + 1u];
         kept.second = std::max(kept.second, merged.second);
         kept.serial = std::max(kept.serial, merged.serial);
-        ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(*closest + 1u));
+        coverCopyHoles(kept.first, kept.second);
+        ranges.erase(ranges.begin() + static_cast<std::ptrdiff_t>(closest + 1u));
     }
 }
 
@@ -4205,11 +4268,12 @@ void forgetCopiesInside(std::uint64_t address, std::size_t bytes, std::uint64_t 
             kept.push_back(range);
             continue;
         }
+        addCopyHole(std::max(range.first, address), std::min(range.second, end));
         if (range.first < address) kept.push_back({range.first, address, range.serial});
         if (end < range.second) kept.push_back({end, range.second, range.serial});
     }
     std::ranges::sort(kept, {}, &CopyDestination::first);
-    compactEvictedCopies(kept, address, end);
+    compactEvictedCopies(kept);
     evictedCopyDestinations() = std::move(kept);
 }
 
@@ -4237,7 +4301,7 @@ void forgetPendingFillSpan(std::uint64_t id) {
     std::erase_if(pendingFillSpans(), [&](const PendingFillSpan& span) { return span.id == id; });
 }
 
-std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& ranges, std::uint64_t address, std::uint64_t end) {
+std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& ranges, std::uint64_t address, std::uint64_t end, bool markHoles) {
     std::vector<CopyDestination> kept;
     kept.reserve(ranges.size() + 1u);
     for (const auto& range : ranges) {
@@ -4245,6 +4309,7 @@ std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& range
             kept.push_back(range);
             continue;
         }
+        if (markHoles) addCopyHole(std::max(range.first, address), std::min(range.second, end));
         if (range.first < address) kept.push_back({range.first, address, range.serial});
         if (end < range.second) kept.push_back({end, range.second, range.serial});
     }
@@ -4253,10 +4318,10 @@ std::vector<CopyDestination> cutCopies(const std::vector<CopyDestination>& range
 
 void forgetReplacedCopies(std::uint64_t address, std::uint64_t end) {
     std::lock_guard lock(copyDestinationsMutex());
-    copyDestinations() = cutCopies(copyDestinations(), address, end);
-    auto evicted = cutCopies(evictedCopyDestinations(), address, end);
+    copyDestinations() = cutCopies(copyDestinations(), address, end, false);
+    auto evicted = cutCopies(evictedCopyDestinations(), address, end, true);
     std::ranges::sort(evicted, {}, &CopyDestination::first);
-    compactEvictedCopies(evicted, address, end);
+    compactEvictedCopies(evicted);
     evictedCopyDestinations() = std::move(evicted);
 }
 
@@ -5479,6 +5544,7 @@ void NoteCopyDestination(std::uint64_t address, std::size_t bytes) {
     auto& ranges = copyDestinations();
     std::erase_if(ranges, [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
     ranges.push_back({address, address + bytes, ++copyDestinationSerial()});
+    coverCopyHoles(address, address + bytes);
     std::erase_if(evictedCopyDestinations(), [&](const auto& range) { return address <= range.first && range.second <= address + bytes; });
     if (ranges.size() > 256u) {
         keepEvictedCopy(ranges.front());

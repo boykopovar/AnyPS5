@@ -616,6 +616,8 @@ void evictedCopyCapTests() {
     Require(keys() == DccKeys::Uncompressed, "fills beside the metadata must not drop the evicted copy over it");
     NoteHtileDepthClear(address, bytes);
     Require(keys() == DccKeys::Clear1111, "a fill over the metadata must stay uncovered when the evicted ranges around it are compacted");
+    for (std::uint64_t index = 0u; index < 256u; ++index) NoteCopyDestination(0xff90000000000000ull + index * spacing, 16u);
+    Require(keys() == DccKeys::Clear1111, "an unrelated eviction after a fill must not merge the evicted pieces back over the filled metadata");
     NoteHtileDepthClear(first, span);
     {
         std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
@@ -692,6 +694,21 @@ void replacedCopyTests() {
     replace(address, bytes);
     Require(EvictedCopyRangeCount() <= 64u, "a replace inside a full evicted copy list must leave at most 64 evicted ranges, not " + std::to_string(EvictedCopyRangeCount()));
     Require(keys() == DccKeys::Clear1111, "a replace inside a full evicted copy list must leave the replaced span uncovered when the list is compacted");
+    reset();
+
+    replace(0u, std::numeric_limits<std::size_t>::max());
+    Require(EvictedCopyRangeCount() == 0u, "replacing every address must leave no evicted copy range, not " + std::to_string(EvictedCopyRangeCount()));
+    for (std::uint64_t index = 0u; index < 320u; ++index) NoteCopyDestination(0xff80000000000000ull + index * 0x100000u, 16u);
+    NoteCopyDestination(address - 64u, bytes + 128u);
+    for (std::uint64_t index = 0u; index < 256u; ++index) NoteCopyDestination(0xff60000000000000ull + index * 0x100000u, 16u);
+    Require(keys() == DccKeys::Uncompressed, "a pipe-aligned Z descriptor under a copy pushed out to the evicted list must read the texels as stored");
+    replace(address, bytes);
+    Require(keys() == DccKeys::Clear1111, "replaced memory must not stay marked as copied by the pieces of an evicted copy range");
+    for (std::uint64_t index = 0u; index < 256u; ++index) NoteCopyDestination(0xff40000000000000ull + index * 0x100000u, 16u);
+    Require(EvictedCopyRangeCount() <= 64u, "an unrelated eviction after a replace must leave at most 64 evicted ranges, not " + std::to_string(EvictedCopyRangeCount()));
+    Require(keys() == DccKeys::Clear1111, "an unrelated eviction after a replace must not merge the two pieces of an evicted copy range back over the replaced span");
+    NoteCopyDestination(address, 16u);
+    Require(keys() == DccKeys::Uncompressed, "a copy into the replaced span after the compaction must mark it again");
     reset();
 }
 
@@ -806,8 +823,8 @@ void htileDescriptorProofTests() {
     NoteHtileDepthClear(address, bytes / 2u);
     stored(descriptor, "a pipe-aligned Z descriptor whose copied words a later fill of the other half did not cover");
     NoteHtileDepthClear(address, bytes);
-    forget();
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill over the whole metadata after a partial copy must give the descriptor its clear again");
+    forget();
     NoteCopyDestination(address + bytes - 4u, 4u);
     stored(descriptor, "a copy into the metadata after a fill");
     forgetCopies();
@@ -831,8 +848,8 @@ void htileDescriptorProofTests() {
         NoteHtileDepthClear(address, bytes, 0u, fill.note);
         fill.Commit();
     }
-    forget();
     Require(keysOf(descriptor, 0xfffffff0u) == DccKeys::Clear1111, "a fill whose dispatch was recorded must give the descriptor its clear again after a copy");
+    forget();
     {
         PendingHtileFill fill;
         NoteHtileDepthClear(address, bytes, 0u, fill.note);
