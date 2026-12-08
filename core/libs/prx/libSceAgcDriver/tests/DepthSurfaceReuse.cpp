@@ -436,9 +436,11 @@ void TestStencilUnormView(const Context& context) {
     DepthSurfaceView(context, {other, 0, {64, 64}, VK_FORMAT_D32_SFLOAT, 1.0f, 0});
     imageReads.clear();
     imageWrites.clear();
-    Require(lookup(context, {stencil, FormatR8Uint, 320, 180}) != nullptr && imageReads.empty() && imageWrites.empty(), "an R8_UINT view of a stencil plane must sample it without a copy");
+    const auto direct = lookup(context, {stencil, FormatR8Uint, 320, 180});
+    Require(direct != nullptr && imageReads.empty() && imageWrites.empty(), "an R8_UINT view of a stencil plane must sample it without a copy");
     const auto first = lookup(context, {stencil, FormatR8Unorm, 320, 180});
     Require(first != nullptr && lastImageFormat == VK_FORMAT_R8_UNORM, "an R8_UNORM view of a stencil plane must sample an R8_UNORM copy of it");
+    Require(first->RetainedBytes() == 65536u && first->AllocationIdentity() != first.get() && first->AllocationIdentity() != direct->AllocationIdentity(), "an R8_UNORM view of a stencil plane must report the allocation of its copy, not the depth surface's");
     const auto copy = createdImages.back();
     const std::vector<std::pair<VkImage, VkImageAspectFlags>> read{{surface, VK_IMAGE_ASPECT_STENCIL_BIT}};
     const std::vector<std::pair<VkImage, VkImageAspectFlags>> written{{copy, VK_IMAGE_ASPECT_COLOR_BIT}};
