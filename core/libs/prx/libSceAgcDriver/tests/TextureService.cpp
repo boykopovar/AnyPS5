@@ -114,7 +114,12 @@ public:
             info.ppEnabledExtensionNames = &portability;
 #endif
             const auto instanceResult = function<PFN_vkCreateInstance>("vkCreateInstance")(&info, nullptr, &instance);
-            if (instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER) throw AgcDriver::VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
+#ifdef __APPLE__
+            const bool unavailable = instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER || instanceResult == VK_ERROR_EXTENSION_NOT_PRESENT;
+#else
+            const bool unavailable = instanceResult == VK_ERROR_INCOMPATIBLE_DRIVER;
+#endif
+            if (unavailable) throw AgcDriver::VulkanUnavailable("vkCreateInstance: Vulkan result " + std::to_string(instanceResult));
             Check(instanceResult, "vkCreateInstance");
             std::uint32_t count = 0;
             const auto enumerate = function<PFN_vkEnumeratePhysicalDevices>("vkEnumeratePhysicalDevices");
@@ -484,7 +489,10 @@ public:
             readState.notify_all();
             readState.wait(lock, [&] { return !stalled; });
         }
-        if (std::exchange(failRead, false)) throw std::runtime_error("injected texture table read failure");
+        if (failReads != 0u) {
+            --failReads;
+            throw std::runtime_error("injected texture table read failure");
+        }
         reads += words.size();
         if (!mappedLocked(address, words.size() * 4u)) return false;
         std::memcpy(words.data(), reinterpret_cast<const void*>(address), words.size() * 4u);
@@ -545,8 +553,11 @@ public:
         readState.notify_all();
     }
     void FailNextRead() {
+        FailReads(1u);
+    }
+    void FailReads(std::uint32_t count) {
         std::lock_guard lock(mutex);
-        failRead = true;
+        failReads = count;
     }
     std::uint64_t Reads() {
         std::lock_guard lock(mutex);
@@ -564,7 +575,7 @@ private:
     std::uint64_t generation = 1;
     std::uint64_t mapping = 1;
     std::uint64_t reads = 0;
-    bool failRead = false;
+    std::uint32_t failReads = 0;
     bool stallNext = false;
     bool stalled = false;
     std::condition_variable readState;
@@ -594,8 +605,15 @@ public:
     }
     BindlessResolution Commit(const BindlessPrepared& prepared) override {
         ++commits;
-        if (std::exchange(failCommit, false)) Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
         auto image = *std::static_pointer_cast<std::uint32_t>(prepared.state);
+        if (failCommits != 0u && image == failImage) {
+            --failCommits;
+            Check(VK_ERROR_OUT_OF_DEVICE_MEMORY, "injected heap allocation");
+        }
+        if (std::exchange(remapDuringCommit, false)) {
+            memory.Remap();
+            throw std::runtime_error("AGC graphics: the test surface moved while it was committed");
+        }
         if (reused.contains(image)) image = (image + Remapped) % DistinctImages;
         BindlessResolution resolution;
         resolution.value = DeviceImageValue{0u, prepared.key[2] & 0xffu, 0u, 0u};
@@ -626,7 +644,9 @@ public:
     void ShareBacking(std::uint32_t image, std::uint32_t source) { owners[image]->backing = owners[source]->backing; }
     std::weak_ptr<void> FixtureBacking(std::uint32_t image) const { return owners.at(image)->backing; }
 
-    bool failCommit = false;
+    std::uint32_t failCommits = 0;
+    std::uint32_t failImage = 0;
+    bool remapDuringCommit = false;
 #ifdef APS5_AGC_ALLOCATION_COUNT
     int failAllocation = -1;
 #endif
@@ -1994,19 +2014,31 @@ void stateConsistencyTests(const Device& device) {
         options.worker = false;
         TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
         std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
-        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
-        const auto key = fixture.Key(0u);
-        fixture.resolver->failCommit = true;
-        bool failed = false;
-        try {
-            service.Serve(served, recorder);
-        } catch (const AgcDriver::Graphics::VulkanCallError& error) {
-            failed = error.AllocationFailed();
-        }
-        Require(failed && !service.Find(key).has_value(), "a temporary allocation error was cached as a texture fault");
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 2u))};
+        fixture.resolver->failImage = fixture.records[0].image;
+        fixture.resolver->failCommits = 2u;
         service.Serve(served, recorder);
-        const auto resolved = service.Find(key);
-        Require(resolved && resolved->fault == 0u, "allocation recovery did not retry the pending texture");
+        const auto other = service.Find(fixture.Key(1u));
+        Require(!service.Find(fixture.Key(0u)).has_value() && other && other->fault == 0u, "a temporary allocation error on one table record failed the draw, was cached as a texture fault or kept the other record out");
+        Require(service.Totals().deferredKeys == 2u, "the record whose allocation failed was not kept for a retry: " + std::to_string(service.Totals().deferredKeys) + " deferred");
+        service.Serve(served, recorder);
+        const auto retried = service.Find(fixture.Key(0u));
+        Require(retried && retried->fault == 0u, "allocation recovery did not retry the pending texture");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService::Options options;
+        options.worker = false;
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, options);
+        std::unique_lock gpu(AgcDriver::GuestMemory::GpuMutex());
+        const std::array<std::uint64_t, 1> served{service.Register(fixture.Registration(0u, 1u))};
+        fixture.resolver->remapDuringCommit = true;
+        service.Serve(served, recorder);
+        const auto resolved = service.Find(fixture.Key(0u));
+        Require(resolved && resolved->fault == 0u && service.Totals().deferredKeys == 1u, "a refusal made while the mapping changed failed the draw or was cached instead of resolved again");
         recorder.Sync();
     }
     {
@@ -2029,6 +2061,16 @@ void stateConsistencyTests(const Device& device) {
         service.Serve(served, recorder);
         const auto resolved = service.Find(fixture.Key(0u));
         Require(resolved && resolved->fault == 0u, "Serve could not retry the failed table read");
+        recorder.Sync();
+    }
+    {
+        Fixture fixture(device);
+        Recorder recorder(fixture.context, device.Timeline());
+        recorder.Activate();
+        TextureService service(*fixture.table, fixture.resolver, fixture.memory, TextureService::Options{});
+        fixture.memory->FailReads(2u);
+        const auto id = service.Register(fixture.Registration(0u, 1u));
+        Require(service.WaitPrimed(id, 10000u), "the worker did not read a table again after both of its background reads failed");
         recorder.Sync();
     }
     {
