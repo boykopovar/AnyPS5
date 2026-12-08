@@ -680,11 +680,13 @@ for (const outcome of ["saved", "failed"]) {
     const current = await selected(get, workers, "app.zip");
     await get("convert").onclick();
     assert.equal(get("cancel").hidden, false);
+    document.activeElement = get("locale");
     const complete = current.onmessage({ data: {
       type: "complete", mode: "zip", outputName: "app.elf", size: 1, apps: 1, release: "v1-test"
     } });
     await setImmediate();
     const cancelWasHidden = get("cancel").hidden;
+    assert.equal(get("result-announcement").textContent, "");
     const cancel = get("cancel").onclick();
     if (outcome === "failed") pending.reject(new Error("Cannot commit ZIP"));
     else pending.resolve();
@@ -694,6 +696,17 @@ for (const outcome of ["saved", "failed"]) {
     assert.equal(get("error").hidden, outcome === "saved");
     if (outcome === "failed") assert.equal(get("error").children[0].textContent, "Cannot commit ZIP");
     assert.equal(cancelWasHidden, true);
+    if (outcome === "saved") {
+      assert.equal(document.activeElement, get("locale"));
+      assert.match(get("result-announcement").textContent, /Ready to run.*ZIP saved to disk/u);
+      get("locale").onclick();
+      assert.equal(document.documentElement.lang, "de");
+      assert.match(get("result-info").textContent, /ZIP auf Datenträger gespeichert/u);
+      assert.equal(document.activeElement, get("locale"));
+      assert.equal(get("result-announcement").textContent, "");
+      get("change").onclick();
+    }
+    assert.equal(get("result-announcement").textContent, "");
   });
 }
 
