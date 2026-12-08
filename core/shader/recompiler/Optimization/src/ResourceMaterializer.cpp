@@ -2243,65 +2243,25 @@ ImageResource decodeInterfaceImage(ImageResource image) {
     return image;
 }
 
+template <typename Mix>
+void mixImageFields(Mix& mix, const ImageResource& image) {
+    mix(static_cast<std::uint64_t>(image.resourceClass) | static_cast<std::uint64_t>(image.numericClass) << 8u | static_cast<std::uint64_t>(image.dimension) << 16u | static_cast<std::uint64_t>(image.mipMode) << 24u | static_cast<std::uint64_t>(image.conversionFormat) << 32u | static_cast<std::uint64_t>(image.packedFormat) << 48u);
+    mix(static_cast<std::uint64_t>(image.mipCount) | static_cast<std::uint64_t>(image.shaderSwizzle) << 32u);
+    mix(static_cast<std::uint64_t>(image.srgbDecodeFormats) | static_cast<std::uint64_t>(image.maxArrayLayers) << 32u);
+    mix(static_cast<std::uint64_t>(image.byElements) | static_cast<std::uint64_t>(image.byComponents) << 32u);
+    mix(static_cast<std::uint64_t>(image.emulatedCompare) | static_cast<std::uint64_t>(image.table) << 32u);
+    std::uint64_t flags = static_cast<std::uint64_t>(image.tableOperation);
+    std::uint32_t bit = 8u;
+    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge, image.narrowAtomicCompatible, image.nestedTable}) flags |= static_cast<std::uint64_t>(value) << bit++;
+    mix(flags);
+}
+
 void hashDecodeImage(std::uint64_t& hash, const ImageResource& image) {
     const auto mix = [&](std::uint64_t value) {
         hash ^= value;
         hash *= 0x100000001b3ull;
     };
-    mix(static_cast<std::uint64_t>(image.resourceClass));
-    mix(static_cast<std::uint64_t>(image.numericClass));
-    mix(static_cast<std::uint64_t>(image.dimension));
-    mix(static_cast<std::uint64_t>(image.mipMode));
-    mix(image.mipCount);
-    mix(static_cast<std::uint64_t>(image.conversionFormat));
-    mix(image.shaderSwizzle);
-    mix(image.srgbDecodeFormats);
-    mix(image.maxArrayLayers);
-    mix(image.byElements);
-    mix(image.byComponents);
-    mix(static_cast<std::uint64_t>(image.packedFormat));
-    mix(image.emulatedCompare);
-    mix(image.table);
-    mix(static_cast<std::uint64_t>(image.tableOperation));
-    std::uint64_t flags = 0u;
-    const auto flag = [&](bool value, std::uint32_t bit) {
-        if (value) flags |= std::uint64_t{1} << bit;
-    };
-    flag(image.read, 0u);
-    flag(image.written, 1u);
-    flag(image.atomic, 2u);
-    flag(image.atomic64, 3u);
-    flag(image.depthCompare, 4u);
-    flag(image.cube, 5u);
-    flag(image.r128, 6u);
-    flag(image.srgbDecode, 7u);
-    flag(image.srgbDecodeCompatible, 8u);
-    flag(image.depthBits, 9u);
-    flag(image.depthUnorm16, 10u);
-    flag(image.packed, 11u);
-    flag(image.fmaskCompatible, 12u);
-    flag(image.depthBitsCompatible, 13u);
-    flag(image.constantSwizzle, 14u);
-    flag(image.constantSwizzleCompatible, 15u);
-    flag(image.cubeFaceCompatible, 16u);
-    flag(image.flatVolumeCompatible, 17u);
-    flag(image.singleMipPlaneBiasCompatible, 18u);
-    flag(image.volumeArraySampleCompatible, 19u);
-    flag(image.adjustedSample, 20u);
-    flag(image.flatLineCompatible, 21u);
-    flag(image.flatVolumeLineCompatible, 22u);
-    flag(image.dimensionQueryOnly, 23u);
-    flag(image.sampledOnly, 24u);
-    flag(image.foldTexelOffsetsOnly, 25u);
-    flag(image.convertedSamples, 26u);
-    flag(image.remappedDepth1D, 27u);
-    flag(image.gathered, 28u);
-    flag(image.layerRowsCompatible, 29u);
-    flag(image.layerRows, 30u);
-    flag(image.optionalDescriptor, 31u);
-    flag(image.volumeGather, 32u);
-    flag(image.targetMerge, 33u);
-    mix(flags);
+    mixImageFields(mix, image);
 }
 
 struct DecodeInterface {
@@ -2312,7 +2272,7 @@ struct DecodeInterface {
     std::uint64_t hash = 0;
 };
 
-std::uint64_t decodeInterface(const ImageResource& source, std::span<const ImageResource> modes, bool gcn) {
+std::uint64_t decodeInterface(const ImageResource& source, std::span<const ImageResource> modes, bool gcn) try {
     constexpr std::size_t MaxEntries = 4096u;
     constexpr std::size_t MaxBytes = 4u << 20u;
     static std::mutex mutex;
@@ -2338,7 +2298,8 @@ std::uint64_t decodeInterface(const ImageResource& source, std::span<const Image
     }
     if (modes.size() > (MaxBytes - sizeof(DecodeInterface)) / sizeof(ImageResource)) return 0u;
     if (nextId == std::numeric_limits<std::uint64_t>::max()) return 0u;
-    DecodeInterface added{image, {}, gcn, nextId++, hash};
+    std::list<DecodeInterface> pending;
+    auto& added = pending.emplace_front(DecodeInterface{image, {}, gcn, nextId, hash});
     added.modes.reserve(modes.size());
     for (const auto& mode : modes) added.modes.push_back(decodeInterfaceImage(mode));
     const auto footprint = sizeof(DecodeInterface) + added.modes.capacity() * sizeof(ImageResource);
@@ -2347,9 +2308,12 @@ std::uint64_t decodeInterface(const ImageResource& source, std::span<const Image
         bytes -= sizeof(DecodeInterface) + interfaces.back().modes.capacity() * sizeof(ImageResource);
         interfaces.pop_back();
     }
-    interfaces.push_front(std::move(added));
+    interfaces.splice(interfaces.begin(), pending);
+    ++nextId;
     bytes += footprint;
-    return interfaces.front().id;
+    return added.id;
+} catch (const std::bad_alloc&) {
+    return 0u;
 }
 
 struct SharedDecodeSlot {
@@ -2361,8 +2325,12 @@ struct SharedDecodeSlot {
 constexpr std::size_t SharedDecodeSlots = std::size_t{1} << 20u;
 constexpr std::size_t SharedDecodeLocks = 256u;
 
+constexpr std::size_t SharedDecodePageSize = 64u;
+using SharedDecodePage = std::array<SharedDecodeSlot, SharedDecodePageSize>;
+using SharedDecodeStripe = std::array<std::unique_ptr<SharedDecodePage>, SharedDecodeSlots / SharedDecodeLocks / SharedDecodePageSize>;
+
 struct SharedDecodes {
-    std::array<std::unique_ptr<SharedDecodeSlot[]>, SharedDecodeLocks> slots;
+    std::array<SharedDecodeStripe, SharedDecodeLocks> pages;
     std::array<std::mutex, SharedDecodeLocks> locks;
 };
 
@@ -2389,12 +2357,14 @@ std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const Image
         auto& cache = sharedDecodes();
         const auto index = sharedDecodeSlot(words.dwords, interfaceId);
         const auto stripe = index & (SharedDecodeLocks - 1u);
-        auto& shard = cache.slots[stripe];
+        const auto stripeIndex = index / SharedDecodeLocks;
+        auto& page = cache.pages[stripe][stripeIndex / SharedDecodePageSize];
+        const auto offset = stripeIndex % SharedDecodePageSize;
         auto& mutex = cache.locks[stripe];
         {
             std::lock_guard lock(mutex);
-            if (shard) {
-                const auto& slot = shard[index / SharedDecodeLocks];
+            if (page) {
+                const auto& slot = (*page)[offset];
                 if (slot.interfaceId == interfaceId && slot.words == words.dwords) {
                     ++decodesShared;
                     return slot.value;
@@ -2406,11 +2376,11 @@ std::uint32_t decodeTableEntry(const ImageResource& image, std::span<const Image
         const auto value = match.mode.has_value() ? *match.mode : DecodeFailed | static_cast<std::uint32_t>(match.reason);
         std::lock_guard lock(mutex);
         try {
-            if (!shard) shard = std::make_unique<SharedDecodeSlot[]>(SharedDecodeSlots / SharedDecodeLocks);
+            if (!page) page = std::make_unique<SharedDecodePage>();
         } catch (const std::bad_alloc&) {
             return value;
         }
-        shard[index / SharedDecodeLocks] = {words.dwords, interfaceId, value};
+        (*page)[offset] = {words.dwords, interfaceId, value};
         return value;
     }
     ++decodes;
@@ -2503,19 +2473,6 @@ void checkImageTables(const ShaderInfo& info, const ResourceSnapshot& snapshot, 
     }
 }
 
-template <typename Mix>
-void mixResolutionView(Mix& mix, const ImageResource& image) {
-    mix(static_cast<std::uint64_t>(image.resourceClass) | static_cast<std::uint64_t>(image.numericClass) << 8u | static_cast<std::uint64_t>(image.dimension) << 16u | static_cast<std::uint64_t>(image.mipMode) << 24u | static_cast<std::uint64_t>(image.conversionFormat) << 32u | static_cast<std::uint64_t>(image.packedFormat) << 48u);
-    mix(static_cast<std::uint64_t>(image.mipCount) | static_cast<std::uint64_t>(image.shaderSwizzle) << 32u);
-    mix(static_cast<std::uint64_t>(image.srgbDecodeFormats) | static_cast<std::uint64_t>(image.maxArrayLayers) << 32u);
-    mix(static_cast<std::uint64_t>(image.byElements) | static_cast<std::uint64_t>(image.byComponents) << 32u);
-    mix(static_cast<std::uint64_t>(image.emulatedCompare) | static_cast<std::uint64_t>(image.table) << 32u);
-    std::uint64_t flags = static_cast<std::uint64_t>(image.tableOperation);
-    std::uint32_t bit = 8u;
-    for (const bool value : {image.read, image.written, image.atomic, image.atomic64, image.depthCompare, image.cube, image.r128, image.srgbDecode, image.srgbDecodeCompatible, image.depthBits, image.depthUnorm16, image.packed, image.fmaskCompatible, image.depthBitsCompatible, image.constantSwizzle, image.constantSwizzleCompatible, image.cubeFaceCompatible, image.flatVolumeCompatible, image.singleMipPlaneBiasCompatible, image.volumeArraySampleCompatible, image.adjustedSample, image.flatLineCompatible, image.flatVolumeLineCompatible, image.dimensionQueryOnly, image.sampledOnly, image.foldTexelOffsetsOnly, image.convertedSamples, image.remappedDepth1D, image.gathered, image.layerRowsCompatible, image.layerRows, image.optionalDescriptor, image.volumeGather, image.targetMerge}) flags |= static_cast<std::uint64_t>(value) << bit++;
-    mix(flags);
-}
-
 std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& reducing, bool gcn) {
     std::uint64_t hash = 0xcbf29ce484222325ull;
     const auto mix = [&](std::uint64_t value) {
@@ -2529,10 +2486,10 @@ std::uint64_t resolutionInputsHash(const ShaderInfo& info, const ElementFlags& r
         mix(resource);
         mix(reducing[resource] ? 1u : 0u);
         mix(directSamplerMask(info, resource));
-        mixResolutionView(mix, image);
+        mixImageFields(mix, image);
         const auto& modes = info.runtimeImageModes[resource];
         mix(modes.size());
-        for (const auto& mode : modes) mixResolutionView(mix, mode);
+        for (const auto& mode : modes) mixImageFields(mix, mode);
     }
     for (std::uint32_t resource = 0; resource < info.samplers.size(); resource++) {
         if (info.samplers[resource].table == NoTable) continue;
