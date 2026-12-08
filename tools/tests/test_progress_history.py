@@ -429,7 +429,7 @@ class ProgressHistoryTests(unittest.TestCase):
                 return {"done": 1, "total": 2, "percent": 50.0}
 
             def git_output(*args):
-                return b"current/prx/file.cpp\ncurrent/opcodes.txt\n" if args[0] == "ls-tree" else b"archive"
+                return b"current/prx/file.cpp\0current/opcodes.txt\0" if args[0] == "ls-tree" else b"archive"
 
             with patch.multiple(progress, ROOT=root, PRX=current_prx, OPCODES=current_opcodes), \
                     patch.object(progress_history, "git", side_effect=git_output), \
@@ -456,7 +456,7 @@ class ProgressHistoryTests(unittest.TestCase):
                     (destination / "current" / "opcodes.txt").write_text("archived", encoding="utf-8")
 
             def git_output(*args):
-                return b"current/prx/file.cpp\ncurrent/opcodes.txt\n" if args[0] == "ls-tree" else b"archive"
+                return b"current/prx/file.cpp\0current/opcodes.txt\0" if args[0] == "ls-tree" else b"archive"
 
             with patch.multiple(progress, ROOT=root, PRX=current_prx, OPCODES=current_opcodes), \
                     patch.object(progress_history, "git", side_effect=git_output), \
@@ -483,7 +483,7 @@ class ProgressHistoryTests(unittest.TestCase):
                     (destination / "current" / "opcodes.txt").write_text("archived", encoding="utf-8")
 
             def git_output(*args):
-                return b"current/prx/file.cpp\ncurrent/opcodes.txt\n" if args[0] == "ls-tree" else b"archive"
+                return b"current/prx/file.cpp\0current/opcodes.txt\0" if args[0] == "ls-tree" else b"archive"
 
             source = {"instructions": {"decoded": 3, "total": 4},
                       "profiles": {"gfx1013": {"instructions": {"decoded": 5, "total": 8}}}}
@@ -619,6 +619,21 @@ class ProgressHistoryTests(unittest.TestCase):
                 result = progress_history.measure("HEAD")
 
             self.assertIsNotNone(result)
+
+    def test_measure_finds_a_source_filename_with_unicode(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "-C", directory, "init", "-q"], check=True)
+            commit(root, "2026-01-01", "first", "int APS5_VABI A() { return 0; }\n")
+            library = root / "core/libs/prx/libSceExample"
+            (library / "Export.cpp").rename(library / "Export-\u00e9.cpp")
+            subprocess.run(["git", "-C", directory, "add", "-A"], check=True)
+            subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@t",
+                            "commit", "-qm", "rename source"], check=True)
+            with patch.multiple(progress, ROOT=root, PRX=root / "core/libs/prx", OPCODES=root / OPCODES):
+                result = progress_history.measure("HEAD")
+            self.assertIsNotNone(result)
+            self.assertEqual(result["libraries"]["done"], 1)
 
     def test_measure_skips_commit_missing_required_path(self):
         with tempfile.TemporaryDirectory() as directory:
