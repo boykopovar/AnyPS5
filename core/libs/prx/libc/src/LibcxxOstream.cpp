@@ -1,11 +1,13 @@
 #include "prx/libc/include/LibcxxIosInit.hpp"
 #include "prx/libc/include/LibcxxStreamVtables.hpp"
+#include "prx/libc/include/LibcxxStreambufTransfer.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/GuestLocale.hpp"
 #include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libc/include/exceptions/Runtime.hpp"
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <stdexcept>
 #include <typeinfo>
 
@@ -28,35 +30,6 @@ struct BasicIos {
 static_assert(offsetof(BasicIos, tie) == 0x88);
 static_assert(offsetof(BasicIos, fill) == 0x90);
 static_assert(sizeof(BasicIos) == 0x98);
-
-struct Streambuf;
-
-struct StreambufVtable {
-    std::uintptr_t beforeSync[6];
-    int (APS5_VABI* sync)(Streambuf*);
-    std::uintptr_t beforeXsputn[5];
-    std::int64_t (APS5_VABI* xsputn)(Streambuf*, const char*, std::int64_t);
-    int (APS5_VABI* overflow)(Streambuf*, int);
-};
-
-static_assert(offsetof(StreambufVtable, sync) == 0x30);
-static_assert(offsetof(StreambufVtable, xsputn) == 0x60);
-static_assert(offsetof(StreambufVtable, overflow) == 0x68);
-
-struct Streambuf {
-    const StreambufVtable* vtable;
-    GuestLocale::LibcxxLocale locale;
-    char* getStart;
-    char* getCurrent;
-    char* getEnd;
-    char* putStart;
-    char* putCurrent;
-    char* putEnd;
-};
-
-static_assert(offsetof(Streambuf, putCurrent) == 0x30);
-static_assert(offsetof(Streambuf, putEnd) == 0x38);
-static_assert(sizeof(Streambuf) == 0x40);
 
 struct Sentry {
     bool ok;
@@ -88,7 +61,7 @@ void Write(T* address, const T& value) {
 }
 
 template <typename TMethod>
-TMethod Virtual(Streambuf* buffer, TMethod StreambufVtable::*slot) {
+TMethod Virtual(LibcxxStreambuf* buffer, TMethod LibcxxStreambufVtable::*slot) {
     if (buffer == nullptr) Inaccessible("libc++ ostream: null stream buffer");
     const auto* vtable = Read(&buffer->vtable);
     if (vtable == nullptr) Inaccessible("libc++ ostream: null stream buffer vtable");
@@ -109,8 +82,8 @@ BasicIos* IosOf(void* stream) {
     return static_cast<BasicIos*>(AdjustVirtualBase(stream));
 }
 
-Streambuf* BufferOf(BasicIos* ios) {
-    return static_cast<Streambuf*>(Read(&ios->base.buffer));
+LibcxxStreambuf* BufferOf(BasicIos* ios) {
+    return static_cast<LibcxxStreambuf*>(Read(&ios->base.buffer));
 }
 
 [[noreturn]] void ThrowFailure(const char* what) {
@@ -155,20 +128,20 @@ bool Prefix(BasicIos* ios) {
 void Suffix(BasicIos* ios) {
     auto* const buffer = BufferOf(ios);
     if (buffer == nullptr || Read(&ios->base.state) != 0 || (Read(&ios->base.flags) & UnitBuffered) == 0 ||
-        __cxa_uncaught_exception_nid_postfix())
+        std::uncaught_exceptions() != 0 || __cxa_uncaught_exception_nid_postfix())
         return;
     try {
-        if (Virtual(buffer, &StreambufVtable::sync)(buffer) == Eof) SetState(ios, BadBit);
+        if (Virtual(buffer, &LibcxxStreambufVtable::sync)(buffer) == Eof) SetState(ios, BadBit);
     } catch (const InaccessibleObject&) {
         throw;
     } catch (...) {
     }
 }
 
-int PutCharacter(Streambuf* buffer, char value) {
+int PutCharacter(LibcxxStreambuf* buffer, char value) {
     auto* const current = Read(&buffer->putCurrent);
     if (current == Read(&buffer->putEnd))
-        return Virtual(buffer, &StreambufVtable::overflow)(buffer, static_cast<unsigned char>(value));
+        return Virtual(buffer, &LibcxxStreambufVtable::overflow)(buffer, static_cast<unsigned char>(value));
     Write(current, value);
     Write(&buffer->putCurrent, current + 1);
     return static_cast<unsigned char>(value);
@@ -180,7 +153,7 @@ void* Flush(void* stream) {
         if (BufferOf(ios) != nullptr) {
             if (Prefix(ios)) {
                 auto* const buffer = BufferOf(ios);
-                if (Virtual(buffer, &StreambufVtable::sync)(buffer) == Eof) SetState(ios, BadBit);
+                if (Virtual(buffer, &LibcxxStreambufVtable::sync)(buffer) == Eof) SetState(ios, BadBit);
             }
             Suffix(ios);
         }
@@ -231,7 +204,7 @@ void* APS5_VABI _ZNSt3__113basic_ostreamIcNS_11char_traitsIcEEE5writeEPKcl_nid_p
     try {
         if (Prefix(ios) && count != 0) {
             auto* const buffer = BufferOf(ios);
-            if (Virtual(buffer, &StreambufVtable::xsputn)(buffer, data, count) != count) SetState(ios, BadBit);
+            if (Virtual(buffer, &LibcxxStreambufVtable::xsputn)(buffer, data, count) != count) SetState(ios, BadBit);
         }
         Suffix(ios);
     } catch (const InaccessibleObject&) {
