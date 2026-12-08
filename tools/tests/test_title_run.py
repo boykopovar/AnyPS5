@@ -750,6 +750,22 @@ class PreparationTests(unittest.TestCase):
         self.assertIsNotNone(again)
         again.close()
 
+    def test_work_lock_failure_reports_the_path_and_error(self):
+        title_id = "PPSA00001"
+        games = self.root / "games"
+        package(games / title_id, title_id)
+        out = self.root / "out"
+        lock = out.resolve() / "work" / f"{title_id}.lock"
+        locking = "msvcrt.locking" if os.name == "nt" else "fcntl.flock"
+        failure = OSError(errno.EINVAL, "filesystem does not support locking")
+
+        with patch(locking, side_effect=failure), self.assertRaises(SystemExit) as message:
+            title_run.main(["--games", str(games), "--out", str(out), title_id])
+
+        self.assertIn(f"cannot acquire work lock {lock}", str(message.exception))
+        self.assertIn(failure.strerror, str(message.exception))
+        self.assertEqual(list(out.iterdir()), [out / "work"])
+
     def test_work_lock_is_released_with_a_retained_failure_traceback(self):
         title_id = "PPSA00001"
         package(self.root / "games" / title_id, title_id)

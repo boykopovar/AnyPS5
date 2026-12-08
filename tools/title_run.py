@@ -709,9 +709,11 @@ def lock_work(path):
         else:
             import fcntl
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
-    except OSError:
+    except OSError as error:
         handle.close()
-        return None
+        if error.errno in (errno.EACCES, errno.EAGAIN):
+            return None
+        raise SystemExit(f"cannot acquire work lock {path}: {error}") from error
     return handle
 
 
