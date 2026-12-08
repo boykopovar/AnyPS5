@@ -382,6 +382,7 @@ struct SpirvTarget {
     bool tessellationEvaluationSubgroups = true;
     bool pixelWave32Subgroups = false;
     bool float16DenormPreserve = false;
+    bool coupledF16F64Denorms = false;
     bool spannedWaves = false;
     bool spannedAnySubgroup = false;
     bool windowSelects = false;
