@@ -153,7 +153,7 @@ def main(arguments=None):
     trace = trace_digest.load_trace(options.trace)
     end_of_trace = max(chain(
         (ts + dur for slices in trace.slices.values() for ts, dur, _, _, _ in slices),
-        (ts for ts, _ in trace.presents),
+        trace.frame_boundaries(),
         (ts for counters in trace.folded.values() for ts, _ in counters),
         (ts for _, ts, _ in trace.losses),
     ), default=0.0)
