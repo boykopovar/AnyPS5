@@ -254,7 +254,7 @@ void UnreadableStrings(Mapping& mapping) {
 
 void FaultOrder(Mapping& mapping) {
     constexpr std::size_t Writable = 4;
-    constexpr std::size_t Readable = 8;
+    for (const std::size_t Readable : {std::size_t{2}, std::size_t{4}, std::size_t{8}})
     for (int mode = 0; mode < 4; ++mode) {
         mapping.Fill();
         const bool append = mode >= 2;
@@ -273,8 +273,9 @@ void FaultOrder(Mapping& mapping) {
         Require(sceKernelMprotect(mapping.At(Page), Page * 2, 3) == 0);
         char16_t* output = destination + (append ? 1 : 0);
         if (append) Require(destination[0] == u'P');
-        for (std::size_t index = 0; index < Writable; ++index) Require(output[index] == source[index]);
-        Require(output[Writable] == 0xa55a);
+        const std::size_t copied = (std::min)(Writable, Readable);
+        for (std::size_t index = 0; index < copied; ++index) Require(output[index] == source[index]);
+        Require(output[copied] == 0xa55a);
     }
 }
 
