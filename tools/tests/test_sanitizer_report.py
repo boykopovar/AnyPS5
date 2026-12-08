@@ -275,6 +275,10 @@ class SanitizerReportTests(unittest.TestCase):
                          {"fiber": "stack switch", "both": "shared   reason"})
         self.assertEqual(sanitizer_report.load_known(known, ["thread"]), {"racy": "interceptor gap"})
 
+    def test_known_reason_preserves_unicode_separators(self):
+        known = self.write_known("fiber address stack\u2028switch", "racy thread known issue")
+        self.assertEqual(sanitizer_report.load_known(known, ["address"]), {"fiber": "stack\u2028switch"})
+
     def test_a_test_known_under_two_selected_sanitizers_keeps_both_reasons(self):
         known = self.write_known("fiber address stack switch", "fiber undefined misaligned load", "fiber thread interceptor gap")
         self.assertEqual(sanitizer_report.load_known(known, ["address", "undefined"]), {"fiber": "stack switch; misaligned load"})
