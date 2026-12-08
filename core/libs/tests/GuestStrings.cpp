@@ -304,7 +304,7 @@ static void CheckDirnameGuestPath() {
     Require(memory != MAP_FAILED);
     Require(mprotect(memory + page, page, PROT_NONE) == 0);
 #endif
-    char* path = memory + page - 4;
+    char* path = memory + page - 3;
     std::memcpy(path, "/a", 3);
     *__error_nid_postfix() = 71;
     dirnameReadBegin = reinterpret_cast<std::uintptr_t>(path);
@@ -313,6 +313,7 @@ static void CheckDirnameGuestPath() {
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch([](std::uintptr_t address, std::size_t bytes) {
         if (bytes != 1 || dirnameReadHits >= 3 || address != dirnameReadBegin + dirnameReadHits) dirnameReadUnexpected = true;
         ++dirnameReadHits;
+        errno = EIO;
     });
     const char* result = dirname_nid_postfix(path);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch(nullptr);
@@ -321,6 +322,9 @@ static void CheckDirnameGuestPath() {
     const std::string deep = std::string(500, 'd') + "/leaf";
     Require(std::strcmp(dirname_nid_postfix(deep.c_str()), std::string(500, 'd').c_str()) == 0);
     const char* previousResult = dirname_nid_postfix("keep/value");
+    path[2] = 'b';
+    *__error_nid_postfix() = 0;
+    Require(dirname_nid_postfix(path) == nullptr && *__error_nid_postfix() == 14 && std::strcmp(previousResult, "keep") == 0);
     GuestArena::GuestArenaSetHostReadHook_nid_no_patch([](std::uintptr_t, std::size_t) {
         throw std::runtime_error("host read hook failure");
     });
