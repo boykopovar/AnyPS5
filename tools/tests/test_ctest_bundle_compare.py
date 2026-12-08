@@ -287,6 +287,41 @@ class OutcomeTests(BundleFixture, unittest.TestCase):
         self.assertFalse(report["summary"]["paired_observations_complete"])
         self.assertFalse(report["summary"]["execution_coverage_complete"])
 
+    def test_cases_nested_in_metadata_remain_unknown_observations(self):
+        case = b'<testcase name="embedded"><system-out>retained output</system-out></testcase>'
+        for wrapped in (
+            b'<properties><property name="example">' + case + b'</property></properties>',
+            b'<system-out>' + case + b'</system-out>',
+            b'<system-err>' + case + b'</system-err>',
+            b'<properties><testsuite>' + case + b'</testsuite></properties>',
+            b'<testsuites><testsuite>' + case + b'</testsuite></testsuites>',
+        ):
+            raw = b'<testsuite tests="1">' + wrapped + b'</testsuite>'
+            with self.subTest(raw=raw):
+                parsed = subject.parse_bundle_junit(raw)
+                self.assertTrue(parsed["counts_consistent"])
+                self.assertEqual(parsed["cases"]["embedded"]["state"], "unknown")
+                self.assertEqual(parsed["cases"]["embedded"]["system_out"], ["retained output"])
+                self.assertTrue(any(gap["code"] == "unknown_case_state" and gap["test"] == "embedded"
+                                    for gap in parsed["gaps"]))
+                report = self.compare(*self.paired_bundles(raw=raw))
+                self.assertFalse(report["summary"]["paired_observations_complete"])
+                self.assertFalse(report["summary"]["observed_execution_complete"])
+
+    def test_supported_nested_suites_keep_complete_observations(self):
+        case = b'<testcase name="observed" status="run"/>'
+        for raw in (
+            b'<testsuite><testsuite>' + case + b'</testsuite></testsuite>',
+            b'<testsuites><testsuites><testsuite>' + case + b'</testsuite></testsuites></testsuites>',
+        ):
+            with self.subTest(raw=raw):
+                parsed = subject.parse_bundle_junit(raw)
+                self.assertEqual(parsed["cases"]["observed"]["state"], "passed")
+                self.assertEqual(parsed["gaps"], [])
+                report = self.compare(*self.paired_bundles(raw=raw))
+                self.assertTrue(report["summary"]["paired_observations_complete"])
+                self.assertTrue(report["summary"]["observed_execution_complete"])
+
     def test_empty_valid_suite_is_a_coverage_gap(self):
         parsed = subject.parse_bundle_junit(b'<testsuite tests="20"/>')
         self.assertEqual(parsed["cases"], {})
