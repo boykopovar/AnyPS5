@@ -883,7 +883,12 @@ std::uint64_t storageBudget(const Context& context, std::uint64_t required = 0, 
         if (cached.device != context.physical || now - cached.read >= std::chrono::seconds(1)) read();
         const auto needed = std::min(required, cached.ceiling);
         if (needed > cached.budget && context.bufferPool != nullptr && context.bufferPool->ReclaimIdleDevice(needed - cached.budget, now) != 0) read();
-        if (evictsRecent && needed > cached.budget && reclaimIdleSampled(SampledReleaseForStorage(cached.last, needed, demandBudget())) != 0) read();
+        if (evictsRecent && needed > cached.budget) {
+            if (const auto freed = reclaimIdleSampled(SampledReleaseForStorage(cached.last, needed, demandBudget())); freed != 0) {
+                if (context.bufferPool != nullptr) context.bufferPool->ReleaseRetainedImages(freed);
+                read();
+            }
+        }
         budget = cached.budget;
         if (calculatedAt != nullptr) *calculatedAt = cached.calculatedAt;
     }

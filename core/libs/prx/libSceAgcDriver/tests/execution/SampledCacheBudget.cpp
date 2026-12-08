@@ -37,6 +37,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -1566,8 +1567,11 @@ void storageReclaimTests(Context context) {
     Require(StorageTextureCacheBudget(context, floored + each, true) == floored && alive() == "xxxxxxxx", "idle sampled textures were released although all six of them only bring the storage image cache budget back to its floor (" + alive() + ")");
     usageBesideSampled -= below;
     Require(ReadStorageBudget(context) == before, "the storage image cache budget did not return to its value above the floor");
+    Require(context.bufferPool != nullptr, "the test context has no buffer pool");
+    context.bufferPool->ReleaseRetainedImages(std::numeric_limits<VkDeviceSize>::max());
     const auto grown = StorageTextureCacheBudget(context, before + 2u * each, true);
-    Require(alive() == "x--xxxxx", "a storage image two textures short did not release exactly the two least recently used idle textures nobody else holds (" + alive() + ")");
+    Require(context.bufferPool->RetainedImages() == 0, "the image pool kept " + std::to_string(context.bufferPool->RetainedImages()) + " allocations of the sampled textures released for a storage image");
+    Require(alive() == "x--xxxxx","a storage image two textures short did not release exactly the two least recently used idle textures nobody else holds (" + alive() + ")");
     Require(grown == before + 2u * each, "the storage image cache budget is " + std::to_string(grown >> 10u) + " KiB after the release, not the " + std::to_string((before + 2u * each) >> 10u) + " KiB it was short of");
     const auto last = StorageTextureCacheBudget(context, grown + 100u * each, true);
     Require(alive() == "x------x", "a shortfall larger than the idle textures released a held texture or one used in this present, or kept an idle one (" + alive() + ")");
