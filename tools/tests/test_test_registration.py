@@ -1055,10 +1055,32 @@ class ScriptClassSelectionTests(unittest.TestCase):
                               '    add_test(NAME a_${test_class} COMMAND python "${a_source}" ${test_class})\nendforeach()\n',
             "tools/tests/test_a.py": self.CASES}), {})
 
+    def test_naming_all_methods_across_registrations_selects_the_class(self):
+        script = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
+        self.assertEqual(self.unselected({
+            "CMakeLists.txt": f"add_test(NAME first COMMAND python {self.SCRIPT} ATests.test_a BTests)\n"
+                              f"add_test(NAME second COMMAND python {self.SCRIPT} ATests.test_another)\n",
+            "tools/tests/test_a.py": script}), {})
+
     def test_a_method_selector_does_not_run_its_whole_class(self):
+        script = self.CASES.replace("    def test_a(self):", "    def test_another(self):\n        pass\n    def test_a(self):")
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
-            "tools/tests/test_a.py": self.CASES}), {"tools/tests/test_a.py": ["ATests"]})
+            "tools/tests/test_a.py": script}), {"tools/tests/test_a.py": ["ATests"]})
+
+    def test_inherited_method_counts_for_the_selected_subclass(self):
+        script = self.CASES + "\n\nclass InheritedTests(ATests):\n    pass\n"
+        self.assertEqual(self.unselected({
+            "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests BTests InheritedTests.test_a)\n",
+            "tools/tests/test_a.py": script}), {})
+
+    def test_unresolved_base_prevents_counting_method_selections_as_complete(self):
+        for bases in ("unittest.TestCase, ExternalMixin", "unittest.TestCase, ExternalMixin[int]", "fixtures.TestCase"):
+            with self.subTest(bases=bases):
+                script = self.CASES.replace("ATests(unittest.TestCase)", f"ATests({bases})")
+                self.assertEqual(self.unselected({
+                    "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
+                    "tools/tests/test_a.py": script}), {"tools/tests/test_a.py": ["ATests"]})
 
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({

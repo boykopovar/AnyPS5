@@ -664,12 +664,23 @@ def unittest_classes(path):
                 found.add(base)
         return found
 
-    def tested(name):
-        return name in classes and any(isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")
-                                       for item in classes[name].body)
+    def known_base(base):
+        if isinstance(base, ast.Name):
+            return base.id in classes or base.id == "object"
+        return (isinstance(base, ast.Attribute) and isinstance(base.value, ast.Name)
+                and base.value.id == "unittest" and base.attr in {"TestCase", "IsolatedAsyncioTestCase"})
 
-    return [name for name in classes if any(base.endswith("TestCase") for base in lineage(name, {name}))
-            and any(tested(base) for base in lineage(name, {name}))]
+    suites = {}
+    for name in classes:
+        bases = lineage(name, {name})
+        if not any(base.endswith("TestCase") for base in bases):
+            continue
+        methods = {item.name for base in bases & classes.keys() for item in classes[base].body
+                   if isinstance(item, (ast.FunctionDef, ast.AsyncFunctionDef)) and item.name.startswith("test")}
+        if methods:
+            unresolved = any(not known_base(parent) for base in bases & classes.keys() for parent in classes[base].bases)
+            suites[name] = None if unresolved else methods
+    return suites
 
 
 def _unselected_classes_from(root, files, invocations):
@@ -702,7 +713,8 @@ def _unselected_classes_from(root, files, invocations):
             if not any(argument.partition(".")[0] in classes for argument in names):
                 selected.update(classes)
             selected.update(names)
-        if missing := [cls for cls in classes if cls not in selected]:
+        if missing := [cls for cls, methods in classes.items() if cls not in selected
+                       and not (methods and all(f"{cls}.{method}" in selected for method in methods))]:
             unselected[name] = missing
     return unselected
 
