@@ -105,7 +105,7 @@ void APS5_VABI makecontext_nid_postfix(UserUcontext* context, void (APS5_VABI* s
     if (!GuestCopyIn_nid_no_patch(&local, context, sizeof(local))) GuestFault_nid_no_patch(__func__);
     if (local.mcontext.len != sizeof(UserMcontext)) return;
     const auto writeContext = [&] {
-        if (!GuestCopyOut_nid_no_patch(context, &local, sizeof(local))) GuestFault_nid_no_patch(__func__);
+        if (!GuestCopyOut_nid_no_patch(&context->mcontext, &local.mcontext, sizeof(local.mcontext))) GuestFault_nid_no_patch(__func__);
     };
     if (count < 0 || count > MaximumArguments || local.stackPointer == nullptr || local.stackSize < MinimumStackSize) {
         local.mcontext.len = 0;
