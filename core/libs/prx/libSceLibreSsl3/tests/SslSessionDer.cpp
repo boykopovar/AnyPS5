@@ -16,6 +16,14 @@
 #include <stdexcept>
 #include <unordered_map>
 #include <vector>
+#include <string_view>
+
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -44,6 +52,16 @@ void RequireNotImplemented(Callable call, std::source_location location = std::s
         call();
     } catch (const std::runtime_error&) {
         return;
+    }
+    Require(false, location);
+}
+
+template <typename Callable>
+void RequireFault(Callable call, std::source_location location = std::source_location::current()) {
+    try {
+        call();
+    } catch (const std::runtime_error& error) {
+        if (std::string_view(error.what()).find("faults on") != std::string_view::npos) return;
     }
     Require(false, location);
 }
@@ -709,6 +727,71 @@ void TestArgumentErrors() {
     Require(allocations.empty());
 }
 
+class ReadOnlyPointer {
+public:
+    explicit ReadOnlyPointer(unsigned char* value) {
+#ifdef _WIN32
+        SYSTEM_INFO info{};
+        GetSystemInfo(&info);
+        bytes = info.dwPageSize;
+        page = VirtualAlloc(nullptr, bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE);
+        Require(page != nullptr);
+#else
+        bytes = static_cast<std::size_t>(sysconf(_SC_PAGESIZE));
+        page = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        Require(page != MAP_FAILED);
+#endif
+        *static_cast<unsigned char**>(page) = value;
+#ifdef _WIN32
+        DWORD previous{};
+        Require(VirtualProtect(page, bytes, PAGE_READONLY, &previous) != 0);
+#else
+        Require(mprotect(page, bytes, PROT_READ) == 0);
+#endif
+    }
+
+    ~ReadOnlyPointer() {
+#ifdef _WIN32
+        VirtualFree(page, 0, MEM_RELEASE);
+#else
+        munmap(page, bytes);
+#endif
+    }
+
+    unsigned char** Get() const { return static_cast<unsigned char**>(page); }
+
+private:
+    void* page = nullptr;
+    std::size_t bytes = 0;
+};
+
+void TestGuestFaults() {
+    DrainErrors();
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(reinterpret_cast<LibreSsl3SslSession*>(0x10), nullptr); });
+    LibreSsl3SslSession session = MinimalSession();
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, reinterpret_cast<unsigned char**>(0x10)); });
+    unsigned char* unwritable = reinterpret_cast<unsigned char*>(0x10);
+    RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, &unwritable); });
+    Require(unwritable == reinterpret_cast<unsigned char*>(0x10));
+    Require(allocations.empty());
+    {
+        const ReadOnlyPointer output(nullptr);
+        RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, output.Get()); });
+        Require(*output.Get() == nullptr);
+        Require(allocations.empty());
+    }
+    {
+        const int length = i2d_SSL_SESSION_nid_postfix(&session, nullptr);
+        Require(length > 0);
+        Bytes buffer(static_cast<std::size_t>(length));
+        const ReadOnlyPointer output(buffer.data());
+        RequireFault([&] { i2d_SSL_SESSION_nid_postfix(&session, output.Get()); });
+        Require(*output.Get() == buffer.data());
+        Require(allocations.empty());
+    }
+    DrainErrors();
+}
+
 void TestAllocationFailures() {
     LibreSsl3SslSession session = FullSession();
     allocationsUntilFailure = 0;
@@ -833,6 +916,7 @@ int main() {
     TestMalformed();
     TestUnrepresentableFields();
     TestArgumentErrors();
+    TestGuestFaults();
     TestAllocationFailures();
     TestCipherValue();
     TestExactBytesNegativeControl();
