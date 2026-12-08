@@ -59,11 +59,6 @@ bool IsEnvironmentSet(const char* name) {
     return value != nullptr && *value != '\0' && !(value[0] == '0' && value[1] == '\0');
 }
 
-bool IsEnvironmentSet(const char* name) {
-    const char* value = std::getenv(name);
-    return value != nullptr && *value != '\0' && !(value[0] == '0' && value[1] == '\0');
-}
-
 class ReportLine {
 public:
     ReportLine& Text(const char* text) {
@@ -390,15 +385,18 @@ void OnFatalSignal(int signal, siginfo_t* info, void* context) {
     const struct sigaction& previous = g_previous[slot];
     bool forwardPrevious = true;
     if (signal == SIGILL && g_monitorxEmulation && (previous.sa_flags & SA_RESETHAND) != 0) {
-        if (g_sigillOneshotDispatched.exchange(true, std::memory_order_acq_rel)) {
-            forwardPrevious = false;
-        } else {
-            struct sigaction current{};
-            if (sigaction(signal, nullptr, &current) == 0 && (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == OnFatalSignal) {
+        struct sigaction current{};
+        if (sigaction(signal, nullptr, &current) == 0 && (current.sa_flags & SA_SIGINFO) != 0 && current.sa_sigaction == OnFatalSignal) {
+            if (g_sigillOneshotDispatched.exchange(true, std::memory_order_acq_rel)) {
+                forwardPrevious = false;
+            } else {
                 struct sigaction reset{};
                 reset.sa_handler = SIG_DFL;
                 sigemptyset(&reset.sa_mask);
-                sigaction(signal, &reset, nullptr);
+                struct sigaction replaced{};
+                if (sigaction(signal, &reset, &replaced) == 0 && ((replaced.sa_flags & SA_SIGINFO) == 0 || replaced.sa_sigaction != OnFatalSignal)) {
+                    sigaction(signal, &replaced, nullptr);
+                }
             }
         }
     }
