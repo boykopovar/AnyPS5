@@ -193,12 +193,38 @@ void DecodeChargesRefundOnEviction() {
     Require(last.variantBytes <= first.variantBytes + 2048, "evicting a draw did not refund its DrawDecode charge; the accounted bytes grow across evictions");
 }
 
+void DecodeChargesStateVectorCapacity() {
+    using AgcDriver::DriverDetail::DrawDecode;
+    using AgcDriver::DriverDetail::Driver;
+    const auto base = Driver::DecodeBytesForTest(DrawDecode{});
+    DrawDecode decode{};
+    decode.state.colors.resize(4);
+    decode.state.blends.resize(4);
+    decode.state.extraViewports.resize(3);
+    decode.state.viewportScissors.resize(3);
+    const auto expected =
+        static_cast<std::uint64_t>(decode.state.colors.capacity() * sizeof(decode.state.colors[0])) +
+        static_cast<std::uint64_t>(decode.state.blends.capacity() * sizeof(decode.state.blends[0])) +
+        static_cast<std::uint64_t>(decode.state.extraViewports.capacity() * sizeof(decode.state.extraViewports[0])) +
+        static_cast<std::uint64_t>(decode.state.viewportScissors.capacity() * sizeof(decode.state.viewportScissors[0]));
+    const auto full = Driver::DecodeBytesForTest(decode);
+    std::cout << "decode state-vector charge: base " << base << " bytes, with 4 colors/blends and 3 extra viewports/scissors " << full << " bytes (+" << (full - base) << ", expected +" << expected << ")\n";
+    Require(expected > 0, "the test populated no state-vector capacity");
+    Require(full - base == expected, "the retained DrawDecode charge omits Graphics::State's heap vectors (colors/blends/extraViewports/viewportScissors): charged +" + std::to_string(full - base) + ", expected +" + std::to_string(expected));
+    decode.state.colors.clear();
+    decode.state.blends.clear();
+    decode.state.extraViewports.clear();
+    decode.state.viewportScissors.clear();
+    const auto emptied = Driver::DecodeBytesForTest(decode);
+    Require(emptied == full, "the charge dropped retained vector capacity after the state vectors were emptied: " + std::to_string(emptied) + " vs " + std::to_string(full));
+}
+
 }
 
 int main(int argc, char** argv) {
     try {
         const auto test = argc == 2 ? std::string_view(argv[1]) : std::string_view{};
-        Require(argc == 1 || test == "--metadata-budget" || test == "--shared-result" || test == "--decode-budget" || test == "--decode-refund", "unknown draw cache capacity test argument");
+        Require(argc == 1 || test == "--metadata-budget" || test == "--shared-result" || test == "--decode-budget" || test == "--decode-refund" || test == "--decode-state", "unknown draw cache capacity test argument");
         {
             const auto device = OpenVulkanTestDevice();
             if (!device) return VulkanTestSkipped;
@@ -206,6 +232,7 @@ int main(int argc, char** argv) {
         if (test == "--shared-result") SharedResultsAreChargedOnce();
         else if (test == "--decode-budget") DecodeChargedAndReleased();
         else if (test == "--decode-refund") DecodeChargesRefundOnEviction();
+        else if (test == "--decode-state") DecodeChargesStateVectorCapacity();
         else CacheDistinctDraws(test == "--metadata-budget");
         if (test.empty()) DefaultEntryCapExceedsThePreviousOne();
         AgcDriverShutdown_nid_postfix();
