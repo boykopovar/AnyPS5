@@ -1,6 +1,7 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <cstdint>
@@ -45,65 +46,6 @@ constexpr std::uint32_t SRC_UTILITY_MAX_MODE = 2;
 constexpr std::uint32_t SRC_UTILITY_INPUT_RATES[] = {22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000};
 constexpr std::uint32_t SRC_UTILITY_OUTPUT_RATES[] = {44100, 48000, 96000, 192000};
 
-struct DelayEntry {
-    std::int32_t inputRate;
-    std::int32_t outputRate;
-    int delay;
-};
-
-constexpr DelayEntry SRC_UTILITY_DELAYS[] = {
-    {22050, 44100, 41},
-    {22050, 48000, 76},
-    {22050, 96000, 159},
-    {22050, 192000, 330},
-    {24000, 44100, 61},
-    {24000, 48000, 41},
-    {24000, 96000, 90},
-    {24000, 192000, 184},
-    {32000, 44100, 22},
-    {32000, 48000, 29},
-    {32000, 96000, 47},
-    {32000, 192000, 136},
-    {44100, 44100, 0},
-    {44100, 48000, 17},
-    {44100, 96000, 76},
-    {44100, 192000, 159},
-    {48000, 44100, 63},
-    {48000, 48000, 0},
-    {48000, 96000, 41},
-    {48000, 192000, 90},
-    {64000, 44100, 74},
-    {64000, 48000, 12},
-    {64000, 96000, 29},
-    {64000, 192000, 47},
-    {88200, 44100, 20},
-    {88200, 48000, 29},
-    {88200, 96000, 17},
-    {88200, 192000, 76},
-    {96000, 44100, 82},
-    {96000, 48000, 20},
-    {96000, 96000, 0},
-    {96000, 192000, 41},
-    {128000, 44100, 77},
-    {128000, 48000, 19},
-    {128000, 96000, 12},
-    {128000, 192000, 29},
-    {176400, 44100, 50},
-    {176400, 48000, 31},
-    {176400, 96000, 29},
-    {176400, 192000, 17},
-    {192000, 44100, 84},
-    {192000, 48000, 50},
-    {192000, 96000, 20},
-    {192000, 192000, 0}
-};
-
-constexpr DelayEntry SRC_UTILITY_DELAYS_SDK_500[] = {
-    {22050, 96000, 160}, {22050, 192000, 324}, {24000, 44100, 60}, {44100, 192000, 160}, {176400, 44100, 22}, {192000, 48000, 22}
-};
-
-constexpr std::uint32_t SRC_UTILITY_DELAY_OVERRIDE_SDK = 0x5000000;
-
 constexpr std::uint32_t AJM_CODEC_SRC = 19;
 constexpr std::uint64_t AJM_FORMAT_ENCODING_FLOAT = 2ull << 7u;
 constexpr std::uint64_t AJM_CONTROL_INITIALIZE = 1ull << 14u;
@@ -139,6 +81,30 @@ struct AjmSidebandResampleResult {
 template <std::size_t N>
 bool IsRate(const std::uint32_t (&rates)[N], std::uint32_t rate) {
     return std::find(std::begin(rates), std::end(rates), rate) != std::end(rates);
+}
+
+template <std::size_t N>
+std::size_t RateIndex(const std::uint32_t (&rates)[N], int rate) {
+    return static_cast<std::size_t>(std::find(std::begin(rates), std::end(rates), static_cast<std::uint32_t>(rate)) - std::begin(rates));
+}
+
+// One delay per rate pair, stored plus one so that zero means not measured yet.
+std::array<std::atomic<int>, std::size(SRC_UTILITY_INPUT_RATES) * std::size(SRC_UTILITY_OUTPUT_RATES)> g_delaySamples{};
+
+// The delay of the resampler a handle runs (AJM codec 19): the output samples it still holds after one second of
+// input, which is what sceSrcUtilityFlush then returns. After exactly one second the filter phase is back where it
+// started, so the count does not depend on how that second was split; after other lengths it can differ by one.
+int MeasureDelaySamples(std::uint32_t inputRate, std::uint32_t outputRate, int& delay) {
+    std::vector<std::uint8_t> handle(SRC_UTILITY_HANDLE_SIZE);
+    if (const int status = sceSrcUtilityInitialize(1, 0, inputRate, outputRate, handle.data())) return status;
+    const std::vector<float> input(inputRate);
+    std::vector<float> output(outputRate);
+    std::uint32_t produced = 0;
+    const int status = sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inputRate), input.data(), static_cast<std::int32_t>(outputRate), output.data(), &produced);
+    sceSrcUtilityFinalize(handle.data());
+    if (status != 0) return status;
+    delay = static_cast<int>(outputRate - produced);
+    return 0;
 }
 
 bool CopyInPreserveErrno(void* dst, const void* src, std::size_t bytes) {
@@ -352,18 +318,22 @@ int APS5_VABI sceSrcUtilityGetAjmContext(const void* handle, std::uint32_t* cont
 }
 
 int APS5_VABI sceSrcUtilityGetDelaySamples(int inputRate, int outputRate) {
-    const auto first = std::find_if(std::begin(SRC_UTILITY_DELAYS), std::end(SRC_UTILITY_DELAYS), [&](const DelayEntry& entry) { return entry.inputRate == inputRate; });
-    if (first == std::end(SRC_UTILITY_DELAYS)) return SRC_UTILITY_ERROR_INVALID_INPUT_RATE;
-    const auto entry = std::find_if(first, std::end(SRC_UTILITY_DELAYS), [&](const DelayEntry& item) { return item.inputRate != inputRate || item.outputRate == outputRate; });
-    if (entry == std::end(SRC_UTILITY_DELAYS) || entry->inputRate != inputRate) return SRC_UTILITY_ERROR_INVALID_OUTPUT_RATE;
-    if (sceKernelIsPs4Process() != 0) return entry->delay;
-    std::int32_t version = 0;
-    if (const int status = sceKernelGetProsperoCompiledSdkVersion(&version)) return status;
-    if (static_cast<std::uint32_t>(version) < SRC_UTILITY_DELAY_OVERRIDE_SDK) return entry->delay;
-    for (const auto& item : SRC_UTILITY_DELAYS_SDK_500) {
-        if (item.inputRate == inputRate && item.outputRate == outputRate) return item.delay;
+    const std::size_t input = RateIndex(SRC_UTILITY_INPUT_RATES, inputRate);
+    if (input == std::size(SRC_UTILITY_INPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_INPUT_RATE;
+    const std::size_t output = RateIndex(SRC_UTILITY_OUTPUT_RATES, outputRate);
+    if (output == std::size(SRC_UTILITY_OUTPUT_RATES)) return SRC_UTILITY_ERROR_INVALID_OUTPUT_RATE;
+    if (sceKernelIsPs4Process() == 0) {
+        // The firmware queries the compiled SDK version here and returns its error. Its SDK 5.00 delays belong to its
+        // own filter; the resampler below is the same for every SDK, so only the error is kept.
+        std::int32_t version = 0;
+        if (const int status = sceKernelGetProsperoCompiledSdkVersion(&version)) return status;
     }
-    return entry->delay;
+    auto& cached = g_delaySamples[input * std::size(SRC_UTILITY_OUTPUT_RATES) + output];
+    if (const int known = cached.load(std::memory_order_relaxed); known != 0) return known - 1;
+    int delay = 0;
+    if (const int status = MeasureDelaySamples(SRC_UTILITY_INPUT_RATES[input], SRC_UTILITY_OUTPUT_RATES[output], delay)) return status;
+    cached.store(delay + 1, std::memory_order_relaxed);
+    return delay;
 }
 
 int APS5_VABI sceSrcUtilityGetHandleSize(std::uint32_t channels, std::uint32_t mode, std::uint32_t input_rate, std::uint32_t output_rate) {

@@ -1,7 +1,5 @@
 #include "prx/libSceSrcUtl/include/Api.hpp"
 #include "SceTypes.hpp"
-#include "prx/libkernel_sys/include/AdditionalExports.hpp"
-#include "prx/libkernel_sys/include/Api.hpp"
 #include "ProcessParametersFixture.hpp"
 #include <algorithm>
 #include <array>
@@ -270,33 +268,47 @@ void CheckResampleAndFlush() {
 void CheckDelaySamples() {
     constexpr int InvalidInputRate = static_cast<int>(0x815D0004u);
     constexpr int InvalidOutputRate = static_cast<int>(0x815D0005u);
+    SetProsperoSdkVersion(0x04FFFFFFu);
     Require(sceSrcUtilityGetDelaySamples(16000, 48000) == InvalidInputRate, "an unknown input rate was not refused first");
     Require(sceSrcUtilityGetDelaySamples(16000, 12345) == InvalidInputRate, "the input rate was not checked before the output rate");
+    Require(sceSrcUtilityGetDelaySamples(-44100, 48000) == InvalidInputRate, "a negative input rate was taken");
     Require(sceSrcUtilityGetDelaySamples(48000, 32000) == InvalidOutputRate, "an unknown output rate was taken");
-    Require(sceSrcUtilityGetDelaySamples(44100, 44100) == 0 && sceSrcUtilityGetDelaySamples(48000, 48000) == 0, "an equal rate pair has a delay");
-    Require(sceSrcUtilityGetDelaySamples(32000, 192000) == 136 && sceSrcUtilityGetDelaySamples(64000, 48000) == 12, "a table delay is wrong");
-    Require(sceSrcUtilityGetDelaySamples(192000, 44100) == 84 && sceSrcUtilityGetDelaySamples(128000, 44100) == 77, "a table delay is wrong");
-    struct Override {
-        std::int32_t inputRate;
-        std::int32_t outputRate;
-        int table;
-        int sdk500;
-    };
-    constexpr Override overrides[] = {
-        {22050, 96000, 159, 160}, {22050, 192000, 330, 324}, {24000, 44100, 61, 60},
-        {44100, 192000, 159, 160}, {176400, 44100, 50, 22}, {192000, 48000, 50, 22}};
-    const bool ps4 = sceKernelIsPs4Process() != 0;
-    std::int32_t version = 0;
-    SetProsperoSdkVersion(0x04FFFFFFu);
-    Require(sceKernelGetProsperoCompiledSdkVersion(&version) == 0 && version == 0x04FFFFFF, "the compiled SDK version was not read from the process parameters");
-    for (const auto& item : overrides) {
-        Require(sceSrcUtilityGetDelaySamples(item.inputRate, item.outputRate) == item.table, "an SDK below 5.00 took an SDK 5.00 delay");
+    Require(sceSrcUtilityGetDelaySamples(48000, -48000) == InvalidOutputRate, "a negative output rate was taken");
+
+    constexpr std::uint32_t inputRates[] = {22050, 24000, 32000, 44100, 48000, 64000, 88200, 96000, 128000, 176400, 192000};
+    constexpr std::uint32_t outputRates[] = {44100, 48000, 96000, 192000};
+    constexpr std::uint32_t channels = 2;
+    std::array<int, std::size(inputRates) * std::size(outputRates)> delays{};
+    std::size_t pair = 0;
+    for (const std::uint32_t inputRate : inputRates) {
+        for (const std::uint32_t outputRate : outputRates) {
+            const int delay = sceSrcUtilityGetDelaySamples(static_cast<int>(inputRate), static_cast<int>(outputRate));
+            Require(delay >= 0, "a valid rate pair has no delay");
+            Require((delay == 0) == (inputRate == outputRate), "only an equal rate pair resamples without a delay");
+            delays[pair++] = delay;
+
+            std::vector<std::uint8_t> handle(HANDLE_SIZE, 0);
+            Require(sceSrcUtilityInitialize(channels, 0, inputRate, outputRate, handle.data()) == 0, "initialize succeeds");
+            const std::vector<float> input(static_cast<std::size_t>(inputRate) * channels, 0.25f);
+            std::vector<float> output(static_cast<std::size_t>(outputRate) * channels);
+            std::uint32_t produced = 0;
+            Require(sceSrcUtilityResample(handle.data(), static_cast<std::int32_t>(inputRate), input.data(), static_cast<std::int32_t>(outputRate), output.data(), &produced) == 0, "a second of input resamples");
+            std::uint32_t flushed = 0;
+            Require(sceSrcUtilityFlush(handle.data(), static_cast<std::int32_t>(outputRate), output.data(), &flushed) == 0, "the flush succeeds");
+            Require(sceSrcUtilityFinalize(handle.data()) == 0, "finalize succeeds");
+            if (static_cast<int>(flushed) != delay || produced + flushed != outputRate) {
+                std::fprintf(stderr, "%u -> %u Hz: delay %d, but a second of input produced %u and the flush %u\n", inputRate, outputRate, delay, produced, flushed);
+                std::exit(1);
+            }
+        }
     }
+
     SetProsperoSdkVersion(0x05000000u);
-    for (const auto& item : overrides) {
-        Require(sceSrcUtilityGetDelaySamples(item.inputRate, item.outputRate) == (ps4 ? item.table : item.sdk500), "an SDK 5.00 override does not follow the compiled SDK version");
+    for (std::size_t index = 0; index < delays.size(); ++index) {
+        const std::uint32_t inputRate = inputRates[index / std::size(outputRates)];
+        const std::uint32_t outputRate = outputRates[index % std::size(outputRates)];
+        Require(sceSrcUtilityGetDelaySamples(static_cast<int>(inputRate), static_cast<int>(outputRate)) == delays[index], "the delay changed with the compiled SDK version");
     }
-    Require(sceSrcUtilityGetDelaySamples(22050, 48000) == 76 && sceSrcUtilityGetDelaySamples(48000, 96000) == 41, "a pair without an SDK 5.00 override changed with the SDK version");
 }
 
 int main() {
