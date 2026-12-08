@@ -1,6 +1,8 @@
 #include "prx/libSceAgcDriver/Graphics/include/GuestSamplerResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Context.hpp"
+#include <algorithm>
 #include <array>
+#include <cstdio>
 #include <stdexcept>
 #include <string>
 
@@ -22,7 +24,8 @@ bool isAnisoFilter(std::uint32_t raw) {
 
 VkSamplerReductionMode toVkReductionMode(std::uint32_t raw) {
     switch (raw) {
-        case 0: return VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE_EXT;
+        case 0:
+        case 3: return VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE_EXT;
         case 1: return VK_SAMPLER_REDUCTION_MODE_MIN_EXT;
         case 2: return VK_SAMPLER_REDUCTION_MODE_MAX_EXT;
         default: throw std::runtime_error("AGC graphics: guest sampler descriptor uses an unknown reduction filter mode " + std::to_string(raw));
@@ -54,7 +57,21 @@ float toSignedLodBias(std::uint32_t raw) {
 
 }
 
-GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder) {
+std::optional<std::uint32_t> BorderColorTableIndex(std::span<const std::uint32_t> words) {
+    Require(words.size() == 4, "guest sampler descriptor must contain 4 dwords");
+    if (((words[3] >> 30u) & 0x3u) != 3u) return std::nullopt;
+    if (!readsBorderColor(words[0] & 0x7u) && !readsBorderColor((words[0] >> 3u) & 0x7u) && !readsBorderColor((words[0] >> 6u) & 0x7u)) return std::nullopt;
+    return words[3] & 0xfffu;
+}
+
+std::uint64_t BorderColorTableEntry(std::uint64_t base, std::uint32_t index) {
+    Require(index <= 0xfffu, "border color table index exceeds BORDER_COLOR_PTR");
+    return base + static_cast<std::uint64_t>(index) * sizeof(BorderColor);
+}
+
+namespace {
+
+GuestSamplerResource decodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor) {
     Require(words.size() == 4, "guest sampler descriptor must contain 4 dwords");
 
     const auto clampX = (words[0] >> 0u) & 0x7u;
@@ -91,8 +108,6 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
     Require(!forceUnormCoords || unnormalizedProven, "guest sampler descriptor uses unnormalized coordinates which are not implemented");
     if (forceUnormCoords) {
         Require(!isAnisoFilter(xyMagFilter) && !isAnisoFilter(xyMinFilter), "guest sampler descriptor uses unnormalized coordinates with anisotropic filtering, which is not implemented");
-        Require(clampX <= 3u || clampX >= 6u, "guest sampler descriptor uses unnormalized coordinates with clamp mode " + std::to_string(clampX) + " on X; only wrap, mirror, clamp-to-last-texel, mirror-once, clamp-to-border and mirror-once-border are implemented");
-        Require(clampY <= 3u || clampY >= 6u, "guest sampler descriptor uses unnormalized coordinates with clamp mode " + std::to_string(clampY) + " on Y; only wrap, mirror, clamp-to-last-texel, mirror-once, clamp-to-border and mirror-once-border are implemented");
         Require(!mcCoordTrunc, "guest sampler descriptor uses unnormalized coordinates with MC_COORD_TRUNC, which is not implemented");
     } else {
         Require(!unnormalizedProven, "guest sampler descriptor is bound as unnormalized without FORCE_UNNORMALIZED");
@@ -110,7 +125,6 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
     static_cast<void>(anisoOverride);
     Require(!blendZeroPrt, "guest sampler descriptor uses PRT blend-zero which is not implemented");
     if (mipFilter > 2u) Require(false, "guest sampler descriptor uses an unknown mip filter " + std::to_string(mipFilter));
-    Require(mipFilter != 2u || reductionMode == VK_SAMPLER_REDUCTION_MODE_WEIGHTED_AVERAGE_EXT, "guest sampler descriptor combines a min or max reduction with a linear mip filter, which is not implemented");
 
     const auto aniso = isAnisoFilter(xyMagFilter) || isAnisoFilter(xyMinFilter);
     auto anisoRatio = 1.0f;
@@ -126,6 +140,9 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
         Require(minLodRaw <= maxLodRaw, "guest sampler descriptor has a minimum LOD past its maximum LOD");
         minLod = static_cast<float>(minLodRaw) / 256.0f;
         maxLod = static_cast<float>(maxLodRaw) / 256.0f;
+    } else if (minLodRaw <= maxLodRaw) {
+        minLod = static_cast<float>(std::min(minLodRaw, 1u)) / 256.0f;
+        maxLod = static_cast<float>(std::min(maxLodRaw, 1u)) / 256.0f;
     }
 
     VkBorderColor border;
@@ -134,8 +151,13 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
         case 1: border = integerBorder ? VK_BORDER_COLOR_INT_OPAQUE_BLACK : VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK; break;
         case 2: border = integerBorder ? VK_BORDER_COLOR_INT_OPAQUE_WHITE : VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE; break;
         default:
-            if (readsBorderColor(clampX) || readsBorderColor(clampY) || readsBorderColor(clampZ)) throw std::runtime_error("AGC graphics: guest sampler descriptor uses a border color table which is not implemented");
-            border = integerBorder ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+            if (!readsBorderColor(clampX) && !readsBorderColor(clampY) && !readsBorderColor(clampZ)) {
+                border = integerBorder ? VK_BORDER_COLOR_INT_TRANSPARENT_BLACK : VK_BORDER_COLOR_FLOAT_TRANSPARENT_BLACK;
+                break;
+            }
+            Require(tableColor != nullptr, "guest sampler descriptor reads border color table entry " + std::to_string(words[3] & 0xfffu) + ", which was not read from the table");
+            Require(!integerBorder, "guest sampler descriptor reads an integer border color from the border color table, which is not implemented");
+            border = VK_BORDER_COLOR_FLOAT_CUSTOM_EXT;
             break;
     }
 
@@ -152,6 +174,7 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
     result.maxLod = maxLod;
     result.lodBias = toSignedLodBias(lodBiasRaw);
     result.borderColor = border;
+    if (border == VK_BORDER_COLOR_FLOAT_CUSTOM_EXT) result.customBorderColor = *tableColor;
     result.reductionMode = reductionMode;
     const std::array compareOps{VK_COMPARE_OP_NEVER, VK_COMPARE_OP_LESS, VK_COMPARE_OP_EQUAL, VK_COMPARE_OP_LESS_OR_EQUAL, VK_COMPARE_OP_GREATER, VK_COMPARE_OP_NOT_EQUAL, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_COMPARE_OP_ALWAYS};
     result.compareOp = compareOps.at(depthCompareFunc);
@@ -162,8 +185,12 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
         result.unnormalizedCoordinates = true;
         result.minFilter = result.magFilter;
         result.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
-        result.addressModeU = clampX >= 6u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
-        result.addressModeV = clampY >= 6u ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        const auto unnormalizedAddressMode = [&](std::uint32_t clamp) {
+            const bool border = clamp >= 6u || (clamp >= 4u && result.magFilter == VK_FILTER_LINEAR);
+            return border ? VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER : VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+        };
+        result.addressModeU = unnormalizedAddressMode(clampX);
+        result.addressModeV = unnormalizedAddressMode(clampY);
         result.minLod = 0.0f;
         result.maxLod = 0.0f;
         result.lodBias = 0.0f;
@@ -171,6 +198,19 @@ GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words,
         result.maxAnisotropy = 1.0f;
     }
     return result;
+}
+
+}
+
+GuestSamplerResource DecodeSamplerResource(std::span<const std::uint32_t> words, bool unnormalizedProven, bool forceDegammaPaired, bool integerBorder, const BorderColor* tableColor) {
+    try {
+        return decodeSamplerResource(words, unnormalizedProven, forceDegammaPaired, integerBorder, tableColor);
+    } catch (const std::runtime_error& error) {
+        if (words.size() != 4) throw;
+        char suffix[48];
+        std::snprintf(suffix, sizeof(suffix), " (S# %08x %08x %08x %08x)", words[0], words[1], words[2], words[3]);
+        throw std::runtime_error(error.what() + std::string(suffix));
+    }
 }
 
 bool HoldsLodAtZero(std::span<const std::uint32_t, 4> words) {

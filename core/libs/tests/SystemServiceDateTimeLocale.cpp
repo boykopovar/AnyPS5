@@ -118,6 +118,9 @@ void RequireLdmlDates() {
     RequireLdmlDate("d/M/yyyy", DATE_FORMAT_DDMMYYYY);
     RequireLdmlDate("dd.MM.y", DATE_FORMAT_DDMMYYYY);
     RequireLdmlDate("yyyy-MM-dd", DATE_FORMAT_YYYYMMDD);
+    RequireLdmlDate("r\xE5\xB9\xB4MMMd", DATE_FORMAT_YYYYMMDD);
+    RequireLdmlDate("r. M. d.", DATE_FORMAT_YYYYMMDD);
+    RequireLdmlDate("M/d/r", DATE_FORMAT_MMDDYYYY);
     RequireLdmlDate("yyyy/MM/dd", DATE_FORMAT_YYYYMMDD);
     RequireLdmlDate("y. MM. dd.", DATE_FORMAT_YYYYMMDD);
     RequireLdmlDate("yyyy. MM. dd.", DATE_FORMAT_YYYYMMDD);
@@ -143,10 +146,67 @@ void RequireLdmlDatesWithoutConsoleFormat() {
     RequireLdmlDate("dd/MM/yyyy yyyy", std::nullopt);
     RequireLdmlDate("dddd", std::nullopt);
     RequireLdmlDate("YYYY-MM-dd", std::nullopt);
+    RequireLdmlDate("U-M-d", std::nullopt);
     RequireLdmlDate("'dd/MM/yyyy'", std::nullopt);
     RequireLdmlDate("dd/MM/'yyyy", std::nullopt);
     RequireLdmlDate("", std::nullopt);
     RequireLdmlDate("%d/%m/%Y", std::nullopt);
+}
+
+void RequireIcuDate(const char* pattern, std::optional<int> expected) {
+    const auto actual = SystemServiceDateTime::DateFormatOfIcu(pattern);
+    Require(actual == expected, std::string("ICU date \"") + pattern + "\" gave " + Show(actual) + ", expected " + Show(expected));
+}
+
+void RequireIcuDates() {
+    using namespace SystemServiceDateTime;
+    RequireIcuDate("M/d/y", DATE_FORMAT_MMDDYYYY);
+    RequireIcuDate("M/d/y G", DATE_FORMAT_MMDDYYYY);
+    RequireIcuDate("dd/MM/y", DATE_FORMAT_DDMMYYYY);
+    RequireIcuDate("d.M.y", DATE_FORMAT_DDMMYYYY);
+    RequireIcuDate("d-M-y", DATE_FORMAT_DDMMYYYY);
+    RequireIcuDate("d\xE2\x80\x8F/M\xE2\x80\x8F/y", DATE_FORMAT_DDMMYYYY);
+    RequireIcuDate("d MMM\xD8\x8C y G", DATE_FORMAT_DDMMYYYY);
+    RequireIcuDate("GGGGG dd/MM/Y", DATE_FORMAT_DDMMYYYY);
+    RequireIcuDate("y/M/d", DATE_FORMAT_YYYYMMDD);
+    RequireIcuDate("y-MM-dd", DATE_FORMAT_YYYYMMDD);
+    RequireIcuDate("y. M. d.", DATE_FORMAT_YYYYMMDD);
+    RequireIcuDate("y. MM. dd.", DATE_FORMAT_YYYYMMDD);
+    RequireIcuDate("GGGGGy/MM/dd", DATE_FORMAT_YYYYMMDD);
+    RequireIcuDate("U-M-d", DATE_FORMAT_YYYYMMDD);
+    RequireIcuDate("r\xE5\xB9\xB4MMMd", DATE_FORMAT_YYYYMMDD);
+    RequireIcuDate("u-MM-dd", DATE_FORMAT_YYYYMMDD);
+    RequireIcuDate("YYYY-MM-dd", DATE_FORMAT_YYYYMMDD);
+}
+
+void RequireIcuDatesWithoutConsoleFormat() {
+    RequireIcuDate("y-dd-MM", std::nullopt);
+    RequireIcuDate("y-d-M", std::nullopt);
+    RequireIcuDate("y / dd / MM", std::nullopt);
+    RequireIcuDate("GGGGG y-dd-MM", std::nullopt);
+    RequireIcuDate("U-y-M-d", std::nullopt);
+    RequireIcuDate("M/d", std::nullopt);
+    RequireIcuDate("'U'-M-d", std::nullopt);
+    RequireIcuDate("", std::nullopt);
+    RequireIcuDate("%d/%m/%Y", std::nullopt);
+}
+
+void RequireIcuTime(const char* pattern, std::optional<int> expected) {
+    const auto actual = SystemServiceDateTime::TimeFormatOfPattern(SystemServiceDateTime::PatternSyntax::Icu, pattern);
+    Require(actual == expected, std::string("ICU time \"") + pattern + "\" gave " + Show(actual) + ", expected " + Show(expected));
+}
+
+void RequireIcuTimes() {
+    using namespace SystemServiceDateTime;
+    RequireIcuTime("h:mm:ss a", TIME_FORMAT_12HOUR);
+    RequireIcuTime("a h:mm:ss", TIME_FORMAT_12HOUR);
+    RequireIcuTime("ah:mm:ss", TIME_FORMAT_12HOUR);
+    RequireIcuTime("aK:mm:ss", TIME_FORMAT_12HOUR);
+    RequireIcuTime("HH:mm:ss", TIME_FORMAT_24HOUR);
+    RequireIcuTime("H:mm:ss", TIME_FORMAT_24HOUR);
+    RequireIcuTime("H\xEC\x8B\x9C m\xEB\xB6\x84 s\xEC\xB4\x88", TIME_FORMAT_24HOUR);
+    RequireIcuTime("H:mm a", std::nullopt);
+    RequireIcuTime("mm:ss", std::nullopt);
 }
 
 void RequireLdmlTime(const char* pattern, std::optional<int> expected) {
@@ -216,6 +276,10 @@ void RequireResolver() {
     RequireResolution(Host(PatternSyntax::Strftime, "%Y/%d/%m", "%T"), DATE_FORMAT_DDMMYYYY, TIME_FORMAT_24HOUR, 1, 0, "date without console format");
     RequireResolution(Host(PatternSyntax::Strftime, "%m/%d/%Y", "%H %p"), DATE_FORMAT_MMDDYYYY, TIME_FORMAT_24HOUR, 0, 1, "time without console format");
     RequireResolution(Host(PatternSyntax::Ldml, "%d/%m/%Y", "%H:%M"), DATE_FORMAT_DDMMYYYY, TIME_FORMAT_24HOUR, 1, 0, "strftime text read as letters");
+    RequireResolution(Host(PatternSyntax::Icu, "U-M-d", "H:mm:ss"), DATE_FORMAT_YYYYMMDD, TIME_FORMAT_24HOUR, 0, 0, "ICU cyclic year");
+    RequireResolution(Host(PatternSyntax::Icu, "GGGGG dd/MM/Y", "h:mm:ss a"), DATE_FORMAT_DDMMYYYY, TIME_FORMAT_12HOUR, 0, 0, "ICU week year");
+    RequireResolution(Host(PatternSyntax::Ldml, "U-M-d", "H:mm:ss"), DATE_FORMAT_DDMMYYYY, TIME_FORMAT_24HOUR, 1, 0, "cyclic year is not a Windows year");
+    RequireResolution(Host(PatternSyntax::Icu, "y-dd-MM", "HH:mm:ss"), DATE_FORMAT_DDMMYYYY, TIME_FORMAT_24HOUR, 1, 0, "ICU year, day, month");
     HostPatterns unavailable;
     unavailable.source = "LC_ALL selects the C locale";
     RequireResolution(unavailable, DATE_FORMAT_DDMMYYYY, TIME_FORMAT_24HOUR, 1, 1, "unavailable host");
@@ -330,6 +394,37 @@ void RequireRealLangInfo() {
 }
 #endif
 
+#if defined(__APPLE__)
+void RequireMacLocale(const char* name, int date, int time) {
+    CFStringRef identifier = CFStringCreateWithCString(kCFAllocatorDefault, name, kCFStringEncodingUTF8);
+    CFLocaleRef locale = CFLocaleCreate(kCFAllocatorDefault, identifier);
+    CFRelease(identifier);
+    const auto host = SystemServiceDateTime::MacLocalePatterns(locale, name);
+    if (locale != nullptr) CFRelease(locale);
+    const std::string what = std::string("macOS locale ") + name + " (\"" + host.date + "\", \"" + host.time + "\")";
+    Require(host.available, what + ": available");
+    Require(host.syntax == SystemServiceDateTime::PatternSyntax::Icu, what + ": ICU syntax");
+    RequireResolution(host, date, time, 0, 0, what);
+}
+
+void RequireMacLocales() {
+    using namespace SystemServiceDateTime;
+    RequireMacLocale("en_US", DATE_FORMAT_MMDDYYYY, TIME_FORMAT_12HOUR);
+    RequireMacLocale("en_GB", DATE_FORMAT_DDMMYYYY, TIME_FORMAT_24HOUR);
+    RequireMacLocale("de_DE", DATE_FORMAT_DDMMYYYY, TIME_FORMAT_24HOUR);
+    RequireMacLocale("ja_JP", DATE_FORMAT_YYYYMMDD, TIME_FORMAT_24HOUR);
+    RequireMacLocale("ko_KR", DATE_FORMAT_YYYYMMDD, TIME_FORMAT_12HOUR);
+    RequireMacLocale("fr_CA", DATE_FORMAT_YYYYMMDD, TIME_FORMAT_24HOUR);
+    RequireMacLocale("en_US@hours=h23", DATE_FORMAT_MMDDYYYY, TIME_FORMAT_24HOUR);
+    RequireMacLocale("fr_FR@hours=h12", DATE_FORMAT_DDMMYYYY, TIME_FORMAT_12HOUR);
+    RequireMacLocale("ja_JP@calendar=chinese", DATE_FORMAT_YYYYMMDD, TIME_FORMAT_24HOUR);
+    RequireMacLocale("ja_JP@calendar=japanese", DATE_FORMAT_YYYYMMDD, TIME_FORMAT_24HOUR);
+    const auto current = MacHostPatterns();
+    Require(current.available, "the macOS current locale gives patterns: " + current.source);
+    Require(current.source == "the macOS current locale", "current locale source: " + current.source);
+}
+#endif
+
 void RequireSetting(const char* configured, int expected, const std::string& what) {
     int hostCalls = 0;
     const auto host = [&hostCalls] {
@@ -350,6 +445,27 @@ void RequireRefused(const char* configured) {
         refused = expected == error.what();
     }
     Require(refused, std::string("refused with the variable's name: \"") + configured + "\"");
+}
+
+void RequireConsoleTimeZone() {
+    using namespace std::chrono;
+    const auto utc = sys_days{2026y / December / 3} + hours{20} + minutes{15};
+    const auto epoch = static_cast<std::time_t>(duration_cast<seconds>(utc.time_since_epoch()).count());
+    std::tm local{};
+    local.tm_year = 126;
+    local.tm_mon = 11;
+    local.tm_mday = 4;
+    local.tm_hour = 7;
+    local.tm_min = 15;
+    local.tm_isdst = 1;
+    const auto summer = SystemServiceDateTime::ToConsoleTimeZone(epoch, local);
+    Require(summer.summer && summer.minutes == 600, "a title adding 60 minutes to the returned zone gets 07:15 in Lord Howe summer time");
+
+    local.tm_hour = 6;
+    local.tm_min = 45;
+    local.tm_isdst = 0;
+    const auto standard = SystemServiceDateTime::ToConsoleTimeZone(epoch, local);
+    Require(!standard.summer && standard.minutes == 630, "without summer time the returned zone is the host offset");
 }
 
 void RequireSettings() {
@@ -377,12 +493,19 @@ int main() {
     RequireLdmlDatesWithoutConsoleFormat();
     RequireLdmlTimes();
     RequireLdmlTimesWithoutConsoleFormat();
+    RequireIcuDates();
+    RequireIcuDatesWithoutConsoleFormat();
+    RequireIcuTimes();
     RequireResolver();
     RequireNoticeText();
     RequirePosixSource();
 #if !defined(_WIN32) && !defined(__APPLE__)
     RequireRealLangInfo();
 #endif
+#if defined(__APPLE__)
+    RequireMacLocales();
+#endif
+    RequireConsoleTimeZone();
     RequireSettings();
     if (failures != 0) return 1;
     std::puts("system service date and time locale: all checks passed");
