@@ -318,6 +318,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
         if (declaresHost(executableModules[offset / 24])) continue;
         const auto shared = sharedExports.find(base);
         std::size_t needed = 0;
+        std::size_t neededProvider = images.size();
         if (shared != sharedExports.end()) {
             for (const auto provider : shared->second) {
                 const auto& file = images[provider].SourcePath.filename().string();
@@ -325,6 +326,7 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
                 if (std::find(neededNames.begin(), neededNames.end(), file) == neededNames.end() &&
                     (soname.empty() || std::find(neededNames.begin(), neededNames.end(), soname) == neededNames.end())) continue;
                 if (++needed > 1) break;
+                neededProvider = provider;
             }
         }
         const auto declared = windows || executableModules[offset / 24].empty() ? guestNames.end() : findGuest(executableModules[offset / 24]);
@@ -361,6 +363,9 @@ std::vector<GuestArtifact> GuestModuleBuilder::Build(const std::filesystem::path
             if (executableReferences[offset / 24]) {
                 if (declaredProvider != nullptr) rejectHostInvisible(*declaredProvider, name, Io::Utf8Path(inputPath));
                 else if (found->second.size() == 1) rejectHostInvisible(found->second.front(), name, Io::Utf8Path(inputPath));
+                else if (needed == 1)
+                    for (const auto& candidate : found->second)
+                        if (candidate.Provider == neededProvider) rejectHostInvisible(candidate, name, Io::Utf8Path(inputPath));
                 if (declaredProvider != nullptr) executableProviders.insert(declared->second);
                 else if (found->second.size() == 1) executableProviders.insert(found->second.front().Provider);
             }
