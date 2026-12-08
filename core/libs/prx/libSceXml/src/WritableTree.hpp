@@ -6,7 +6,6 @@
 #include <functional>
 #include <memory>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace XmlDom {
@@ -87,8 +86,28 @@ private:
     bool IsSkippedText(const DomNode* node) const;
     void EraseAttributes(DomNode* node);
 
+    struct FlatNodeOwnerTable {
+        DomNode* Find(const DomNode* key) const noexcept;
+        void Insert(std::unique_ptr<DomNode> node);
+        bool Erase(const DomNode* key) noexcept;
+
+    private:
+        static std::size_t Hash(const DomNode* key) noexcept {
+            std::uintptr_t x = reinterpret_cast<std::uintptr_t>(key);
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccduLL;
+            x ^= x >> 33;
+            return static_cast<std::size_t>(x);
+        }
+
+        void Reserve(std::size_t capacity);
+
+        std::vector<std::unique_ptr<DomNode>> slots;
+        std::size_t count = 0;
+    };
+
     DomNode* docRoot = nullptr;
-    std::unordered_map<const DomNode*, std::unique_ptr<DomNode>> owned;
+    FlatNodeOwnerTable owned;
 };
 
 }

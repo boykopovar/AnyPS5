@@ -6,12 +6,15 @@
 #include <algorithm>
 #include <cerrno>
 #include <chrono>
+#include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <memory>
 
+#include <memory>
 #include <stdexcept>
 #include <string>
+#include <unordered_map>
 #include <utility>
 
 KernelSemaPrivate::KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCount, std::string name, bool isFifo)
@@ -21,6 +24,20 @@ KernelSemaPrivate::KernelSemaPrivate(std::int32_t initCount, std::int32_t maxCou
 static bool TraceSync() {
  static const bool enabled = std::getenv("APS5_TRACE_SYNC") != nullptr;
  return enabled;
+}
+
+static std::mutex liveSemasMutex;
+static std::unordered_map<KernelSema, std::shared_ptr<KernelSemaPrivate>> liveSemas;
+static std::uintptr_t lastSemaHandle = 0;
+
+static std::shared_ptr<KernelSemaPrivate> FindSema(KernelSema handle) {
+ std::lock_guard<std::mutex> lock(liveSemasMutex);
+ const auto found = liveSemas.find(handle);
+ return found == liveSemas.end() ? nullptr : found->second;
+}
+
+std::shared_ptr<KernelSemaPrivate> KernelSemaObjectForTests_nid_no_patch(KernelSema handle) {
+ return FindSema(handle);
 }
 
 extern "C" {
@@ -42,11 +59,19 @@ int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t at
    if (error != 63) return SceKernelError(error);
    if (capacity == maximum) return SCE_KERNEL_ERROR_ENOMEM;
   }
-  auto semaphore = std::make_unique<KernelSemaPrivate>(init, max, nameCopy, (attr & 3u) == 1u);
-  semaphore->priorityQueue = (attr & 3u) == 2u;
-  const KernelSema handle = semaphore.get();
-  if (!GuestCopyOut_nid_no_patch(sem, &handle, sizeof(handle))) return SCE_KERNEL_ERROR_EFAULT;
-  semaphore.release();
+  auto created = std::make_shared<KernelSemaPrivate>(init, max, nameCopy, (attr & 3u) == 1u);
+  created->priorityQueue = (attr & 3u) == 2u;
+  KernelSema handle = nullptr;
+  {
+   std::lock_guard<std::mutex> lock(liveSemasMutex);
+   handle = reinterpret_cast<KernelSema>(++lastSemaHandle);
+   liveSemas.emplace(handle, std::move(created));
+  }
+  if (!GuestCopyOut_nid_no_patch(sem, &handle, sizeof(handle))) {
+   std::lock_guard<std::mutex> lock(liveSemasMutex);
+   liveSemas.erase(handle);
+   return SCE_KERNEL_ERROR_EFAULT;
+  }
   if (TraceSync()) std::fprintf(stderr, "[sema] create %p '%s' attr=0x%x init=%d max=%d\n", static_cast<void*>(handle), nameCopy.c_str(), attr, init, max);
  } catch (const std::bad_alloc&) {
   return SCE_KERNEL_ERROR_ENOMEM;
@@ -54,7 +79,8 @@ int APS5_VABI sceKernelCreateSema(KernelSema* sem, const char* name, uint32_t at
  return KERNEL_SEMA_OK;
 }
 
-int APS5_VABI sceKernelPollSema(KernelSema sem, int need) {
+int APS5_VABI sceKernelPollSema(KernelSema handle, int need) {
+ const auto sem = FindSema(handle);
  if (sem == nullptr) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
@@ -70,7 +96,8 @@ int APS5_VABI sceKernelPollSema(KernelSema sem, int need) {
  return KERNEL_SEMA_OK;
 }
 
-int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
+int APS5_VABI sceKernelSignalSema(KernelSema handle, int count) {
+ const auto sem = FindSema(handle);
  if (sem == nullptr) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
@@ -85,7 +112,7 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
  }
  const auto before = sem->tokenCount;
  sem->tokenCount += count;
- if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), count, before, sem->tokenCount, caller);
+ if (TraceSync()) std::fprintf(stderr, "[sema] signal %p '%s' count=%d have=%d->%d caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), count, before, sem->tokenCount, caller);
  for (auto it = sem->queue.begin(); it != sem->queue.end();) {
   KernelSemaWaiter* waiter = *it;
   if (waiter->need > sem->tokenCount) break;
@@ -97,7 +124,8 @@ int APS5_VABI sceKernelSignalSema(KernelSema sem, int count) {
  return KERNEL_SEMA_OK;
 }
 
-int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) {
+int APS5_VABI sceKernelWaitSema(KernelSema handle, int need, KernelUseconds* time) {
+ const auto sem = FindSema(handle);
  if (sem == nullptr) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
@@ -111,10 +139,10 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
   KernelUseconds tracedTime = 0;
   const bool readable = time != nullptr && GuestCopyIn_nid_no_patch(&tracedTime, time, sizeof(tracedTime));
   const long long timeout = time == nullptr ? -1LL : readable ? static_cast<long long>(tracedTime) : -2LL;
-  std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), need, sem->tokenCount, timeout, caller);
+  std::fprintf(stderr, "[sema] wait begin %p '%s' need=%d have=%d timeout=%lld caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), need, sem->tokenCount, timeout, caller);
  }
  const auto traceSyncWaitEnd = [&](int result) {
-  if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x have=%d caller=%p\n", static_cast<void*>(sem), sem->name.c_str(), result, sem->tokenCount, caller);
+  if (TraceSync()) std::fprintf(stderr, "[sema] wait end %p '%s' result=0x%x have=%d caller=%p\n", static_cast<void*>(handle), sem->name.c_str(), result, sem->tokenCount, caller);
  };
  if (sem->deleted) {
   traceSyncWaitEnd(SCE_KERNEL_ERROR_EACCES);
@@ -169,7 +197,7 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
    }
    sem->condition.NotifyAll();
   }
- } waiterGuard{sem, &waiter};
+ } waiterGuard{sem.get(), &waiter};
 
  const bool traceWaits = KernelTraceWaitEnabled();
  const auto waitStart = traceWaits ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -207,7 +235,8 @@ int APS5_VABI sceKernelWaitSema(KernelSema sem, int need, KernelUseconds* time) 
  return SCE_KERNEL_ERROR_ETIMEDOUT;
 }
 
-int APS5_VABI sceKernelCancelSema(KernelSema sem, int count, int* threads) {
+int APS5_VABI sceKernelCancelSema(KernelSema handle, int count, int* threads) {
+ const auto sem = FindSema(handle);
  if (sem == nullptr) {
   return SCE_KERNEL_ERROR_ESRCH;
  }
@@ -227,17 +256,22 @@ int APS5_VABI sceKernelCancelSema(KernelSema sem, int count, int* threads) {
  return KERNEL_SEMA_OK;
 }
 
-int APS5_VABI sceKernelDeleteSema(KernelSema sem) {
- if (sem == nullptr) {
-  return SCE_KERNEL_ERROR_ESRCH;
+int APS5_VABI sceKernelDeleteSema(KernelSema handle) {
+ std::shared_ptr<KernelSemaPrivate> sem;
+ {
+  std::lock_guard<std::mutex> lock(liveSemasMutex);
+  const auto found = liveSemas.find(handle);
+  if (found == liveSemas.end()) {
+   return SCE_KERNEL_ERROR_ESRCH;
+  }
+  sem = std::move(found->second);
+  liveSemas.erase(found);
  }
 
  std::unique_lock<std::mutex> lock(sem->mutex);
  sem->deleted = true;
  sem->condition.NotifyAll();
  sem->condition.Wait(lock, [&] { return sem->waiterCount == 0; });
- lock.unlock();
- delete sem;
  return KERNEL_SEMA_OK;
 }
 
