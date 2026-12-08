@@ -309,18 +309,48 @@ bool DecimalOutOfRange(const std::string& field) {
     return errno == ERANGE && (std::isinf(value) || value == 0.0L);
 }
 
+constexpr unsigned char QuietLongDoubleNaN[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
+
 template <typename T>
 void StoreDefaultNaN(void* target, std::size_t bytes) {
     T value{};
     std::memcpy(&value, target, std::min(bytes, sizeof(value)));
     if (!std::isnan(value)) return;
     if (bytes == 10) {
-        constexpr unsigned char quiet[10]{0, 0, 0, 0, 0, 0, 0, 0xc0, 0xff, 0x7f};
-        std::memcpy(target, quiet, sizeof(quiet));
+        std::memcpy(target, QuietLongDoubleNaN, sizeof(QuietLongDoubleNaN));
     } else {
         value = std::numeric_limits<T>::quiet_NaN();
         std::memcpy(target, &value, bytes);
     }
+}
+
+void StoreQuietNaN(void* target, const std::string& length) {
+    if (length == "L") {
+        std::memcpy(target, QuietLongDoubleNaN, sizeof(QuietLongDoubleNaN));
+    } else if (length == "l") {
+        const double value = std::numeric_limits<double>::quiet_NaN();
+        std::memcpy(target, &value, sizeof(value));
+    } else {
+        const float value = std::numeric_limits<float>::quiet_NaN();
+        std::memcpy(target, &value, sizeof(value));
+    }
+}
+
+std::ptrdiff_t NanSequenceLength(const char* text, unsigned long width) {
+    const std::size_t limit = width == 0 ? std::numeric_limits<std::size_t>::max() : width;
+    std::size_t index = text[0] == '+' || text[0] == '-' ? 1 : 0;
+    for (const char letter : {'n', 'a', 'n'}) {
+        if ((text[index] | 0x20) != letter) return 0;
+        ++index;
+    }
+    if (index >= limit || text[index] != '(') return 0;
+    for (++index; index < limit; ++index) {
+        const char character = text[index];
+        if (character == ')') return static_cast<std::ptrdiff_t>(index + 1);
+        const char lower = static_cast<char>(character | 0x20);
+        if (!(character >= '0' && character <= '9') && !(lower >= 'a' && lower <= 'z') && character != '_') return -1;
+    }
+    return -1;
 }
 
 std::string ScanLength(const std::string& length, char conversion) {
@@ -645,6 +675,17 @@ int ScanSource(TSource source, const char* format, bool secure, NextPointer next
             const HexPrefix prefix = CheckHexPrefix(source.Remaining(), width, floating);
             if (prefix == HexPrefix::InputFailure) return finish(converted ? assigned : EOF);
             if (prefix == HexPrefix::MatchingFailure) return finish(assigned);
+        }
+        if constexpr (TSource::Contiguous) if (floating) {
+            const std::ptrdiff_t sequence = NanSequenceLength(source.Remaining(), width);
+            if (sequence < 0) return finish(assigned);
+            if (sequence > 0) {
+                if (!suppress) StoreQuietNaN(target, length);
+                source.Advance(sequence);
+                converted = true;
+                if (!suppress) ++assigned;
+                continue;
+            }
         }
         if constexpr (!TSource::Contiguous) if (floating && source.MalformedFloatAhead(width)) return finish(assigned);
         const int savedError = errno;
