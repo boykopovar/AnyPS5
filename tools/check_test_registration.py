@@ -5,6 +5,7 @@ import itertools
 import json
 import re
 import subprocess
+import symtable
 import sys
 from pathlib import Path
 
@@ -651,8 +652,9 @@ def run_scripts(root, files, invocations=None):
 
 
 def unittest_classes(path):
-    classes = {node.name: node for node in ast.parse(path.read_text(encoding="utf-8", errors="replace")).body
-               if isinstance(node, ast.ClassDef)}
+    source = path.read_text(encoding="utf-8", errors="replace")
+    module = ast.parse(source)
+    classes = {node.name: node for node in module.body if isinstance(node, ast.ClassDef)}
 
     def lineage(name, seen):
         found = {name}
@@ -674,6 +676,20 @@ def unittest_classes(path):
         return (isinstance(decorator, ast.Call) and isinstance(decorator.func, ast.Attribute)
                 and isinstance(decorator.func.value, ast.Name) and decorator.func.value.id == "unittest"
                 and decorator.func.attr in {"skip", "skipIf", "skipUnless"})
+
+    def known_class_keyword(keyword):
+        value = keyword.value
+        if keyword.arg != "metaclass" or not isinstance(value, ast.Name) or value.id != "type":
+            return False
+        if any(isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)
+               for node in ast.walk(module)):
+            return False
+        symbol = symtable.symtable(source, str(path), "exec").lookup("type")
+        return not (symbol.is_assigned() or symbol.is_imported() or symbol.is_declared_global())
+
+    def unresolved_class_setup(node):
+        return (any(not known_class_decorator(decorator) for decorator in node.decorator_list)
+                or any(not known_class_keyword(keyword) for keyword in node.keywords))
 
     def test_methods(body):
         pending = list(body)
@@ -711,7 +727,7 @@ def unittest_classes(path):
         if not any(base.endswith("TestCase") for base in bases):
             continue
         ancestors = [classes[base] for base in bases & classes.keys()]
-        if any(not known_class_decorator(decorator) for ancestor in ancestors for decorator in ancestor.decorator_list):
+        if any(unresolved_class_setup(ancestor) for ancestor in ancestors):
             suites[name] = None
             continue
         methods = {method for ancestor in ancestors for method in test_methods(ancestor.body)}

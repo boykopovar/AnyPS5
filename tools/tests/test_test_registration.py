@@ -1150,6 +1150,24 @@ class ScriptClassSelectionTests(unittest.TestCase):
                     "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests.test_a BTests)\n",
                     "tools/tests/test_a.py": script}), {})
 
+    def test_metaclass_can_add_tests_to_a_suite_or_its_base(self):
+        metaclass = ("class AddTests(type):\n    def __new__(mcls, name, bases, namespace):\n"
+                     '        namespace["test_generated"] = lambda self: None\n'
+                     "        return super().__new__(mcls, name, bases, namespace)\n\n")
+        for base_metaclass, class_metaclass, binding, expected in (
+            ("", ", metaclass=AddTests", "", {"tools/tests/test_a.py": ["ATests"]}),
+            (", metaclass=AddTests", "", "", {"tools/tests/test_a.py": ["ATests"]}),
+            ("", ", metaclass=type", "", {}),
+            ("", ", metaclass=type", "type = AddTests\n\n", {"tools/tests/test_a.py": ["ATests"]}),
+        ):
+            suite = f"class Mixin(object{base_metaclass}):\n    pass\n\nclass ATests(unittest.TestCase, Mixin{class_metaclass})"
+            script = self.CASES.replace("class ATests(unittest.TestCase)", metaclass + binding + suite)
+            for selector, missing in (("ATests.test_a", expected), ("ATests", {})):
+                with self.subTest(base_metaclass=base_metaclass, class_metaclass=class_metaclass, binding=binding, selector=selector):
+                    self.assertEqual(self.unselected({
+                        "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} {selector} BTests)\n",
+                        "tools/tests/test_a.py": script}), missing)
+
     def test_disabled_selective_add_test_does_not_select(self):
         self.assertEqual(self.unselected({
             "CMakeLists.txt": f"add_test(NAME a COMMAND python {self.SCRIPT} ATests)\n"
