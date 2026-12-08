@@ -15716,6 +15716,50 @@ void pipelineHandoverRequestTests() {
     runPool();
     ClearCachedPipelines(context.device);
     Require(mock.live == 0, "hand-over pipeline requests leaked Vulkan objects");
+
+    auto takenOver = context;
+    takenOver.device = makeHandle<VkDevice>();
+    Require(request(takenOver, 50) && pool.size() == 1, "a request of a new device was not queued");
+    static_cast<void>(build(takenOver, 50));
+    ClearCachedPipelines(takenOver.device);
+    Require(mock.live == 0, "a queued request the committer took over kept its pipeline past ClearCachedPipelines");
+    runPool();
+    Require(mock.live == 0, "running a queued request after its device was cleared created Vulkan objects");
+
+    auto running = context;
+    running.device = makeHandle<VkDevice>();
+    Require(request(running, 51) && pool.size() == 1, "a request of a new device was not queued");
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = true;
+        libraryCreateEntered = false;
+        releaseLibraryCreate = false;
+    }
+    std::thread worker(runPool);
+    {
+        std::unique_lock lock(pipelineCreateMutex);
+        pipelineCreateCondition.wait(lock, [] { return libraryCreateEntered; });
+    }
+    std::atomic<bool> cleared{false};
+    std::atomic<std::int64_t> liveAtClear{-1};
+    std::thread clear([&] {
+        ClearCachedPipelines(running.device);
+        liveAtClear.store(mock.live, std::memory_order_release);
+        cleared.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    const bool waited = !cleared.load(std::memory_order_acquire);
+    {
+        std::lock_guard lock(pipelineCreateMutex);
+        blockLibraryCreate = false;
+        releaseLibraryCreate = true;
+    }
+    pipelineCreateCondition.notify_all();
+    clear.join();
+    worker.join();
+    Require(waited, "ClearCachedPipelines did not wait for a running hand-over build");
+    Require(liveAtClear.load(std::memory_order_acquire) == 0, "ClearCachedPipelines returned while a running hand-over build still held Vulkan objects");
+    Require(mock.live == 0, "a hand-over build that ran during ClearCachedPipelines leaked Vulkan objects");
 }
 
 // The pipeline store's bound without a GPU: 1536 configurations cycled through the default 1024
