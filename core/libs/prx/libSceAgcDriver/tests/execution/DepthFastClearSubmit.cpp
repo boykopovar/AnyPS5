@@ -1,8 +1,10 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DepthSurface.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/GuestTextureResource.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/Resources.hpp"
 #include "prx/libSceAgcDriver/Submit/include/Dcb.hpp"
@@ -469,6 +471,41 @@ void MaskCleanupIsolation(AgcDriver::VulkanDevice& device, AgcDriver::VulkanDevi
     if (previous != nullptr) previous->Activate();
 }
 
+void DmaCopyKeepsDescriptorHtileStored(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::uint32_t>(HtileMetadataBytes(extent));
+    auto& source = NewBlock();
+    auto& htile = NewBlock();
+    std::fill_n(WordsAt(source, 0), bytes / 4u, 0xfffffff0u);
+    AgcDriver::GuestMemory::MarkWritten(source.Address(), bytes);
+    GuestTextureResource descriptor{};
+    descriptor.width = extent.width;
+    descriptor.height = extent.height;
+    descriptor.mipCount = 1u;
+    descriptor.allocatedMipCount = 1u;
+    descriptor.format = 7u;
+    descriptor.dimension = TextureDimension::k2D;
+    descriptor.tileMode = TextureTileMode::kZ64KBX;
+    descriptor.dccPipeAligned = true;
+    descriptor.dccAddress = htile.Address();
+    const auto keys = [&] {
+        device.WaitIdle();
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return TextureClearKeys(descriptor, extent.width * extent.height * 2u);
+    };
+    Require(keys() == DccKeys::Clear0000, "a pipe-aligned Z descriptor over zero metadata words and no copy must prove a clear to 0.0");
+    Submit({Pm4Packet(0x50, {0x60000000u, Low(source.Address()), High(source.Address()), Low(htile.Address()), High(htile.Address()), bytes})});
+    Require(std::all_of(WordsAt(htile, 0), WordsAt(htile, 0) + bytes / 4u, [](std::uint32_t word) { return word == 0xfffffff0u; }), "the DMA_DATA copy did not land");
+    Require(keys() == DccKeys::Uncompressed, "a completed DMA_DATA copy over the metadata of a pipe-aligned Z descriptor must read the texels as stored, not the clear its words look like");
+    DmaFill(htile, bytes, 0xfffffff0u);
+    Require(keys() == DccKeys::Clear1111, "a DMA_DATA fill over the whole metadata after a copy must give the descriptor its clear again");
+    Submit({Pm4Packet(0x50, {0x60000000u, Low(source.Address()), High(source.Address()), Low(htile.Address() + bytes / 2u), High(htile.Address() + bytes / 2u), bytes / 4u})});
+    Require(keys() == DccKeys::Uncompressed, "a completed DMA_DATA copy over a quarter of the metadata must read the texels as stored");
+    DmaFill(htile, bytes / 2u, 0xfffffff0u);
+    Require(keys() == DccKeys::Uncompressed, "a DMA_DATA fill of the first half must leave the copy in the third quarter marked");
+}
+
 void DepthOnlyFillKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
     const auto& htile = NewBlock();
     const Surface surface{NewBlock().Address(), NewBlock().Address(), htile.Address(), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
@@ -503,6 +540,12 @@ int main(int argc, char** argv) {
             MaskCleanupIsolation(*device, *otherDevice);
             LibcRunShutdown_nid_postfix();
             std::puts("HTILE mask recorder lifetime tests passed");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--dma-copy") {
+            DmaCopyKeepsDescriptorHtileStored(*device);
+            LibcRunShutdown_nid_postfix();
+            std::puts("HTILE DMA copy tests passed");
             return 0;
         }
         const auto shaders = Compile(*device);

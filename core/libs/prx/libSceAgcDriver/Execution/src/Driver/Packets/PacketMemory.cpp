@@ -55,6 +55,15 @@ std::optional<Pm4::MemoryCopy> decodeCopy(std::span<const std::uint32_t> packet)
     return std::nullopt;
 }
 
+void noteDmaCopyDestination(std::span<const std::uint32_t> packet) {
+    if (packet.size() < 7) return;
+    const auto source = Pm4::DmaSource(packet);
+    const auto destination = Pm4::DmaDestination(packet);
+    if (source == Pm4::DmaSourceData || (destination != 0u && destination != 3u)) return;
+    const std::size_t bytes = Pm4::DmaBytes(packet);
+    if (bytes != 0) Graphics::NoteCopyDestination(dmaAddress(packet[4], packet[5]), bytes);
+}
+
 }
 
 bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue, std::span<const std::uint32_t> packet, std::uint32_t header, std::uint32_t opcode, std::optional<std::uint32_t> interrupt, bool& wroteOnGpu, bool& endOfPipeInterrupt, bool& interruptDeferred, bool& drawPacket, bool& sampleDump) {
@@ -118,6 +127,7 @@ bool Driver::preparePacketMemory(const Submission& submission, QueueState& queue
             Graphics::NoteDepthMetadataFill(address, packet[6] & 0x3ffffffu, packet[2]);
             Graphics::NoteColorMetadataFill(address, packet[6] & 0x3ffffffu, packet[2]);
         }
+        noteDmaCopyDestination(packet);
     }
     if (!drainAll && !endOfPipeInterrupt && (opcode == 0x49 || opcode == 0x37)) {
         if (const auto label = Pm4::DecodeLabelWrite(packet)) {
@@ -435,6 +445,7 @@ bool Driver::enqueueDmaPacket(std::span<const std::uint32_t> packet, std::uint32
     DrawPipeline::Queue0().Enqueue(DrawPipeline::CommitKind::DmaCopy, [this, queue, copy = *copy] {
         DrawPipeline::Queue0().ReleaseRunningReads();
         GuestMemory::SetCurrentPacket(0x50, queue);
+        Graphics::NoteCopyDestination(copy.destination, copy.bytes);
         constexpr std::size_t gpuStoreLimit = 65536;
         if (copy.bytes > gpuStoreLimit) {
             GuestMemory::TagGpuLockSite(GuestMemory::GpuLockSite::Copy);
