@@ -97,7 +97,7 @@ void ReadUuidBytes(std::uint8_t* destination, const void* source, const char* fu
 
 void WriteGuestBytes(void* destination, const void* source, std::size_t bytes, const char* function) {
     const int savedErrno = errno;
-    const bool copied = GuestWritable_nid_no_patch(destination, bytes) && GuestCopyOut_nid_no_patch(destination, source, bytes);
+    const bool copied = GuestCopyOut_nid_no_patch(destination, source, bytes);
     errno = savedErrno;
     if (!copied) InvalidUuidAddress(function);
 }

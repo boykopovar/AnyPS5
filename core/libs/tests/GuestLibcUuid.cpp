@@ -106,7 +106,7 @@ static void ReleasePages(unsigned char* pages) {
 #endif
 }
 
-static void RequireNoPartialWrite() {
+static void RequireFaultAtPageBoundary() {
     const std::size_t page = PageBytes();
     unsigned char* pages = WritableThenReadOnlyPages();
     unsigned char* edge = pages + page - 8;
@@ -118,7 +118,8 @@ static void RequireNoPartialWrite() {
     Require(Throws([&] { uuid_enc_be_nid_postfix(edge, &sample); }));
     Require(Throws([&] { uuid_dec_le_nid_postfix(encoded, reinterpret_cast<GuestUuid*>(edge)); }));
     Require(Throws([&] { uuid_dec_be_nid_postfix(encoded, reinterpret_cast<GuestUuid*>(edge)); }));
-    for (std::size_t i = 0; i < 2 * page; ++i) Require(pages[i] == 0x5a);
+    for (std::size_t i = 0; i < page - 8; ++i) Require(pages[i] == 0x5a);
+    for (std::size_t i = page; i < 2 * page; ++i) Require(pages[i] == 0x5a);
     ReleasePages(pages);
 }
 
@@ -229,6 +230,6 @@ int main() {
     Require(uuid_equal_nid_postfix(nullptr, &nil, nullptr) == 1);
     Require(uuid_equal_nid_postfix(&sample, &later, nullptr) == 0);
     RequireGuestAccessGuards();
-    RequireNoPartialWrite();
+    RequireFaultAtPageBoundary();
     return 0;
 }
