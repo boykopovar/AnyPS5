@@ -39,10 +39,7 @@ std::uint64_t BudgetBytes(const Context& context) {
             budget = UnitShadowBudget(context.memory, nullptr);
             return;
         }
-        VkPhysicalDeviceMemoryBudgetPropertiesEXT reported{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_BUDGET_PROPERTIES_EXT};
-        VkPhysicalDeviceMemoryProperties2 properties{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MEMORY_PROPERTIES_2};
-        properties.pNext = &reported;
-        context.memoryProperties2(context.physical, &properties);
+        const auto reported = context.ReportedBudget();
         budget = UnitShadowBudget(context.memory, &reported);
     });
     return budget;
