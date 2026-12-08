@@ -2425,6 +2425,53 @@ class ReleaseMainTests(unittest.TestCase):
             self.assertEqual(result, 0)
             self.assertEqual((output / "guide.md").read_text(encoding="utf-8"), "# Guide")
 
+    def test_release_docs_link_to_published_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            docs = root / "docs/user"
+            docs.mkdir(parents=True)
+            (root / "core").mkdir()
+            (root / "README.md").write_text("# Project", encoding="utf-8")
+            (root / ".gitmodules").write_text(
+                '[submodule "vendor-example"]\npath = 3rdparty/example\nurl = https://github.com/vendor/example.git\n',
+                encoding="utf-8",
+            )
+            pinned = "a" * 40
+            (docs / "guide.md").write_text(
+                "[English](../../README.md) [Usage](usage.md#run) [Source](../../core)\n"
+                "[Vendor](../../3rdparty/example)\n"
+                "[Vendor file](../../3rdparty/example/README.md?plain=1#usage)\n"
+                '[Nested](../../notes(v1(test)).md#usage "Release notes")\n'
+                "[Here](#run) [External](https://example.com) `[Example](usage.md)`\n",
+                encoding="utf-8",
+            )
+            (docs / "usage.md").write_text("# Run", encoding="utf-8")
+            (root / "core/entry.txt").touch()
+            (root / "notes(v1(test)).md").touch()
+            output = root / "out"
+            git = ["git", "-C", str(root), "-c", "user.name=Test", "-c", "user.email=test@example.com"]
+            subprocess.run([*git, "init", "--quiet"], check=True)
+            subprocess.run([*git, "add", "."], check=True)
+            subprocess.run([*git, "update-index", "--add", "--cacheinfo", f"160000,{pinned},3rdparty/example"], check=True)
+            subprocess.run([*git, "commit", "--quiet", "-m", "release"], check=True)
+            revision = subprocess.check_output([*git, "rev-parse", "HEAD"], text=True).strip()
+            with patch.object(package_release, "ROOT", root.resolve()), patch.dict(os.environ, {"GITHUB_REPOSITORY": "owner/fork"}):
+                self.assertEqual(package_release.main(["--docs", str(docs), "--output", str(output), "--revision", revision]), 0)
+            github = f"https://github.com/owner/fork"
+            expected = [
+                f"[English]({github}/blob/{revision}/README.md) "
+                f"[Usage]({github}/blob/{revision}/docs/user/usage.md#run) "
+                f"[Source]({github}/tree/{revision}/core)\n",
+                f"[Vendor](https://github.com/vendor/example/tree/{pinned})\n",
+                f"[Vendor file](https://github.com/vendor/example/tree/{pinned}/README.md?plain=1#usage)\n",
+                f'[Nested]({github}/blob/{revision}/notes%28v1%28test%29%29.md#usage "Release notes")\n',
+                "[Here](#run) [External](https://example.com) `[Example](usage.md)`\n",
+            ]
+            actual = (output / "guide.md").read_text(encoding="utf-8").splitlines(keepends=True)
+            for index, (line, wanted) in enumerate(zip(actual, expected, strict=True), start=1):
+                with self.subTest(line=index):
+                    self.assertEqual(line, wanted)
+
     def test_main_reports_packaging_error_via_parser_error(self):
         with tempfile.TemporaryDirectory() as tmp:
             output = Path(tmp) / "out"

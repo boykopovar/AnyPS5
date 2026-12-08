@@ -1,16 +1,19 @@
 import argparse
+import configparser
 import gzip
 import json
 import os
 import re
 import shutil
 import stat
+import subprocess
 import sys
 import tarfile
 import tempfile
 import time
 import zipfile
 from pathlib import Path
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 import package_headers
 
@@ -262,7 +265,96 @@ def package(platform, build, output, version):
         promote_native_assets(staging, output)
 
 
-def collect_docs(source, output):
+def release_submodule_links(revision):
+    git = ["git", "-C", str(ROOT)]
+    tree = subprocess.check_output([*git, "ls-tree", "-rz", revision], encoding="utf-8")
+    commits = {}
+    for item in tree.split("\0"):
+        if item.startswith("160000 commit "):
+            metadata, path = item.split("\t", 1)
+            commits[path] = metadata.rsplit(" ", 1)[1]
+    if not commits:
+        return {}
+    modules = configparser.ConfigParser(interpolation=None)
+    modules.read_string(subprocess.check_output([*git, "show", f"{revision}:.gitmodules"], encoding="utf-8"))
+    links = {}
+    for section in modules.sections():
+        path = modules[section]["path"]
+        if path in commits:
+            url = modules[section]["url"].removesuffix(".git")
+            links[path] = f"{url}/tree/{commits[path]}" if url.startswith("https://github.com/") else url
+    return links
+
+
+def release_link_destinations(masked):
+    boundaries = re.compile(r"[()\s]")
+    for match in re.finditer(r"\[[^\]]+\]\((<[^<>\r\n]*>|(?!<))", masked):
+        start, end = match.span(1)
+        if start != end:
+            yield start, end
+            continue
+        depth = 0
+        for token in boundaries.finditer(masked, end):
+            character = token[0]
+            if character == "(":
+                depth += 1
+            elif character == ")" and depth:
+                depth -= 1
+            else:
+                if depth == 0:
+                    yield start, token.start()
+                break
+
+
+def release_document(document, repository, revision, submodule_links):
+    from check_conventions import BACKSLASH_ESCAPE, link_syntax
+
+    text = document.read_bytes().decode("utf-8")
+    parts = []
+    cursor = 0
+    for start, end in release_link_destinations(link_syntax(text)):
+        destination = text[start:end]
+        angle = destination.startswith("<")
+        url = destination[1:-1] if angle else destination
+        if not url or re.match(r"[A-Za-z][A-Za-z0-9+.-]*:|//|#", url):
+            continue
+        url = urlsplit(BACKSLASH_ESCAPE.sub(r"\1", url))
+        if not url.path:
+            continue
+        path = unquote(url.path)
+        target = (ROOT / path.lstrip("/") if path.startswith("/") else document.parent / path).resolve()
+        if not target.is_relative_to(ROOT):
+            continue
+        location = target.relative_to(ROOT)
+        submodule = next((parent for parent in (location, *location.parents) if parent.as_posix() in submodule_links), None)
+        if submodule is not None:
+            upstream = urlsplit(submodule_links[submodule.as_posix()])
+            upstream_path = upstream.path
+            if location != submodule and upstream.netloc == "github.com":
+                upstream_path += "/" + quote(location.relative_to(submodule).as_posix())
+            absolute = urlunsplit((upstream.scheme, upstream.netloc, upstream_path, url.query, url.fragment))
+        else:
+            route = "tree" if target.is_dir() else "blob"
+            absolute = urlunsplit(("https", "github.com", f"/{repository}/{route}/{revision}/{quote(location.as_posix())}", url.query, url.fragment))
+        parts.extend((text[cursor:start], f"<{absolute}>" if angle else absolute))
+        cursor = end
+    parts.append(text[cursor:])
+    return "".join(parts).encode("utf-8")
+
+
+def collect_docs(source, output, revision=None):
+    if revision is not None:
+        repository = os.environ.get("GITHUB_REPOSITORY", "boykopovar/AnyPS5")
+        if not re.fullmatch(r"[0-9a-f]{40}", revision):
+            raise ValueError("Documentation release revision must be a full commit SHA")
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository):
+            raise ValueError("GITHUB_REPOSITORY must be an owner/repository name")
+        if not source.is_relative_to(ROOT):
+            raise ValueError("Documentation must be inside the checkout when using --revision")
+        try:
+            submodule_links = release_submodule_links(revision)
+        except (configparser.Error, subprocess.CalledProcessError) as error:
+            raise ValueError(f"Cannot read submodule links at {revision}: {error}") from error
     if not source.is_dir():
         raise RuntimeError(f"Documentation source is not a directory: {source}")
     documents = sorted(document for document in source.rglob("*.md") if document.is_file())
@@ -277,7 +369,12 @@ def collect_docs(source, output):
     with tempfile.TemporaryDirectory(prefix=".docs-", dir=output) as temporary:
         staging = Path(temporary)
         for document in documents:
-            shutil.copy2(document, staging / document.name)
+            target = staging / document.name
+            if revision is None:
+                shutil.copy2(document, target)
+            else:
+                target.write_bytes(release_document(document, repository, revision, submodule_links))
+                shutil.copystat(document, target)
         try:
             for document in documents:
                 (staging / document.name).replace(output / document.name)
@@ -332,16 +429,16 @@ def main(argv=None):
     parser.add_argument("--platform", choices=("linux", "windows", "web", "headers"))
     parser.add_argument("--build", type=Path)
     parser.add_argument("--version")
-    parser.add_argument("--revision")
+    parser.add_argument("--revision", help="full commit SHA for web bundles or standalone documentation links")
     parser.add_argument("--docs", type=Path)
     parser.add_argument("--output", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
         output = resolve_release_path(args.output)
         if args.docs is not None:
-            if args.platform is not None or args.build is not None or args.version is not None or args.revision is not None:
-                parser.error("--docs cannot be combined with --platform, --build, --version or --revision")
-            collect_docs(resolve_release_path(args.docs), output)
+            if args.platform is not None or args.build is not None or args.version is not None:
+                parser.error("--docs cannot be combined with --platform, --build or --version")
+            collect_docs(resolve_release_path(args.docs), output, args.revision)
         elif args.platform == "headers":
             if args.version is None or args.build is not None or args.revision is not None:
                 parser.error("--platform headers requires --version and does not accept --build or --revision")
