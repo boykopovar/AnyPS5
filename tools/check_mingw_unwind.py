@@ -46,6 +46,8 @@ def compile_object(compiler, source, output, flags):
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        encoding="utf-8",
+        errors="replace",
     )
     if completed.returncode:
         raise RuntimeError(f"{output.name}: {completed.stderr.strip() or completed.stdout.strip()}")
