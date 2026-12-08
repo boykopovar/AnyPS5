@@ -19,7 +19,7 @@ HEADERS = (".h", ".hh", ".hpp", ".hxx", ".inc", ".inl", ".ipp", ".tpp")
 DROP = ("-c", "-MD", "-MMD", "--write-dependencies", "--write-user-dependencies",
         "-MP", "-fsyntax-only", "-fno-syntax-only", "-save-temps", "--save-temps",
         "-save-temps=cwd", "-save-temps=obj", "--save-temps=cwd", "--save-temps=obj")
-DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ")
+DROP_WITH_VALUE = ("-o", "--output", "-MT", "-MF", "-MQ", "-MJ", "-serialize-diagnostics", "--serialize-diagnostics")
 PREPROCESSING = ("-E", "--preprocess", "-M", "--dependencies", "-MM", "--user-dependencies",
                  "-MG", "--print-missing-file-dependencies", "-P", "--no-line-commands",
                  "-C", "-CC", "-dM", "-dD", "-dI")
@@ -214,7 +214,7 @@ def command_arguments(command):
     free = ctypes.WinDLL("kernel32", use_last_error=True).LocalFree
     free.argtypes = (wintypes.HLOCAL,)
     free.restype = wintypes.HLOCAL
-    arguments = split(command, ctypes.byref(count))
+    arguments = split(command.strip(" \t\r\n"), ctypes.byref(count))
     if not arguments:
         raise ctypes.WinError(ctypes.get_last_error())
     try:

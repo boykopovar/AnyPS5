@@ -59,15 +59,17 @@
 #include "prx/libSceLibreSsl/include/ObjectTable.hpp"
 #include "prx/libSceLibreSsl/include/Error.hpp"
 #include "prx/libc/include/General.hpp"
+#include <algorithm>
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <cstring>
-#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -93,10 +95,46 @@ struct AddedObject {
 std::mutex mutex;
 bool tableExists = false;
 int nextNid = LibreSslObjectCount;
+int baseNid = LibreSslObjectCount;
 std::vector<std::unique_ptr<AddedObject>> objects;
-std::map<std::vector<unsigned char>, const AddedObject*> byData;
-std::map<int, const AddedObject*> byNid;
-std::map<std::string, const AddedObject*, std::less<>> byShortName;
+std::vector<const AddedObject*> byData;
+std::vector<const AddedObject*> byNid;
+std::vector<const AddedObject*> byShortName;
+
+bool BytesLess(const unsigned char* lhs, std::size_t lhsSize, const unsigned char* rhs, std::size_t rhsSize) {
+    const std::size_t common = std::min(lhsSize, rhsSize);
+    const int cmp = common ? std::memcmp(lhs, rhs, common) : 0;
+    return cmp != 0 ? cmp < 0 : lhsSize < rhsSize;
+}
+
+bool BytesEqual(const unsigned char* lhs, std::size_t lhsSize, const unsigned char* rhs, std::size_t rhsSize) {
+    return lhsSize == rhsSize && (lhsSize == 0 || std::memcmp(lhs, rhs, lhsSize) == 0);
+}
+
+const AddedObject* FindByNid(int nid) {
+    if (nid < baseNid) return nullptr;
+    const auto index = static_cast<std::size_t>(nid - baseNid);
+    return index < byNid.size() ? byNid[index] : nullptr;
+}
+
+template <typename Vec>
+void EnsureCapacity(Vec& vec) {
+    if (vec.size() == vec.capacity()) vec.reserve(vec.empty() ? 8 : vec.capacity() * 2);
+}
+
+auto LowerBoundData(const unsigned char* data, std::size_t length) {
+    return std::lower_bound(byData.begin(), byData.end(), std::pair{data, length},
+        [](const AddedObject* entry, const auto& key) {
+            return BytesLess(entry->data.data(), entry->data.size(), key.first, key.second);
+        });
+}
+
+auto LowerBoundShortName(std::string_view name) {
+    return std::lower_bound(byShortName.begin(), byShortName.end(), name,
+        [](const AddedObject* entry, std::string_view key) {
+            return std::string_view(*entry->shortName) < key;
+        });
+}
 
 void Asn1Error(int reason) {
     LibreSslPutError_nid_no_patch(Asn1Library, AnyFunction, reason);
@@ -181,30 +219,36 @@ std::vector<unsigned char> TextToContent(const char* text) {
             if (big) big->MultiplyAdd(1, static_cast<std::uint32_t>(first * 40));
             else value += static_cast<std::uint64_t>(first) * 40;
         }
-        std::vector<unsigned char> groups;
         if (big) {
+            std::vector<unsigned char> groups;
             for (int count = (big->Bits() + 6) / 7; count > 0; --count) groups.push_back(big->DivideBy128());
+            for (std::size_t index = groups.size(); index-- > 1;) out.push_back(groups[index] | 0x80);
+            out.push_back(groups[0]);
         } else {
+            std::array<unsigned char, 10> groups;
+            std::size_t count = 0;
             do {
-                groups.push_back(static_cast<unsigned char>(value & 0x7f));
+                groups[count++] = static_cast<unsigned char>(value & 0x7f);
                 value >>= 7;
             } while (value);
+            for (std::size_t index = count; index-- > 1;) out.push_back(groups[index] | 0x80);
+            out.push_back(groups[0]);
         }
-        for (std::size_t index = groups.size(); index-- > 1;) out.push_back(groups[index] | 0x80);
-        out.push_back(groups[0]);
     }
     return out;
 }
 
-} // namespace
+}
 
 extern "C" {
 
 int LibreSslAddedObjectNid_nid_no_patch(const LibreSslAsn1Object* object) {
     std::lock_guard lock(mutex);
     if (!tableExists || !object->data || object->length <= 0) return 0;
-    const auto found = byData.find(std::vector<unsigned char>(object->data, object->data + object->length));
-    return found == byData.end() ? 0 : found->second->object.nid;
+    const auto length = static_cast<std::size_t>(object->length);
+    const auto found = LowerBoundData(object->data, length);
+    if (found == byData.end() || !BytesEqual((*found)->data.data(), (*found)->data.size(), object->data, length)) return 0;
+    return (*found)->object.nid;
 }
 
 bool LibreSslAddedObjectsExist_nid_no_patch() {
@@ -215,70 +259,82 @@ bool LibreSslAddedObjectsExist_nid_no_patch() {
 const LibreSslAsn1Object* LibreSslAddedObjectByNid_nid_no_patch(int nid) {
     std::lock_guard lock(mutex);
     if (!tableExists) return nullptr;
-    const auto found = byNid.find(nid);
-    return found == byNid.end() ? nullptr : &found->second->object;
+    const auto* found = FindByNid(nid);
+    return found ? &found->object : nullptr;
 }
 
 const char* LibreSslAddedObjectName_nid_no_patch(int nid, bool longName) {
     std::lock_guard lock(mutex);
     if (!tableExists) return nullptr;
-    const auto found = byNid.find(nid);
-    if (found == byNid.end()) {
+    const auto* found = FindByNid(nid);
+    if (!found) {
         LibreSslPutError_nid_no_patch(ObjectLibrary, AnyFunction, UnknownNid);
         return nullptr;
     }
-    return longName ? found->second->object.longName : found->second->object.shortName;
+    return longName ? found->object.longName : found->object.shortName;
 }
 
 int LibreSslAddedObjectShortNameNid_nid_no_patch(const char* name) {
     std::lock_guard lock(mutex);
-    if (!tableExists) return 0;
-    const auto found = byShortName.find(name);
-    return found == byShortName.end() ? 0 : found->second->object.nid;
+    if (!tableExists || !name) return 0;
+    const std::string_view key(name);
+    const auto found = LowerBoundShortName(key);
+    return found != byShortName.end() && *(*found)->shortName == key ? (*found)->object.nid : 0;
+}
+
+bool LibreSslHasAddedObjectName_nid_no_patch(const char* name, bool longName) {
+    std::lock_guard lock(mutex);
+    for (const auto& added : objects) {
+        const char* registered = longName ? added->object.longName : added->object.shortName;
+        if (registered && std::strcmp(registered, name) == 0) return true;
+    }
+    return false;
 }
 
 int APS5_VABI OBJ_create_nid_postfix(const char* oid, const char* shortName, const char* longName) {
     if (!oid) throw std::invalid_argument("OBJ_create: null OID text");
     std::vector<unsigned char> content = TextToContent(oid);
     if (content.empty()) return 0;
-    std::lock_guard lock(mutex);
-    tableExists = true;
-    const int nid = nextNid++;
     auto added = std::make_unique<AddedObject>();
     added->data = std::move(content);
     if (shortName) added->shortName = shortName;
     if (longName) added->longName = longName;
+    std::lock_guard lock(mutex);
+    EnsureCapacity(objects);
+    EnsureCapacity(byNid);
+    EnsureCapacity(byData);
+    if (added->shortName) EnsureCapacity(byShortName);
+    tableExists = true;
+    const int nid = nextNid++;
     added->object = {added->shortName ? added->shortName->c_str() : nullptr, added->longName ? added->longName->c_str() : nullptr, nid,
         static_cast<std::int32_t>(added->data.size()), added->data.data(), 0};
-    objects.reserve(objects.size() + 1);
-    const auto indexed = byNid.try_emplace(nid, added.get()).first;
-    std::map<std::vector<unsigned char>, const AddedObject*>::iterator encoding;
-    std::map<std::string, const AddedObject*, std::less<>>::iterator named;
-    bool namedInserted = false;
-    try {
-        if (added->shortName) {
-            const auto result = byShortName.try_emplace(*added->shortName, nullptr);
-            named = result.first;
-            namedInserted = result.second;
-        }
-        encoding = byData.try_emplace(added->data, nullptr).first;
-    } catch (...) {
-        if (namedInserted) byShortName.erase(named);
-        byNid.erase(indexed);
-        throw;
+    if (byNid.empty()) baseNid = nid;
+    byNid.push_back(added.get());
+    const auto dataSlot = LowerBoundData(added->data.data(), added->data.size());
+    if (dataSlot != byData.end() && BytesEqual((*dataSlot)->data.data(), (*dataSlot)->data.size(), added->data.data(), added->data.size())) {
+        *dataSlot = added.get();
+    } else {
+        byData.insert(dataSlot, added.get());
     }
-    encoding->second = added.get();
-    if (added->shortName) named->second = added.get();
+    if (added->shortName) {
+        const auto nameSlot = LowerBoundShortName(*added->shortName);
+        if (nameSlot != byShortName.end() && *(*nameSlot)->shortName == *added->shortName) {
+            *nameSlot = added.get();
+        } else {
+            byShortName.insert(nameSlot, added.get());
+        }
+    }
     objects.push_back(std::move(added));
     return nid;
 }
 
 void APS5_VABI OBJ_cleanup_nid_postfix(void) {
     std::lock_guard lock(mutex);
-    byData.clear();
-    byNid.clear();
-    byShortName.clear();
-    objects.clear();
+    std::vector<const AddedObject*>().swap(byData);
+    std::vector<const AddedObject*>().swap(byNid);
+    std::vector<const AddedObject*>().swap(byShortName);
+    std::vector<std::unique_ptr<AddedObject>>().swap(objects);
+    baseNid = nextNid;
     tableExists = false;
 }
 
