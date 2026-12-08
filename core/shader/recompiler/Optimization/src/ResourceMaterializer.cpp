@@ -3305,13 +3305,14 @@ std::uint32_t ResourceMaterializer::StorageReadImage(const ShaderInfo& info, std
     for (std::uint32_t index = 0u; index < info.images.size(); ++index) {
         const auto& image = info.images[index];
         if (image.resourceClass != ImageResourceClass::Storage || image.source != read.source || image.dimension != read.dimension || image.r128 != read.r128) continue;
-        if (image.written && !image.atomic && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
+        if (image.written && (!image.atomic || image.atomic64) && !image.targetMerge && image.table == NoTable && image.mipMode == ImageMipMode::None && !image.packed && image.byElements == 0u) return index;
     }
     return NoTable;
 }
 
 bool ResourceMaterializer::StorageReadCandidate(const ImageResource& storage, const ImageResource& sampled) {
     if (!plainReadFlags(storage) || !plainReadFlags(sampled) || storage.dimension != sampled.dimension) return false;
+    if (storage.atomic64) return sampled.numericClass == IrTextureNumericClass::Uint && sampled.conversionFormat == IrBufferFormat::Invalid && storage.conversionFormat == IrBufferFormat::Invalid;
     if (sampled.conversionFormat != IrBufferFormat::Invalid) return storage.conversionFormat == sampled.conversionFormat && storage.numericClass == IrTextureNumericClass::Uint && sampled.numericClass == IrTextureNumericClass::Uint && GetImageFormatInfo(sampled.conversionFormat).packedBitfield;
     if (storage.conversionFormat == IrBufferFormat::Invalid) return storage.numericClass == sampled.numericClass && (sampled.numericClass == IrTextureNumericClass::Uint || sampled.numericClass == IrTextureNumericClass::Float);
     if (storage.numericClass != IrTextureNumericClass::Uint) return false;
