@@ -162,7 +162,7 @@ void Wait(ThreadCondition* self, Mutex* mutex, const char* function) {
     Check(pthread_cond_wait_nid_postfix(&self->condition, &mutexHandle), "pthread_cond_wait");
 }
 
-bool TimedWait(ThreadCondition* self, Mutex* mutex, WTF::WallTime absoluteTime, const char* function) {
+bool WaitOnCondition(ThreadCondition* self, Mutex* mutex, WTF::WallTime absoluteTime, const char* function) {
     if (!self)
         throw std::invalid_argument("WTF::ThreadCondition::timedWait requires an object");
     if (!mutex)
@@ -247,7 +247,7 @@ void APS5_VABI _ZN3WTF15ThreadCondition4waitERNS_5MutexE(ThreadCondition* self, 
 }
 
 bool APS5_VABI _ZN3WTF15ThreadCondition9timedWaitERNS_5MutexENS_8WallTimeE(ThreadCondition* self, Mutex* mutex, WTF::WallTime absoluteTime) {
-    return TimedWait(self, mutex, absoluteTime, __func__);
+    return WaitOnCondition(self, mutex, absoluteTime, __func__);
 }
 
 void APS5_VABI _ZN3WTF15ThreadCondition6signalEv(ThreadCondition* self) {
