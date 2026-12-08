@@ -5,6 +5,7 @@
 
 namespace Icu {
 struct Converter;
+struct LocaleByteSink;
 union Element {
     void* pointer;
     std::int32_t integer;
@@ -617,7 +618,7 @@ int APS5_VABI sceIcuLegacyUnknown_Fb94eVIlvVQ_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_FcSOmvkUdPE_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_FdKvwn4suqo_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_Fdkc1XcCFNs_nid_no_patch();
-int APS5_VABI ulocimp_getBaseName_nid_postfix();
+void APS5_VABI ulocimp_getBaseName_nid_postfix(const char*, Icu::LocaleByteSink*, std::int32_t*);
 int APS5_VABI _ZN6icu_6817CanonicalIterator5resetEv_nid_postfix();
 int APS5_VABI _ZNK6icu_6810ICUService14getDisplayNameERKNS_13UnicodeStringERS1__nid_postfix();
 int APS5_VABI _ZNK6icu_6817UCharsTrieBuilder22getElementStringLengthEi_nid_postfix();
@@ -1721,7 +1722,7 @@ int APS5_VABI sceIcuLegacyUnknown_oLcBypHdLGY_nid_no_patch();
 int APS5_VABI _ZNK6icu_6819FilteredNormalizer29normalizeERKNS_13UnicodeStringERS1_R10UErrorCode_nid_postfix();
 int APS5_VABI sceIcuLegacyUnknown_oM6Dhwo74Ag_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_oMgedF8R0nw_nid_no_patch();
-int APS5_VABI ulocimp_getName_nid_postfix();
+void APS5_VABI ulocimp_getName_nid_postfix(const char*, Icu::LocaleByteSink*, std::int32_t*);
 int APS5_VABI sceIcuLegacyUnknown_oX_plus_5pXLxgGk_nid_no_patch();
 int APS5_VABI sceIcuLegacyUnknown_oYNijK1VQbk_nid_no_patch();
 int APS5_VABI ucnv_usesFallback_nid_postfix();
@@ -1922,7 +1923,7 @@ int APS5_VABI _ZNK6icu_6810UnicodeSet13cloneAsThawedEv_nid_postfix();
 int APS5_VABI _ZN6icu_6814ResourceBundleC1EP15UResourceBundleR10UErrorCode_nid_postfix();
 int APS5_VABI _ZN6icu_6810UnicodeSet10complementEii_nid_postfix();
 int APS5_VABI _ZN6icu_685Edits8Iterator31destinationIndexFromSourceIndexEiR10UErrorCode_nid_postfix();
-int APS5_VABI ulocimp_canonicalize_nid_postfix();
+void APS5_VABI ulocimp_canonicalize_nid_postfix(const char*, Icu::LocaleByteSink*, std::int32_t*);
 int APS5_VABI sceIcuLegacyUnknown_vESt8BsBw6s_nid_no_patch();
 int APS5_VABI _ZNK6icu_6822SimpleLocaleKeyFactory16updateVisibleIDsERNS_9HashtableER10UErrorCode_nid_postfix();
 int APS5_VABI utext_openUnicodeString_nid_postfix();
