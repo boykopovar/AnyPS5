@@ -272,9 +272,8 @@ int main() {
     Require(pipe_nid_postfix(pipe) == 0, "create pipe");
     FileStat pipeStatus{};
     Require(sceKernelFstat(pipe[0], &pipeStatus) == 0, "pipe stat still works");
-#ifdef _WIN32
     Require(futimes_nid_postfix(pipe[0], first) == -1 && *__error_nid_postfix() == 22, "pipe timestamp update fails");
-#endif
+    Require(futimes_nid_postfix(pipe[1], first) == -1 && *__error_nid_postfix() == 22, "pipe write end timestamp update fails");
     const KernelTimeval invalidUsec[2] = {{first[0].tv_sec, -1}, {first[1].tv_sec, 0}};
     Require(futimes_nid_postfix(pipe[0], invalidUsec) == -1 && *__error_nid_postfix() == 22, "negative usec rejected in futimes");
     Require(futimes_nid_postfix(-1, first) == -1 && *__error_nid_postfix() == 9, "bad file descriptor in futimes");

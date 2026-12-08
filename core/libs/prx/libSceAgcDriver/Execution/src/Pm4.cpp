@@ -698,6 +698,12 @@ bool IsTagMarker(std::span<const std::uint32_t> packet) {
     return packet.size() >= 3 && ((packet[0] >> 8u) & 0xffu) == 0x79u && packet[1] == 0x342u;
 }
 
+bool GcnReleaseRunsAsWritten(std::span<const std::uint32_t> packet) {
+    if (packet.size() != 7) return false;
+    const auto interruptSelect = (packet[2] >> 24u) & 7u;
+    return (packet[1] & ~GcnReleaseEventControl) == 0 && (interruptSelect == 0 || interruptSelect == 3);
+}
+
 bool WaitCompares(std::uint32_t function, std::uint64_t reference, std::uint64_t mask, std::uint64_t value) {
     const auto masked = value & mask;
     switch (function) {
@@ -790,6 +796,12 @@ std::uint32_t ReadCondition(std::span<const std::uint32_t> packet) {
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Wait);
     GuestMemory::Read(address(packet[1], packet[2]), std::as_writable_bytes(std::span(&value, 1)), 4);
     return value;
+}
+
+std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packet) {
+    auto label = DecodeLabelWrite(packet);
+    if (label) FrameRecorder::StoreGpuBytes(label->address, label->Bytes(), label->Bytes().size());
+    return label;
 }
 
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet) {
@@ -1343,16 +1355,9 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 }
             }
         }
-        case 0x49: {
-            // Earlier work has drained by the time the driver reaches this packet, so the end-of-pipe
-            // write can happen immediately.
-            const auto dataSelect = packet[2] >> 29u;
-            const auto destination = address(packet[3], packet[4]);
-            if (dataSelect == 0 || destination == 0) return;
-            const auto value = ReleaseMemValue(packet);
-            FrameRecorder::StoreGpuBytes(destination, std::as_bytes(std::span(&value, 1)).first(dataSelect == 1 ? 4 : 8), dataSelect == 1 ? 4 : 8);
+        case 0x49:
+            static_cast<void>(ExecuteReleaseMem(packet));
             return;
-        }
         case 0x51: {
             const auto offset = packet[1];
             require(queue.context.contains(offset), "CONTEXT_REG_RMW register has no known value");
