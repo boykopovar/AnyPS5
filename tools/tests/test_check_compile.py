@@ -379,6 +379,25 @@ class CheckCompilePathSelectionTests(CheckCompileFixture):
         self.assertEqual(result.returncode, 1)
         self.assertIn("src/foo.cpp:1:1: error: no", result.stderr)
 
+    def test_a_symlinked_source_uses_its_own_include_directory(self):
+        compiler = shutil.which("gcc") or shutil.which("clang")
+        if not compiler:
+            self.skipTest("requires GCC or Clang")
+        source = self.source("src/unit.c", '#include "local.h"\nint value = LOCAL;\n')
+        self.source("overlay/local.h", "#define LOCAL 1\n")
+        alias = self.root / "overlay" / "unit.c"
+        try:
+            alias.symlink_to(source)
+        except (NotImplementedError, OSError) as error:
+            self.skipTest(f"symbolic links are unavailable: {error}")
+        for operand in (str(alias), os.path.relpath(alias, self.build)):
+            with self.subTest(operand=operand):
+                self.manifest([{"directory": str(self.build), "file": str(alias),
+                                "arguments": [compiler, "-c", operand, "-o", "unit.o"]}])
+                result = self.tool("overlay/unit.c")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertIn("1 translation units compile", result.stdout)
+
     def test_symbolic_link_loops_are_reported_without_a_traceback(self):
         loop = self.root / "loop.cpp"
         other = self.root / "other.cpp"

@@ -485,18 +485,19 @@ def syntax_arguments(arguments, directory, source):
             candidate = Path(argument)
             if not candidate.is_absolute():
                 candidate = directory / candidate
-            candidate = real(candidate)
-            if candidate == wanted:
+            resolved = real(candidate)
+            if resolved == wanted:
                 if not syntax_added:
                     trimmed.append("-fsyntax-only")
                     syntax_added = True
                 if not source_added:
-                    trimmed.append(str(wanted))
+                    source_argument = str(wanted) if Path(os.path.abspath(candidate)) == wanted else argument
+                    trimmed.append(source_argument)
                     source_added = True
                 index += 1
                 continue
             if positional:
-                trimmed.append(str(candidate))
+                trimmed.append(str(resolved))
                 index += 1
                 continue
         elif (argument not in WITHOUT_VALUE and not argument.startswith(JOINED_OPTIONS) and "=" not in argument and index + 1 < len(arguments)
