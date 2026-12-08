@@ -2,6 +2,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
 #include "ShaderCacheDirectory.hpp"
 #include "ShaderDiskCache.hpp"
+#include <cstddef>
 #include <algorithm>
 #include <cstring>
 #include <fstream>
@@ -32,8 +33,13 @@ struct RecordHeader {
     std::uint32_t version;
     std::uint64_t payloadBytes;
     std::uint64_t payloadHash;
+    std::uint64_t headerHash;
 };
-static_assert(sizeof(RecordHeader) == 24 && std::is_trivially_copyable_v<RecordHeader>);
+static_assert(sizeof(RecordHeader) == 32 && std::is_trivially_copyable_v<RecordHeader>);
+
+std::uint64_t recordHeaderHash(const RecordHeader& header) {
+    return ShaderRecompiler::HashBytes(std::as_bytes(std::span(&header, 1)).first(offsetof(RecordHeader, headerHash)));
+}
 
 struct FieldHeader {
     std::uint32_t tag;
@@ -328,10 +334,13 @@ struct Scan {
     bool headerValid = false;
     bool repairableHeader = false;
     bool checksumMismatch = false;
+    bool oversizedRecord = false;
     std::uint32_t format = 0;
     std::uint64_t size = 0;
     std::uint64_t validBytes = 0;
 };
+
+constexpr std::uint64_t MaxEncodedRecordBytes = std::uint64_t{128} << 20u;
 
 Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::function<void(const ScannedRecord&)>& visit) {
     Scan scan;
@@ -374,6 +383,14 @@ Scan scanFile(const std::filesystem::path& path, std::uint64_t from, const std::
         RecordHeader record{};
         in.read(reinterpret_cast<char*>(&record), sizeof(record));
         if (in.gcount() != sizeof(record)) throw std::runtime_error("cannot read a pipeline input record header");
+        if (record.payloadBytes > MaxEncodedRecordBytes) {
+            scan.oversizedRecord = true;
+            break;
+        }
+        if (recordHeaderHash(record) != record.headerHash) {
+            scan.checksumMismatch = true;
+            break;
+        }
         const auto payloadOffset = cursor + sizeof(RecordHeader);
         if (record.payloadBytes > scan.size - payloadOffset ||
             record.payloadBytes > static_cast<std::uint64_t>(std::numeric_limits<std::streamsize>::max()) ||
@@ -498,10 +515,13 @@ std::vector<std::byte> EncodePipelineInputRecord(PipelineInputKind kind, std::ui
     std::vector<std::byte> payload;
     for (const auto& [tag, bytes] : fields) {
         const auto encoded = field(static_cast<PipelineInputField>(tag), bytes);
+        if (encoded.size() > MaxEncodedRecordBytes - payload.size()) throw std::length_error("the encoded pipeline input record exceeds 128 MiB");
         payload.insert(payload.end(), encoded.begin(), encoded.end());
     }
     Bytes record;
-    record.Raw(RecordHeader{static_cast<std::uint32_t>(kind), version, payload.size(), ShaderRecompiler::HashBytes(payload)}).Span(payload);
+    RecordHeader header{static_cast<std::uint32_t>(kind), version, payload.size(), ShaderRecompiler::HashBytes(payload), 0u};
+    header.headerHash = recordHeaderHash(header);
+    record.Raw(header).Span(payload);
     record.out.resize(static_cast<std::size_t>(padded(record.out.size())));
     return std::move(record.out);
 }
@@ -633,7 +653,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
                 const bool stagesMatch = std::ranges::equal(graphics.stages, decoded.stages,
                     [](const PipelineInputStage& input, const GraphicsPipelineRecipe::Stage& stage) {
                         return input.stage == stage.stage && input.output == stage.identity &&
-                               input.pushConstantOffset == stage.pushConstantOffset;
+                               input.pushConstantOffset == stage.pushConstantOffset && input.Generated() == stage.generated;
                     });
                 if (!stagesMatch) return badRecord("unreadable: graphics stages differ from recipe");
                 for (auto& stage : decoded.stages) stage.identity = {};
@@ -656,6 +676,7 @@ PipelineInputsContents ReadPipelineInputs(const std::filesystem::path& path,
     contents.format = scan.format;
     contents.validBytes = scan.validBytes;
     contents.bytes = scan.size;
+    if (scan.oversizedRecord) badRecord("unreadable: the encoded pipeline input record exceeds 128 MiB");
     if (scan.present && !scan.headerValid) skipped(scan.size < sizeof(FileHeader) ? std::string("unreadable: file header missing") : "incompatible: file format " + std::to_string(scan.format) + ", this build reads " + std::to_string(PipelineInputsFormat));
     if (scan.checksumMismatch) badRecord("unreadable: record checksum mismatch");
     else if (scan.headerValid && scan.validBytes < scan.size) skipped("unreadable: torn tail");

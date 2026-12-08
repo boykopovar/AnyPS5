@@ -1,5 +1,6 @@
 #include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/PipelineJournal.hpp"
+#include "ShaderCacheDirectory.hpp"
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -13,6 +14,12 @@ namespace {
 
 void RequireCodec(bool condition, const char* message) {
     if (!condition) throw std::runtime_error(message);
+}
+
+void RehashRecordHeader(std::vector<std::byte>& record) {
+    constexpr std::size_t hashedBytes = 2 * sizeof(std::uint32_t) + 2 * sizeof(std::uint64_t);
+    const auto hash = ShaderRecompiler::HashBytes(std::span<const std::byte>(record.data(), hashedBytes));
+    std::memcpy(record.data() + hashedBytes, &hash, sizeof(hash));
 }
 
 }
@@ -43,6 +50,7 @@ int main() try {
     auto unsupported = EncodePipelineInputCompute(withoutPushConstants);
     const std::uint32_t unsupportedVersion = PipelineInputsRecordVersion + 1;
     std::memcpy(unsupported.data() + sizeof(std::uint32_t), &unsupportedVersion, sizeof(unsupportedVersion));
+    RehashRecordHeader(unsupported);
     std::uint64_t goodBytes = 0;
     {
         std::ofstream out(file, std::ios::binary);
@@ -141,6 +149,51 @@ int main() try {
             std::fprintf(stderr, "%s (%llu)\n", reason.c_str(), static_cast<unsigned long long>(count));
         }
         throw std::runtime_error("a rejected graphics record was indexed or hid the valid recipe");
+    }
+    for (const bool withPrefix : {false, true}) {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        const auto header = EncodePipelineInputsHeader();
+        const auto prefix = withPrefix ? EncodePipelineInputRequest(request) : std::vector<std::byte>{};
+        auto oversized = EncodePipelineInputCompute(compute);
+        const std::uint64_t payloadBytes = (std::uint64_t{128} << 20u) + 8;
+        std::memcpy(oversized.data() + 2 * sizeof(std::uint32_t), &payloadBytes, sizeof(payloadBytes));
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        if (withPrefix) out.write(reinterpret_cast<const char*>(prefix.data()), static_cast<std::streamsize>(prefix.size()));
+        out.write(reinterpret_cast<const char*>(oversized.data()), static_cast<std::streamsize>(oversized.size()));
+        out.close();
+        RequireCodec(static_cast<bool>(out), "could not write an oversized record header");
+        const auto validBytes = header.size() + prefix.size();
+        if (!withPrefix) std::filesystem::resize_file(file, validBytes + oversized.size() + payloadBytes);
+        const auto rejected = ReadPipelineInputs(file);
+        RequireCodec(rejected.skipped.contains("unreadable: the encoded pipeline input record exceeds 128 MiB"),
+                "the reader did not reject an oversized encoded record before reading its payload");
+        RequireCodec(rejected.headerValid && rejected.format == PipelineInputsFormat && rejected.validBytes == validBytes,
+                     "the oversized record discarded the valid prefix metadata");
+        RequireCodec(rejected.skipped.contains("unreadable: torn tail"), "the reader did not report the truncated record stream");
+        RequireCodec(rejected.recordErrors, "the reader classified the oversized record as repairable");
+        if (withPrefix) {
+            RequireCodec(rejected.records == 1 && rejected.requests.size() == 1 && rejected.requests.front().id == request.id,
+                         "the oversized record discarded the decoded prefix");
+        }
+    }
+    {
+        std::ofstream out(file, std::ios::binary | std::ios::trunc);
+        const auto header = EncodePipelineInputsHeader();
+        const auto prefix = EncodePipelineInputRequest(request);
+        auto damaged = EncodePipelineInputCompute(compute);
+        std::uint64_t payloadBytes = 0;
+        std::memcpy(&payloadBytes, damaged.data() + 2 * sizeof(std::uint32_t), sizeof(payloadBytes));
+        payloadBytes += 4096u;
+        std::memcpy(damaged.data() + 2 * sizeof(std::uint32_t), &payloadBytes, sizeof(payloadBytes));
+        out.write(reinterpret_cast<const char*>(header.data()), static_cast<std::streamsize>(header.size()));
+        out.write(reinterpret_cast<const char*>(prefix.data()), static_cast<std::streamsize>(prefix.size()));
+        out.write(reinterpret_cast<const char*>(damaged.data()), static_cast<std::streamsize>(damaged.size()));
+        out.close();
+        RequireCodec(static_cast<bool>(out), "could not write a record whose length runs past the file");
+        const auto read = ReadPipelineInputs(file);
+        RequireCodec(read.headerValid && read.recordErrors && read.validBytes == header.size() + prefix.size() &&
+                     read.skipped.contains("unreadable: record checksum mismatch") && !read.skipped.contains("unreadable: torn tail"),
+                     "a complete record whose damaged length runs past the file was taken for a repairable torn tail");
     }
     return 0;
 } catch (const std::exception& error) {

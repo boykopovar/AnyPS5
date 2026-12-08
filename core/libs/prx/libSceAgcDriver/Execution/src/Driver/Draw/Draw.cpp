@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/PerformanceTimer.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Pm4.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/PipelineInputs.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/State.hpp"
 #include "prx/libSceAgcDriver/Execution/include/ProfileOutput.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
@@ -202,7 +203,6 @@ struct DrawTail {
     std::vector<std::vector<Graphics::DecodeRead>> decodeReads;
     std::unique_ptr<ShaderMemory> shaderMemory;
     std::vector<ShaderRecompiler::RecompileResult> results;
-    std::vector<std::shared_ptr<const void>> inputCopies;
     std::vector<std::shared_ptr<const ShaderRecompiler::RecompileResult>> compiledStages;
     std::vector<Graphics::CompiledShader> stages;
     std::uint32_t pushCursorBytes = 0;
@@ -1351,18 +1351,18 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
     if (drawParameters.indirect && indirectCpu) {
 
         const auto indirect = *drawParameters.indirect;
-        const bool recordInputs = Graphics::PipelineInputsEnabled();
-        if (recordInputs) tail.inputCopies.resize(programs.size());
-        results.reserve(programs.size() + 2u);
-        for (std::size_t i = 0; i < programs.size(); ++i) {
-            if (programResults[i] == nullptr) continue;
-            resultIndex[i] = results.size();
-            results.push_back(ShaderRecompiler::RecompileResult(*programResults[i]));
-            if (recordInputs) tail.inputCopies[i] = Graphics::NotePipelineInputCopy(results.back(), *programResults[i]);
-            for (auto& stage : stages) {
-                if (stage.program == programResults[i]) stage.program = &results[resultIndex[i]];
+        const bool captureInputs = Graphics::PipelineInputsEnabled();
+        if (!captureInputs) {
+            results.reserve(programs.size() + 2u);
+            for (std::size_t i = 0; i < programs.size(); ++i) {
+                if (programResults[i] == nullptr) continue;
+                resultIndex[i] = results.size();
+                results.push_back(*programResults[i]);
+                for (auto& stage : stages) {
+                    if (stage.program == programResults[i]) stage.program = &results[resultIndex[i]];
+                }
+                programResults[i] = &results[resultIndex[i]];
             }
-            programResults[i] = &results[resultIndex[i]];
         }
         recordQueuedLabelsBeforeRead(submission.queue);
         const auto readStart = profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
@@ -1424,7 +1424,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 }
             }
         }
-        const bool pushWord = drawCachePushWord();
+        const bool pushWord = !captureInputs && drawCachePushWord();
         const bool verifyPushWord = pushWord && verifyDrawPushWord();
         std::uint64_t wordsForwarded = 0, stagesRecompiled = 0, wordsRefused = 0, wordsVerified = 0;
         struct RecordWord {
@@ -1528,11 +1528,11 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
             }
             bool rematerialized = false;
             for (const auto programIndex : patched) {
-                auto& result = results[resultIndex[programIndex]];
-                const auto pushBytes = result.pushConstants.size();
+                const auto pushBytes = programResults[programIndex]->pushConstants.size();
                 const auto previousInfo = vertexInfos[programIndex];
                 decodeVertexInfo(programIndex);
-                if (pushWord && forwardRecordWords(programIndex, result, previousInfo)) {
+                if (pushWord && forwardRecordWords(programIndex, results[resultIndex[programIndex]], previousInfo)) {
+                    const auto& result = results[resultIndex[programIndex]];
                     wordsForwarded += static_cast<std::uint64_t>(std::count_if(recordWords.begin(), recordWords.end(), [&](const RecordWord& word) { return word.program == programIndex; }));
                     if (!verifyPushWord) continue;
                     const auto fresh = materializeDrawStage(programIndex, pushOffsets[programIndex], queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
@@ -1542,13 +1542,17 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     continue;
                 }
                 if (pushWord) wordsRefused += static_cast<std::uint64_t>(std::count_if(recordWords.begin(), recordWords.end(), [&](const RecordWord& word) { return word.program == programIndex; }));
-                const auto materialized = materializeDrawStage(programIndex, pushOffsets[programIndex], queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, programs[programIndex].binary.stage == Stage::TessellationControl || programs[programIndex].binary.stage == Stage::TessellationEvaluation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
+                auto& programResult = programResults[programIndex];
+                const auto stage = std::ranges::find(stages, programResult, &Graphics::CompiledShader::program);
+                const auto fresh = materializeDrawStage(programIndex, pushOffsets[programIndex], queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, programs[programIndex].binary.stage == Stage::TessellationControl || programs[programIndex].binary.stage == Stage::TessellationEvaluation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
                 if (!rejected.empty()) return DrawVerdict::Rejected;
-                result = *materialized;
-                if (recordInputs) tail.inputCopies[programIndex] = Graphics::NotePipelineInputCopy(result, *materialized);
-                for (auto& stage : stages) if (stage.program == &result) stage.registeredImageViews = stageCaptures[programIndex].registeredViews.get();
-                if (!rejected.empty()) return DrawVerdict::Rejected;
-                require(result.pushConstants.size() == pushBytes, "patched program changed its push constant layout");
+                require(fresh->pushConstants.size() == pushBytes, "patched program changed its push constant layout");
+                if (captureInputs) programResult = fresh.get();
+                else results[resultIndex[programIndex]] = *fresh;
+                if (stage != stages.end()) {
+                    stage->program = programResult;
+                    stage->registeredImageViews = stageCaptures[programIndex].registeredViews.get();
+                }
                 ++stagesRecompiled;
                 rematerialized = true;
             }
@@ -1575,7 +1579,8 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     require(recordCursor <= Graphics::PushBlockBytes(fixedSlots), "stage push constant offset exceeds the pipeline push constant block");
                     const auto pushBudget = Graphics::StagePushBudget(Graphics::StagePushLimit(graphics.stages, recordCursor, graphics.depthRemap.mode != 0u), recordCursor, stageKind, fixedSlots, hasFragment);
                     pushOffsets[programIndex] = recordCursor;
-                    auto& result = results[resultIndex[programIndex]];
+                    auto& programResult = programResults[programIndex];
+                    const auto* previousResult = programResult;
                     const bool tessellation = stageKind == Stage::TessellationControl || stageKind == Stage::TessellationEvaluation;
                     if (stageKind == Stage::Fragment) {
                         for (auto previous = programIndex; previous-- > 0;) {
@@ -1586,16 +1591,16 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                     }
                     const auto materialized = materializeDrawStage(programIndex, recordCursor, queue, submission, packetOffset, trace.token, programs, graphics, pixel, vertexInfos, memory, linked, tessellation ? direct : drawParameters, localDevice, *shaderMemory, stageCaptures, recompiled, drawHit, matched, matchedRegions, profile, dumpTarget, dumpSlot1, captures, phaseTiming, phaseMs, rejected, meshBarycentrics, forcedBarycentrics);
                     if (!rejected.empty()) return DrawVerdict::Rejected;
-                    result = *materialized;
-                    if (recordInputs) tail.inputCopies[programIndex] = Graphics::NotePipelineInputCopy(result, *materialized);
-                    if (!rejected.empty()) return DrawVerdict::Rejected;
-                    require(result.pushConstants.size() <= pushBudget, "stage push constants exceed the pipeline push constant block");
+                    require(materialized->pushConstants.size() <= pushBudget, "stage push constants exceed the pipeline push constant block");
+                    if (captureInputs) programResult = materialized.get();
+                    else results[resultIndex[programIndex]] = *materialized;
                     for (auto& stage : stages) {
-                        if (stage.program != &result) continue;
+                        if (stage.program != previousResult) continue;
+                        stage.program = programResult;
                         stage.registeredImageViews = stageCaptures[programIndex].registeredViews.get();
-                        stage.pushConstantOffset = result.pushConstants.empty() ? 0u : recordCursor;
+                        stage.pushConstantOffset = programResult->pushConstants.empty() ? 0u : recordCursor;
                     }
-                    recordCursor += static_cast<std::uint32_t>(result.pushConstants.size());
+                    recordCursor += static_cast<std::uint32_t>(programResult->pushConstants.size());
                 }
                 {
                     std::lock_guard cacheLock(drawCacheMutex);
@@ -1627,7 +1632,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
                 const auto commitQueue = submission.queue;
                 const auto commitPacket = tail.packetOpcode;
                 const auto epoch = DrawPipeline::EpochToken().load(std::memory_order_relaxed);
-                auto commit = [this, localDevice = std::move(localDevice), decode = std::move(decode), direct, stages = std::move(stages), snapshots = std::move(snapshots), commitQueue, commitPacket, epoch, borderColorTable, writablePrograms = std::move(writablePrograms), results = std::move(results), inputCopies = std::move(tail.inputCopies), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)] {
+                auto commit = [this, localDevice = std::move(localDevice), decode = std::move(decode), direct, stages = std::move(stages), snapshots = std::move(snapshots), commitQueue, commitPacket, epoch, borderColorTable, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)] {
                     DrawPipeline::FollowEpoch(epoch);
                     GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
                     commitDraw(localDevice, commitQueue, decode->state, direct, stages, snapshots, nullptr, {}, 0, nullptr, {}, 0, nullptr, borderColorTable);
@@ -1703,7 +1708,7 @@ DrawVerdict Driver::finishDraw(DrawTail& tail, PerformanceTimer& timing) {
         const auto epoch = DrawFinisher::OnFinisherThread() ? tail.epoch : DrawPipeline::EpochToken().load(std::memory_order_relaxed);
         auto reads = QueuedDrawReadRanges(drawParameters, stages);
         auto prepared = recipe == nullptr && DrawFinisher::OnFinisherThread() ? localDevice->PrepareDraw(decode->state, drawParameters, stages, !Graphics::RuntimeSwitches::Set(Graphics::RuntimeSwitch::NoFinisherPrepare)) : Graphics::PreparedDrawPtr{};
-        auto commit = [this, prepared = std::move(prepared), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), inputCopies = std::move(tail.inputCopies), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
+        auto commit = [this, prepared = std::move(prepared), localDevice = std::move(localDevice), decode = std::move(decode), drawParameters, stages = std::move(stages), snapshots = std::move(snapshots), recipe = std::move(recipe), recipeStages = std::move(recipeStages), drawKey, recipeDonor, shape = tail.shapeKey, commitQueue, commitPacket, epoch, borderColorTable, trace = trace, writablePrograms = std::move(writablePrograms), results = std::move(results), memory = std::move(memory), linked = std::move(linked), stageCaptures = std::move(stageCaptures), matched = std::move(matched), matchedRegions = std::move(matchedRegions), fresh = std::move(fresh), decodeReads = std::move(decodeReads), shaderMemory = std::move(shaderMemory), entry = std::move(entry), dataEntry = std::move(dataEntry), compiledStages = std::move(compiledStages), stageData = std::move(stageData)]() mutable {
             DrawPipeline::FollowEpoch(epoch);
             GuestMemory::SetCurrentPacket(commitPacket, commitQueue);
             commitDraw(localDevice, commitQueue, decode->state, drawParameters, stages, snapshots, recipe, recipeStages, drawKey, recipeDonor, trace, shape, prepared.get(), borderColorTable);
@@ -1786,7 +1791,6 @@ void Driver::restartFinishedDraw(DrawTail& tail) {
     tail.memory.clear();
     AppendProgramMemory(tail.memory, programs);
     tail.results.clear();
-    tail.inputCopies.clear();
     tail.compiledStages.clear();
     tail.stages.clear();
     tail.pushCursorBytes = 0;

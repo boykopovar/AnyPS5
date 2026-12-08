@@ -29,7 +29,7 @@ using PipelineInputSpecialization = std::vector<std::pair<std::uint32_t, std::ui
 using PipelineInputTarget = std::vector<std::pair<std::string, std::uint64_t>>;
 
 inline constexpr std::uint32_t PipelineInputsMagic = 0x4e495041u;
-inline constexpr std::uint32_t PipelineInputsFormat = 3u;
+inline constexpr std::uint32_t PipelineInputsFormat = 4u;
 inline constexpr std::uint32_t PipelineInputsRecordVersion = 1u;
 inline constexpr std::uint32_t PipelineInputsMinimumRecordVersion = 1u;
 
@@ -153,13 +153,11 @@ struct PipelineInputsContents {
 
 [[nodiscard]] bool PipelineInputsEnabled();
 [[nodiscard]] std::filesystem::path PipelineInputsPath();
-void RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
+bool RecordComputePipelineInput(const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
                                 const ShaderRecompiler::RecompileResult& result, const ShaderRecompiler::ResourceCapture* capture);
 [[nodiscard]] std::shared_ptr<const ShaderRecompiler::RecompileResult> RecordGraphicsPipelineStageInput(
     const ShaderRecompiler::RecompileRequest& translated, ShaderRecompiler::MemoryRegionView memory,
     const std::shared_ptr<const ShaderRecompiler::RecompileResult>& result, const ShaderRecompiler::ResourceCapture* capture);
-[[nodiscard]] std::shared_ptr<const void> NotePipelineInputCopy(
-    const ShaderRecompiler::RecompileResult& copy, const ShaderRecompiler::RecompileResult& original);
 void RecordGraphicsPipelineInputs(const Context& context, const State& state, const VertexInputLayout& vertexInput,
                                   const PipelineSetLayouts& layouts, std::span<const CompiledShader> shaders,
                                   VkImageLayout attachmentLayout, const std::shared_ptr<Pipeline>& pipeline);
