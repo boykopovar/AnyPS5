@@ -1,9 +1,19 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <stdexcept>
+
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 static void Require(bool condition) {
     if (!condition) {
@@ -20,6 +30,82 @@ static GuestUuid Parse(const char* text, std::uint32_t expectedStatus) {
     uuid_from_string_nid_postfix(text, &uuid, &status);
     Require(status == expectedStatus);
     return uuid;
+}
+
+template <typename Call>
+static bool Throws(Call call) {
+    try {
+        call();
+    } catch (const std::invalid_argument&) {
+        return true;
+    }
+    return false;
+}
+
+static std::size_t PageBytes() {
+#ifdef _WIN32
+    SYSTEM_INFO info{};
+    GetSystemInfo(&info);
+    return info.dwPageSize;
+#else
+    const long size = sysconf(_SC_PAGESIZE);
+    Require(size > 0);
+    return static_cast<std::size_t>(size);
+#endif
+}
+
+static unsigned char* ProtectedPage(bool readable) {
+    const std::size_t bytes = PageBytes();
+#ifdef _WIN32
+    auto* page = static_cast<unsigned char*>(VirtualAlloc(nullptr, bytes, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE));
+    Require(page != nullptr);
+    std::memset(page, 0x5a, bytes);
+    DWORD previous = 0;
+    Require(VirtualProtect(page, bytes, readable ? PAGE_READONLY : PAGE_NOACCESS, &previous) != 0);
+#else
+    void* mapped = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(mapped != MAP_FAILED);
+    auto* page = static_cast<unsigned char*>(mapped);
+    std::memset(page, 0x5a, bytes);
+    Require(mprotect(page, bytes, readable ? PROT_READ : PROT_NONE) == 0);
+#endif
+    return page;
+}
+
+static void ReleasePage(unsigned char* page) {
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, PageBytes());
+#endif
+}
+
+static void RequireGuestAccessGuards() {
+    auto* readOnly = ProtectedPage(true);
+    auto* unreadable = ProtectedPage(false);
+    GuestUuid sample{};
+    sample.time_low = 0x01020304u;
+    std::uint8_t encoded[16];
+    std::memset(encoded, 0xa5, sizeof(encoded));
+    GuestUuid decoded{};
+    decoded.time_low = 0xdeadbeefu;
+    errno = 1234;
+    Require(Throws([&] { uuid_enc_le_nid_postfix(readOnly, &sample); }));
+    Require(Throws([&] { uuid_enc_be_nid_postfix(readOnly, &sample); }));
+    Require(Throws([&] { uuid_enc_le_nid_postfix(encoded, reinterpret_cast<const GuestUuid*>(unreadable)); }));
+    Require(Throws([&] { uuid_enc_be_nid_postfix(encoded, reinterpret_cast<const GuestUuid*>(unreadable)); }));
+    Require(Throws([&] { uuid_dec_le_nid_postfix(unreadable, &decoded); }));
+    Require(Throws([&] { uuid_dec_be_nid_postfix(unreadable, &decoded); }));
+    Require(Throws([&] { uuid_dec_le_nid_postfix(encoded, reinterpret_cast<GuestUuid*>(readOnly)); }));
+    Require(Throws([&] { uuid_dec_be_nid_postfix(encoded, reinterpret_cast<GuestUuid*>(readOnly)); }));
+    Require(Throws([&] { uuid_enc_le_nid_postfix(encoded, nullptr); }));
+    Require(Throws([&] { uuid_dec_be_nid_postfix(nullptr, &decoded); }));
+    Require(errno == 1234);
+    for (std::size_t i = 0; i < sizeof(encoded); ++i) Require(encoded[i] == 0xa5);
+    Require(decoded.time_low == 0xdeadbeefu);
+    for (std::size_t i = 0; i < PageBytes(); ++i) Require(readOnly[i] == 0x5a);
+    ReleasePage(readOnly);
+    ReleasePage(unreadable);
 }
 
 int main() {
@@ -100,5 +186,6 @@ int main() {
 
     Require(uuid_equal_nid_postfix(nullptr, &nil, nullptr) == 1);
     Require(uuid_equal_nid_postfix(&sample, &later, nullptr) == 0);
+    RequireGuestAccessGuards();
     return 0;
 }
