@@ -158,7 +158,7 @@ void testRoundTrip(const std::filesystem::path& directory) {
 
     const FrameCaptureReader reader(directory);
     check(!reader.Truncated(), "a finished capture reads as truncated");
-    check(reader.Version() == 3, "a capture this build wrote reads as calls format " + std::to_string(reader.Version()) + ", not 3");
+    check(reader.Version() == FrameCaptureWriter::CallsVersion, "a capture this build wrote reads as calls format " + std::to_string(reader.Version()) + ", not " + std::to_string(FrameCaptureWriter::CallsVersion));
     check(reader.Header() == "{\"magic\":\"aps5-frame-capture 1\"}\n", "header does not round-trip");
     check(reader.Calls().size() == calls.size(), "call count does not round-trip");
     for (std::size_t index = 0; index < calls.size(); ++index) check(sameCall(reader.Calls()[index], calls[index]), "call " + std::to_string(index) + " does not round-trip");
@@ -403,19 +403,22 @@ void testMalformedReference(const std::filesystem::path& source, const std::file
 void testResumedCalls(const std::filesystem::path& directory) {
     const auto calls = sampleCalls();
     {
-        FrameCaptureWriter writer(directory, 1, FrameCaptureWriter::CachedDeltaBytes, FrameCaptureWriter::CallsVersionResumed);
+        FrameCaptureWriter writer(directory);
         for (const auto& call : calls) writer.WriteCall(call);
         writer.Finish("{}");
     }
-    std::string magic(FrameCaptureWriter::CallsMagicResumed.size(), '\0');
+    std::string magic(FrameCaptureWriter::CallsMagic.size(), '\0');
     std::ifstream(directory / FrameCaptureWriter::CallsName, std::ios::binary).read(magic.data(), static_cast<std::streamsize>(magic.size()));
-    check(magic == FrameCaptureWriter::CallsMagicResumed, "a capture whose calls resume submissions before its frame start is not written as calls format 5");
+    check(magic == "aps5-frame-calls 6\n", "a capture whose calls resume submissions before its frame start is not written as calls format 6");
     const FrameCaptureReader reader(directory);
-    check(reader.Version() == FrameCaptureWriter::CallsVersionResumed, "a calls format 5 capture reads as format " + std::to_string(reader.Version()));
-    check(reader.Calls().size() == calls.size(), "a calls format 5 capture reads " + std::to_string(reader.Calls().size()) + " calls, not " + std::to_string(calls.size()));
-    for (std::size_t index = 0; index < calls.size(); ++index) check(sameCall(reader.Calls()[index], calls[index]), "call " + std::to_string(index) + " of a calls format 5 capture does not round-trip");
-    checkThrowsText([&] { FrameCaptureWriter writer(directory / "unknown", 1, FrameCaptureWriter::CachedDeltaBytes, 4); }, "frame capture: calls format 4 cannot be written", false, "a calls format this build does not know is written");
-    check(!std::filesystem::exists(directory / "unknown"), "a refused calls format left a capture directory");
+    check(reader.Version() == 6, "a calls format 6 capture reads as format " + std::to_string(reader.Version()));
+    check(reader.Calls().size() == calls.size(), "a calls format 6 capture reads " + std::to_string(reader.Calls().size()) + " calls, not " + std::to_string(calls.size()));
+    for (std::size_t index = 0; index < calls.size(); ++index) check(sameCall(reader.Calls()[index], calls[index]), "call " + std::to_string(index) + " of a calls format 6 capture does not round-trip");
+    for (const std::uint32_t format : {1u, 2u, 4u, 5u}) {
+        const auto refused = directory / ("format-" + std::to_string(format));
+        checkThrowsText([&] { FrameCaptureWriter writer(refused, 1, FrameCaptureWriter::CachedDeltaBytes, format); }, "frame capture: calls format " + std::to_string(format) + " cannot be written", false, "calls format " + std::to_string(format) + " is written");
+        check(!std::filesystem::exists(refused), "a refused calls format " + std::to_string(format) + " left a capture directory");
+    }
 }
 
 void testWriter(const std::filesystem::path& directory) {
@@ -580,6 +583,7 @@ int main(int argc, char** argv) {
     testTruncated(root / "capture", root / "truncated");
     testOlderVersion(root / "capture", root / "version-one", "aps5-frame-calls 1\n", 1);
     testOlderVersion(root / "capture", root / "version-two", "aps5-frame-calls 2\n", 2);
+    testOlderVersion(root / "capture", root / "version-five", "aps5-frame-calls 5\n", 5);
     testCorrupt(root / "capture", root / "corrupt");
     testResumedCalls(root / "resumed");
     testWriter(root / "writer");

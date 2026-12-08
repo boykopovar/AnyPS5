@@ -441,6 +441,7 @@ void requireWatch(const FrameMemoryChunk& chunk) {
 
 Skipped restoreMemory(const FrameCaptureReader& reader) {
     if (reader.Version() < 2) throw std::runtime_error("frame replay: calls format 1 does not record whether GPU writes had landed before each memory delta was read; record the capture again");
+    if (reader.Version() != AgcDriver::FrameCaptureWriter::CallsVersion) throw std::runtime_error("frame replay: calls format " + std::to_string(reader.Version()) + " does not leave the values queue workers stored out of its memory deltas, which would release waits before the replayed GPU work stores them; record the capture again");
     std::uintptr_t base = 0;
     std::size_t size = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &size);
@@ -1046,16 +1047,16 @@ struct Replay {
     bool atCapturedPark(const FrameCall& call) {
         std::array<AgcDriver::AwaitedWait, 64> awaited{};
         const auto count = AgcDriverAwaitedWaits_nid_postfix(awaited.data(), awaited.size());
-        const std::size_t fields = reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersion ? 4 : 1;
+        constexpr std::size_t fields = 4;
         if (call.values.size() != 2 + fields * call.values[1]) throw std::runtime_error("frame replay: memory delta at call " + std::to_string(call.ordinal) + " lists " + std::to_string(call.values[1]) + " parked waits in " + std::to_string(call.values.size()) + " values");
         std::vector<std::array<std::uint64_t, 4>> parked;
         for (std::size_t slot = 0; slot < count; ++slot) {
             const auto& wait = awaited[slot];
-            parked.push_back(fields == 4 && wait.bytes != 0 ? std::array<std::uint64_t, 4>{wait.address, wait.reference, wait.mask, wait.function | (std::uint64_t{wait.bytes} << 32u)} : std::array<std::uint64_t, 4>{wait.address, 0, 0, 0});
+            parked.push_back(wait.bytes != 0 ? std::array<std::uint64_t, 4>{wait.address, wait.reference, wait.mask, wait.function | (std::uint64_t{wait.bytes} << 32u)} : std::array<std::uint64_t, 4>{wait.address, 0, 0, 0});
         }
         std::ranges::sort(parked);
         std::vector<std::uint64_t> flat;
-        for (const auto& wait : parked) flat.insert(flat.end(), wait.begin(), wait.begin() + static_cast<std::ptrdiff_t>(fields));
+        for (const auto& wait : parked) flat.insert(flat.end(), wait.begin(), wait.end());
         const auto [accepted, completed] = progress();
         return accepted - completed == call.accepted - call.completed && std::ranges::equal(flat, std::span(call.values).subspan(2));
     }
@@ -1902,7 +1903,7 @@ int run(const Options& options) {
         if (pass > 0) {
             const auto resetStart = Clock::now();
             reset = resetMemory(reader, replay.skipped, resetSince, options.resetFault, options.verifyReset);
-            if (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed) AgcDriverResetReplayQueueState_nid_no_patch();
+            AgcDriverResetReplayQueueState_nid_no_patch();
             resetSeconds = std::chrono::duration<double>(Clock::now() - resetStart).count() - reset.verifySeconds;
             replay.pass = pass;
             replay.recording = false;
@@ -1921,7 +1922,7 @@ int run(const Options& options) {
                 replay.outputs.emplace(handle, std::move(output));
             }
             for (auto call = calls.begin(); call != frameStart; ++call) {
-                if (call->kind == FrameCallKind::ReserveEopFlip || (reader.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed && call->kind == FrameCallKind::Submit)) replay.execute(*call);
+                if (call->kind == FrameCallKind::ReserveEopFlip || call->kind == FrameCallKind::Submit) replay.execute(*call);
             }
         }
         Pass measured{replay.frames.Times().size(), 0, 0.0, replay.paceTimeouts.load(), replay.syntheticReleases.load(), reset.rewritten, reset.rewrittenOwned, reset.compared, reset.flushed, reset.rangeBytes, resetSeconds, reset.verifySeconds, reset.workers, reset.retired};

@@ -1690,35 +1690,38 @@ void testUnwrittenDeltaBesideBusyQueue(const std::filesystem::path& directory) {
     check(reader.Header().find("neither finished nor waited") == std::string::npos, "a memory delta with no written or unwatched block waited for GPU work it would not read, and the capture stopped");
 }
 
-void testVersionOneRefused(const std::filesystem::path& directory) {
+void testOlderVersionsRefused(const std::filesystem::path& directory) {
     constexpr std::size_t Size = FrameCaptureWriter::BlockBytes;
-    constexpr std::string_view VersionOne = "aps5-frame-calls 1\n";
     auto* bytes = allocate(Size);
     std::fill_n(bytes, Size, std::byte{0x55});
     std::uintptr_t base = 0;
     std::size_t arenaSize = 0;
     GuestArena::GuestArenaRange_nid_postfix(&base, &arenaSize);
-    {
-        FrameCaptureWriter writer(directory);
-        writer.WriteRange(address(bytes), Size, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
-        writer.WriteSnapshot(address(bytes), std::vector<std::byte>(Size, std::byte{0x7f}));
-        writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+    for (const std::string_view magic : {std::string_view("aps5-frame-calls 1\n"), std::string_view("aps5-frame-calls 2\n"), std::string_view("aps5-frame-calls 5\n")}) {
+        const auto format = std::string(1, magic[magic.size() - 2]);
+        const auto capture = directory / ("format-" + format);
+        {
+            FrameCaptureWriter writer(capture);
+            writer.WriteRange(address(bytes), Size, FrameRangeKind::Watched, ReadWrite, FrameRangeAccess::Readable | FrameRangeAccess::Writable | FrameRangeAccess::Gpu);
+            writer.WriteSnapshot(address(bytes), std::vector<std::byte>(Size, std::byte{0x7f}));
+            writer.Finish("{\"arena_base\":" + std::to_string(base) + "}");
+        }
+        {
+            std::fstream calls(capture / FrameCaptureWriter::CallsName, std::ios::binary | std::ios::in | std::ios::out);
+            calls.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+            check(calls.good(), ("cannot write the calls format " + format + " magic").c_str());
+        }
+        const FrameCaptureReader reader(capture);
+        std::string refusal;
+        try {
+            restoreMemory(reader);
+        } catch (const std::runtime_error& error) {
+            refusal = error.what();
+        }
+        check(!refusal.empty(), ("the replay restored a calls format " + format + " capture, whose memory deltas may hold values the GPU stored").c_str());
+        if (refusal.find("record the capture again") == std::string::npos) throw std::runtime_error("the calls format " + format + " capture was refused for another reason: " + refusal);
+        check(std::all_of(bytes, bytes + Size, [](std::byte value) { return value == std::byte{0x55}; }), ("the replay restored memory before refusing the calls format " + format + " capture").c_str());
     }
-    {
-        std::fstream calls(directory / FrameCaptureWriter::CallsName, std::ios::binary | std::ios::in | std::ios::out);
-        calls.write(VersionOne.data(), static_cast<std::streamsize>(VersionOne.size()));
-        check(calls.good(), "cannot write the calls format 1 magic");
-    }
-    const FrameCaptureReader reader(directory);
-    std::string refusal;
-    try {
-        restoreMemory(reader);
-    } catch (const std::runtime_error& error) {
-        refusal = error.what();
-    }
-    check(!refusal.empty(), "the replay restored a calls format 1 capture, which does not record whether GPU writes had landed before its memory deltas were read");
-    if (refusal.find("record the capture again") == std::string::npos) throw std::runtime_error("the calls format 1 capture was refused for another reason: " + refusal);
-    check(std::all_of(bytes, bytes + Size, [](std::byte value) { return value == std::byte{0x55}; }), "the replay restored memory before refusing the calls format 1 capture");
 }
 
 void testMergedBlocks() {
@@ -2753,7 +2756,7 @@ int main(int argc, char** argv) {
 #endif
         else if (mode == "gpu_write_before_delta") testGpuWriteBeforeDelta(directory);
         else if (mode == "unwritten_delta") testUnwrittenDeltaBesideBusyQueue(directory);
-        else if (mode == "calls_v1") testVersionOneRefused(directory);
+        else if (mode == "calls_older") testOlderVersionsRefused(directory);
         else if (mode == "trace_window") testTraceWindow(directory);
         else if (mode == "tokens") testEopTokens();
         else if (mode == "merge_blocks") testMergedBlocks();

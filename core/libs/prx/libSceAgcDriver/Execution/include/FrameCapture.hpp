@@ -82,10 +82,9 @@ public:
     static constexpr std::string_view CallsName = "calls.bin";
     static constexpr std::string_view MemoryName = "memory.bin";
     static constexpr std::string_view HeaderName = "capture.json";
-    static constexpr std::string_view CallsMagic = "aps5-frame-calls 3\n";
+    static constexpr std::string_view CallsMagic = "aps5-frame-calls 6\n";
+    static constexpr std::string_view CallsMagicV5 = "aps5-frame-calls 5\n";
     static constexpr std::string_view CallsMagicV2 = "aps5-frame-calls 2\n";
-    static constexpr std::uint32_t CallsVersionResumed = 5;
-    static constexpr std::string_view CallsMagicResumed = "aps5-frame-calls 5\n";
     static constexpr std::string_view CallsMagicV1 = "aps5-frame-calls 1\n";
     static constexpr std::string_view MemoryMagic = "aps5-frame-memory 2\n";
     static constexpr std::string_view MemoryMagicV1 = "aps5-frame-memory 1\n";
@@ -99,7 +98,7 @@ public:
         double compareSeconds = 0;
     };
 
-    static constexpr std::uint32_t CallsVersion = 3;
+    static constexpr std::uint32_t CallsVersion = 6;
 
     explicit FrameCaptureWriter(const std::filesystem::path& directory, int level = 1, std::uint64_t cacheBudget = CachedDeltaBytes, std::uint32_t callsFormat = CallsVersion);
     FrameCaptureWriter(const FrameCaptureWriter&) = delete;
@@ -173,7 +172,7 @@ private:
     std::vector<FrameCall> calls;
     std::vector<FrameMemoryChunk> chunks;
     std::string header;
-    std::uint32_t version = 3;
+    std::uint32_t version = FrameCaptureWriter::CallsVersion;
     bool truncated = false;
 };
 

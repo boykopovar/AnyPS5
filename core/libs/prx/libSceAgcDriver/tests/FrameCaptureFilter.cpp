@@ -203,7 +203,7 @@ void testResumedCallsFormat(const std::filesystem::path& root) {
     const auto source = root / "resumed-source";
     const auto output = root / "resumed-output";
     {
-        AgcDriver::FrameCaptureWriter writer(source, 1, AgcDriver::FrameCaptureWriter::CachedDeltaBytes, AgcDriver::FrameCaptureWriter::CallsVersionResumed);
+        AgcDriver::FrameCaptureWriter writer(source);
         AgcDriver::FrameCall resumed;
         resumed.kind = AgcDriver::FrameCallKind::Submit;
         writer.WriteCall(resumed);
@@ -211,7 +211,7 @@ void testResumedCallsFormat(const std::filesystem::path& root) {
     }
     AgcDriverTools::FilterFrameCapture(source, output, {});
     const AgcDriver::FrameCaptureReader filtered(output);
-    check(filtered.Version() == AgcDriver::FrameCaptureWriter::CallsVersionResumed && filtered.Calls().size() == 1, "filtering a calls format 5 capture wrote calls format " + std::to_string(filtered.Version()) + ", which a replay does not resume on every pass");
+    check(filtered.Version() == 6 && filtered.Calls().size() == 1, "filtering a calls format 6 capture wrote calls format " + std::to_string(filtered.Version()) + ", which a replay does not resume on every pass");
 }
 
 
@@ -321,23 +321,30 @@ void testNormalizedSourceAlias(const std::filesystem::path& root) {
 }
 
 
-void testFormatTwoWaits(const std::filesystem::path& root) {
-    const auto source = root / "format-two";
-    const auto output = root / "format-two-filtered";
-    {
-        AgcDriver::FrameCaptureWriter writer(source, 1, AgcDriver::FrameCaptureWriter::CachedDeltaBytes, 2);
-        AgcDriver::FrameCall memory;
-        memory.kind = AgcDriver::FrameCallKind::Memory;
-        memory.ordinal = 1;
-        memory.values = {7, 1, 0x11000};
-        writer.WriteCall(memory);
-        writer.WriteDelta(7, 3, 0x11000, std::vector<std::byte>(64, std::byte{0x52}));
-        writer.Finish("{}");
+void testOlderFormatsRefused(const std::filesystem::path& root) {
+    for (const std::string_view magic : {std::string_view("aps5-frame-calls 1\n"), std::string_view("aps5-frame-calls 2\n"), std::string_view("aps5-frame-calls 5\n")}) {
+        const auto format = std::string(1, magic[magic.size() - 2]);
+        const auto source = root / ("format-" + format);
+        const auto output = root / ("format-" + format + "-filtered");
+        {
+            AgcDriver::FrameCaptureWriter writer(source);
+            AgcDriver::FrameCall memory;
+            memory.kind = AgcDriver::FrameCallKind::Memory;
+            memory.ordinal = 1;
+            memory.values = {7, 1, 0x11000, 0, 0, 0};
+            writer.WriteCall(memory);
+            writer.WriteDelta(7, 3, 0x11000, std::vector<std::byte>(64, std::byte{0x52}));
+            writer.Finish("{}");
+        }
+        {
+            std::fstream calls(source / AgcDriver::FrameCaptureWriter::CallsName, std::ios::binary | std::ios::in | std::ios::out);
+            calls.write(magic.data(), static_cast<std::streamsize>(magic.size()));
+            check(calls.good(), "cannot write the calls format " + format + " magic");
+        }
+        checkThrows([&] { AgcDriverTools::FilterFrameCapture(source, output, {}); }, "filtering a calls format " + format + " capture, whose deltas may hold values queue workers stored, did not refuse it");
+        checkThrows([&] { AgcDriverTools::DescribeFrameCapture(source); }, "describing a calls format " + format + " capture for minimizing did not refuse it");
+        check(!std::filesystem::exists(output), "a refused calls format " + format + " capture was filtered");
     }
-    AgcDriverTools::FilterFrameCapture(source, output, {});
-    const AgcDriver::FrameCaptureReader filtered(output);
-    check(filtered.Version() == 2, "filtering a calls format 2 capture wrote calls format " + std::to_string(filtered.Version()) + ", whose parked waits carry four values each");
-    check(filtered.Calls().size() == 1 && filtered.Calls()[0].values == std::vector<std::uint64_t>{7, 1, 0x11000}, "filtering changed the parked wait of a calls format 2 memory call");
 }
 
 void testRangeMetadata(const std::filesystem::path& root) {
@@ -375,7 +382,7 @@ int main() {
     testTruncatedCapture(root);
     testNormalizedSourceAlias(root);
     testRangeMetadata(root);
-    testFormatTwoWaits(root);
+    testOlderFormatsRefused(root);
     std::filesystem::remove_all(root);
     std::filesystem::create_directories(root);
     testCallFilter(root);
