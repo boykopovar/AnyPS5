@@ -10,7 +10,6 @@
 #include <cstring>
 #include <memory>
 #include <mutex>
-#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -19,6 +18,7 @@ namespace {
 constexpr std::int32_t BufferOverflowError = 15;
 constexpr std::int32_t StringNotTerminatedWarning = -124;
 constexpr std::int32_t StackBufferCapacity = 256;
+constexpr std::size_t MaxLocaleBytes = 256;
 
 struct FormatterSlot {
     void* handle;
@@ -76,18 +76,27 @@ void WriteStatus(std::int32_t* status, std::int32_t incoming, std::int32_t outgo
     if (!CopyOut(status, &outgoing, sizeof(outgoing))) NotImplemented_nid_no_patch(caller);
 }
 
-std::string ReadGuestLocale(const char* locale, const char* caller) {
-    if (!locale) return Icu::DefaultLocaleName();
-    std::string text;
-    for (;;) {
-        char chunk[0x1000];
-        const auto address = reinterpret_cast<std::uintptr_t>(locale) + text.size();
-        const std::size_t count = sizeof(chunk) - (address % sizeof(chunk));
-        if (!CopyIn(chunk, reinterpret_cast<const char*>(address), count)) NotImplemented_nid_no_patch(caller);
-        const auto* end = static_cast<const char*>(std::memchr(chunk, 0, count));
-        text.append(chunk, end ? static_cast<std::size_t>(end - chunk) : count);
-        if (end) return text;
+bool ReadGuestLocale(const char* locale, char (&out)[MaxLocaleBytes], const char* caller) {
+    if (!locale) {
+        const char* defaultLocale = Icu::DefaultLocaleName();
+        const std::size_t defaultLen = std::strlen(defaultLocale);
+        if (defaultLen >= MaxLocaleBytes) return false;
+        std::memcpy(out, defaultLocale, defaultLen + 1);
+        return true;
     }
+    constexpr std::size_t PageBytes = 0x1000;
+    const auto base = reinterpret_cast<std::uintptr_t>(locale);
+    std::size_t offset = 0;
+    while (offset < MaxLocaleBytes) {
+        if (offset > ~std::uintptr_t{0} - base) NotImplemented_nid_no_patch(caller);
+        const std::uintptr_t address = base + offset;
+        const std::size_t toPageEnd = PageBytes - (address % PageBytes);
+        const std::size_t count = std::min(toPageEnd, MaxLocaleBytes - offset);
+        if (!CopyIn(out + offset, reinterpret_cast<const char*>(address), count)) NotImplemented_nid_no_patch(caller);
+        if (std::memchr(out + offset, 0, count) != nullptr) return true;
+        offset += count;
+    }
+    return false;
 }
 
 void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
@@ -223,10 +232,13 @@ URelativeDateTimeFormatter* APS5_VABI ureldatefmt_open_nid_postfix(const char* l
     if (incoming > 0) return nullptr;
     if (formatter != nullptr) NotImplemented_nid_no_patch(__func__);
 
-    const std::string hostLocale = ReadGuestLocale(locale, __func__);
+    char hostLocale[MaxLocaleBytes]{};
+    if (!ReadGuestLocale(locale, hostLocale, __func__)) {
+        WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
+        return nullptr;
+    }
     std::int32_t outgoing = incoming;
-    void* rawOpened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale.c_str(), nullptr, width, context,
-                                                                  &outgoing);
+    void* rawOpened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale, nullptr, width, context, &outgoing);
     auto slot = rawOpened ? std::make_shared<FormatterSlot>(rawOpened) : nullptr;
     return PublishFormatter(slot, status, incoming, outgoing, __func__);
 }

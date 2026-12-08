@@ -127,6 +127,12 @@ void Run() {
     Require(ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status) == nullptr);
     Require(status == MissingResource);
 
+    char oversizedLocale[300]{};
+    std::memset(oversizedLocale, 'a', sizeof(oversizedLocale) - 1);
+    status = 0;
+    Require(ureldatefmt_open_nid_postfix(oversizedLocale, nullptr, 0, CapitalizationNone, &status) == nullptr);
+    Require(status == IllegalArgument);
+
     RequireThrows([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, nullptr); });
 }
 
@@ -180,6 +186,11 @@ void Run() {
     IcuRecoveredTest::Require(ureldatefmt_format_nid_postfix(nullptr, 0.0, 0, buffer, 2, roFailing) == 0);
 
     rejectsRuntime([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, badStatus); });
+    rejectsRuntime([&] {
+        std::int32_t status = 0;
+        ureldatefmt_open_nid_postfix(reinterpret_cast<const char*>(std::uintptr_t{0x10}), nullptr, 0,
+                                     CapitalizationNone, &status);
+    });
     IcuRecoveredTest::Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, roFailing) == nullptr);
 
 #ifdef _WIN32
