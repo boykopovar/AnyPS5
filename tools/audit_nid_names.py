@@ -16,8 +16,10 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         database = parse_db(args.database)
-        entries = [{"nid": nid, "name": name, "computed_nid": compute_nid(name), "matches": nid == compute_nid(name)}
-                   for nid, name in sorted(database.items())]
+        entries = []
+        for nid, name in sorted(database.items()):
+            computed = compute_nid(name)
+            entries.append({"nid": nid, "name": name, "computed_nid": computed, "matches": nid == computed})
     except (OSError, ValueError) as error:
         parser.error(str(error))
     mismatches = sum(not item["matches"] for item in entries)

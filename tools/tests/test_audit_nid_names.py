@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = 'audit_nid_names.py'
 TOOLS = Path(__file__).resolve().parents[1]
@@ -48,6 +49,15 @@ class Tests(unittest.TestCase):
         self.assertEqual(list(self.root.iterdir()),[path])
         path.write_text("6OkOa1SOKuY sceAmprUnknown00\n",encoding="utf-8")
         self.assertEqual(self.run_main(path).returncode,0)
+
+    def test_audit_hashes_each_selected_record_only_once(self):
+        database = self.root / "db"
+        database.write_text("6OkOa1SOKuY sceAmprUnknown00\n", encoding="utf-8")
+        with patch.object(audit_nid_names, "compute_nid", wraps=audit_nid_names.compute_nid) as compute:
+            result = self.run_main(database)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        compute.assert_called_once_with("sceAmprUnknown00")
+        self.assertTrue(json.loads(result.stdout)["entries"][0]["matches"])
 
     def test_empty_and_invalid_database(self):
         path=self.root/"db"
