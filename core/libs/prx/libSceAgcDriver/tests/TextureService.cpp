@@ -1801,6 +1801,7 @@ void stateConsistencyTests(const Device& device) {
         const auto rewrite = [&](std::uint32_t image, std::uint32_t pc) {
             fixture.records[0].image = image;
             fixture.write(0u, false);
+            service.Serve(drawn, recorder);
             fixture.Dispatch(recorder, pc);
             Advance(recorder);
             recorder.Sync();
