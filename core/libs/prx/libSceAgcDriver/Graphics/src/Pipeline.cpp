@@ -12,6 +12,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/Recorder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/RuntimeSwitches.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/VertexInput.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/BindlessTable.hpp"
 #include "BindlessImageAbi.hpp"
 #include "prx/libc/include/HostThreadLocal.hpp"
@@ -964,6 +965,10 @@ bool libraryKeys(PipelineLibraryKeys& keys, const Context& context, const State&
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const ShaderResources& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : Pipeline(context, state, vertexInput, resources.SetLayouts(), shaders, attachmentLayout) {}
 
 Pipeline::Pipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) : context(context), _modules(shaders.size()), attachments(state.colors.size() + (state.depth ? 1u : 0u)), colorAttachments(state.colors.size()), depthBounds(state.depth.has_value() && state.depthBoundsTest && !state.rasterizerDiscard), depthBias(state.depth.has_value() && state.depthBias), dynamicColorWriteMask(context.dynamicColorWriteMask && !AvoidsInterlockEpilog(context, shaders) && !state.rasterizerDiscard), staticDiscard(state.rasterizerDiscard), dynamicRendering(context.graphicsPipelineLibrary) {
+    const auto renderOverride = CurrentRenderOverride();
+    overrideNoCull = renderOverride.disableCull;
+    overrideNoDepthTest = renderOverride.disableDepthTest;
+    overrideDepthWrite = renderOverride.forceDepthWrite;
     PerformanceTimer timing("Vulkan.GraphicsPipeline");
     for (const auto& color : state.colors) boundAttachments.push_back(color.partialWriteMask == 0u);
     if (state.depth) boundAttachments.push_back(true);
@@ -1126,7 +1131,6 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             for (std::uint32_t index = 0; index < state.colors.size(); ++index) {
                 if (state.colors[index].partialWriteMask == 0u) colorSlots.at(state.colors[index].exportIndex) = index;
             }
-            this->attachmentLayout = attachmentLayout;
         }
         VkRenderPassCreateInfo passInfo{VK_STRUCTURE_TYPE_RENDER_PASS_CREATE_INFO};
         passInfo.attachmentCount = static_cast<std::uint32_t>(colors.size());
@@ -1175,9 +1179,16 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
         ValidateLineWidth(context, state.lineWidth);
         raster.polygonMode = state.polygonMode;
         raster.rasterizerDiscardEnable = state.rasterizerDiscard ? VK_TRUE : VK_FALSE;
+        if (renderOverride.forceWireframe) {
+            if (context.fillModeNonSolid) raster.polygonMode = VK_POLYGON_MODE_LINE;
+            else {
+                static std::atomic<bool> reported{false};
+                if (!reported.exchange(true)) std::fprintf(stderr, "[HOT-RELOAD] force_wireframe ignored: fillModeNonSolid is unavailable\n");
+            }
+        }
         raster.depthClampEnable = state.depthClamp && context.depthClamp ? VK_TRUE : VK_FALSE;
         Require(!state.depthBiasPerFace || (depthBias && state.cullMode == VK_CULL_MODE_NONE), "per-face depth bias needs both faces rasterized");
-        raster.cullMode = state.depthBiasPerFace ? VK_CULL_MODE_BACK_BIT : state.cullMode;
+        raster.cullMode = renderOverride.disableCull ? VK_CULL_MODE_NONE : (state.depthBiasPerFace ? VK_CULL_MODE_BACK_BIT : state.cullMode);
         raster.frontFace = state.frontFace;
         raster.depthBiasEnable = depthBias;
         raster.lineWidth = state.lineWidth;
@@ -1207,8 +1218,8 @@ Pipeline::Pipeline(const Context& context, const State& state, const VertexInput
             samples.pNext = &coverageReduction;
         }
         VkPipelineDepthStencilStateCreateInfo depthStencil{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
-        depthStencil.depthTestEnable = state.depthTest;
-        depthStencil.depthWriteEnable = state.depthWrite;
+        depthStencil.depthTestEnable = renderOverride.disableDepthTest ? VK_FALSE : state.depthTest;
+        depthStencil.depthWriteEnable = renderOverride.forceDepthWrite ? VK_TRUE : state.depthWrite;
         depthStencil.depthCompareOp = state.depthCompare;
         depthStencil.depthBoundsTestEnable = depthBounds;
         depthStencil.stencilTestEnable = state.stencilTest;
@@ -1427,7 +1438,7 @@ std::shared_ptr<Framebuffer> Pipeline::AcquireFramebuffer(std::span<const VkImag
     return framebuffer;
 }
 
-void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents) const {
+void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, VkExtent2D extent, const State& state, const State* masked, bool secondaryContents, VkImageLayout colorLayout) const {
     const auto commands = recording.Commands();
     if (dynamicRendering) {
         const auto views = framebuffer.Views();
@@ -1438,7 +1449,7 @@ void Pipeline::Begin(CommandState& recording, const Framebuffer& framebuffer, Vk
         for (std::size_t slot = 0; slot < colorSlots.size(); ++slot) {
             if (colorSlots[slot] == ~0u) continue;
             colors[slot].imageView = views[colorSlots[slot]];
-            colors[slot].imageLayout = attachmentLayout;
+            colors[slot].imageLayout = colorLayout;
             colors[slot].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
             colors[slot].storeOp = VK_ATTACHMENT_STORE_OP_STORE;
         }
@@ -1503,13 +1514,13 @@ void Pipeline::Continue(CommandState& recording, const State& state, const State
 void Pipeline::setLibraryState(CommandState& recording, const State& state) const {
     const bool depth = state.depth.has_value();
     const auto [minDepthBounds, maxDepthBounds] = depthBounds ? HostDepthBounds(context, state) : std::pair{0.0f, 1.0f};
-    recording.SetCullMode(context, state.cullMode);
+    recording.SetCullMode(context, overrideNoCull ? VK_CULL_MODE_NONE : state.cullMode);
     recording.SetFrontFace(context, state.frontFace);
     recording.SetDepthBias(context, depthBias ? HostDepthBiasConstant(context, state.depth->format, state.depthBiasConstant) : 0.0f, depthBias ? state.depthBiasClamp : 0.0f, depthBias ? state.depthBiasSlope : 0.0f);
     if (dynamicDepthBiasEnable) recording.SetDepthBiasEnable(context, depthBias);
     recording.SetDepthBounds(context, minDepthBounds, maxDepthBounds);
-    recording.SetDepthTestEnable(context, depth && state.depthTest);
-    recording.SetDepthWriteEnable(context, depth && state.depthWrite);
+    recording.SetDepthTestEnable(context, depth && state.depthTest && !overrideNoDepthTest);
+    recording.SetDepthWriteEnable(context, depth && (state.depthWrite || overrideDepthWrite));
     recording.SetDepthCompareOp(context, depth ? state.depthCompare : VK_COMPARE_OP_ALWAYS);
     recording.SetDepthBoundsTestEnable(context, depthBounds);
     recording.SetStencilTestEnable(context, depth && state.stencilTest);
@@ -1541,7 +1552,7 @@ bool Pipeline::MasksStencilReplayPasses(const State& state) const {
 
 void Pipeline::SetStencilReplayMasks(CommandState& recording, const State& state, const State* masked, bool colorAndDepth, std::uint32_t stencilBits) const {
     Require(MasksStencilReplayPasses(state) && state.depth.has_value(), "stencil replay passes need dynamic depth, stencil and color write masks");
-    recording.SetDepthWriteEnable(context, colorAndDepth && state.depthWrite);
+    recording.SetDepthWriteEnable(context, colorAndDepth && (state.depthWrite || overrideDepthWrite));
     if (colorAndDepth) setColorWriteMasks(recording, state, masked, false);
     else if (dynamicColorWriteMask && !state.blends.empty()) {
         const std::vector<VkColorComponentFlags> none(state.blends.size(), 0u);
@@ -1637,7 +1648,8 @@ std::size_t pipelineKey(std::vector<std::byte>& storage, const Context& context,
     const auto capacity = 512 + sizeof(State) + sizeof(Context) + shaders.size() * 64 + input.bindings.size() * sizeof(VkVertexInputBindingDescription) + input.attributes.size() * sizeof(VkVertexInputAttributeDescription) + resources.mainKey.size_bytes() + resources.fragmentKey.size_bytes() + state.blends.size() * sizeof(VkPipelineColorBlendAttachmentState) + state.colors.size() * 64;
     KeyWriter key(storage, capacity);
     append(key, context.device);
-    append(key, attachmentLayout);
+    append(key, context.graphicsPipelineLibrary ? VK_IMAGE_LAYOUT_UNDEFINED : attachmentLayout);
+    append(key, context.graphicsPipelineLibrary && context.pipelineLinkTimeOptimization);
     append(key, shaders.size());
     for (const auto& shader : shaders) {
         Require(shader.program != nullptr, "missing compiled shader");
@@ -2018,6 +2030,26 @@ std::shared_ptr<Pipeline> CachedPipeline(const Context& context, const State& st
     if (created != nullptr) *created = true;
     if (PipelineJournalEnabled() && !PipelineJournalReplaying() && state.tessellationCapture == nullptr) RecordGraphicsPipeline(MakeGraphicsPipelineRecipe(state, vertexInput, resources, shaders, attachmentLayout), shaders);
     return pipeline;
+}
+
+std::shared_ptr<Pipeline> PrebuildCachedPipeline(const Context& context, const State& state, const VertexInputLayout& vertexInput, const PipelineSetLayouts& resources, std::span<const CompiledShader> shaders, VkImageLayout attachmentLayout) {
+    static const bool disabled = std::getenv("APS5_NO_PIPELINE_CACHE") != nullptr;
+    if (disabled) return {};
+    struct PrebuildKeyStorage {};
+    auto& storage = HostThreadLocal<std::vector<std::byte>, PrebuildKeyStorage>();
+    const auto length = pipelineKey(storage, context, state, vertexInput, resources, shaders, attachmentLayout, narrowLibraryKeysNow());
+    if (length == 0) return {};
+    const std::span<const std::byte> key(storage.data(), length);
+    auto& store = Pipelines();
+    {
+        std::lock_guard lock(store.mutex);
+        const auto found = store.index.find(hashKey(key));
+        if (found != store.index.end()) {
+            if (!std::ranges::equal(found->second->key, key)) return {};
+            if (alive(*found->second, context)) return found->second->pipeline;
+        }
+    }
+    return CachedPipeline(context, state, vertexInput, resources, shaders, attachmentLayout);
 }
 
 std::shared_ptr<Pipeline> TouchCachedPipeline(const Context& context, std::uint64_t hash, const std::weak_ptr<Pipeline>& expected) {
