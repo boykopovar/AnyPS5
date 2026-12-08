@@ -151,6 +151,8 @@ int main() {
         const bool sharedMapping = AgcDriver::Pm4::GdsShared();
         check(sharedMapping == (AgcDriver::Pm4::ImportableGdsRequested() && std::getenv("APS5_NO_SHARED_GDS") == nullptr), sharedMapping ? "the GDS is in shared memory although that was not requested or is switched off" : "the GDS kept its private mapping although shared memory was requested");
         const bool shared = AgcDriver::Pm4::GdsImportable();
+        const char* dispatchSwitch = std::getenv("APS5_PIPELINE_DISPATCH");
+        const bool dispatchItems = dispatchSwitch == nullptr || (dispatchSwitch[0] != '\0' && dispatchSwitch[0] != '0');
         check(!shared || sharedMapping, "the GDS counts as importable without a shared mapping");
         if (sharedMapping && !shared) std::printf("the device refused the host import of the shared GDS: the copy path is checked\n");
         auto* readBack = GuestBlock();
@@ -311,8 +313,10 @@ int main() {
                 check(storesDrained.load() == drainsBefore, "a fill of the shared GDS behind a dispatch still using it drained the device");
                 check(storesOnGpu.load() + storesBehindCompletions.load() == gpuStoresBefore + 1, "a fill of the shared GDS behind a dispatch still using it was not stored on the GPU");
                 check(copiesBehindPendingSources.load() == gpuCopiesBefore + 1, "the copy out of the shared GDS behind the dispatches using it was not recorded on the GPU");
+            } else if (dispatchItems) {
+                check(storesDrained.load() == drainsBefore, "a fill behind a dispatch item still using the GDS drained the device instead of queuing behind it");
             } else {
-                check(storesDrained.load() == drainsBefore + 1, "a fill behind a dispatch still using the GDS did not drain the device as main does");
+                check(storesDrained.load() == drainsBefore + 1, "a fill behind a dispatch still using the GDS did not drain the device");
             }
         }
 
