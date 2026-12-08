@@ -8,35 +8,46 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
-#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 
 namespace {
 
 constexpr std::int32_t BufferOverflowError = 15;
 constexpr std::int32_t StringNotTerminatedWarning = -124;
+constexpr std::int32_t StackBufferCapacity = 256;
+
+struct FormatterSlot {
+    void* handle;
+    std::mutex mutex;
+    explicit FormatterSlot(void* fmt) : handle(fmt) {}
+    ~FormatterSlot() {
+        if (handle) Icu::RelativeDateTimeFormatterBackend::Close(handle);
+    }
+};
 
 std::mutex g_formattersMutex;
-std::unordered_set<const void*> g_openFormatters;
+std::uintptr_t g_nextFormatterToken = 0x10000;
+std::unordered_map<const void*, std::shared_ptr<FormatterSlot>> g_openFormatters;
 
-void RegisterFormatter(const void* formatter) {
-    if (!formatter) return;
+std::shared_ptr<FormatterSlot> AcquireFormatter(const void* token) {
+    if (!token) return nullptr;
     std::lock_guard lock(g_formattersMutex);
-    g_openFormatters.insert(formatter);
+    const auto it = g_openFormatters.find(token);
+    return it == g_openFormatters.end() ? nullptr : it->second;
 }
 
-bool IsRegisteredFormatter(const void* formatter) {
-    if (!formatter) return false;
+std::shared_ptr<FormatterSlot> UnregisterFormatter(const void* token) {
+    if (!token) return nullptr;
     std::lock_guard lock(g_formattersMutex);
-    return g_openFormatters.contains(formatter);
-}
-
-bool UnregisterFormatter(const void* formatter) {
-    if (!formatter) return false;
-    std::lock_guard lock(g_formattersMutex);
-    return g_openFormatters.erase(formatter) > 0;
+    const auto it = g_openFormatters.find(token);
+    if (it == g_openFormatters.end()) return nullptr;
+    auto slot = std::move(it->second);
+    g_openFormatters.erase(it);
+    return slot;
 }
 
 bool CopyIn(void* destination, const void* source, std::size_t bytes) {
@@ -79,7 +90,7 @@ std::string ReadGuestLocale(const char* locale, const char* caller) {
     }
 }
 
-void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const std::vector<char16_t>& hostBuffer,
+void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const char16_t* hostBuffer,
                          std::int32_t length, std::int32_t outgoingStatus, const char* caller) {
     if (!destination || capacity <= 0) return;
     if (outgoingStatus > 0 && outgoingStatus != BufferOverflowError) return;
@@ -89,9 +100,57 @@ void CopyFormattedOutput(char16_t* destination, std::int32_t capacity, const std
     } else if (length >= 0) {
         toCopy = length + 1;
     }
-    if (toCopy > 0 && !CopyOut(destination, hostBuffer.data(), static_cast<std::size_t>(toCopy) * sizeof(char16_t))) {
+    if (toCopy > 0 && !CopyOut(destination, hostBuffer, static_cast<std::size_t>(toCopy) * sizeof(char16_t))) {
         NotImplemented_nid_no_patch(caller);
     }
+}
+
+URelativeDateTimeFormatter* PublishFormatter(std::shared_ptr<FormatterSlot> slot, std::int32_t* status,
+                                             std::int32_t incoming, std::int32_t outgoing, const char* caller) {
+    const void* token = nullptr;
+    if (slot) {
+        std::lock_guard lock(g_formattersMutex);
+        token = reinterpret_cast<const void*>(g_nextFormatterToken);
+        g_nextFormatterToken += 16;
+        g_openFormatters.emplace(token, slot);
+    }
+    try {
+        WriteStatus(status, incoming, outgoing, caller);
+    } catch (...) {
+        if (token) {
+            std::lock_guard lock(g_formattersMutex);
+            g_openFormatters.erase(token);
+        }
+        throw;
+    }
+    return const_cast<URelativeDateTimeFormatter*>(reinterpret_cast<const URelativeDateTimeFormatter*>(token));
+}
+
+template<typename Fn>
+std::int32_t RunFormattedQuery(char16_t* destination, std::int32_t capacity, std::int32_t incoming,
+                               std::int32_t& outgoing, const char* caller, Fn&& fn) {
+    if (capacity == 0) {
+        outgoing = incoming;
+        return fn(nullptr, 0, &outgoing);
+    }
+    char16_t stackBuffer[StackBufferCapacity];
+    const std::int32_t probeCapacity = std::min(capacity, StackBufferCapacity);
+    std::int32_t probeStatus = incoming;
+    const std::int32_t len = fn(stackBuffer, probeCapacity, &probeStatus);
+    const bool needRetry = capacity > StackBufferCapacity &&
+        (probeStatus == BufferOverflowError || probeStatus == StringNotTerminatedWarning || len >= StackBufferCapacity);
+    if (!needRetry) {
+        outgoing = probeStatus;
+        CopyFormattedOutput(destination, capacity, stackBuffer, len, outgoing, caller);
+        return len;
+    }
+    const std::size_t hostCapacity = static_cast<std::size_t>(
+        std::min<std::int64_t>(capacity, static_cast<std::int64_t>(len) + 1));
+    std::vector<char16_t> hostBuffer(hostCapacity);
+    outgoing = incoming;
+    const std::int32_t fullLen = fn(hostBuffer.data(), static_cast<std::int32_t>(hostCapacity), &outgoing);
+    CopyFormattedOutput(destination, capacity, hostBuffer.data(), fullLen, outgoing, caller);
+    return fullLen;
 }
 
 }
@@ -100,8 +159,9 @@ extern "C" {
 
 void APS5_VABI ureldatefmt_close_nid_postfix(URelativeDateTimeFormatter* reldatefmt) {
     if (!reldatefmt) return;
-    if (!UnregisterFormatter(reldatefmt)) NotImplemented_nid_no_patch(__func__);
-    Icu::RelativeDateTimeFormatterBackend::Close(reldatefmt);
+    auto slot = UnregisterFormatter(reldatefmt);
+    if (!slot) NotImplemented_nid_no_patch(__func__);
+    std::lock_guard slotLock(slot->mutex);
 }
 
 std::int32_t APS5_VABI ureldatefmt_format_nid_postfix(const URelativeDateTimeFormatter* formatter, double offset,
@@ -113,13 +173,19 @@ std::int32_t APS5_VABI ureldatefmt_format_nid_postfix(const URelativeDateTimeFor
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    if (!IsRegisteredFormatter(formatter)) NotImplemented_nid_no_patch(__func__);
+    const auto slot = AcquireFormatter(formatter);
+    if (!slot) NotImplemented_nid_no_patch(__func__);
 
-    std::vector<char16_t> hostBuffer(static_cast<std::size_t>(std::max<std::int32_t>(resultCapacity, 0)));
     std::int32_t outgoing = incoming;
-    const std::int32_t len = Icu::RelativeDateTimeFormatterBackend::Format(
-        formatter, offset, unit, resultCapacity > 0 ? hostBuffer.data() : nullptr, resultCapacity, &outgoing);
-    CopyFormattedOutput(result, resultCapacity, hostBuffer, len, outgoing, __func__);
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(result, resultCapacity, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    return Icu::RelativeDateTimeFormatterBackend::Format(
+                                        slot->handle, offset, unit, buf, cap, st);
+                                });
+    }
     WriteStatus(status, incoming, outgoing, __func__);
     return len;
 }
@@ -133,13 +199,19 @@ std::int32_t APS5_VABI ureldatefmt_formatNumeric_nid_postfix(const URelativeDate
         WriteStatus(status, incoming, Icu::IllegalArgument, __func__);
         return 0;
     }
-    if (!IsRegisteredFormatter(formatter)) NotImplemented_nid_no_patch(__func__);
+    const auto slot = AcquireFormatter(formatter);
+    if (!slot) NotImplemented_nid_no_patch(__func__);
 
-    std::vector<char16_t> hostBuffer(static_cast<std::size_t>(std::max<std::int32_t>(resultCapacity, 0)));
     std::int32_t outgoing = incoming;
-    const std::int32_t len = Icu::RelativeDateTimeFormatterBackend::FormatNumeric(
-        formatter, offset, unit, resultCapacity > 0 ? hostBuffer.data() : nullptr, resultCapacity, &outgoing);
-    CopyFormattedOutput(result, resultCapacity, hostBuffer, len, outgoing, __func__);
+    std::int32_t len = 0;
+    {
+        std::lock_guard slotLock(slot->mutex);
+        len = RunFormattedQuery(result, resultCapacity, incoming, outgoing, __func__,
+                                [&](char16_t* buf, std::int32_t cap, std::int32_t* st) {
+                                    return Icu::RelativeDateTimeFormatterBackend::FormatNumeric(
+                                        slot->handle, offset, unit, buf, cap, st);
+                                });
+    }
     WriteStatus(status, incoming, outgoing, __func__);
     return len;
 }
@@ -153,10 +225,10 @@ URelativeDateTimeFormatter* APS5_VABI ureldatefmt_open_nid_postfix(const char* l
 
     const std::string hostLocale = ReadGuestLocale(locale, __func__);
     std::int32_t outgoing = incoming;
-    void* opened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale.c_str(), nullptr, width, context, &outgoing);
-    if (opened) RegisterFormatter(opened);
-    WriteStatus(status, incoming, outgoing, __func__);
-    return static_cast<URelativeDateTimeFormatter*>(opened);
+    void* rawOpened = Icu::RelativeDateTimeFormatterBackend::Open(hostLocale.c_str(), nullptr, width, context,
+                                                                  &outgoing);
+    auto slot = rawOpened ? std::make_shared<FormatterSlot>(rawOpened) : nullptr;
+    return PublishFormatter(slot, status, incoming, outgoing, __func__);
 }
 
 }

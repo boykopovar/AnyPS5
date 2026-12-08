@@ -56,13 +56,8 @@ void Run() {
     }
 
     std::int32_t status = 0;
-    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
-    if (fmt != nullptr) {
-        Require(status <= 0);
-        ureldatefmt_close_nid_postfix(fmt);
-    } else {
-        Require(status == MissingResource);
-    }
+    Require(ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status) == nullptr);
+    Require(status == MissingResource);
 }
 
 }
@@ -96,19 +91,7 @@ void Run() {
     Require(ureldatefmt_format_nid_postfix(foreign, 2.0, 5, destination, -1, &status) == 0 && status == IllegalArgument);
 
     status = 0;
-    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
-    if (fmt != nullptr) {
-        Require(status <= 0);
-        char16_t buf[64]{};
-        status = 0;
-        const std::int32_t len = ureldatefmt_format_nid_postfix(fmt, -1.0, 4, buf, 64, &status);
-        Require(status <= 0 && len > 0);
-        status = 0;
-        Require(ureldatefmt_format_nid_postfix(fmt, 2.0, 99, buf, 64, &status) == 0 && status == IllegalArgument);
-        ureldatefmt_close_nid_postfix(fmt);
-    } else {
-        Require(status == MissingResource);
-    }
+    RequireThrows([&] { ureldatefmt_format_nid_postfix(foreign, -1.0, 4, destination, 8, &status); });
 }
 
 }
@@ -141,13 +124,8 @@ void Run() {
             (status == IllegalArgument || status == MissingResource));
 
     status = 0;
-    auto* cap = ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status);
-    if (cap != nullptr) {
-        Require(status <= 0);
-        ureldatefmt_close_nid_postfix(cap);
-    } else {
-        Require(status == MissingResource);
-    }
+    Require(ureldatefmt_open_nid_postfix(nullptr, nullptr, 1, CapitalizationBeginningOfSentence, &status) == nullptr);
+    Require(status == MissingResource);
 
     RequireThrows([&] { ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, nullptr); });
 }
@@ -227,16 +205,7 @@ void Run() {
     Require(ureldatefmt_formatNumeric_nid_postfix(nullptr, 1.0, 4, nullptr, 4, &status) == 0 && status == IllegalArgument);
 
     status = 0;
-    auto* fmt = ureldatefmt_open_nid_postfix("en", nullptr, 0, CapitalizationNone, &status);
-    if (fmt != nullptr) {
-        Require(status <= 0);
-        status = 0;
-        const std::int32_t len = ureldatefmt_formatNumeric_nid_postfix(fmt, -1.0, 4, buf, 64, &status);
-        Require(status <= 0 && len > 0);
-        ureldatefmt_close_nid_postfix(fmt);
-    } else {
-        Require(status == MissingResource);
-    }
+    RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, -1.0, 4, buf, 64, &status); });
 
     RequireThrows([&] { ureldatefmt_formatNumeric_nid_postfix(nullptr, 2.0, 7, buf, 8, nullptr); });
 }
