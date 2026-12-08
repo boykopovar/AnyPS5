@@ -956,10 +956,12 @@ static std::filesystem::path ResolveLocked(const char* path, bool module, bool a
 }
 
 extern "C" std::filesystem::path ResolveDiskPath_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     return ResolveLocked(path, false, false);
 }
 
 extern "C" std::filesystem::path ResolveArchivedPath_nid_no_patch(const char* path, bool module) {
+    const RestoreErrno restore;
     return ResolveLocked(path, module, true);
 }
 
@@ -1189,12 +1191,14 @@ extern "C" bool GuestCopyIn_nid_no_patch(void* destination, const void* source, 
 }
 
 extern "C" std::filesystem::path ResolvePath_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     auto resolved = ResolveLocked(path, false, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
 }
 
 extern "C" std::filesystem::path ResolvePathOrRelinkedModule_nid_no_patch(const char* path) {
+    const RestoreErrno restore;
     auto resolved = ResolveLocked(path, true, true);
     AppArchiveRefuseOnly_nid_no_patch(resolved, path, "reading");
     return resolved;
