@@ -9,6 +9,13 @@ import build_mingw_host_only_tests
 
 
 class BuildMingwHostOnlyTestsTests(unittest.TestCase):
+    def test_changed_paths_retains_unicode_path_separators(self):
+        with tempfile.TemporaryDirectory() as directory:
+            changed = Path(directory) / "changed.txt"
+            name = "core/libs/tests/Example\u2028Part.cpp"
+            changed.write_bytes((name + "\r\nother.cpp\n").encode("utf-8-sig"))
+            self.assertEqual(build_mingw_host_only_tests.read_changed_paths(changed), [name, "other.cpp"])
+
     def test_link_command_joins_fragments_and_tolerates_missing_link(self):
         target = {"link": {"commandFragments": [{"fragment": "a.o"}, {"fragment": "-lm"}]}}
         self.assertEqual(build_mingw_host_only_tests.link_command(target), "a.o -lm")

@@ -259,10 +259,9 @@ def host_only_test_targets(source_root, targets, changed_paths=None):
 
 
 def read_changed_paths(path):
-    data = path.read_bytes()
-    if b"\0" in data:
-        return [name for name in data.decode("utf-8").split("\0") if name]
-    return data.decode("utf-8-sig").splitlines()
+    from select_tests import changed_paths
+
+    return changed_paths(path)
 
 
 def main(argv=None):
