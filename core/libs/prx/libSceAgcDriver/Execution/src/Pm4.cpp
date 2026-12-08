@@ -289,7 +289,7 @@ std::string_view UnsupportedReason(std::uint32_t header) {
         case 0x11: case 0x12: case 0x13: case 0x15: case 0x16: case 0x20: case 0x22: case 0x26: case 0x27:
         case 0x2a: case 0x2d: case 0x2f: case 0x35: case 0x37: case 0x40: case 0x42: case 0x45: case 0x46: case 0x50:
         case 0x58: case 0x5d: case 0x63: case 0x64: case 0x69: case 0x76: case 0x79: case 0x7a:
-        case 0x51: case 0x81: case 0x83: case 0x91: case 0x9f: case 0x28: return {};
+        case 0x51: case 0x81: case 0x83: case 0x91: case 0x9f: case 0x28: case 0x8e: return {};
         case 0x24: case 0x25: case 0x2c: case 0x38:
             if (IndirectDrawsDisabled()) return "graphics draw, shader stages and guest render-target materialization are not implemented";
             return {};
@@ -306,7 +306,6 @@ std::string_view UnsupportedReason(std::uint32_t header) {
         case 0x49: return {};
         case 0x43: case 0x47: case 0x48:
             return "guest cache actions, GPU events and interrupt delivery are not implemented";
-        case 0x8e: return "GPU LOD statistics are not implemented; synthetic results are forbidden";
         case 0x41: case 0x68: case 0x78:
             return "opcode is named but has no handler in the reference dispatch table";
         default: return "opcode is not known in the reference";
@@ -504,6 +503,7 @@ void ValidateGeneral(std::span<const std::uint32_t> packet, std::uint32_t queue,
             require((packet[4] & ~ConditionalWordsMask) == 0, "COND_EXEC reserved count bits are not implemented");
             break;
         case 0x42: size(2); require(packet[1] == 0, "unsupported PFP_SYNC_ME payload"); break;
+        case 0x8e: size(5); require((packet[2] & 0x3fu) == 0 && (packet[4] & ~0x300ffffcu) == 0, "unsupported LOD statistics address alignment or control bits"); break;
         case 0x28:
             graphics();
             size(3);
@@ -697,6 +697,12 @@ bool IsTagMarker(std::span<const std::uint32_t> packet) {
     return packet.size() >= 3 && ((packet[0] >> 8u) & 0xffu) == 0x79u && packet[1] == 0x342u;
 }
 
+bool GcnReleaseRunsAsWritten(std::span<const std::uint32_t> packet) {
+    if (packet.size() != 7) return false;
+    const auto interruptSelect = (packet[2] >> 24u) & 7u;
+    return (packet[1] & ~GcnReleaseEventControl) == 0 && (interruptSelect == 0 || interruptSelect == 3);
+}
+
 bool WaitCompares(std::uint32_t function, std::uint64_t reference, std::uint64_t mask, std::uint64_t value) {
     const auto masked = value & mask;
     switch (function) {
@@ -789,6 +795,12 @@ std::uint32_t ReadCondition(std::span<const std::uint32_t> packet) {
     const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::Wait);
     GuestMemory::Read(address(packet[1], packet[2]), std::as_writable_bytes(std::span(&value, 1)), 4);
     return value;
+}
+
+std::optional<LabelWrite> ExecuteReleaseMem(std::span<const std::uint32_t> packet) {
+    auto label = DecodeLabelWrite(packet);
+    if (label) GuestMemory::WriteLabels(label->address, label->Bytes(), label->Width());
+    return label;
 }
 
 std::optional<LabelWrite> DecodeLabelWrite(std::span<const std::uint32_t> packet) {
@@ -1092,6 +1104,14 @@ std::uint32_t ReadDrawCount(const DrawParameters::IndirectDraw& indirect) {
     return count;
 }
 
+std::uint32_t ReadDrawCountUnsynced(const DrawParameters::IndirectDraw& indirect) {
+    require(indirect.countIndirect && indirect.countAddress != 0, "indirect draw has no count address");
+    std::uint32_t count = 0;
+    const GuestMemory::ReadSiteScope site(GuestMemory::ReadSite::IndirectArguments);
+    GuestMemory::ReadCommittedUnsynced(indirect.countAddress, std::as_writable_bytes(std::span(&count, 1)));
+    return count;
+}
+
 DrawParameters ResolveDraw(std::span<const std::uint32_t> packet, const QueueState& queue) {
     Validate(packet, 0);
     if (IndirectDrawOpcode((packet[0] >> 8u) & 0xffu)) return resolveIndirectDraw(packet, queue);
@@ -1329,16 +1349,9 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
                 }
             }
         }
-        case 0x49: {
-            // Earlier work has drained by the time the driver reaches this packet, so the end-of-pipe
-            // write can happen immediately.
-            const auto dataSelect = packet[2] >> 29u;
-            const auto destination = address(packet[3], packet[4]);
-            if (dataSelect == 0 || destination == 0) return;
-            const auto value = ReleaseMemValue(packet);
-            GuestMemory::WriteLabels(destination, std::as_bytes(std::span(&value, 1)).first(dataSelect == 1 ? 4 : 8), dataSelect == 1 ? 4 : 8);
+        case 0x49:
+            static_cast<void>(ExecuteReleaseMem(packet));
             return;
-        }
         case 0x51: {
             const auto offset = packet[1];
             require(queue.context.contains(offset), "CONTEXT_REG_RMW register has no known value");
@@ -1409,7 +1422,7 @@ void Execute(std::span<const std::uint32_t> packet, QueueState& queue) {
             GuestMemory::Write(destination, data);
             return;
         }
-        case 0x28: case 0x5d: return;
+        case 0x28: case 0x5d: case 0x8e: return;
         case 0x50: {
             const std::size_t bytes = DmaBytes(packet);
             if (bytes == 0 || dmaDestination(packet) == DmaDestinationNowhere) return;

@@ -12,6 +12,7 @@
 #include <windows.h>
 #endif
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <cstdio>
@@ -131,6 +132,46 @@ void RunSubmitted(Slot& slot, const Shape& shape, bool producedOnGpu) {
     Check(slot, shape, std::string(shape.name) + (producedOnGpu ? ", arguments stored by the GPU" : ", arguments stored by the CPU"));
 }
 
+std::atomic<std::uint32_t*> activateBeforeAdoption{nullptr};
+
+void ActivateIndirectBeforeAdoption() {
+    if (auto* argument = activateBeforeAdoption.exchange(nullptr)) *argument = 2;
+}
+
+void RunEmptyAhead(Slot& first, Slot& last, bool activate) {
+    Reset(first);
+    Reset(last);
+    first.arguments = {0, 1, 1, 0};
+
+    std::vector<std::uint32_t> words;
+    Program(words, CounterCode.data(), {1, 1, 1}, {Low(first.counterDescriptor.data()), High(first.counterDescriptor.data())});
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, GroupCounts});
+    words.insert(words.end(), {0xc0021102u, 1u, Low(first.arguments.data()), High(first.arguments.data())});
+    words.insert(words.end(), {0xc0011600u, 0u, ThreadDimensions});
+    Program(words, CounterCode.data(), {1, 1, 1}, {Low(last.counterDescriptor.data()), High(last.counterDescriptor.data())});
+    words.insert(words.end(), {0xc0031500u, 1, 1, 1, GroupCounts});
+    words.insert(words.end(), {0xc0033700u, 0x00100200u, Low(&last.done), High(&last.done), 1u});
+
+    const auto adoptedBefore = AgcDriverDispatchesAdoptedAhead_nid_postfix();
+    if (activate) activateBeforeAdoption.store(first.arguments.data());
+    AgcDriverSetAheadAdoptHook_nid_postfix(&ActivateIndirectBeforeAdoption);
+    struct ClearAdoptHook {
+        ~ClearAdoptHook() {
+            AgcDriverSetAheadAdoptHook_nid_postfix(nullptr);
+            activateBeforeAdoption.store(nullptr);
+        }
+    } clearHook;
+
+    Packet packet{words.data(), static_cast<std::uint32_t>(words.size()), 0, {}};
+    Require(sceAgcDriverSubmitAcb(Compute, &packet) == 0, "empty-ahead compute submit failed");
+    AgcDriverWaitIdle_nid_postfix();
+    Check(last, {"dispatch after the empty packet", {1, 1, 1}, {1, 1, 1}}, "empty-ahead completion");
+    Require(Load(first.counter[0]) == (activate ? 3u : 1u), "the indirect packet did not use the live arguments");
+    const auto adopted = AgcDriverDispatchesAdoptedAhead_nid_postfix() - adoptedBefore;
+    if (activate) Require(adopted == 1, "an entry beyond the newly nonempty indirect dispatch was adopted");
+    else Require(adopted == 2, "look-ahead did not continue past a stable empty indirect dispatch");
+}
+
 ShaderRecompiler::RecompileResult Recompile(AgcDriver::VulkanDevice& device, std::span<const std::uint32_t> code, std::span<const std::uint32_t> userData, std::span<const ShaderRecompiler::MemoryRegion> memory, std::array<std::uint32_t, 3> group, std::array<std::uint32_t, 3> partialThreads, std::uint32_t pushBytes) {
     const ShaderRecompiler::ShaderComputeStageInfo compute{group, 0, {false, false, false}, false, 1, partialThreads};
     ShaderRecompiler::RecompileRequest request{
@@ -188,6 +229,16 @@ int main() {
         GuestAllocations::Mutation().Add(block, GuestBytes, true, true, true);
         auto* slot = new (block) Slot{};
         const bool gpuThreadDimensions = std::getenv("APS5_NO_GPU_THREAD_DIMENSIONS") == nullptr;
+        if (!gpuThreadDimensions) {
+            const auto before = AgcDriver::VulkanDevice::ComputePipelineCounts().created;
+            for (std::size_t axis = 0; axis < 3; ++axis) {
+                Shape empty{"empty indirect dispatch", {2u, 3u, 4u}, {1u, 1u, 1u}};
+                empty.threads[axis] = 0;
+                RunSubmitted(*slot, empty, false);
+            }
+            const auto created = AgcDriver::VulkanDevice::ComputePipelineCounts().created - before;
+            Require(created == 0, "CPU-resolved empty indirect dispatches created " + std::to_string(created) + " compute pipelines");
+        }
         for (const auto& shape : Shapes) {
             if (gpuThreadDimensions) RunSubmitted(*slot, shape, true);
             RunSubmitted(*slot, shape, false);
@@ -198,6 +249,11 @@ int main() {
                 RunCpuFallback(*slot, shape);
                 std::cout << shape.name << ", CPU fallback: passed\n";
             }
+        } else {
+            auto* leading = new (block + sizeof(Slot)) Slot{};
+            RunEmptyAhead(*leading, *slot, false);
+            RunEmptyAhead(*leading, *slot, true);
+            std::cout << "indirect look-ahead with stable and changing empty arguments: passed\n";
         }
         std::cout << "indirect thread dimension tests passed\n";
         AgcDriverShutdown_nid_postfix();
