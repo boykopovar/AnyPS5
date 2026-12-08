@@ -1,6 +1,7 @@
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/ApplicationHeap.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cstdint>
 #include <cstdio>
@@ -12,16 +13,25 @@
 #include <system_error>
 #include <vector>
 
+#ifdef _WIN32
+#include <windows.h>
+#else
+#include <sys/mman.h>
+#endif
+
 namespace {
 
 constexpr auto Absolute = _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix;
 constexpr char NotImplementedMessage[] =
     "_ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix not implemented";
+constexpr char FaultMessage[] =
+    "_ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix called with an input the console module faults on";
 
 using Descriptor = std::array<unsigned char, 24>;
 
 struct ErrorCode {
     std::int32_t value;
+    std::uint32_t reserved;
     const void* category;
 };
 
@@ -89,6 +99,52 @@ void RequireNotImplemented(const Descriptor& path, ErrorCode* error, const char*
     Require(false, failure);
 }
 
+Descriptor CallWithError(const Descriptor& path, ErrorCode& error) {
+    Descriptor result{};
+    result.fill(0xcc);
+    error = {7, 0xa5a5a5a5u, &error};
+    Require(Absolute(&result, &path, &error) == &result, "__absolute did not return the result object");
+    Require(error.reserved == 0xa5a5a5a5u, "__absolute wrote the error_code padding");
+    return result;
+}
+
+const char* CategoryName(const void* category) {
+    using Name = const char* (APS5_VABI*)(const void*);
+    const auto* vtable = *static_cast<const void* const* const*>(category);
+    return reinterpret_cast<Name>(const_cast<void*>(vtable[2]))(category);
+}
+
+void RequireCleared(const ErrorCode& error, const char* failure) {
+    Require(error.value == 0 && error.category != _ZNSt3__116generic_categoryEv_nid_postfix() &&
+                std::strcmp(CategoryName(error.category), "system") == 0,
+            failure);
+}
+
+void RequireUnwritableErrorFaults(const Descriptor& path) {
+#ifdef _WIN32
+    void* page = VirtualAlloc(nullptr, 4096, MEM_COMMIT | MEM_RESERVE, PAGE_READONLY);
+    Require(page != nullptr, "read-only page was not allocated");
+#else
+    void* page = mmap(nullptr, 4096, PROT_READ, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    Require(page != MAP_FAILED, "read-only page was not allocated");
+#endif
+    Descriptor result{};
+    result.fill(0xcc);
+    bool faulted = false;
+    try {
+        Absolute(&result, &path, page);
+    } catch (const std::runtime_error& thrown) {
+        faulted = std::strncmp(thrown.what(), FaultMessage, sizeof(FaultMessage) - 1) == 0;
+    }
+    Require(faulted, "an unwritable error_code must fault");
+    Require(result[0] == 0xcc, "the result was written before the error_code faulted");
+#ifdef _WIN32
+    VirtualFree(page, 0, MEM_RELEASE);
+#else
+    munmap(page, 4096);
+#endif
+}
+
 void ChangeDirectory(const std::string& guest) {
     Require(chdir_nid_postfix(guest.c_str()) == 0, "guest chdir failed");
     std::array<char, 1024> current{};
@@ -147,16 +203,26 @@ int main() {
     RequireLong(Call(Short("x")), wideRoot + "/x", 49, "append within a long directory's capacity changed it");
     RequireLong(Call(Short(twenty)), wideRoot + "/" + twenty, 97, "append past a long directory's capacity did not double it");
 
-    ErrorCode code{7, &code};
-    RequireNotImplemented(Short("/x"), &code, "a non-null error_code must throw");
-    RequireNotImplemented(Short("x"), &code, "a non-null error_code must throw for a relative path");
-    Require(code.value == 7 && code.category == &code, "the error_code was modified");
+    ErrorCode code{};
+    RequireShort(CallWithError(Short("/x"), code), "/x", "absolute path with an error_code was not copied unchanged");
+    RequireCleared(code, "absolute path did not clear the error_code to system_category");
+    RequireLong(CallWithError(Short(twenty), code), wideRoot + "/" + twenty, 97, "relative path with an error_code was not appended");
+    RequireCleared(code, "relative path did not clear the error_code to system_category");
+    RequireUnwritableErrorFaults(Short("/x"));
+    RequireUnwritableErrorFaults(Short("x"));
 
     ChangeDirectory(root);
     const std::string gone = "gone";
     Require(std::filesystem::create_directory(host / name / gone), "vanishing directory was not created");
     ChangeDirectory(root + "/" + gone);
     Require(std::filesystem::remove(host / name / gone), "vanishing directory was not removed");
+    const auto failed = CallWithError(Short("x"), code);
+    Require(std::all_of(failed.begin(), failed.end(), [](unsigned char byte) { return byte == 0; }),
+            "a failing getcwd with an error_code did not return an empty path");
+    Require(code.value == 2 && code.category == _ZNSt3__116generic_categoryEv_nid_postfix(),
+            "a failing getcwd did not report ENOENT in generic_category");
+    RequireShort(CallWithError(Short("/y"), code), "/y", "absolute path must not need the current directory with an error_code");
+    RequireCleared(code, "absolute path after a failing getcwd did not clear the error_code");
     RequireNotImplemented(Short("x"), nullptr, "a failing getcwd must throw");
     RequireShort(Call(Short("/x")), "/x", "absolute path must not need the current directory");
 

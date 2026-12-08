@@ -1,7 +1,9 @@
 #include "prx/libc/include/Api.hpp"
+#include "prx/libc/include/General.hpp"
 
 #include <algorithm>
 #include <array>
+#include <cstddef>
 #include <cstring>
 #include <string>
 
@@ -72,18 +74,31 @@ void WritePath(void* result, const std::string& text, std::uint64_t capacity) {
     }
 }
 
+void WriteError(void* error, int value, const LibcException::CategoryObject* category) {
+    auto* bytes = static_cast<unsigned char*>(error);
+    if (!GuestCopyOut_nid_no_patch(bytes + offsetof(LibcException::LibcxxErrorCode, value), &value, sizeof(value)) ||
+        !GuestCopyOut_nid_no_patch(bytes + offsetof(LibcException::LibcxxErrorCode, category), &category, sizeof(category))) {
+        GuestFault_nid_no_patch("_ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix");
+    }
+}
+
 }
 
 extern "C" void* APS5_VABI _ZNSt3__14__fs10filesystem10__absoluteERKNS1_4pathEPNS_10error_codeE_nid_postfix(
     void* result, const void* path, void* error) {
-    if (error != nullptr) NotImplemented_nid_no_patch(__func__);
+    if (error != nullptr) WriteError(error, 0, &LibcException::Libcxx::SystemCategory);
     const auto relative = ReadPath(path);
     if (!relative.empty() && relative.front() == '/') {
         WritePath(result, relative, Recommend(relative.size()));
         return result;
     }
     std::array<char, CurrentDirectoryCapacity> current{};
-    if (getcwd_nid_postfix(current.data(), current.size()) == nullptr) NotImplemented_nid_no_patch(__func__);
+    if (getcwd_nid_postfix(current.data(), current.size()) == nullptr) {
+        if (error == nullptr) NotImplemented_nid_no_patch(__func__);
+        WriteError(error, *__error_nid_postfix(), _ZNSt3__116generic_categoryEv_nid_postfix());
+        WritePath(result, std::string(), ShortCapacity);
+        return result;
+    }
     std::string joined(current.data());
     auto capacity = Recommend(joined.size());
     if (!joined.empty() && joined.back() != '/') {
