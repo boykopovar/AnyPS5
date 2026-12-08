@@ -52,10 +52,23 @@ struct GuestReaderState {
     }
 
     void Mapped(const std::uint64_t address, const std::uint64_t size, const std::uint32_t flags) const {
-        for (const auto& header : Headers) {
-            if (header.Type == 1 && (header.Flags & flags) == flags && address >= header.MappedAddress && address - header.MappedAddress <= header.MemorySize && size <= header.MemorySize - (address - header.MappedAddress)) return;
+        if (size == 0) {
+            for (const auto& header : Headers)
+                if (header.Type == 1 && (header.Flags & flags) == flags && address >= header.MappedAddress && address - header.MappedAddress <= header.MemorySize) return;
+            Fail("Unmapped or inaccessible guest address " + std::to_string(address));
         }
-        Fail("Unmapped or inaccessible guest address " + std::to_string(address));
+        if (address > std::numeric_limits<std::uint64_t>::max() - size)
+            Fail("Unmapped or inaccessible guest address " + std::to_string(address));
+        for (std::uint64_t covered = address; covered < address + size;) {
+            const Domain::ProgramHeader* segment = nullptr;
+            for (const auto& header : Headers)
+                if (header.Type == 1 && (header.Flags & flags) == flags && covered >= header.MappedAddress && covered - header.MappedAddress < header.MemorySize) {
+                    segment = &header;
+                    break;
+                }
+            if (segment == nullptr) Fail("Unmapped or inaccessible guest address " + std::to_string(address));
+            covered = segment->MappedAddress + segment->MemorySize;
+        }
     }
 
     void RelativeAddress(const std::uint64_t address) const {

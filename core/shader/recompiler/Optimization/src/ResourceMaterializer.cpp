@@ -63,6 +63,7 @@ struct DecodedImage {
     IrBufferFormat packedFormat = IrBufferFormat::Invalid;
     bool srgbDecode = false;
     bool layerRows = false;
+    std::uint32_t byTexelBytes = 0;
 };
 
 ShaderBufferResource decodeBufferDescriptor(const DescriptorValue& value) {
@@ -373,6 +374,7 @@ ImageDecode inspectImageDescriptor(const DescriptorValue& descriptor, const Imag
             return rejectImage(PoisonReason::InvalidFormat, base.packed ? "MIMG PCK2/PCK4 requires an identity-swizzled 2D UNORM, UINT or SINT image whose elements fill one dword: R8, R16 or RG8 for PCK2, R8 for PCK4"
                                                                      : "MIMG BY2/BY4 requires an identity-swizzled 2D image whose elements fill one dword: R8, R16 or RG8 for BY2, R8 for BY4");
         }
+        if (!base.packed) decoded.byTexelBytes = eightBit ? 1u : 2u;
     }
     const bool nativeRepacked = (format == IrBufferFormat::Format10_11_11Float || format == IrBufferFormat::Format11_11_10Float) && !storage && !base.packed;
     const auto remappedFormat = storage ? RemapStorageTextureFormat(format) : RemapTextureFormat(format);
@@ -1207,6 +1209,67 @@ private:
         parentScans.push_back({std::move(scan), records.base, records.size, records.keys});
     }
 
+    std::optional<std::uint64_t> Chase(std::uint64_t pointer, const PointerChase& chase) {
+        if (chase.direct) {
+            const auto low = ImageTableAbi::ScalarAddressDword(pointer, chase.offset, chase.immediate);
+            const auto high = ImageTableAbi::ScalarAddressDword(pointer, chase.offset, chase.readHighImmediate);
+            if (!low.has_value() || !high.has_value() || (*low & 3u) != 0u || (*high & 3u) != 0u || !AddressAccessible(*low) || !AddressAccessible(*high)) return std::nullopt;
+            tables.ranges.emplace_back(*low, sizeof(std::uint32_t));
+            tables.ranges.emplace_back(*high, sizeof(std::uint32_t));
+            return (static_cast<std::uint64_t>(Read(*high)) << 32u) | Read(*low);
+        }
+        DescriptorValue descriptor;
+        descriptor.dwordCount = 4u;
+        for (std::uint32_t dword = 0; dword < 4u; dword++) {
+            const auto address = ImageTableAbi::ScalarAddressDword(pointer, chase.offset, chase.immediate + dword * 4u);
+            if (!address.has_value() || (*address & 3u) != 0u || !AddressAccessible(*address)) return std::nullopt;
+            descriptor.dwords[dword] = chase.edits[dword].Apply(Read(*address));
+            descriptor.availableDwordMask |= static_cast<std::uint8_t>(1u << dword);
+            tables.ranges.emplace_back(*address, sizeof(std::uint32_t));
+        }
+        const auto buffer = decodeBufferDescriptor(descriptor);
+        if (buffer.Type() != 0u) return std::nullopt;
+        const auto low = ImageTableAbi::ScalarBufferDword(chase.readOffset, chase.readImmediate, buffer.GetSize());
+        const auto high = ImageTableAbi::ScalarBufferDword(chase.readOffset, chase.readHighImmediate, buffer.GetSize());
+        if (!low.has_value() || !high.has_value()) return std::nullopt;
+        if (((buffer.Base48() + *low) & 3u) != 0u || ((buffer.Base48() + *high) & 3u) != 0u) return std::nullopt;
+        if (!AddressAccessible(buffer.Base48() + *low) || !AddressAccessible(buffer.Base48() + *high)) return std::nullopt;
+        tables.ranges.emplace_back(buffer.Base48() + *low, sizeof(std::uint32_t));
+        tables.ranges.emplace_back(buffer.Base48() + *high, sizeof(std::uint32_t));
+        return (static_cast<std::uint64_t>(Read(buffer.Base48() + *high)) << 32u) | Read(buffer.Base48() + *low);
+    }
+
+    template <typename ReadEntry>
+    void ChaseClosure(const TableColumn& column, ColumnRecords& records, std::uint32_t limit, const ReadEntry& readEntry) {
+        std::unordered_set<std::uint64_t> known;
+        std::vector<std::uint64_t> frontier;
+        for (std::uint32_t record = 0; record < records.keys; record++) {
+            const auto pointer = records.pointers[record];
+            if (pointer != ImageTableAbi::UncapturedPointer && known.insert(pointer).second) frontier.push_back(pointer);
+        }
+        for (std::uint32_t depth = 0; depth < column.pointerChaseDepth && !frontier.empty(); depth++) {
+            std::vector<std::uint64_t> reached;
+            for (const auto pointer : frontier) {
+                for (const auto& chase : column.pointerChases) {
+                    const auto next = Chase(pointer, chase);
+                    if (!next.has_value() || *next == 0u || known.contains(*next)) continue;
+                    if (records.keys >= limit) {
+                        records.outside = true;
+                        continue;
+                    }
+                    known.insert(*next);
+                    records.states.push_back(RecordState::Read);
+                    records.words.push_back(0u);
+                    records.pointers.push_back(*next);
+                    records.addresses.push_back(0u);
+                    readEntry(records.keys++, *next);
+                    reached.push_back(*next);
+                }
+            }
+            frontier = std::move(reached);
+        }
+    }
+
     void ReadColumn(const TableColumn& column, ColumnRecords& records, std::uint32_t limit) {
         stamp = {};
         comparedRuns.clear();
@@ -1230,38 +1293,18 @@ private:
             while (slotCount < static_cast<std::size_t>(records.keys) * 2u) slotCount *= 2u;
             pointerSlots.assign(slotCount, {0u, NoRecord});
             records.addresses.assign(records.keys, 0u);
-            for (std::uint32_t record = 0; record < records.keys; record++) {
-                if (records.states[record] != RecordState::Read) continue;
-                const auto offset = column.addend + record * column.stride;
-                const auto lowWord = ImageTableAbi::ScalarBufferDword(offset, column.offset, records.size);
-                const auto highWord = ImageTableAbi::ScalarBufferDword(offset, column.offset + 4u, records.size);
-                if (!lowWord.has_value() || !highWord.has_value() || !PageAccessible(records.base + *lowWord, records.base, end) || !PageAccessible(records.base + *highWord, records.base, end)) {
-                    records.states[record] = RecordState::Unmapped;
-                    continue;
-                }
-                std::uint64_t pointer = (static_cast<std::uint64_t>(Read(records.base + *highWord)) << 32u) | Read(records.base + *lowWord);
-                auto slot = static_cast<std::size_t>((pointer * 0x9e3779b97f4a7c15ull) >> 32u) & (slotCount - 1u);
-                while (pointerSlots[slot].second != NoRecord && pointerSlots[slot].first != pointer) slot = (slot + 1u) & (slotCount - 1u);
-                if (const auto seen = pointerSlots[slot].second; seen != NoRecord) {
-                    records.states[record] = records.states[seen];
-                    records.words[record] = records.words[seen];
-                    if (column.buffer || column.pointerKeyed) records.pointers[record] = records.pointers[seen];
-                    continue;
-                }
-                pointerSlots[slot] = {pointer, record};
-                if (column.pointerKeyed) records.pointers[record] = pointer;
+            const auto readEntry = [&](std::uint32_t entry, std::uint64_t pointer) {
                 for (const auto& hop : column.pointerHops) {
                     const auto low = ImageTableAbi::ScalarAddressDword(pointer, hop.offset, hop.immediate);
                     const auto high = ImageTableAbi::ScalarAddressDword(pointer, hop.offset, hop.immediate + 4u);
                     if (!low.has_value() || !high.has_value() || (*low & 3u) != 0u || *high != *low + sizeof(std::uint32_t) || !AddressAccessible(*low) || !AddressAccessible(*high)) {
-                        records.states[record] = RecordState::Unmapped;
-                        break;
+                        records.states[entry] = RecordState::Unmapped;
+                        return;
                     }
                     pointer = (static_cast<std::uint64_t>(Read(*high)) << 32u) | Read(*low);
                     tables.ranges.emplace_back(*low, 2u * sizeof(std::uint32_t));
                 }
-                if (records.states[record] != RecordState::Read) continue;
-                if (column.buffer) records.pointers[record] = pointer;
+                if (column.buffer) records.pointers[entry] = pointer;
                 DescriptorValue value;
                 value.dwordCount = column.sampler || column.buffer ? 4u : 8u;
                 std::uint64_t first = std::numeric_limits<std::uint64_t>::max();
@@ -1278,13 +1321,13 @@ private:
                     const bool onePage = ((addresses[column.dwordCount - 1u] & ~(PageBytes - 1u)) == firstPage) && AddressAccessible(addresses[0]) && wholePages.find(firstPage)->second;
                     for (std::uint32_t dword = onePage ? column.dwordCount : 0u; dword < column.dwordCount; dword++) {
                         if (!AddressAccessible(addresses[dword])) {
-                            records.states[record] = RecordState::Unmapped;
+                            records.states[entry] = RecordState::Unmapped;
                             break;
                         }
                     }
                     indirectDword = 0u;
                     accessibleChecks = 0u;
-                    if (records.states[record] == RecordState::Read) {
+                    if (records.states[entry] == RecordState::Read) {
                         if (runtime.descriptorScope != nullptr) static_cast<void>(runtime.descriptorScope(runtime.userContext, static_cast<std::size_t>(column.dwordCount) * sizeof(std::uint32_t)));
                         const bool ok = runtime.readWords(runtime.userContext, addresses[0], value.dwords.data(), column.dwordCount);
                         if (runtime.descriptorScope != nullptr) static_cast<void>(runtime.descriptorScope(runtime.userContext, 0u));
@@ -1298,20 +1341,43 @@ private:
                     auto address = ImageTableAbi::ScalarAddressDword(pointer, column.indirectOffset, column.indirectImmediate + dword * 4u);
                     if (address.has_value() && (*address & 3u) != 0u) address.reset();
                     if (!address.has_value() || !AddressAccessible(*address)) {
-                        records.states[record] = RecordState::Unmapped;
-                        break;
+                        records.states[entry] = RecordState::Unmapped;
+                        return;
                     }
                     value.dwords[dword] = Read(*address);
                     value.availableDwordMask |= static_cast<std::uint8_t>(1u << dword);
                     first = std::min(first, *address);
                     past = std::max(past, *address + sizeof(std::uint32_t));
                 }
-                if (records.states[record] != RecordState::Read) continue;
-                records.words[record] = WordsIndex(records, value);
-                records.addresses[record] = first;
+                if (records.states[entry] != RecordState::Read) return;
+                records.words[entry] = WordsIndex(records, value);
+                records.addresses[entry] = first;
                 tables.ranges.emplace_back(first, past - first);
                 if (column.buffer) records.readRanges.emplace_back(first, past - first);
+            };
+            for (std::uint32_t record = 0; record < records.keys; record++) {
+                if (records.states[record] != RecordState::Read) continue;
+                const auto offset = column.addend + record * column.stride;
+                const auto lowWord = ImageTableAbi::ScalarBufferDword(offset, column.offset, records.size);
+                const auto highWord = ImageTableAbi::ScalarBufferDword(offset, column.offset + 4u, records.size);
+                if (!lowWord.has_value() || !highWord.has_value() || !PageAccessible(records.base + *lowWord, records.base, end) || !PageAccessible(records.base + *highWord, records.base, end)) {
+                    records.states[record] = RecordState::Unmapped;
+                    continue;
+                }
+                const std::uint64_t pointer = (static_cast<std::uint64_t>(Read(records.base + *highWord)) << 32u) | Read(records.base + *lowWord);
+                auto slot = static_cast<std::size_t>((pointer * 0x9e3779b97f4a7c15ull) >> 32u) & (slotCount - 1u);
+                while (pointerSlots[slot].second != NoRecord && pointerSlots[slot].first != pointer) slot = (slot + 1u) & (slotCount - 1u);
+                if (const auto seen = pointerSlots[slot].second; seen != NoRecord) {
+                    records.states[record] = records.states[seen];
+                    records.words[record] = records.words[seen];
+                    if (column.buffer || column.pointerKeyed) records.pointers[record] = records.pointers[seen];
+                    continue;
+                }
+                pointerSlots[slot] = {pointer, record};
+                if (column.pointerKeyed) records.pointers[record] = pointer;
+                readEntry(record, pointer);
             }
+            if (column.pointerKeyed && column.pointerChaseDepth != 0u) ChaseClosure(column, records, limit, readEntry);
             return;
         }
         const bool memoized = TableSnapshotReuse() && !records.narrowed && records.keys != 0u;
@@ -2634,7 +2700,7 @@ constexpr std::size_t bindlessFieldCount() {
     else return Count;
 }
 
-static_assert(bindlessFieldCount<ImageResource>() == 54, "ImageResource changed: update mixBindlessInterface");
+static_assert(bindlessFieldCount<ImageResource>() == 55, "ImageResource changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwrite>() == 4, "ImageOverwrite changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteAxis>() == 6, "ImageOverwriteAxis changed: update mixBindlessInterface");
 static_assert(bindlessFieldCount<ImageOverwriteRange>() == 5, "ImageOverwriteRange changed: update mixBindlessInterface");
@@ -2671,6 +2737,7 @@ std::uint64_t mixBindlessInterface(std::uint64_t hash, const ImageResource& imag
     mix(image.maxArrayLayers);
     mix(image.byElements);
     mix(image.byComponents);
+    mix(image.byTexelBytes);
     mix(static_cast<std::uint64_t>(image.packedFormat));
     mix(image.emulatedCompare);
     mix(image.table);
@@ -3018,7 +3085,7 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
     } else if (table && image.byElements != 0u) {
         append(IrTextureNumericClass::Float, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
         append(IrTextureNumericClass::Uint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
-        append(IrTextureNumericClass::Sint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
+        if (!storage) append(IrTextureNumericClass::Sint, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
     } else {
         if ((image.emulatedCompare & EmulatedCompare::NativeOffsetUnsupported) == 0u) append(IrTextureNumericClass::Float, IrBufferFormat::Invalid, IrBufferFormat::Invalid, false, false);
         if (!image.depthCompare) {
@@ -3108,6 +3175,18 @@ std::vector<ImageResource> ResourceMaterializer::RuntimeImageModes(const ImageRe
             modes.push_back(mode);
         }
     }
+    if ((image.byElements == 2u || image.byElements == 4u) && !image.packed) {
+        std::vector<ImageResource> split;
+        for (const auto& mode : modes) {
+            for (const auto bytes : {1u, 2u}) {
+                if (bytes * image.byElements > 4u) continue;
+                auto variant = mode;
+                variant.byTexelBytes = bytes;
+                split.push_back(variant);
+            }
+        }
+        modes = std::move(split);
+    }
     if (modes.empty() && !table) throw std::runtime_error("image instruction has no supported runtime modes");
     if (image.foldTexelOffsetsOnly && std::ranges::any_of(modes, [](const ImageResource& mode) { return UnnormalizedSampleMismatch(mode) == nullptr; })) {
         std::erase_if(modes, [](const ImageResource& mode) { return UnnormalizedSampleMismatch(mode) != nullptr; });
@@ -3181,7 +3260,7 @@ RuntimeImageModeMatch tryRuntimeImageMode(const ImageResource& image, const Desc
         const auto& mode = modes[index];
         if (mode.constantSwizzle) continue;
         if (((mode.emulatedCompare & EmulatedCompare::Enabled) != 0u) != emulated) continue;
-        if (mode.numericClass == decoded.numericClass && mode.dimension == decoded.dimension && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows) {
+        if (mode.numericClass == decoded.numericClass && mode.dimension == decoded.dimension && mode.conversionFormat == decoded.conversionFormat && mode.packedFormat == decoded.packedFormat && mode.cube == decoded.cube && mode.depthBits == decoded.depthBits && mode.depthUnorm16 == decoded.depthUnorm16 && mode.srgbDecode == decoded.srgbDecode && mode.layerRows == decoded.layerRows && mode.byTexelBytes == decoded.byTexelBytes) {
             result.mode = index;
             return result;
         }
