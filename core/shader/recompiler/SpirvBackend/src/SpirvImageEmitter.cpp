@@ -1411,6 +1411,9 @@ void EmitQueryLodOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access) {
     if (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Unorm) {
         ctx.Fail(access.inst, "queries the level of detail of a converted unorm image, which is not implemented");
     }
+    if (IsConvertedScaledTextureFormat(access.image.conversionFormat)) {
+        ctx.Fail(access.inst, "queries the level of detail of a converted scaled image, which is not implemented");
+    }
     if (ImageConversionFormat(access.image).type == SpirvFormatComponentType::Float) {
         ctx.Fail(access.inst, "queries the level of detail of a converted float image, which is not implemented");
     }
@@ -2410,7 +2413,7 @@ void EmitSampleOp(SpirvValueEmitContext& ctx, const ImageEmitAccess& access, con
         EmitEmulatedSample(ctx, access, setup, false, false);
         return;
     }
-    if (!setup.dref && IsConvertedUnormTextureFormat(image.conversionFormat)) {
+    if (!setup.dref && IsConvertedFilteredTextureFormat(image.conversionFormat)) {
         EmitEmulatedSample(ctx, access, setup, true, false);
         return;
     }

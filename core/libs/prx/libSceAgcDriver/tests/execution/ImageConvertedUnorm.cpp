@@ -887,12 +887,29 @@ void CheckScaledPacked32(AgcDriver::VulkanDevice& device, std::uint8_t* texels, 
             check(swizzle, 0xfu, "point sample", Threads, pass * Threads);
         }
     }
+    Run(device, SampleOffGrid, TextureDescriptor(texels, format, reverse, LoadWidth), BilinearSampler, 1u);
+    for (std::uint32_t index = 0u; index < Threads; ++index) {
+        const auto coordinate = (static_cast<double>(index) * std::bit_cast<float>(OffGridStep) + std::bit_cast<float>(SampleStart)) * LoadWidth - 0.5;
+        const auto left = static_cast<std::uint32_t>(std::floor(coordinate));
+        const auto weight = std::nearbyint((coordinate - std::floor(coordinate)) * 256.0) / 256.0;
+        for (std::uint32_t channel = 0u; channel < 4u; ++channel) {
+            const auto selector = (reverse >> (channel * 3u)) & 7u;
+            const auto a = std::bit_cast<float>(ScaledSelected(ScaledTexel(std::min(left, LoadWidth - 1u), layout), layout, selector, sscaled).bits);
+            const auto b = std::bit_cast<float>(ScaledSelected(ScaledTexel(std::min(left + 1u, LoadWidth - 1u), layout), layout, selector, sscaled).bits);
+            const auto expected = a + (b - a) * weight;
+            const auto tolerance = a == b ? 0.0 : SampleTolerance * std::max({1.0, std::abs(static_cast<double>(a)), std::abs(static_cast<double>(b))});
+            const auto actual = std::bit_cast<float>(Output[index * 4u + channel]);
+            Require(std::abs(actual - expected) <= tolerance, label + " bilinear sample texel " + std::to_string(index) + " channel " + std::to_string(channel) + " is " + std::to_string(actual) + ", expected " + std::to_string(expected));
+        }
+    }
     if (layout.components == 3u) {
         Run(device, LoadXyzw, TextureDescriptor(texels, format, SwizzleXYZW, LoadWidth), {}, LoadGroups);
         check(SwizzleXYZW, 0xfu, "load of the missing W through an identity DST_SEL");
         Run(device, LoadXy, TextureDescriptor(texels, format, SwizzleXYZW, LoadWidth), {}, LoadGroups);
         check(SwizzleXYZW, 0x3u, "load DMASK through an identity DST_SEL that selects the missing W");
     }
+    RequireRefused(device, Gather4, texels, identity, PointSampler, "converted scaled image", label + " image_gather4", format);
+    RequireRefused(device, GetLod, texels, identity, PointSampler, "converted scaled image", label + " image_get_lod", format);
     alignas(256) static constexpr auto storeAll = StoreCode(0xfu, 0u);
     Input.fill(0u);
     RequireRefused(device, storeAll, texels + StoreOffset, SwizzleXYZW, BufferDescriptor(Input.data(), static_cast<std::uint32_t>(Input.size() * 4u)), "converted scaled image", label + " store", format);
