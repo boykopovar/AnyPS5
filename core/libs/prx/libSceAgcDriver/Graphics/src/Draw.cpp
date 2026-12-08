@@ -21,6 +21,7 @@
 #include "prx/libSceAgcDriver/Graphics/include/SampleOrder.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/TextureFormat.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/UnitShadow.hpp"
+#include "prx/libSceAgcDriver/Graphics/include/RenderOverride.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/GuestBufferMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Execution/include/CaptureTrace.hpp"
@@ -759,7 +760,7 @@ constexpr std::array<const char*, PhaseCount> DrawPhaseNames{"validate", "vertex
 enum SyncReason : std::size_t { SyncNone, SyncNotResident, SyncNoRecorder, SyncDisabled, SyncCopiedWrites, SyncLease, SyncCount };
 constexpr std::array<const char*, SyncCount> SyncReasonNames{"none", "non-resident target", "no recorder", "disabled", "copied writes", "lease"};
 constexpr std::size_t IndirectPathCount = static_cast<std::size_t>(IndirectDrawPath::Count);
-constexpr std::array<const char*, IndirectPathCount> IndirectDrawPathNames{"gpu-side", "patched SGPR not folded", "fetch offset unknown", "non-vertex path", "GE_INDX_OFFSET", "draw index", "vertex range too large", "feature gap", "pending image results", "pending label or copied write", "not imported", "disabled", "index range not fully readable", "index limit unknown", "records settled", "quad list"};
+constexpr std::array<const char*, IndirectPathCount> IndirectDrawPathNames{"gpu-side", "patched SGPR not folded", "fetch offset unknown", "non-vertex path", "GE_INDX_OFFSET", "draw index", "vertex range too large", "feature gap", "pending image results", "pending label or copied write", "not imported", "disabled", "index range not fully readable", "index limit unknown", "records settled", "triangle strip through barycentric patches", "quad list"};
 
 // What became of one draw, for the totals.
 struct DrawOutcome {
@@ -1882,6 +1883,13 @@ bool KeyForDevice(const std::vector<std::uint32_t>& key, VkDevice device) {
     return key.size() >= 3 && key[0] == 0xffffffffu && key[1] == static_cast<std::uint32_t>(handle) && key[2] == static_cast<std::uint32_t>(handle >> 32u);
 }
 
+void planVertexInput(const Context& context, std::span<const CompiledShader> shaders, VertexInputLayout& built, std::shared_ptr<const VertexInputLayout>& retained) {
+    const auto& attributes = shaders.front().program->vertexAttributes;
+    if (attributes.empty()) return;
+    if (context.vertexInputs != nullptr) retained = context.vertexInputs->TryGet(shaders.front().program->variantId, attributes);
+    if (retained == nullptr) built = BuildVertexInputLayout(context, attributes);
+}
+
 DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, const DrawRecipe* recipe, DrawOutcome& outcome, DrawTimer& timer, const std::vector<std::uint32_t>* earlyKey = nullptr, ResourceCache::Key* scratchKey = nullptr, bool deferKey = false) {
     DrawPlan plan;
     APS5_LOG_OUT_DEBUG("Draw indices=%u instances=%u indexSize=%u flags=%u indexAddress=0x%llx", draw.indexCount, draw.instanceCount, draw.indexSize, draw.flags, static_cast<unsigned long long>(draw.indexAddress));
@@ -1955,13 +1963,8 @@ DrawPlan planDraw(const Context& context, const State& state, const Pm4::DrawPar
     ValidateLeadingSamples(state, shaders);
     timer.phase(PhaseValidate);
     const auto layoutStart = timer.profile ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-    const auto& attributes = shaders.front().program->vertexAttributes;
-    if (recipe != nullptr) {
-        plan.vertexInput = recipe->vertexInput;
-    } else if (!attributes.empty()) {
-        if (context.vertexInputs != nullptr) plan.retainedVertexInput = context.vertexInputs->TryGet(shaders.front().program->variantId, attributes);
-        if (plan.retainedVertexInput == nullptr) plan.vertexInput = BuildVertexInputLayout(context, attributes);
-    }
+    if (recipe != nullptr) plan.vertexInput = recipe->vertexInput;
+    else planVertexInput(context, shaders, plan.vertexInput, plan.retainedVertexInput);
     timer.charge(PhaseVertex, layoutStart);
     static const bool noDrawResourceCache = std::getenv("APS5_NO_DRAW_RESOURCE_CACHE") != nullptr;
     static const bool noTextureCache = std::getenv("APS5_NO_TEXTURE_CACHE") != nullptr;
@@ -3642,7 +3645,7 @@ void recordDraw(const Context& context, const State& state, const Pm4::DrawParam
         }
         for (const auto& write : record.staged) RecordStagedClear(context, cb, *write.temporary);
         APS5_LOG_OUT_DEBUG("Beginning pipeline renderExtent=%ux%u", state.renderExtent.width, state.renderExtent.height);
-        record.pipeline->Begin(rec, *record.framebuffer, state.renderExtent, state, record.masked, secondaryContents);
+        record.pipeline->Begin(rec, *record.framebuffer, state.renderExtent, state, record.masked, secondaryContents, VK_IMAGE_LAYOUT_GENERAL);
     }
     };
     const auto recordBody = [&](CommandState& rec) {
@@ -4027,7 +4030,7 @@ bool sameColorTarget(const ColorTarget& a, const ColorTarget& b) {
 }
 
 bool sameDepthTarget(const DepthTarget& a, const DepthTarget& b) {
-    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && std::bit_cast<std::uint32_t>(a.clearDepth) == std::bit_cast<std::uint32_t>(b.clearDepth) && a.clearStencil == b.clearStencil && a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn;
+    return a.address == b.address && a.stencilAddress == b.stencilAddress && a.extent.width == b.extent.width && a.extent.height == b.extent.height && a.format == b.format && std::bit_cast<std::uint32_t>(a.clearDepth) == std::bit_cast<std::uint32_t>(b.clearDepth) && a.clearStencil == b.clearStencil && a.htileAddress == b.htileAddress && a.htileStencil == b.htileStencil && a.samples == b.samples && a.depthSwizzle == b.depthSwizzle && a.pipeBankXor == b.pipeBankXor && a.firstSlice == b.firstSlice && a.lastSlice == b.lastSlice && a.iterate256 == b.iterate256 && a.htilePipeAligned == b.htilePipeAligned && a.htileVrsEncoding == b.htileVrsEncoding && a.htileDepthOnly == b.htileDepthOnly && a.gcn == b.gcn && a.gcnSliceTiles == b.gcnSliceTiles && a.gcnDepthTileIndex == b.gcnDepthTileIndex && a.gcnStencilTileIndex == b.gcnStencilTileIndex && a.gcnDepthTileSplit == b.gcnDepthTileSplit && a.gcnStencilTileSplit == b.gcnStencilTileSplit;
 }
 
 struct AttachmentMemo {
@@ -4263,13 +4266,15 @@ struct DepthFootprint {
     std::uint32_t samples = 0;
     bool d16 = false;
     bool sliced = false;
+    bool gcn = false;
+    std::uint32_t gcnSliceTiles = 0;
     bool operator==(const DepthFootprint&) const = default;
 };
 
 std::optional<DepthFootprint> depthFootprint(const std::optional<DepthTarget>& depth) {
     if (!depth) return std::nullopt;
     return DepthFootprint{depth->address, depth->stencilAddress, depth->htileAddress, depth->extent.width, depth->extent.height, depth->samples,
-        depth->format == VK_FORMAT_D16_UNORM || depth->format == VK_FORMAT_D16_UNORM_S8_UINT, depth->firstSlice != 0u || depth->lastSlice != 0u};
+        depth->format == VK_FORMAT_D16_UNORM || depth->format == VK_FORMAT_D16_UNORM_S8_UINT, depth->firstSlice != 0u || depth->lastSlice != 0u, depth->gcn, depth->gcnSliceTiles};
 }
 
 struct ColorMemo {
@@ -4633,7 +4638,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                         Require(color.dccAddress == 0 && color.cmaskAddress == 0 && AttachmentProxyFormat(context, color.format) == VK_FORMAT_UNDEFINED, "a slice of a 2D array color target with DCC, CMASK or an attachment proxy has no resident array image");
                         const auto array = ArraySurfaceForTarget(color);
                         // DecodeColorBuffer offsets slice s by s times this size; every slice the image stores must agree.
-                        const auto sliceBytes = ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
+                        const auto sliceBytes = ColorTileModeIsGcn(color.tileMode) ? static_cast<std::uint64_t>(color.bytes) : ComputeSurfaceSize(ComputeElementMipLayout(ColorTextureTileMode(color.tileMode), color.elementBytes, color.surfaceExtent.width, color.surfaceExtent.height, color.mipCount), 1);
                         const auto geometry = DescribeSurface(array);
                         for (std::uint32_t slice = 0; slice <= color.arrayLastSlice; ++slice) Require(geometry.GuestLayerOffset(slice) == slice * sliceBytes, "the array image's layer pitch differs from the color view's slice offset");
                         Require(color.surfaceAddress == color.arrayAddress + color.arraySlice * sliceBytes, "the array image's layer pitch differs from the color view's slice offset");
@@ -4654,10 +4659,13 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 });
             }
             if (binding.resident != nullptr) {
-                timer.phase(PhaseReadTarget);
                 binding.proxied = AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED;
-                targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView() : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
-                continue;
+                if (binding.proxied || binding.resident->AllowsViewFormat(color.format)) {
+                    timer.phase(PhaseReadTarget);
+                    targetViews.push_back(binding.proxied ? binding.resident->AttachmentProxyView() : binding.resident->AttachmentView(color.format, color.mip, color.depthSlice, color.layers, color.arraySlice));
+                    continue;
+                }
+                binding.resident.reset();
             }
             materializeCmaskClear(context, color, nullptr);
             Require(!color.mipTail || binding.gpuTiling, "rendering into a packed mip tail requires the GPU tiled fallback");
@@ -4693,7 +4701,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
                 }
             }
             // A fast-cleared DCC target holds its clear value wherever the draw does not write.
-            if (color.dccAddress != 0) {
+            if (color.dccAddress != 0 && !CurrentRenderOverride().disableDcc) {
                 const auto keys = CurrentDccKeys(color.dccAddress, colorLayout.Bytes());
                 if (IsDccClear(keys)) {
                     const auto pixels = binding.gpuTiling ? binding.tiled->Bytes() : binding.transfer->Bytes();
@@ -4819,7 +4827,7 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         if (state.depth) {
             const bool d16 = state.depth->format == VK_FORMAT_D16_UNORM || state.depth->format == VK_FORMAT_D16_UNORM_S8_UINT;
             const auto planeBytes = [&](std::uint32_t bytesPerTexel) {
-                return static_cast<std::size_t>(state.depth->samples > 1u ? MultisampledDepthBytes_nid_no_patch(state.depth->extent, bytesPerTexel, state.depth->samples) : DepthSliceBytes(state.depth->extent, bytesPerTexel));
+                return static_cast<std::size_t>(DepthPlaneBytes(*state.depth, bytesPerTexel));
             };
             const auto depthBytes = planeBytes(d16 ? 2u : 4u);
             const auto stencilBytes = state.depth->stencilAddress != 0u ? planeBytes(1u) : std::size_t{0};
@@ -4991,7 +4999,20 @@ bool prepareDraw(const Context& context, const State& state, const Pm4::DrawPara
         masked->colors[index].format = AttachmentProxyFormat(context, state.colors[index].format);
         masked->blends.at(state.colors[index].exportIndex).colorWriteMask &= VK_COLOR_COMPONENT_R_BIT;
     }
-    const State& pipelineState = masked.has_value() ? *masked : state;
+    const auto renderOverride = CurrentRenderOverride();
+    const State& baseState = masked.has_value() ? *masked : state;
+    std::optional<State> overriddenState;
+    const State* pipelineSource = &baseState;
+    if (renderOverride.ChangesDrawState()) {
+        overriddenState = baseState;
+        if (renderOverride.disableCull) overriddenState->cullMode = VK_CULL_MODE_NONE;
+        if (renderOverride.disableDepthTest) overriddenState->depthTest = false;
+        if (renderOverride.disableBlend) {
+            for (auto& blend : overriddenState->blends) blend.blendEnable = VK_FALSE;
+        }
+        pipelineSource = &*overriddenState;
+    }
+    const State& pipelineState = *pipelineSource;
     static const bool verifySetLayouts = std::getenv("APS5_VERIFY_SET_LAYOUTS") != nullptr;
     if (verifySetLayouts && context.descriptorCache != nullptr) {
         const auto described = DescribeSetLayouts(context, shaders);
@@ -5673,6 +5694,29 @@ DrawResult Draw(const Context& context, const State& state, const Pm4::DrawParam
     }
     keepHeldSpace(prepared);
     return prepared.inputs.result;
+}
+
+std::shared_ptr<Pipeline> PrebuildDrawPipeline(const Context& context, const State& state, std::span<const CompiledShader> shaders) {
+    if (context.descriptorCache == nullptr || shaders.empty() || state.stages.tessellationGeometry || DefersPipelineBuild(shaders)) return {};
+    if (state.stages.mesh && state.layerExports != 0u && state.renderLayers > context.meshLimits.maxMeshOutputLayers) return {};
+    if (std::ranges::any_of(shaders, [](const CompiledShader& shader) { return shader.program == nullptr || !shader.program->stencilReferences.empty(); })) return {};
+    if (state.pixelEarlyZ && PartialSampleMask(state) && DepthStencilTests(state) && SampleMaskAfterEarlyTests(context, state, shaders)) return {};
+    if (std::ranges::any_of(state.colors, [&](const ColorTarget& color) { return AttachmentProxyFormat(context, color.format) != VK_FORMAT_UNDEFINED; })) return {};
+    static const bool drawTransitions = std::getenv("APS5_DRAW_TRANSITIONS") != nullptr;
+    if (!context.graphicsPipelineLibrary && RecordDraws() && context.recorder != nullptr && !drawTransitions) return {};
+    PerformanceTimer timing("Vulkan.GraphicsPipelineBeforeLock");
+    try {
+        bool memoized = false;
+        bool hit = false;
+        const auto masked = maskedState(state, CachedFragmentOutputs(context, shaders, state, memoized, hit));
+        VertexInputLayout built;
+        std::shared_ptr<const VertexInputLayout> retained;
+        planVertexInput(context, shaders, built, retained);
+        const auto layouts = DescribeSetLayouts(context, shaders);
+        return PrebuildCachedPipeline(context, masked.has_value() ? *masked : state, retained != nullptr ? *retained : built, layouts.View(), shaders, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+    } catch (const std::exception&) {
+        return {};
+    }
 }
 
 DrawRecipeOutcome DrawWithRecipe(const Context& context, const State& state, const Pm4::DrawParameters& draw, std::span<const CompiledShader> shaders, std::span<const GuestMemorySnapshot> snapshots, const DrawRecipe& recipe, const DrawTraceContext* trace) {
