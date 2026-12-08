@@ -2885,6 +2885,83 @@ void scannerUnwindRanges() {
     require(Codegen::MakeInstructionScanner()->ScanCodeSection(crossing, 0, crossing.size()).front().Length == 5, "Without unwind ranges the crossing instruction must decode whole");
 }
 
+void converterLongPaddingWindowBoundary() {
+    const auto rosetta = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Rosetta);
+    const auto build = [](const Bytes& lead) {
+        Bytes text = lead;
+        text.insert(text.end(), 640, 0x90);
+        const Bytes tail = {0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE};
+        text.insert(text.end(), tail.begin(), tail.end());
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{std::move(file), text.size()};
+    };
+    const auto [nonEntryFile, nonEntrySize] = build({0x31, 0xC0});
+    const auto nonEntry = rosetta->Convert(nonEntryFile, {segmentHeader(nonEntrySize)});
+    require(nonEntry.Trampolines.size() == 1 && nonEntry.Trampolines[0].Offset == 0x200 + 2 + 639 && nonEntry.Trampolines[0].Length == 5,
+        "A short wide store after a non-blocking instruction and >512 bytes of NOP padding did not relocate backward");
+
+    const auto [entryFile, entrySize] = build({0xC3});
+    requireFailure([&] { (void)rosetta->Convert(entryFile, {segmentHeader(entrySize)}); },
+        "A short wide store after RET and >512 bytes of NOP padding must treat the store as a potential entry");
+
+    const auto [rewrittenMonitorxFile, rewrittenMonitorxSize] = build({0xC3, 0x0F, 0x01, 0xFA});
+    requireFailure([&] { (void)rosetta->Convert(rewrittenMonitorxFile, {segmentHeader(rewrittenMonitorxSize)}); },
+        "A short wide store after RET, MONITORX rewritten to NOP, and >512 bytes of NOP padding must treat the store as a potential entry");
+
+    const auto buildRaw = [](const Bytes& text) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{std::move(file), text.size()};
+    };
+    const auto [contiguousFile, contiguousSize] = buildRaw({0x31, 0xC0, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    const auto contiguous = rosetta->Convert(contiguousFile, {segmentHeader(contiguousSize)});
+    require(contiguous.Trampolines.size() == 1 && contiguous.Trampolines[0].Offset == 0x202 && contiguous.Trampolines[0].Length == 5,
+        "A short wide store after contiguous XOR and NOP did not relocate backward");
+
+    const auto [dataGapFile, dataGapSize] = buildRaw({0x31, 0xC0, 0x00, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    requireFailure([&] { (void)rosetta->Convert(dataGapFile, {segmentHeader(dataGapSize)}, {{0x1002, 0x1003}}); },
+        "A short wide store after XOR, a marked data gap, and NOP must treat the store as a potential entry");
+
+    const auto [liveDataGapFile, liveDataGapSize] = buildRaw({0x0F, 0x01, 0xFA, 0x31, 0xC0, 0x00, 0x90, 0xC5, 0xFC, 0x11, 0x07, 0xEB, 0xFE});
+    requireFailure([&] { (void)rosetta->Convert(liveDataGapFile, {segmentHeader(liveDataGapSize)}, {{0x1005, 0x1006}}); },
+        "A short wide store after MONITORX, XOR, a marked data gap, and NOP must stop the live predecessor walk at the data gap");
+
+    const auto matcher = Codegen::MakeAmd64OnlyInstructionMatcher(Codegen::Amd64OnlyTarget::Rosetta);
+    const Bytes rexBeforeVex2 = {0x48, 0xC5, 0xFC, 0x11, 0x07};
+    const Bytes rexBeforeVex3 = {0x48, 0xC4, 0xE2, 0x70, 0xF2, 0xC1};
+    require(!matcher->Match(rexBeforeVex2.data(), rexBeforeVex2.size()).has_value(), "REX before 2-byte VEX must not match");
+    require(!matcher->Match(rexBeforeVex3.data(), rexBeforeVex3.size()).has_value(), "REX before 3-byte VEX must not match");
+}
+
+void converterShortNonWindowTrampoline() {
+    const auto build = [](const Bytes& text) {
+        Bytes file(0x300 + text.size(), 0xCC);
+        std::copy(text.begin(), text.end(), file.begin() + 0x200);
+        return std::pair{std::move(file), text.size()};
+    };
+    const auto intel = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::Intel);
+    const auto [rdpruFile, rdpruSize] = build({0x0F, 0x01, 0xFD, 0x90, 0x90, 0xC3});
+    const auto rdpru = intel->Convert(rdpruFile, {segmentHeader(rdpruSize)});
+    const Bytes expectedRdpru = {0x0F, 0x01, 0xFD, 0x90, 0x90};
+    require(rdpru.Trampolines.size() == 1 && rdpru.Trampolines[0].Offset == 0x200 && rdpru.Trampolines[0].Length == 5 && rdpru.Trampolines[0].OriginalBytes == expectedRdpru,
+        "Standalone 3-byte RDPRU short trampoline without a RelocatableWindow site was not lowered");
+    require(rdpru.Reports.size() == 1 && rdpru.Reports[0].InstructionName == "RDPRU" && rdpru.Reports[0].Lowering == Codegen::Amd64OnlyLowering::Trampoline,
+        "Standalone RDPRU report was recorded incorrectly");
+
+    const auto [extrqFile, extrqSize] = build({0x66, 0x0F, 0x79, 0xCA, 0x90, 0xC3});
+    const auto extrq = intel->Convert(extrqFile, {segmentHeader(extrqSize)});
+    const Bytes expectedExtrq = {0x66, 0x0F, 0x79, 0xCA, 0x90};
+    require(extrq.Trampolines.size() == 1 && extrq.Trampolines[0].Offset == 0x200 && extrq.Trampolines[0].Length == 5 && extrq.Trampolines[0].OriginalBytes == expectedExtrq,
+        "Standalone 4-byte EXTRQ short trampoline without a RelocatableWindow site was not lowered");
+
+    const auto flushOnly = Codegen::MakeAmd64OnlyConverter(Codegen::Amd64OnlyTarget::FlushOnly);
+    const auto [flushFile, flushSize] = build({0x06, 0x0F, 0xAE, 0x38, 0xC3});
+    const auto flushed = flushOnly->Convert(flushFile, {segmentHeader(flushSize)});
+    require(flushed.ReplacedCount == 1 && flushed.Reports.size() == 1 && flushed.Reports[0].InstructionName == "CLFLUSH",
+        "FlushOnly tolerant scan did not skip undecodable bytes before CLFLUSH");
+}
+
 constexpr std::array<std::uint8_t, 8> kWideStoreScaffoldHead{0x48, 0x8D, 0x64, 0x24, 0x80, 0x9C, 0x50, 0x51};
 constexpr std::array<std::uint8_t, 11> kWideStoreScaffoldTail{0x59, 0x58, 0x9D, 0x48, 0x8D, 0xA4, 0x24, 0x80, 0x00, 0x00, 0x00};
 
@@ -3210,6 +3287,8 @@ int main() {
         linuxStackSynthesis();
         scannerZeroTail();
         scannerUnwindRanges();
+        converterLongPaddingWindowBoundary();
+        converterShortNonWindowTrampoline();
         std::cout << "AMD64-only converter tests passed\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
