@@ -2097,6 +2097,53 @@ void TestUtilGuestPointers() {
     readOnly.ReadOnly();
     Require(sceNpJwsHs256GetEncodeSize(4, reinterpret_cast<std::uint32_t*>(readOnly.End() - sizeof(std::uint32_t))) == NpUtilInvalid && errno == 71,
         "a read-only encode size is refused and keeps errno");
+
+    alignas(std::size_t) char overlapPrefix[32]{};
+    Require(sceNpUtilJsonUnescape(overlapPrefix, sizeof(overlapPrefix), "0123456789", 10,
+                reinterpret_cast<std::size_t*>(overlapPrefix)) == 0,
+        "overlapping length at output start succeeds");
+    std::size_t observedPrefixLen = 0;
+    std::memcpy(&observedPrefixLen, overlapPrefix, sizeof(observedPrefixLen));
+    Require(observedPrefixLen == 11 && overlapPrefix[8] == '8' && overlapPrefix[9] == '9' && overlapPrefix[10] == '\0',
+        "overlapping length at output start preserves byte then length then terminator order");
+
+    const std::string longPlain(264, 'a');
+    alignas(std::size_t) char overlapTail[280]{};
+    std::memset(overlapTail, 0x5A, sizeof(overlapTail));
+    Require(sceNpUtilJsonUnescape(overlapTail, sizeof(overlapTail), longPlain.data(), longPlain.size(),
+                reinterpret_cast<std::size_t*>(overlapTail + 264)) == 0,
+        "overlapping length at terminator boundary succeeds");
+    Require(std::memcmp(overlapTail, longPlain.data(), 264) == 0 && overlapTail[264] == '\0' &&
+                static_cast<unsigned char>(overlapTail[265]) == 0x01,
+        "terminator overwrites low byte of overlapping reported length after length publication");
+
+    char* const termGuardDst = page.End() - 3;
+    std::memset(termGuardDst, 'X', 3);
+    length = 0;
+    Require(sceNpUtilJsonUnescape(termGuardDst, 8, "abc", 3, &length) == NpUtilInvalid &&
+                std::memcmp(termGuardDst, "abc", 3) == 0 && length == 4,
+        "protected terminator still publishes decoded bytes and reported length");
+
+    char lenGuardBuf[8]{};
+    std::memset(lenGuardBuf, 0x5A, sizeof(lenGuardBuf));
+    Require(sceNpUtilJsonUnescape(lenGuardBuf, sizeof(lenGuardBuf), "abc", 3,
+                reinterpret_cast<std::size_t*>(page.End())) == NpUtilInvalid &&
+                std::memcmp(lenGuardBuf, "abc", 3) == 0 && static_cast<unsigned char>(lenGuardBuf[3]) == 0x5A,
+        "protected length publishes decoded bytes without writing terminator");
+
+    char* const bodyGuardDst = page.End() - 2;
+    std::memset(bodyGuardDst, 'X', 2);
+    length = 99;
+    Require(sceNpUtilJsonUnescape(bodyGuardDst, 10, "abcd", 4, &length) == NpUtilInvalid &&
+                std::memcmp(bodyGuardDst, "ab", 2) == 0 && length == 99,
+        "protected body boundary publishes writable prefix without updating length");
+
+    char* const smallGuardDst = page.End() - 3;
+    std::memset(smallGuardDst, 'X', 3);
+    length = 99;
+    Require(sceNpUtilJsonUnescape(smallGuardDst, 3, "abc", 3, &length) == NpUtilBufferTooSmall &&
+                std::memcmp(smallGuardDst, "abc", 3) == 0 && length == 99,
+        "exact non-terminated capacity near guard page reports buffer too small and leaves length untouched");
 }
 
 void TestGuestHexPointers() {
