@@ -103,8 +103,8 @@ void Driver::wakeQueueZeroForCompletions() {
 
 void Driver::WakeDormantQueue0() {
     std::lock_guard lock(mutex);
-    if (!queue0Dormant.load(std::memory_order_relaxed)) return;
     idleEpoch.fetch_add(1, std::memory_order_release);
+    if (!queue0Dormant.load(std::memory_order_relaxed)) return;
     changed.notify_all();
 }
 
