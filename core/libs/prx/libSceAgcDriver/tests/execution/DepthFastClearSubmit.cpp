@@ -1,4 +1,5 @@
 #include "prx/libSceAgcDriver/Execution/include/Driver.hpp"
+#include "prx/libSceAgcDriver/Execution/include/Driver/Draw/DrawPipeline.hpp"
 #include "prx/libSceAgcDriver/Execution/include/Driver/Memory/DwordPatternFill.hpp"
 #include "prx/libSceAgcDriver/Execution/include/GuestMemory.hpp"
 #include "prx/libSceAgcDriver/Graphics/include/DccMetadata.hpp"
@@ -20,6 +21,9 @@
 #endif
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <chrono>
+#include <thread>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -506,6 +510,52 @@ void DmaCopyKeepsDescriptorHtileStored(AgcDriver::VulkanDevice& device) {
     Require(keys() == DccKeys::Uncompressed, "a DMA_DATA fill of the first half must leave the copy in the third quarter marked");
 }
 
+void ImmediateDmaCopyWaitsForQueuedSample(AgcDriver::VulkanDevice& device) {
+    using namespace AgcDriver::Graphics;
+    using AgcDriver::DriverDetail::DrawPipeline;
+    constexpr VkExtent2D extent{64, 64};
+    const auto bytes = static_cast<std::uint32_t>(HtileMetadataBytes(extent));
+    auto& htile = NewBlock();
+    auto& held = NewBlock();
+    std::fill_n(WordsAt(htile, 0), bytes / 4u, 0xfffffff0u);
+    AgcDriver::GuestMemory::MarkWritten(htile.Address(), bytes);
+    GuestTextureResource descriptor{};
+    descriptor.width = extent.width;
+    descriptor.height = extent.height;
+    descriptor.mipCount = 1u;
+    descriptor.allocatedMipCount = 1u;
+    descriptor.format = 7u;
+    descriptor.dimension = TextureDimension::k2D;
+    descriptor.tileMode = TextureTileMode::kZ64KBX;
+    descriptor.dccPipeAligned = true;
+    descriptor.dccAddress = htile.Address();
+    const auto keys = [&] {
+        device.WaitIdle();
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        return TextureClearKeys(descriptor, extent.width * extent.height * 2u);
+    };
+    Require(keys() == DccKeys::Clear1111, "a pipe-aligned Z descriptor over clear-to-one metadata words and no copy must prove a clear to 1.0");
+    std::atomic<bool> release{false};
+    std::atomic<int> sampled{-1};
+    const auto heldAddress = held.Address();
+    DrawPipeline::Queue0().Enqueue([&] {
+        while (!release.load(std::memory_order_acquire)) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::lock_guard gpu(AgcDriver::GuestMemory::GpuMutex());
+        sampled.store(static_cast<int>(TextureClearKeys(descriptor, extent.width * extent.height * 2u)), std::memory_order_release);
+    }, {{heldAddress, heldAddress + 16u}});
+    const auto drainsBefore = DrawPipeline::DrainRequestsByOpcode(0x50);
+    std::thread releaser([&] {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(1500);
+        while (DrawPipeline::DrainRequestsByOpcode(0x50) == drainsBefore && std::chrono::steady_clock::now() < deadline) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        release.store(true, std::memory_order_release);
+    });
+    Submit({Pm4Packet(0x50, {1u << 29u, 0x40u, 0u, Low(htile.Address()), High(htile.Address()), bytes})});
+    releaser.join();
+    Require(sampled.load(std::memory_order_acquire) == static_cast<int>(DccKeys::Clear1111), "a sample queued before an immediate GDS to memory DMA_DATA copy over its metadata must read the clear, not see the copy's mark");
+    Require(keys() == DccKeys::Uncompressed, "a sample after an immediate GDS to memory DMA_DATA copy over the metadata must read the texels as stored");
+}
+
 void DepthOnlyFillKeepsStencil(AgcDriver::VulkanDevice& device, const Shaders& shaders) {
     const auto& htile = NewBlock();
     const Surface surface{NewBlock().Address(), NewBlock().Address(), htile.Address(), true, VK_FORMAT_D32_SFLOAT_S8_UINT};
@@ -540,6 +590,12 @@ int main(int argc, char** argv) {
             MaskCleanupIsolation(*device, *otherDevice);
             LibcRunShutdown_nid_postfix();
             std::puts("HTILE mask recorder lifetime tests passed");
+            return 0;
+        }
+        if (argc == 2 && std::string(argv[1]) == "--dma-copy-order") {
+            ImmediateDmaCopyWaitsForQueuedSample(*device);
+            LibcRunShutdown_nid_postfix();
+            std::puts("HTILE DMA copy order tests passed");
             return 0;
         }
         if (argc == 2 && std::string(argv[1]) == "--dma-copy") {
