@@ -422,6 +422,7 @@ std::uint16_t APS5_VABI _ZNK6icu_6815Normalizer2Impl13previousFCD16EPKDsRS2__nid
                                                                                        const char16_t** cursor) {
     const auto& native = Native(impl, __func__);
     const char16_t* position = ReadPointer(cursor, __func__);
+    if (!Before(start, position)) Invalid(__func__, "cursor is not after the start");
     char16_t units[2] = {0, ReadUnit(position - 1, __func__)};
     std::size_t count = 1;
     if (U16_IS_TRAIL(units[1]) && Before(start, position - 1)) {

@@ -374,6 +374,11 @@ void TestFcd(const Icu::Normalizer2Impl* impl) {
     cursor = text + 6;
     ExpectInt(previousFcd(impl, text + 5, &cursor), 0, "previousFCD16 trail surrogate at the start");
     ExpectAt(cursor, text, 5, "previousFCD16 trail surrogate cursor");
+    cursor = text + 2;
+    ExpectThrow<std::invalid_argument>([&] { previousFcd(impl, text + 2, &cursor); }, "previousFCD16 cursor at the start");
+    ExpectAt(cursor, text, 2, "previousFCD16 cursor at the start unchanged");
+    ExpectThrow<std::invalid_argument>([&] { previousFcd(impl, text + 3, &cursor); }, "previousFCD16 cursor before the start");
+    ExpectAt(cursor, text, 2, "previousFCD16 cursor before the start unchanged");
     ExpectThrow<std::invalid_argument>([&] { nextFcd(impl, nullptr, text); }, "nextFCD16 null cursor");
     cursor = nullptr;
     ExpectThrow<std::invalid_argument>([&] { previousFcd(impl, nullptr, &cursor); }, "previousFCD16 null text");
