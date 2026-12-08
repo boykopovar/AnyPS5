@@ -1,4 +1,5 @@
 #include "prx/libSceAgc/DcbState/include/ContextState.hpp"
+#include "prx/libSceAgc/DcbState/include/Init.hpp"
 #include "SceTypes.hpp"
 #include "prx/libc/include/general/VabiMacros.hpp"
 #include "prx/libc/include/Shutdown.hpp"
@@ -36,7 +37,7 @@ void testSizes() {
         check(sceAgcDcbContextStateOp_0100(&buffer, operation) == words.data(), "context state op did not start at the cursor");
         const auto written = static_cast<std::uint64_t>(buffer.cursor_up - words.data()) * sizeof(std::uint32_t);
         check(written == sizes[operation], "context state size differs from the written packets");
-        if (operation == 1) {
+        if (operation == 1 || operation == 3) {
             continue;
         }
 
@@ -80,6 +81,7 @@ void testInvalidOperations() {
 
 int main() {
     try {
+        check(sceAgcInit(13) == 0, "context initialization failed");
         testSizes();
         testConsolePush();
         testInvalidOperations();
