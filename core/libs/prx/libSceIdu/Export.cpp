@@ -26,7 +26,7 @@ bool IsEmptyString(const char* text, const char* function) {
 
 const char* ReadString(const void* source, const char* function) {
     const char* value = nullptr;
-    if (!CopyInPreservingErrno(&value, source, sizeof(value))) throw std::invalid_argument(function);
+    if (!GuestCopyIn_nid_no_patch(&value, source, sizeof(value))) throw std::invalid_argument(function);
     return value;
 }
 
@@ -34,7 +34,7 @@ std::size_t StringLength(const char* text, const char* function) {
     std::size_t length = 0;
     for (;;) {
         char value = 0;
-        if (!CopyInPreservingErrno(&value, text + length, sizeof(value))) throw std::invalid_argument(function);
+        if (!GuestCopyIn_nid_no_patch(&value, text + length, sizeof(value))) throw std::invalid_argument(function);
         if (value == 0) return length;
         ++length;
     }
