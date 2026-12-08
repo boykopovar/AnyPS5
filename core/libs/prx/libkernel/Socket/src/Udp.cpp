@@ -3198,12 +3198,12 @@ static std::int64_t SendMessageWithoutSignal(int descriptor, const GuestMsghdr* 
     if (total < 0) return -1;
     unsigned char name[255];
     if (header.name && !ReadGuest(name, header.name, std::min<std::size_t>(header.nameLength, sizeof(name)))) return Fail(14);
-    const auto target = Lookup(descriptor);
-    if (!target) return -1;
+    if (!Lookup(descriptor)) return -1;
     const bool control = header.control && header.controlLength;
     std::shared_ptr<Socket> passing;
     if (control) {
-        passing = target;
+        passing = Lookup(descriptor);
+        if (!passing) return -1;
         if (passing->family != GuestUnix) throw std::runtime_error("sendmsg: control data on an IP socket is not implemented");
 #ifdef _WIN32
         if (!Ledgered(*passing))
