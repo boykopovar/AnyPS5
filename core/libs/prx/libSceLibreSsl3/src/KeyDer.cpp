@@ -347,6 +347,7 @@
  */
 
 #include "prx/libSceLibreSsl3/libSceLibreSsl3.hpp"
+#include "prx/libSceLibreSsl3/include/Objects.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyMethod.hpp"
 #include "prx/libSceLibreSsl3/include/PkeyState.hpp"
 #include "prx/libSceLibreSsl/include/Ec.hpp"
@@ -380,6 +381,7 @@ constexpr int ErrREcLib = 16;
 constexpr int ErrRNestedAsn1Error = 58;
 constexpr int ErrRAsn1LengthMismatch = 62;
 constexpr int ErrRMallocFailure = 65;
+constexpr int ErrRPassedNullParameter = 67;
 
 constexpr int Asn1RBadObjectHeader = 102;
 constexpr int Asn1RFieldMissing = 121;
@@ -402,6 +404,7 @@ constexpr int X509RUnsupportedAlgorithm = 111;
 constexpr int X509RPublicKeyDecodeError = 125;
 
 constexpr int EcRDecodeError = 142;
+constexpr int EcRUnknownGroup = 129;
 
 constexpr int Asn1TypeInteger = 2;
 constexpr int Asn1TypeNull = 5;
@@ -412,15 +415,11 @@ constexpr int Asn1ObjDynamicData = 0x08;
 
 constexpr int RsaType = 6;
 constexpr int EcType = 408;
-constexpr int Secp256r1 = 415;
-constexpr int Secp384r1 = 715;
-constexpr int PointConversionUncompressed = 4;
 constexpr int EcNamedCurveFlag = 1;
+constexpr std::uint32_t EcNoPublicKeyFlag = 2;
 
 constexpr std::array<unsigned char, 9> RsaOid{0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01};
 constexpr std::array<unsigned char, 7> EcPublicKeyOid{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x02, 0x01};
-constexpr std::array<unsigned char, 8> P256Oid{0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07};
-constexpr std::array<unsigned char, 5> P384Oid{0x2b, 0x81, 0x04, 0x00, 0x22};
 
 struct Tlv {
     unsigned char tag;
@@ -751,9 +750,20 @@ bool EncodeRsa(const LibreSsl3Rsa* rsa, bool privateKey, std::vector<unsigned ch
 }
 
 int CurveFromOid(std::span<const unsigned char> oid) {
-    if (IsOid(oid, P256Oid)) return Secp256r1;
-    if (IsOid(oid, P384Oid)) return Secp384r1;
-    return 0;
+    const LibreSslAsn1Object object{nullptr, nullptr, 0, static_cast<std::int32_t>(oid.size()), oid.data(), 0};
+    const int nid = LibreSsl3::ObjectNid(&object);
+    return LibreSsl3::IsNamedCurve(nid) ? nid : 0;
+}
+
+void PutCurveError(std::span<const unsigned char> oid) {
+    const LibreSslAsn1Object object{nullptr, nullptr, 0, static_cast<std::int32_t>(oid.size()), oid.data(), 0};
+    if (LibreSsl3::ObjectNid(&object) > 0) PutError(ErrLibEc, EcRUnknownGroup);
+}
+
+std::span<const unsigned char> CurveOid(int nid) {
+    const LibreSslAsn1Object* object = LibreSsl3::IsNamedCurve(nid) ? LibreSsl3::ObjectByNid(nid) : nullptr;
+    if (!object || object->length <= 0 || !object->data) return {};
+    return {object->data, static_cast<std::size_t>(object->length)};
 }
 
 constexpr int Asn1RInvalidObjectEncoding = 216;
@@ -828,6 +838,10 @@ bool ParseAlgorithm(std::span<const unsigned char> body, int& type, int& curve) 
                 return false;
             }
             curve = CurveFromOid(curveOid.content);
+            if (curve == 0) {
+                PutCurveError(curveOid.content);
+                return false;
+            }
         }
         if (curve == 0) {
             PutError(ErrLibEc, EcRDecodeError);
@@ -1006,6 +1020,7 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
             PutError(ErrLibEc, EcRDecodeError);
             return nullptr;
         }
+        ec->encodingFlags |= EcNoPublicKeyFlag;
     }
     if (!EC_KEY_check_key_nid_postfix(ec)) {
         EC_KEY_free_nid_postfix(ec);
@@ -1017,25 +1032,30 @@ EcKey* DecodeEcPrivateKey(std::span<const unsigned char>& input, int expectedCur
 }
 
 bool EncodeEcPrivateKey(const EcKey* ec, int& curveOut, std::vector<unsigned char>& out) {
-    if (!ec || !ec->group || !ec->privateKey) return false;
+    if (!ec || !ec->group) return false;
     curveOut = ec->group->curve.nid;
-    if (curveOut != Secp256r1 && curveOut != Secp384r1) return false;
-    const std::size_t orderBytes = (mbedtls_mpi_bitlen(&ec->group->group.N) + 7) / 8;
-    std::vector<unsigned char> privBytes(orderBytes);
+    if (CurveOid(curveOut).empty()) return false;
+    const bool writePublicKey = (ec->encodingFlags & EcNoPublicKeyFlag) == 0;
+    if (!ec->privateKey || (writePublicKey && !ec->publicKey)) {
+        PutError(ErrLibEc, ErrRPassedNullParameter);
+        PutError(ErrLibEc, ErrREcLib);
+        return false;
+    }
+    std::vector<unsigned char> privBytes(mbedtls_mpi_size(&ec->privateKey->value));
     if (mbedtls_mpi_write_binary(&ec->privateKey->value, privBytes.data(), privBytes.size()) != 0) return false;
 
     std::vector<unsigned char> body;
     Append(body, EncodeSmallInteger(1));
     Append(body, Wrap(0x04, privBytes));
 
-    if (ec->publicKey) {
+    if (writePublicKey) {
         const std::size_t pubLen = EC_POINT_point2oct_nid_postfix(
-            ec->group, ec->publicKey, PointConversionUncompressed, nullptr, 0, nullptr);
+            ec->group, ec->publicKey, ec->conversionForm, nullptr, 0, nullptr);
         if (pubLen == 0) return false;
         std::vector<unsigned char> bitString(1 + pubLen);
         bitString[0] = 0;
         if (EC_POINT_point2oct_nid_postfix(
-                ec->group, ec->publicKey, PointConversionUncompressed, bitString.data() + 1, pubLen, nullptr)
+                ec->group, ec->publicKey, ec->conversionForm, bitString.data() + 1, pubLen, nullptr)
             != pubLen)
             return false;
         Append(body, Wrap(0xa1, Wrap(0x03, bitString)));
@@ -1874,6 +1894,11 @@ LibreSsl3EvpPkey* APS5_VABI EVP_PKCS82PKEY_nid_postfix(const LibreSsl3Pkcs8PrivK
                 std::vector<unsigned char> curveOidVec;
                 if (ReadGuestOidBytes(localParam.value, curveOidVec, "EVP_PKCS82PKEY: unreadable curve OID")) {
                     curve = CurveFromOid(curveOidVec);
+                    if (curve == 0) {
+                        PutCurveError(curveOidVec);
+                        PutError(ErrLibEvp, EvpRPrivateKeyDecodeError);
+                        return nullptr;
+                    }
                 }
             }
         }
@@ -1930,8 +1955,7 @@ LibreSsl3Pkcs8PrivKeyInfo* APS5_VABI EVP_PKEY2PKCS8_nid_postfix(const LibreSsl3E
             PutError(ErrLibEvp, EvpRPrivateKeyEncodeError);
             return nullptr;
         }
-        std::span<const unsigned char> curveOid = curve == Secp256r1 ? std::span<const unsigned char>(P256Oid)
-            : std::span<const unsigned char>(P384Oid);
+        const std::span<const unsigned char> curveOid = CurveOid(curve);
         auto* algor = BuildAlgor(EcPublicKeyOid, EcType, false, curveOid, curve);
         if (!algor) return nullptr;
         constexpr std::array<unsigned char, 1> version{0};

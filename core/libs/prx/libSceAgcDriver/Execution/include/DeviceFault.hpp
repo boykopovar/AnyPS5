@@ -15,6 +15,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace AgcDriver {
@@ -41,6 +42,10 @@ inline const char* DeviceFaultAddressKind(VkDeviceFaultAddressTypeEXT type) {
     case VK_DEVICE_FAULT_ADDRESS_TYPE_INSTRUCTION_POINTER_FAULT_EXT: return "instruction pointer fault";
     default: return "unknown";
     }
+}
+
+inline bool DeviceFaultIsMemoryAddress(VkDeviceFaultAddressTypeEXT type) {
+    return type == VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT || type == VK_DEVICE_FAULT_ADDRESS_TYPE_WRITE_INVALID_EXT || type == VK_DEVICE_FAULT_ADDRESS_TYPE_EXECUTE_INVALID_EXT;
 }
 
 inline std::string DeviceFaultText(const char (&text)[VK_MAX_DESCRIPTION_SIZE]) {
@@ -298,6 +303,7 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
     for (const auto& address : addresses) {
         std::snprintf(line, sizeof(line), "[device-fault] %s at 0x%llx (precision 0x%llx)", DeviceFaultAddressKind(address.addressType), static_cast<unsigned long long>(address.reportedAddress), static_cast<unsigned long long>(address.addressPrecision));
         lines.emplace_back(line);
+        if (!DeviceFaultIsMemoryAddress(address.addressType)) continue;
         if (snapshots != nullptr) {
             const auto correlated = DeviceFaultBatchLines(address.addressType, address.reportedAddress, address.addressPrecision, submitSerial, *snapshots);
             lines.insert(lines.end(), correlated.begin(), correlated.end());
@@ -342,12 +348,17 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
             for (const auto& point : points) {
                 const FaultToken token = static_cast<FaultToken>(reinterpret_cast<std::uintptr_t>(point.pCheckpointMarker));
                 const auto found = ring.Find(token);
-                if (!found.has_value()) {
-                    std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: unknown token %u queue 0x%llx", static_cast<unsigned>(token), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)));
+                const auto kind = CheckpointKindOf(point.pCheckpointMarker);
+                const std::string lead = kind == CheckpointKind::none ? std::string() : std::string(CheckpointKindName(kind)) + " after ";
+                if (kind != CheckpointKind::none && token == 0) {
+                    std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: %s, no guest token before it on its command buffer, queue 0x%llx", CheckpointKindName(kind), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)));
+                } else if (!found.has_value()) {
+                    if (kind != CheckpointKind::none) std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: %s after token %u, no longer in the ring, queue 0x%llx", CheckpointKindName(kind), static_cast<unsigned>(token), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)));
+                    else std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: unknown token %u queue 0x%llx", static_cast<unsigned>(token), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)));
                 } else {
                     const std::size_t descLength = strnlen(found->desc, sizeof(found->desc));
-                    if (descLength == 0) std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: token %u batch %llu queue 0x%llx program 0x%llx variant %llu", static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId));
-                    else std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: token %u batch %llu queue 0x%llx program 0x%llx variant %llu %.*s", static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), static_cast<int>(descLength), found->desc);
+                    if (descLength == 0) std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: %stoken %u batch %llu queue 0x%llx program 0x%llx variant %llu", lead.c_str(), static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId));
+                    else std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: %stoken %u batch %llu queue 0x%llx program 0x%llx variant %llu %.*s", lead.c_str(), static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), static_cast<int>(descLength), found->desc);
                 }
                 DeviceFaultAppendStage(checkpoint, sizeof(checkpoint), point.stage);
                 lines.emplace_back(checkpoint);
@@ -383,6 +394,7 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
         for (const auto& address : addresses) {
             std::snprintf(line, sizeof(line), "[device-fault] %s at 0x%llx (precision 0x%llx)", DeviceFaultAddressKind(address.addressType), static_cast<unsigned long long>(address.reportedAddress), static_cast<unsigned long long>(address.addressPrecision));
             lines.emplace_back(line);
+            if (!DeviceFaultIsMemoryAddress(address.addressType)) continue;
             if (snapshots != nullptr) {
                 const auto correlated = DeviceFaultBatchLines(address.addressType, address.reportedAddress, address.addressPrecision, effectiveSerial, *snapshots);
                 lines.insert(lines.end(), correlated.begin(), correlated.end());
@@ -425,6 +437,55 @@ struct DeviceFaultResidencyProbe {
     bool evicted = false;
     std::uint64_t evictedAtSerial = 0;
 };
+
+using DeviceFaultGuestWordsReader = bool (*)(std::uint64_t address, std::uint32_t* words, std::uint32_t count) noexcept;
+enum class DeviceFaultCheckedWords : std::uint8_t {
+    none,
+    read,
+    deviceLocal,
+    released,
+};
+using DeviceFaultCheckedWordsReader = DeviceFaultCheckedWords (*)(FaultToken token, std::uint32_t* words, std::uint32_t count) noexcept;
+inline std::atomic<DeviceFaultGuestWordsReader> deviceFaultGuestWords{nullptr};
+inline std::atomic<DeviceFaultCheckedWordsReader> deviceFaultCheckedWords{nullptr};
+
+inline std::string DeviceFaultIndirectNowLine(FaultToken token, const FaultTokenEntry& found) noexcept {
+    try {
+        constexpr std::uint32_t groupWords = 3;
+        const auto guest = deviceFaultGuestWords.load(std::memory_order_acquire);
+        if (guest == nullptr || found.argBuffer == 0 || static_cast<FaultStage>(found.stage) != FaultStage::compute) return {};
+        const std::uint64_t address = found.argBuffer + found.argOffset;
+        char now[224];
+        int used = std::snprintf(now, sizeof(now), "[device-fault] indirect token %u now: guest 0x%llx", static_cast<unsigned>(token), static_cast<unsigned long long>(address));
+        const auto append = [&](const char* text) {
+            if (used > 0 && static_cast<std::size_t>(used) < sizeof(now)) used += std::snprintf(now + used, sizeof(now) - static_cast<std::size_t>(used), "%s", text);
+        };
+        const auto appendWords = [&](const std::uint32_t* words) {
+            for (std::uint32_t i = 0; i < groupWords && used > 0 && static_cast<std::size_t>(used) < sizeof(now) - 10; ++i) {
+                used += std::snprintf(now + used, sizeof(now) - static_cast<std::size_t>(used), " %08x", static_cast<unsigned>(words[i]));
+            }
+        };
+        std::uint32_t words[groupWords] = {};
+        if (guest(address, words, groupWords)) appendWords(words);
+        else append(" unreadable");
+        if (const auto checked = deviceFaultCheckedWords.load(std::memory_order_acquire); checked != nullptr) {
+            std::uint32_t stored[groupWords] = {};
+            switch (checked(token, stored, groupWords)) {
+            case DeviceFaultCheckedWords::read:
+                append("; checked");
+                appendWords(stored);
+                break;
+            case DeviceFaultCheckedWords::deviceLocal: append("; checked: unavailable (device-local)"); break;
+            case DeviceFaultCheckedWords::released: append("; checked: unavailable (released)"); break;
+            case DeviceFaultCheckedWords::none:
+            default: break;
+            }
+        }
+        return now;
+    } catch (...) {
+        return {};
+    }
+}
 
 inline std::string DeviceFaultIndirectLine(FaultToken token, const FaultTokenEntry& found) noexcept {
     try {
@@ -520,7 +581,10 @@ inline std::vector<std::string> DeviceFaultBracketLines(const SubmitBracket& bra
             } else if (descLength == 0) std::snprintf(line, sizeof(line), "[device-fault] token %u in batch %llu queue 0x%llx: program 0x%llx variant %llu stage %s", static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), stage);
             else std::snprintf(line, sizeof(line), "[device-fault] token %u in batch %llu queue 0x%llx: program 0x%llx variant %llu stage %s %.*s", static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), stage, static_cast<int>(descLength), found->desc);
             lines.emplace_back(line);
-            if (found->argBuffer != 0) lines.emplace_back(DeviceFaultIndirectLine(token, *found));
+            if (found->argBuffer != 0) {
+                lines.emplace_back(DeviceFaultIndirectLine(token, *found));
+                if (auto now = DeviceFaultIndirectNowLine(token, *found); !now.empty()) lines.emplace_back(std::move(now));
+            }
         }
         if (tokens > listed) {
             std::snprintf(line, sizeof(line), "[device-fault] %llu more bracket tokens", static_cast<unsigned long long>(tokens - listed));
@@ -563,17 +627,23 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
             for (const auto& point : points) {
                 const FaultToken token = static_cast<FaultToken>(reinterpret_cast<std::uintptr_t>(point.pCheckpointMarker));
                 const auto found = ring.Find(token);
-                if (!found.has_value()) {
-                    std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: unknown token %u queue 0x%llx", static_cast<unsigned>(token), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)));
+                const auto kind = CheckpointKindOf(point.pCheckpointMarker);
+                const std::string lead = kind == CheckpointKind::none ? std::string() : std::string(CheckpointKindName(kind)) + " after ";
+                if (kind != CheckpointKind::none && token == 0) {
+                    std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: %s, no guest token before it on its command buffer, queue 0x%llx", CheckpointKindName(kind), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)));
+                } else if (!found.has_value()) {
+                    if (kind != CheckpointKind::none) std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: %s after token %u, no longer in the ring, queue 0x%llx", CheckpointKindName(kind), static_cast<unsigned>(token), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)));
+                    else std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: unknown token %u queue 0x%llx", static_cast<unsigned>(token), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)));
                 } else {
                     const char* stage = DeviceFaultStageName(found->stage);
                     const std::size_t descLength = strnlen(found->desc, sizeof(found->desc));
-                    if (descLength == 0) std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: token %u batch %llu queue 0x%llx program 0x%llx variant %llu stage %s", static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), stage);
-                    else std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: token %u batch %llu queue 0x%llx program 0x%llx variant %llu stage %s %.*s", static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), stage, static_cast<int>(descLength), found->desc);
+                    if (descLength == 0) std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: %stoken %u batch %llu queue 0x%llx program 0x%llx variant %llu stage %s", lead.c_str(), static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), stage);
+                    else std::snprintf(checkpoint, sizeof(checkpoint), "[device-fault] checkpoint: %stoken %u batch %llu queue 0x%llx program 0x%llx variant %llu stage %s %.*s", lead.c_str(), static_cast<unsigned>(token), static_cast<unsigned long long>(found->submitSerial), static_cast<unsigned long long>(reinterpret_cast<std::uintptr_t>(queue)), static_cast<unsigned long long>(found->programAddress), static_cast<unsigned long long>(found->variantId), stage, static_cast<int>(descLength), found->desc);
                     if (found->argBuffer != 0) {
                         DeviceFaultAppendStage(checkpoint, sizeof(checkpoint), point.stage);
                         lines.emplace_back(checkpoint);
                         lines.emplace_back(DeviceFaultIndirectLine(token, *found));
+                        if (auto now = DeviceFaultIndirectNowLine(token, *found); !now.empty()) lines.emplace_back(std::move(now));
                         continue;
                     }
                 }
@@ -611,6 +681,7 @@ inline std::vector<std::string> DeviceFaultReport(VkDevice device, PFN_vkGetDevi
         for (const auto& address : addresses) {
             std::snprintf(line, sizeof(line), "[device-fault] %s at 0x%llx (precision 0x%llx)", DeviceFaultAddressKind(address.addressType), static_cast<unsigned long long>(address.reportedAddress), static_cast<unsigned long long>(address.addressPrecision));
             lines.emplace_back(line);
+            if (!DeviceFaultIsMemoryAddress(address.addressType)) continue;
             if (snapshots != nullptr) {
                 const auto correlated = DeviceFaultBatchLines(address.addressType, address.reportedAddress, address.addressPrecision, effectiveSerial, *snapshots);
                 lines.insert(lines.end(), correlated.begin(), correlated.end());

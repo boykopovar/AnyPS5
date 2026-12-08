@@ -227,6 +227,22 @@ GuestToU TranslateToU(UConverterToUCallback action, const void* context) {
     return {nullptr, context};
 }
 
+void StoreCallback(void* action, const void* actionValue, std::size_t actionBytes, const void** context,
+                   const void* contextValue) {
+    const int savedErrno = errno;
+    bool stored = false;
+    {
+        const GuestArena::HostWrite actionAccess(action, actionBytes);
+        const GuestArena::HostWrite contextAccess(context, sizeof(*context));
+        stored = actionAccess.Open() && contextAccess.Open() && GuestWritable_nid_no_patch(action, actionBytes) &&
+                 GuestWritable_nid_no_patch(context, sizeof(*context)) &&
+                 GuestCopyOut_nid_no_patch(action, actionValue, actionBytes) &&
+                 GuestCopyOut_nid_no_patch(context, &contextValue, sizeof(contextValue));
+    }
+    errno = savedErrno;
+    if (!stored) APS5_INVALID_ARG_EX;
+}
+
 }
 
 extern "C" {
@@ -350,6 +366,26 @@ void APS5_VABI ucnv_cbFromUWriteUChars_nid_postfix(Icu::ConverterFromUnicodeArgs
         !GuestWritable_nid_no_patch(error, sizeof(*error)) ||
         !GuestReadable_nid_no_patch(input, inputLimit - inputStart)) APS5_INVALID_ARG_EX;
     ucnv_cbFromUWriteUChars(reinterpret_cast<UConverterFromUnicodeArgs*>(arguments), reinterpret_cast<const UChar**>(source), reinterpret_cast<const UChar*>(sourceLimit), offsetIndex, reinterpret_cast<UErrorCode*>(error));
+}
+
+void APS5_VABI ucnv_getFromUCallBack_nid_postfix(const UConverter* converter, Icu::ConverterFromUCallback* action,
+                                                 const void** context) {
+    if (!converter || !action || !context) GuestFault_nid_no_patch(__func__);
+    UConverterFromUCallback hostAction = nullptr;
+    const void* hostContext = nullptr;
+    ucnv_getFromUCallBack(converter, &hostAction, &hostContext);
+    const GuestFromU current = TranslateFromU(hostAction, hostContext);
+    StoreCallback(action, &current.action, sizeof(current.action), context, current.context);
+}
+
+void APS5_VABI ucnv_getToUCallBack_nid_postfix(const UConverter* converter, Icu::ConverterToUCallback* action,
+                                               const void** context) {
+    if (!converter || !action || !context) GuestFault_nid_no_patch(__func__);
+    UConverterToUCallback hostAction = nullptr;
+    const void* hostContext = nullptr;
+    ucnv_getToUCallBack(converter, &hostAction, &hostContext);
+    const GuestToU current = TranslateToU(hostAction, hostContext);
+    StoreCallback(action, &current.action, sizeof(current.action), context, current.context);
 }
 
 void APS5_VABI ucnv_setFromUCallBack(UConverter* converter, Icu::ConverterFromUCallback newAction, const void* newContext,
