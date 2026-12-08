@@ -249,16 +249,22 @@ static void* MapReadOnly(const void* contents, std::size_t size) {
     return page;
 }
 
-static const char** MapStraddlingSlot(const char* contents) {
+static const char** MapWritableStraddlingSlot(const char* contents) {
 #ifdef _WIN32
     auto* pages = static_cast<unsigned char*>(VirtualAlloc(nullptr, PageSize() * 2, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE));
-    Require(pages != nullptr, "allocate the straddling page pair");
+    Require(pages != nullptr, "allocate the writable straddling page pair");
 #else
     auto* pages = static_cast<unsigned char*>(mmap(nullptr, PageSize() * 2, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0));
-    Require(pages != MAP_FAILED, "allocate the straddling page pair");
+    Require(pages != MAP_FAILED, "allocate the writable straddling page pair");
 #endif
     auto* slot = reinterpret_cast<const char**>(pages + PageSize() - sizeof(const char*) / 2);
     std::memcpy(slot, &contents, sizeof(contents));
+    return slot;
+}
+
+static const char** MapStraddlingSlot(const char* contents) {
+    auto* slot = MapWritableStraddlingSlot(contents);
+    auto* pages = reinterpret_cast<unsigned char*>(slot) - (PageSize() - sizeof(const char*) / 2);
 #ifdef _WIN32
     DWORD previous = 0;
     Require(VirtualProtect(pages + PageSize(), PageSize(), PAGE_READONLY, &previous) != 0, "protect the second page read-only");
@@ -350,11 +356,17 @@ static void CheckCheckedRanges() {
         "mbsrtowcs leaves a straddling source slot unchanged");
     Require(wide[0] == 'a' && wide[1] == 'b', "mbsrtowcs keeps the converted output when the slot write fails");
 
+    auto* writableStraddlingSlot = MapWritableStraddlingSlot(text);
+    std::memset(state, 0, sizeof(state));
+    Require(mbsrtowcs_nid_postfix(wide, writableStraddlingSlot, 4, state) == 2 && *writableStraddlingSlot == nullptr,
+        "mbsrtowcs writes a source slot that straddles two writable pages");
+
     ReleasePage(inaccessible);
     ReleasePage(readOnlyWide);
     ReleasePage(slotPage);
     ReleasePage(lengthSlotPage);
     ReleaseStraddlingSlot(straddlingSlot);
+    ReleaseStraddlingSlot(writableStraddlingSlot);
 }
 
 int main() {
