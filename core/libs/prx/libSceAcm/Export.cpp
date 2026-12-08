@@ -229,7 +229,7 @@ BatchResult ParseTransformJob(CommandReader& reader, std::uint64_t header, Parse
         if (splitOutput) spans[3] = {addresses[3], outputBytes / 2};
         job.transforms.push_back(spans);
     }
-    if (job.transforms.empty() || job.inverse) return BatchResult::Unsupported;
+    if (job.transforms.empty() || job.inverse || !job.halfInput) return BatchResult::Unsupported;
     if (header >> 16) {
         bool real = job.halfInput;
         bool pairedOutput = job.splitOutput;
