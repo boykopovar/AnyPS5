@@ -1,6 +1,7 @@
 import argparse
 import contextlib
 import datetime
+import errno
 import json
 import math
 import os
@@ -14,6 +15,7 @@ import sys
 import tempfile
 import threading
 import time
+from collections import Counter
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,7 +30,7 @@ OUTCOMES = ("relink-failed", "crashed", "exited", "stalled", "frame-unreadable",
 TITLE_ID = re.compile(r"[A-Z]{4}[0-9]{5}")
 TITLE_FIELDS = {"relink": list, "fixed_base": str, "executables": list, "seconds": int, "env": dict, "pad": dict, "files": dict, "smoke": bool}
 FILE_ROOTS = ("app0", "data", "download0")
-FIXED_BASE_FLAGS = {"windows": "--windows-fixed-base", "linux": "--linux-fixed-base"}
+FIXED_BASE_FLAGS = {"windows": "--windows-fixed-base", "linux": "--linux-fixed-base", "macos": "--macos-fixed-base"}
 PAD_FIELDS = {"events", "after_s", "repeat", "gap_ms"}
 PAD_AFTER_SECONDS = 5
 REPORT_FILE = "anyps5-report.json"
@@ -191,7 +193,18 @@ def host_is_intel():
     if os.name == "nt":
         return os.environ.get("PROCESSOR_IDENTIFIER", "").strip().lower().startswith("intel")
     if sys.platform == "darwin":
-        return os.uname().machine == "x86_64"
+        if os.uname().machine != "x86_64":
+            return False
+        import ctypes
+
+        translated = ctypes.c_int(-1)
+        size = ctypes.c_size_t(ctypes.sizeof(translated))
+        sysctl = ctypes.CDLL(None, use_errno=True).sysctlbyname
+        sysctl.argtypes = (ctypes.c_char_p, ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p, ctypes.c_size_t)
+        result = sysctl(b"sysctl.proc_translated", ctypes.byref(translated), ctypes.byref(size), None, 0)
+        if result == -1:
+            return ctypes.get_errno() == errno.ENOENT
+        return result == 0 and size.value == ctypes.sizeof(translated) and translated.value == 0
     try:
         return "GenuineIntel" in Path("/proc/cpuinfo").read_text(encoding="utf-8", errors="ignore")
     except OSError:
@@ -201,8 +214,13 @@ def host_is_intel():
 def relink_args(entry, platform, intel_host=False):
     args = ["--windows"] if platform == "windows" else []
     args += entry.get("relink", [])
-    if intel_host and not any(flag in args for flag in ("--to-intel", "--to-rosetta", "--to-avx")):
-        args.append("--to-intel")
+    if platform == "macos" and "--macos" not in args:
+        args.insert(0, "--macos")
+    if not any(flag in args for flag in ("--to-intel", "--to-rosetta", "--to-avx")):
+        if intel_host:
+            args.append("--to-intel")
+        elif platform == "macos":
+            args.append("--to-rosetta")
     if "fixed_base" in entry:
         if platform not in FIXED_BASE_FLAGS:
             raise ValueError(f"fixed_base is not supported on {platform}")
@@ -212,7 +230,7 @@ def relink_args(entry, platform, intel_host=False):
     return args
 
 
-ERROR = re.compile(r"what\(\):|FAIL:|FATAL|not implemented|unhandled exception|DEVICE_LOST|has not reached submission|Failed to load module:")
+ERROR = re.compile(r"what\(\):|FAIL:|FATAL|not implemented|unhandled exception|DEVICE_LOST|has not reached submission|Failed to load module:|error while loading shared libraries:")
 WARNINGS = ("destroyed with GPU results pending", "guest memory changed while GPU results were pending")
 STALL_SECONDS = 20
 MAX_WINDOW_MS = int(sys.float_info.max)
@@ -704,6 +722,8 @@ def module_dirs(entry):
 
 STANDARD_MODULE_DIRS = ("sce_module", "sce_modules", "prx")
 MODULE_MAGICS = (b"\x7fELF", b"\x4f\x15\x3d\x1d", b"\x54\x14\xf5\xee")
+MODULE_SUFFIXES = (".prx", ".sprx", ".suprx", ".debug_prx")
+NEEDED_MODULE = re.compile(r"^Needed module not converted: .+ at .+; add --module-dir (.+?)(?: and unwrap the SELF container)?$", re.MULTILINE)
 
 
 def is_module(path):
@@ -711,11 +731,29 @@ def is_module(path):
         return file.read(4) in MODULE_MAGICS
 
 
+def package_executables(package, entry):
+    return [path for path in (package / "eboot.bin", *(package / name for name in entry.get("executables", []))) if path.is_file()]
+
+
+def scans_modules(entry):
+    options = iter(entry.get("relink", []))
+    for option in options:
+        if option == "--skip-sce-module":
+            return False
+        if option == "--":
+            break
+        if option in ("--exclude-sce-module", "--module-dir", "--rpath"):
+            next(options, None)
+    return True
+
+
 def stage_inputs(package, entry, source):
+    unwrap_or_copy(package / "eboot.bin", source / "eboot.elf")
+    if not scans_modules(entry):
+        return
     if not (package / "sce_modules").is_dir():
         (source / "sce_module").mkdir(parents=True)
-    unwrap_or_copy(package / "eboot.bin", source / "eboot.elf")
-    executables = [path for path in (package / "eboot.bin", *(package / name for name in entry.get("executables", []))) if path.is_file()]
+    executables = package_executables(package, entry)
     for directory in dict.fromkeys([*STANDARD_MODULE_DIRS, *module_dirs(entry)]):
         if not (package / directory).is_dir():
             continue
@@ -727,13 +765,65 @@ def stage_inputs(package, entry, source):
         unwrap_or_copy(package / executable, source / executable)
 
 
+def stage_other_modules(package, entry, source, kept, shipped=frozenset()):
+    staged = {}
+    if not scans_modules(entry):
+        return staged
+    given = {os.path.normcase(os.path.normpath(directory)) for directory in (*STANDARD_MODULE_DIRS, *module_dirs(entry))}
+    executables = package_executables(package, entry)
+    for folder, subdirs, names in os.walk(package):
+        subdirs.sort()
+        relative = Path(folder).relative_to(package)
+        if os.path.normcase(os.path.normpath(relative)) in given:
+            continue
+        for name in sorted(names):
+            module = Path(folder) / name
+            target = source / relative / name
+            if not name.lower().endswith(MODULE_SUFFIXES) or target.exists():
+                continue
+            if name.lower().endswith((".prx", ".sprx")) and Path(name).stem.lower() in shipped:
+                continue
+            try:
+                if not module.is_file() or not is_module(module) or any(module.samefile(executable) for executable in executables):
+                    continue
+                unwrap_or_copy(module, target)
+            except (unwrap_self.Refused, OSError):
+                unstage([target], source, kept)
+                continue
+            staged.setdefault(relative.as_posix(), []).append(target)
+    return staged
+
+
+def needed_module_dirs(log, staged):
+    return [directory for directory in dict.fromkeys(NEEDED_MODULE.findall(log)) if directory in staged]
+
+
+def staged_folders(source):
+    return {Path(folder) for folder, _, _ in os.walk(source)}
+
+
+def unstage(paths, source, kept):
+    for path in paths:
+        path.unlink(missing_ok=True)
+        for folder in path.parents:
+            if folder == source or folder in kept or not folder.is_dir() or any(folder.iterdir()):
+                break
+            folder.rmdir()
+
+
 def path_locations(path):
     return (Path(os.path.abspath(path)), comparison_path(path))
 
 
 def linked_path(path):
-    return path.is_symlink() or (os.name == "nt" and path.exists() and
-                                 path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    if path.is_symlink():
+        return True
+    if os.name != "nt" or not path.exists():
+        return False
+    try:
+        return bool(path.lstat().st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT)
+    except FileNotFoundError:
+        return False
 
 
 class PathChecks:
@@ -883,7 +973,11 @@ def validate_layout(args, found, ids, titles, source, platform, packages=None):
         protected_directories.add(identity)
         if package:
             package_directories.add(identity)
-        with os.scandir(tree) as entries:
+        try:
+            listing = os.scandir(tree)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        with listing as entries:
             for entry in entries:
                 path = tree / entry.name
                 directory = entry.is_dir()
@@ -957,13 +1051,30 @@ def prepare(title_id, found, entry, platform, build, work):
     package = found["package"]
     source = work / "input"
     stage_inputs(package, entry, source)
+    kept = staged_folders(source)
+    shipped = {library.stem.lower() for library in (build / "core/libs/libs").glob("*.prx")}
+    others = stage_other_modules(package, entry, source, kept, shipped)
     executable = work / (title_id + (".exe" if platform == "windows" else ""))
     relinker = build / "core/relinker" / ("relinker.exe" if platform == "windows" else "relinker")
-    with (work / "relink.log").open("w", encoding="utf-8") as log:
+    log_path = work / "relink.log"
+    with log_path.open("w", encoding="utf-8") as log:
         relinked = subprocess.run([str(relinker), *relink_args(entry, platform, host_is_intel()), str(source / "eboot.elf"), str(executable)],
                                   stdout=log, stderr=subprocess.STDOUT)
     if relinked.returncode != 0:
         return None
+    needed = needed_module_dirs(log_path.read_text(encoding="utf-8", errors="replace"), others) if others else []
+    for directory, paths in others.items():
+        if directory not in needed:
+            unstage(paths, source, kept)
+    if needed:
+        flags = [argument for directory in needed for argument in ("--module-dir", directory)]
+        with log_path.open("a", encoding="utf-8") as log:
+            log.write(f"Relinking with {' '.join(flags)}\n")
+            log.flush()
+            relinked = subprocess.run([str(relinker), *relink_args({**entry, "relink": [*flags, *entry.get("relink", [])]}, platform, host_is_intel()),
+                                       str(source / "eboot.elf"), str(executable)], stdout=log, stderr=subprocess.STDOUT)
+        if relinked.returncode != 0:
+            return None
     link_tree(package, work / "app0", {"sce_module"})
     libs = work / "libs"
     libs.mkdir()
@@ -989,6 +1100,8 @@ if os.name == "nt":
     kernel32.OpenProcess.restype = wintypes.HANDLE
     kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
     kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
     kernel32.QueryFullProcessImageNameW.argtypes = (wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD))
     kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE, *(ctypes.POINTER(ctypes.c_ulonglong),) * 4)
     kernel32.QueryInformationJobObject.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD, ctypes.c_void_p)
@@ -1045,7 +1158,7 @@ class Session:
     def process_ids(self):
         ids = self.job_process_ids()
         for pid in ids - self.handles.keys():
-            self.handles[pid] = kernel32.OpenProcess(0x1000, False, pid)
+            self.handles[pid] = kernel32.OpenProcess(0x101000, False, pid)
             self.images[pid] = self.image_path(self.handles[pid]) if self.handles[pid] else ""
         return ids
 
@@ -1116,7 +1229,7 @@ class Session:
             last = None
             for pid, handle in self.handles.items():
                 code, times = wintypes.DWORD(), [ctypes.c_ulonglong() for _ in range(4)]
-                if (handle and self.images[pid].startswith(self.owned) and kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) and code.value != 259
+                if (handle and self.images[pid].startswith(self.owned) and kernel32.WaitForSingleObject(handle, 0) == 0 and kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
                         and kernel32.GetProcessTimes(handle, *map(ctypes.byref, times)) and (last is None or times[0].value >= last[0])):
                     last = (times[0].value, code.value)
             if last:
@@ -1375,7 +1488,7 @@ def source_root(build):
 
 def git(root, *args):
     try:
-        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True)
+        done = subprocess.run(["git", "-C", str(root), *args], capture_output=True, text=True, encoding="utf-8", errors="replace")
     except OSError as error:
         raise SystemExit(f"cannot run git {' '.join(args)} in {root}: {error}")
     if done.returncode:
@@ -1414,11 +1527,93 @@ def write_summary(output, summary):
         staged.replace(target)
 
 
+def saved_smoke_group(runs):
+    samples = []
+    for run in runs:
+        fps = run.get("fps")
+        if run["outcome"] == "rendering" and type(fps) in (int, float) and 0 <= fps <= sys.float_info.max:
+            samples.append(float(fps))
+    samples.sort()
+    count = len(samples)
+    fps = {"count": count, "min": None, "median": None, "max": None}
+    if samples:
+        lower, upper = samples[(count - 1) // 2], samples[count // 2]
+        fps.update(min=samples[0], median=lower + (upper - lower) / 2, max=samples[-1])
+    return {"outcomes": [run["outcome"] for run in runs], "fps": fps}
+
+
+def saved_smoke_title(title):
+    if title is None:
+        return None
+    groups = {"cold": [], "warm": [], "unknown": []}
+    for run in title["runs"]:
+        cache = run.get("cache")
+        groups[cache if cache in ("cold", "warm") else "unknown"].append(run)
+    version = title.get("version")
+    return {"version": version if isinstance(version, str) else None,
+            "groups": {cache: saved_smoke_group(runs) for cache, runs in groups.items() if runs}}
+
+
+def render_saved_smoke_comparison(titles):
+    lines = ["FPS uses recorded samples from rendering runs. Cold and warm are saved run labels.", "",
+             "| Title | ID | Side | Version | Cache | Outcomes | FPS samples | Median FPS | FPS range |",
+             "| --- | --- | --- | --- | --- | --- | ---: | ---: | ---: |"]
+    for title_id, title in titles.items():
+        for side in ("baseline", "candidate"):
+            heading = [title["name"], title_id, side.capitalize()]
+            entry = title[side]
+            if entry is None:
+                row = heading + ["-", "-", "not recorded", "-", "-", "-"]
+                lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+                continue
+            for cache, group in entry["groups"].items():
+                outcomes = ", ".join(f"{name} {count}" for name, count in Counter(group["outcomes"]).items())
+                fps = group["fps"]
+                bounds = f"{display(fps['min'])} to {display(fps['max'])}" if fps["count"] else "-"
+                row = heading + [entry["version"] or "-", cache, outcomes,
+                                 f"{fps['count']}/{len(group['outcomes'])}", display(fps["median"]), bounds]
+                lines.append("| " + " | ".join(map(markdown_cell, row)) + " |")
+    return "\n".join(lines)
+
+
+def compare_saved_smoke_runs(argv):
+    parser = argparse.ArgumentParser(prog="title_run.py compare", description="Compare two saved smoke-run summaries.")
+    parser.add_argument("baseline", type=Path, help="baseline summary.json")
+    parser.add_argument("candidate", type=Path, help="candidate summary.json")
+    parser.add_argument("--json", action="store_true", help="print the comparison as JSON")
+    args = parser.parse_args(argv)
+    summaries = []
+    for path in (args.baseline, args.candidate):
+        try:
+            document = load_json(path.read_text(encoding="utf-8-sig"), path)
+            if isinstance(document, dict) and document.get("format") == "anyps5-performance-capture/1":
+                raise ValueError("expected a smoke-run summary, got a performance capture summary")
+            validate_comparison(document)
+        except (OSError, ValueError) as error:
+            parser.error(f"{path}: {error}")
+        summaries.append(document["titles"])
+    baseline, candidate = summaries
+    titles = {}
+    for title_id in sorted(baseline.keys() | candidate.keys()):
+        before, after = baseline.get(title_id), candidate.get(title_id)
+        titles[title_id] = {"name": (after or before)["name"], "baseline": saved_smoke_title(before),
+                            "candidate": saved_smoke_title(after)}
+    if args.json:
+        print(json.dumps({"format": "title-run-repeatability", "version": 1, "titles": titles}, indent=2, allow_nan=False))
+    else:
+        print(render_saved_smoke_comparison(titles))
+    return 0
+
+
 def run_cli(argv, capture_resources):
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8", errors="backslashreplace")
-    parser = argparse.ArgumentParser(description="Run titles repeatably and report each run's outcome.")
+    argv = sys.argv[1:] if argv is None else argv
+    if argv and argv[0] == "compare":
+        return compare_saved_smoke_runs(argv[1:])
+    parser = argparse.ArgumentParser(description="Run titles repeatably and report each run's outcome.",
+                                     epilog="Use %(prog)s compare --help to compare two saved summaries without running a title.")
     parser.add_argument("ids", nargs="*", help="title IDs to run (default: every title found)")
     parser.add_argument("--games", action="append", type=Path, required=True, help="directory searched for extracted packages")
     parser.add_argument("--build", type=Path, default=ROOT / "build")

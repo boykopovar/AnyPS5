@@ -1,7 +1,7 @@
 // Adapted from the LibreSSL 2.5.4 release tarball (libressl-2.5.4.tar.gz, sha256 107a5b522fbb8318d4c3be668075e5e607296f0a9255d71674caa94571336efa),
 // the version identified in docs/dev/debt/libSceLibreSsl.md, which corresponds to the openbsd
 // mirror commit 2e2c612066aa993717528a0249c15c51128d61cb. Source files used:
-//   crypto/bio/bss_sock.c - BIO_s_socket, sock_free
+//   crypto/bio/bss_sock.c - BIO_s_socket, sock_ctrl, sock_free
 //   crypto/bio/bio_lib.c - BIO_free_all
 // The original copyright and licence notices of those files follow unchanged.
 /* $OpenBSD: bss_sock.c,v 1.23 2014/07/11 08:44:47 jsing Exp $ */
@@ -122,12 +122,34 @@
 #include "prx/libSceLibreSsl/include/SslInternal.hpp"
 #include "prx/libc/include/Api.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include <cerrno>
+#include <cstddef>
 #include <cstdint>
 
 namespace {
 
 using LibreSsl::Bio;
 using LibreSsl::BioMethod;
+
+Bio ReadWritableSocketBio(Bio* bio, const char* caller) {
+    Bio guestBio{};
+    const int savedErrno = errno;
+    bool ok = false;
+    if (GuestCopyIn_nid_no_patch(&guestBio, bio, sizeof(guestBio))) {
+        const GuestArena::HostWrite write(bio, sizeof(*bio));
+        ok = write.Open() && GuestWritable_nid_no_patch(bio, sizeof(*bio));
+    }
+    errno = savedErrno;
+    if (!ok) NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+    return guestBio;
+}
+
+template <typename T>
+void WriteSocketBioField(Bio* bio, std::size_t offset, const T& value, const char* caller) {
+    if (!GuestCopyOut_nid_no_patch(reinterpret_cast<std::byte*>(bio) + offset, &value, sizeof(value)))
+        NotImplementedAt_nid_no_patch(caller, __FILE__, __LINE__);
+}
 
 int APS5_VABI SocketWrite_nid_no_patch(Bio*, const char*, int) {
     NotImplemented_nid_no_patch("BIO_s_socket write callback");
@@ -141,8 +163,29 @@ int APS5_VABI SocketPuts_nid_no_patch(Bio*, const char*) {
     NotImplemented_nid_no_patch("BIO_s_socket puts callback");
 }
 
-std::int64_t APS5_VABI SocketControl_nid_no_patch(Bio*, int, std::int64_t, void*) {
-    NotImplemented_nid_no_patch("BIO_s_socket control callback");
+std::int64_t APS5_VABI SocketControl_nid_no_patch(Bio* bio, int command, std::int64_t argument, void*) {
+    constexpr int CtrlGetClose = 8;
+    constexpr int CtrlSetClose = 9;
+    constexpr int CtrlFlush = 11;
+    constexpr int CtrlDup = 12;
+    constexpr int CtrlSetFd = 104;
+    constexpr int CtrlGetFd = 105;
+    const Bio guestBio = ReadWritableSocketBio(bio, __func__);
+    switch (command) {
+    case CtrlGetClose:
+        return guestBio.shutdown;
+    case CtrlSetClose:
+        WriteSocketBioField(bio, offsetof(Bio, shutdown), static_cast<int>(argument), __func__);
+        return 1;
+    case CtrlFlush:
+    case CtrlDup:
+        return 1;
+    case CtrlSetFd:
+    case CtrlGetFd:
+        NotImplemented_nid_no_patch("BIO_s_socket control: descriptor commands");
+    default:
+        return 0;
+    }
 }
 
 int APS5_VABI SocketCreate_nid_no_patch(Bio*) {
@@ -151,10 +194,11 @@ int APS5_VABI SocketCreate_nid_no_patch(Bio*) {
 
 int APS5_VABI SocketDestroy_nid_no_patch(Bio* bio) {
     if (!bio) return 0;
-    if (bio->shutdown) {
-        if (bio->initialized) NotImplemented_nid_no_patch("BIO_s_socket destroy callback: closing the descriptor");
-        bio->initialized = 0;
-        bio->flags = 0;
+    const Bio guestBio = ReadWritableSocketBio(bio, __func__);
+    if (guestBio.shutdown) {
+        if (guestBio.initialized) NotImplemented_nid_no_patch("BIO_s_socket destroy callback: closing the descriptor");
+        WriteSocketBioField(bio, offsetof(Bio, initialized), 0, __func__);
+        WriteSocketBioField(bio, offsetof(Bio, flags), 0, __func__);
     }
     return 1;
 }

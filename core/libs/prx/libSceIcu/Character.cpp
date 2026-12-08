@@ -1,5 +1,6 @@
 #include "prx/libSceIcu/libSceIcu.hpp"
 #include "prx/libSceIcu/Status.hpp"
+#include "prx/libc/include/GuestArena.hpp"
 #include <cerrno>
 #include <cstdint>
 
@@ -34,7 +35,11 @@ std::int32_t APS5_VABI u_getISOComment_nid_postfix(std::int32_t, char* destinati
     }
 
     if (updated != previous) {
-        const bool writable = GuestWritable_nid_no_patch(status, sizeof(updated));
+        bool writable = false;
+        {
+            const GuestArena::HostWrite write(status, sizeof(updated));
+            writable = write.Open() && GuestWritable_nid_no_patch(status, sizeof(updated));
+        }
         errno = savedErrno;
         if (!writable) NotImplementedAt_nid_no_patch(__func__, __FILE__, __LINE__);
     }
