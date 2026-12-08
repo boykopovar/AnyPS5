@@ -471,6 +471,23 @@ for (const [failure, detail, size, read] of [
     }
 }
 
+test('skip to content focuses the current view without navigating away from it', async t => {
+    const app = await setup(t, 'skip-content');
+    location.hash = '#configuration';
+    window.dispatchEvent(new Event('hashchange'));
+    const content = app.get('content');
+    content.scrollIntoView = t.mock.fn();
+    const click = Object.assign(new Event('click', {cancelable: true}), {button: 0});
+
+    app.get('skip-content').dispatchEvent(click);
+
+    assert.equal(click.defaultPrevented, true);
+    assert.equal(document.activeElement, content);
+    assert.equal(content.scrollIntoView.mock.callCount(), 1);
+    assert.equal(location.hash, '#configuration');
+    assert.equal(app.get('configuration').hidden, false);
+});
+
 test('a chord search result stays visible while changing its buttons in the open picker', async t => {
     const app = await setup(t, 'search-edit-chord');
     await app.importFile('input.ini', 'Screenshot = PAD:L1+R1\n');
