@@ -429,7 +429,7 @@ class ProgressHistoryTests(unittest.TestCase):
                 return {"done": 1, "total": 2, "percent": 50.0}
 
             def git_output(*args):
-                return b"current/prx/file.cpp\0current/opcodes.txt\0" if args[0] == "ls-tree" else b"archive"
+                return b"current/prx/file.cpp\0current/prx/notes-\xff.txt\0current/opcodes.txt\0" if args[0] == "ls-tree" else b"archive"
 
             with patch.multiple(progress, ROOT=root, PRX=current_prx, OPCODES=current_opcodes), \
                     patch.object(progress_history, "git", side_effect=git_output), \

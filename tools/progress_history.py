@@ -67,7 +67,7 @@ def measure(sha):
         progress.shader_scan.RECOMPILER.rstrip("/"),
         progress.shader_scan.AGC_DRIVER.rstrip("/"),
     ]
-    tree = git("ls-tree", "-rz", "--name-only", sha, "--", *candidate_paths).decode("utf-8").split("\0")
+    tree = git("ls-tree", "-rz", "--name-only", sha, "--", *candidate_paths).decode("utf-8", errors="surrogateescape").split("\0")
     tree = set(tree)
     required_paths = candidate_paths[:2]
     if any(not any(name == path or name.startswith(path + "/") for name in tree) for path in required_paths):
