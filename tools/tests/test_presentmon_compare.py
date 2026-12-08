@@ -134,8 +134,10 @@ class PresentMonCompareTests(unittest.TestCase):
         header, separator, rows = raw.partition(b"\r\n")
         self.assertTrue(separator)
         expected = list(presentmon_compare.presentmon_stream(raw, run))
-        self.assertEqual(list(presentmon_compare.presentmon_stream(header + separator * 2 + rows + separator, run)),
-                         expected)
+        first, between, remaining = rows.partition(separator)
+        self.assertTrue(between and remaining)
+        with_blanks = header + separator * 2 + first + separator * 2 + remaining + separator
+        self.assertEqual(list(presentmon_compare.presentmon_stream(with_blanks, run)), expected)
 
     def test_exact_window_and_intervals_from_selected_process_and_swapchain(self):
         runs = self.captured_pair()
