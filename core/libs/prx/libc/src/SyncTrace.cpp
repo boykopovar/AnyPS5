@@ -91,7 +91,7 @@ std::uint64_t NowMicros() {
 }
 
 std::size_t NameHome(std::uint64_t object) {
-    return static_cast<std::size_t>(((object >> 4) * 2654435761u) % NameCapacity);
+    return static_cast<std::size_t>(((object * 0x9E3779B97F4A7C15ull) >> 32) % NameCapacity);
 }
 
 void NoteName(const void* object, const char* name) {
