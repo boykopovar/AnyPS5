@@ -17,6 +17,10 @@ RESOLVERS = {
     "Graphics/src/CommandThunks.cpp": "ResolveCommandFunctions, the real entry points that only replay and demotion call",
 }
 
+LITERAL_EXEMPT = {
+    "Graphics/src/CommandCheckpoints.cpp": "hook keys of the checkpoint resolver, which sits under Context::lookup and VulkanDevice's DeviceFunction, so what it returns is thunked",
+}
+
 TYPED_SCOPES = {
     "Graphics/src/Draw.cpp": re.compile(r'^\w[^;{]*\brecordDrawCommandsImpl\('),
     "Graphics/src/Recorder.cpp": re.compile(r'^\w[^;{]*\bCommandState::(?:Set\w+|BindPipeline)\('),
@@ -80,13 +84,14 @@ def sources(root):
     return sorted(list((root / "Graphics").rglob("*.[ch]pp")) + list((root / "Execution").rglob("*.[ch]pp")))
 
 
-def problems(root, listed, resolvers, typed=None):
+def problems(root, listed, resolvers, typed=None, exempt=None):
     typed = typed or {}
+    exempt = exempt or {}
     messages = []
     for path in sources(root):
         name = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
-        missing = unlisted(text, listed)
+        missing = [] if name in exempt else unlisted(text, listed)
         if missing:
             messages.append(f"{name}: {', '.join(missing)} not in APS5_COMMANDS: a stream handle passed to it would reach the driver; add it to Graphics/include/CommandList.hpp")
         raw = unthunked_named(text)
@@ -106,6 +111,9 @@ def problems(root, listed, resolvers, typed=None):
         untyped = untyped_sites(text, header)
         if untyped:
             messages.append(f"{name}: a per-draw command resolved without the batch's command table (lines {', '.join(map(str, untyped))}): record it through Context::ForBatch(functions, ...) or Context::ForBatch(context.BatchFor(functions), ...)")
+    for name in sorted(exempt):
+        if not (root / name).exists():
+            messages.append(f"{name}: listed in LITERAL_EXEMPT but missing")
     for name in sorted(resolvers):
         path = root / name
         if not path.exists():
@@ -167,7 +175,7 @@ class RulesTest(unittest.TestCase):
 class DriverTreeTest(unittest.TestCase):
     def test_every_command_resolves_through_a_thunk(self):
         listed = listed_commands(COMMAND_LIST.read_text(encoding="utf-8"))
-        messages = problems(DRIVER, listed, RESOLVERS, TYPED_SCOPES)
+        messages = problems(DRIVER, listed, RESOLVERS, TYPED_SCOPES, LITERAL_EXEMPT)
         self.assertEqual(messages, [], "\n".join(messages))
 
 

@@ -1,4 +1,6 @@
 if(BUILD_TESTING)
+    add_test(NAME agc_driver_sampled_depth_htile_precollect COMMAND agc_driver_depth_plane_sampling_tests --sampled-metadata-only)
+    set_tests_properties(agc_driver_sampled_depth_htile_precollect PROPERTIES FAIL_REGULAR_EXPRESSION "its texels are read as stored" SKIP_RETURN_CODE 77 TIMEOUT 120)
     add_test(NAME agc_driver_depth_plane_sampling_evicting COMMAND agc_driver_depth_plane_sampling_tests --evicting)
     set_tests_properties(agc_driver_depth_plane_sampling_evicting PROPERTIES ENVIRONMENT "APS5_DEPTH_PLANE_COPY_MIB=1" SKIP_RETURN_CODE 77 TIMEOUT 120)
     add_test(NAME agc_driver_depth_plane_sampling_unimported COMMAND agc_driver_depth_plane_sampling_tests --require-write-watch)
@@ -9,7 +11,7 @@ if(BUILD_TESTING)
     set_tests_properties(agc_driver_depth_plane_sampling_streamed_secondaries PROPERTIES ENVIRONMENT "APS5_PARALLEL_ATLAS=1" SKIP_RETURN_CODE 77 TIMEOUT 30
             FAIL_REGULAR_EXPRESSION "SYNC-HAZARD-|VUID-|was not found but was requested by env var VK_INSTANCE_LAYERS")
     if(WIN32)
-        set_tests_properties(agc_driver_depth_plane_sampling_evicting agc_driver_depth_plane_sampling_unimported agc_driver_depth_plane_sampling_per_use agc_driver_depth_plane_sampling_streamed_secondaries PROPERTIES ENVIRONMENT_MODIFICATION
+        set_tests_properties(agc_driver_sampled_depth_htile_precollect agc_driver_depth_plane_sampling_evicting agc_driver_depth_plane_sampling_unimported agc_driver_depth_plane_sampling_per_use agc_driver_depth_plane_sampling_streamed_secondaries PROPERTIES ENVIRONMENT_MODIFICATION
             "PATH=path_list_prepend:$<TARGET_FILE_DIR:libc>")
     endif()
 endif()

@@ -72,6 +72,19 @@ class WindowParsing(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 performance_capture.parse_window(value)
 
+    def test_invalid_windows_name_the_rule_they_break(self):
+        maximum = performance_capture.UINT64_MAX
+        for value, message in (("1.0:2", "window must be <start>:<length> in whole decimal numbers"),
+                               (None, "window must be <start>:<length> in whole decimal numbers"),
+                               ("1" * 21 + ":1", "window start and length must fit uint64"),
+                               ("0:" + "9" * 21, "window start and length must fit uint64"),
+                               (f"{maximum + 1}:1", "window start must fit uint64 and length must be between 1 and uint64 max"),
+                               ("1:0", "window start must fit uint64 and length must be between 1 and uint64 max")):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError) as raised:
+                    performance_capture.parse_window(value)
+                self.assertEqual(str(raised.exception), message)
+
 
 class CaptureEnvironment(unittest.TestCase):
     def test_pad_recording_is_removed_while_replay_is_retained(self):
@@ -128,6 +141,20 @@ class CaptureEnvironment(unittest.TestCase):
                                            ({}, {}, "other", (1, 2)), ({}, {}, "frames", (True, 1))):
             with self.subTest(base=base, extra=extra, kind=kind), self.assertRaises(ValueError):
                 performance_capture.clean_environment(base, extra, ".", kind, window)
+
+    def test_invalid_environment_names_the_rule_it_breaks(self):
+        for base, extra, kind, window, message in (
+                ({}, {}, "other", (1, 2), "window kind must be frames or seconds"),
+                ({}, {}, "frames", (True, 1), "window must contain its parsed start and length"),
+                ({}, {}, "seconds", (1, 2, 3), "window must contain its parsed start and length"),
+                ({}, {}, "frames", (1, 0), "window start must fit uint64 and length must be between 1 and uint64 max"),
+                ([("PATH", "runtime")], {}, "frames", (1, 2), "environment must map names to strings"),
+                ({}, {"A=B": "x"}, "frames", (1, 2), "environment must contain valid string names and values"),
+                ({}, {"A": "x\x00"}, "frames", (1, 2), "environment must contain valid string names and values")):
+            with self.subTest(base=base, extra=extra, kind=kind, window=window):
+                with self.assertRaises(ValueError) as raised:
+                    performance_capture.clean_environment(base, extra, ".", kind, window)
+                self.assertEqual(str(raised.exception), message)
 
 
 class CompletedCapture(CaptureFixture):
@@ -332,6 +359,24 @@ class BoundsAndLinks(CaptureFixture):
                     raise
                 self.assertEqual(self.capture_fixture()["state"], "invalid")
                 self.assertEqual(self.capture_fixture(metadata_only=True)["state"], "invalid")
+
+    def test_capture_directory_reached_through_a_junction_rejected(self):
+        if os.name != "nt":
+            self.skipTest("junctions are Windows-only")
+        import _winapi
+        self.write_summary()
+        self.write_trace()
+        self.assertEqual(self.capture_fixture()["state"], "complete")
+        links = tempfile.TemporaryDirectory()
+        self.addCleanup(links.cleanup)
+        link = Path(links.name).resolve() / "link"
+        _winapi.CreateJunction(str(self.directory), str(link))
+        self.addCleanup(os.rmdir, link)
+        for metadata_only in (False, True):
+            with self.subTest(metadata_only=metadata_only):
+                result = performance_capture.inspect_capture(link, "frames", (3, 2), "PPSA00001", "01.000.000", metadata_only)
+                self.assertEqual(result["state"], "invalid")
+                self.assertIn("reparse points", result["reason"])
 
 
 class LossEvidence(CaptureFixture):

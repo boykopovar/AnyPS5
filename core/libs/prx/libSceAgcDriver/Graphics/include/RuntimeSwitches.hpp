@@ -35,6 +35,7 @@ enum class RuntimeSwitch : std::size_t {
     QuiescedSegments,
     DirectBatches,
     NoStreamedPushDescriptors,
+    NoFinisherPrepare,
     NoWideTableCopyHle,
     NoSampledLookupMemo,
     NoDccMipFastClear,
@@ -43,6 +44,8 @@ enum class RuntimeSwitch : std::size_t {
     NoPendingWriteBlocks,
     VerifyPendingWriteBlocks,
     NoSnapshotDigest,
+    NoHashedRecordIndices,
+    WindowSelects,
     Count,
 };
 
