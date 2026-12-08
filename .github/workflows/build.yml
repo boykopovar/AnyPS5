@@ -1001,7 +1001,7 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           BASE: ${{ needs.eligibility.outputs.sha }}
-        run: git diff --name-only -z "$BASE" HEAD -- > changed.txt
+        run: git diff --no-renames --name-only -z "$BASE" HEAD -- > changed.txt
       - name: Build and run changed core/libs tests
         if: github.event_name == 'pull_request'
         shell: cmd

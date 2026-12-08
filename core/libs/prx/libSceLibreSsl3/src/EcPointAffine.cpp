@@ -96,6 +96,19 @@ std::vector<unsigned char> Coordinate(const LibreSsl3Bignum* number, const EcGro
     return encoded;
 }
 
+bool WritableBignum(const LibreSsl3Bignum* record, std::size_t needed) {
+    LibreSsl3Bignum local{};
+    const int savedErrno = errno;
+    const bool writable = GuestWritable_nid_no_patch(const_cast<LibreSsl3Bignum*>(record), sizeof(*record));
+    const bool readable = writable && GuestCopyIn_nid_no_patch(&local, record, sizeof(local));
+    errno = savedErrno;
+    if (!readable) return false;
+    if (!local.data) return true;
+    const std::size_t limbs = local.capacity > 0 ? static_cast<std::size_t>(local.capacity) : 0u;
+    const std::size_t span = limbs > needed ? limbs : needed;
+    return span == 0u || GuestWritable_nid_no_patch(local.data, span * sizeof(std::uint64_t));
+}
+
 }
 
 extern "C" {
@@ -118,6 +131,9 @@ int APS5_VABI EC_POINT_get_affine_coordinates_GFp_nid_postfix(const EcGroup* gro
             &written, encoded.data(), encoded.size()) != 0 ||
         written != encoded.size())
         return 0;
+    const std::size_t needed = (size + sizeof(std::uint64_t) - 1) / sizeof(std::uint64_t);
+    if (x && !WritableBignum(x, needed)) NotImplemented_nid_no_patch(__func__);
+    if (y && !WritableBignum(y, needed)) NotImplemented_nid_no_patch(__func__);
     if (x && !BN_bin2bn_nid_postfix(encoded.data() + 1, static_cast<int>(size),
                  reinterpret_cast<Bignum*>(x)))
         return 0;

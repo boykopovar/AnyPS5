@@ -331,6 +331,86 @@ int main() {
     std::memcpy(shortLinear.data() + 12, &tooShort, sizeof(tooShort));
     ExpectError("utrie_swap linear Latin-1 too short", utrie_swap_nid_postfix, ds, shortLinear, -1, U_INVALID_FORMAT_ERROR, "");
     ExpectError("utrie_swap null swapper", utrie_swap_nid_postfix, nullptr, trie, static_cast<std::int32_t>(trie.size()), U_ILLEGAL_ARGUMENT_ERROR, "");
+
+    const std::string cnv = j + "/charset/src/main/resources/com/ibm/icu/impl/data/icudata/";
+    struct Converter {
+        const char* file;
+        std::uint8_t charset;
+        std::int32_t size;
+        std::uint64_t hash;
+    };
+    const Converter converters[] = {
+        {"ibm-37_P100-1995", U_ASCII_FAMILY, 2802, 0x9a1902eb5c293ddfull},
+        {"ibm-37_P100-1995", U_EBCDIC_FAMILY, 2802, 0x66af671373027718ull},
+        {"gsm-03.38-2009", U_ASCII_FAMILY, 3200, 0x1dc7e48dee46c222ull},
+        {"jisx-212", U_ASCII_FAMILY, 71484, 0x67d4a85f52dae050ull},
+        {"lmb-excp", U_ASCII_FAMILY, 11532, 0xc8046011d73f6964ull},
+        {"cns-11643-1992", U_ASCII_FAMILY, 116068, 0x53803d1f315e0e83ull},
+        {"icu-internal-compound-t", U_ASCII_FAMILY, 320932, 0xd5c1b746dd1cc5d3ull},
+        {"gb18030-2022", U_ASCII_FAMILY, 233024, 0x3e95b1403245fb0cull},
+        {"euc-jp-2007", U_ASCII_FAMILY, 97268, 0x38c014c9a29008f2ull},
+        {"ibm-964_P110-1999", U_ASCII_FAMILY, 150372, 0xdd97bb614031bccaull},
+        {"ibm-930_P120-1999", U_ASCII_FAMILY, 99780, 0xcd232731942d651eull},
+        {"ibm-930_P120-1999", U_EBCDIC_FAMILY, 99780, 0x936adf71de2b6e15ull},
+        {"ibm-937_P110-1999", U_ASCII_FAMILY, 1268, 0x6e7d979f74f47216ull},
+    };
+    for (const Converter& converter : converters) {
+        const std::string label = std::string("ucnv_swap ") + converter.file + (converter.charset == U_EBCDIC_FAMILY ? " ebcdic" : "");
+        Expect(label.c_str(), ucnv_swap_nid_postfix, Load(cnv + converter.file + ".cnv"), true, converter.charset, converter.size, converter.hash);
+    }
+
+    const auto jis = Load(cnv + "jisx-212.cnv");
+    const auto lmb = Load(cnv + "lmb-excp.cnv");
+    const auto sbcs = Load(cnv + "ibm-37_P100-1995.cnv");
+    const auto jisFull = static_cast<std::int32_t>(jis.size());
+    ds = Open(true, false, U_ASCII_FAMILY);
+    const std::string notCnv = " is not recognized as an ICU .cnv conversion table\n";
+    const std::string aliasesMessage = "ucnv_swap(): data format 43.76.41.6c (format version 03.00)" + notCnv;
+    ExpectError("ucnv_swap aliases", ucnv_swap_nid_postfix, ds, aliases, static_cast<std::int32_t>(aliases.size()), U_UNSUPPORTED_ERROR, aliasesMessage);
+    ExpectError("ucnv_swap aliases preflight", ucnv_swap_nid_postfix, ds, aliases, -1, U_UNSUPPORTED_ERROR, aliasesMessage);
+    auto version = jis;
+    version[17] = 1;
+    const std::string versionMessage = "ucnv_swap(): data format 63.6e.76.74 (format version 06.01)" + notCnv;
+    ExpectError("ucnv_swap version", ucnv_swap_nid_postfix, ds, version, jisFull, U_UNSUPPORTED_ERROR, versionMessage);
+    ExpectError("ucnv_swap version preflight", ucnv_swap_nid_postfix, ds, version, -1, U_UNSUPPORTED_ERROR, versionMessage);
+    ExpectError("ucnv_swap truncated header", ucnv_swap_nid_postfix, ds, jis, 28, U_INDEX_OUTOFBOUNDS_ERROR,
+        "udata_swapDataHeader(): header size mismatch - headerSize 144 infoSize 20 length 28\n");
+    ExpectError("ucnv_swap short table", ucnv_swap_nid_postfix, ds, jis, 194, U_INDEX_OUTOFBOUNDS_ERROR,
+        "ucnv_swap(): too few bytes (50 after header) for an ICU .cnv conversion table\n");
+    ExpectError("ucnv_swap short MBCS header", ucnv_swap_nid_postfix, ds, jis, 264, U_INDEX_OUTOFBOUNDS_ERROR,
+        "ucnv_swap(): too few bytes (20 after headers) for an ICU MBCS .cnv conversion table\n");
+    auto mbcsVersion = jis;
+    mbcsVersion[244] = 3;
+    const std::string mbcsVersionMessage = "ucnv_swap(): unsupported _MBCSHeader.version 3.4\n";
+    ExpectError("ucnv_swap MBCS version", ucnv_swap_nid_postfix, ds, mbcsVersion, jisFull, U_UNSUPPORTED_ERROR, mbcsVersionMessage);
+    ExpectError("ucnv_swap MBCS version preflight", ucnv_swap_nid_postfix, ds, mbcsVersion, -1, U_UNSUPPORTED_ERROR, mbcsVersionMessage);
+    auto outputType = jis;
+    outputType[271] = 7;
+    const std::string outputTypeMessage = "ucnv_swap(): unsupported MBCS output type 0x7\n";
+    ExpectError("ucnv_swap output type", ucnv_swap_nid_postfix, ds, outputType, jisFull, U_UNSUPPORTED_ERROR, outputTypeMessage);
+    ExpectError("ucnv_swap output type preflight", ucnv_swap_nid_postfix, ds, outputType, -1, U_UNSUPPORTED_ERROR, outputTypeMessage);
+    auto smallSbcs = sbcs;
+    smallSbcs[244] = 5;
+    smallSbcs[245] = 3;
+    smallSbcs[279] = 0x48;
+    const std::string smallMessage = "ucnv_swap(): unsupported combination of makeconv --small with SBCS\n";
+    ExpectError("ucnv_swap small SBCS", ucnv_swap_nid_postfix, ds, smallSbcs, static_cast<std::int32_t>(smallSbcs.size()), U_UNSUPPORTED_ERROR,
+        smallMessage);
+    ExpectError("ucnv_swap small SBCS preflight", ucnv_swap_nid_postfix, ds, smallSbcs, -1, U_UNSUPPORTED_ERROR, smallMessage);
+    ExpectError("ucnv_swap extension short header", ucnv_swap_nid_postfix, ds, lmb, 284, U_INDEX_OUTOFBOUNDS_ERROR,
+        "ucnv_swap(): too few bytes (40 after headers) for an ICU MBCS .cnv conversion table with extension data\n");
+    ExpectError("ucnv_swap short MBCS tables", ucnv_swap_nid_postfix, ds, jis, 284, U_INDEX_OUTOFBOUNDS_ERROR,
+        "ucnv_swap(): too few bytes (40 after headers) for an ICU MBCS .cnv conversion table\n");
+    ExpectError("ucnv_swap truncated MBCS", ucnv_swap_nid_postfix, ds, jis, 70000, U_INDEX_OUTOFBOUNDS_ERROR,
+        "ucnv_swap(): too few bytes (69756 after headers) for an ICU MBCS .cnv conversion table\n");
+    ExpectError("ucnv_swap truncated extension", ucnv_swap_nid_postfix, ds, lmb, 11000, U_INDEX_OUTOFBOUNDS_ERROR,
+        "ucnv_swap(): too few bytes (10756 after headers) for an ICU MBCS .cnv conversion table with extension data\n");
+    ExpectError("ucnv_swap null swapper", ucnv_swap_nid_postfix, nullptr, jis, jisFull, U_ILLEGAL_ARGUMENT_ERROR, "");
+    std::vector<std::uint8_t> untouchedCnv(jis.size(), 0xa5);
+    status = U_BUFFER_OVERFLOW_ERROR;
+    Require(ucnv_swap_nid_postfix(ds, jis.data(), jisFull, untouchedCnv.data(), &status) == 0, "ucnv_swap ran after a failure");
+    Require(status == U_BUFFER_OVERFLOW_ERROR && untouchedCnv[0] == 0xa5, "ucnv_swap changed state after a failure");
+    Require(!Mismatch, "a guest callback received the host swapper or context during ucnv_swap");
     udata_closeSwapper(Reference);
     return 0;
 }
