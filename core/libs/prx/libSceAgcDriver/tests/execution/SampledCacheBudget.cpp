@@ -1534,6 +1534,7 @@ std::optional<std::uint64_t> ReportedField(const std::string& text, std::string_
 bool TestSampledBudgetPressure(Context context, bool zeroReread) {
     const auto heap = LargestDeviceLocalHeap(context.memory);
     Require(heap.has_value(), "the pressure fixture needs a device-local heap");
+    context.memory.memoryHeaps[*heap].size = std::max<VkDeviceSize>(context.memory.memoryHeaps[*heap].size, 16 * GiB);
     const auto* memoryTypes = context.memory.memoryTypes;
     const auto count = std::min<std::uint32_t>(context.memory.memoryTypeCount, VK_MAX_MEMORY_TYPES);
     if (std::none_of(memoryTypes, memoryTypes + count, [&](const auto& type) { return type.heapIndex == *heap && (type.propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) == 0; })) {
