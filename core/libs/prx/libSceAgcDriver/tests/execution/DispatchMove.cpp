@@ -63,6 +63,12 @@ alignas(256) constexpr std::array<std::uint32_t, 15> Code{
     0xbf810000u,
 };
 
+alignas(256) constexpr auto UnsignedShortCode = [] {
+    auto code = Code;
+    code[4] = 0xe0281000u;
+    return code;
+}();
+
 alignas(256) constexpr std::array<std::uint32_t, 16> ScalarCode{
     Vop2(0x1au, 1u, 0x82u, 0u),
     0xf4080100u, 0xfa000000u,
@@ -329,24 +335,24 @@ void RunUnalignedVectorTests(AgcDriver::VulkanDevice& device, const GuestBlock& 
     const auto* bytes = reinterpret_cast<const std::uint8_t*>(guest.InputC());
     const auto expect = [&](std::uint32_t shift, const std::string& what) {
         for (std::uint32_t tid = 0; tid < Threads; ++tid) {
-            std::uint32_t value = 0;
+            std::uint16_t value = 0;
             std::memcpy(&value, bytes + shift + tid * 4u, sizeof(value));
             Require(guest.OutputO()[tid] == value + Constant, "dispatch move: " + what + ": lane " + std::to_string(tid) + " is " + Hex(guest.OutputO()[tid]) + ", expected " + Hex(value + Constant));
         }
     };
-    const auto compiled = Compile(device, bytes + 2, Bytes - 4u, guest.OutputO());
+    const auto compiled = Compile(device, bytes + 2, Bytes - 4u, guest.OutputO(), UnsignedShortCode);
     Reset(guest.OutputO());
-    Run(device, compiled, bytes + 2, Bytes - 4u, guest.OutputO(), true);
+    Run(device, compiled, bytes + 2, Bytes - 4u, guest.OutputO(), true, nullptr, UnsignedShortCode);
     expect(2, "a vector load through a V# two bytes past a DWORD");
     const auto start = AgcDriver::VulkanDevice::DispatchMoveCounts();
     Reset(guest.OutputO());
-    Run(device, compiled, bytes + 1, Bytes - 4u, guest.OutputO(), true);
+    Run(device, compiled, bytes + 1, Bytes - 4u, guest.OutputO(), true, nullptr, UnsignedShortCode);
     expect(1, "a vector load after its buffer moved from two bytes to one byte past a DWORD");
     const auto moved = Since(start);
     Print("a vector input moved between two unaligned bases", moved);
     if (templates) Require(moved.checked == 1 && moved.moved == 0 && moved.refused == 1, "dispatch move: the copy of a template from a base two bytes past a DWORD onto one a byte past it was not refused");
     Reset(guest.OutputO());
-    Run(device, compiled, bytes + 2, Bytes - 4u, guest.OutputO(), true);
+    Run(device, compiled, bytes + 2, Bytes - 4u, guest.OutputO(), true, nullptr, UnsignedShortCode);
     expect(2, "a vector load back at the base two bytes past a DWORD");
 }
 
