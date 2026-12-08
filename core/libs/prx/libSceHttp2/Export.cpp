@@ -19,6 +19,7 @@
 #include <deque>
 #include <type_traits>
 #include <unordered_map>
+#include <vector>
 
 static constexpr int ERROR_INVALID_ID = static_cast<int>(0x817B1100);
 static constexpr int ERROR_NULL_POINTER = static_cast<int>(0x817B1225);
@@ -48,6 +49,9 @@ struct Http2Handle {
     std::shared_ptr<Http2::Request> transport;
     std::shared_ptr<Http2::Capacity> capacity;
     bool webSocket = false;
+    bool hasCompletion = false;
+    std::size_t ownerIndex = ~std::size_t{0};
+    std::vector<int> children;
 };
 
 static std::atomic<int> g_nextHandle{1};
@@ -64,18 +68,40 @@ static Http2Handle* FindAnyHandle(int id) {
     return entry != g_handles.end() ? &entry->second : nullptr;
 }
 
-static void ReleaseOwnedHandles(int owner) {
-    for (;;) {
-        auto child = g_handles.end();
-        for (auto entry = g_handles.begin(); entry != g_handles.end(); ++entry) {
-            if (entry->second.owner == owner) { child = entry; break; }
-        }
-        if (child == g_handles.end()) return;
-        const int id = child->first;
-        ReleaseOwnedHandles(id);
-        auto& handle = g_handles.at(id);
-        if (handle.transport) handle.transport->Stop();
-        {
+static void AttachChild(int owner, int childId) {
+    if (auto* parent = FindAnyHandle(owner)) {
+        if (auto* child = FindAnyHandle(childId)) child->ownerIndex = parent->children.size();
+        parent->children.push_back(childId);
+    }
+}
+
+static void DetachChild(int owner, int childId) {
+    auto* parent = FindAnyHandle(owner);
+    auto* child = FindAnyHandle(childId);
+    if (!parent || !child) return;
+    const std::size_t i = child->ownerIndex;
+    if (i >= parent->children.size() || parent->children[i] != childId) return;
+    const int swappedId = parent->children.back();
+    parent->children[i] = swappedId;
+    parent->children.pop_back();
+    if (swappedId != childId) {
+        if (auto* swapped = FindAnyHandle(swappedId)) swapped->ownerIndex = i;
+    }
+    child->ownerIndex = ~std::size_t{0};
+}
+
+static void ReleaseOwnedHandles(int owner, bool terminated) {
+    auto* ownerHandle = FindAnyHandle(owner);
+    if (!ownerHandle || ownerHandle->children.empty()) return;
+    std::vector<int> children = std::move(ownerHandle->children);
+    ownerHandle->children.clear();
+    for (const int id : children) {
+        if (FindAnyHandle(id) == nullptr) continue;
+        ReleaseOwnedHandles(id, terminated);
+        auto* current = FindAnyHandle(id);
+        if (current == nullptr) continue;
+        if (current->transport) current->transport->Stop(terminated);
+        if (current->hasCompletion) {
             std::lock_guard lock(g_completionsMutex);
             g_completions.erase(id);
         }
@@ -113,6 +139,7 @@ static int CompleteAsync(const char* function, int req_id, const void* postData,
     Http2AsyncResult completion{};
     completion.req_id = req_id;
     completion.result = result;
+    handle->hasCompletion = true;
     g_completions[req_id].push_back(completion);
     return 0;
 }
@@ -181,6 +208,20 @@ static std::shared_ptr<Http2::Request> Transport(int id, bool create) {
     return handle->transport;
 }
 
+static std::shared_ptr<Http2::Request> ReadyTransport(int req_id, int& status) {
+    std::lock_guard lock(g_handlesMutex);
+    const auto* handle = FindHandle(req_id, Http2Kind::Request);
+    if (!handle) {
+        status = ERROR_INVALID_ID;
+        return nullptr;
+    }
+    if (!handle->transport) {
+        status = ERROR_NOT_CONNECTED;
+        return nullptr;
+    }
+    return handle->transport;
+}
+
 
 extern "C" {
 
@@ -205,6 +246,7 @@ int APS5_VABI sceHttp2CreateRequestWithURL(int tmpl_id, const char* method, cons
     handle.url = url;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
+    AttachChild(tmpl_id, id);
     return id;
 }
 
@@ -222,6 +264,7 @@ int APS5_VABI sceHttp2CreateTemplate(int lib_http2_ctx_id, const char* user_agen
     handle.settings.userAgent = user_agent;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
+    AttachChild(lib_http2_ctx_id, id);
     return id;
 }
 
@@ -229,26 +272,32 @@ int APS5_VABI sceHttp2DeleteRequest(int req_id) {
     std::lock_guard lock(g_handlesMutex);
     auto* handle = FindHandle(req_id, Http2Kind::Request);
     if (!handle) return ERROR_INVALID_ID;
-    if (handle->transport) handle->transport->Stop();
-    {
+    const int owner = handle->owner;
+    if (handle->transport) handle->transport->Stop(false);
+    if (handle->hasCompletion) {
         std::lock_guard completionsLock(g_completionsMutex);
         g_completions.erase(req_id);
     }
+    DetachChild(owner, req_id);
     g_handles.erase(req_id);
     return 0;
 }
 
 int APS5_VABI sceHttp2DeleteTemplate(int tmpl_id) {
     std::lock_guard lock(g_handlesMutex);
-    if (!FindHandle(tmpl_id, Http2Kind::Template)) return ERROR_INVALID_ID;
-    ReleaseOwnedHandles(tmpl_id);
+    const auto* tmpl = FindHandle(tmpl_id, Http2Kind::Template);
+    if (!tmpl) return ERROR_INVALID_ID;
+    const int owner = tmpl->owner;
+    ReleaseOwnedHandles(tmpl_id, false);
+    DetachChild(owner, tmpl_id);
     g_handles.erase(tmpl_id);
     return 0;
 }
 
 int APS5_VABI sceHttp2GetAllResponseHeaders(int req_id, char** header, size_t* header_size) {
-    const auto request = Transport(req_id, false);
-    return request ? request->Headers(header, header_size) : ERROR_INVALID_ID;
+    int status = 0;
+    const auto request = ReadyTransport(req_id, status);
+    return request ? request->Headers(header, header_size) : status;
 }
 
 int APS5_VABI sceHttp2GetAllTrailingHeaders(int req_id, char** header, size_t* header_size) {
@@ -257,13 +306,19 @@ int APS5_VABI sceHttp2GetAllTrailingHeaders(int req_id, char** header, size_t* h
 }
 
 int APS5_VABI sceHttp2GetResponseContentLength(int req_id, int* result, uint64_t* content_length) {
-    const auto request = Transport(req_id, false);
-    return request ? request->ContentLength(result, content_length) : ERROR_INVALID_ID;
+    int status = 0;
+    const auto request = ReadyTransport(req_id, status);
+    return request ? request->ContentLength(result, content_length) : status;
 }
 
 int APS5_VABI sceHttp2GetStatusCode(int req_id, int* status_code) {
     const auto request = Transport(req_id, false);
-    return request ? request->Status(status_code) : ERROR_INVALID_ID;
+    if (!request) return ERROR_INVALID_ID;
+    if (!status_code) return request->Status(status_code);
+    int status = 0;
+    const int result = request->Status(&status);
+    if (result != 0) return result;
+    return Http2Guest::Store(status_code, status) ? 0 : ERROR_NULL_POINTER;
 }
 
 int APS5_VABI sceHttp2Init(int libnet_mem_id, int libssl_ctx_id, size_t pool_size, int max_concurrent_request) {
@@ -334,7 +389,7 @@ int APS5_VABI sceHttp2SetRedirectCallback(int id, Http2RedirectCallback cb_func,
     return Update(id, __func__, [&](auto& settings) {
         settings.redirectCallback = cb_func;
         settings.redirectArgument = user_arg;
-    });
+    }, true);
 }
 
 int APS5_VABI sceHttp2SetRequestContentLength(int id, uint64_t content_length) {
@@ -356,10 +411,24 @@ int APS5_VABI sceHttp2SetSendTimeOut(int id, uint32_t usec) {
 }
 
 int APS5_VABI sceHttp2SetSslCallback(int id, HttpsCallback cb_func, void* user_arg) {
+    {
+        std::lock_guard lock(g_handlesMutex);
+        if (FindHandle(id, Http2Kind::CookieBox)) return ERROR_INVALID_ID;
+    }
     return Update(id, __func__, [&](auto& settings) {
         settings.sslCallback = cb_func;
         settings.sslArgument = user_arg;
     });
+}
+
+int APS5_VABI sceHttp2SetStripGZIPHeadersEnabled(int id, int enable) {
+    {
+        std::lock_guard lock(g_handlesMutex);
+        if (FindHandle(id, Http2Kind::Context)) return ERROR_INVALID_ID;
+        const auto* request = FindHandle(id, Http2Kind::Request);
+        if (request && request->transport) return 0;
+    }
+    return Update(id, __func__, [&](auto& settings) { settings.stripGzipHeaders = enable != 0; });
 }
 
 int APS5_VABI sceHttp2SetTimeOut(int id, uint32_t usec) {
@@ -370,6 +439,7 @@ int APS5_VABI sceHttp2SetTimeOut(int id, uint32_t usec) {
 }
 
 int APS5_VABI sceHttp2SslDisableOption(int id, uint32_t ssl_flags) {
+    if (ssl_flags & 0xffffdf40u) return ERROR_INVALID_VALUE;
     return Update(id, __func__, [&](auto& settings) {
         if (ssl_flags & ~0x3du) NotImplemented_nid_no_patch("sceHttp2SslDisableOption");
         settings.verifyFlags &= ~ssl_flags;
@@ -377,6 +447,7 @@ int APS5_VABI sceHttp2SslDisableOption(int id, uint32_t ssl_flags) {
 }
 
 int APS5_VABI sceHttp2SslEnableOption(int id, uint32_t ssl_flags) {
+    if (ssl_flags & 0xffffde40u) return ERROR_INVALID_VALUE;
     return Update(id, __func__, [&](auto& settings) {
         if (ssl_flags & ~0x3du) NotImplemented_nid_no_patch("sceHttp2SslEnableOption");
         settings.verifyFlags |= ssl_flags;
@@ -390,7 +461,7 @@ int APS5_VABI sceHttp2SetMinSslVersion(int id, uint32_t ssl_version) {
 int APS5_VABI sceHttp2Term(int lib_http2_ctx_id) {
     std::lock_guard lock(g_handlesMutex);
     if (!FindHandle(lib_http2_ctx_id, Http2Kind::Context)) return ERROR_INVALID_ID;
-    ReleaseOwnedHandles(lib_http2_ctx_id);
+    ReleaseOwnedHandles(lib_http2_ctx_id, true);
     g_handles.erase(lib_http2_ctx_id);
     return 0;
 }
@@ -407,7 +478,8 @@ int APS5_VABI sceHttp2WaitAsync(int req_id, Http2AsyncResult* result, uint32_t* 
         std::lock_guard lock(g_completionsMutex);
         const auto pending = g_completions.find(req_id);
         if (pending != g_completions.end() && !pending->second.empty()) {
-            *result = pending->second.front();
+            const Http2AsyncResult completed = pending->second.front();
+            if (!Http2Guest::Store(result, completed)) return ERROR_NULL_POINTER;
             pending->second.pop_front();
             return 0;
         }
@@ -428,10 +500,13 @@ int APS5_VABI sceHttp2GetMemoryPoolStats(int lib_http2_ctx_id, Http2MemoryPoolSt
     const auto* context = FindHandle(lib_http2_ctx_id, Http2Kind::Context);
     if (!context) {
         Http2MemoryPoolStats zero{};
+        std::memset(&zero, 0, sizeof(zero));
         if (!GuestCopyOut_nid_no_patch(stats, &zero, sizeof(zero))) return ERROR_NULL_POINTER;
         return ERROR_INVALID_ID;
     }
-    Http2MemoryPoolStats localStats{context->poolSize, 0, 0, 0};
+    Http2MemoryPoolStats localStats{};
+    std::memset(&localStats, 0, sizeof(localStats));
+    localStats.pool_size = context->poolSize;
     if (!GuestCopyOut_nid_no_patch(stats, &localStats, sizeof(localStats))) return ERROR_NULL_POINTER;
     return 0;
 }
@@ -515,6 +590,7 @@ int APS5_VABI sceHttp2WebSocketCreateRequest(std::int32_t templateId, const char
     handle.webSocket = true;
     const int id = g_nextHandle.fetch_add(1, std::memory_order_relaxed);
     g_handles.emplace(id, std::move(handle));
+    AttachChild(templateId, id);
     return id;
 }
 
@@ -553,16 +629,6 @@ int APS5_VABI sceHttp2WebSocketSetPingTimeout(std::int32_t requestId, std::uint3
 int APS5_VABI sceHttp2AuthCacheFlush(int lib_http2_ctx_id) {
     std::lock_guard lock(g_handlesMutex);
     return FindHandle(lib_http2_ctx_id, Http2Kind::Context) ? 0 : ERROR_INVALID_ID;
-}
-
-int APS5_VABI sceHttp2CookieExport(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
-}
-
-int APS5_VABI sceHttp2CookieImport(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
 }
 
 int APS5_VABI sceHttp2GetAuthEnabled(int id, int* is_enable) {
@@ -614,14 +680,18 @@ int APS5_VABI sceHttp2SetAuthInfoCallback(int id, Http2AuthInfoCallback cb_func,
     }, true);
 }
 
-int APS5_VABI sceHttp2SetCookieRecvCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceHttp2SetCookieRecvCallback(int id, Http2CookieRecvCallback cb_func, void* user_arg) {
+    return Update(id, __func__, [&](auto& settings) {
+        settings.cookieRecvCallback = cb_func;
+        settings.cookieRecvArgument = user_arg;
+    }, true);
 }
 
-int APS5_VABI sceHttp2SetCookieSendCallback(void) {
-    NotImplemented_nid_no_patch(__func__);
-    return 0;
+int APS5_VABI sceHttp2SetCookieSendCallback(int id, Http2CookieSendCallback cb_func, void* user_arg) {
+    return Update(id, __func__, [&](auto& settings) {
+        settings.cookieSendCallback = cb_func;
+        settings.cookieSendArgument = user_arg;
+    }, true);
 }
 
 int APS5_VABI sceHttp2SetPreSendCallback(int id, void* cb_func, void* user_arg) {
@@ -652,4 +722,8 @@ extern "C" void Http2SetCheckHook_nid_no_patch(Http2::CheckHook hook) {
 
 extern "C" void Http2SetWriteHook_nid_no_patch(Http2::WriteHook hook) {
     Http2::WriteHookSlot().store(hook, std::memory_order_release);
+}
+
+extern "C" void Http2SetReadHook_nid_no_patch(Http2::ReadHook hook) {
+    Http2::ReadHookSlot().store(hook, std::memory_order_release);
 }

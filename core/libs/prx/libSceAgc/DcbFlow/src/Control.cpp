@@ -29,7 +29,7 @@ std::uint32_t* APS5_VABI sceAgcDcbAtomicGds(CommandBuffer* buf, std::uint32_t en
 
 
 uint32_t* APS5_VABI sceAgcDcbJump(CommandBuffer* buf, uint8_t mode, uint8_t cache_policy, const uint32_t* target, uint32_t size_in_dwords) {
-    return Agc::Command::WriteJump(buf, mode, cache_policy, target, size_in_dwords, __func__);
+    return Agc::Command::WriteJump(buf, false, mode, cache_policy, target, size_in_dwords, __func__);
 }
 
 std::uint32_t APS5_VABI sceAgcDcbJumpGetSize() {
@@ -55,6 +55,7 @@ uint32_t APS5_VABI sceAgcDcbRewindGetSize(void) {
 }
 
 uint32_t* APS5_VABI sceAgcDcbWaitUntilSafeForRendering(CommandBuffer* buf, uint32_t video_out_handle, uint32_t display_buffer_index) {
+    if (buf != nullptr && !AgcDriverVideoOutputRegistered_nid_postfix(video_out_handle)) return nullptr;
     auto* packet = Agc::Command::Allocate(buf, AgcDriver::RenderingWaitPacketWords, __func__);
     packet[0] = AgcDriver::RenderingWaitPacketHeader;
     packet[1] = video_out_handle;

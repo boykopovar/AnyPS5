@@ -85,6 +85,7 @@ bool LaneSource(const IrProgram& program, const IrValue& value) {
     case IrOpcode::DataAppend:
     case IrOpcode::DataConsume:
     case IrOpcode::LoadVectorWindow:
+    case IrOpcode::LoadSplitState:
     case IrOpcode::DataOrderedCount:
     case IrOpcode::DataOrderedSwap:
         return true;
@@ -430,6 +431,7 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
             const auto addressAccess = AddressOpcodeInfoOf(inst->Opcode()).access;
             if ((BufferAccessOf(inst->Opcode()) == BufferAccess::Atomic || addressAccess == AddressAccess::Atomic) && inst->Type() == IrType::U64) {
                 requirements.bufferInt64Atomics = true;
+                requirements.addressInt64Atomics = requirements.addressInt64Atomics || addressAccess == AddressAccess::Atomic;
                 if (!IsSplittableBufferAtomic64(inst)) {
                     requirements.bufferInt64AtomicsExact = true;
                 } else if (!splitOpcode) {
@@ -446,6 +448,7 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
             } else if (IsFloat64Opcode(inst->Opcode())) {
                 requirements.float64 = true;
                 requirements.float64NeedsDevice = requirements.float64NeedsDevice || !IsIntegerFloat64Opcode(inst->Opcode());
+                requirements.float64Rounded = requirements.float64Rounded || inst->Opcode() == IrOpcode::FPAddRound64 || inst->Opcode() == IrOpcode::FPMulRound64;
             }
             if (addressAccess != AddressAccess::None) {
                 const auto memoryIndex = inst->Flags<MemoryFlags>().index;
@@ -524,6 +527,7 @@ SpirvRequirements AnalyzeProgramRequirements(const IrProgram& program) {
             case IrOpcode::ReadLane: {
                 requirements.subgroupBallot = true;
                 requirements.subgroupShuffle = true;
+                requirements.readFirstLane = requirements.readFirstLane || inst->Opcode() == IrOpcode::ReadFirstLane;
                 if (inst->Opcode() == IrOpcode::DppMoveU32) {
                     requirements.subgroupLocalInvocationId = true;
                 }
@@ -638,7 +642,7 @@ std::unordered_set<const IrValue*> WaveUniformValues(const IrProgram& program) {
 }
 
 bool IsIntegerFloat64Opcode(IrOpcode opcode) {
-    return opcode == IrOpcode::FPAdd64 || opcode == IrOpcode::FPMul64 || opcode == IrOpcode::ConvertF32F64 || opcode == IrOpcode::ConvertF64F32;
+    return opcode == IrOpcode::FPAdd64 || opcode == IrOpcode::FPMul64 || opcode == IrOpcode::FPAddRound64 || opcode == IrOpcode::FPMulRound64 || opcode == IrOpcode::ConvertF32F64 || opcode == IrOpcode::ConvertF64F32;
 }
 
 }

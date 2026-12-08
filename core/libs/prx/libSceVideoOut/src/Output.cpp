@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -17,8 +18,11 @@
 #include "SceTypes.hpp"
 #include "prx/libSceVideoOut/include/Output.hpp"
 #include "prx/libc/include/General.hpp"
+#include "prx/libc/include/GuestArena.hpp"
+#include "prx/libc/include/GuestPtr.hpp"
 #include "prx/libSceVideoOut/include/VideoOutDriver.hpp"
 #include "prx/libkernel/AppMetadata/include/AppMetadata.hpp"
+#include "prx/libkernel_sys/include/Api.hpp"
 #include "prx/libSceAgcDriver/Execution/include/HostHdr.hpp"
 
 namespace {
@@ -35,6 +39,18 @@ std::uint32_t ParseVideoOutHostDimension(const char* text, const char* name) {
     const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
     if (value.empty() || result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed == 0) {
         throw std::runtime_error(std::string("VideoOut: invalid ") + name + " '" + std::string(value) + "'");
+    }
+    return parsed;
+}
+
+std::optional<int> ForcedFlipRate() {
+    const char* text = std::getenv("APS5_FLIP_RATE");
+    if (text == nullptr || text[0] == '\0') return std::nullopt;
+    const std::string_view value(text);
+    int parsed = 0;
+    const auto result = std::from_chars(value.data(), value.data() + value.size(), parsed);
+    if (result.ec != std::errc{} || result.ptr != value.data() + value.size() || parsed < 0 || parsed > 2) {
+        throw std::runtime_error("APS5_FLIP_RATE must be 0, 1 or 2, not '" + std::string(value) + "'");
     }
     return parsed;
 }
@@ -124,6 +140,11 @@ static void validateOpenParam(const void* param) {
     }
 }
 
+int ConfiguredFlipRate(int requested) {
+    if (const auto forced = ForcedFlipRate()) return *forced;
+    return requested;
+}
+
 extern "C" {
 
 int APS5_VABI sceVideoOutOpen(int userId, int busType, int index, const void* param) try {
@@ -155,7 +176,7 @@ int APS5_VABI sceVideoOutGetDeviceCapabilityInfo_(int handle, void* info, std::u
     if (!VideoOutDriver::Get().HasConfig(handle)) return VIDEO_OUT_ERROR_INVALID_HANDLE;
     if (info == nullptr || size != sizeof(std::uint64_t)) return VIDEO_OUT_ERROR_INVALID_VALUE;
     const std::uint64_t capabilities = 1;
-    std::memcpy(info, &capabilities, sizeof(capabilities));
+    if (!GuestBytes(info).CopyOut(&capabilities, sizeof(capabilities))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -165,8 +186,20 @@ void APS5_VABI sceVideoOutModeSetAny_(void* mode, std::uint32_t size) {
     if (mode == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
-    std::memcpy(mode, &size, sizeof(size));
-    if (size > sizeof(size)) std::memset(static_cast<std::byte*>(mode) + sizeof(size), 0xFF, size - sizeof(size));
+    if (!GuestBytes(mode).CopyOut(&size, sizeof(size))) {
+        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
+    }
+    if (size > sizeof(size)) {
+        std::array<std::byte, 256> fill{};
+        fill.fill(std::byte{0xFF});
+        for (std::size_t written = sizeof(size); written < size;) {
+            const auto chunk = std::min<std::size_t>(fill.size(), size - written);
+            if (!GuestBytes(static_cast<const std::byte*>(mode) + written).CopyOut(fill.data(), chunk)) {
+                throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
+            }
+            written += chunk;
+        }
+    }
 }
 
 int APS5_VABI sceVideoOutAllowOutputResolutionWqhdDetection(int handle) try {
@@ -186,7 +219,7 @@ int APS5_VABI sceVideoOutSetFlipRate(int handle, int rate) try {
     if (rate < 0 || rate > 2) return VIDEO_OUT_ERROR_INVALID_VALUE;
     std::lock_guard lock(cfg->mutex);
     cfg->Check();
-    cfg->flipRate = rate;
+    cfg->flipRate = ConfiguredFlipRate(rate);
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -204,12 +237,12 @@ int APS5_VABI sceVideoOutGetFlipStatus(int handle, VideoOutFlipStatus* status) t
     auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    if (cfg->ps4) {
+    if (cfg->ps4 || sceKernelIsPs4Process()) {
         const auto& current = cfg->flipStatus;
-        VideoOutFlipStatusPs4 legacy{current.count, current.processTime, 0, current.flipArg, 0, 0, current.gcQueueNum, current.flipPendingNum, current.currentBuffer, 0};
-        *reinterpret_cast<VideoOutFlipStatusPs4*>(status) = legacy;
+        const VideoOutFlipStatusPs4 legacy{current.count, current.processTime, 0, current.flipArg, 0, 0, current.gcQueueNum, current.flipPendingNum, current.currentBuffer, 0};
+        if (!GuestPtr<VideoOutFlipStatusPs4>(status).CopyOut(legacy)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     } else {
-        *status = cfg->flipStatus;
+        if (!GuestPtr<VideoOutFlipStatus>(status).CopyOut(cfg->flipStatus)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     }
     return 0;
 } catch (const ProcessShutdown&) {
@@ -226,12 +259,12 @@ int APS5_VABI sceVideoOutGetVblankStatus(int handle, VideoOutVblankStatus* statu
     }
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    if (cfg->ps4) {
+    if (cfg->ps4 || sceKernelIsPs4Process()) {
         const auto& current = cfg->vblankStatus;
-        VideoOutVblankStatusPs4 legacy{current.count, current.processTime, 0, current.flags};
-        *reinterpret_cast<VideoOutVblankStatusPs4*>(status) = legacy;
+        const VideoOutVblankStatusPs4 legacy{current.count, current.processTime, 0, current.flags};
+        if (!GuestPtr<VideoOutVblankStatusPs4>(status).CopyOut(legacy)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     } else {
-        *status = cfg->vblankStatus;
+        if (!GuestPtr<VideoOutVblankStatus>(status).CopyOut(cfg->vblankStatus)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     }
     return 0;
 } catch (const ProcessShutdown&) {
@@ -248,7 +281,7 @@ int APS5_VABI sceVideoOutGetOutputStatus(int handle, VideoOutOutputStatus* statu
     }
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    *status = outputStatus(*cfg);
+    if (!GuestPtr<VideoOutOutputStatus>(status).CopyOut(outputStatus(*cfg))) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -266,7 +299,7 @@ int APS5_VABI sceVideoOutGetOutputStatusWithVrr(int handle, void* status) try {
     std::array<std::byte, 80> bytes{};
     const auto output = outputStatus(*cfg);
     std::memcpy(bytes.data(), &output, sizeof(output));
-    std::memcpy(status, bytes.data(), bytes.size());
+    if (!GuestBytes(status).CopyOut(bytes.data(), bytes.size())) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -276,18 +309,19 @@ int APS5_VABI sceVideoOutGetResolutionStatus(int handle, VideoOutResolutionStatu
     if (status == nullptr) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
-    auto cfg = VideoOutDriver::Get().GetConfig(handle);
-    if (cfg == nullptr) {
-        throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_HANDLE");
+    if (!VideoOutDriver::Get().HasConfig(handle) || !VideoOutDriver::Get().IsOpen(handle)) {
+        return VIDEO_OUT_ERROR_INVALID_HANDLE;
     }
+    auto cfg = VideoOutDriver::Get().GetConfig(handle);
     std::unique_lock lock(cfg->mutex);
     cfg->Check();
-    *status = VideoOutResolutionStatus{};
-    status->fullWidth = cfg->width;
-    status->fullHeight = cfg->height;
-    status->paneWidth = cfg->width;
-    status->paneHeight = cfg->height;
-    status->refreshRate = (cfg->outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ) ? VIDEO_OUT_REFRESH_RATE_119_88HZ : VIDEO_OUT_REFRESH_RATE_59_94HZ;
+    VideoOutResolutionStatus value{};
+    value.fullWidth = cfg->width;
+    value.fullHeight = cfg->height;
+    value.paneWidth = cfg->width;
+    value.paneHeight = cfg->height;
+    value.refreshRate = (cfg->outputMode == VIDEO_OUT_OUTPUT_MODE_119_88HZ) ? VIDEO_OUT_REFRESH_RATE_119_88HZ : VIDEO_OUT_REFRESH_RATE_59_94HZ;
+    if (!GuestPtr<VideoOutResolutionStatus>(status).CopyOut(value)) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 } catch (const ProcessShutdown&) {
     LibcAwaitExit_nid_postfix();
@@ -362,6 +396,13 @@ int APS5_VABI sceVideoOutCursorSetPosition(int32_t handle, int32_t index, uint32
     LibcAwaitExit_nid_postfix();
 }
 
+int APS5_VABI sceVideoOutCursorSetHotSpot(int32_t handle, int32_t index, uint32_t, uint32_t) try {
+    if (const int error = cursorHandleError(__func__, handle, index)) return error;
+    return 0;
+} catch (const ProcessShutdown&) {
+    LibcAwaitExit_nid_postfix();
+}
+
 int APS5_VABI sceVideoOutCursorSet2xMagnify(int32_t handle, int32_t index, bool) try {
     if (const int error = cursorHandleError(__func__, handle, index)) return error;
     return 0;
@@ -388,9 +429,7 @@ int APS5_VABI sceVideoOutInitializeOutputOptions(VideoOutOutputOptions* options)
     if (options == nullptr) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     VideoOutOutputOptions localOptions{};
     localOptions.internalData[0] = VIDEO_OUT_OUTPUT_OPTIONS_FIRST_WORD;
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(options, &localOptions, sizeof(localOptions));
-    errno = savedErrno;
     if (!copied) return VIDEO_OUT_ERROR_INVALID_ADDRESS;
     return 0;
 }
@@ -459,9 +498,8 @@ int APS5_VABI sceVideoOutColorSettingsSetGamma(VideoOutColorSettings* settings, 
     if (!std::isfinite(gamma) || gamma < 0.1f || gamma > 2.0f) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_VALUE");
     }
-    const int savedErrno = errno;
-    const bool copied = GuestCopyOut_nid_no_patch(&settings->gamma, &gamma, sizeof(gamma));
-    errno = savedErrno;
+    static_assert(offsetof(VideoOutColorSettings, gamma) == 0);
+    const bool copied = GuestCopyOut_nid_no_patch(settings, &gamma, sizeof(gamma));
     if (!copied) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
@@ -473,9 +511,7 @@ int APS5_VABI sceVideoOutAdjustColor(int handle, const VideoOutColorSettings* se
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
     VideoOutColorSettings localSettings{};
-    const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&localSettings, settings, sizeof(localSettings));
-    errno = savedErrno;
     if (!copied) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
@@ -493,9 +529,7 @@ int APS5_VABI sceVideoOutColorSpaceConversionSettingsSetDefaultSdrToHdrConversio
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
     const VideoOutColorSpaceConversionSettings zeroSettings{};
-    const int savedErrno = errno;
     const bool copied = GuestCopyOut_nid_no_patch(settings, &zeroSettings, sizeof(zeroSettings));
-    errno = savedErrno;
     if (!copied) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
@@ -507,7 +541,11 @@ int APS5_VABI sceVideoOutColorSpaceConversionSettingsSetSdrToHdrConversion(Video
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
     const int savedErrno = errno;
-    const bool writable = GuestWritable_nid_no_patch(settings, sizeof(VideoOutColorSpaceConversionSettings));
+    bool writable = false;
+    {
+        GuestArena::HostWrite guard(settings, sizeof(VideoOutColorSpaceConversionSettings));
+        writable = guard.Open() && GuestWritable_nid_no_patch(settings, sizeof(VideoOutColorSpaceConversionSettings));
+    }
     errno = savedErrno;
     if (!writable) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
@@ -522,9 +560,7 @@ int APS5_VABI sceVideoOutAdjustColorSpaceConversion(int handle, const VideoOutCo
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
     VideoOutColorSpaceConversionSettings localSettings{};
-    const int savedErrno = errno;
     const bool copied = GuestCopyIn_nid_no_patch(&localSettings, settings, sizeof(localSettings));
-    errno = savedErrno;
     if (!copied) {
         throw std::runtime_error(std::string(__func__) + ": VIDEO_OUT_ERROR_INVALID_ADDRESS");
     }
