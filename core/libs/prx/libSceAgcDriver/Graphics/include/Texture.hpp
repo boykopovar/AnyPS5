@@ -534,6 +534,7 @@ public:
     static OrderedSkipCounts TakeOrderedSkipCounts();
     static void SetFlushFailureForTest(bool fail);
     static int TakeFlushFailureForTest();
+    static void SetStoreFailureForTest(bool fail);
     static bool OrderedFlushArmedForTest();
     struct DrawnStoreCounts {
         std::uint64_t stores;

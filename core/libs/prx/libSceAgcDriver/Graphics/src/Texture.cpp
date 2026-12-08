@@ -3114,6 +3114,7 @@ std::atomic<std::uint64_t> orderedFlushSkips{0};
 std::atomic<std::uint64_t> orderedRefreshSkips{0};
 std::atomic<bool> flushFailureForTest{false};
 std::atomic<int> flushFailureFiredForTest{0};
+std::atomic<bool> storeFailureForTest{false};
 
 }
 
@@ -7685,6 +7686,10 @@ int StorageTexture::TakeFlushFailureForTest() {
     return flushFailureFiredForTest.exchange(0, std::memory_order_acq_rel);
 }
 
+void StorageTexture::SetStoreFailureForTest(bool fail) {
+    storeFailureForTest.store(fail, std::memory_order_release);
+}
+
 bool StorageTexture::OrderedFlushArmedForTest() {
     return GpuOrderedFlush();
 }
@@ -9090,8 +9095,12 @@ void StorageTexture::storeLayers(const std::vector<bool>& layers) {
     if (lastStored <= firstStored) return;
     struct ReleaseReadTrap {
         StorageTexture& texture;
-        ~ReleaseReadTrap() { texture.releaseReadTraps(false); }
+        int exceptions = std::uncaught_exceptions();
+        ~ReleaseReadTrap() {
+            if (std::uncaught_exceptions() == exceptions) texture.releaseReadTraps(false);
+        }
     } releaseReadTrap{*this};
+    if (storeFailureForTest.exchange(false, std::memory_order_acq_rel)) throw std::runtime_error("StorageTexture::storeLayers: injected failure for a test");
     constexpr std::uint64_t block = 65536;
     const auto spanBegin = firstStored & ~(block - 1);
     const auto spanBlocks = static_cast<std::size_t>((lastStored - spanBegin + block - 1) / block);

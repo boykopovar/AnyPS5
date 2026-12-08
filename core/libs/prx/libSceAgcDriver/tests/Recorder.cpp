@@ -9425,6 +9425,23 @@ bool smallTiledShadowLabelTests(const Device& device, Recorder& recorder) {
         GpuMutex().lock();
         Require(fresh, "a read while a trapped image waited for its store did not see the stored results");
 
+        rewrite(0x81);
+        StorageTexture::StoreReadbackBeforeLabel("readback before label");
+        Require(PageInaccessible(memory + offset), "a label did not trap the small tiled image before its store failed");
+        StorageTexture::SetStoreFailureForTest(true);
+        bool storeThrew = false;
+        try {
+            static_cast<void>(StorageTexture::FlushPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes), nullptr, "memory access", PublishScope::None));
+        } catch (const std::runtime_error&) {
+            storeThrew = true;
+        }
+        StorageTexture::SetStoreFailureForTest(false);
+        Require(storeThrew, "the injected store failure did not reach the flush");
+        Require(PageInaccessible(memory + offset), "a store of a trapped image that threw gave back its pages");
+        Require(StorageTexture::FindPending(resource.baseAddress, static_cast<std::size_t>(layout.guestBytes)) != nullptr, "a store of a trapped image that threw did not leave it pending");
+        Require(readUnlocked([&] { return holds(0x81); }), "a read of a trapped image whose store threw did not see its results");
+        Require(!PageInaccessible(memory + offset), "the store a read made after a failed store did not release the trap");
+
 #ifdef _WIN32
         const std::uint64_t page = 4096;
 #else
