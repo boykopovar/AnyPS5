@@ -704,7 +704,7 @@ public:
     static bool GraphicsTrackScope(const std::string_view scope) {
         return scope == "Graphics.RenderPass" || scope == "Graphics.RenderPass.Continued" ||
                scope.starts_with("Graphics.RenderPass.Close.") || scope.starts_with("Graphics.Barrier.") ||
-               scope.starts_with("Graphics.BarrierMerged.") || scope == "Graphics.Copy" || scope == "Graphics.Copy.bytes";
+               scope.starts_with("Graphics.BarrierMerged.") || scope.starts_with("Graphics.DirectCensus.") || scope == "Graphics.Copy" || scope == "Graphics.Copy.bytes";
     }
 
     static std::string Summary(const TraceSummary& summary, std::span<const TraceThread::Snapshot> threads, std::span<const Clock::time_point> presents) {
