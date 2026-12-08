@@ -2872,5 +2872,71 @@ class LinkFileTests(unittest.TestCase):
             self.assertTrue(source.exists())
 
 
+class RetryCancellationAndRunTimerTests(unittest.TestCase):
+    def test_retry_while_locked_checks_pending_cancellation_before_action(self):
+        calls = 0
+
+        def fake_sleep(_seconds):
+            title_run.cancellation["pending"] = True
+
+        def action():
+            nonlocal calls
+            calls += 1
+            err = OSError("locked")
+            err.winerror = 32
+            raise err
+
+        title_run.cancellation["pending"] = False
+        try:
+            with patch.object(title_run.time, "sleep", side_effect=fake_sleep):
+                with self.assertRaises(KeyboardInterrupt):
+                    title_run.retry_while_locked(action, "cannot start test")
+            self.assertEqual(calls, 1)
+            self.assertFalse(title_run.cancellation["pending"])
+        finally:
+            title_run.cancellation["pending"] = False
+
+    def test_run_title_starts_timer_after_running_enters(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            work = root / "work"
+            work.mkdir()
+            run_dir = root / "run1"
+            exe = work / "PPSA00001"
+            exe.write_bytes(b"")
+
+            class FakeSession:
+                def __init__(self):
+                    self.checks = 0
+
+                def alive(self):
+                    self.checks += 1
+                    return self.checks <= 2
+
+                def send_new_windows_to_back(self):
+                    pass
+
+                def close(self):
+                    pass
+
+                def exit_code(self):
+                    return 0
+
+            now = {"t": 100.0}
+
+            @contextlib.contextmanager
+            def fake_running(*_args, **_kwargs):
+                now["t"] += 15.0
+                yield FakeSession()
+
+            with patch.object(title_run, "running", side_effect=fake_running), \
+                    patch.object(title_run.time, "monotonic", side_effect=lambda: now["t"]), \
+                    patch.object(title_run.time, "sleep", side_effect=lambda d: now.__setitem__("t", now["t"] + d)):
+                result = title_run.run_title(exe, work, run_dir, 10, {})
+
+            self.assertEqual(result["outcome"], "exited")
+            self.assertEqual(result["seconds"], 0.2)
+
+
 if __name__ == "__main__":
     unittest.main()

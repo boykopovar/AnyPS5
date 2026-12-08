@@ -84,6 +84,9 @@ def deferred_cancellation():
 def retry_while_locked(action, what):
     deadline, delay = time.monotonic() + LOCKED_SECONDS, 0.1
     while True:
+        if cancellation["pending"]:
+            cancellation["pending"] = False
+            raise KeyboardInterrupt
         try:
             return action()
         except OSError as error:
@@ -1391,9 +1394,9 @@ def run_title(executable, work, run_dir, seconds, extra_env, pad=None):
         pad_file.unlink(missing_ok=True)
         env["APS5_PAD_INPUT_FILE"] = str(pad_file)
         recording = prepare_pad_recording(work, env)
-    started = time.monotonic()
     with (run_dir / "stdout.log").open("wb") as stdout, (run_dir / "stderr.log").open("wb") as stderr, \
             running([str(executable)], work, env, stdout, stderr, owned=work) as session:
+        started = time.monotonic()
         while session.alive() and time.monotonic() - started < seconds:
             if pad and queued is None and time.monotonic() - started >= pad.get("after_s", PAD_AFTER_SECONDS) and pad_record_ready(*recording):
                 pad_timeline.queue_timeline(pad_file, pad_text(pad, pad_input.next_sequence(pad_file)))
