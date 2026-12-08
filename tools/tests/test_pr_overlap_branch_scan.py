@@ -101,9 +101,9 @@ class BranchScanTests(RepositoryTestCase):
     def test_only_pull_requests_sharing_a_file_or_an_export_are_merged(self):
         merged = []
 
-        def record(*args):
+        def record(*args, **kwargs):
             merged.append(args[1])
-            return real(*args)
+            return real(*args, **kwargs)
 
         real = pr_overlap.merge
         with patch.object(pr_overlap, "merge", side_effect=record):
@@ -114,9 +114,9 @@ class BranchScanTests(RepositoryTestCase):
     def test_scanning_without_a_branch_still_merges_every_pull_request(self):
         merged = []
 
-        def record(*args):
+        def record(*args, **kwargs):
             merged.append(args[1])
-            return real(*args)
+            return real(*args, **kwargs)
 
         real = pr_overlap.merge
         del self.prs[0]
@@ -160,9 +160,9 @@ class BranchScanTests(RepositoryTestCase):
         merged = []
         real = pr_overlap.merge
 
-        def record(*args):
+        def record(*args, **kwargs):
             merged.append(args[1])
-            return real(*args)
+            return real(*args, **kwargs)
 
         with patch.object(pr_overlap, "merge", side_effect=record):
             pr_overlap.scan_all(prs, 2)
@@ -179,9 +179,9 @@ class BranchScanTests(RepositoryTestCase):
         merged = []
         real = pr_overlap.merge
 
-        def record(*args):
+        def record(*args, **kwargs):
             merged.append(args[1])
-            return real(*args)
+            return real(*args, **kwargs)
 
         with patch.object(pr_overlap, "merge", side_effect=record):
             pr_overlap.scan_all(self.prs, 2)

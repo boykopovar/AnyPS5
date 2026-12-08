@@ -368,6 +368,33 @@ class ConflictTests(unittest.TestCase):
         found = pr_overlap.overlaps(prs, 1, 2)
         self.assertIsNotNone(found)
         self.assertEqual(found["uncompared"], {"shared.cpp"})
+        report = pr_overlap.report({2: found}, "https://example.invalid/blob/base")
+        self.assertIn("| [PR 2](https://example.invalid/pull/2) | `other.cpp` |", report)
+
+    @unittest.skipIf(os.name == "nt", "POSIX filenames containing a pipe or newline")
+    def test_report_escapes_base_conflict_paths_in_a_table_cell(self):
+        prs = self.real_pull_requests(
+            {" spaced.cpp ": 2, "pipe|name.cpp": 2, "split\nname.cpp": 2},
+            {" spaced.cpp ": 1, "pipe|name.cpp": 1, "split\nname.cpp": 1, "shared.cpp": 1},
+            {"shared.cpp": 3},
+        )
+        found = pr_overlap.overlaps(prs, 1, 2)
+        report = pr_overlap.report({2: found}, "https://example.invalid/blob/base")
+        self.assertIn(r"| [PR 2](https://example.invalid/pull/2) | `  spaced.cpp  `<br>`pipe\|name.cpp`<br>`split\nname.cpp` |", report.splitlines()[-1])
+
+    @unittest.skipIf(os.name == "nt", "POSIX filenames containing invalid UTF-8")
+    def test_base_conflict_report_distinguishes_invalid_utf8_paths(self):
+        names = ("raw\udcfe.cpp", "raw\udcff.cpp", r"raw\xff.cpp")
+        prs = self.real_pull_requests(
+            dict.fromkeys(names, 2),
+            {**dict.fromkeys(names, 1), "shared.cpp": 1},
+            {"shared.cpp": 3},
+        )
+        found = pr_overlap.overlaps(prs, 1, 2)
+        report = pr_overlap.report({2: found}, "https://example.invalid/blob/base")
+        for rendered in (r"`raw\xfe.cpp`", r"`raw\xff.cpp`", r"`raw\\xff.cpp`"):
+            self.assertIn(rendered, report)
+        report.encode("utf-8")
 
     def test_unmergeable_pr_with_no_shared_files_is_not_reported(self):
         prs = self.real_pull_requests({"other.cpp": 2}, {"other.cpp": 1}, {"unrelated.cpp": 3})
@@ -778,6 +805,39 @@ class ReportSizeCapTests(unittest.TestCase):
         pipe_counts = {line.count("|") for line in table_rows}
         self.assertEqual(pipe_counts, {5})
 
+    def test_base_conflict_paths_cannot_displace_uncompared_rows(self):
+        rows = {
+            2: {"added": set(), "uncompared": {r"shared\path.cpp"},
+                "base_conflicts": ({f"core/libs/prx/libExample/path_{i}.cpp" for i in range(2000)},)},
+            3: {"added": set(), "uncompared": {"other.cpp"}},
+        }
+        legacy = (
+            f"{pr_overlap.MARKER}\n"
+            "Some comparisons could not be completed because a pull request conflicts with the base branch. "
+            "Review these shared files and the functions each diff names before concluding that there is no overlap.\n\n"
+            "| Pull request | Shared files not compared | Same functions (from the diff) |\n"
+            "|---|---|---|\n"
+            r"| [PR 2](https://example.invalid/pull/2) | `shared\path.cpp` |  |" "\n"
+            "| [PR 3](https://example.invalid/pull/3) | `other.cpp` |  |\n"
+        )
+        with patch.object(pr_overlap, "MAX_REPORT_CHARS", len(legacy)):
+            self.assertEqual(pr_overlap.report(rows, "https://example.invalid/blob/base"), legacy)
+
+    def test_oversized_base_conflict_paths_leave_room_for_later_diagnostics(self):
+        oversized = "x" * (self.CAP_UNDER_GITHUB_LIMIT + 1)
+        rows = {
+            2: {"added": set(), "uncompared": {"shared.cpp"},
+                "base_conflicts": ({oversized},)},
+            3: {"added": set(), "uncompared": {"other.cpp"}, "base_conflicts": ({"extra.cpp"},)},
+        }
+        with patch.object(pr_overlap, "code_span", wraps=pr_overlap.code_span) as format_path:
+            report = pr_overlap.report(rows, "https://example.invalid/blob/base")
+        self.assertFalse(any(call.args[0] == oversized for call in format_path.call_args_list))
+        self.assertIn("| [PR 2](https://example.invalid/pull/2) | `shared.cpp` |", report)
+        self.assertIn("| [PR 3](https://example.invalid/pull/3) | `other.cpp` |", report)
+        self.assertIn("| [PR 3](https://example.invalid/pull/3) | `extra.cpp` |", report)
+        self.assertLessEqual(len(report), self.CAP_UNDER_GITHUB_LIMIT)
+
     def test_single_oversized_row_still_yields_a_capped_report(self):
         rows = {2: {"added": set(),
                     "conflicts": {f"core/libs/prx/libExample/path_{i}.cpp": [(1, 2)] for i in range(2000)}}}
@@ -843,6 +903,17 @@ class CommentStateTests(unittest.TestCase):
         first = self.report("a" * 40, (3, 4))
         self.run_step(first, None)
         self.assertEqual(self.run_step(self.report("b" * 40, (5, 6)), first), [["api", "repos/owner/project/issues/42/comments", "--paginate"], ["api", "-X", "PATCH"]])
+
+    def test_changed_base_conflict_path_updates_the_comment(self):
+        def report(object_name):
+            rows = {7: {"added": set(), "uncompared": {"core/shared.cpp"},
+                        "base_conflicts": ({f"assets/blob/{object_name}/generated.cpp"},)}}
+            return pr_overlap.report(rows, "https://github.com/owner/project/blob/main")
+
+        first = report("a" * 40)
+        self.run_step(first, None)
+        calls = self.run_step(report("b" * 40), first)
+        self.assertEqual(calls, [["api", "repos/owner/project/issues/42/comments", "--paginate"], ["api", "-X", "PATCH"]])
 
 
 class HelperPathTests(unittest.TestCase):
