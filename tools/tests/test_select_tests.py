@@ -1069,6 +1069,53 @@ class CTestIndexFileTests(unittest.TestCase):
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
+    def test_rerun_failed_uses_only_previous_failures_in_the_saved_selection(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text(
+                f'add_test(retry "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(unselected "{runner}" -c "raise SystemExit(1)")\n'
+                f'add_test(previously_passed "{runner}" --version)\n'
+                'set_tests_properties(previously_passed PROPERTIES FIXTURES_SETUP prior_fixture)\n'
+                'set_tests_properties(unselected PROPERTIES FIXTURES_REQUIRED prior_fixture)\n',
+                encoding="utf-8")
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+            self.assertIn("2 tests failed out of 3", history.stdout)
+            command = [sys.executable, str(TOOL), "ctest", directory, "--rerun-failed",
+                       "-R", "^previously_passed$"]
+            saved = root / "select.tests"
+            saved.write_text('{"1": "retry", "3": "previously_passed"}\n', encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertNotEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertRegex(result.stdout, r"Start\s+1: retry")
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:\s+unselected")
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:\s+previously_passed")
+
+            saved.write_text('{"3": "previously_passed"}\n', encoding="utf-8")
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
+    def test_rerun_failed_distinguishes_same_named_tests_in_separate_directories(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            runner = Path(sys.executable).as_posix()
+            (root / "CTestTestfile.cmake").write_text("subdirs(passes fails)\n", encoding="utf-8")
+            for name, status in (("passes", 0), ("fails", 1)):
+                subdir = root / name
+                subdir.mkdir()
+                (subdir / "CTestTestfile.cmake").write_text(
+                    f'add_test(same "{runner}" -c "raise SystemExit({status})")\n', encoding="utf-8")
+
+            history = subprocess.run(["ctest", "--test-dir", directory], capture_output=True, text=True)
+            self.assertIn("1 tests failed out of 2", history.stdout)
+            (root / "select.tests").write_text('{"1": "same"}\n', encoding="utf-8")
+            command = [sys.executable, str(TOOL), "ctest", directory, "--rerun-failed"]
+            result = subprocess.run(command, capture_output=True, text=True)
+            self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+            self.assertNotRegex(result.stdout, r"Start\s+\d+:")
+
     def test_legacy_nonempty_selection_must_be_regenerated(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
