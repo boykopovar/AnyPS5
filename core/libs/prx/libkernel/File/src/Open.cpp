@@ -658,7 +658,7 @@ static bool SeekOverflows(int d, std::int64_t offset, int whence) {
 
 std::int64_t LseekDescriptorError_nid_no_patch(int d) {
     if (GuestSockets::IsOpen(d) || IsKqueueDescriptor_nid_no_patch(d) || IsKsemDescriptor(d)) return SCE_KERNEL_ERROR_ESPIPE;
-    if (File::IsArchivedFile(d) || File::IsSharedMemoryDescriptor_nid_no_patch(d)) return 0;
+    if (File::IsArchivedFile(d)) return 0;
 #ifdef _WIN32
     if (File::DirectoryDescriptorPath(d)) return 0;
     const auto handle = WindowsDescriptorHandle_nid_no_patch(d);
